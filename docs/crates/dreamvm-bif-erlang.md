@@ -1749,25 +1749,33 @@ reports the current integer `max_heap_size`, matching OTP after a runtime
 - `tracing` added as a dependency of `dreamvm-interp` (was missing; needed for
   `tracing::debug!` gap-logging in `memory_bytes`).
 
+### Runtime statistics: current behavior and known limitations
+
+- **`erlang:statistics(garbage_collection)`** returns the cumulative collection
+  count and reclaimed-word total recorded by the scheduler. The aggregate is
+  currently process-global rather than VM-owned, so multiple in-process VMs
+  share it.
+- **`erlang:statistics(reductions | exact_reductions)`** reads the VM-owned
+  `RuntimeMetrics` counter fed by the scheduler's interpreter/JIT slot and
+  GC/hibernate charges. Their since-last-call baselines are independent,
+  matching OTP 29's `last_reductions` and `last_exact_reductions`; the first
+  delta is the total because both baselines start at zero.
+  `exact_reductions` also adds the calling process's in-flight
+  `SLOT_BUDGET - fcalls` spend. A currently executing sibling scheduler is not
+  included until it schedules out; OTP blocks thread progress to gather that
+  work, while DREAM has no equivalent rendezvous.
+- **`erlang:statistics(runtime)`** uses elapsed monotonic time, not CPU time.
+  Its epoch and last-call baseline are per VM and paired under the metrics
+  owner's lock, but DREAM has no per-VM CPU-time source.
+
 ### Deferred (v0.6 introspection batch)
 
 - **`erlang:memory(binary)` returns 0**: no refc binary allocator at v0.6.
   Binaries live in `Repr::Binary` with clone semantics. Tracking total binary
   bytes requires a global allocator hook or a per-process binary ref-count
   table. Promote when a consumer asserts on the binary memory value.
-- **`erlang:statistics(garbage_collection)` returns {0,0,0}**: GC aggregate
-  counters are not wired through the scheduler. `GcStats` exists per collection
-  but is not accumulated into a VM-lifetime total. Promote when a consumer
-  uses the GC counter for more than a sign check.
-- **`erlang:statistics(reductions)` is a nanosecond proxy**: not a real
-  reduction counter. Satisfies eunit timing assertions (`runtime` and
-  `wall_clock` are good enough for timing); a real counter needs the scheduler
-  to expose a reduction accumulator via `ProcessBifCtx`. Low priority.
 - **`erlang:system_info(port_count)` returns 0**: `PortTable` is not in
   `ProcessBifCtx`. Thread it in when a consumer observes the gap.
-- **`erlang:statistics` delta tracking is not atomic across all three values**:
-  under multi-scheduler, the `{total, delta}` pair read is not a snapshot.
-  Single-scheduler safe; revisit at multi-scheduler.
 
 ## v0.6 stacktrace materialisation batch
 

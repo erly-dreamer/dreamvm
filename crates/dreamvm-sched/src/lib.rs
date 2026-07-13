@@ -3922,6 +3922,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn vm_reductions_track_workload_and_are_isolated_across_recreation() {
+        use dreamvm_interp::SchedulingPolicy;
+
+        let atom_table_a = AtomTable::default();
+        let (light_module, light_fn) = trivial_module(&atom_table_a, "light_vm", 1);
+        let mut light = make_scheduler_with_atom_table(atom_table_a);
+        let light_metrics = light.vm_registries().runtime_metrics.clone();
+        let sibling = light.new_sibling(SchedulerId(2));
+        assert!(Arc::ptr_eq(
+            &light_metrics,
+            &sibling.vm_registries().runtime_metrics
+        ));
+        drop(sibling);
+
+        let atom_table_b = AtomTable::default();
+        let (heavy_module, heavy_fn) = infinite_loop_module(&atom_table_b, "heavy_vm");
+        let mut heavy = make_scheduler_with_atom_table(atom_table_b);
+        let heavy_metrics = heavy.vm_registries().runtime_metrics.clone();
+
+        light.spawn(
+            light_module,
+            EntryPoint {
+                function: light_fn,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        light.run_one();
+        let light_total = light_metrics.reductions_total();
+        assert!(
+            light_total > 0,
+            "a completed interpreter slot must be counted"
+        );
+        assert_eq!(heavy_metrics.reductions_total(), 0, "VM B starts isolated");
+
+        heavy.spawn(
+            heavy_module,
+            EntryPoint {
+                function: heavy_fn,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        heavy.run_one();
+        let heavy_total = heavy_metrics.reductions_total();
+        assert!(
+            heavy_total >= LatencyPolicy::SLOT_BUDGET as u64,
+            "a budget-exhausting workload must report real charged work"
+        );
+        assert!(
+            heavy_total > light_total,
+            "reduction totals must be workload-sensitive"
+        );
+        assert_eq!(light_metrics.reductions_total(), light_total);
+
+        drop(light);
+        let recreated = make_scheduler_with_atom_table(AtomTable::default());
+        assert_eq!(
+            recreated.vm_registries().runtime_metrics.reductions_total(),
+            0,
+            "a recreated VM gets a fresh reduction epoch"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Test (A.3): a tight infinite loop yields the slot instead of running
     // to completion -- it does NOT starve another runnable process.

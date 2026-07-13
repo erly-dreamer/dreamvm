@@ -1581,6 +1581,7 @@ impl Scheduler {
             // `SLOT_BUDGET` rather than wrapping; the result is always >= 0
             // because `fcalls` only reaches < 0 after consuming the full budget.
             let spent = (LatencyPolicy::SLOT_BUDGET as i64 - post_slot_fcalls as i64).max(0) as u64;
+            self.env.vm_registries.runtime_metrics.add_reductions(spent);
             if let Some(proc) = self.table.get_mut(&erl_pid) {
                 proc.reductions = proc.reductions.saturating_add(spent);
             }
@@ -2718,6 +2719,10 @@ impl Scheduler {
                             .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
                             / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
                         proc.reductions = proc.reductions.saturating_add(scaled);
+                        self.env
+                            .vm_registries
+                            .runtime_metrics
+                            .add_reductions(scaled);
                     }
 
                     // K3 alloc-pressure: the boundary GC just reset the young region
@@ -3895,6 +3900,10 @@ impl Scheduler {
                         .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
                         / LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
                     proc.reductions = proc.reductions.saturating_add(scaled);
+                    self.env
+                        .vm_registries
+                        .runtime_metrics
+                        .add_reductions(scaled);
                 }
                 // Parked as `Waiting`, not a distinct `Hibernated` status: OTP
                 // exposes no separate hibernated status to Erlang

@@ -7311,6 +7311,11 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
     }
 }
 
+struct RuntimeBifCaller<'a> {
+    pid: &'a erly_symbols::Pid,
+    current_slot_reductions: u64,
+}
+
 fn dispatch_runtime_bif(
     module_name: &str,
     func_name: &str,
@@ -7318,12 +7323,12 @@ fn dispatch_runtime_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
-    caller_pid: &erly_symbols::Pid,
+    caller: RuntimeBifCaller<'_>,
 ) -> Option<Result<Term, Exception>> {
     // Route erts_internal:* to its own handler; fall through for erlang:*.
     if module_name == "erts_internal" {
         return dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
-            func_name, arity, args, ctx, caller_pid,
+            func_name, arity, args, ctx, caller.pid,
         );
     }
     // Route dreamvm:native_info/{0,1} to the layer-7 native-tier lens; every
@@ -7359,7 +7364,7 @@ fn dispatch_runtime_bif(
             // `spawn_request_abandon_1`.
             ("alias", 0) | ("alias", 1) | ("unalias", 1) | ("spawn_request_abandon", 1) => {
                 if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, arity) {
-                    let caller = Pid::new(caller_pid.clone());
+                    let caller = Pid::new(caller.pid.clone());
                     return Some(
                         match ctx
                             .process_bif_table
@@ -7378,7 +7383,14 @@ fn dispatch_runtime_bif(
             _ => {}
         }
     }
-    dispatch_erlang_runtime_bif(func_name, arity, args, ctx, bif_resolver)
+    dispatch_erlang_runtime_bif(
+        func_name,
+        arity,
+        args,
+        ctx,
+        bif_resolver,
+        caller.current_slot_reductions,
+    )
 }
 
 /// Inner handler for `erlang:*` runtime BIFs requiring scheduler state.
@@ -7392,6 +7404,7 @@ fn dispatch_erlang_runtime_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
+    current_slot_reductions: u64,
 ) -> Option<Result<Term, Exception>> {
     // Fan-out: try each sub-dispatcher in turn.
     // code-loading arms (module_loaded, check_process_code, get_module_info,
@@ -7521,7 +7534,8 @@ fn dispatch_erlang_runtime_bif(
                 ReprView::Atom(a) => a.atom().as_str().to_string(),
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
-            match dispatch::runtime_statistics::statistics_value(&key, ctx) {
+            match dispatch::runtime_statistics::statistics_value(&key, ctx, current_slot_reductions)
+            {
                 Some(v) => Some(Ok(v)),
                 None => Some(Err(Exception::badarg_no_interner())),
             }
@@ -9103,7 +9117,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     args,
                     c,
                     bif_table.as_ref(),
-                    self.pid.inner(),
+                    RuntimeBifCaller {
+                        pid: self.pid.inner(),
+                        current_slot_reductions: (P::SLOT_BUDGET as i64 - self.fcalls as i64).max(0)
+                            as u64,
+                    },
                 )
             {
                 return rt_result;
@@ -16689,7 +16707,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 &args,
                 ctx,
                 self.bif_table,
-                &caller_pid,
+                RuntimeBifCaller {
+                    pid: &caller_pid,
+                    current_slot_reductions: (P::SLOT_BUDGET as i64 - self.process.fcalls as i64)
+                        .max(0) as u64,
+                },
             )
         })?;
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);

@@ -556,6 +556,12 @@ the other way -- `dreamvm-nif` depends on this crate).
   by colliding namespaces in the same way, so it stays process-global
   until a real multi-pool trigger.
 
+- `runtime_metrics` module: a typed per-VM owner for the reductions total, VM
+  monotonic epoch, and destructive last-call baselines used by
+  `statistics(wall_clock | runtime | reductions | exact_reductions)`. Sibling
+  schedulers share its `Arc`; independent or recreated VMs receive a fresh
+  owner. It deliberately contains no type erasure and no ambient global.
+
 ### Deferred (with engineering reason)
 
 - **Weak references / observer pattern.** v0.3+. Engineering reason:

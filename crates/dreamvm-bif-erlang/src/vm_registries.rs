@@ -92,6 +92,10 @@ pub struct ModuleTracer {
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
+    /// VM-lifetime totals, epochs, and destructive last-call baselines used by
+    /// `erlang:statistics(wall_clock | runtime | reductions |
+    /// exact_reductions)`. Shared by sibling schedulers, never between VMs.
+    pub runtime_metrics: Arc<dreamvm_resources::runtime_metrics::RuntimeMetrics>,
     /// Defaults applied to processes spawned by this VM and the stacktrace
     /// depth consulted while its scheduler slot is active.
     pub spawn_defaults: Arc<SpawnDefaultsStore>,
@@ -573,6 +577,7 @@ impl VmRegistries {
     /// Create registries around an explicitly owned spawn-default store.
     pub fn with_spawn_defaults(spawn_defaults: Arc<SpawnDefaultsStore>) -> Self {
         Self {
+            runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),
             spawn_defaults,
             cookies: RwLock::new(CookieStore::default()),
             is_alive: std::sync::atomic::AtomicBool::new(false),

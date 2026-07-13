@@ -1,81 +1,27 @@
 //! `erlang:statistics/1` BIF handler.
 //!
 //! Provides `statistics_value` which maps an `erlang:statistics/1` key to its
-//! BEAM-faithful value, and the `stats_last_call` sub-module that tracks
-//! per-key delta state across successive calls.
+//! BEAM-faithful value. VM totals, epochs, and destructive last-call state are
+//! owned by the current VM's typed `RuntimeMetrics`.
 
 use dreamvm_term::Term;
 
 use crate::ProcessBifCtx;
 
-// ---------------------------------------------------------------------------
-// statistics/1 -- last-call delta tracking
-// ---------------------------------------------------------------------------
-
-/// Per-key last-call timestamps for `erlang:statistics/1` delta tracking.
-///
-/// OTP's `statistics(wall_clock)` / `statistics(runtime)` / `statistics(reductions)`
-/// return `{TotalSinceStart, DeltaSinceLastCall}`. The delta tracks the
-/// difference between successive calls. DREAM implements this with
-/// per-key `AtomicI64` last-call values stored in process-global statics.
-///
-/// Thread-safety note: these globals are safe under the current
-/// single-scheduler model (only one scheduler thread calls into them). If
-/// multi-scheduler is added, the per-key atomics provide sequentially-
-/// consistent reads but the {total, delta} tuple computation is not atomic
-/// across all three values -- a known limitation documented in
-/// `docs/crates/dreamvm-bif-erlang.md` *Deferred*.
-mod stats_last_call {
-    use std::sync::atomic::{AtomicI64, Ordering};
-
-    /// Last wall-clock timestamp read (milliseconds since epoch).
-    pub(super) static WALL_CLOCK: AtomicI64 = AtomicI64::new(-1);
-    /// Last runtime timestamp read (same as wall_clock at v0.6 single-scheduler).
-    pub(super) static RUNTIME: AtomicI64 = AtomicI64::new(-1);
-    /// Last reductions-proxy timestamp read (monotonic ns).
-    pub(super) static REDUCTIONS: AtomicI64 = AtomicI64::new(-1);
-
-    /// Swap the stored last value for `cell`, returning the delta between
-    /// `current` and the prior stored value. Returns `(total, delta)` where
-    /// `total = current` and `delta = current - prev` (or 0 on first call).
-    pub(super) fn swap_delta(cell: &AtomicI64, current: i64) -> (i64, i64) {
-        let prev = cell.swap(current, Ordering::Relaxed);
-        let delta = if prev < 0 {
-            0
-        } else {
-            current.saturating_sub(prev)
-        };
-        (current, delta)
-    }
-}
-
 /// Return the value for a recognised `erlang:statistics/1` key. Returns
 /// `None` for an unrecognised key so the dispatch loop raises `badarg`.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::statistics_1`.
-pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Term> {
+pub(crate) fn statistics_value(
+    key: &str,
+    ctx: &ProcessBifCtx<'_>,
+    current_slot_reductions: u64,
+) -> Option<Term> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
     let tuple = |elems: Vec<Term>| Term::tuple(elems);
     let int = |n: i64| Term::from(n);
 
-    // Wall-clock: milliseconds since VM start (monotonic epoch).
-    // OTP: `statistics(wall_clock) -> {TotalWallclockMs, DeltaMs}`.
-    let wall_clock_ms = || -> i64 {
-        // `monotonic_time_ns()` is not accessible from interp directly; replicate
-        // the same computation using `std::time::Instant` via the same
-        // `TimeEpoch` static that `bif_monotonic_time_*` uses.
-        // We re-compute elapsed here rather than importing the BIF crate (layer
-        // boundary: dreamvm-interp is layer 7, dreamvm-bif-erlang is layer 6).
-        // The epoch Instant is captured at the same static as bif_monotonic_time_*
-        // uses, so the value is consistent across BIF calls in the same process.
-        //
-        // OTP: `get_now` returns ms wall-clock since VM start
-        // (`erl_time_sup.c::erts_get_wall_clock_time` / `do_time_nowms`).
-        use std::time::Instant;
-        static WALL_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let epoch = WALL_EPOCH.get_or_init(Instant::now);
-        epoch.elapsed().as_millis() as i64
-    };
+    let runtime_metrics = &dreamvm_bif_erlang::vm_registries::current_or_fallback().runtime_metrics;
 
     // Live per-normal-scheduler run-queue snapshot for
     // `run_queue{,_lengths{,_all}} / active_tasks{,_all} / total_* / run_queues`.
@@ -135,31 +81,29 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
     match key {
         // `{TotalWallMs, DeltaWallMs}`
         "wall_clock" => {
-            let total = wall_clock_ms();
-            let (t, d) = stats_last_call::swap_delta(&stats_last_call::WALL_CLOCK, total);
-            Some(tuple(vec![int(t), int(d)]))
+            let (total, delta) = runtime_metrics.wall_clock();
+            Some(tuple(vec![int(total as i64), int(delta as i64)]))
         }
         // `{TotalRuntimeMs, DeltaRuntimeMs}` -- single-scheduler: alias for wall_clock.
         // OTP distinguishes "CPU time" from "wall time"; DREAM has only wall time at
         // v0.6 (no separate CPU-time counter). Report wall_clock under both keys so
         // `eunit` timing arithmetic (which uses `statistics(runtime)`) works.
         "runtime" => {
-            let total = wall_clock_ms();
-            let (t, d) = stats_last_call::swap_delta(&stats_last_call::RUNTIME, total);
-            Some(tuple(vec![int(t), int(d)]))
+            let (total, delta) = runtime_metrics.runtime();
+            Some(tuple(vec![int(total as i64), int(delta as i64)]))
         }
-        // `{TotalRed, DeltaRed}` -- proxy: nanoseconds elapsed since VM start,
-        // cast to reductions. Not an accurate reduction count; satisfies callers
-        // that only assert the value is non-negative and monotonically increasing.
-        // OTP: `statistics(reductions) -> {Total, SinceLast}`, maintained by the
-        // ERTS global reduction counter (`erts_proc_sched_data.r.n`).
-        "reductions" | "exact_reductions" => {
-            use std::time::Instant;
-            static RED_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-            let epoch = RED_EPOCH.get_or_init(Instant::now);
-            let total_ns = epoch.elapsed().as_nanos() as i64;
-            let (t, d) = stats_last_call::swap_delta(&stats_last_call::REDUCTIONS, total_ns);
-            Some(tuple(vec![int(t), int(d)]))
+        // OTP's ordinary counter sums reductions folded at schedule-out. The
+        // exact form has an independent baseline and includes this caller's
+        // current in-flight slot. OTP additionally blocks thread progress so
+        // sibling schedulers fold their running processes; DREAM has no such
+        // handshake yet, so sibling in-flight work is the documented residual.
+        "reductions" => {
+            let (total, delta) = runtime_metrics.reductions();
+            Some(tuple(vec![int(total as i64), int(delta as i64)]))
+        }
+        "exact_reductions" => {
+            let (total, delta) = runtime_metrics.exact_reductions(current_slot_reductions);
+            Some(tuple(vec![int(total as i64), int(delta as i64)]))
         }
         // `{ContextSwitches, 0}` -- OTP always returns a trailing 0.
         // Proxy: process_table.len() is a lower bound (each live process has
@@ -386,7 +330,81 @@ mod tests {
         let _pid = process_table.spawn(SpawnOpts::default());
         let process_bif_table = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        super::statistics_value(key, &ctx)
+        super::statistics_value(key, &ctx, 0)
+    }
+
+    fn stats_on(
+        vm: Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
+        key: &str,
+        in_flight: u64,
+    ) -> Term {
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        dreamvm_bif_erlang::vm_registries::set_current_vm(vm);
+        let result = super::statistics_value(key, &ctx, in_flight).expect("known statistics key");
+        dreamvm_bif_erlang::vm_registries::clear_current_vm();
+        result
+    }
+
+    fn stats_pair(term: &Term) -> (i64, i64) {
+        let ReprView::Tuple(pair) = term.view() else {
+            panic!("statistics result must be a tuple: {term:?}");
+        };
+        assert_eq!(pair.len(), 2);
+        match (pair[0].view(), pair[1].view()) {
+            (ReprView::Int(total), ReprView::Int(delta)) => (total, delta),
+            other => panic!("statistics pair must contain integers: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reduction_baselines_are_isolated_across_alternating_and_recreated_vms() {
+        use dreamvm_bif_erlang::vm_registries::VmRegistries;
+
+        let a = Arc::new(VmRegistries::new());
+        let b = Arc::new(VmRegistries::new());
+        a.runtime_metrics.add_reductions(13);
+        b.runtime_metrics.add_reductions(5);
+
+        assert_eq!(
+            stats_pair(&stats_on(Arc::clone(&a), "reductions", 0)),
+            (13, 13)
+        );
+        assert_eq!(
+            stats_pair(&stats_on(Arc::clone(&b), "reductions", 0)),
+            (5, 5)
+        );
+        a.runtime_metrics.add_reductions(8);
+        assert_eq!(
+            stats_pair(&stats_on(Arc::clone(&a), "reductions", 0)),
+            (21, 8)
+        );
+        assert_eq!(
+            stats_pair(&stats_on(Arc::clone(&b), "reductions", 0)),
+            (5, 0)
+        );
+
+        // OTP keeps an independent exact-reductions baseline and adds the
+        // caller's current slot (`erts_get_exact_total_reductions`).
+        assert_eq!(
+            stats_pair(&stats_on(Arc::clone(&a), "exact_reductions", 4)),
+            (25, 25)
+        );
+        assert_eq!(
+            stats_pair(&stats_on(Arc::clone(&a), "reductions", 0)),
+            (21, 0)
+        );
+
+        drop(a);
+        let recreated = Arc::new(VmRegistries::new());
+        assert_eq!(
+            stats_pair(&stats_on(recreated, "reductions", 0)),
+            (0, 0),
+            "a new VM must not inherit the dropped VM's total or baseline"
+        );
     }
 
     // MS-1: statistics(run_queues) -- MISSING key; OTP returns a tuple.

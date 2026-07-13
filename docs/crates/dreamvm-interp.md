@@ -302,6 +302,13 @@ pins this contract.
   direct-dispatch BIF cost only its `CallExt` opcode's 1 reduction. The ETS
   fallback arm charges the `select`/`match` scan family proportional to the
   table's object count (`EtsRegistry::item_count_of`, B5).
+- **Exact reduction observation.** Runtime-BIF dispatch carries the calling
+  interpreter/JIT slot's live `SLOT_BUDGET - fcalls` spend as part of a typed
+  caller snapshot. `statistics(exact_reductions)` adds that value to the VM's
+  schedule-out total; ordinary `statistics(reductions)` intentionally reads
+  only completed accounting boundaries, matching OTP's approximate/exact
+  distinction. Both external-fun and ordinary CallExt intercept paths carry
+  the same snapshot.
 
 ## v0.6 stacktrace materialisation + `get_stacktrace/0`
 

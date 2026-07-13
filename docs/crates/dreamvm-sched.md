@@ -336,9 +336,10 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   OTP-truth -- unconditionally `true` even at `+S 1` (`erl_bif_info.c:3249`,
   `BIF_RET(am_true)`, SMP mandatory since OTP 21), replacing R5's
   count-derived value; `multi_scheduling` already returned `enabled`
-  unconditionally (`erl_bif_info.c:2790`). `statistics(reductions)` stays the
-  existing N-independent time-proxy (interp core; the true cross-table sum is a
-  follow-on needing interp access to all N tables). **Cross-thread delivery
+  unconditionally (`erl_bif_info.c:2790`). `statistics(reductions)` sums the
+  existing slot/GC reduction charges through the siblings' shared typed VM
+  metrics owner. `exact_reductions` additionally sees its caller's in-flight
+  slot; a stop-the-world sibling in-flight gather remains deferred. **Cross-thread delivery
   proven:** `tests/multi_scheduler_stress.rs` (4 schedulers, 4 OS threads, 24
   receivers, 3600 cross-thread messages) asserts no-loss / no-dup / per-sender
   FIFO / no-deadlock across real threads; the transport is also loom-proven
@@ -1591,6 +1592,19 @@ reduction-accounting cluster (see the K3 deferral below).
   proportional to table size for the `select`/`match` family (B5; the scan does
   O(n) work ignoring `Limit`). See the design doc for the model and the JIT
   `fcalls`-decrement deferral.
+
+- **VM reduction statistics.** The schedule-out `spent` value is now folded
+  into both `Process::reductions` and the VM's `RuntimeMetrics`; JIT regions
+  participate because they decrement the same `fcalls`. Boundary GC and
+  hibernate costs are likewise mirrored from their existing per-process
+  charges. Scheduler-driven Rust hosts are deliberately NOT added: the current
+  `DriveLedger` calls one dispatched mailbox message a "reduction", but that is
+  diagnostic attribution only and does not drive preemption; a handler may do
+  arbitrary work per message. Counting it in `statistics(reductions)` would be
+  invented precision. Blocking/async completion work and resource-cap scans
+  have the same rule: only their existing BIF/scan charge is counted; off-thread
+  wall work is not. A native-host fairness budget is the prerequisite for
+  including that path.
 
 - **Signal wakeup path** (E2, v0.3). `Scheduler::run_one` now drains
   `proc_ctx.signal_wakeups` after the message-wakeup drain. Any Waiting
