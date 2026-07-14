@@ -23,6 +23,7 @@ From this directory:
 ```console
 dreamvm build \
   --manifest dream.build.toml \
+  --locked \
   --output build/bin/erlang-interop
 ./build/bin/erlang-interop erl -noshell -eval \
   'io:format("~p~n", [erlang_interop:run()]), halt(0).'

@@ -1086,6 +1086,11 @@ pub struct BuildArgs {
     /// linker must already be installed for the active Rust toolchain.
     #[arg(long = "target", value_name = "TRIPLE", value_parser = parse_target_triple)]
     target: Option<String>,
+    /// Require an existing dream.build.lock and refuse Cargo dependency
+    /// changes. BEAM producers already require their native lockfiles to stay
+    /// unchanged.
+    #[arg(long)]
+    locked: bool,
 }
 
 fn parse_target_triple(value: &str) -> Result<String, String> {
@@ -1144,35 +1149,41 @@ pub fn run(args: BuildArgs) -> ExitCode {
         return ExitCode::from(EXIT_USAGE);
     }
 
-    match generate_and_build(
-        &manifest,
-        &manifest_bytes,
-        args.eject.as_deref(),
-        args.scratch_dir.as_deref(),
-        &args.manifest,
-        args.output.as_deref(),
-        args.target.as_deref(),
-    ) {
+    let options = BuildOptions {
+        eject: args.eject.as_deref(),
+        scratch_dir: args.scratch_dir.as_deref(),
+        output: args.output.as_deref(),
+        target: args.target.as_deref(),
+        locked: args.locked,
+    };
+    match generate_and_build(&manifest, &manifest_bytes, &args.manifest, options) {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
         Err(code) => ExitCode::from(code),
     }
 }
 
+/// Output and dependency policy for one build invocation.
+#[derive(Debug, Clone, Copy)]
+struct BuildOptions<'a> {
+    eject: Option<&'a Path>,
+    scratch_dir: Option<&'a Path>,
+    output: Option<&'a Path>,
+    target: Option<&'a str>,
+    locked: bool,
+}
+
 /// Emit the crate, resolve the lockfile, re-emit `main.rs` with the hashes, run
-/// the release build, and commit the lockfile beside the manifest.
+/// the release build, and commit or verify the lockfile beside the manifest.
 ///
 /// The cargo shell-outs are the non-thin-generator's only privilege: it never
 /// links cargo, it drives it. Returns the exit code to surface on failure.
 fn generate_and_build(
     manifest: &BuildManifest,
     manifest_bytes: &[u8],
-    eject: Option<&Path>,
-    scratch_dir: Option<&Path>,
     manifest_path: &Path,
-    output: Option<&Path>,
-    target: Option<&str>,
+    options: BuildOptions<'_>,
 ) -> Result<(), u8> {
-    let target = resolve_rust_target(target)?;
+    let target = resolve_rust_target(options.target)?;
     let manifest_dir = manifest_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1187,7 +1198,22 @@ fn generate_and_build(
             })?
             .join(manifest_dir)
     };
-    let crate_dir = match resolve_crate_dir(eject, scratch_dir) {
+    let committed_lock = manifest_path.with_file_name("dream.build.lock");
+    let locked_seed = if options.locked {
+        match std::fs::read(&committed_lock) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                eprintln!(
+                    "dreamvm build: --locked requires a readable {}: {error}. Run `dreamvm build` once to create it, review and commit it, then retry with --locked",
+                    committed_lock.display()
+                );
+                return Err(EXIT_BUILD_FAILED);
+            }
+        }
+    } else {
+        None
+    };
+    let crate_dir = match resolve_crate_dir(options.eject, options.scratch_dir) {
         Ok(directory) => directory,
         Err(error) => {
             eprintln!("dreamvm build: {error}");
@@ -1272,16 +1298,18 @@ fn generate_and_build(
         write_file(&main_rs, placeholder.as_bytes())?;
     }
 
-    let committed_lock = manifest_path.with_file_name("dream.build.lock");
     let bundled_lock = crate_dir.path().join(".dreamvm/source/dreamvm/Cargo.lock");
-    if let Ok(seed_lock) = std::fs::read(&committed_lock).or_else(|_| std::fs::read(&bundled_lock))
+    if let Some(seed_lock) = locked_seed.as_deref() {
+        write_file(&crate_dir.path().join("Cargo.lock"), seed_lock)?;
+    } else if let Ok(seed_lock) =
+        std::fs::read(&committed_lock).or_else(|_| std::fs::read(&bundled_lock))
     {
         write_file(&crate_dir.path().join("Cargo.lock"), &seed_lock)?;
     }
     // `cargo fetch` resolves and writes the lock while preserving compatible
     // versions from the seed. `cargo generate-lockfile` would discard the seed
     // and silently upgrade the distribution's pinned dependency graph.
-    let fetch_args = ["fetch", "--target", target.as_str()];
+    let fetch_args = cargo_fetch_args(&target, options.locked);
     run_cargo(crate_dir.path(), &fetch_args)?;
 
     // Commit the resolved lockfile beside the manifest and hash it.
@@ -1293,7 +1321,17 @@ fn generate_and_build(
             return Err(EXIT_BUILD_FAILED);
         }
     };
-    write_file(&committed_lock, &lockfile_bytes)?;
+    if let Some(expected) = locked_seed.as_deref() {
+        if lockfile_bytes != expected {
+            eprintln!(
+                "dreamvm build: Cargo changed {} despite --locked",
+                committed_lock.display()
+            );
+            return Err(EXIT_BUILD_FAILED);
+        }
+    } else {
+        write_file(&committed_lock, &lockfile_bytes)?;
+    }
     let lockfile_sha = sha256_hex(&lockfile_bytes);
 
     // Phase 2: re-emit main.rs with both hashes now known, then build.
@@ -1310,8 +1348,9 @@ fn generate_and_build(
 
     // Pin the generated crate's target directory so a caller-level
     // CARGO_TARGET_DIR cannot move the artifact away from the path below.
-    let built_binary = run_cargo_build(crate_dir.path(), &target)?;
-    let output = output
+    let built_binary = run_cargo_build(crate_dir.path(), &target, options.locked)?;
+    let output = options
+        .output
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_output_path(manifest_path, &built_binary));
     publish_artifact(&built_binary, &output)?;
@@ -1322,8 +1361,13 @@ fn generate_and_build(
     let native_srcs = locate_native_sources(crate_dir.path(), &effective_manifest);
     crate::lint_cmd::build_warn_scan(&native_srcs);
 
+    let lock_action = if options.locked {
+        "verified"
+    } else {
+        "committed"
+    };
     eprintln!(
-        "dreamvm build: ok -- {} native crate(s), binary written to {}, lockfile committed to {}",
+        "dreamvm build: ok -- {} native crate(s), binary written to {}, lockfile {lock_action} at {}",
         manifest.native.crates.len(),
         output.display(),
         committed_lock.display()
@@ -2146,21 +2190,37 @@ fn run_cargo(dir: &Path, args: &[&str]) -> Result<(), u8> {
 /// Reading the `compiler-artifact` message avoids guessing platform suffixes
 /// such as `.exe` or `.wasm`, and remains correct for targets whose output
 /// layout differs from the host.
-fn run_cargo_build(dir: &Path, target: &str) -> Result<PathBuf, u8> {
-    use std::io::BufRead as _;
-    use std::process::Stdio;
+fn cargo_fetch_args(target: &str, locked: bool) -> Vec<&str> {
+    let mut args = vec!["fetch"];
+    if locked {
+        args.push("--locked");
+    }
+    args.extend(["--target", target]);
+    args
+}
 
-    let args = [
-        "build",
-        "--release",
+fn cargo_build_args(target: &str, locked: bool) -> Vec<&str> {
+    let mut args = vec!["build", "--release"];
+    if locked {
+        args.push("--locked");
+    }
+    args.extend([
         "--target-dir",
         "target",
         "--target",
         target,
         "--message-format=json-render-diagnostics",
-    ];
+    ]);
+    args
+}
+
+fn run_cargo_build(dir: &Path, target: &str, locked: bool) -> Result<PathBuf, u8> {
+    use std::io::BufRead as _;
+    use std::process::Stdio;
+
+    let args = cargo_build_args(target, locked);
     let mut child = std::process::Command::new("cargo")
-        .args(args)
+        .args(&args)
         .current_dir(dir)
         .stdout(Stdio::piped())
         .spawn()
@@ -2447,6 +2507,27 @@ mod tests {
     }
 
     #[test]
+    fn locked_builds_enforce_the_generated_cargo_lock() {
+        assert_eq!(
+            cargo_fetch_args("x86_64-unknown-linux-gnu", true),
+            ["fetch", "--locked", "--target", "x86_64-unknown-linux-gnu"]
+        );
+        assert_eq!(
+            cargo_build_args("x86_64-unknown-linux-gnu", true),
+            [
+                "build",
+                "--release",
+                "--locked",
+                "--target-dir",
+                "target",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--message-format=json-render-diagnostics",
+            ]
+        );
+    }
+
+    #[test]
     fn cargo_reports_the_completed_target_executable() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
@@ -2458,7 +2539,7 @@ mod tests {
         std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
 
         let target = resolve_rust_target(None).expect("Cargo reports its host target");
-        let executable = run_cargo_build(dir.path(), &target).expect("tiny binary builds");
+        let executable = run_cargo_build(dir.path(), &target, false).expect("tiny binary builds");
 
         assert!(executable.is_file(), "{}", executable.display());
         assert_eq!(

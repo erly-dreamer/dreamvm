@@ -201,7 +201,7 @@ prune-worktrees-dry: _guard-cargo-target
 # and takes substantially longer than the normal edit loop.
 _acceptance-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/tokenboard.dream.build.toml --output "$target_dir/release/dreamvm-tokenboard"
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/tokenboard.dream.build.toml --locked --output "$target_dir/release/dreamvm-tokenboard"
     # Recompile the acceptance app's prod ebin so the harness never boots a
     # stale `.beam` (deps are the one-time `acceptance-fixtures` prereq; this
     # `mix compile` is fast when up-to-date and needs no network). Without it,

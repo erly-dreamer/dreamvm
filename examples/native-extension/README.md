@@ -31,6 +31,7 @@ From this directory:
 ```console
 dreamvm build \
   --manifest dream.build.toml \
+  --locked \
   --output build/bin/native-extension
 ./build/bin/native-extension erl -noshell -eval '
   {ok, _} = application:ensure_all_started(native_extension_demo),

@@ -954,6 +954,7 @@ fn beam_project_tool_selection_and_runtime_boundary_are_documented() {
     assert!(help.contains("`[[beam_projects]] kind = \"gleam\"`"));
     assert!(help.contains("gleam export erlang-shipment"));
     assert!(help.contains("--scratch-dir <DIR>"));
+    assert!(help.contains("--locked"));
     assert!(help.contains("DREAM_BUILD_SCRATCH_DIR"));
     assert!(help_words.contains("Omitted rebar3 and Gleam tools use the versions pinned by DREAM"));
     assert!(help_words.contains("reuse it without the host installation"));
@@ -966,6 +967,21 @@ fn beam_project_tool_selection_and_runtime_boundary_are_documented() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("unrecognized subcommand 'gleam'"));
+}
+
+#[test]
+fn locked_build_requires_a_committed_generated_lock() {
+    let project = tempfile::tempdir().expect("temporary project");
+    let manifest = project.path().join("dream.build.toml");
+    std::fs::write(&manifest, "[runtime]\nprofile = \"minimal\"\n").expect("write build manifest");
+
+    dreamvm_cli()
+        .args(["build", "--locked", "--manifest"])
+        .arg(&manifest)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("--locked requires a readable"))
+        .stderr(predicate::str::contains("Run `dreamvm build` once"));
 }
 
 #[cfg(unix)]

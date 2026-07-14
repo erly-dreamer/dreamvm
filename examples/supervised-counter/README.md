@@ -26,6 +26,7 @@ From this directory, assemble the application-specific VM and run the Mix test:
 ```console
 dreamvm build \
   --manifest dream.build.toml \
+  --locked \
   --eject build/assembled \
   --output build/bin/dreamvm
 mise exec -- mix test --no-start

@@ -96,6 +96,20 @@ where the target requires that suffix. The build also writes `dream.build.lock`
 there. Commit that lockfile; it is the generated Cargo lock used to resolve
 later builds.
 
+Use `--locked` in CI and release builds:
+
+```console
+dreamvm build \
+  --manifest dream.build.toml \
+  --locked \
+  --output build/bin/my_app
+```
+
+This requires an existing `dream.build.lock` and fails if Cargo would change
+the resolved Rust dependency graph. Run an unlocked build when you intend to
+refresh dependencies, then review and commit the new lockfile. `--locked`
+does not disable the network or isolate language package caches.
+
 To build for another Rust target, pass its target triple:
 
 ```console
@@ -476,7 +490,8 @@ instead.
 - DREAM's crates and release binaries are not published yet, so assembly starts
   from a source-built distribution executable carrying the compilation bundle.
 - DREAM has no remote toolchain downloader, isolated package-object cache, or
-  locked offline mode. Pinned rebar3 and Gleam executables can be reused from
+  complete offline mode. `--locked` holds the generated Cargo graph steady,
+  and pinned rebar3 and Gleam executables can be reused from
   the local content-addressed cache, but Cargo, Mix/Hex homes, producer package
   objects, explicit tool overrides, other external tools, and network policy
   still come from the build host. Distribution builds also rely on

@@ -37,10 +37,10 @@ removed. External producers use the DREAM executable for standard Erlang and
 Elixir subprocesses. Mix build and dependency trees are isolated per producer,
 but package-manager homes, downloaded package objects, other external tools,
 and network policy still come from the build host. DREAM does not download
-toolchains remotely, replay those broader inputs, or offer a locked offline
-mode. It can select an explicit Rust target, but `dream.build.lock` still
-records only the generated Cargo graph; each BEAM producer keeps its own native
-lock.
+toolchains remotely or replay those broader inputs without network access.
+`dreamvm build --locked` refuses changes to the generated Cargo graph, but it
+is not an offline producer sandbox. `dream.build.lock` still records only that
+Cargo graph; each BEAM producer keeps its own native lock.
 
 The carried runtime archives solve reconstruction of an ordinary assembled
 application. Creating a distribution with a different OTP or Elixir version

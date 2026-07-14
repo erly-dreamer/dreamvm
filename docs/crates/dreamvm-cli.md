@@ -297,6 +297,13 @@ their metadata, changed generated files are updated, and stale bundled source
 or application files are removed. This is what lets Cargo reuse an ejected
 workspace's release artifacts across assembly runs.
 
+An unlocked build creates or refreshes `dream.build.lock`, the generated
+Cargo dependency lock beside the manifest. `--locked` requires that file and
+passes Cargo's lock enforcement through dependency resolution and the release
+build. Use it for CI and release assembly after reviewing an unlocked lockfile
+update. It does not claim that BEAM package caches or producer commands are
+offline.
+
 The chosen Rust target and any explicitly selected producer-tool overrides are
 build-host requirements. Omitted Mix tools route through the current DREAM
 executable. Omitted rebar3 and Gleam tools use the versions pinned in
@@ -361,6 +368,8 @@ and helper descendants are stopped with it.
 - Mix producer application graphs come only from DREAM-owned build and
   dependency paths. The pinned rebar3 and Gleam executable cache does not
   capture package-manager homes, external programs, or network inputs.
+- Locked assembly never creates or updates `dream.build.lock`; Cargo must
+  accept the committed dependency graph unchanged.
 - Generated native binaries require unwinding. Assembly rejects
   `panic = "abort"` because synchronous native panic isolation depends on
   `catch_unwind`.
