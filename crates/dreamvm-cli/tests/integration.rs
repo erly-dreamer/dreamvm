@@ -957,7 +957,12 @@ fn beam_project_tool_selection_and_runtime_boundary_are_documented() {
     assert!(help.contains("--locked"));
     assert!(help.contains("DREAM_BUILD_SCRATCH_DIR"));
     assert!(help_words.contains("Omitted rebar3 and Gleam tools use the versions pinned by DREAM"));
-    assert!(help_words.contains("reuse it without the host installation"));
+    assert!(
+        help_words
+            .contains("imports a matching host executable or downloads a checked official release")
+    );
+    assert!(help_words.contains("persistent content-addressed cache"));
+    assert!(help_words.contains("Later builds reuse the verified object"));
     assert!(help_words.contains("An explicit `tool` remains a build-host override"));
     assert!(help_words.contains("resulting executable contains the produced OTP applications"));
     assert!(help_words.contains("not the producer tools"));
@@ -1456,7 +1461,12 @@ fn compatibility_launchers_match_the_pinned_tools() {
         dream_build_words
             .contains("Omitted rebar3 and Gleam tools use the versions pinned by DREAM")
     );
-    assert!(dream_build_words.contains("reuse it without the host installation"));
+    assert!(
+        dream_build_words
+            .contains("imports a matching host executable or downloads a checked official release")
+    );
+    assert!(dream_build_words.contains("persistent content-addressed cache"));
+    assert!(dream_build_words.contains("Later builds reuse the verified object"));
     assert!(dream_build_words.contains("An explicit `tool` remains a build-host override"));
     assert!(
         dream_build_words.contains("resulting executable contains the produced OTP applications")
