@@ -1,17 +1,9 @@
-//! Typed blocking wrapper over OTP's call-count profiling API.
+//! Blocking client for OTP's call-count profiler (`cprof`).
 //!
-//! A tool builder calls [`CprofClient::sample`] to run a controlled
-//! measurement window -- start breakpoints, sleep remotely, analyse,
-//! stop -- and get back a [`CprofAnalysis`] value; or uses the
-//! fine-grained [`CprofClient::start`] / [`CprofClient::analyse`] /
-//! [`CprofClient::stop`] / [`CprofClient::restart`] controls for longer
-//! profiling passes.
-//!
-//! See `docs/crates/erly-cprof-blocking.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connects to a BEAM node over the Erlang distribution protocol and
+//! drives `cprof:start/*`, `cprof:analyse/*`, `cprof:stop/0`, and
+//! `cprof:restart/0` with typed results. Owns the dist connection; each
+//! method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!
@@ -31,26 +23,77 @@
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
 //! let mut client = CprofClient::connect(
-//!     &local, &peer, "cookie", &ConnectOptions::default()
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).unwrap();
 //!
-//! // Sample: start, sleep 200ms on remote, analyse, stop.
+//! // One-shot measurement window: start, sleep on the remote, analyse, stop.
 //! let analysis = client.sample(
 //!     &CprofScope::All,
 //!     Duration::from_millis(200),
 //! ).unwrap();
-//! println!("total calls: {}", analysis.total_call_count());
+//! eprintln!("total calls: {}", analysis.total_call_count());
 //!
-//! // Fine-grained: start, let user do work, analyse, stop.
-//! let my_mod = Atom::from_utf8(b"my_module").unwrap();
+//! // Or drive the steps individually for longer profiling passes.
+//! let my_mod = Atom::known("my_module");
 //! client.start(&CprofScope::Module(my_mod.clone())).unwrap();
-//! // ... trigger work on remote ...
-//! let analysis2 = client.analyse_module(&my_mod, 1).unwrap();
+//! // ... trigger work on the remote ...
+//! let next = client.analyse_module(&my_mod, 1).unwrap();
 //! client.stop().unwrap();
-//! println!("total calls: {}", analysis2.total_call_count());
+//! eprintln!("total calls: {}", next.total_call_count());
 //!
 //! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! `cprof` is Erlang/OTP's call-count profiler. While counters are
+//! active it bumps a per-function counter on every call, with near-zero
+//! runtime overhead and no timing or call-graph data. This crate is the
+//! blocking sibling in the cprof family: the sans-io codec
+//! ([`erly_cprof`]) owns the wire shapes and the analyse-reply parser;
+//! this crate owns the connection lifecycle and the request/reply
+//! round-trip.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, cprof, start, [])` from an Erlang shell, then
+//! `timer:sleep/1`, then `cprof:analyse/0`, except the reply is typed
+//! ([`CprofAnalysis`] rather than a raw Erlang term).
+//!
+//! For async profiling use `erly-cprof-tokio`. For full protocol
+//! control (custom transport, pooling) drive the [`erly_cprof`] codec
+//! directly with your own adapter.
+//!
+//! ## Main entry points
+//!
+//! - [`CprofClient`] - the client handle. Construct via
+//!   [`CprofClient::connect`] (standalone TCP) or
+//!   [`CprofClient::with_adapter`] (pre-existing transport).
+//! - [`CprofClient::sample`] - ergonomic one-shot measurement window
+//!   (start, sleep on the remote, analyse, stop).
+//! - [`CprofClient::start`] / [`CprofClient::analyse`] /
+//!   [`CprofClient::analyse_module`] / [`CprofClient::stop`] /
+//!   [`CprofClient::restart`] - fine-grained controls for multi-step
+//!   passes.
+//! - [`CprofScope`] - the argument vocabulary for `cprof:start/*`.
+//! - `close` / `set_rpc_timeout` / `rpc_timeout` - connection and
+//!   timeout control.
+//!
+//! The codec types ([`CprofAnalysis`], [`CprofModule`], [`CprofError`])
+//! are re-exported so you do not need a separate `erly-cprof`
+//! dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-cprof` - the sans-io codec. Use directly if you drive your
+//!   own transport or parse recorded `cprof:analyse` output offline.
+//! - `erly-cprof-tokio` - async tokio sibling with the same API shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`CprofClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! multiple callers need access.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -4,16 +4,16 @@
 //! `erly_rpc::Rpc::call`. Args follow the OTP wire convention:
 //! a proper Erlang list of the positional arguments.
 //!
-//! References (`~/github/erlang/otp/lib/tools/src/cprof.erl`):
+//! Reference: `lib/tools/src/cprof.erl`.
 //! - `start/0`    (line 72): no args; enables all modules + on_load.
-//! - `start/1`    (line 90): one arg -- `module()` atom.
-//! - `start/2`    (line 102): two args -- `Mod :: module()`, `Func :: atom()`.
-//! - `start/3`    (line 119): three args -- `Mod`, `Func`, `Arity`.
+//! - `start/1`    (line 90): one arg, `module()` atom.
+//! - `start/2`    (line 102): two args, `Mod :: module()`, `Func :: atom()`.
+//! - `start/3`    (line 119): three args, `Mod`, `Func`, `Arity`.
 //! - `stop/0`     (line 133): no args.
 //! - `restart/0`  (line 187): no args; zero-resets running counters.
 //! - `analyse/0`  (line 310): no args; delegates to `analyse(1)`.
-//! - `analyse/1`  (line 333): one arg -- integer `Limit`.
-//! - `analyse/2`  (line 373): two args -- `Mod :: module()`, `Limit`.
+//! - `analyse/1`  (line 333): one arg, integer `Limit`.
+//! - `analyse/2`  (line 373): two args, `Mod :: module()`, `Limit`.
 //!
 //! The `CprofScope` argument to the start* encoders maps Rust variants to
 //! OTP arities: `All` -> `start/0`; `OnLoad` -> `start/1` (`{on_load}`);

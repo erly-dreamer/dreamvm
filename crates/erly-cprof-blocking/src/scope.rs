@@ -1,4 +1,4 @@
-//! `CprofScope` -- the argument vocabulary for `cprof:start/*` calls.
+//! `CprofScope`, the argument vocabulary for `cprof:start/*` calls.
 
 use erly_symbols::Atom;
 
@@ -19,16 +19,15 @@ use erly_symbols::Atom;
 /// `OnLoad` instruments only modules loaded after the call, without
 /// touching currently-loaded modules.
 ///
-/// References (`~/github/erlang/otp/lib/tools/src/cprof.erl`):
-/// - `start/0` line 70; `start/1` line 84; `start/2` line 107;
-///   `start/3` line 122.
+/// Reference: `lib/tools/src/cprof.erl`, `start/0` line 70; `start/1`
+/// line 84; `start/2` line 107; `start/3` line 122.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CprofScope {
     /// Profile all loaded modules (and modules loaded in future).
     ///
-    /// Maps to `cprof:start/0`. This instruments all currently-loaded
-    /// modules AND future on-load modules. Use `OnLoad` to instrument
-    /// only modules loaded after this call.
+    /// Maps to `cprof:start/0`. Instruments all currently-loaded modules
+    /// and any modules loaded after this call. Use `OnLoad` to
+    /// instrument only future loads.
     All,
 
     /// Profile only modules loaded after this call (on-load hook).
@@ -37,7 +36,7 @@ pub enum CprofScope {
     /// Instruments only modules to be loaded in the future, without
     /// adding breakpoints to currently-loaded modules.
     ///
-    /// OTP: `cprof.erl:92-93` -- `start({FuncSpec}) -> tr(FuncSpec, true)`.
+    /// OTP: `cprof.erl:92-93`, `start({FuncSpec}) -> tr(FuncSpec, true)`.
     OnLoad,
 
     /// Profile all functions in a single module.

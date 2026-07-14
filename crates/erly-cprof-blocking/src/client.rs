@@ -62,14 +62,14 @@ impl CprofClient<DistConnection> {
 impl<A: Adapter> CprofClient<A> {
     /// Build a `CprofClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`CprofClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock::MockAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`CprofClient::connect`] when the consumer already
+    /// holds an authenticated `(adapter, rpc, peer_info)` triple:
+    /// chain several client constructors on a single connection
+    /// without re-running EPMD lookup + dist handshake. Also the entry
+    /// point tests use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
@@ -198,10 +198,10 @@ impl<A: Adapter> CprofClient<A> {
     /// Run a controlled measurement window and return call-count data.
     ///
     /// This is the ergonomic entry point for the common profiling pattern:
-    /// 1. `cprof:start(scope)` -- enable breakpoints.
-    /// 2. `timer:sleep(duration_ms)` -- let the remote accumulate counts.
-    /// 3. `cprof:analyse/0` -- collect the data.
-    /// 4. `cprof:stop/0` -- remove breakpoints.
+    /// 1. `cprof:start(scope)`: enable breakpoints.
+    /// 2. `timer:sleep(duration_ms)`: let the remote accumulate counts.
+    /// 3. `cprof:analyse/0`: collect the data.
+    /// 4. `cprof:stop/0`: remove breakpoints.
     ///
     /// The remote BEAM blocks for `duration` during the sleep step; the
     /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
