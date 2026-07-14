@@ -171,6 +171,24 @@ use the usual Erlang spelling, including:
   -run MOD FUN [ARGS...]       Call an exported Erlang function during boot
   -noshell, -noinput           Disable the interactive shell or standard input
 
+Common runtime controls:
+  +S COUNT                     Set the BEAM scheduler count
+  +A THREADS                   Set DREAM's host async worker count
+  +P LIMIT                     Set the process-table limit
+  +Q LIMIT                     Set the port-table limit
+  +t LIMIT                     Set the atom-table limit
+  +e LIMIT                     Set the ETS-table limit
+  +zdbbl KILOBYTES             Set the distribution buffer busy limit
+  +C MODE                      Select no, single, or multi time warp
+  +pc latin1|unicode           Select the printable-character range
+  +fnl | +fnu[wie] | +fna[wie]
+                               Select filename encoding and error handling
+  +W w|i|e                     Map legacy warning reports
+
+These controls use the OTP spellings but configure DREAM's runtime. The daemon
+command's help covers persistent configuration, releases, logging, and service
+lifecycle.
+
 Recognized OTP launcher modes that DREAM does not provide yet fail with status
 2 instead of being ignored. These include -env, -configfd, -emu_type,
 -emu_flavor, -epmd, -start_epmd, -make, -compile, -man, and -master.

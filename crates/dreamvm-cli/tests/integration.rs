@@ -1035,6 +1035,63 @@ fn namespaced_compatibility_help_uses_dream_invocations_and_standard_streams() {
 }
 
 #[test]
+fn copied_application_help_uses_its_own_command_name() {
+    let directory = tempfile::tempdir().expect("create copied application directory");
+    let application = directory
+        .path()
+        .join(format!("guide{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(assert_cmd::cargo::cargo_bin("dreamvm"), &application)
+        .expect("copy DREAM application executable");
+
+    for tool in [
+        "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "elixir", "elixirc", "iex", "mix",
+    ] {
+        let output = std::process::Command::new(&application)
+            .args([tool, "--help"])
+            .output()
+            .unwrap_or_else(|error| panic!("run copied application {tool} help: {error}"));
+        assert!(output.status.success(), "copied application {tool} help");
+        assert!(output.stderr.is_empty(), "copied application {tool} stderr");
+        let help = String::from_utf8(output.stdout).expect("compatibility help is UTF-8");
+        assert!(
+            help.starts_with(&format!("Usage: guide {tool}")),
+            "copied application {tool} help used the wrong invocation:\n{help}"
+        );
+        assert!(
+            !help.contains("Usage: dreamvm"),
+            "copied application {tool} help leaked the stock executable name:\n{help}"
+        );
+        if tool == "mix" {
+            assert!(
+                !help.contains("dreamvm mix"),
+                "copied application Mix examples leaked the stock executable name:\n{help}"
+            );
+        }
+    }
+}
+
+#[test]
+fn namespaced_erl_help_covers_common_runtime_controls() {
+    let output = dreamvm_cli()
+        .args(["erl", "--help"])
+        .output()
+        .expect("run namespaced Erlang help");
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let help = String::from_utf8(output.stdout).expect("Erlang help is UTF-8");
+
+    for option in [
+        "+S", "+A", "+P", "+Q", "+t", "+e", "+zdbbl", "+C", "+pc", "+fnl", "+fnu", "+fna", "+W",
+    ] {
+        assert!(
+            help.contains(option),
+            "missing Erlang runtime control {option}"
+        );
+    }
+    assert!(help.contains("configure DREAM's runtime"));
+}
+
+#[test]
 fn empty_namespaced_elixir_compilers_keep_the_launcher_failure_contract() {
     for tool in ["elixir", "elixirc"] {
         dreamvm_cli()
