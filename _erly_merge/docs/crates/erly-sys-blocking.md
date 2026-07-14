@@ -1,6 +1,6 @@
 # erly-sys-blocking
 
-Status: ready (v0.1, ADR 0017 pair, widened with destructive verbs)
+Status: ready
 Release: v0.1
 Layer: 5 (depends on `erly-sys`, `erly-symbols`, `erly-etf`,
 `erly-rpc`, `erly-erldist`, `erly-erldist-blocking`)

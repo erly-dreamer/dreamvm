@@ -1,6 +1,6 @@
 # erly-erldist
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
   - Wave 1 atom-cache: shipped (encode + decode + 3 oracle scenarios)
   - Wave 1 SPAWN family + typed handshake errors: shipped

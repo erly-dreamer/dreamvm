@@ -1,6 +1,6 @@
 # erly-anchor-tokio
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 7 (depends on `erly-anchor` (6), `erly-rpc-tokio` (5),
 `erly-erldist-tokio` (5), `erly-rpc` (4), `erly-erldist` (4),

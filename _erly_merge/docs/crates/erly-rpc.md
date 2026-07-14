@@ -1,6 +1,6 @@
 # erly-rpc
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 4 (same-layer DAG above `erly-erldist` per ADR 0009;
 depends on `erly-symbols`, `erly-etf`, `erly-erldist`)

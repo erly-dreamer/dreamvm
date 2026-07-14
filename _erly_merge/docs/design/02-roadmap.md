@@ -552,9 +552,9 @@ when the crate actually lands. Scope docs at
 | `erly-global` + `-blocking`       | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-net-kernel` + `-blocking` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-net-kernel-tokio`         | 5    | 4     | ready (v0.1) |
-| `erly-supervisor` + `-blocking`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
+| `erly-supervisor` + `-blocking`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-persistent-term` + `-blocking` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair) |
-| `erly-sys` + `-blocking`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
+| `erly-sys` + `-blocking`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-port-info` + `-blocking`    | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-code` + `-blocking`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `erly-code-tokio`                 | 5    | 4     | ready (v0.1) |

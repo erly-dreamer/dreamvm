@@ -1,6 +1,6 @@
 # erly-erldist-tls-tokio
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 5
 Peer-OTP: tracks `erly-erldist`'s pinned range

@@ -1,6 +1,6 @@
 # erly-cluster-blocking
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 7 (depends on `erly-cluster`, `erly-erldist-blocking`,
 `erly-erldist`, `erly-rpc`, `erly-etf`, `erly-symbols`, plus the

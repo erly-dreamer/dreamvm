@@ -1,6 +1,6 @@
 # erly-dist-pool-types
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 4 (sans-io, same as capability codecs)
 Peer-OTP: not applicable

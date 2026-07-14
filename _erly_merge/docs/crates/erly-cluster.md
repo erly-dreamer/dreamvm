@@ -754,14 +754,6 @@ decoded terms.
   exists to delegate to per ADR 0017; today's `erly-dets`
   scope is file-format only, not RPC.
 
-### Must build before ready
-
-(None outstanding.) The full OTP key-set coverage (delegated to the
-`ready` `erly-process-info` / `erly-system-info` codec crates) and the
-ETS fixation verbs (`ets::fixed` / `ets::fixation`, validated against a
-real fixed table in `tests/realotp.rs`) both shipped; the detailed
-record of what the ready bar required lives in git history.
-
 ### Deferred (with engineering reason)
 
 - **`ets:info(_, binary)`.** OTP documents the value as

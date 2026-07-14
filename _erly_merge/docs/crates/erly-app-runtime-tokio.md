@@ -1,6 +1,6 @@
 # erly-app-runtime-tokio
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 5 (depends on `erly-app-runtime`, `erly-symbols`, `erly-etf`,
 `erly-rpc`, `erly-rpc-tokio`, `erly-erldist`, `erly-erldist-tokio`)

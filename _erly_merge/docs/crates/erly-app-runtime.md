@@ -1,6 +1,6 @@
 # erly-app-runtime
 
-Status: ready (post-ADR-0017 split; sans-io codec)
+Status: ready
 Release: v0.1
 Layer: 4 (direct deps: `erly-symbols`, `erly-etf`, `erly-rpc`;
 `erly-erldist` is pulled transitively via `erly-rpc` and is not

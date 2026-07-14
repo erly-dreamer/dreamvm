@@ -1,6 +1,6 @@
 # erly-rpc-tokio
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 5
 Peer-OTP: not directly applicable (driver tier)

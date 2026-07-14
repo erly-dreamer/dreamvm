@@ -1,6 +1,6 @@
 # erly-cprof-tokio
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 5 (depends on `erly-symbols`, `erly-etf`,
 `erly-cprof`, `erly-cprof-blocking`, `erly-rpc`,

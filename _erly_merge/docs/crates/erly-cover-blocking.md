@@ -1,6 +1,7 @@
 # erly-cover-blocking
 
-Status: ready (v0.1)
+Status: ready
+Release: v0.1
 Layer: 7 (application-tier; depends on `erly-symbols`,
 `erly-erldist`, `erly-erldist-blocking`, `erly-rpc`,
 `erly-cover`, `erly-cluster`, `erly-cluster-fanout`,

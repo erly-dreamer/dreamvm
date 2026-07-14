@@ -1,6 +1,6 @@
 # erly-anchor
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 6 (depends on `erly-symbols`, `erly-erldist`,
 `erly-erldist-blocking`, `erly-rpc`)

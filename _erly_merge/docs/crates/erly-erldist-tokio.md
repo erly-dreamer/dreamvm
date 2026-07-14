@@ -1,6 +1,6 @@
 # erly-erldist-tokio
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 5
 Peer-OTP: 26.0+ (the default supported peer range)

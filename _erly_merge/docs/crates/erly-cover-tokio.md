@@ -1,6 +1,7 @@
 # erly-cover-tokio
 
-Status: ready (v0.1)
+Status: ready
+Release: v0.1
 Layer: 7 (application-tier; depends on `erly-symbols`, `erly-etf`,
 `erly-erldist`, `erly-erldist-tokio`, `erly-rpc`, `erly-rpc-tokio`,
 `erly-cover-blocking`)

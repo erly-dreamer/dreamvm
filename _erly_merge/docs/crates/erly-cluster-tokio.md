@@ -1,6 +1,6 @@
 # `erly-cluster-tokio`
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 7 (depends on `erly-cluster`, `erly-erldist-tokio`,
 `erly-erldist`, `erly-rpc`, `erly-etf`, `erly-symbols`,

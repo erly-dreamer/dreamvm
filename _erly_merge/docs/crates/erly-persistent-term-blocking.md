@@ -1,6 +1,6 @@
 # erly-persistent-term-blocking
 
-Status: ready (ADR 0017 pair)
+Status: ready
 Release: v0.1
 Layer: 5 (depends on `erly-persistent-term`, `erly-symbols`, `erly-etf`,
 `erly-rpc`, `erly-erldist`, `erly-erldist-blocking`)

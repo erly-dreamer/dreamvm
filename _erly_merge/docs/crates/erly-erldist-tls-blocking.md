@@ -1,6 +1,6 @@
 # erly-erldist-tls-blocking
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 5 (see xtask layer map; depends on `erly-symbols`,
 `erly-erldist`, `erly-erldist-blocking`, `erly-epmd-blocking`,
@@ -757,35 +757,6 @@ crate does not pick these up.
   is a different crate if a consumer surfaces.
 - **Salsa, logging, DoS hardening.** Same stance as the
   plaintext sibling.
-
-### Must build before ready
-
-(None outstanding.)
-
-- **In-memory PEM loading.** Shipped. Four helpers mirror the
-  file-based helpers but accept `&[u8]` via `io::Cursor`:
-  `tls_config_server_auth_from_pem_bytes`,
-  `tls_config_mutual_auth_from_pem_bytes`,
-  `tls_server_config_server_auth_from_pem_bytes`,
-  `tls_server_config_mutual_auth_from_pem_bytes`. Uses
-  `rustls-pemfile 2` (the workspace-pinned version) to parse
-  from a `BufReader<Cursor<&[u8]>>`; same `ConfigError` type
-  with two new variants (`InvalidPemBytes`, `NoCertsInBytes`)
-  carrying a label string instead of a `PathBuf`.
-- **OCSP stapling support.** Shipped. `TlsServerConfig` gains
-  `ocsp_response: Option<Vec<u8>>`; when `Some`,
-  `build_server_config` calls rustls 0.23's
-  `ConfigBuilder::with_single_cert_with_ocsp` (sets
-  `CertifiedKey::ocsp = Some(ocsp)`). `TlsConfig` gains
-  `require_ocsp_staple: bool`; when `true`, the
-  `CatchUnwindServerVerifier::verify_server_cert` checks that
-  `ocsp_response` (rustls 0.23's `ServerCertVerifier` trait
-  parameter) is non-empty and returns
-  `rustls::Error::General` otherwise. There is no built-in
-  OCSP response validation in rustls 0.23's
-  `WebPkiServerVerifier` ("Unvalidated OCSP response" is
-  logged); enforcement at this level is the connector
-  rejecting an absent staple, not validating its content.
 
 ### Deferred (with engineering reason)
 

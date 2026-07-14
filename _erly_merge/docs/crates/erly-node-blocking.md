@@ -1,6 +1,6 @@
 # erly-node-blocking
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 7 (see xtask layer map)
 Dependencies: `erly-symbols`, `erly-etf`, `erly-erldist`,
@@ -407,6 +407,19 @@ pub struct NodeConfig {
     /// Default policy used by `subscribe`. Defaults to
     /// `Unbounded` (OTP-faithful).
     pub mailbox_overflow_default: MailboxOverflowPolicy,
+    /// Net tick time: inactivity period after which a peer is
+    /// considered dead. Default 60 s (OTP `net_ticktime`).
+    pub net_ticktime: Duration,
+    /// Optional TLS accept config. When `Some`, the node binds a
+    /// TLS listener and all inbound connections use TLS. OTP's
+    /// `proto_dist` is node-wide and homogeneous; mixing TLS and
+    /// plaintext peers is not supported.
+    pub tls: Option<erly_erldist_tls_blocking::TlsAcceptOptions>,
+    /// Optional TLS outbound connect config. When `Some`,
+    /// `Node::connect` / `Node::connect_at_addr` use TLS. Set
+    /// alongside `tls` for a TLS-distribution node (both sides use
+    /// the same transport).
+    pub tls_connect: Option<erly_erldist_tls_blocking::TlsConnectOptions>,
     /// Auto-refuse stale stashed `SPAWN_REQUEST`s after this
     /// duration. `None` (default): historic "hang the peer"
     /// behaviour; the requesting peer's timeout handles cleanup.
@@ -2032,43 +2045,6 @@ crate does not pick these up.
   a BEAM trace consumer; `erly-trace-blocking` is the home
   for trace-event consumption.
 
-### Must build before ready
-
-(None outstanding.) Both inbound and outbound TLS dist are supported when
-the corresponding `NodeConfig` field is set:
-
-- **Inbound TLS** via `NodeConfig.tls: Option<TlsAcceptOptions>`.
-  **Design as built:** the connection-type variation lives in an internal
-  `PeerConn` enum (`Plain(Box<DistConnection>)` /
-  `Tls(Box<TlsDistConnection>)`) that `impl`s `Adapter` (dispatching
-  `send`/`poll`) and forwards the only two other methods the node calls on
-  a peer connection (`peer()`, `negotiated_flags()`). Chosen over a
-  generic `Node<A: Adapter>` because the `DistConnection` coupling was
-  only ~6 sites, so the enum is less work and -- decisively -- keeps
-  `Node` / `NodePeerHandle` / `Node::start_X` non-generic, so the
-  ADR-0025 public surface did not ripple (the one surface change is
-  `NodePeerHandle`'s `Adapter::Error`, now the typed `PeerConnError`
-  rather than `DistBlockingError`; pre-1.0, acceptable). The node is
-  homogeneous (OTP `proto_dist` is node-wide), so the enum's one
-  theoretical impurity -- mixed peers -- cannot occur by construction (the
-  bind path is the sole producer; invariant documented in `conn.rs`).
-  `TlsListener::bind` is no-EPMD, so `Node::start` performs the EPMD
-  registration node-side via `erly_epmd_blocking::register` (holding the
-  `EpmdRegistration` in the `NodeListener::Tls` variant; the test path
-  passes `None`). `erly-erldist-tls-blocking` gained an additive
-  `TlsListener::accept_with_timeout` (parity with the plaintext
-  `DistListener`); it stays `ready`.
-
-- **Outbound TLS** via `NodeConfig.tls_connect:
-  Option<TlsConnectOptions>`. When set, `Node::connect` and
-  `Node::connect_at_addr` dispatch through
-  `erly_erldist_tls_blocking::connect` / `connect_at` and wrap the
-  result as `PeerConn::Tls`. Consumers with TLS nodes set both `tls`
-  (accept) and `tls_connect` (dial); OTP's `proto_dist` is node-wide and
-  homogeneous. `TlsConnectOptions` is not `Clone` (its `TlsConfig` holds
-  `Arc<dyn ...>` verifier fields); it is held behind an `Arc` on `Node`
-  and shared across calls.
-
 ### Deferred (with engineering reason)
 
 In-domain features a tool builder would reasonably expect,
@@ -2846,6 +2822,20 @@ are tempting:
   would be ceremony, not separation of concerns. ADR 0004's
   consolidation discipline argues against forks of identity
   types; we follow the existing constructors.
+- **TLS transport via internal enum, not generics.** The
+  connection-type variation lives in an internal `PeerConn` enum
+  (`Plain(Box<DistConnection>)` / `Tls(Box<TlsDistConnection>)`)
+  that implements `Adapter` and forwards the methods the node
+  calls on a peer connection. A generic `Node<A: Adapter>` would
+  have rippled the type parameter through `Node`, `NodePeerHandle`,
+  and every `Node::start_*` constructor. The enum keeps the public
+  surface non-generic at the cost of one surface change
+  (`NodePeerHandle`'s `Adapter::Error` is the typed `PeerConnError`
+  rather than `DistBlockingError`). The node is homogeneous
+  (OTP `proto_dist` is node-wide), so the enum cannot produce mixed
+  peers by construction. `TlsListener::bind` is no-EPMD, so
+  `Node::start` performs EPMD registration node-side via
+  `erly_epmd_blocking::register`.
 
 ## Notes on shape
 

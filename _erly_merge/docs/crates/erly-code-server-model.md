@@ -421,12 +421,6 @@ node satisfy these invariants by construction.
   No incremental-recomputation adapter at v0.1 (the
   workload is small enough that recomputation is fine).
 
-### Must build before ready
-
-(None outstanding.) All originally-planned items shipped as part of
-v0.1: `would_atomic_load` / `AtomicLoadOutcome` are in the Operations
-block above; `is_safe_to_load_file` is in the Predicate queries block above.
-
 ### Deferred (with engineering reason)
 
 - **Multi-node snapshot.** A real production cluster has many

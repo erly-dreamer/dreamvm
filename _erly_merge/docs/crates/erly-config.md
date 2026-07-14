@@ -369,18 +369,6 @@ convention):
   env vars do so post-parse.
 - **Salsa, async, logging.** ADRs 0002 / 0003.
 
-### Must build before ready
-
-(None outstanding.) `SysConfig::resolved_with` shipped:
-positional one-level resolution (OTP-faithful, non-recursive)
-via a caller-supplied sans-io resolver closure; nested includes
-(an OTP-unsupported shape) surface as `ResolveError::NestedInclude`
-rather than recursing or being silently dropped; the resolved
-config composes with `merged_env` to reproduce the full
-positional last-wins environment that `check_conf_sys/4` computes.
-Grounded against `application_controller.erl::check_conf_sys/4`
-lines 1979-2005.
-
 ### Deferred (with engineering reason)
 - **vm.args `-erl_args` boundary.** OTP's `erl` accepts
   `-extra <args>` and `-erl_args` boundary markers that change

@@ -275,10 +275,6 @@ Ok(app.clone())`. Atom quoting follows `erly_symbols::push_atom_name`.
   consumer profile (HCR-safety analysis, release comparison
   tooling); it is out of domain for this parser crate.
 
-### Must build before ready
-
-(None outstanding.)
-
 ### Deferred (with engineering reason)
 
 - **`runtime_dependencies` typed parsing.** The OTP-26+

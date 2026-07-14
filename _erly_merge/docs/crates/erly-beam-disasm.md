@@ -314,7 +314,7 @@ disassembles a whole release tree in a latency-sensitive loop.
 - **Smoke tests** (`tests/disasm_smoke.rs`, 3 tests): basic smoke
   over committed fixtures -- module decoded, instruction count > 0,
   function defs listed.
-- **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 18 tests):
+- **Corrupt-input tests** (`tests/disasm_corrupt.rs`, 19 tests):
   one test per typed error: truncated operand, opcode past table,
   arity overrun, out-of-range string/literal/lambda index,
   non-label/line instruction before the first `func_info` -> each

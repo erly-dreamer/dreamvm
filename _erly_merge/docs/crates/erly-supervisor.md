@@ -1,6 +1,6 @@
 # erly-supervisor
 
-Status: ready (v0.1, ADR 0017 pair, widened with destructive verbs)
+Status: ready
 Release: v0.1
 Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
@@ -373,21 +373,6 @@ cannot fail.
   codec. Design only when a consumer profile surfaces.
 - **Salsa, async, logging.** ADRs 0002 / 0003 / foundation rule.
   Sans-io foundation tier; no runtime, no log calls.
-
-### Must build before ready
-
-(None outstanding.) `supervisor:get_callback_module/1` shipped:
-`encode_get_callback_module_call(pid)` + `parse_get_callback_module_reply`
-(`SupervisorClient::get_callback_module(pid)` on the blocking side).
-**Correction to the original framing:** OTP's spec is
-`get_callback_module(Pid) -> Module when Module :: atom()`
-(`supervisor.erl:917-929`) -- it returns a *bare atom*, not
-`{ok, atom() | undefined}`, and the function is itself a thin wrapper
-over `sys:get_status/1`, so the RPC runs that introspection on the peer
-and we decode just the module atom (a non-supervisor pid fails peer-side
-and surfaces as an RPC error, hence no `undefined` decode case). The
-pid-not-sup_ref calling convention was correct, so the argument is typed
-`Pid` rather than an open sup_ref `Term`.
 
 ### Deferred (with engineering reason)
 

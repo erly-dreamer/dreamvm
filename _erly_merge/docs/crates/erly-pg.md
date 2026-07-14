@@ -1,6 +1,6 @@
 # erly-pg
 
-Status: ready (ADR 0017 pair)
+Status: ready
 Release: v0.1
 Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
