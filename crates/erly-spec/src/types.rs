@@ -1,7 +1,4 @@
 //! Public data types on the erly-spec surface.
-//!
-//! Defined here so `lib.rs` stays thin and the field-level documentation
-//! sits next to the declaration.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,11 +39,11 @@ impl SpecDb {
     /// Return optional-callback entries that have no matching `-callback`
     /// declaration.
     ///
-    /// OTP's `erl_lint:check_callback_information/1` (called unconditionally
-    /// in the post-traversal pipeline at `erl_lint.erl:1410`) emits
-    /// `{undefined_callback, MFA}` for each such orphan. erly-spec surfaces
-    /// the same set as structured data rather than hard-erroring; callers
-    /// that want lint-equivalent diagnostics can report these entries.
+    /// OTP's `erl_lint:check_callback_information/1` emits
+    /// `{undefined_callback, MFA}` for each such orphan. erly-spec
+    /// surfaces the same set as structured data rather than
+    /// hard-erroring; callers that want lint-equivalent diagnostics can
+    /// report these entries.
     ///
     /// Result is sorted (consistent with the `BTreeSet` iteration order of
     /// [`SpecDb::optional_callbacks`]).

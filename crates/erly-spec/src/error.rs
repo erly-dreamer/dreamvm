@@ -11,21 +11,21 @@ use erly_symbols::{FunctionRef, TypeRef};
 /// Errors returned while building a `SpecDb` from a form list.
 ///
 /// `UnsupportedFormVariant` is the catch-all for forms whose shape this
-/// crate does not yet understand (e.g. a future OTP attribute extension
-/// or a malformed wild attribute payload). Returning a `Result::Err`
-/// rather than panicking lets consumers choose to skip-and-continue.
+/// crate does not understand (a future OTP attribute extension or a
+/// malformed wild-attribute payload). Returning `Result::Err` rather
+/// than panicking lets consumers choose to skip-and-continue.
 ///
-/// `Duplicate*` cover the OTP compiler's own duplicate-attribute error
-/// class -- in normal compilation these never reach us, but a manually
-/// constructed form list can violate the constraint and typed errors
-/// are better than panics.
+/// The `Duplicate*` variants cover the OTP compiler's own
+/// duplicate-attribute error class. In normal compilation these never
+/// reach this crate from compiler-blessed source, but a manually
+/// constructed form list can violate the constraint, and typed errors
+/// beat panics.
 ///
-/// `Anno` is heap-indirected (`Box<Anno>`) inside variants so the
-/// `Result<SpecDb, SpecError>` return type stays comfortably under the
-/// `clippy::result_large_err` threshold. Errors are uncommon and the
-/// allocation cost is paid only on the failure path. Pattern-matching
-/// callers can dereference the `Box` transparently (`anno.line`,
-/// `&**anno`, etc.) thanks to `Deref<Target = Anno>`.
+/// `Anno` is heap-indirected (`Box<Anno>`) inside each variant so the
+/// `Result<SpecDb, SpecError>` return type stays small. Errors are
+/// uncommon and the allocation cost is paid only on the failure path.
+/// Pattern-matching callers can dereference the `Box` transparently
+/// (`anno.line`, `&**anno`, etc.) thanks to `Deref<Target = Anno>`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpecError {
     /// A form (or attribute payload) in a recognised position had a

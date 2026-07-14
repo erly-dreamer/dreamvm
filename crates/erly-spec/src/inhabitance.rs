@@ -23,7 +23,7 @@
 //! # Parametric types
 //!
 //! When evaluating a declaration's inhabitance we treat every type parameter
-//! (`Var`) as inhabited -- a parameter can always be instantiated to an
+//! (`Var`) as inhabited: a parameter can always be instantiated to an
 //! inhabited type. So `-type box(A) :: {A}.` is well-founded: the tuple has
 //! one element, a `Var`, which is inhabited. Use-site emptiness (e.g.
 //! `box(none())`) is out of scope; we validate declarations.
@@ -32,19 +32,18 @@
 //!
 //! Two rules that are easy to get wrong:
 //!
-//! - `[T]` (proper list) is ALWAYS inhabited -- `[]` inhabits it even when `T`
+//! - `[T]` (proper list) is ALWAYS inhabited: `[]` inhabits it even when `T`
 //!   is ill-founded. `[T, ...]` (nonempty) requires at least one `T`, so it is
 //!   inhabited only when `T` is.
 //! - A map is inhabited unless it has at least one *required* (`:=`) entry
-//!   whose value type is uninhabited -- a required key with an empty value type
+//!   whose value type is uninhabited: a required key with an empty value type
 //!   cannot be filled. Optional (`=>`) entries never block inhabitation.
 //!
 //! # Cycle-witness detail
 //!
-//! The witnessing cycle (the set of type-refs forming a recursive loop) could
-//! be recovered by inspecting which types remained uninhabited after fixpoint
-//! and tracing their reference edges. That enrichment is speculative future
-//! work; the current surface returns the uninhabited `TypeRef`s only.
+//! The return value reports the uninhabited `TypeRef`s only. The witnessing
+//! cycle (the recursive loop that left a type uninhabited) is not part of the
+//! surface.
 
 use std::collections::HashMap;
 
@@ -242,10 +241,9 @@ fn expr_inhabited(expr: &TypeExpr, known: &HashMap<&TypeRef, bool>) -> bool {
 /// Return `true` for builtins that are inhabited, `false` for empty types.
 ///
 /// OTP recognises exactly two empty-type builtins: `none` and `no_return`
-/// (both appear in `erl_internal:is_type/2`; the exhaustive catch-all at
-/// line 516 has no `never` entry). Unknown names (future OTP builtins,
-/// third-party type aliases not declared locally) are conservatively treated
-/// as inhabited.
+/// (both appear in `erl_internal:is_type/2`). Unknown names (future OTP
+/// builtins, third-party type aliases not declared locally) are
+/// conservatively treated as inhabited.
 fn builtin_inhabited(name: &str) -> bool {
     !matches!(name, "none" | "no_return")
 }

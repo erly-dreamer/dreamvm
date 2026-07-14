@@ -1,21 +1,77 @@
-//! View over Erlang `-spec`, `-type`, `-opaque`, `-nominal`,
-//! `-callback`, `-export_type`, and `-optional_callbacks` forms,
-//! plus a source-level pretty-printer.
+//! Index a parsed Erlang module's `-spec`, `-type`, `-opaque`,
+//! `-nominal`, `-callback`, `-export_type`, and `-optional_callbacks`
+//! forms into a typed [`SpecDb`], then query it, pretty-print it, or
+//! run an inhabitation pass over its type declarations.
 //!
-//! Input is a `Vec<Form>` from `erly-erl-ast`; output is a per-module
-//! [`SpecDb`] keyed on `erly-symbols` identity types
-//! ([`erly_symbols::FunctionRef`], [`erly_symbols::TypeRef`]). The
-//! crate decides nothing about subtyping, type inhabitation, or
-//! satisfaction; it surfaces the *shape* of declared specs and types,
-//! normalised once so consumers do not redo the per-form sifting work.
+//! ## Quick start
 //!
-//! See `docs/crates/erly-spec.md` for scope, performance budget,
-//! test strategy, trust model, and the open questions whose
-//! resolution will be reflected in the type bodies below.
+//! Build a [`Spec`] by hand and pretty-print it:
 //!
-//! Layer 3 per ADR 0001 (depends on `erly-symbols` and `erly-erl-ast`,
-//! plus `erly-etf::Term` for decoding wild-attribute payloads). Sans-io
-//! per ADR 0002.
+//! ```
+//! use erly_spec::{Anno, FunctionType, Spec, TypeExpr, print_spec};
+//! use erly_symbols::{Atom, FunctionRef, ModuleRef};
+//!
+//! let module = ModuleRef::Erlang(Atom::known("m"));
+//! let x = TypeExpr::Var { name: Atom::known("X"), anno: Anno::default() };
+//! let spec = Spec {
+//!     function: FunctionRef::new(module, Atom::known("id"), 1),
+//!     clauses: vec![FunctionType {
+//!         args: vec![x.clone()],
+//!         result: x,
+//!         constraints: Vec::new(),
+//!         anno: Anno::default(),
+//!     }],
+//!     anno: Anno::default(),
+//! };
+//!
+//! assert_eq!(print_spec(&spec), "-spec id(X) -> X.\n");
+//! ```
+//!
+//! ## Background
+//!
+//! Erlang modules declare contracts alongside their function
+//! definitions. A `-spec f/1 :: (integer()) -> atom().` form gives the
+//! argument and return types of `f/1`; `-type t() :: integer().`
+//! introduces a named alias; `-callback init/1 :: (term()) -> {ok,
+//! term()}.` declares a behaviour callback. OTP's parser splits these
+//! declarations from function bodies into their own *forms*, and
+//! `erly-erl-ast` models each form as a tagged `Form` variant. This
+//! crate walks a form list once, classifies the contract forms into the
+//! matching [`SpecDb`] table, and gives you a typed index to query.
+//!
+//! ## Main entry points
+//!
+//! - [`from_forms`] - build a [`SpecDb`] from a `&[Form]` slice.
+//! - [`SpecDb`] - the per-module index of specs, type aliases,
+//!   callbacks, exported types, and optional-callback markers.
+//! - [`Spec`], [`TypeDecl`], [`Callback`] - the indexed entries.
+//! - [`ill_founded_types`] - report local type declarations that have
+//!   no finite inhabitant (recursive with no base case, or aliasing
+//!   `none()` / `no_return()`).
+//! - [`print_spec_db`] and the sibling `print_*` functions - render an
+//!   index or a single entry back to source-level Erlang.
+//!
+//! ## Related crates
+//!
+//! - `erly-erl-ast` - the parsed `Form` / `TypeExpr` / `FunctionType`
+//!   types this crate indexes. The shared AST types that appear on the
+//!   public surface (`Anno`, `FunctionType`, `TypeConstraint`,
+//!   `TypeExpr`) are re-exported here so most consumers do not need a
+//!   direct `erly-erl-ast` dependency.
+//! - `erly-symbols` - the `ModuleRef` / `FunctionRef` / `TypeRef` /
+//!   `Atom` identity types used as keys.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Pure data. No I/O, no async, no logging. The crate is a *view*: it
+//! normalises the contract forms once and exposes a typed index. It
+//! does not check subtyping, type satisfaction, or scope, and the
+//! [`ill_founded_types`] pass answers one structural question only
+//! (does a local type declaration have a finite inhabitant?) rather
+//! than acting as a general type checker. Lint-equivalent diagnostics
+//! that OTP's `erl_lint` emits (undefined callback, duplicate
+//! export_type) are surfaced as structured data
+//! ([`SpecDb::orphaned_optional_callbacks`]) rather than hard errors.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -48,7 +104,7 @@ use erly_symbols::ModuleRef;
 /// Walks `forms` in order, classifying each spec / type / callback /
 /// export-type / optional-callbacks form into the corresponding
 /// [`SpecDb`] table. Other form kinds (function definitions, includes,
-/// records, behaviour declarations, ...) are skipped silently -- this
+/// records, behaviour declarations, ...) are skipped silently: this
 /// crate is a *view*, not a parser of the full module.
 ///
 /// `module` names the module whose forms these are; remote `-spec

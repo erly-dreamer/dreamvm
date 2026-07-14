@@ -1,27 +1,19 @@
 //! Source-level pretty-printer for [`SpecDb`] and its components.
 //!
-//! Output is ASCII Erlang source. The bar (per scope doc) is
-//! *structural equivalence after re-parse*, not byte-for-byte equality
-//! with `erl_pp`. Whitespace, parenthesisation, and column layout are
-//! this crate's choices; the meaning of the printed source is the
-//! contract.
+//! Output is ASCII Erlang source. The bar is *structural equivalence
+//! after re-parse*, not byte-for-byte equality with `erl_pp`.
+//! Whitespace, parenthesisation, and column layout are this crate's
+//! choices; the meaning of the printed source is the contract.
 //!
 //! ## Reuse of erly-erl-ast's printer
 //!
-//! `erly-erl-ast` already prints the form variants we care about
-//! (`-type`, `-opaque`, `-nominal`, `-spec`, `-callback`,
-//! `-export_type` / `-optional_callbacks` via the wild-attribute path).
-//! Rather than duplicate ~150 lines of atom-quoting / type-expr /
-//! function-type code, we construct synthetic `Form`s and call
-//! `erly_erl_ast::print_form`. For [`print_type_expr`] and
-//! [`print_function_type`] we slice the result -- the wrapping form is
-//! standard and the trailing `.\n` and leading prefix are stable across
-//! the erly-erl-ast printer's output.
-//!
-//! Per ADR 0005 / directive at chunk-start: erly-erl-ast is not asked
-//! to expose a public `print_type_expr` helper as part of this chunk.
-//! That request, if it earns its place, lands as a focused erly-erl-ast
-//! follow-up rather than a piggy-back commit.
+//! `erly-erl-ast` already prints the form variants this crate indexes
+//! (`-type`, `-opaque`, `-nominal`, `-spec`, `-callback`, and the
+//! `-export_type` / `-optional_callbacks` wild-attribute paths).
+//! Rather than duplicate the atom-quoting, type-expr, and
+//! function-type logic, this crate constructs synthetic `Form`s and
+//! calls `erly_erl_ast::print_form`. [`print_type_expr`] and
+//! [`print_function_type`] slice the wrapper off the result.
 
 use erly_erl_ast::{Anno, Form, FunctionType, SpecTarget, TypeExpr, TypeKind, TypeVar, print_form};
 use erly_symbols::{Atom, ModuleRef};
@@ -90,9 +82,10 @@ pub fn print_spec_db(db: &SpecDb) -> String {
 /// This standalone entry point has no notion of a "home module," so it
 /// always emits the local form (`-spec Name(...) -> ...`) and ignores
 /// `spec.function.module()`. Callers that know which module owns the
-/// declaration -- e.g. when rendering an entire [`SpecDb`] -- should
-/// use [`print_spec_in_module`] so a spec for a function in another
-/// module renders as the module-qualified `-spec M:F(...) -> ...` form.
+/// declaration (for example when rendering an entire [`SpecDb`])
+/// should use [`print_spec_in_module`] so a spec for a function in
+/// another module renders as the module-qualified `-spec M:F(...) ->
+/// ...` form.
 pub fn print_spec(spec: &Spec) -> String {
     print_form(&Form::Spec {
         target: SpecTarget::Local,
@@ -110,7 +103,7 @@ pub fn print_spec(spec: &Spec) -> String {
 /// (`-spec Name(...) -> ...`); otherwise it emits the module-qualified
 /// remote form (`-spec Module:Name(...) -> ...`). Output ends in `.\n`.
 ///
-/// `home` is expected to be a `ModuleRef::Erlang(_)` -- erly-spec only
+/// `home` is expected to be a `ModuleRef::Erlang(_)`; erly-spec only
 /// renders Erlang source. Non-Erlang variants fall through to the local
 /// form (no qualifier prefix); the surrounding `SpecDb` invariant
 /// (`SpecDb::module` is `ModuleRef::Erlang`) keeps that branch unreached
@@ -230,7 +223,7 @@ fn map_kind(kind: TypeDeclKind) -> TypeKind {
 }
 
 /// Append an atom to `out`, quoting if necessary. Delegates to the
-/// canonical `erly_symbols::push_atom_name` helper (ADR 0004).
+/// canonical `erly_symbols::push_atom_name` helper.
 fn push_atom(out: &mut String, atom: &Atom) {
     erly_symbols::push_atom_name(out, atom.as_str());
 }

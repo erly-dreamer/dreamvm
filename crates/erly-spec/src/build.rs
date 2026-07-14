@@ -249,10 +249,10 @@ fn u8_arity(arity: u32, anno: &Anno) -> Result<u8, SpecError> {
 
 /// Returns `true` if `(name, arity)` is a predefined OTP builtin type.
 ///
-/// Source of truth: `erl_internal:is_type/2` in
-/// `lib/stdlib/src/erl_internal.erl:469-516`. This list must be kept in sync
-/// with the OTP version range declared in `mise.toml`; update alongside
-/// fixture regeneration if the builtin set changes.
+/// Source of truth: `erl_internal:is_type/2` in OTP's `erl_internal`
+/// module. The set of builtins can change between OTP versions; update
+/// this list alongside fixture regeneration when bumping the supported
+/// OTP range.
 fn is_builtin_type_name(name: &str, arity: u32) -> bool {
     matches!(
         (name, arity),
@@ -319,7 +319,7 @@ fn is_builtin_type_name(name: &str, arity: u32) -> bool {
 /// payloads (improper list, wrong tuple shape, oversize arity) all
 /// surface as `UnsupportedFormVariant { kind, anno }`; we use a single
 /// variant rather than a precise per-shape error because the
-/// concrete shape never occurs in compiler-blessed source -- only in
+/// concrete shape never occurs in compiler-blessed source, only in
 /// hand-rolled form lists.
 fn decode_fa_list(
     value: &Term,
