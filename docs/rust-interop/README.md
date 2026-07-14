@@ -33,6 +33,8 @@ Choose the example closest to the application you are building:
   VM.
 - [Interop testing](../../examples/interop-testing/) tests an Erlang caller and
   a typed Rust service in one live VM.
+- [Erlang interop](../../examples/erlang-interop/) assembles a rebar3
+  application and typed Rust service behind an ordinary `gen_server` protocol.
 - [Supervised counter](../../examples/supervised-counter/) assembles an Elixir
   application whose OTP supervisor owns a Rust service.
 - [Gleam interop](../../examples/gleam-interop/) assembles a Gleam module and a

@@ -247,7 +247,9 @@ The default profile runs `rebar3 compile` and reads `_build/default/lib`. Any
 other simple profile name runs `rebar3 as PROFILE compile` and reads
 `_build/PROFILE/lib`. `tool` defaults to `rebar3`. A project may begin without
 `rebar.lock`, but the build fails if rebar3 creates or changes that file; review
-the new lock and run assembly again.
+the new lock and run assembly again. The checked
+[Erlang interop example](../../examples/erlang-interop/) uses this producer to
+bundle an Erlang caller and typed Rust `gen_server` in one executable.
 
 For Gleam:
 

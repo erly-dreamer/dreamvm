@@ -1,0 +1,4 @@
+/_build/
+/build/
+/native/counter/target/
+/erl_crash.dump

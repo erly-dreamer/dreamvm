@@ -204,18 +204,16 @@ fn check_mise_tool(
 }
 
 fn check_pinned_rebar3(root: &Path, errors: &mut Vec<String>) {
-    let elixir_root = match command_stdout(root, "mise", &["where", "elixir"]) {
-        Ok(path) => PathBuf::from(path),
-        Err(error) => {
-            errors.push(format!(
-                "mise cannot locate the pinned Elixir rebar3 escript: {error}"
-            ));
-            return;
-        }
-    };
-    if let Err(error) = find_pinned_rebar3(&elixir_root) {
+    if let Err(error) = pinned_rebar3(root) {
         errors.push(error);
     }
+}
+
+pub(crate) fn pinned_rebar3(root: &Path) -> Result<PathBuf, String> {
+    let elixir_root = command_stdout(root, "mise", &["where", "elixir"])
+        .map(PathBuf::from)
+        .map_err(|error| format!("mise cannot locate the pinned Elixir rebar3 escript: {error}"))?;
+    find_pinned_rebar3(&elixir_root)
 }
 
 fn check_pinned_hex(root: &Path, errors: &mut Vec<String>) {

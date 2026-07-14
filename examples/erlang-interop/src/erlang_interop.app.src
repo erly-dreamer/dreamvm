@@ -1,0 +1,5 @@
+{application, erlang_interop,
+ [{description, "Erlang and Rust interop example"},
+  {vsn, "0.1.0"},
+  {applications, [kernel, stdlib]},
+  {modules, [erlang_interop]}]}.

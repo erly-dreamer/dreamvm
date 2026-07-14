@@ -5,9 +5,11 @@ has a pid and mailbox, can be linked or monitored, and can be owned by an OTP
 supervisor. Its messages and replies are ordinary BEAM terms.
 
 Start with [Testing Erlang and Rust together](../../examples/interop-testing/)
-when you are designing a protocol. Use the
-[supervised counter](../../examples/supervised-counter/) when the service is
-ready to live in an assembled Mix application.
+when you are designing a protocol. The
+[Erlang interop example](../../examples/erlang-interop/) puts that protocol in
+a rebar3 application and assembles it into one executable. Use the
+[supervised counter](../../examples/supervised-counter/) for the corresponding
+Mix application and OTP supervision path.
 
 ## Call a typed Rust service
 
@@ -204,6 +206,7 @@ that depends on native extensions, distribution, or deep runtime inspection.
 ## Continue from here
 
 - [Testing Erlang and Rust together](../../examples/interop-testing/)
+- [Erlang and Rust in one executable](../../examples/erlang-interop/)
 - [Supervised counter](../../examples/supervised-counter/)
 - [Messaging](04-messaging.md)
 - [Calling Erlang and Elixir from Rust](06-imports.md)

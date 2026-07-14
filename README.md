@@ -91,6 +91,10 @@ Erlang-side development loop. It compiles a small Erlang client inside a live
 DREAM test, calls the real typed Rust service, and also demonstrates committed
 `.beam` fixtures and oracle replay.
 
+The [Erlang interop example](examples/erlang-interop/) is a normal rebar3
+application that calls a typed Rust counter through `gen_server:call/2`. The
+application, Rust service, and OTP runtime ship together in one executable.
+
 The [supervised counter example](examples/supervised-counter/) is a normal Mix
 application that starts a typed Rust service as an OTP child. Its ExUnit test
 crashes that service, observes the supervisor replace it with a new pid and

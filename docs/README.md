@@ -9,6 +9,7 @@ example.
 - [Embed DREAM in a Tokio application](../examples/tokio-host/)
 - [Choose a Rust process home](../examples/process-homes/)
 - [Embed Erlang rules in a Rust application](../examples/embedded-rules/)
+- [Assemble an Erlang and Rust application](../examples/erlang-interop/)
 - [Supervise a Rust service from Elixir](../examples/supervised-counter/)
 - [Test Erlang and Rust together](../examples/interop-testing/)
 - [Rust and BEAM interoperability](rust-interop/README.md)

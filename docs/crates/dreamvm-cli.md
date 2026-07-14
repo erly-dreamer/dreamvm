@@ -383,8 +383,8 @@ Tests are grouped by the boundary they protect:
   pinned OTP and Elixir versions;
 - daemon and acceptance tests exercise PTYs, signals, EPMD, distribution,
   application boot, release layouts, and mixed Rust/BEAM executables; and
-- the supervised-counter example verifies an assembled executable from a clean
-  runtime directory.
+- the supervised-counter, Erlang interop, and Gleam interop examples verify
+  assembled executables from clean runtime directories.
 
 Use the repository entry points rather than inventing a narrower substitute:
 
@@ -393,6 +393,8 @@ cargo test -p dreamvm-cli --lib
 cargo nextest run -p dreamvm-cli
 just compat-cli
 just supervised-counter
+just erlang-interop
+just gleam-interop
 just gate
 just preflight
 ```

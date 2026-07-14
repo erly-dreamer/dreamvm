@@ -1,0 +1,10 @@
+[runtime]
+profile = "otp"
+
+[[beam_projects]]
+kind = "rebar3"
+
+[native]
+crates = [
+  { name = "erlang-interop-native", path = "native/counter" },
+]
