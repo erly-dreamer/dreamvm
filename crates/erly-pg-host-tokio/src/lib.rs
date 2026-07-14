@@ -1,74 +1,96 @@
-//! Thin tokio-runtime bridge for `erly-pg-host-core`.
+//! Operate a server-side `pg` (process groups) scope host inside a
+//! tokio-driven Rust BEAM node.
 //!
-//! `erly-pg-host-tokio` wires [`PgHost<AsyncMailbox>`] into the
-//! `erly-node-tokio` drive loop. It re-exports the core types you need to
-//! operate the host and provides a concrete [`PgHost`] type alias (hiding the
-//! mailbox type parameter) plus async helper functions.
+//! This crate wires [`PgHost`] from `erly-pg-host-core` into the
+//! [`erly_node_tokio::Node`] drive loop. It re-exports the core host types,
+//! exposes a concrete [`PgHost`] alias pinned to the tokio async mailbox, and
+//! provides async helpers that turn drained mailbox and node events into the
+//! substrate events the host understands.
 //!
-//! ## Two streams: mailbox + node events
+//! ## Quick start
 //!
-//! The tokio node splits inbound events across two independent streams (the
-//! same split the blocking sibling now uses):
-//!
-//! - **Mailbox** (`host.mailbox().recv().await`) -- protocol messages
-//!   delivered as `MailboxEvent::Message`, plus local monitor-down events as
-//!   `MailboxEvent::MonitorDown`. Feed into [`handle_mailbox_event`].
-//! - **NodeEvent** (`node.take_pending_events().await`) -- peer lifecycle:
-//!   `NodeEvent::PeerConnected` and `NodeEvent::PeerDisconnected`. Feed into
-//!   [`handle_node_event`].
-//!
-//! Peer lifecycle deliberately stays off the mailbox: it is not addressed to
-//! any specific host pid, it has no `From<{Node,Pid,Ref}>` shape, and a
-//! mailbox-only host (no node-event interest) should pay no decode cost for
-//! events it never reads.
-//!
-//! ## Drive-loop sketch
-//!
-//! Use `Node::pending_events_notified` (arm before drain) so `select!` wakes
-//! on either a mailbox message or a `NodeEvent` with no polling tick:
-//!
-//! ```ignore
-//! use erly_pg_host_tokio::{PgHost, PgHostError, handle_mailbox_event,
-//!                          handle_node_event, enable_peer_broadcast};
+//! ```no_run
+//! use erly_pg_host_tokio::{
+//!     PgHost, enable_peer_broadcast, handle_mailbox_event, handle_node_event,
+//! };
 //! use erly_node_tokio::{Node, NodeConfig};
+//! use erly_symbols::Atom;
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let node = Node::new(config)?;
+//! let node = Node::new(NodeConfig::default())?;
+//!
 //! let mut host = {
 //!     let mut sub = node.substrate().await;
-//!     PgHost::with_substrate(&mut sub, scope_name)?
-//! }; // guard dropped; host persists as PgHost<AsyncMailbox>
+//!     PgHost::with_substrate(&mut sub, Atom::known("my_scope"))?
+//! };
 //!
 //! enable_peer_broadcast(&mut host, &node).await?;
 //!
 //! loop {
-//!     // Arm BEFORE drain so a push between arm and drain wakes us next.
+//!     // Arm the node-event signal before draining so a push between arm and
+//!     // drain wakes the next iteration.
 //!     let notified = node.pending_events_notified();
 //!
-//!     // Drain peer lifecycle from the NodeEvent stream every iteration.
 //!     for ev in node.take_pending_events().await {
 //!         handle_node_event(&mut host, &node, ev).await?;
 //!     }
 //!
-//!     // select! wakes on either a mailbox message or a new NodeEvent --
-//!     // no polling and no latency floor.
+//!     // Wake on either a mailbox message or a new node event, with no
+//!     // polling tick.
 //!     tokio::select! {
 //!         result = host.mailbox().recv() => match result {
 //!             Ok(event) => handle_mailbox_event(&mut host, &node, event).await?,
-//!             Err(_closed) => break, // mailbox closed: host torn down
+//!             Err(_closed) => break,
 //!         },
-//!         _ = notified => {} // new NodeEvent ready; loop back to drain
+//!         _ = notified => {}
 //!     }
 //! }
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! See `docs/crates/erly-pg-host-tokio.md` for full scope.
+//! ## Background
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! (ADR 0009): depends on `erly-pg-host-core` (8), `erly-node-tokio` (7),
-//! and `erly-node-substrate` (6).
+//! OTP's `pg` module implements distributed named process groups: a process
+//! joins a group under a scope, and any process on any node in the scope can
+//! ask for the group's members. Each scope runs a `data_publisher` gen_server
+//! per node; those servers discover each other on nodeup, exchange a full
+//! local snapshot once, then broadcast incremental join/leave deltas.
+//! `erly-pg-host-core` implements that server side, generic over a
+//! [`erly_node_substrate::NodeSubstrate`]. This crate supplies the tokio
+//! binding: a concrete `PgHost<AsyncMailbox>` alias and the helpers the drive
+//! loop calls.
+//!
+//! ## Main entry points
+//!
+//! - [`PgHost`] - the scope host handle, pinned to the tokio async mailbox.
+//!   Construct via [`PgHost::with_substrate`] inside a substrate guard.
+//! - [`handle_mailbox_event`] - feed one drained mailbox event (inbound
+//!   protocol terms and local member monitor-downs) into the host.
+//! - [`handle_node_event`] - feed one peer-lifecycle node event
+//!   (`PeerConnected` / `PeerDisconnected`) into the cross-node overlay.
+//! - [`enable_peer_broadcast`] - register the host and probe existing peers to
+//!   join the overlay. Call once after construction.
+//!
+//! ## Related crates
+//!
+//! - `erly-pg-host-core` - the substrate-generic host this crate drives.
+//! - `erly-pg-host-blocking` - the blocking sibling, for `!Send`
+//!   single-threaded drivers.
+//! - `erly-node-tokio` - the tokio node whose mailbox, substrate, and event
+//!   stream this bridge binds to.
+//! - `erly-pg` - the client-side codec for querying a *remote* BEAM node's
+//!   `pg` module.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. Each helper acquires the node's substrate guard per call and
+//! releases it across each `.await`. The public async surface is
+//! cancellation-safe: dropping a future leaves the host state consistent.
+//!
+//! This is a thin bridge. Membership tracking, peer-broadcast protocol, and
+//! OTP 29 / legacy version negotiation all live in `erly-pg-host-core`; see
+//! that crate for the full request surface.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -80,10 +102,9 @@ pub use erly_pg_host_core::{
 
 /// A `pg` scope host bound to the tokio `Node`'s async mailbox type.
 ///
-/// This is a concrete type alias over
-/// `erly_pg_host_core::PgHost<erly_node_tokio::AsyncMailbox>`. Consumers
-/// use this alias rather than the generic form; the mailbox type parameter is
-/// hidden at the bridge tier.
+/// Concrete alias for `erly_pg_host_core::PgHost<erly_node_tokio::AsyncMailbox>`.
+/// Use this rather than the generic form; the mailbox type parameter is an
+/// internal detail of the substrate layer.
 pub type PgHost = erly_pg_host_core::PgHost<erly_node_tokio::AsyncMailbox>;
 
 use erly_node_substrate::SubstrateEvent;
@@ -101,7 +122,7 @@ use erly_node_tokio::{MailboxEvent, Node, NodeEvent, node_down_reason_term};
 ///   `SubstrateEvent::MonitorDown { .. }`: local member pids monitored by
 ///   the host fire here on exit; the host auto-removes them from all groups.
 /// - `MailboxEvent::Exit`, `MailboxEvent::Killed`, `MailboxEvent::GenCall`,
-///   and `MailboxEvent::SysCall` are silently ignored -- the pg host does not
+///   and `MailboxEvent::SysCall` are silently ignored: the pg host does not
 ///   use exit signals, gen_call, or the sys protocol.
 ///
 /// # Errors
@@ -176,12 +197,12 @@ pub async fn handle_node_event(
 /// Register the host under the scope atom and probe all currently-connected
 /// peers, joining the cross-node overlay.
 ///
-/// Collects the node's current peer list (the substrate seam has no `peers()`
-/// method; distribution-layer state lives at the `Node` tier) and calls
-/// [`PgHost::enable_peer_broadcast`] with it. Future peers auto-discover via
-/// `NodeEvent::PeerConnected` -> [`handle_node_event`] -> `NodeUp`.
+/// Collects the node's current peer list and calls
+/// [`PgHost::enable_peer_broadcast`] with it. Peers that connect later
+/// auto-discover via `NodeEvent::PeerConnected` routed through
+/// [`handle_node_event`].
 ///
-/// Call once after constructing the host with `PgHost::with_substrate`. A
+/// Call once after constructing the host with [`PgHost::with_substrate`]. A
 /// host that never calls this stays a single-node participant.
 ///
 /// # Errors
