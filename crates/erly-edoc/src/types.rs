@@ -54,7 +54,7 @@ pub struct EdocTag {
 
 /// A known EDoc tag name, or an unknown catch-all.
 ///
-/// The closed set of 22 known tags mirrors `edoc_tags:tags/0` from OTP.
+/// The closed set of known tags mirrors `edoc_tags:tags/0` from OTP.
 /// Aliases (`@return` -> `Returns`, `@TODO` -> `Todo`) are normalised to
 /// their canonical variant at parse time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

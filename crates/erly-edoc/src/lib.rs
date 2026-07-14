@@ -1,35 +1,70 @@
-//! Scanner for legacy EDoc comment blocks in Erlang source.
+//! Scan legacy EDoc comment blocks in Erlang source and split them into
+//! typed tag values.
 //!
-//! Walks source text, finds `%%` comment blocks, splits them on `@<tag>`
-//! markers, and produces typed `DocSection` values with each tag's raw body
-//! text and source span. The output gives doc-generators, LSP hover
+//! Walk source text, find `%%` comment blocks, split them on `@<tag>`
+//! markers, and produce typed [`DocSection`] values with each tag's raw
+//! body text and source span. The output gives doc generators, LSP hover
 //! providers, and documentation-completeness linters structured access to
 //! EDoc tag content without re-implementing the line-by-line scanning from
-//! `edoc_tags.erl`.
+//! OTP's `edoc_tags` module.
 //!
-//! # Entry point
+//! ## Quick start
 //!
 //! ```
-//! # use erly_edoc::{extract_docs, DocSections};
+//! use erly_edoc::extract_docs;
+//!
 //! let src = "%% @doc Does the thing.\n%% @since 1.0\nfoo() -> ok.\n";
 //! let sections = extract_docs(src);
 //! assert_eq!(sections.sections.len(), 1);
 //! assert_eq!(sections.sections[0].tags.len(), 2);
 //! ```
 //!
-//! # What this crate does NOT do
+//! ## Background
 //!
-//! - Parse XHTML / Markdown tag bodies (consumer choice).
+//! EDoc is Erlang's legacy inline documentation format. Tags such as
+//! `@doc`, `@param`, and `@since` are written inside `%%` comment lines
+//! above modules and functions. OTP 27 introduced the `-doc` module
+//! attribute as a successor; this crate handles the legacy `%%` form
+//! only.
+//!
+//! If you are coming from Rust and have not worked with EDoc: the tags
+//! are roughly the Erlang equivalent of rustdoc `///` sections, but the
+//! tag grammar lives inside the comment text rather than in the comment
+//! delimiter, so extracting structured content needs a scanner rather
+//! than a token split.
+//!
+//! ## Main entry points
+//!
+//! - [`extract_docs`] - scan source text and return every EDoc block.
+//! - [`probe`] - cheap, allocation-free check for whether a file holds
+//!   any plausible EDoc tag. Useful when filtering many files before
+//!   running the full scanner.
+//! - [`DocSections`] - the collection returned by [`extract_docs`].
+//! - [`DocSection`] - one contiguous comment block, with its tags and
+//!   any free-form prose preceding the first tag.
+//! - [`EdocTag`] - one tag (`@doc`, `@param`, ...) with its raw body
+//!   text and source line.
+//! - [`TagName`] - the known-tag enum; tags outside the canonical set
+//!   surface as [`TagName::Unknown`] with the raw name preserved.
+//!
+//! ## Related crates
+//!
+//! - `erly-exdoc` - scans the OTP 27+ `-doc` module attribute form.
+//! - `erly-source` - tree-sitter source parsing for Erlang, Elixir, and
+//!   Gleam, for raw comment text and code structure.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. No library
+//! dependencies (std-only). No `unsafe`.
+//!
+//! This crate scans and splits tag text. It does not:
+//!
+//! - Parse XHTML or Markdown tag bodies (consumer choice).
 //! - Expand `{@module}` / `{@link}` / `{@version}` macros.
-//! - Re-parse `@spec` / `@type` bodies into typed shapes.
+//! - Re-parse `@spec` or `@type` bodies into typed shapes.
 //! - Correlate tags with their adjacent function or module forms.
-//! - Read OTP 27+ `-doc` attribute forms (a separate crate).
-//!
-//! Layer 3 per ADR 0001. Sans-io per ADR 0002. No library dependencies
-//! (std-only). No `unsafe`.
-//!
-//! See `docs/crates/erly-edoc.md` for the full scope, performance budget,
-//! test strategy, and open questions.
+//! - Read OTP 27+ `-doc` attributes (use `erly-exdoc`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -72,7 +107,7 @@ pub fn extract_docs(source: &str) -> DocSections {
     scanner::extract_docs(source)
 }
 
-/// Cheap format-detection probe per ADR 0018.
+/// Cheap format-detection probe.
 ///
 /// Structural prefilter: walks `source` line by line, looking for a `%`
 /// comment whose content (after stripping the leading `%` run and any
