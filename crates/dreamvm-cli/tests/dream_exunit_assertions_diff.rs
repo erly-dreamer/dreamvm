@@ -23,34 +23,16 @@
 //!
 //! Only timing (`Finished in ...`), the host-dependent `max_cases`, and the
 //! latin1-encoding warning are normalized away; the failure bodies and summary
-//! are asserted verbatim. Marked `#[ignore]` because it shells out to Elixir
-//! four times. Run explicitly:
-//!
-//! ```text
-//! cargo test -p dreamvm-cli --test dream_exunit_assertions_diff -- --ignored
-//! ```
+//! are asserted verbatim. The test shells out to Elixir four times, so it is
+//! slower than the small launcher checks.
 
-use std::path::{Path, PathBuf};
+mod support;
+
+use support::{elixir_root, otp_root};
+
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// The `mise`-pinned Elixir install root.
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.join("lib")
-        .join("elixir")
-        .join("ebin")
-        .is_dir()
-        .then_some(root)
-}
 
 /// The DREAM binary under test.
 fn dream_bin() -> PathBuf {
@@ -59,8 +41,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// Prepend the given dirs to `PATH` so child `erl`/`elixir` subprocesses resolve
-/// against the pinned install rather than the system toolchain.
+/// Prepend the selected tool directories so child processes cannot switch to
+/// an unrelated ambient `erl` or `elixir`.
 fn prepend_path(dirs: &[PathBuf]) -> String {
     let existing = std::env::var_os("PATH").unwrap_or_default();
     let mut parts: Vec<PathBuf> = dirs.to_vec();
@@ -169,11 +151,10 @@ end
 
 #[test]
 fn dream_exunit_assertion_failures_match_oracle() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!(
-            "skip: dream_exunit_assertion_failures_match_oracle requires mise OTP 29.0.1 + \
-             Elixir 1.20.0-rc.6-otp-29"
-        );
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 
@@ -270,11 +251,10 @@ end
 /// end -- one passing example, one failing (`Doctest failed` / `left:`/`right:`).
 #[test]
 fn dream_elixirc_doctest_matches_oracle() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!(
-            "skip: dream_elixirc_doctest_matches_oracle requires mise OTP 29.0.1 + \
-             Elixir 1.20.0-rc.6-otp-29"
-        );
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 

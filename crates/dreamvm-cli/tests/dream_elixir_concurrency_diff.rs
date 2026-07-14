@@ -62,40 +62,25 @@
 //! normalisation. A FRESH-worktree sweep (2026-06-21) found zero real
 //! divergences across all six surfaces; this battery locks that parity in.
 //!
-//! ## Why `#[ignore]`
+//! ## Runtime
 //!
 //! Each run boots the full Elixir runtime on DREAM (~1.5s cold) plus the OTP
-//! reference. Too heavy for the default `cargo test` inner loop; run with
-//! `cargo test -p dreamvm-cli --test dream_elixir_concurrency_diff -- --ignored`.
+//! reference, so this test is slower than the small launcher checks.
+
+mod support;
+
+use support::{elixir_root, otp_root};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.join("lib")
-        .join("elixir")
-        .join("ebin")
-        .is_dir()
-        .then_some(root)
-}
-
-/// PATH pinned to the explicit OTP 29.0.1 + Elixir 1.20.0-rc.6 install bins.
+/// PATH front-loaded with the selected OTP and Elixir installations.
 ///
-/// The pinned `bin/elixir` resolves `erl` from PATH (ERL_EXEC="erl"), so the
-/// oracle must front-load the pinned `erl`. Without this the oracle silently
-/// inherits whatever `erl`/`elixir` the ambient mise context resolves -- and
-/// `mise exec elixir` from outside the project tree falls back to a GLOBAL
-/// default (Elixir 1.19.4 / OTP 28), the WRONG oracle. Pin explicitly so no
-/// ambient-PATH drift can swap the reference version under us.
+/// `bin/elixir` resolves `erl` from PATH, so the matching OTP bin directory
+/// must come first. Release preflight verifies both selected versions against
+/// `mise.toml`; this helper prevents the child process from switching to an
+/// unrelated ambient installation.
 fn oracle_path(otp_root: &Path, elixir_root: &Path) -> std::ffi::OsString {
     let existing = std::env::var_os("PATH").unwrap_or_default();
     let mut parts = vec![otp_root.join("bin"), elixir_root.join("bin")];
@@ -733,11 +718,10 @@ end)
 
 #[test]
 fn elixir_concurrency_battery_matches_otp() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!(
-            "skip: elixir_concurrency_battery_matches_otp requires mise OTP 29.0.1 + \
-             Elixir 1.20.0-rc.6-otp-29"
-        );
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 

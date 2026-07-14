@@ -55,34 +55,18 @@
 //! with `ProtoCons.Job` / `Integer` / `Float` impls. Zero deps keeps the test
 //! hermetic (no hex cache, no `deps.get`).
 //!
-//! ## Why `#[ignore]`
+//! ## Runtime
 //!
 //! Shells out to `mix run` (which compiles first) on BOTH the oracle and DREAM
-//! (tens of seconds). Run explicitly:
-//!
-//! ```text
-//! cargo test -p dreamvm-cli --test dream_elixir_protocol_consolidation_diff -- --ignored
-//! ```
+//! and therefore takes tens of seconds.
+
+mod support;
+
+use support::{elixir_root, otp_root};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.join("lib")
-        .join("elixir")
-        .join("ebin")
-        .is_dir()
-        .then_some(root)
-}
 
 fn dream_bin() -> PathBuf {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
@@ -203,11 +187,10 @@ fn collect_probe_lines(stdout: &str) -> String {
 
 #[test]
 fn dream_protocol_consolidation_matches_otp() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!(
-            "skip: dream_protocol_consolidation_matches_otp requires mise OTP 29.0.1 + \
-             Elixir 1.20.0-rc.6-otp-29"
-        );
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 
