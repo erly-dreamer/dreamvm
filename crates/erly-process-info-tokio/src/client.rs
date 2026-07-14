@@ -55,24 +55,28 @@ impl ProcessInfoTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
     /// Build a `ProcessInfoTokioClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`ProcessInfoTokioClient::connect`] when the
-    /// consumer already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`ProcessInfoTokioClient::connect`] when the consumer
+    /// already holds an authenticated `(adapter, rpc, peer_info)` triple,
+    /// chaining several client constructors on a single connection
+    /// without re-running EPMD lookup + dist handshake. Also the entry
+    /// point tests use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(AsyncClient::spawn(adapter, rpc), peer_info)
     }
 
-    /// The per-call RPC timeout. Defaults to 5s.
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning
+    /// [`ProcessInfoTokioClientError::RpcTimeout`]). Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
     }
 
-    /// Set the per-call RPC timeout. Applies to every subsequent query.
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment: a short timeout for interactive use, a longer one for
+    /// slow operations. Applies to every subsequent query on this client.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.0.set_rpc_timeout(timeout);
     }
@@ -93,9 +97,12 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
         self.0.shutdown().await
     }
 
-    /// Query `erlang:process_info(Pid)` -- the default 17-item set.
+    /// Query `erlang:process_info(Pid)`, the default 17-item set.
     ///
     /// Returns `Ok(None)` if the process has exited (BIF returns `undefined`).
+    /// The reply proplist is decoded by reading atom keys from each entry;
+    /// the 17 default items are whatever the BIF chooses, not a client-side
+    /// constant.
     pub async fn info(
         &self,
         pid: &Pid,
@@ -108,7 +115,10 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
     /// Query `erlang:process_info(Pid, [Items])` for a specific subset.
     ///
     /// Items are forwarded verbatim (atom or `{dictionary, Key}` tuple).
-    /// Returns `Ok(None)` if the process has exited.
+    /// Returns `Ok(None)` if the process has exited. The reply proplist
+    /// is decoded by atom-key dispatch (same as [`info`]).
+    ///
+    /// [`info`]: ProcessInfoTokioClient::info
     pub async fn info_items(
         &self,
         pid: &Pid,
@@ -124,7 +134,11 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
 
     /// Enumerate all live processes via `erlang:processes/0`.
     ///
-    /// Returns the full pid list verbatim from the remote BIF.
+    /// Returns the full pid list verbatim from the remote BIF. Pairs
+    /// naturally with [`info`] / [`info_items`] for per-process sweeps.
+    ///
+    /// [`info`]: ProcessInfoTokioClient::info
+    /// [`info_items`]: ProcessInfoTokioClient::info_items
     pub async fn list_processes(&self) -> Result<Vec<Pid>, ProcessInfoTokioClientError> {
         let reply = self.0.run_rpc(encode_processes_call()).await?;
         parse_processes_reply(reply, "erlang:processes").map_err(Into::into)

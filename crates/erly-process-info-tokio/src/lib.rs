@@ -1,12 +1,91 @@
-//! Async tokio client for `erlang:process_info/1,2` and `erlang:processes/0`.
+//! Async tokio client for `erlang:process_info/1,2` and
+//! `erlang:processes/0`.
 //!
 //! The async counterpart of `erly-process-info-blocking`. Wraps the same
-//! sans-io codec (`erly-process-info`) via `AsyncClient` from `erly-rpc-tokio`.
+//! sans-io codec ([`erly_process_info`]) and exposes the same typed API,
+//! but each method is `async fn` driven over a tokio dist adapter.
 //!
-//! See `docs/crates/erly-process-info-tokio.md` for scope, DoD, and design notes.
+//! ## Quick start
 //!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! ```no_run
+//! use erly_process_info::Item;
+//! use erly_process_info_tokio::{
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     ProcessInfoTokioClient,
+//! };
+//! use erly_symbols::NodeName;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
+//! let client = ProcessInfoTokioClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).await?;
+//!
+//! let pids = client.list_processes().await?;
+//! for pid in pids.iter().take(10) {
+//!     let items = vec![Item::Status, Item::Memory, Item::MessageQueueLen];
+//!     if let Some(info) = client.info_items(pid, &items).await? {
+//!         eprintln!(
+//!             "pid {:?}: status={:?} memory={:?}b",
+//!             pid, info.status, info.memory,
+//!         );
+//!     }
+//! }
+//!
+//! client.close().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! This crate mirrors `erly-process-info-blocking` method-for-method.
+//! The difference is runtime: the blocking client owns a thread and
+//! blocks on each call; this client drives the same codec over a tokio
+//! task and awaits each call. Use this when your application is already
+//! tokio-based and you want non-blocking BEAM introspection.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call/4` from inside a GenServer, where the caller's process is
+//! free to handle other messages while the RPC is in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`ProcessInfoTokioClient`] - the async client handle. Construct via
+//!   [`ProcessInfoTokioClient::connect`] (standalone) or
+//!   [`ProcessInfoTokioClient::with_adapter`] (pre-existing transport).
+//! - [`ProcessInfoTokioClient::info`] - the default item set
+//!   (`process_info/1`).
+//! - [`ProcessInfoTokioClient::info_items`] - an explicit item subset
+//!   (`process_info/2`).
+//! - [`ProcessInfoTokioClient::list_processes`] - enumerate every live
+//!   pid (`processes/0`).
+//! - `close` - async shutdown.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types are re-exported from [`erly_process_info`] so you do
+//! not need a separate dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-process-info-blocking` - blocking sibling with the same API
+//!   shape.
+//! - `erly-process-info` - the sans-io codec shared by both clients.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public
+//! async methods are cancellation-safe: dropping the future leaves the
+//! client state consistent, though a cancellation mid-call may leave
+//! the peer-side process with an in-flight request that will
+//! eventually time out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
