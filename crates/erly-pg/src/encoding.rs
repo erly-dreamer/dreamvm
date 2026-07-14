@@ -1,15 +1,16 @@
 //! ETF encoding for `pg` BIF RPC envelopes.
 //!
-//! One entry point per public `PgClient` method:
+//! One entry point per `pg` query:
 //!
 //! - [`encode_which_groups_call`] -- `pg:which_groups(Scope)`
 //! - [`encode_get_members_call`] -- `pg:get_members(Scope, Group)`
 //! - [`encode_get_local_members_call`] -- `pg:get_local_members(Scope, Group)`
 //!
-//! All three always encode the explicit-scope (arity-2 / arity-1) form.
-//! The no-scope shortcut (`which_groups/0` etc.) is a BEAM-side convenience
-//! that adds no expressive power on the wire; [`default_scope`] exposes the
-//! atom `pg` so consumers do not type the literal at every call site.
+//! All three always encode the explicit-scope form (`which_groups/1`,
+//! `get_members/2`, `get_local_members/2`). The no-scope shortcut
+//! (`which_groups/0` etc.) is a BEAM-side convenience that adds no
+//! expressive power on the wire; [`default_scope`] exposes the atom
+//! `pg` so consumers do not type the literal at every call site.
 
 use erly_etf::Term;
 use erly_symbols::Atom;

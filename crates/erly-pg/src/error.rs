@@ -1,8 +1,8 @@
 //! Error type for the sans-io `pg` codec.
 //!
-//! Per ADR 0017, the sans-io error captures the codec-side failure modes
-//! (decoder shape mismatches, encode-side RPC failures). The blocking drive
-//! loop's failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
+//! The sans-io error captures the codec-side failure modes (decoder
+//! shape mismatches, remote-crash envelopes). The blocking drive loop's
+//! failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
 //! `erly_pg_blocking::PgClientError`, which wraps this type via
 //! `From<PgError>`.
 
@@ -46,16 +46,21 @@ pub enum PgError {
         reason: Box<Term>,
     },
 
-    /// RPC reply was an unexpected shape. The two real-world triggers are:
+    /// RPC reply was an unexpected shape: a term that is not a list where
+    /// the wire shape demands `[Term]` (for `which_groups`) or `[pid()]`
+    /// (for `get_members` / `get_local_members`). A bare atom, tuple, or
+    /// integer where a list is expected lands here.
     ///
-    /// 1. **`which_groups` against an unknown scope.** `pg:which_groups/1`
-    ///    (`pg.erl` lines 411-413) has **no `try`/`catch`** around its
-    ///    `ets:match` call, so an unknown scope lets the ETS `badarg`
-    ///    propagate; the rex worker exits and the reply arrives as
-    ///    `{badrpc, {'EXIT', {badarg, _}}}`. This now surfaces as `BadRpc`.
-    /// 2. **Malformed envelope.** A reply term that is not a list at
-    ///    all -- e.g. a bare atom or tuple where the wire shape demands
-    ///    `[Term]` or `[pid()]`.
+    /// Distinct from [`BadRpc`]: that variant fires when the remote call
+    /// crashes (nodedown, `{badrpc, Reason}` envelope), including the
+    /// `which_groups` unknown-scope case. This variant fires only for a
+    /// top-level shape mismatch, not a remote failure.
+    ///
+    /// Distinct from [`DecodeMember`]: that variant fires when the reply
+    /// is a syntactically-valid list but an element is not a pid.
+    ///
+    /// [`BadRpc`]: Self::BadRpc
+    /// [`DecodeMember`]: Self::DecodeMember
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote call whose reply was malformed.

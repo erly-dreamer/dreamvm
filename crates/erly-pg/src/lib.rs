@@ -1,29 +1,85 @@
-//! Sans-io codec for the OTP `pg` process-groups module.
+//! Typed request and reply shapes for the OTP `pg` process-groups module.
 //!
-//! Covers the query-only surface:
-//! - `pg:which_groups/1` -- list of groups known to the scope (may include
-//!   transiently-empty groups in multi-node clusters; see scope doc).
-//! - `pg:get_members/2` -- list of pids across the cluster for a group.
-//! - `pg:get_local_members/2` -- list of pids on the peer node for a group.
+//! Encodes `pg` query BIF calls as Erlang terms and decodes the typed
+//! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
+//! connection management. If you want to call a live `pg` scope from
+//! Rust, use `erly-pg-blocking` or `erly-pg-tokio` instead, which
+//! drive this codec over a dist connection.
 //!
-//! This crate owns the wire encoders, reply decoders, typed reply shapes,
-//! and the codec error type. Pure functions over `erly_etf::Term`; no I/O,
-//! no connection management, no `Adapter`.
+//! ## Quick start
 //!
-//! Consumers compose the codec with their own I/O strategy:
+//! ```
+//! use erly_etf::Term;
+//! use erly_pg::{default_scope, encode_get_members_call};
+//! use erly_symbols::Atom;
 //!
-//! - The blocking consumer: `erly-pg-blocking` calls the encoder, drives the
-//!   round trip through a `erly-erldist-blocking` adapter, and feeds the
-//!   reply back through the decoder.
-//! - The sans-io consumer: `erly-cluster` may delegate to these encoders
-//!   when the cluster session earns process-groups verbs.
+//! let scope = default_scope();
+//! let group = Term::Atom(Atom::known("my_group"));
+//! let call = encode_get_members_call(scope, group);
 //!
-//! See `docs/crates/erly-pg.md` for full scope, behavioural guarantees,
-//! performance budget, and test strategy.
+//! // `call` is an `RpcEnvelope` with module=pg, function=get_members.
+//! // Hand it to your RPC driver; feed the reply back through
+//! // `parse_get_members_reply`.
+//! assert_eq!(call.module, Atom::known("pg"));
+//! assert_eq!(call.function, Atom::known("get_members"));
+//! ```
 //!
-//! Layer 4 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-rpc` per ADR 0009. Sans-io per ADR 0002 (this crate is
-//! foundation-tier for the pg codec).
+//! ## Background
+//!
+//! OTP's `pg` module implements dynamic process groups: named groups
+//! of pids, optionally scoped, that span a distributed Erlang cluster.
+//! A process joins a group with `pg:join/2` and leaves with
+//! `pg:leave/2`; any node in the cluster can query the membership.
+//!
+//! If you are coming from Rust and have not worked with OTP: `pg` is
+//! roughly Erlang's process-group registry. The three queries this
+//! codec covers:
+//!
+//! - `which_groups/1` lists the group names known to a scope.
+//! - `get_members/2` lists the pids (cluster-wide) joined to a group.
+//! - `get_local_members/2` lists the pids on the peer node for a group.
+//!
+//! `get_members` and `get_local_members` share the same reply shape
+//! (`[pid()]`); the crate re-exports one decoder under both names. The
+//! encoders differ because the OTP function names differ.
+//!
+//! **Sans-io** means these are pure encode/decode functions. You call
+//! `encode_*` to build the wire term, send it through whatever
+//! transport you use, and pass the reply term to `parse_*` for a typed
+//! result. The codec does not own a socket or a runtime.
+//!
+//! ## Main entry points
+//!
+//! **Encoding** (build call terms):
+//! - [`encode_which_groups_call`] -- `pg:which_groups(Scope)`.
+//! - [`encode_get_members_call`] -- `pg:get_members(Scope, Group)`.
+//! - [`encode_get_local_members_call`] -- `pg:get_local_members(Scope, Group)`.
+//! - [`default_scope`] returns the atom `pg` (the OTP default scope).
+//!
+//! **Decoding** (parse reply terms):
+//! - [`parse_which_groups_reply`] -- list of group-name terms.
+//! - [`parse_get_members_reply`] -- list of pids for a group.
+//! - [`parse_get_local_members_reply`] -- alias of
+//!   [`parse_get_members_reply`] (same wire shape).
+//!
+//! **Errors**: [`PgError`] carries typed failures including `BadRpc`
+//! (the peer's RPC layer returned an error), `UnexpectedReply` (the
+//! reply did not match the expected shape), and `DecodeMember` (a
+//! member-list element was not a pid).
+//!
+//! ## Related crates
+//!
+//! - `erly-pg-blocking` - blocking client that owns the dist connection
+//!   and drives this codec. Start here if you want to call a live `pg`
+//!   scope.
+//! - `erly-pg-tokio` - async tokio sibling.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
+//! connection management, no threads, no logging. This crate covers
+//! the read-only `pg` queries; the `join/2` and `leave/2` mutations
+//! are not modelled.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -34,7 +90,7 @@ mod error;
 
 pub use decoding::{parse_get_members_reply, parse_which_groups_reply};
 // `get_local_members` and `get_members` share the identical wire shape;
-// the same decoder serves both (see docs/crates/erly-pg.md, Crate-wide shape).
+// the same decoder serves both.
 pub use decoding::parse_get_members_reply as parse_get_local_members_reply;
 pub use encoding::{
     RpcEnvelope, default_scope, encode_get_local_members_call, encode_get_members_call,
