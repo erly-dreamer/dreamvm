@@ -1,24 +1,76 @@
-//! Sans-io codec for `erlang:ports/0`, `erlang:port_info/1`, and
-//! `erlang:port_info/2`.
+//! Typed request and reply shapes for the OTP `erlang:ports/0`,
+//! `erlang:port_info/1`, and `erlang:port_info/2` BIFs.
 //!
-//! This crate owns the wire encoders, reply decoders, the closed `Item`
-//! enum for the well-known `port_info/2` keys, the typed reply shapes, and
-//! the codec error type. Pure functions over `erly_etf::Term`; no I/O, no
-//! connection management, no `Adapter`.
+//! Encodes the BIF calls as Erlang terms and decodes the typed
+//! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
+//! connection management. If you want to inspect live ports from
+//! Rust, use `erly_port_info_blocking` or `erly_port_info_tokio`,
+//! which drive this codec over a dist connection.
 //!
-//! Consumers compose the codec with their own I/O strategy:
+//! ## Quick start
 //!
-//! - The blocking consumer: `erly-port-info-blocking` calls the encoders,
-//!   drives the round trips through a `erly-erldist-blocking` adapter, and
-//!   feeds replies back through the decoders.
-//! - Any sans-io consumer that wants to enumerate ports and inspect them
-//!   without owning a connection.
+//! ```
+//! use erly_port_info::{Item, encode_ports_call};
+//! use erly_symbols::Atom;
 //!
-//! See `docs/crates/erly-port-info.md` for full scope, behavioural
-//! guarantees, performance budget, and test strategy.
+//! let call = encode_ports_call();
+//! assert_eq!(call.module, Atom::known("erlang"));
+//! assert_eq!(call.function, Atom::known("ports"));
 //!
-//! Layer 4 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-rpc` per ADR 0009. Sans-io per ADR 0002.
+//! let item = Item::Connected;
+//! assert_eq!(item.as_str(), "connected");
+//! ```
+//!
+//! ## Background
+//!
+//! A port in Erlang is a handle to an external channel: a driver
+//! instance, an opened file, or a spawned OS process. The VM tracks
+//! every live port and exposes its metadata through the `port_info`
+//! BIFs. `ports()` lists every live port identifier on the node;
+//! `port_info(Port)` returns the full property list for one port;
+//! `port_info(Port, Item)` queries a single key.
+//!
+//! If you are coming from Rust and have not worked with OTP: a port is
+//! roughly the BEAM's analogue of a file descriptor that also covers
+//! spawned subprocesses and driver instances.
+//!
+//! **Sans-io** means these are pure encode/decode functions. You call
+//! `encode_*` to build the wire term, send it through whatever
+//! transport you use, and pass the reply term to `parse_*` for a typed
+//! result. The codec does not own a socket or a runtime.
+//!
+//! ## Main entry points
+//!
+//! **Encoding** (build call terms):
+//! - [`encode_ports_call`], [`encode_port_info_call_all`],
+//!   [`encode_port_info_call_item`].
+//! - [`Item`] enumerates the single-key query atoms accepted by
+//!   `port_info/2`.
+//!
+//! **Decoding** (parse reply terms):
+//! - [`parse_ports_reply`], [`parse_port_info_reply`],
+//!   [`parse_port_info_item_reply`].
+//!
+//! **Types**: [`PortInfo`] (the proplist for `port_info/1`),
+//! [`PortInfoItem`] (a single key's value from `port_info/2`),
+//! [`Locking`].
+//!
+//! **Errors**: [`PortInfoError`] carries typed failures including
+//! `BadRpc` (the peer's RPC layer returned an error),
+//! `UnexpectedReply` (the reply did not match the expected shape), and
+//! `WrongValueType` for a value that did not match its key.
+//!
+//! ## Related crates
+//!
+//! - `erly-port-info-blocking` - blocking client that owns the dist
+//!   connection and drives this codec. Start here if you want to
+//!   inspect live ports.
+//! - `erly-port-info-tokio` - async tokio sibling.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
+//! connection management, no threads, no logging.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

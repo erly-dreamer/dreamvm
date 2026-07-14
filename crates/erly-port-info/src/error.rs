@@ -1,6 +1,6 @@
 //! Error type for the sans-io `port_info` codec.
 //!
-//! Per ADR 0017, the sans-io error captures codec-side failure modes only.
+//! The sans-io error captures codec-side failure modes only.
 //! Blocking-drive-loop failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
 //! `PortDead`) live in `erly_port_info_blocking::PortInfoClientError`.
 

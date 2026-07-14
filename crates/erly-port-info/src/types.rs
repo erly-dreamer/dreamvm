@@ -20,22 +20,19 @@ use erly_symbols::{Atom, Pid};
 
 /// Locking granularity for a port driver.
 ///
-/// Values from `erlang:port_info(Port, locking)`. The OTP type spec at
-/// `erts/preloaded/src/erlang.erl:12284` (and
-/// `erts/preloaded/src/erts_internal.erl:269`) declares
-/// `Locking :: 'false' | 'port_level' | 'driver_level'`. All three are
-/// typed here. The C emitter at `erts/emulator/beam/erl_bif_info.c:3863`
-/// currently only branches on the two driver-locking modes; a future
-/// driver-model change or a third-party port driver could still produce
-/// `false` per the spec. The spec is the contract.
+/// Values from `erlang:port_info(Port, locking)`. The OTP type spec
+/// (`erts/preloaded/src/erlang.erl:12284`) declares
+/// `Locking :: 'false' | 'port_level' | 'driver_level'`; all three are
+/// typed here. In practice the in-tree drivers emit `port_level` or
+/// `driver_level`; `false` is kept for spec completeness and for
+/// third-party drivers that may produce it.
 ///
 /// Reference: `erts/doc/references/erlang.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Locking {
-    /// `false` -- no locking. Currently unreachable from the in-tree C
-    /// emitter (`erl_bif_info.c:3863`); kept for spec completeness and
-    /// future-proofing against driver-model changes or third-party
-    /// drivers.
+    /// `false` -- no locking. Not emitted by the in-tree drivers in
+    /// practice; kept for spec completeness and for third-party drivers
+    /// that may produce it.
     None,
     /// `port_level` -- port-specific locking.
     PortLevel,
@@ -54,12 +51,10 @@ pub enum Locking {
 /// The item `registered_name` only appears if the port has a name;
 /// absent in the proplist when the port is anonymous.
 ///
-/// `os_pid` is always emitted by OTP 26-29: `ERTS_PORT_INFO_1_ITEMS`
-/// (`erl_port.h:100-108`) includes `am_os_pid` unconditionally, and
-/// `erts_bld_port_info` (`erl_bif_info.c:3801-3804`) always returns a
-/// value. The VALUE differs: `undefined` for non-spawned ports, a
-/// non-negative integer for ports opened with `spawn` or
-/// `spawn_executable`.
+/// `os_pid` is always emitted by OTP 26+; the value differs by port
+/// type: `undefined` for non-spawned ports (such as `fd` or
+/// `spawn_fd`), a non-negative integer for ports opened with `spawn`
+/// or `spawn_executable`.
 ///
 /// The decoder populates each field from the proplist; unknown keys are
 /// silently ignored (forward-compatibility for newer OTP versions).
