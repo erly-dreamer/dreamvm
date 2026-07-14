@@ -47,14 +47,14 @@ impl PgClient<DistConnection> {
 impl<A: Adapter> PgClient<A> {
     /// Build a `PgClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`PgClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock::MockAdapter`.
+    /// Use this when sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke). It
+    /// bypasses [`PgClient::connect`] when the consumer already holds
+    /// an authenticated `(adapter, rpc, peer_info)` triple; chain
+    /// several client constructors on a single connection without
+    /// re-running EPMD lookup + dist handshake. Also the entry point
+    /// tests use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
@@ -88,25 +88,25 @@ impl<A: Adapter> PgClient<A> {
 
     /// Query `pg:which_groups(Scope)`.
     ///
-    /// Returns the list of non-empty group names currently known in the scope.
-    /// Groups are arbitrary `Term` values per the OTP type definition
-    /// (`group() :: term()`).
+    /// Returns the list of non-empty group names currently known in the
+    /// scope. Groups are arbitrary `Term` values per the OTP type
+    /// definition (`group() :: term()`).
     ///
-    /// **Unknown scope is asymmetric with [`get_members`](Self::get_members) /
-    /// [`get_local_members`](Self::get_local_members).** `which_groups/1`
-    /// (`pg.erl` lines 411-413) calls `ets:match` with **no `try`/`catch`**
-    /// around it; an unknown scope therefore lets the ETS `badarg` escape,
-    /// the rex worker exits, and the reply arrives as
+    /// **Unknown scope is asymmetric with [`get_members`](Self::get_members)
+    /// and [`get_local_members`](Self::get_local_members).** `which_groups/1`
+    /// (`pg.erl` lines 411-413) calls `ets:match` with no `try`/`catch`
+    /// around it; an unknown scope lets the ETS `badarg` escape, the rex
+    /// worker exits, and the reply arrives as
     /// `{badrpc, {'EXIT', {badarg, _}}}`. This wrapper surfaces that as
-    /// [`Err(PgClientError::BadRpc)`](PgClientError::BadRpc) (via
-    /// `rpc.erl::execute_call/3` lines 306-323) -- it is **not** an
-    /// empty-list reply. Contrast with `get_members/2`
-    /// (lines 369-375) and `get_local_members/2` (lines 391-398), which
-    /// both wrap their `ets:lookup_element` in `try`/`catch error:badarg -> []`
-    /// and so return `[]` for an unknown scope. The asymmetry is in OTP
-    /// itself, not in this client.
+    /// [`PgClientError::BadRpc`] (via `rpc.erl::execute_call/3` lines
+    /// 306-323); it is not an empty-list reply. By contrast,
+    /// `get_members/2` (lines 369-375) and `get_local_members/2` (lines
+    /// 391-398) wrap their `ets:lookup_element` in
+    /// `try`/`catch error:badarg -> []` and return `[]` for an unknown
+    /// scope. The asymmetry is in OTP itself, not in this client.
     ///
-    /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
+    /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines
+    /// 403-413.
     pub fn which_groups(&mut self, scope: Atom) -> Result<Vec<Term>, PgClientError> {
         let reply = self.0.run_rpc(encode_which_groups_call(scope))?;
         parse_which_groups_reply(reply, "pg:which_groups").map_err(Into::into)

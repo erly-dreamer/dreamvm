@@ -53,16 +53,8 @@ pub enum PgClientError {
         reason: Box<Term>,
     },
 
-    /// RPC reply was an unexpected shape. Two real-world triggers:
-    ///
-    /// 1. **`which_groups` against an unknown scope.** `pg:which_groups/1`
-    ///    (`pg.erl` lines 411-413) has **no `try`/`catch`** around its
-    ///    `ets:match` call, so an unknown scope lets the ETS `badarg`
-    ///    propagate; the rex worker exits and the reply arrives as
-    ///    `{badrpc, {'EXIT', {badarg, _}}}`. This now surfaces as `BadRpc`.
-    /// 2. **Malformed envelope.** A reply term that is not a list at
-    ///    all -- e.g. a bare atom or tuple where the wire shape demands
-    ///    `[Term]` or `[pid()]`.
+    /// RPC reply was an unexpected shape (e.g. a non-list where the wire
+    /// shape demands `[Term]` or `[pid()]`).
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote call whose reply was malformed.
@@ -94,7 +86,7 @@ pub enum PgClientError {
         call: &'static str,
     },
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
