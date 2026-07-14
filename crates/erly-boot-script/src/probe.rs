@@ -1,28 +1,28 @@
 /// Returns `true` if `bytes` look like a `.boot` file: an ETF-encoded
 /// `{script, {Name, Vsn}, Instructions}` 3-tuple.
 ///
-/// # Structural check (per ADR 0018)
+/// # Structural check
 ///
 /// All checks are raw byte reads; no ETF decode is performed.
 ///
 /// OTP ETF tag constants (from `erts/emulator/beam/external.h`):
 /// - `VERSION_MAGIC`       = 131 (0x83)
 /// - `SMALL_TUPLE_EXT`     = 104 (`'h'`)
-/// - `ATOM_EXT`            = 100 (`'d'`) -- 2-byte big-endian length prefix
-/// - `SMALL_ATOM_EXT`      = 115 (`'s'`) -- 1-byte length prefix
-/// - `ATOM_UTF8_EXT`       = 118 (`'v'`) -- 2-byte big-endian length prefix
-/// - `SMALL_ATOM_UTF8_EXT` = 119 (`'w'`) -- 1-byte length prefix
+/// - `ATOM_EXT`            = 100 (`'d'`): 2-byte big-endian length prefix
+/// - `SMALL_ATOM_EXT`      = 115 (`'s'`): 1-byte length prefix
+/// - `ATOM_UTF8_EXT`       = 118 (`'v'`): 2-byte big-endian length prefix
+/// - `SMALL_ATOM_UTF8_EXT` = 119 (`'w'`): 1-byte length prefix
 ///
 /// Expected layout:
 ///
 /// ```text
-/// bytes[0] = 0x83         -- ETF version
-/// bytes[1] = 104          -- SMALL_TUPLE_EXT
-/// bytes[2] = 3            -- arity 3
-/// bytes[3] = atom_tag     -- ATOM_EXT (100), SMALL_ATOM_EXT (115),
+/// bytes[0] = 0x83         : ETF version
+/// bytes[1] = 104          : SMALL_TUPLE_EXT
+/// bytes[2] = 3            : arity 3
+/// bytes[3] = atom_tag     : ATOM_EXT (100), SMALL_ATOM_EXT (115),
 ///                            ATOM_UTF8_EXT (118), or SMALL_ATOM_UTF8_EXT (119)
 /// bytes[4..] = atom_len + atom_bytes
-///                         -- must spell "script" (6 ASCII/UTF-8 bytes)
+///                         : must spell "script" (6 ASCII/UTF-8 bytes)
 /// ```
 ///
 /// Both the one-byte and two-byte length prefix forms are handled. A

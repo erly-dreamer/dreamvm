@@ -1,6 +1,6 @@
 //! `from_term` and `parse_bytes` entry points.
 //!
-//! Converts a `erly_etf::Term` (the `{script, {Name, Vsn}, Instructions}`
+//! Converts an `erly_etf::Term` (the `{script, {Name, Vsn}, Instructions}`
 //! 3-tuple written by `systools_make:generate_script/4` via `term_to_binary/1`)
 //! into a typed [`BootScript`].
 
@@ -14,9 +14,9 @@ use crate::types::{ApplyMfa, BootScript, Instruction};
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// Decode a `erly_etf::Term` into a typed [`BootScript`].
+/// Decode an `erly_etf::Term` into a typed [`BootScript`].
 ///
-/// The input must be the top-level term from a `.boot` file --
+/// The input must be the top-level term from a `.boot` file:
 /// `{script, {Name, Vsn}, Instructions}` as produced by
 /// `systools_make:generate_script/4` via `term_to_binary/1`.
 pub fn from_term(term: Term) -> Result<BootScript, BootScriptError> {
@@ -347,10 +347,10 @@ pub(crate) fn as_proper_list(term: Term) -> Result<Vec<Term>, erly_etf::TermDesc
 /// `LIST_EXT` of `SmallInteger` byte values (see `erly-etf`'s
 /// `Term::List` doc comment). So "string" extraction must handle:
 ///
-/// - `Term::Nil` -- the empty string.
+/// - `Term::Nil`: the empty string.
 /// - `Term::List { elements, tail: Nil }` where each element is
 ///   `SmallInteger(b)` (ASCII byte) or `Integer(cp)` (Unicode codepoint).
-/// - `Term::Binary(bytes)` -- UTF-8 encoded binary; `systools` does not
+/// - `Term::Binary(bytes)`: UTF-8 encoded binary; `systools` does not
 ///   emit binaries for name/vsn slots but the shape is accepted for
 ///   robustness.
 ///

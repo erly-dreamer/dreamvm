@@ -1,45 +1,92 @@
-//! Typed view over OTP `.boot` file term shapes.
+//! Read and write OTP `.boot` files.
 //!
-//! A `.boot` file contains one ETF-encoded Erlang term:
-//! `{script, {Name, Vsn}, Instructions}`. This crate accepts that term
-//! (as a [`erly_etf::Term`] or raw bytes), validates its structure, and
-//! returns a typed [`BootScript`] value with each load-time instruction
-//! modelled as a variant of the [`Instruction`] enum.
+//! A `.boot` file is the load-time program OTP's `systools` emits for a
+//! release and the BEAM emulator's `init` interprets at startup. This
+//! crate parses it into a typed [`BootScript`] with each instruction
+//! modelled as a variant of [`Instruction`], and writes a [`BootScript`]
+//! back out to `.boot` bytes.
 //!
-//! # Entry points
+//! ## Quick start
 //!
-//! - [`parse_bytes`]: parse raw `.boot` bytes into a [`BootScript`].
-//! - [`from_term`]: parse a pre-decoded `erly_etf::Term`.
-//! - [`encode_bytes`]: encode a [`BootScript`] back to `.boot` bytes.
-//! - [`to_term`]: encode a [`BootScript`] to a `erly_etf::Term`.
-//! - [`BootScript::resolve_paths`] / [`resolve_path`]: expand `$ROOT`
-//!   and `$Var` placeholders in `path` instructions (sans-io; the
-//!   caller supplies the bindings).
+//! ```
+//! use erly_boot_script::{
+//!     ApplyMfa, BootScript, Instruction, encode_bytes, parse_bytes,
+//! };
+//! use erly_etf::Term;
+//! use erly_symbols::Atom;
 //!
-//! # Design notes
+//! let script = BootScript {
+//!     name: "myapp".to_string(),
+//!     vsn: "0.1.0".to_string(),
+//!     instructions: vec![
+//!         Instruction::PrimLoad(vec![Atom::known("kernel")]),
+//!         Instruction::Apply(ApplyMfa {
+//!             module: Atom::known("application"),
+//!             function: Atom::known("start_boot"),
+//!             args: vec![Term::Atom(Atom::known("myapp"))],
+//!         }),
+//!     ],
+//! };
 //!
-//! Two input paths: callers with raw `.boot` bytes use [`parse_bytes`];
-//! callers who already hold a decoded `Term` (e.g. from a release tarball
-//! walked by `erly-release`) use [`from_term`]. Both produce the same
-//! [`BootScript`] for the same logical file.
+//! let bytes = encode_bytes(&script);
+//! let reparsed = parse_bytes(&bytes).unwrap();
+//! assert_eq!(reparsed, script);
+//! ```
 //!
-//! Two output paths for symmetric round-trip: [`to_term`] produces the
-//! `{script, {Name, Vsn}, Instructions}` `Term`; [`encode_bytes`] wraps
-//! it with the ETF version prefix. `parse_bytes(encode_bytes(s)) == Ok(s)`
-//! for any well-formed [`BootScript`]; structural round-trip is the
-//! invariant, not byte-level identity (ETF allows multiple encodings of
-//! the same logical term).
+//! ## Background
 //!
-//! The instruction set is closed: `init.erl::eval_script/2` accepts
-//! exactly the seven tags modelled by [`Instruction`]. Unknown tags surface
-//! as [`BootScriptError::UnknownInstruction`] rather than being passed
-//! through opaquely.
+//! A `.boot` file is one ETF-encoded term: the 3-tuple
+//! `{script, {Name, Vsn}, Instructions}`. `systools_make:generate_script/4`
+//! writes it via `term_to_binary/1`; `init.erl::eval_script/2` walks the
+//! instruction list at boot time. Each instruction is a tagged tuple
+//! (`{primLoad, ...}`, `{apply, ...}`, ...) that drives a load-time action.
 //!
-//! Layer 2 per ADR 0001 (depends on `erly-symbols`, `erly-etf`).
-//! Sans-io per ADR 0002. No `unsafe`.
+//! If you are coming from Rust: ETF is Erlang's binary term format, the
+//! role serde plus a binary encoder would play in a Rust-only project, but
+//! the value types are Erlang-specific. This crate sits on top of
+//! [`erly_etf`] and projects the decoded [`erly_etf::Term`] into a typed
+//! view, so you never handle raw wire shapes. The instruction set is
+//! small and closed, mirroring exactly the tags `init.erl::eval_script/2`
+//! accepts.
 //!
-//! See `docs/crates/erly-boot-script.md` for the full scope, performance
-//! budget, test strategy, and open questions.
+//! ## Main entry points
+//!
+//! - [`parse_bytes`] / [`encode_bytes`]: read and write raw `.boot`
+//!   bytes (an ETF term with the leading `131` version byte).
+//! - [`from_term`] / [`to_term`]: read and write a pre-decoded
+//!   [`erly_etf::Term`], for callers who already hold one (for example
+//!   extracted from a release tarball).
+//! - [`BootScript`]: the typed view, holding the name, version, and a
+//!   `Vec` of [`Instruction`]s in source order.
+//! - [`probe`]: cheap byte-level check for whether a slice is a `.boot`
+//!   file, before paying for a full decode.
+//! - [`BootScript::resolve_paths`] / [`resolve_path`]: expand `$ROOT` and
+//!   `$Var` placeholders in `path` instructions; the caller supplies the
+//!   bindings.
+//! - [`BootScriptError`]: typed errors for each failure mode.
+//!
+//! ## Related crates
+//!
+//! - [`erly_etf`]: the external term format codec this crate is built on.
+//!   Byte-level decode and encode happen there.
+//! - [`erly_symbols`]: the [`erly_symbols::Atom`] identity type carried by
+//!   module names and tags.
+//! - `erly-release`, `erly-relup`, `erly-appup`: sibling crates that
+//!   *generate* boot scripts from release specs; this crate *reads* them.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. [`BootScript`]
+//! is `Send + Sync + 'static` and made of owned values (no borrows into
+//! the source [`erly_etf::Term`]). No `unsafe`.
+//!
+//! The crate reads the *shape* of a boot script. It does not execute the
+//! script (call `apply`, load modules, or start kernel processes), and it
+//! does not validate that referenced modules or MFAs exist on disk.
+//! `parse_bytes(encode_bytes(s)) == Ok(s)` holds for any well-formed
+//! [`BootScript`]; byte-level identity with OTP-generated files is not
+//! guaranteed because ETF allows multiple encodings of the same logical
+//! term.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -69,7 +116,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<BootScript, BootScriptError> {
     decoding::parse_bytes(bytes)
 }
 
-/// Parse a `erly_etf::Term` into a typed [`BootScript`].
+/// Parse an `erly_etf::Term` into a typed [`BootScript`].
 ///
 /// The input must be the top-level term from a `.boot` file:
 /// `{script, {Name, Vsn}, Instructions}` as produced by
@@ -92,7 +139,7 @@ pub fn encode_bytes(script: &BootScript) -> Vec<u8> {
     encoding::encode_bytes(script)
 }
 
-/// Encode a [`BootScript`] as a `erly_etf::Term`.
+/// Encode a [`BootScript`] as an `erly_etf::Term`.
 ///
 /// Produces the canonical `{script, {Name, Vsn}, Instructions}` 3-tuple.
 /// The result is valid input to [`from_term`].

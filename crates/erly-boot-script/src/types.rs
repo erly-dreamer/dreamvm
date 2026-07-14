@@ -42,23 +42,23 @@ pub struct BootScript {
 /// release, the enum gains a variant deliberately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Instruction {
-    /// `{preLoaded, [Modules]}` -- modules already loaded into the
-    /// runtime by ERTS before any boot-script instruction runs.
-    /// Informational at this point in `eval_script`; reserved so `init`
-    /// can answer `code:all_loaded/0`-style queries.
+    /// `{preLoaded, [Modules]}`: modules already loaded into the runtime
+    /// by ERTS before any boot-script instruction runs. Informational at
+    /// this point in `eval_script`; reserved so `init` can answer
+    /// `code:all_loaded/0`-style queries.
     PreLoaded(Vec<Atom>),
 
-    /// `{progress, Info}` -- a milestone marker.
+    /// `{progress, Info}`: a milestone marker.
     ///
     /// `Info` is an arbitrary term carried as-is; in practice OTP only
     /// writes atoms (`preloaded`, `kernel_load_completed`,
     /// `modules_loaded`, `init_kernel_started`, `started`, ...) but the
-    /// grammar imposes no restriction -- `init:get_status/0` types
-    /// `ProvidedStatus` as `term()`.  `init` records the value so
+    /// grammar imposes no restriction. `init:get_status/0` types
+    /// `ProvidedStatus` as `term()`; `init` records the value so
     /// `init:get_status/0` can surface boot progress.
     Progress(Term),
 
-    /// `{path, [Paths]}` -- additions to the code-search path.
+    /// `{path, [Paths]}`: additions to the code-search path.
     ///
     /// Each entry is a string (often containing `$ROOT` or `$<Var>`
     /// substitution placeholders). `init` may ignore the instruction
@@ -66,22 +66,22 @@ pub enum Instruction {
     /// flag.
     Path(Vec<String>),
 
-    /// `{primLoad, [Modules]}` -- modules to load via the primitive loader.
+    /// `{primLoad, [Modules]}`: modules to load via the primitive loader.
     ///
     /// In embedded mode `init` loads them eagerly; in interactive mode
     /// loading is deferred to the code server. Order within the list is
     /// preserved.
     PrimLoad(Vec<Atom>),
 
-    /// `{kernel_load_completed}` -- 0-element tag tuple marking the
+    /// `{kernel_load_completed}`: a 0-element tag tuple marking the
     /// transition from kernel-load to user-load phase.
     ///
     /// `init` switches `prim_load` mode based on the embedded flag at
     /// this point.
     KernelLoadCompleted,
 
-    /// `{kernelProcess, Server, {Mod, Fun, Args}}` -- a kernel process
-    /// to start in the kernel supervision tree.
+    /// `{kernelProcess, Server, {Mod, Fun, Args}}`: a kernel process to
+    /// start in the kernel supervision tree.
     ///
     /// `init` monitors and registers it under `Server`.
     KernelProcess {
@@ -91,7 +91,7 @@ pub enum Instruction {
         mfa: ApplyMfa,
     },
 
-    /// `{apply, {Mod, Fun, Args}}` -- arbitrary MFA to apply during boot.
+    /// `{apply, {Mod, Fun, Args}}`: an arbitrary MFA to apply during boot.
     ///
     /// Used by `systools` to bootstrap application startup
     /// (`application:start_boot/2` for each application in the release).
@@ -104,7 +104,7 @@ pub enum Instruction {
 
 /// A module-function-arguments triple carried by boot-script instructions.
 ///
-/// Distinct from the identity `erly_symbols::Mfa` -- this carries literal
+/// Distinct from the identity `erly_symbols::Mfa`: this carries literal
 /// apply/3 argument terms rather than an arity integer.
 ///
 /// `args` is `Vec<Term>` because `apply/3` semantics make the arguments

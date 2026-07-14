@@ -2,8 +2,8 @@
 //!
 //! OTP `.boot` scripts store `{path, Paths}` entries with leading
 //! substitution placeholders (`$ROOT/lib/kernel-x/ebin`,
-//! `$MYAPP/ebin`). The running emulator expands them at boot time --
-//! see `init.erl::fix_path/2` -> `add_var/2` (OTP
+//! `$MYAPP/ebin`). The running emulator expands them at boot time; see
+//! `init.erl::fix_path/2` -> `add_var/2` (OTP
 //! `erts/preloaded/src/init.erl`). This module reproduces that
 //! expansion sans-io: the caller supplies the variable bindings (the
 //! emulator root dir as `ROOT`, plus any `-boot_var Key Value`
@@ -17,7 +17,7 @@
 //!   (`add_var(Path, _) -> Path`).
 //! - The variable name runs from the `$` to the **first `/`** (or to
 //!   end-of-string). `init.erl::extract_var/2` splits on `$/`.
-//! - On a bound variable, the result is `Value ++ "/" ++ Rest` -- OTP
+//! - On a bound variable, the result is `Value ++ "/" ++ Rest`; OTP
 //!   unconditionally re-inserts a `/` between the value and the
 //!   remainder. So `$ROOT/lib` with `ROOT=/usr/lib/erlang` yields
 //!   `/usr/lib/erlang/lib`, and a bare `$ROOT` (no trailing slash)
@@ -58,8 +58,7 @@ pub enum ResolveError {
 /// binding per `-boot_var Key Value` flag the consumer honours.
 ///
 /// Returns the resolved path, or [`ResolveError::UnboundVariable`] when
-/// a leading `$Var` has no binding -- matching OTP, which terminates
-/// boot in that case.
+/// a leading `$Var` has no binding; OTP terminates boot in that case.
 ///
 /// ```
 /// use erly_boot_script::resolve::resolve_path;
