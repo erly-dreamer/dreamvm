@@ -37,7 +37,7 @@ use corosensei::Yielder;
 use dreamvm_error::Exception;
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
-    classify_with_kernel,
+    classify_with_kernel, classify_with_kernel_scoped,
 };
 use dreamvm_nif::imports::{
     BeamImportRegistration, FiberImportHost, ImportError, raised_import_error,
@@ -215,6 +215,14 @@ pub struct Fiber<'y> {
 }
 
 impl<'y> Fiber<'y> {
+    fn classify<T: Decode>(&self, term: Term) -> Delivery<T> {
+        let term = OffHeapTerm::detach(&term);
+        match channel::reply_scope() {
+            Some(scope) => classify_with_kernel_scoped(term, self.kernel_mask, &scope),
+            None => classify_with_kernel(term, self.kernel_mask),
+        }
+    }
+
     /// Wrap a coroutine yield handle as a `Fiber`. `on_init_ack` fires at the
     /// first receive verb (the init-done ack); pass `None` for a fiber with no
     /// init handshake. Called by [`FiberFuture::from_body`](crate::FiberFuture::from_body)
@@ -247,9 +255,7 @@ impl<'y> Fiber<'y> {
         channel::record_desire(Desire::MailboxAny { deadline_ms: None });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::Message(term) => {
-                classify_with_kernel::<T>(OffHeapTerm::detach(&term), self.kernel_mask)
-            }
+            Resume::Message(term) => self.classify(term),
             other => unreachable!("recv resumed with {other:?}, expected Message"),
         }
     }
@@ -269,10 +275,7 @@ impl<'y> Fiber<'y> {
         });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::Message(term) => Some(classify_with_kernel::<T>(
-                OffHeapTerm::detach(&term),
-                self.kernel_mask,
-            )),
+            Resume::Message(term) => Some(self.classify(term)),
             Resume::TimedOut => None,
             other => unreachable!("try_recv resumed with {other:?}, expected Message | TimedOut"),
         }
@@ -289,10 +292,7 @@ impl<'y> Fiber<'y> {
         });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::Message(term) => Ok(classify_with_kernel::<T>(
-                OffHeapTerm::detach(&term),
-                self.kernel_mask,
-            )),
+            Resume::Message(term) => Ok(self.classify(term)),
             Resume::TimedOut => Err(RecvTimeout),
             other => unreachable!("recv_for resumed with {other:?}, expected Message | TimedOut"),
         }
@@ -318,10 +318,7 @@ impl<'y> Fiber<'y> {
         });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::Message(term) => Ok(classify_with_kernel::<T>(
-                OffHeapTerm::detach(&term),
-                self.kernel_mask,
-            )),
+            Resume::Message(term) => Ok(self.classify(term)),
             Resume::TimedOut => Err(RecvTimeout),
             other => unreachable!("recv_refs resumed with {other:?}, expected Message | TimedOut"),
         }
@@ -405,11 +402,16 @@ impl<'y> Fiber<'y> {
     ///
     /// # Errors
     ///
-    /// A `ReplyTo` produced by [`classify_with_kernel`] always has a routable
-    /// pid or alias target. The result uses the shared process-effect error type
-    /// so reply code composes the same way across all process homes.
+    /// A `ReplyTo` returned by this fiber's receive methods must belong to the
+    /// same VM. The result uses the shared process-effect error type so reply
+    /// code composes the same way across all process homes.
     pub fn reply(&mut self, to: ReplyTo, value: impl Encode) -> Result<(), ProcessEffectError> {
-        let (dest, msg) = to.into_reply_message(value);
+        let (dest, msg) = match channel::reply_scope() {
+            Some(scope) => to
+                .into_reply_message_for(&scope, value)
+                .map_err(ProcessEffectError::ReplyScope)?,
+            None => to.into_reply_message(value),
+        };
         self.yield_send(Desire::Send { dest, msg })
     }
 

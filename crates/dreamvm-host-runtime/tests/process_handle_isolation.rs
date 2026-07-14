@@ -5,10 +5,10 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, HandleCall, IntoNodeDest, NoMessage, NodeDest, NodeDestError, SchedulerRuntime,
-    TypedAction, TypedCallReply, TypedGenServer, calls,
+    CallError, HandleCall, IntoNodeDest, NoMessage, NodeDest, NodeDestError, ProcessSpec,
+    SchedulerRuntime, SendError, TypedAction, TypedCallReply, TypedGenServer, calls,
 };
-use dreamvm_messaging::Request;
+use dreamvm_messaging::{Delivery, ProcessEffectError, ReplyScopeError, Request};
 use dreamvm_nif::{Decode, Encode, TermRef};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -125,4 +125,117 @@ fn colliding_pids_never_cross_vm_process_handles() {
     ));
     assert_eq!(process_c.call_blocking(Get).expect("read C"), 0);
     assert_eq!(process_c.call_blocking(Add(3)).expect("call C"), 3);
+}
+
+#[test]
+fn detached_reply_capabilities_remain_bound_to_their_vm() {
+    let vm_a = runtime();
+    let vm_b = runtime();
+    let node_a = vm_a.node().clone();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let server = node_a
+        .spawn_process_blocking(ProcessSpec::async_task(
+            atom("reply_scope_server"),
+            move |mut ctx| async move {
+                while let Some(delivery) = ctx.recv::<Add>().await {
+                    if let Delivery::Call { from, .. } = delivery {
+                        reply_tx.send(from).expect("hand reply to detached work");
+                    }
+                }
+                Ok(())
+            },
+        ))
+        .expect("spawn reply-scope server");
+
+    let foreign_call = {
+        let node = node_a.clone();
+        let server = server.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("call runtime");
+            runtime.block_on(node.call(&server, Add(7), std::time::Duration::from_millis(50)))
+        })
+    };
+    let foreign_reply = reply_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("server exposes first reply capability");
+    assert!(matches!(
+        vm_b.node().reply(foreign_reply, 7_i64),
+        Err(SendError::ReplyScope(ReplyScopeError::ForeignVm))
+    ));
+    assert!(matches!(
+        foreign_call.join().expect("foreign call thread"),
+        Err(CallError::Timeout)
+    ));
+
+    let (cross_tx, cross_rx) = tokio::sync::oneshot::channel();
+    let (cross_result_tx, cross_result_rx) = std::sync::mpsc::channel();
+    vm_b.node()
+        .spawn_process_blocking(ProcessSpec::async_task(
+            atom("foreign_reply_context"),
+            move |mut ctx| async move {
+                ctx.ready();
+                let reply = cross_rx.await.expect("receive foreign reply capability");
+                cross_result_tx
+                    .send(ctx.reply(reply, 8_i64))
+                    .expect("report context reply result");
+                Ok(())
+            },
+        ))
+        .expect("spawn foreign reply context");
+    let context_call = {
+        let node = node_a.clone();
+        let server = server.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("call runtime");
+            runtime.block_on(node.call(&server, Add(8), std::time::Duration::from_millis(50)))
+        })
+    };
+    let context_reply = reply_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("server exposes context reply capability");
+    assert!(
+        cross_tx.send(context_reply).is_ok(),
+        "send capability to foreign process context"
+    );
+    assert!(matches!(
+        cross_result_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("foreign context reports reply result"),
+        Err(ProcessEffectError::ReplyScope(ReplyScopeError::ForeignVm))
+    ));
+    assert!(matches!(
+        context_call.join().expect("context call thread"),
+        Err(CallError::Timeout)
+    ));
+
+    let local_call = {
+        let node = node_a.clone();
+        let server = server.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("call runtime");
+            runtime.block_on(node.call(&server, Add(9), std::time::Duration::from_secs(5)))
+        })
+    };
+    let local_reply = reply_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("server exposes second reply capability");
+    node_a
+        .reply(local_reply, 9_i64)
+        .expect("originating node accepts detached reply");
+    assert_eq!(
+        local_call
+            .join()
+            .expect("local call thread")
+            .expect("local reply arrives"),
+        9
+    );
 }

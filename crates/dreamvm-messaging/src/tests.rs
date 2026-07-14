@@ -310,6 +310,28 @@ fn reply_alias_form_sends_alias_tagged_tuple_to_the_alias_ref() {
     assert!(matches!(tail.view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
 }
 
+#[test]
+fn process_home_reply_scope_rejects_unbound_and_foreign_capabilities() {
+    let own = crate::ReplyScope::new();
+    let foreign = crate::ReplyScope::new();
+
+    assert_eq!(
+        reply_to(false).check_scope(&own),
+        Err(crate::ReplyScopeError::Unbound)
+    );
+    let bound = reply_to(false).bind_scope(&own);
+    assert_eq!(
+        bound.check_scope(&foreign),
+        Err(crate::ReplyScopeError::ForeignVm)
+    );
+    assert!(
+        reply_to(false)
+            .bind_scope(&own)
+            .into_reply_message_for(&own, Pong { seq: 3 })
+            .is_ok()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // gen_call_send
 // ---------------------------------------------------------------------------

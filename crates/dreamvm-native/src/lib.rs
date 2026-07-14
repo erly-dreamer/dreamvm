@@ -191,7 +191,7 @@ pub mod messaging {
     pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
         Delivery, Dest, DestError, IntoDest, OffHeapTerm, ProcessEffectError, ProcessMonitor,
-        ReplyError, ReplyTo, classify,
+        ReplyError, ReplyScopeError, ReplyTo, classify,
     };
     pub use dreamvm_nif_derive::NativeRequest as Request;
 }
@@ -342,8 +342,8 @@ pub mod process {
     //! any context's `send` method for typed pid or registered-name messages;
     //! all three also provide `reply`, local-pid link and monitor effects, and
     //! scheduler-owned one-shot timers. A `ReplyTo` moved into detached work
-    //! can instead use [`reply_via`](crate::messaging::ReplyTo::reply_via) with
-    //! a [`Node`].
+    //! can instead be answered with [`Node::reply`], which verifies that the
+    //! capability came from the same VM.
     //!
     //! Process bodies return `Result<(), `[`ExitReason`]`>`; the result becomes
     //! the process exit reason. [`ExitReasonExt`] supplies `shutdown` and `stop`
@@ -605,7 +605,7 @@ pub mod prelude {
     pub use crate::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
     pub use crate::messaging::{
         Delivery, Dest, DestError, IntoDest, OffHeapTerm, ProcessEffectError, ProcessMonitor,
-        ReplyError, ReplyTo, Request, classify,
+        ReplyError, ReplyScopeError, ReplyTo, Request, classify,
     };
     pub use crate::process::{
         AsyncCtx, Atom, AutoShutdown, CallError, CallReply, CastReply, Child, ChildType,

@@ -16,7 +16,7 @@
 //! it with no further conversion: each variant maps one-to-one onto an
 //! existing `ProcessTable` primitive (see the per-variant docs).
 
-use dreamvm_messaging::ProcessEffectError;
+use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 use dreamvm_term::OffHeapTerm;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -30,6 +30,7 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 pub struct HostOpSender {
     tx: std::sync::mpsc::Sender<HostOp>,
     notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    reply_scope: ReplyScope,
 }
 
 /// The scheduler dropped its trusted host-effect receiver.
@@ -49,10 +50,12 @@ impl HostOpSender {
     pub fn new(
         tx: std::sync::mpsc::Sender<HostOp>,
         notify: std::sync::Arc<tokio::sync::Notify>,
+        reply_scope: ReplyScope,
     ) -> Self {
         Self {
             tx,
             notify: Some(notify),
+            reply_scope,
         }
     }
 
@@ -61,7 +64,17 @@ impl HostOpSender {
     /// Background schedulers must use [`Self::new`] so work queued after an
     /// idle transition cannot wait for a polling backstop.
     pub fn without_wake(tx: std::sync::mpsc::Sender<HostOp>) -> Self {
-        Self { tx, notify: None }
+        Self {
+            tx,
+            notify: None,
+            reply_scope: ReplyScope::new(),
+        }
+    }
+
+    /// The VM identity used to bind process-home reply capabilities.
+    #[doc(hidden)]
+    pub fn reply_scope(&self) -> &ReplyScope {
+        &self.reply_scope
     }
 
     /// Queue one effect and wake the scheduler when the queue accepted it.

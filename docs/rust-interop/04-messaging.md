@@ -135,9 +135,10 @@ another task when `T` is `Send`. `Delivery::borrow()` returns a `TermRef` only
 for `Foreign`; reasons are available from their own owned fields.
 
 Kernel event variants are only classified after the corresponding source has
-been enabled. The current public fiber surface can enable pg membership events
-with `Fiber::pg_monitor`. OS-signal and node-topology subscription helpers are
-not yet exposed through the application-facing process homes.
+been enabled. Fibers can enable pg membership events with `Fiber::pg_monitor`,
+and every process home can subscribe to node topology with `monitor_nodes`.
+OS-signal subscription is not yet exposed through the application-facing
+process homes.
 
 ## Reply now or later
 
@@ -154,8 +155,9 @@ tracing and sequential-trace propagation. Code that already has an in-VM
 `Env` can use `from.reply(env, response)`.
 
 If ownership of the reply leaves the receiving process, move the `ReplyTo`
-into that work and use `from.reply_via(&node, response)`. That form is for
-detached work, where there is no longer a process context to apply the effect.
+into that work and use `node.reply(from, response)`. The node rejects a reply
+capability received by another VM. This form is for detached work, where there
+is no longer a process context to apply the effect.
 
 You can move a `ReplyTo` into state and answer later. While it is outstanding,
 do not block the receive loop on work that may call back into the same process;

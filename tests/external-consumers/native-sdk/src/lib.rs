@@ -179,6 +179,15 @@ pub fn own_protocol_term(value: &Pong) -> Result<Pong, ConvError> {
     OwnedTerm::encode(value).decode()
 }
 
+/// Detached work can answer only through the VM that received the call.
+pub fn reply_from_detached_work(
+    node: &Node,
+    from: ReplyTo,
+    value: Pong,
+) -> Result<(), SendError> {
+    node.reply(from, value)
+}
+
 #[derive(Debug, DecodeRef)]
 pub struct BorrowedLabel<'a> {
     pub label: &'a str,

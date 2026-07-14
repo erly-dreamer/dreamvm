@@ -43,13 +43,13 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (149 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (150 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names the 149 items from
+`use dreamvm_native::prelude::*` names the 150 items from
 non-internal modules below. Internal modules remain available through
 explicit imports. The inventory check requires the prelude and the union of
 non-internal modules to match.
@@ -79,7 +79,7 @@ non-internal modules to match.
 | `TermBuilder` | `dreamvm-nif` |
 | `TermRef` | `dreamvm-nif` |
 
-### `dreamvm_native::messaging` -- tier `experimental` (11 items)
+### `dreamvm_native::messaging` -- tier `experimental` (12 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -91,6 +91,7 @@ non-internal modules to match.
 | `ProcessEffectError` | `dreamvm-messaging` |
 | `ProcessMonitor` | `dreamvm-messaging` |
 | `ReplyError` | `dreamvm-messaging` |
+| `ReplyScopeError` | `dreamvm-messaging` |
 | `ReplyTo` | `dreamvm-messaging` |
 | `Request` | `dreamvm-messaging` |
 | `classify` | `dreamvm-messaging` |

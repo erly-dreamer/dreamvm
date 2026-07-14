@@ -406,8 +406,11 @@ pub struct Scheduler {
     /// The single concrete latency pool.
     pool: Pool<LatencyPolicy>,
     /// The shared process table (lifecycle registry).
-    /// The shared process table (lifecycle registry).
     table: ProcessTable,
+    /// Opaque VM identity shared by every scheduler and host handle in this
+    /// runtime. It prevents a reply capability from one local VM being used in
+    /// another VM whose canonical pid/ref values happen to collide.
+    reply_scope: dreamvm_node_substrate::ReplyScope,
     /// VM environment: atoms, BIF tables, ETS registry, module registry,
     /// code server, code path, persistent terms, and VM-wide registries.
     ///
@@ -952,6 +955,7 @@ impl Scheduler {
         let mut sched = Self {
             pool: Pool::new(),
             table,
+            reply_scope: dreamvm_node_substrate::ReplyScope::new(),
             env: Arc::new(env),
             slot_context_cache,
             runtime_helper_pid,
@@ -1066,6 +1070,7 @@ impl Scheduler {
         let sched = Self {
             pool: Pool::new(),
             table,
+            reply_scope: self.reply_scope.clone(),
             env,
             slot_context_cache,
             runtime_helper_pid,
@@ -2038,6 +2043,7 @@ impl Scheduler {
         dreamvm_node_substrate::HostOpSender::new(
             self.io.host_op_tx.clone(),
             Arc::clone(&self.io.host_op_notify),
+            self.reply_scope.clone(),
         )
     }
 
@@ -2125,6 +2131,7 @@ impl Scheduler {
             self.table.local_node().clone(),
             self.table.arc_pid_gen().next(),
             Arc::clone(&self.io.host_op_notify),
+            self.reply_scope.clone(),
         )
     }
 

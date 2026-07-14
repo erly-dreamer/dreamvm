@@ -5094,7 +5094,7 @@ impl Scheduler {
             // the #47 arena mechanism): the resume payload travels IN, the
             // fiber's next park DESIRE travels OUT. The future never touches
             // the `Process`.
-            dreamvm_fiber::channel::install(resume);
+            dreamvm_fiber::channel::install_scoped(resume, self.reply_scope.clone());
             #[cfg(feature = "unsafe-arena")]
             dreamvm_term::set_current_arena(region_ptr);
             let noop_waker = futures_util::task::noop_waker_ref();

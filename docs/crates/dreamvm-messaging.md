@@ -75,13 +75,10 @@ process body should reply through its local context:
 - `ReplyTo::reply` when an in-scheduler `Env` is already available
 
 Those paths preserve the receiving process as the sender for tracing and
-sequential-trace propagation. `ReplyTo::reply_via` exists for work that has
-deliberately left the receiving process and only retains a runtime handle.
-
-`ReplyTo` contains canonical BEAM identities but does not itself carry a VM
-scope token. Process contexts provide the normal scoped path. Code that moves
-a reply capability between independent VMs has stepped outside the supported
-process-local flow and must keep the originating runtime with it.
+sequential-trace propagation. `Node::reply` serves work that has deliberately
+left the receiving process and only retains a runtime handle. Process-home
+receive paths bind `ReplyTo` to their VM; a process context or `Node` rejects a
+capability from another VM before routing its canonical pid or alias values.
 
 ## Kernel events
 
@@ -102,7 +99,8 @@ The crate depends on:
 - `dreamvm-nif-derive` for `#[derive(Request)]`.
 
 It intentionally has no dependency on Tokio, the process table, or the
-scheduler. Runtime effects cross the `EnvOps` or `ReplyHost` traits instead.
+scheduler. Runtime effects cross `EnvOps` or an opaque VM scope supplied by the
+runtime facade.
 
 ## Verification
 

@@ -32,7 +32,7 @@ use dreamvm_fiber::{
 use crate::node::SpawnProcessError;
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo,
-    classify_with_kernel,
+    classify_with_kernel_scoped,
 };
 use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
 use dreamvm_node_substrate::{
@@ -264,7 +264,9 @@ fn reply_from_process_home(
     reply_to: ReplyTo,
     value: impl Encode,
 ) -> Result<(), ProcessEffectError> {
-    let (target, msg) = reply_to.into_reply_message(value);
+    let (target, msg) = reply_to
+        .into_reply_message_for(host_op_tx.reply_scope(), value)
+        .map_err(ProcessEffectError::ReplyScope)?;
     let dest = if let Some(pid) = target.as_pid() {
         let pid = pid.inner().clone();
         if pid.node() == from.node() {
@@ -546,7 +548,11 @@ impl AsyncCtx {
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().await?;
-        Some(classify_with_kernel::<T>(raw, self.kernel_mask))
+        Some(classify_with_kernel_scoped::<T>(
+            raw,
+            self.kernel_mask,
+            self.host_op_tx.reply_scope(),
+        ))
     }
 
     /// Take the next queued message without waiting for a new one.
@@ -558,7 +564,11 @@ impl AsyncCtx {
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
-            Ok(raw) => Ok(classify_with_kernel::<T>(raw, self.kernel_mask)),
+            Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
+                raw,
+                self.kernel_mask,
+                self.host_op_tx.reply_scope(),
+            )),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Err(TryRecvError::Empty),
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
         }
@@ -867,7 +877,11 @@ impl ThreadCtx {
     pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().ok()?;
-        Some(classify_with_kernel::<T>(raw, self.kernel_mask))
+        Some(classify_with_kernel_scoped::<T>(
+            raw,
+            self.kernel_mask,
+            self.host_op_tx.reply_scope(),
+        ))
     }
 
     /// Take the next queued message without waiting for a new one.
@@ -879,7 +893,11 @@ impl ThreadCtx {
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
-            Ok(raw) => Ok(classify_with_kernel::<T>(raw, self.kernel_mask)),
+            Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
+                raw,
+                self.kernel_mask,
+                self.host_op_tx.reply_scope(),
+            )),
             Err(std::sync::mpsc::TryRecvError::Empty) => Err(TryRecvError::Empty),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
         }
@@ -895,7 +913,11 @@ impl ThreadCtx {
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.recv_timeout(timeout) {
-            Ok(raw) => Ok(classify_with_kernel::<T>(raw, self.kernel_mask)),
+            Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
+                raw,
+                self.kernel_mask,
+                self.host_op_tx.reply_scope(),
+            )),
             Err(RecvTimeoutError::Timeout) => Err(RecvTimeout::Timeout),
             Err(RecvTimeoutError::Disconnected) => Err(RecvTimeout::Closed),
         }

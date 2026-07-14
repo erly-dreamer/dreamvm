@@ -3,6 +3,43 @@
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_nif::Encode;
 use dreamvm_term::{Pid, Ref, ReprView, Term};
+use std::sync::Arc;
+
+/// Opaque identity for the VM that produced a process-home reply capability.
+///
+/// Runtime crates share one value across every scheduler and host handle for a
+/// VM. Application code never constructs or inspects it.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ReplyScope(Arc<()>);
+
+impl ReplyScope {
+    /// Create a scope for one VM runtime.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(()))
+    }
+
+    /// Whether two handles belong to the same VM runtime.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn same_vm(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Default for ReplyScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for ReplyScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplyScope(..)")
+    }
+}
 
 /// The reply capability carried by [`Delivery::Call`](crate::Delivery::Call).
 ///
@@ -24,24 +61,32 @@ pub struct ReplyTo {
     /// selects the reply target (alias ref vs caller pid) and the tag shape
     /// sent back at element 0 of `{Tag, Reply}`.
     alias: bool,
+    /// The VM whose process-home receive path classified this capability.
+    /// `None` is reserved for the immediate in-scheduler [`Self::reply`] path,
+    /// where the caller classified a raw envelope against its current `Env`.
+    scope: Option<ReplyScope>,
 }
 
-/// A runtime capable of delivering a reply after work leaves its process home.
-///
-/// Process contexts provide their own `reply` methods so ordinary replies keep
-/// the process pid as their sender. A detached task that owns a [`ReplyTo`] can
-/// use a host instead; `dreamvm-host-runtime` implements this trait for `Node`.
-pub trait ReplyHost {
-    /// Why a delivery failed (the host's own transport error).
-    type Error;
-
-    /// Deliver the pre-built reply `msg` to `target`.
-    ///
-    /// `target` is either the caller pid for the plain-reference form or a
-    /// process alias reference for the OTP 24+ alias form. Delivery to a spent
-    /// alias succeeds without producing a mailbox message.
-    fn deliver(&self, target: Term, msg: Term) -> Result<(), Self::Error>;
+/// Why a process-home reply capability could not be used with a runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyScopeError {
+    /// The capability was parsed from a raw term rather than received through
+    /// a process context.
+    Unbound,
+    /// The capability belongs to a different VM runtime.
+    ForeignVm,
 }
+
+impl std::fmt::Display for ReplyScopeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unbound => f.write_str("reply capability is not bound to a VM"),
+            Self::ForeignVm => f.write_str("reply capability belongs to another VM"),
+        }
+    }
+}
+
+impl std::error::Error for ReplyScopeError {}
 
 /// Why [`ReplyTo::reply`] could not deliver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,12 +94,18 @@ pub enum ReplyError {
     /// The reply target was structurally invalid. A dead pid or spent alias is
     /// not an error; the reply is dropped.
     BadTarget,
+    /// A process-home capability was passed to the immediate `Env` reply path.
+    /// Use the originating process context or `Node` handle instead.
+    ProcessHomeCapability,
 }
 
 impl std::fmt::Display for ReplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadTarget => f.write_str("reply target was neither a pid nor a process alias"),
+            Self::ProcessHomeCapability => f.write_str(
+                "process-home reply capability requires its originating context or Node",
+            ),
         }
     }
 }
@@ -78,7 +129,26 @@ impl ReplyTo {
             from_pid,
             reply_ref,
             alias,
+            scope: None,
         })
+    }
+
+    /// Bind a parsed capability to the VM whose process context received it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_scope(mut self, scope: &ReplyScope) -> Self {
+        self.scope = Some(scope.clone());
+        self
+    }
+
+    /// Check that this capability belongs to `scope`.
+    #[doc(hidden)]
+    pub fn check_scope(&self, scope: &ReplyScope) -> Result<(), ReplyScopeError> {
+        match &self.scope {
+            None => Err(ReplyScopeError::Unbound),
+            Some(own) if own.same_vm(scope) => Ok(()),
+            Some(_) => Err(ReplyScopeError::ForeignVm),
+        }
     }
 
     /// Reply through an in-scheduler environment.
@@ -95,33 +165,37 @@ impl ReplyTo {
     /// # Errors
     ///
     /// Returns [`ReplyError::BadTarget`] when the environment rejects the
-    /// reply target as structurally invalid.
+    /// reply target as structurally invalid. A capability received through a
+    /// process home returns [`ReplyError::ProcessHomeCapability`]; answer it
+    /// through that process context or its `Node` instead.
     pub fn reply<E: EnvOps + ?Sized>(
         self,
         env: &mut E,
         value: impl Encode,
     ) -> Result<(), ReplyError> {
+        if self.scope.is_some() {
+            return Err(ReplyError::ProcessHomeCapability);
+        }
         let (target, msg) = self.into_reply_message(value);
         env.send(&target, msg).map_err(|_| ReplyError::BadTarget)
     }
 
-    /// Reply through a runtime [`ReplyHost`].
-    ///
-    /// Use this after moving the capability into work detached from the
-    /// receiving process. Inside a process body, prefer that body's `reply`
-    /// method so tracing and other sender-sensitive behavior retain the
-    /// process identity. This method consumes the capability and returns the
-    /// host's delivery error unchanged.
-    pub fn reply_via<H: ReplyHost>(self, host: &H, value: impl Encode) -> Result<(), H::Error> {
-        let (target, msg) = self.into_reply_message(value);
-        host.deliver(target, msg)
+    /// Build a reply after verifying the VM which owns the capability.
+    #[doc(hidden)]
+    pub fn into_reply_message_for(
+        self,
+        scope: &ReplyScope,
+        value: impl Encode,
+    ) -> Result<(Term, Term), ReplyScopeError> {
+        self.check_scope(scope)?;
+        Ok(self.into_reply_message(value))
     }
 
     /// Build the encoded `(target, {Tag, Reply})` pair used by reply hosts.
     ///
     /// This is runtime plumbing. Application code should use its process
-    /// context's `reply` method, [`reply`](Self::reply), or
-    /// [`reply_via`](Self::reply_via) for detached work.
+    /// context's `reply` method, [`reply`](Self::reply), or `Node::reply` for
+    /// detached work.
     #[doc(hidden)]
     pub fn into_reply_message(self, value: impl Encode) -> (Term, Term) {
         let reply_term = dreamvm_nif::encode_owned_to_term(value);

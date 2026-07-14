@@ -89,9 +89,9 @@ when new effects arrive.
 `AsyncCtx`, `ThreadCtx`, and `Fiber` expose `reply` alongside `send`. Replies
 use the process pid as their sender and pass through ordinary scheduler send
 routing, including tracing, sequential-trace propagation, and delivery to a
-process owned by another scheduler. `ReplyTo::reply_via(&node, value)` remains
-the escape hatch when a process deliberately hands the reply capability to
-detached work.
+process owned by another scheduler. `Node::reply(reply_to, value)` is the
+escape hatch when a process deliberately hands the reply capability to
+detached work. It rejects a capability bound to another VM.
 
 Fibers are the exception to off-scheduler execution. Their coroutine stacks
 run on the scheduler thread and cooperate through receive, send, call, and

@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 
+use dreamvm_messaging::ReplyScope;
 use dreamvm_nif::ExceptionClass;
 use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
@@ -261,6 +262,7 @@ thread_local! {
 struct ChannelState {
     resume: Option<Resume>,
     desire: Option<Desire>,
+    reply_scope: Option<ReplyScope>,
 }
 
 /// Poller side: install the channel with the resume payload for this poll.
@@ -268,6 +270,16 @@ struct ChannelState {
 /// scheduler thread. Panics if a channel is already installed (nested fiber
 /// polls cannot happen: one scheduler thread polls one trap at a time).
 pub fn install(resume: Resume) {
+    install_inner(resume, None);
+}
+
+/// Poller side: install a production fiber channel bound to one VM.
+#[doc(hidden)]
+pub fn install_scoped(resume: Resume, reply_scope: ReplyScope) {
+    install_inner(resume, Some(reply_scope));
+}
+
+fn install_inner(resume: Resume, reply_scope: Option<ReplyScope>) {
     FIBER_CHANNEL.with(|c| {
         let mut slot = c.borrow_mut();
         assert!(
@@ -278,8 +290,19 @@ pub fn install(resume: Resume) {
         *slot = Some(ChannelState {
             resume: Some(resume),
             desire: None,
+            reply_scope,
         });
     });
+}
+
+/// Verb side: clone the VM identity installed for this poll.
+#[doc(hidden)]
+pub fn reply_scope() -> Option<ReplyScope> {
+    FIBER_CHANNEL.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|state| state.reply_scope.clone())
+    })
 }
 
 /// Poller side: tear the channel down after the poll, returning the park

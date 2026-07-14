@@ -49,6 +49,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use dreamvm_messaging::ReplyScope;
 use dreamvm_process::CompletionSender;
 use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
 use erly_symbols::{Atom, Pid, Ref};
@@ -105,6 +106,7 @@ pub struct EvalHandle {
     node: Atom,
     caller: Pid,
     notify: Arc<tokio::sync::Notify>,
+    reply_scope: ReplyScope,
 }
 
 impl EvalHandle {
@@ -137,6 +139,7 @@ impl EvalHandle {
         node: Atom,
         caller: Pid,
         notify: Arc<tokio::sync::Notify>,
+        reply_scope: ReplyScope,
     ) -> Self {
         Self {
             ingress,
@@ -145,7 +148,14 @@ impl EvalHandle {
             node,
             caller,
             notify,
+            reply_scope,
         }
+    }
+
+    /// The VM identity used to validate process-home reply capabilities.
+    #[doc(hidden)]
+    pub fn reply_scope(&self) -> &ReplyScope {
+        &self.reply_scope
     }
 
     /// Arm cancellation for one off-VM eval or call reply alias.
@@ -456,6 +466,7 @@ mod cancellation_guard_tests {
                 node,
                 caller,
                 Arc::new(tokio::sync::Notify::new()),
+                ReplyScope::new(),
             ),
             cleanup_rx,
         )

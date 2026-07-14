@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
-use dreamvm_messaging::{ReplyHost, Request};
+use dreamvm_messaging::{ReplyScopeError, ReplyTo, Request};
 #[cfg(feature = "beam")]
 use dreamvm_nif::BeamException;
 #[cfg(feature = "beam")]
@@ -659,6 +659,27 @@ impl Node {
             node: self.clone(),
             pid,
         }
+    }
+
+    /// Answer a gen call after its [`ReplyTo`] has left the receiving process.
+    ///
+    /// The capability must have been received by a process in this VM. Inside
+    /// the receiving process, prefer its context's `reply` method so tracing
+    /// and sender-sensitive behavior retain that process's identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::ReplyScope`] when the capability was parsed from a
+    /// raw term or belongs to another VM. Dispatch failure is reported through
+    /// [`SendError::Dispatch`]. A spent alias accepts and drops the late reply,
+    /// matching OTP.
+    pub fn reply(&self, reply_to: ReplyTo, value: impl Encode) -> Result<(), SendError> {
+        let (target, msg) = reply_to
+            .into_reply_message_for(self.eval.reply_scope(), value)
+            .map_err(SendError::ReplyScope)?;
+        let dest = reply_target_to_send_dest(&target, self.eval.node())?;
+        let term = OffHeapTerm::detach(&msg).into_term();
+        self.eval.try_send(dest, term).map_err(SendError::Dispatch)
     }
 
     /// Run `module:function(args)` on a fresh crash-isolated runner and decode
@@ -1961,23 +1982,7 @@ impl ProcessHome for home::Fiber {
     }
 }
 
-/// Deliver replies from native process tiers which do not have a BIF call
-/// environment.
-///
-/// Pid targets use ordinary local or remote mailbox routing. Alias references
-/// use the local or peer alias registry, so replies arriving after an alias has
-/// been deactivated are dropped.
-impl ReplyHost for Node {
-    type Error = SendError;
-
-    fn deliver(&self, target: Term, msg: Term) -> Result<(), SendError> {
-        let dest = reply_target_to_send_dest(&target, self.eval.node())?;
-        let term = OffHeapTerm::detach(&msg).into_term();
-        self.eval.try_send(dest, term).map_err(SendError::Dispatch)
-    }
-}
-
-/// Map a `reply_via` target term (a pid or an alias ref, per
+/// Map a detached-reply target term (a pid or an alias ref, per
 /// [`ReplyTo::into_reply_message`](dreamvm_messaging::ReplyTo)) to the substrate
 /// [`SendDest`], keyed on locality exactly as `reply_gen_call` is.
 fn reply_target_to_send_dest(target: &Term, local_node: &Atom) -> Result<SendDest, SendError> {
@@ -2244,8 +2249,10 @@ pub enum SendError {
     /// The blocking path was given a destination that needs async resolution,
     /// or a process handle belonging to another VM.
     Destination(NodeDestError),
-    /// A `reply_via` target term was neither a pid nor an alias reference.
+    /// A detached-reply target term was neither a pid nor an alias reference.
     BadReplyTarget,
+    /// The reply capability was not produced by this VM.
+    ReplyScope(ReplyScopeError),
 }
 
 impl std::fmt::Display for SendError {
@@ -2255,8 +2262,9 @@ impl std::fmt::Display for SendError {
             Self::Resolve(error) => write!(f, "send destination resolution failed: {error}"),
             Self::Destination(error) => write!(f, "send destination invalid: {error}"),
             Self::BadReplyTarget => {
-                write!(f, "reply_via target was neither a pid nor an alias ref")
+                write!(f, "reply target was neither a pid nor an alias ref")
             }
+            Self::ReplyScope(error) => error.fmt(f),
         }
     }
 }
@@ -2267,6 +2275,7 @@ impl std::error::Error for SendError {
             Self::Dispatch(error) => Some(error),
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
+            Self::ReplyScope(error) => Some(error),
             _ => None,
         }
     }

@@ -55,7 +55,7 @@ use erly_node_substrate::{
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
-pub use dreamvm_messaging::ProcessEffectError;
+pub use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 pub use eval::{EvalDispatchError, EvalHandle, EvalPending};
 pub use host_op::{
     HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, ProcessEffectAck,

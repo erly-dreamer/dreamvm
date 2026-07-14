@@ -26,8 +26,9 @@
 //! its original detached term intact. [`classify_with_kernel`] additionally
 //! recognizes node, signal, and pg notifications selected by a [`KernelMask`].
 //!
-//! [`ReplyTo`] answers a received call either through an in-scheduler
-//! [`EnvOps`](dreamvm_bif_traits::EnvOps) or through a runtime [`ReplyHost`].
+//! [`ReplyTo`] answers a received call through an in-scheduler
+//! [`EnvOps`](dreamvm_bif_traits::EnvOps), a native process context, or the
+//! VM-scoped host facade.
 //! [`Dest`] and [`IntoDest`] represent the destination forms accepted by OTP
 //! calls. [`ProcessMonitor`] and [`ProcessEffectError`] are shared by the
 //! native process homes.
@@ -57,13 +58,13 @@ mod request;
 #[cfg(test)]
 mod tests;
 
-pub use delivery::{Delivery, classify, classify_with_kernel};
+pub use delivery::{Delivery, classify, classify_with_kernel, classify_with_kernel_scoped};
 pub use dest::{Dest, DestError, IntoDest};
 pub use env_import::EnvImportHost;
 pub use gen_call::{GenCallError, GenCallRefs, gen_call_send};
 pub use kernel::{NodeDownReason, NodeInfo, NodeType};
 pub use lifecycle::{ProcessEffectError, ProcessMonitor};
-pub use reply::{ReplyError, ReplyHost, ReplyTo};
+pub use reply::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
 pub use request::Request;
 
 /// The kernel-subscription vocabulary the `Env` verbs take and `ProcessFlags`

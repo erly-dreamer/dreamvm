@@ -13,7 +13,7 @@ use dreamvm_error::MailboxAwait;
 use dreamvm_fiber::{Desire, FiberFuture, Resume};
 use dreamvm_node_substrate::{
     EvalHandle, EvalPending, HostMonitorTarget, HostOp, ProcessEffectError, ProcessEffectOutcome,
-    SendDest, SubstrateQuery,
+    ReplyScope, SendDest, SubstrateQuery,
 };
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
@@ -87,6 +87,7 @@ pub struct ProcessKernel {
     fibers: HashMap<ErlPid, NativeFiber>,
     eval_pending: EvalPending,
     external_ingress_notify: Arc<tokio::sync::Notify>,
+    reply_scope: ReplyScope,
 }
 
 // SAFETY: `ProcessKernel` is the native runtime's exclusive ownership
@@ -149,6 +150,7 @@ impl ProcessKernel {
             fibers: HashMap::new(),
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
+            reply_scope: ReplyScope::new(),
         }
     }
 
@@ -188,6 +190,7 @@ impl ProcessKernel {
         dreamvm_node_substrate::HostOpSender::new(
             self.host_op_tx.clone(),
             Arc::clone(&self.external_ingress_notify),
+            self.reply_scope.clone(),
         )
     }
 
@@ -221,6 +224,7 @@ impl ProcessKernel {
             self.table.local_node().clone(),
             self.table.arc_pid_gen().next(),
             Arc::clone(&self.external_ingress_notify),
+            self.reply_scope.clone(),
         )
     }
 
@@ -768,7 +772,10 @@ impl ProcessKernel {
             if let Some(resume) = resume {
                 fiber.resume = resume;
             }
-            dreamvm_fiber::channel::install(std::mem::replace(&mut fiber.resume, Resume::Start));
+            dreamvm_fiber::channel::install_scoped(
+                std::mem::replace(&mut fiber.resume, Resume::Start),
+                self.reply_scope.clone(),
+            );
             let mut context = Context::from_waker(noop_waker_ref());
             let polled = Pin::new(&mut fiber.future).poll(&mut context);
             let desire = dreamvm_fiber::channel::take_down();

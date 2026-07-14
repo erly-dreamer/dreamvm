@@ -6,7 +6,7 @@ use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::kernel::NodeInfo;
-use crate::reply::ReplyTo;
+use crate::reply::{ReplyScope, ReplyTo};
 
 /// A received message after classifying its OTP envelope.
 ///
@@ -159,6 +159,25 @@ pub fn classify_with_kernel<T: Decode>(msg: OffHeapTerm, mask: KernelMask) -> De
         return kernel;
     }
     classify(msg)
+}
+
+/// Classify a process-home delivery and bind any reply capability to its VM.
+///
+/// Runtime process contexts use this form. Raw protocol inspection should use
+/// [`classify`] or [`classify_with_kernel`] instead.
+#[doc(hidden)]
+pub fn classify_with_kernel_scoped<T: Decode>(
+    msg: OffHeapTerm,
+    mask: KernelMask,
+    scope: &ReplyScope,
+) -> Delivery<T> {
+    match classify_with_kernel(msg, mask) {
+        Delivery::Call { msg, from } => Delivery::Call {
+            msg,
+            from: from.bind_scope(scope),
+        },
+        other => other,
+    }
 }
 
 /// Recognise a kernel-event wire shape gated by `mask`, or `None` to fall

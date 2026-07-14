@@ -2,6 +2,8 @@
 
 use erly_symbols::Ref;
 
+use crate::ReplyScopeError;
+
 /// A monitor established by a native process.
 ///
 /// The wrapper distinguishes lifecycle monitor handles from unrelated refs
@@ -48,6 +50,8 @@ pub enum ProcessEffectError {
     UnroutableDestination,
     /// The runtime stopped before applying the queued effect.
     RuntimeStopped,
+    /// The reply capability did not originate in this VM.
+    ReplyScope(ReplyScopeError),
 }
 
 impl std::fmt::Display for ProcessEffectError {
@@ -62,8 +66,16 @@ impl std::fmt::Display for ProcessEffectError {
                 f.write_str("destination requires a BEAM resolver callback")
             }
             Self::RuntimeStopped => f.write_str("the runtime stopped before applying the effect"),
+            Self::ReplyScope(error) => error.fmt(f),
         }
     }
 }
 
-impl std::error::Error for ProcessEffectError {}
+impl std::error::Error for ProcessEffectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ReplyScope(error) => Some(error),
+            _ => None,
+        }
+    }
+}
