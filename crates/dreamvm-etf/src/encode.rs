@@ -7,15 +7,11 @@
 //!
 //! # Why this exists (and why it is not `dream_to_etf` + erly-etf's encoder)
 //!
-//! The original `term_to_binary` path was `dream_to_etf_unindexed(term)` (build
-//! a full `erly_etf::Term` tree) followed by `erly_etf::encode_with_prefix`
-//! (walk that tree, emit bytes). An `fp` profile of the `subsys_etf` perf row
-//! (`docs/perf/runs/etf-term-native-codec-2026-07-10.md`) attributed ~17% of
-//! the run to building that tree and ~5.9% to dropping it, against only ~3.4%
-//! for the actual byte emission: the intermediate tree, not the encoding,
-//! dominated. This module fuses the two walks so a tuple/list/map is never
-//! materialised as a second `Vec`/`Box` before it is serialised, and a binary
-//! is copied once (into the output) instead of twice (into the tree, then out).
+//! Encoding through an intermediate `erly_etf::Term` required one walk to
+//! build that tree and another to emit bytes. Profiling attributed about 23%
+//! of the workload to building and dropping the intermediate tree, compared
+//! with roughly 3% for byte emission itself. This module fuses the walks, does
+//! not materialize a second container tree, and copies binary data once.
 //!
 //! The `dream_to_etf` conversion still exists in [`crate::conv`]: the
 //! distribution layer needs the `erly_etf::Term` shape (it resolves node-local

@@ -6,16 +6,11 @@
 //!
 //! # Why this exists (and why it is not erly-etf's decoder + `etf_to_dream`)
 //!
-//! The original `binary_to_term` path was `erly_etf::decode_term` (build a full
-//! `erly_etf::Term` tree) followed by `etf_to_dream_unindexed` (walk that tree,
-//! build the DREAM tree). An `fp` profile of the `subsys_etf` perf row
-//! (`docs/perf/runs/etf-term-native-codec-2026-07-10.md`) attributed ~12.7% of
-//! the run to building the erly_etf tree, ~5.5% to dropping it, and ~13.8% to
-//! the second walk into DREAM terms: the intermediate tree was ~18% of the run
-//! of pure overhead on top of the unavoidable DREAM-term construction. This
-//! module fuses the two walks so a binary is copied once (into the DREAM term)
-//! instead of twice (into the erly_etf tree, then into the DREAM term), and no
-//! container is ever materialised as an `erly_etf::Term` `Vec`/`Box`.
+//! Decoding through an intermediate `erly_etf::Term` required one walk to build
+//! that tree and another to build DREAM terms. Profiling attributed about 18%
+//! of the workload to building and dropping the intermediate tree. This module
+//! fuses the walks, copies binary data once, and never materializes a second
+//! container tree.
 //!
 //! # Fidelity
 //!

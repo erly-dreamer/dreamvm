@@ -591,8 +591,7 @@ pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) ->
     // case: sieve, and most list-heavy code. The `saw_boxed` flag is a
     // conservative over-approximation set on `Region::bump` (see its field doc);
     // if any boxed word entered the region -- live OR dead -- we fall through to
-    // the full walk, so a boxed payload is never leaked (design lead 1,
-    // gc-region-retention-2026-07-10.md).
+    // the full walk, so a boxed payload is never leaked.
     if !from_space.saw_boxed() {
         return 0;
     }
