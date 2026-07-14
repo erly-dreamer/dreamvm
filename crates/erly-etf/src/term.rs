@@ -1,8 +1,8 @@
 //! The `Term` enum and its associated wire-format data carriers.
 //!
-//! Per the scope doc, identity types (`Pid`, `Port`, `Ref`) come from
-//! [`erly_symbols`] and are carried verbatim. Wire-format-only
-//! shapes (`BigInt`, `Export`, `NewFun`, `EtfFloat`) live here.
+//! Identity types (`Pid`, `Port`, `Ref`) come from [`erly_symbols`]
+//! and are carried verbatim. Wire-format-only shapes (`BigInt`,
+//! `Export`, `NewFun`, `EtfFloat`) live here.
 
 use std::hash::{Hash, Hasher};
 

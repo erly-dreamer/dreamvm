@@ -1,9 +1,8 @@
 //! ETF decoding: bytes -> [`Term`].
 //!
-//! Two entry points per the scope doc: [`decode_with_prefix`]
-//! validates the leading 131 version byte; [`decode_term`] decodes
-//! one term with no prefix and returns the unread tail (used by the
-//! distribution layer).
+//! Two entry points: [`decode_with_prefix`] validates the leading
+//! 131 version byte; [`decode_term`] decodes one term with no prefix
+//! and returns the unread tail (used by the distribution layer).
 
 use std::collections::HashSet;
 use std::io::Read as _;

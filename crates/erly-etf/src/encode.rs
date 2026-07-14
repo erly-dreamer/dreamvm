@@ -1,11 +1,10 @@
 //! ETF encoding: [`Term`] -> bytes.
 //!
-//! Two entry points per the scope doc: [`encode_with_prefix`]
-//! prepends the leading 131 version byte; [`encode_term`] appends a
-//! term with no prefix to a caller-owned buffer (used by chained
-//! encoders and the distribution layer). Both default to OTP's
-//! `minor_version` 2. The `_with_opts` variants
-//! ([`encode_with_prefix_opts`], [`encode_term_opts`]) take an
+//! Two entry points: [`encode_with_prefix`] prepends the leading 131
+//! version byte; [`encode_term`] appends a term with no prefix to a
+//! caller-owned buffer (used by chained encoders and the distribution
+//! layer). Both default to OTP's `minor_version` 2. The `_with_opts`
+//! variants ([`encode_with_prefix_opts`], [`encode_term_opts`]) take an
 //! [`EncodeOpts`] carrying a [`MinorVersion`], mirroring
 //! `erlang:term_to_binary/2`'s `{minor_version, 0 | 1 | 2}`.
 //!
@@ -43,10 +42,9 @@
 //! `EtfFloat::try_from`), valid bit counts (via `BitBinary::new`),
 //! and consistent free-variable count (derived from
 //! `NewFun::free_vars.len()`). Identity-type creation values
-//! including zero are accepted per ADR 0012; the encoder writes
-//! whatever value the `Pid` / `Port` / `Ref` carries. No `Result`
-//! is needed because the invariants are enforced at construction
-//! time.
+//! including zero are accepted; the encoder writes whatever value
+//! the `Pid` / `Port` / `Ref` carries. No `Result` is needed
+//! because the invariants are enforced at construction time.
 
 use erly_symbols::Atom;
 

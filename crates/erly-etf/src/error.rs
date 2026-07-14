@@ -4,10 +4,9 @@ use std::fmt;
 
 /// Errors returned by the ETF decoder.
 ///
-/// No `panic!` on user input; every malformed byte sequence surfaces
-/// here. See the scope doc's "Out of scope" section for the cases we
-/// reject by design (atom-cache references, `LOCAL_EXT`, removed
-/// `FUN_EXT`).
+/// No `panic!` on user input; every malformed byte sequence surfaces as
+/// a variant here. Cases rejected by design (atom-cache references,
+/// `LOCAL_EXT`, removed `FUN_EXT`) carry dedicated variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
     /// Input was shorter than the format required.

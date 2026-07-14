@@ -1,9 +1,8 @@
 //! Diagnostic helpers for describing and converting `Term` values.
 //!
-//! Shared across the phase-9.5 BIF-wrapper crates so each one does not
-//! carry its own copy of the same shape-description enum and integer
-//! extractor. Consolidation point per the "3rd use earns consideration"
-//! rule in `docs/stewardship/simplicity.md`.
+//! [`TermDescription`] gives a lightweight summary of a term's shape
+//! for error messages, and the `expect_*` helpers assert specific
+//! shapes with `Result<T, TermDescription>` returns.
 
 use crate::term::{BigInt, Sign, Term};
 use erly_symbols::{Atom, Pid};
@@ -15,8 +14,8 @@ use erly_symbols::{Atom, Pid};
 /// A thin, cloneable description of an unexpected `Term` shape.
 ///
 /// Carries enough information for a useful error message without cloning
-/// potentially-large sub-trees. Used by the phase-9.5 BIF-wrapper codec
-/// crates to populate error variants that describe a mismatched term.
+/// potentially-large sub-trees. Used by other erly crates to populate
+/// error variants that describe a mismatched term.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TermDescription {
     /// An atom with the given string value.
