@@ -4,9 +4,9 @@
 //! [`SubstrateEvent`] messages for the `{io_request, From, MRef, Request}`
 //! plain-message protocol, dispatches recognised requests to the consumer-
 //! supplied [`IoSink`], and replies through the substrate. Generic over the
-//! mailbox type `M` (ADR 0034). Never bound to a concrete `erly-node`;
-//! DREAM consumes this crate directly without pulling in `erly-node-blocking`
-//! or `erly-node-tokio`.
+//! mailbox type `M`. Never bound to a concrete `erly-node`; a custom
+//! runtime consumes this crate directly without pulling in
+//! `erly-node-blocking` or `erly-node-tokio`.
 //!
 //! Reference: `stdlib/src/io.erl:1668-1671` (`execute_request`) and
 //! `kernel/src/group.erl` (the group-leader recv loop).
@@ -37,7 +37,9 @@ use crate::protocol::{IoEnvelope, IoRequest, try_decode_envelope};
 pub trait IoSink: Send {
     /// Handle one decoded io request.
     ///
-    /// Error reporting from the sink is out of scope at v0.1.
+    /// The sink has no error-return channel: the host always replies `ok`
+    /// (or `{error, request}` for unrecognised shapes) regardless of what
+    /// the sink does with the request.
     fn handle(&mut self, req: &IoRequest);
 }
 
@@ -58,13 +60,12 @@ type SubErr<S> = IoHostError<<S as NodeSubstrate>::Error>;
 ///
 /// # Wire protocol
 ///
-/// Inbound: `{io_request, FromPid, MRef, Request}` -- a plain `!` message.
-/// This is NOT a `'$gen_call'` message; the tokio bridge does NOT need
-/// `decode_gen_call`. Any `SubstrateEvent::Message` is matched against the
-/// `io_request` shape; all other shapes (including `SubstrateEvent::GenCall`)
-/// are silently ignored.
+/// Inbound: `{io_request, FromPid, MRef, Request}` -- a plain `!` message,
+/// not a `'$gen_call'`. Any [`SubstrateEvent::Message`] is matched against
+/// the `io_request` shape; all other shapes (including
+/// `SubstrateEvent::GenCall`) are silently ignored.
 ///
-/// Outbound reply: `{io_reply, MRef, ok | {error, request}}`
+/// Outbound reply: `{io_reply, MRef, ok | {error, request}}`.
 ///
 /// Reference: `stdlib/src/io.erl:1668-1671` (`execute_request`).
 ///
@@ -81,12 +82,7 @@ type SubErr<S> = IoHostError<<S as NodeSubstrate>::Error>;
 /// `AsyncMailbox` for tokio, `()` for a foreign stub) keeps the host
 /// long-lived while the substrate-touching methods stay generic over any
 /// `S: NodeSubstrate<Mailbox = M>` acquired transiently at call time. This is
-/// the pattern every mailbox-owning substrate-generic host must use; see
-/// `erly_code_host_core::CodeHost`'s doc comment for the canonical
-/// explanation (that crate is not a dependency; see the code-host-core scope
-/// doc).
-///
-/// Layer 8 per `crates/xtask/src/main.rs::layer_map`.
+/// the pattern every mailbox-owning substrate-generic host must use.
 pub struct IoHost<M, S: IoSink> {
     /// The local pid registered as `group_leader`.
     pub(crate) self_pid: Pid,
@@ -98,18 +94,17 @@ pub struct IoHost<M, S: IoSink> {
 
 impl<M, S: IoSink> IoHost<M, S> {
     /// Create an `IoHost`: allocate a local pid, subscribe its mailbox, and
-    /// register the pid under the `group_leader` atom. Returns
-    /// `Err(AlreadyRegistered)` if the name is already taken.
+    /// register the pid under the `group_leader` atom.
     ///
-    /// The name registration is a DISCOVERY convenience (so a peer can fetch
-    /// the host pid via `{group_leader, ErlyNode}` / `whereis`); it does NOT
-    /// route any process's I/O here. OTP resolves I/O through the per-process
-    /// `group_leader()` BIF, not a registered name, so the consumer must point
-    /// target processes' group leader at [`pid`](Self::pid) on the OTP side
-    /// (e.g. `erlang:group_leader/2`).
+    /// The name registration only lets a peer discover the host pid via
+    /// `whereis`; it does not route any process's I/O here. OTP resolves I/O
+    /// through the per-process `group_leader()` BIF, not a registered name,
+    /// so the consumer must point target processes' group leader at
+    /// [`pid`](Self::pid) on the OTP side (e.g. `erlang:group_leader/2`).
     ///
-    /// Generic over any `S: NodeSubstrate` whose `Mailbox` is this host's `M`,
-    /// so the returned host outlives the (possibly transient) substrate borrow.
+    /// Generic over any `Sub: NodeSubstrate` whose `Mailbox` is this host's
+    /// `M`, so the returned host outlives the (possibly transient) substrate
+    /// borrow.
     ///
     /// # Errors
     ///
@@ -272,7 +267,8 @@ enum IoReply {
     Ok,
     /// `{error, request}` -- unrecognized request shape.
     ErrorRequest,
-    /// `{error, Reason}` -- OTP-faithful error reason for put_chars failures:
+    /// `{error, Reason}` -- the error reason OTP returns for put_chars
+    /// failures:
     /// - chardata decode failure: `{put_chars, Enc, Chars}`
     /// - MFA render failure: function atom (e.g. `format`, `write`)
     ErrorTerm(Term),

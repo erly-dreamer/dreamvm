@@ -75,9 +75,10 @@ pub enum IoRequest {
         /// The sub-requests (recursively decoded).
         requests: Vec<IoRequest>,
     },
-    /// An io request shape not recognised by this v0.1 decoder.
+    /// An io request shape this decoder does not recognise.
     ///
-    /// The raw OTP term is preserved for consumer inspection.
+    /// The raw OTP term is preserved for consumer inspection. The host
+    /// replies `{error, request}` for these.
     Other(Term),
 }
 
@@ -104,11 +105,11 @@ pub(crate) struct IoEnvelope {
 
 /// Try to decode a raw `Term` as an `{io_request, From, MRef, Request}` envelope.
 ///
-/// Returns `None` only when the term is **not** a recognizable io_request
+/// Returns `None` only when the term is not a recognizable io_request
 /// envelope (wrong tag, wrong outer shape, or a non-pid `From`). In that
 /// case the caller correctly ignores the message.
 ///
-/// When the envelope IS recognizable (`io_request` atom + pid From + ref
+/// When the envelope is recognizable (`io_request` atom + pid From + ref
 /// MRef) but the `Request` body is unrecognized, this still returns
 /// `Some(IoEnvelope { request: IoRequest::Other(..) })` so that
 /// `handle_event` replies `{error, request}` rather than silently dropping
