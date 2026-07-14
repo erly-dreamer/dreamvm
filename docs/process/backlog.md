@@ -501,6 +501,16 @@ erly FIRST when authorized.
 
 ## 4. v0.8: parity residual
 
+- **[File]** Restore the `+fnuw` warning side effect for undecodable directory
+  entries. DREAM already skips the entry, while `+fnui` skips silently,
+  `+fnue` returns `{error, {no_translation, RawName}}`, and `list_dir_all/1`
+  retains the raw binary. The remaining divergence is that DREAM's native
+  `prim_file:list_dir/1` intercept bypasses the warning message that pinned
+  OTP's `prim_file:list_dir_convert/3` sends directly to the `logger` process.
+  Preserve per-VM filename policy and do not introduce a process-table
+  dependency into `dreamvm-bif-file`; the process-aware side effect belongs at
+  an interpreter or wrapper boundary. Add a real logger-observation
+  differential before removing this item.
 - **[Crypto]** Finish the intentional `notsup` audit against the pinned OTP
   build. The optional OpenSSL backend now covers SRP-3/6/6a, X448, RSA X9.31
   signatures, DSS, Ed448, and the brainpool/binary-curve families. SRP has an

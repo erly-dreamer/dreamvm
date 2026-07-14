@@ -57,10 +57,10 @@ pub struct BifEntry {
 
 /// BIF registry for `prim_file:*`, `erl_prim_loader:*`, and `file:*` BIFs.
 ///
-/// v0.5 Phase 1 (read side) + v0.6 Chain F (write side) entries.
+/// Native file entries registered with DREAM's BIF table.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     // -----------------------------------------------------------------------
-    // prim_file -- read side (v0.5 Phase 1)
+    // prim_file -- read side
     // -----------------------------------------------------------------------
     BifEntry {
         module: "prim_file",
@@ -126,7 +126,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_prim_file_set_cwd_1_shim,
     },
     // -----------------------------------------------------------------------
-    // prim_file -- write side (v0.6 Chain F)
+    // prim_file -- write side
     // -----------------------------------------------------------------------
     BifEntry {
         module: "prim_file",
@@ -266,7 +266,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_prim_file_altname_1_shim,
     },
     // -----------------------------------------------------------------------
-    // prim_file -- positioned / streaming I/O (v0.6 Chain F on-demand)
+    // prim_file -- positioned and streaming I/O
     // -----------------------------------------------------------------------
     BifEntry {
         module: "prim_file",
@@ -367,7 +367,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_prim_file_sendfile_8_shim,
     },
     // -----------------------------------------------------------------------
-    // erl_prim_loader (v0.5 Phase 1)
+    // erl_prim_loader
     // -----------------------------------------------------------------------
     BifEntry {
         module: "erl_prim_loader",
@@ -377,7 +377,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_erl_prim_loader_read_file_1_shim,
     },
     // -----------------------------------------------------------------------
-    // file module (v0.5 Phase 1 + v0.6 Chain F)
+    // file module
     // -----------------------------------------------------------------------
     BifEntry {
         module: "file",
