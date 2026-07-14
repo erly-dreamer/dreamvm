@@ -101,10 +101,12 @@ cargo check --manifest-path /another/workspace/my-app/build/dreamvm/Cargo.toml
 Assembly runs Cargo against the source and runtime archives carried by the
 distribution executable. An ordinary application build, or a rebuild of an
 ejected project, therefore needs the Rust and native build toolchains but not a
-separate OTP or Elixir installation. Install rebar3 or Gleam when the manifest
-selects those external producers, along with any programs invoked by project
-tasks. Building the DREAM distribution itself still uses the language versions
-pinned in `mise.toml`.
+separate OTP or Elixir installation. When a rebar3 or Gleam producer omits its
+`tool` setting, DREAM imports a matching host executable or downloads the
+checked pinned release and keeps it in the producer-tool cache. Project tasks
+still need any other programs they invoke, such as Git or a native compiler.
+Building the DREAM distribution itself still uses the language versions pinned
+in `mise.toml`.
 
 The assembled application is runtime-only and does not carry another copy of
 the source bundle; use the installed distribution binary for subsequent

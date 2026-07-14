@@ -504,15 +504,15 @@ instead.
 
 - DREAM's crates and release binaries are not published yet, so assembly starts
   from a source-built distribution executable carrying the compilation bundle.
-- DREAM has no remote toolchain downloader, isolated package-object cache, or
-  complete offline mode. `--locked` holds the generated Cargo graph steady,
-  and pinned rebar3 and Gleam executables can be reused from
-  the local content-addressed cache, but Cargo, Mix/Hex homes, producer package
-  objects, explicit tool overrides, other external tools, and network policy
-  still come from the build host. Distribution builds also rely on
-  host-supplied OTP and Elixir inputs.
-- Filesystem development overlays and reload invalidation are not part of the
-  build manifest yet.
+- Pinned rebar3 and Gleam releases have checked acquisition and offline cache
+  reuse. Rust, OTP, Elixir, Cargo packages, Mix/Hex packages, explicit tool
+  overrides, other external tools, and network policy still come from the
+  build host. There is no isolated package-object cache or complete offline
+  mode for the whole build.
+- Loose Mix build output takes precedence over the bundled application and is
+  checked across source and `priv` changes. The build manifest does not yet
+  describe named overlays, and Phoenix-specific reload plus equivalent rebar3
+  and Gleam development loops do not have acceptance coverage.
 - Native libraries and executable ports inside BEAM application payloads are
   rejected rather than copied into an archive where the operating system could
   not execute them.
