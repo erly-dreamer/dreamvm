@@ -1,22 +1,16 @@
-//! Blocking client for the OTP `persistent_term` query surface.
+//! Blocking client for OTP `persistent_term` queries.
 //!
-//! Pairs with the sans-io codec in `erly-persistent-term` per ADR 0017: the
-//! codec owns the wire shapes and decoders; this crate owns the
-//! connection-driving client. A tool builder calls
-//! [`PersistentTermClient::connect`] and gets typed values back without
-//! hand-assembling RPC envelopes or per-reply term decoding.
-//!
-//! See `docs/crates/erly-persistent-term-blocking.md` for full scope,
-//! behavioural guarantees, performance budget, test strategy, and design
-//! notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connects to a BEAM node over the Erlang distribution protocol and
+//! calls `persistent_term` BIFs with typed results. Owns the dist
+//! connection; each method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! use erly_persistent_term_blocking::{PersistentTermClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use erly_persistent_term_blocking::{
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     PersistentTermClient,
+//! };
 //! use erly_etf::Term;
 //! use erly_symbols::{Atom, NodeName};
 //!
@@ -27,21 +21,70 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut client = PersistentTermClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
 //!
-//! let all = client.get_all().unwrap();
-//! eprintln!("{} persistent terms", all.len());
+//! let mut client = PersistentTermClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).unwrap();
 //!
 //! let info = client.info().unwrap();
 //! eprintln!("count={} memory={}", info.count, info.memory);
 //!
-//! let key = Term::Atom(Atom::from_utf8(b"my_key").unwrap());
-//! let default = Term::Atom(Atom::from_utf8(b"not_found").unwrap());
+//! let all = client.get_all().unwrap();
+//! eprintln!("{} persistent terms", all.len());
+//!
+//! let key = Term::Atom(Atom::known("my_key"));
+//! let default = Term::Atom(Atom::known("not_found"));
 //! let val = client.get_with_default(key, default).unwrap();
 //! eprintln!("value: {val:?}");
 //!
 //! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! This crate is the blocking sibling in the persistent_term family.
+//! The sans-io codec ([`erly_persistent_term`]) owns the wire shapes
+//! and reply parsers; this crate owns the connection lifecycle and the
+//! request/reply round-trip. You call
+//! [`PersistentTermClient::connect`], invoke methods, and get typed
+//! values back without hand-assembling RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, persistent_term, get, [])` from an Erlang
+//! shell, except the reply is typed (`Vec<(Term, Term)>` rather than a
+//! raw list, [`PersistentTermInfo`] rather than a map).
+//!
+//! If you need async rather than blocking, use
+//! `erly-persistent-term-tokio`. If you need full protocol control
+//! (custom transport, pooling, etc.), use the [`erly_persistent_term`]
+//! codec directly.
+//!
+//! ## Main entry points
+//!
+//! - [`PersistentTermClient`] - the client handle. Construct via
+//!   [`PersistentTermClient::connect`] (standalone) or
+//!   [`PersistentTermClient::with_adapter`] (pre-existing transport).
+//! - **Query methods**: `get_all`, `get`, `get_with_default`, `info`.
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`PersistentTermInfo`], [`RpcEnvelope`], etc.) are
+//! re-exported so you do not need a separate `erly-persistent-term`
+//! dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-persistent-term` - the sans-io codec. Use directly if you
+//!   drive your own transport.
+//! - `erly-persistent-term-tokio` - async tokio sibling with the same
+//!   API shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`PersistentTermClient`] is not `Clone`; share it via `Arc<Mutex<>>`
+//! if multiple callers need access.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

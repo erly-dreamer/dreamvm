@@ -1,10 +1,10 @@
 //! Error type for the blocking `persistent_term` wrapper.
 //!
-//! Wraps `erly_persistent_term::PersistentTermError` (the sans-io codec error)
-//! and adds the four blocking-drive-loop failure modes: `Connect`, `Adapter`,
-//! `RpcTimeout`, `NodeDown`. Per ADR 0017's API-stability commitment, the
-//! variant set mirrors the pre-split shape; `From<PersistentTermError>`
-//! flattens decoder errors into the matching variants so call sites can
+//! Wraps `erly_persistent_term::PersistentTermError` (the sans-io codec
+//! error) and adds the four blocking-drive-loop failure modes:
+//! `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`. The variant set
+//! mirrors the pre-split shape; `From<PersistentTermError>` flattens
+//! decoder errors into the matching variants so call sites can
 //! `?`-propagate naturally.
 
 use std::error::Error as StdError;
@@ -33,8 +33,9 @@ pub enum PersistentTermClientError {
 
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
     ///
-    /// Lifted from `erly_persistent_term::PersistentTermError::BadRpc`; see
-    /// that type for the full OTP source reference.
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
+    /// this shape (`rpc.erl::execute_call/3` lines 306-323). Propagated
+    /// from `erly_persistent_term::PersistentTermError::BadRpc`.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call that returned the badrpc envelope.
@@ -77,7 +78,7 @@ pub enum PersistentTermClientError {
         call: &'static str,
     },
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
