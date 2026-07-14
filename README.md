@@ -96,7 +96,11 @@ application that starts a typed Rust service as an OTP child. Its ExUnit test
 crashes that service, observes the supervisor replace it with a new pid and
 fresh state, then calls it again.
 
-`dreamvm build` can assemble that application into a standalone executable.
+The [Gleam interop example](examples/gleam-interop/) keeps the same boundary
+smaller: a Gleam module and a typed Rust counter exchange ordinary tagged
+tuples through `gen_server:call/2`, then ship together in one executable.
+
+`dreamvm build` can assemble these applications into standalone executables.
 The generated Cargo project includes DREAM's currently unpublished sources, so
 it can be copied away from the original checkout and built there. See the
 [assembly guide](docs/rust-interop/07-assembly.md) and

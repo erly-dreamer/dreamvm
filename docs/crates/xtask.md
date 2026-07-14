@@ -65,6 +65,13 @@ Layer + integrity gates (wired into `just gate`):
   every `[[scenarios]]` block names an existing fixture `.beam`, and no
   `events` block is empty. Mirrors `check-fixture-provenance`.
 
+External example gates (wired into preflight and exposed as `just` recipes):
+
+- `check-supervised-counter` and `check-gleam-interop` -- assemble the checked
+  mixed-language examples with the pinned producer tools. The Gleam check
+  copies only the resulting executable to a clean directory and exercises the
+  Gleam-to-Rust protocol with no language tool or source tree available.
+
 Oracle generation + verification (ADR 0008):
 
 - The `gen-*-oracle` family -- per-crate oracle commands, in two tiers
@@ -198,11 +205,12 @@ Reporting + lifecycle:
   `dreamvm-bif-erlang`, `dreamvm-interp`, and `dreamvm-error`.
   *Engineering reason:* the contract clarification is cross-crate and
   belongs in an ADR 0008 amendment, not a unilateral xtask change.
-- **`.gleam` / `.ex` fixture compilation.** The `gen-fixtures` switch
-  has arms for both, but the Elixir path is reserved and the Gleam
-  path is unwired pending v0.6 Gleam coverage. *Engineering reason:*
-  mirrors the `dreamvm-test-fixtures` deferral; lands when a
-  language-specific code path forces a fixture.
+- **`.gleam` / `.ex` fixture compilation.** The `gen-fixtures` switch has
+  reserved arms for both. Current language coverage builds complete Mix and
+  Gleam application graphs through the assembly producers instead. A
+  standalone fixture path should land when a compatibility test needs a
+  committed language-generated `.beam` and can define its compiler inputs and
+  provenance precisely.
 
 ## Definition of done
 

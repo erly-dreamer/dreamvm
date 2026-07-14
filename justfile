@@ -27,6 +27,7 @@
 #                     against freshly built runtime and Phoenix artifacts.
 # `just check-sdk-consumer` -- compile the standalone Rust consumer fixtures.
 # `just supervised-counter` -- assemble and test the Elixir supervision example.
+# `just gleam-interop` -- assemble and run the Gleam and Rust example.
 # `just compat-cli` -- compare launcher help, version, status, and streams with
 #                     the OTP and Elixir tools selected by mise.
 # `just native-boundary-bench` -- release-profile codec and process-home
@@ -57,7 +58,7 @@ gate: _guard-cargo-target
     cargo xtask check-trace-oracle
     cargo xtask check-sdk-consumer
     cargo test --benches -p dreamvm-native
-    cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-supervision/src examples/process-homes/src examples/supervised-counter/native/counter/src examples/tokio-host/src tests/external-consumers/native-sdk/src
+    cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/embedded-rules/src examples/embedded-rules/tests examples/gleam-interop/native/counter/src examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-supervision/src examples/process-homes/src examples/supervised-counter/native/counter/src examples/tokio-host/src tests/external-consumers/native-sdk/src
 
 # Pre-commit + fast tests. Adds `cargo test --lib --tests` to `just gate`
 # so a BIF / registry / IR change that breaks an existing unit or integration
@@ -101,10 +102,13 @@ lint: _guard-cargo-target
 check-sdk-consumer: _guard-cargo-target
     cargo xtask check-sdk-consumer
 
-# Assemble the external-shaped Mix application and run its lifecycle test.
-# This is a slow example/release gate and intentionally stays out of `just gate`.
+# Assemble and test the Mix supervision example (slow; preflight only).
 supervised-counter: _guard-cargo-target
     cargo xtask check-supervised-counter
+
+# Assemble and test the source-free Gleam and Rust example (slow; preflight only).
+gleam-interop: _guard-cargo-target
+    cargo xtask check-gleam-interop
 
 # Strict launcher differential. Unlike the embedded-runtime tests, this needs
 # the pinned OTP, Elixir, and Gleam development tools installed through mise.

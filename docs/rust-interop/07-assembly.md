@@ -257,7 +257,9 @@ project = "services/rules"
 The producer runs `gleam export erlang-shipment` and consumes
 `build/erlang-shipment`. The project must target Erlang and already contain
 `manifest.toml`; the build fails if that file changes. `tool` defaults to
-`gleam`.
+`gleam`. The checked [Gleam interop example](../../examples/gleam-interop/)
+uses this producer to bundle a Gleam caller and a typed Rust `gen_server` in
+one executable.
 
 Each producer must yield complete OTP application directories with one
 `ebin/*.app` resource and at least one `.beam` file. DREAM embeds the whole

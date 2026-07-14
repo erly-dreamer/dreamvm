@@ -11,6 +11,8 @@
 //!   native SDK lints).
 //! - `check-sdk-consumer` -- compile the standalone projects that exercise
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
+//! - `check-gleam-interop` -- assemble the checked Gleam-and-Rust example and
+//!   run the resulting executable without source files or language tools.
 //! - `check-layers`       -- enforce the layered-architecture rule (ADR 0001).
 //! - `gen-fixtures`       -- recompile `.beam` fixtures from sources under
 //!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
@@ -193,6 +195,7 @@ fn main() {
         }
         Some("check-sdk-consumer") => exit_on_err(cmd_check_sdk_consumer()),
         Some("check-supervised-counter") => exit_on_err(cmd_check_supervised_counter()),
+        Some("check-gleam-interop") => exit_on_err(cmd_check_gleam_interop()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("gen-fixtures") => {
             let force = args.any(|a| a == "--force");
@@ -281,6 +284,7 @@ fn usage() {
     );
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
     eprintln!("  check-supervised-counter assemble and test the Elixir supervision example");
+    eprintln!("  check-gleam-interop assemble and run the Gleam and Rust example");
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
     eprintln!("  gen-bif-oracle     regenerate the BIF oracle from pinned OTP (full)");
@@ -498,6 +502,7 @@ fn cmd_preflight() -> Result<(), String> {
                 "examples/native-counter/src",
                 "examples/native-supervision/src",
                 "examples/process-homes/src",
+                "examples/gleam-interop/native/counter/src",
                 "examples/supervised-counter/native/counter/src",
                 "examples/tokio-host/src",
                 "tests/external-consumers/native-sdk/src",
@@ -507,6 +512,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "supervised counter example",
             &["xtask", "check-supervised-counter"],
+            None,
+        ),
+        (
+            "Gleam interop example",
+            &["xtask", "check-gleam-interop"],
             None,
         ),
         // The dreamvm-jit-cranelift execution path (execute_jit, shims) and
@@ -1091,6 +1101,149 @@ fn cmd_check_supervised_counter() -> Result<(), String> {
     }
 
     eprintln!("check-supervised-counter: ok");
+    Ok(())
+}
+
+fn cmd_check_gleam_interop() -> Result<(), String> {
+    let metadata = MetadataCommand::new()
+        .no_deps()
+        .exec()
+        .map_err(|error| format!("could not read workspace metadata: {error}"))?;
+    let root = std::path::PathBuf::from(metadata.workspace_root.as_str());
+    let example = root.join("examples/gleam-interop");
+
+    let facade_version = metadata
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "dreamvm-native")
+        .map(|package| format!("={}", package.version))
+        .ok_or_else(|| "workspace has no dreamvm-native package".to_owned())?;
+    let native_manifest = std::fs::read_to_string(example.join("native/counter/Cargo.toml"))
+        .map_err(|error| format!("cannot read Gleam interop native manifest: {error}"))?;
+    let native_manifest: toml::Value = toml::from_str(&native_manifest)
+        .map_err(|error| format!("cannot parse Gleam interop native manifest: {error}"))?;
+    let dependencies = native_manifest
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| "Gleam interop native crate has no dependencies".to_owned())?;
+    if dependencies.len() != 1
+        || dependencies
+            .get("dreamvm-native")
+            .and_then(toml::Value::as_str)
+            != Some(facade_version.as_str())
+    {
+        return Err(format!(
+            "Gleam interop native crate must depend only on dreamvm-native {facade_version}; found {dependencies:?}"
+        ));
+    }
+
+    let rust_format = Command::new("cargo")
+        .current_dir(&example)
+        .args([
+            "fmt",
+            "--manifest-path",
+            "native/counter/Cargo.toml",
+            "--",
+            "--check",
+        ])
+        .status()
+        .map_err(|error| format!("failed to check Gleam interop Rust formatting: {error}"))?;
+    if !rust_format.success() {
+        return Err("Gleam interop Rust formatting check failed".to_owned());
+    }
+
+    let gleam_format = Command::new("mise")
+        .current_dir(&example)
+        .args(["exec", "--", "gleam", "format", "--check", "src"])
+        .status()
+        .map_err(|error| format!("failed to check Gleam formatting: {error}"))?;
+    if !gleam_format.success() {
+        return Err("Gleam formatting check failed".to_owned());
+    }
+
+    let cli_build = Command::new("cargo")
+        .current_dir(&root)
+        .args(["build", "-p", "dreamvm-cli"])
+        .status()
+        .map_err(|error| format!("failed to build the distribution CLI: {error}"))?;
+    if !cli_build.success() {
+        return Err(format!(
+            "distribution CLI build failed (exit {})",
+            cli_build.code().unwrap_or(-1)
+        ));
+    }
+
+    let dreamvm =
+        std::path::PathBuf::from(metadata.target_directory.as_str()).join("debug/dreamvm");
+    let output = format!("build/bin/gleam-interop{}", std::env::consts::EXE_SUFFIX);
+    let assembly = Command::new("mise")
+        .current_dir(&example)
+        .arg("exec")
+        .arg("--")
+        .arg(&dreamvm)
+        .args([
+            "build",
+            "--manifest",
+            "dream.build.toml",
+            "--eject",
+            "build/assembled",
+            "--output",
+            output.as_str(),
+        ])
+        .status()
+        .map_err(|error| format!("failed to assemble Gleam interop example: {error}"))?;
+    if !assembly.success() {
+        return Err(format!(
+            "Gleam interop assembly failed (exit {})",
+            assembly.code().unwrap_or(-1)
+        ));
+    }
+
+    let clean = tempfile::tempdir()
+        .map_err(|error| format!("cannot create clean Gleam runtime directory: {error}"))?;
+    let binary = clean
+        .path()
+        .join(format!("gleam-interop{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(example.join(&output), &binary)
+        .map_err(|error| format!("cannot copy assembled Gleam executable: {error}"))?;
+
+    let runtime = Command::new(&binary)
+        .current_dir(clean.path())
+        .env_clear()
+        .env("PATH", clean.path())
+        .env("HOME", clean.path())
+        .env("ERL_LIBS", "")
+        .args([
+            "erl",
+            "-noshell",
+            "-eval",
+            "io:format(\"GLEAM_RUST=~p~n\", [gleam_interop:run()]), halt(0).",
+        ])
+        .output()
+        .map_err(|error| format!("failed to run assembled Gleam executable: {error}"))?;
+    if !runtime.status.success() {
+        return Err(format!(
+            "assembled Gleam executable failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+            runtime.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&runtime.stdout),
+            String::from_utf8_lossy(&runtime.stderr)
+        ));
+    }
+    let stdout = String::from_utf8(runtime.stdout)
+        .map_err(|error| format!("Gleam example output was not UTF-8: {error}"))?;
+    if stdout.trim() != "GLEAM_RUST={40,42}" {
+        return Err(format!("unexpected Gleam example output: {stdout:?}"));
+    }
+    let clean_entries = std::fs::read_dir(clean.path())
+        .map_err(|error| format!("cannot inspect clean Gleam runtime directory: {error}"))?
+        .count();
+    if clean_entries != 1 {
+        return Err(format!(
+            "clean Gleam runtime directory contains {clean_entries} entries; expected only the executable"
+        ));
+    }
+
+    eprintln!("check-gleam-interop: ok");
     Ok(())
 }
 

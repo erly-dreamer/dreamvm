@@ -35,10 +35,13 @@ Choose the example closest to the application you are building:
   a typed Rust service in one live VM.
 - [Supervised counter](../../examples/supervised-counter/) assembles an Elixir
   application whose OTP supervisor owns a Rust service.
+- [Gleam interop](../../examples/gleam-interop/) assembles a Gleam module and a
+  typed Rust service that share an ordinary `gen_server` protocol.
 
 The examples use public APIs and are exercised by the repository checks.
-DREAM's crates are not published to crates.io yet, so their manifests use path
-dependencies from this source tree.
+DREAM's crates are not published to crates.io yet. Standalone Rust examples
+use paths into this source tree; assembled examples use the exact SDK version
+carried in the distribution executable's source bundle.
 
 ## Choose the SDK feature set
 

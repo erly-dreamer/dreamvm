@@ -1,0 +1,10 @@
+[runtime]
+profile = "otp"
+
+[[beam_projects]]
+kind = "gleam"
+
+[native]
+crates = [
+  { name = "gleam-interop-native", path = "native/counter" },
+]
