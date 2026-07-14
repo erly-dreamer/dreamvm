@@ -1,0 +1,1052 @@
+//! Scheduler-facing distribution drive step.
+//!
+//! The scheduler owns process state and parks outbound distribution work on
+//! typed queues. `DreamNode` owns peer connections. This module is the single
+//! bridge between those owners: each drive step drains scheduler work in signal
+//! order, polls peers into the scheduler inbox, and publishes node state back to
+//! BEAM-facing registries.
+
+use std::future::Future;
+use std::time::Duration;
+
+use dreamvm_sched::{RunResult, Scheduler};
+
+use crate::{DreamNode, NodeCoordError};
+
+impl DreamNode {
+    /// Drive one scheduler-facing distribution cycle.
+    ///
+    /// This drains BEAM-triggered connects and outbound signals in wire-order,
+    /// reconciles distribution backpressure, polls every peer into the
+    /// scheduler inbox, applies requested disconnects and node flags, and
+    /// refreshes the BIF-visible peer snapshot.
+    ///
+    /// The surrounding runtime still owns scheduler reduction batches, inbound
+    /// accept tasks, reconnect timing, and shutdown ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns a receive-side polling error after publishing any node state
+    /// already observed during this cycle. Individual outbound peer failures
+    /// retain their BEAM semantics and do not fail the whole node.
+    ///
+    /// # Cancellation
+    ///
+    /// This operation is not cancellation-safe. It takes ownership of queued
+    /// scheduler work before awaiting transport operations. A runtime must let
+    /// each started drive cycle finish.
+    pub async fn drive_scheduler_once(
+        &mut self,
+        scheduler: &mut Scheduler,
+    ) -> Result<usize, NodeCoordError> {
+        drain_beam_connect_requests(self, scheduler).await;
+
+        // A link must reach the wire before a same-batch send or RPC reply.
+        // A spawn reply must install its link/monitor state before a same-batch
+        // child exit is propagated.
+        flush_pending_dist_links(self, scheduler).await;
+        flush_pending_dist_monitors(self, scheduler).await;
+        flush_pending_dist_sends(self, scheduler).await;
+        flush_pending_dist_demonitors(self, scheduler).await;
+        flush_pending_dist_exits(self, scheduler).await;
+        flush_pending_dist_spawn_requests(self, scheduler).await;
+        flush_pending_dist_spawn_req_replies(self, scheduler).await;
+        flush_pending_dist_name_monitor_binds(self, scheduler);
+        flush_pending_dist_link_exits(self, scheduler).await;
+        flush_pending_dist_unlinks(self, scheduler).await;
+        flush_pending_dist_noproc_replies(self, scheduler).await;
+
+        let inbox = scheduler.dist_inbox_sender();
+        self.drain_busy_dist_suspends(&inbox);
+        self.backstop_flush_dist();
+        self.drain_busy_dist_resumes(&inbox);
+        let poll_result = self.poll_all(&inbox).await;
+
+        for peer_name in
+            dreamvm_bif_erlang::lifecycle::drain_disconnect_requests_on(&scheduler.vm_registries())
+        {
+            self.disconnect_and_fanout(&peer_name, &inbox).await;
+        }
+
+        dreamvm_bif_erlang::lifecycle::update_node_pool_on(
+            &scheduler.vm_registries(),
+            self.nodes_with_ids(),
+            self.nodes_hidden_with_ids(),
+        );
+
+        for change in
+            dreamvm_bif_erlang::lifecycle::drain_node_flag_changes_on(&scheduler.vm_registries())
+        {
+            match change {
+                dreamvm_bif_erlang::NodeFlagChange::Hidden(hidden) => {
+                    self.with_visibility_mut(!hidden);
+                }
+                dreamvm_bif_erlang::NodeFlagChange::Listen(false) => {
+                    self.stop_listening();
+                }
+                dreamvm_bif_erlang::NodeFlagChange::Listen(true) => {
+                    // Re-enabling requires the runtime-owned listen address and
+                    // an explicit bind operation; accepting the flag remains
+                    // best-effort until that lifecycle is moved here.
+                }
+            }
+        }
+
+        poll_result
+    }
+}
+
+async fn pump_scheduler_until<F>(scheduler: &mut Scheduler, fut: F) -> F::Output
+where
+    F: Future,
+{
+    tokio::pin!(fut);
+    loop {
+        tokio::task::block_in_place(|| {
+            for _ in 0..256 {
+                if matches!(scheduler.run_one(), RunResult::Drained) {
+                    break;
+                }
+            }
+        });
+        tokio::select! {
+            biased;
+            output = &mut fut => return output,
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
+    }
+}
+
+async fn maybe_pump_dial<F: Future>(pump: bool, scheduler: &mut Scheduler, fut: F) -> F::Output {
+    if pump {
+        pump_scheduler_until(scheduler, fut).await
+    } else {
+        fut.await
+    }
+}
+
+async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let connect_state = scheduler.connect_state();
+    for req in dreamvm_bif_erlang::lifecycle::drain_connect_requests_on(&connect_state) {
+        let connected = if node.is_connected(&req.node) {
+            true
+        } else {
+            // A custom-`epmd_module` dial resolves the peer via BEAM callbacks;
+            // pump the scheduler around it (see `maybe_pump_dial`). This drain
+            // runs between scheduler batches, so no other code is driving the
+            // scheduler during this await. A bare custom-epmd `.await` would
+            // therefore deadlock.
+            let pump = node.dials_via_epmd_module();
+            match maybe_pump_dial(pump, scheduler, node.connect(&req.node)).await {
+                Ok(()) => {
+                    tracing::info!(peer = %req.node, "BEAM-triggered distribution connection established");
+                    true
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        peer = %req.node,
+                        err = %e,
+                        "BEAM-triggered distribution connect failed"
+                    );
+                    false
+                }
+            }
+        };
+        // Stop buffering `[noconnect]` sends to this node now the dial resolved.
+        dreamvm_bif_erlang::lifecycle::clear_connect_pending_on(&connect_state, &req.node);
+        if let Some(reply) = req.reply {
+            // Invoke the producer's reply callback with the `connect_node/1`
+            // boolean. The BIF trap's callback forwards onto its `tokio::oneshot`
+            // (a dropped receiver -- the trapped BIF gave up -- is ignored); the
+            // native net_kernel host's callback replies the `'$gen_call'`.
+            reply(connected);
+        }
+    }
+}
+
+/// Drain `pending_dist_sends` accumulated by `bif_send` / `bif_send_3` and
+/// route each entry through the dist mesh.
+///
+/// `bif_send` only sees `&mut ProcessTable`, so a remote-pid, `{Name,
+/// Node}`, or remote-alias-ref target gets parked on the table's
+/// `pending_dist_sends` queue instead of dropped. This helper runs once per
+/// drive cycle, between the scheduler batch and the inbound poll, and:
+///
+/// - `DistSendTarget::Pid(p)`  -> `DreamNode::send(&p, &msg, Some(&from))`
+/// - `DistSendTarget::RegName{name, node}` -> resolve the two
+///   `AtomIndex`es into `&str` and call `DreamNode::send_reg(&node_name,
+///   &reg_name, &msg, &from)`.
+/// - `DistSendTarget::AliasRef{alias, priority}` ->
+///   `DreamNode::send_alias(&alias, &msg, &from, priority)` (emits
+///   `DOP_ALIAS_SEND` op 33, or `DOP_ALTACT_SIG_SEND` op 37 with the PRIO
+///   flag for an EEP-76 `[priority]` send to a `DFLAG_ALTACT_SIG` peer; the
+///   peer resolves the alias in its local `alias_table`).
+///
+/// Routing failures are silenced per BEAM `!`-on-unreachable-peer
+/// semantics: a closed link silently drops the message. Atom-resolution
+/// failures are dropped for the same reason (a `{Name, Node}` target
+/// whose atoms are not in the table cannot identify a real peer).
+async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    use dreamvm_process::DistSendTarget;
+    use dreamvm_term::Pid as DreamPid;
+
+    let pending = scheduler.process_table_mut().take_pending_dist_sends();
+    if pending.is_empty() {
+        return;
+    }
+    let atom_table = scheduler.arc_atom_table();
+    for send in pending {
+        let from = DreamPid::new(send.from);
+        match send.target {
+            DistSendTarget::Pid(target) => {
+                tracing::trace!(
+                    target: "dreamvm_distribution::dist_send",
+                    kind = "pid",
+                    target_pid = target.id(),
+                    from = from.inner().id(),
+                    "dist_send",
+                );
+                let trace_token = send
+                    .trace_token
+                    .as_ref()
+                    .map(|token| dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from)));
+                let res = node
+                    .send(&target, &send.msg, Some(&from), trace_token.as_ref())
+                    .await;
+                if let Err(ref e) = res {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "pid",
+                        err = %e,
+                        "dist_send err",
+                    );
+                }
+            }
+            DistSendTarget::RegName {
+                name,
+                node: node_idx,
+            } => {
+                let Some(reg_name) = atom_table.by_index(name) else {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "reg_name",
+                        "dist_send name atom not interned, drop",
+                    );
+                    continue;
+                };
+                let Some(peer_node) = atom_table.by_index(node_idx) else {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "reg_name",
+                        "dist_send node atom not interned, drop",
+                    );
+                    continue;
+                };
+                tracing::trace!(
+                    target: "dreamvm_distribution::dist_send",
+                    kind = "reg_name",
+                    name = %reg_name,
+                    node = %peer_node,
+                    from = from.inner().id(),
+                    "dist_send",
+                );
+                let res = node.send_reg(&peer_node, &reg_name, &send.msg, &from).await;
+                if let Err(ref e) = res {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "reg_name",
+                        err = %e,
+                        "dist_send err",
+                    );
+                }
+            }
+            // Remote process alias send. The alias ref was minted on a remote
+            // node (alias.node() names the peer). The peer resolves it in its
+            // local alias_table; silent drop if the alias has been deregistered
+            // (OTP semantics for expired alias). We also drop silently on
+            // NoConnection (fire-and-forget, same as DOP_SEND on an unreachable
+            // peer) or if the peer did not negotiate the relevant DFLAG
+            // (send_alias returns Ok(false)).
+            //
+            // Ordinary send -> DOP_ALIAS_SEND (op 33). An EEP-76 `[priority]`
+            // send whose peer negotiated DFLAG_ALTACT_SIG -> DOP_ALTACT_SIG_SEND
+            // (op 37) with the PRIO flag; the priority bit falls back to an
+            // ordinary alias send when the peer lacks DFLAG_ALTACT_SIG.
+            //
+            // OTP citation: dist.c:1642-1655 (altact/prio emit) + dist.c:1675-1681
+            // (alias-send emit), dist.c:2555-2576 / 2579+ (receive).
+            DistSendTarget::AliasRef { alias, priority } => {
+                let peer_name = alias.node().as_str().to_owned();
+                tracing::trace!(
+                    target: "dreamvm_distribution::dist_send",
+                    kind = "alias_ref",
+                    peer = %peer_name,
+                    from = from.inner().id(),
+                    priority,
+                    "dist_send",
+                );
+                let res = node.send_alias(alias, &send.msg, &from, priority).await;
+                match &res {
+                    Ok(false) => tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "alias_ref",
+                        "dist_send alias: dflag_alias not negotiated, drop",
+                    ),
+                    Err(e) => tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "alias_ref",
+                        err = %e,
+                        "dist_send alias err, drop",
+                    ),
+                    Ok(true) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_monitors` accumulated by `bif_monitor_2` /
+/// `bif_monitor_3` and route each entry through the dist mesh.
+///
+/// `bif_monitor_2` sees only `&mut ProcessTable`, so a remote-pid
+/// target gets parked on the table's `pending_dist_monitors` queue.
+/// This helper runs once per drive cycle, between the scheduler
+/// batch and the inbound poll) and:
+///
+/// - Calls `DreamNode::send_monitor_p(target_node, &watcher, &target,
+///   ref)` -- emits the wire DOP_MONITOR_P and records the local-origin
+///   monitor in the connection's `local_monitors` table so a later
+///   DOP_MONITOR_P_EXIT / nodedown can fire a DOWN to the watcher.
+/// - If `send_monitor_p` returns `Ok(false)` (peer not connected) or
+///   errors (transport failure), delivers an immediate
+///   `{'DOWN', Ref, process, Target, noconnection}` to the watcher --
+///   matching OTP's behaviour for monitoring a pid on an unreachable
+///   node (`dist.c::erts_dsig_send_monitor` error path).
+///
+/// OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_monitor`.
+async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.process_table_mut().take_pending_dist_monitors();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        // If the watcher exited between the BIF queue and this drain, skip the
+        // wire emission. `exit_local_process` has already drained
+        // `local_monitors.drain_by_watcher(pid)` for monitors that
+        // reached the wire; this PendingDistMonitor entry never
+        // made it that far, so there is no `local_monitors` entry to
+        // clean up. Without the skip, send_monitor_p would record a
+        // phantom monitor for a dead watcher -- no one will ever
+        // receive the DOWN and no demonitor will ever clear it.
+        if !scheduler.process_table_mut().is_alive(&entry.watcher) {
+            continue;
+        }
+        let result = node
+            .send_monitor_p_named(
+                &entry.target_node,
+                &entry.watcher,
+                &entry.target,
+                entry.ref_.clone(),
+                entry.watched_name.as_ref(),
+            )
+            .await;
+        let delivered = matches!(result, Ok(true));
+        if !delivered {
+            // Synthesise an immediate `{DOWN, Ref, process, Object, noconnection}`
+            // to the watcher. For a `{Name, Node}` name-target monitor the
+            // Object is `{Name, Node}` (OTP `ERTS_ML_FLG_NAME`); for a remote
+            // pid monitor it is the target pid.
+            let atom_table = scheduler.arc_atom_table();
+            let noconnection = dreamvm_term::Term::atom(
+                erly_symbols::Atom::from_utf8(b"noconnection")
+                    .expect("noconnection is a valid atom"),
+            );
+            let down = match &entry.watched_name {
+                Some(name) => {
+                    let object = dreamvm_term::Term::tuple(vec![
+                        dreamvm_term::Term::atom(name.clone()),
+                        dreamvm_term::Term::atom(
+                            erly_symbols::Atom::from_utf8(entry.target_node.as_bytes())
+                                .expect("node name is a valid atom"),
+                        ),
+                    ]);
+                    dreamvm_process::signal_queue::down_message_with_object(
+                        &entry.ref_,
+                        object,
+                        noconnection,
+                        &atom_table,
+                    )
+                }
+                None => dreamvm_process::signal_queue::down_message(
+                    &entry.ref_,
+                    &dreamvm_term::Pid::new(entry.target.clone()),
+                    noconnection,
+                    &atom_table,
+                ),
+            };
+            let table = scheduler.process_table_mut();
+            table.deliver_external(&entry.watcher, down);
+
+            // The noconnection DOWN is a one-shot signal; the watcher's
+            // `monitors_out[ref]` must also be
+            // cleared, otherwise a later `erlang:demonitor/1,2` on the
+            // ref walks a stale entry pointing at the unreachable target.
+            // Use the dead-target arm of `demonitor` (flush=false because
+            // we just delivered the DOWN; no mailbox scrub needed) -- it
+            // does exactly the observer-side cleanup we want without
+            // touching any remote-side state.
+            let mref = dreamvm_process::MonitorRef(entry.ref_.clone());
+            table.demonitor(&entry.watcher, &entry.target, &mref, false);
+        }
+    }
+}
+
+/// Bind inbound registered-name monitors after the scheduler has resolved the
+/// name and before local-exit fanout consults the connection monitor table.
+fn flush_pending_dist_name_monitor_binds(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_name_monitor_binds();
+    for entry in pending {
+        node.bind_inbound_name_monitor(&entry.peer_node, &entry.ref_, entry.target);
+    }
+}
+
+/// Drain `pending_dist_demonitors` and route each via
+/// `DreamNode::send_demonitor_p` (which emits the wire DOP_DEMONITOR_P
+/// and removes the local-origin entry from the connection's
+/// `local_monitors` table). If the peer is no longer connected the
+/// dist substrate has already cleaned up via the nodedown synthesis
+/// path (`nodedown_fanout`'s walk over `local_monitors`); the
+/// `Ok(false)` from `send_demonitor_p` is silently absorbed since
+/// there is no peer to inform.
+///
+/// Transport errors are traced rather than silently dropped. A swallowed
+/// transport error leaves local `monitors_out` cleared but the wire frame
+/// unsent and remote `monitors_in` dirty. Tracing makes that asymmetry
+/// observable; retry policy remains a separate concern.
+async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.process_table_mut().take_pending_dist_demonitors();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        match node
+            .send_demonitor_p_named(
+                &entry.target_node,
+                &entry.watcher,
+                &entry.target,
+                &entry.ref_,
+                entry.watched_name.as_ref(),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_node::dist_demonitor",
+                    target_node = %entry.target_node,
+                    error = %e,
+                    "send_demonitor_p transport error; remote monitors_in may be dirty"
+                );
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_links` and route each via `DreamNode::send_link`, which
+/// emits `DOP_LINK` and records the `(local, remote)` pair in the connection's
+/// link table.
+///
+/// The BIF has already recorded the local link half. If the peer is not
+/// connected, the driver delivers an immediate local `noconnection` link-exit
+/// to the linker, matching OTP's
+/// `erts_proc_sig_send_link_exit_noconnection` path. The stale local link half
+/// is inert and is cleared by a later relink or process exit.
+async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    use dreamvm_process::signal_queue::Signal;
+    use dreamvm_process::{ExitReason, ProcessStatus};
+    use dreamvm_term::Pid as DreamPid;
+
+    let pending = scheduler.process_table_mut().take_pending_dist_links();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        // Skip if the linker has already exited between the BIF queue and this
+        // drain -- its exit-cleanup already walked its links, and there is no
+        // dist_links entry yet to clean up (this PendingDistLink never reached
+        // the wire). Mirrors the `flush_pending_dist_monitors` dead-watcher skip.
+        if !scheduler.process_table_mut().is_alive(&entry.local) {
+            continue;
+        }
+        let delivered = matches!(
+            node.send_link(&entry.target_node, &entry.local, &entry.remote)
+                .await,
+            Ok(true)
+        );
+        if !delivered {
+            // Peer unreachable: synthesise a local noconnection link-exit to
+            // the linker. `link_exit: true` routes it through the trap_exit /
+            // link-propagation path.
+            let noconnection = dreamvm_term::Term::atom(
+                erly_symbols::Atom::from_utf8(b"noconnection")
+                    .expect("noconnection is a valid atom"),
+            );
+            let table = scheduler.process_table_mut();
+            if let Some(linker) = table.get_mut(&entry.local) {
+                linker.push_signal(Signal::Exit {
+                    from: DreamPid::new(entry.remote.clone()),
+                    reason: ExitReason::Abnormal(noconnection),
+                    link_exit: true,
+                    normal_kills: false,
+                    trace_token: None,
+                    // Link-exit priority is re-derived at the receiver from its
+                    // own priority_links, not carried on a nodedown teardown.
+                    priority: false,
+                });
+                if linker.status == ProcessStatus::Waiting {
+                    table.pending_wakeups.push(entry.local.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_exits` and route each via `DreamNode::send_exit2`
+/// (which emits `DOP_EXIT2`). `exit/2` is not link-propagated and has no local
+/// bookkeeping; an unreachable peer (`Ok(false)`) silently drops the signal
+/// (OTP `exit/2` is best-effort and always returned `true` to the caller).
+async fn flush_pending_dist_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    use dreamvm_process::DistExitTarget;
+
+    let pending = scheduler.process_table_mut().take_pending_dist_exits();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        // Pid target -> DOP_EXIT2; alias (ref) target -> DOP_ALTACT_SIG_SEND
+        // exit. OTP `send_exit_signal_bif` routes both through
+        // `erts_dsig_send_exit2`.
+        let result = match entry.to {
+            DistExitTarget::Pid(to) => {
+                node.send_exit2(&entry.target_node, &entry.from, &to, &entry.reason)
+                    .await
+            }
+            DistExitTarget::Alias(alias) => {
+                node.send_exit2_alias(
+                    &entry.target_node,
+                    &entry.from,
+                    alias,
+                    &entry.reason,
+                    entry.priority,
+                )
+                .await
+            }
+        };
+        match result {
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_node::dist_exit",
+                    target_node = %entry.target_node,
+                    error = %e,
+                    "send_exit2 transport error; remote exit signal not delivered"
+                );
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_link_exits` and route each via
+/// `DreamNode::flush_local_link_exit` (which emits the reverse `DOP_EXIT`
+/// link-death frame to every remote peer that linked to the dead pid, and
+/// drops the connection-level `dist_links` entries). Parked by
+/// `ProcessTable::exit_process` when a dying process had a remote link; the
+/// local link/monitor half already ran in the scheduler. A transport error to
+/// one peer is logged, not fatal (the other peers were still notified).
+async fn flush_pending_dist_link_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.process_table_mut().take_pending_dist_link_exits();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        if let Err(e) = node.flush_local_link_exit(&entry.pid, &entry.reason).await {
+            tracing::debug!(
+                target: "dreamvm_node::dist_exit",
+                pid = ?entry.pid,
+                error = %e,
+                "flush_local_link_exit transport error; reverse DOP_EXIT not delivered to a peer"
+            );
+        }
+    }
+}
+
+/// Drain `pending_dist_unlinks` and route each via `DreamNode::send_unlink`
+/// (which emits `DOP_UNLINK_ID` and removes the `(local, remote)` pair from the
+/// connection's `dist_links` table). The local link half stays in
+/// `Process.links` until the inbound `DOP_UNLINK_ID_ACK` clears it. An
+/// unreachable peer (`Ok(false)`) drops the frame; no ack arrives and the link
+/// is torn down by the eventual nodedown `noconnection` path.
+async fn flush_pending_dist_unlinks(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.process_table_mut().take_pending_dist_unlinks();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        match node
+            .send_unlink(&entry.target_node, entry.id, &entry.local, &entry.remote)
+            .await
+        {
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_node::dist_unlink",
+                    target_node = %entry.target_node,
+                    error = %e,
+                    "send_unlink transport error; remote link half may be dirty"
+                );
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_replies` (noproc `DOP_MONITOR_P_EXIT`) accumulated
+/// by `apply_dist_events` when a `DistEvent::MonitorP` targets a non-existent
+/// local pid.
+///
+/// OTP replies immediately with `DOP_MONITOR_P_EXIT reason=noproc` when the
+/// watched pid is absent (`dist.c:2379-2412`). The scheduler cannot reach the
+/// wire directly (no socket handle at layer 7); it parks each reply as a
+/// [`NoprocReply`] for this helper to flush.
+///
+/// Per-reply:
+/// - Calls `DreamNode::send_monitor_p_exit_noproc(peer_node, to, watcher, ref)`
+///   which sends the wire frame and removes the connection's `dist_monitors`
+///   entry inserted optimistically by `route_events_to_inbox`.
+/// - If the peer is gone (`Ok(false)`) or errors, the reply is silently
+///   dropped -- the remote node will synthesise a `noconnection` DOWN on
+///   disconnect, which is the next-best resolution.
+///
+/// # OTP citation
+///
+/// `dist.c:2379-2412`: `erts_dsig_send_m_exit(ctx, watcher, watched, ref,
+/// am_noproc)` -- the watched-dead branch of the inbound `DOP_MONITOR_P` handler.
+async fn flush_pending_dist_noproc_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.take_pending_dist_replies();
+    if pending.is_empty() {
+        return;
+    }
+    for reply in pending {
+        let res = node
+            .send_monitor_p_exit_noproc(
+                &reply.peer_node,
+                &reply.to,
+                &reply.watcher,
+                &reply.ref_,
+                reply.watched_name.as_deref(),
+            )
+            .await;
+        match res {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::trace!(
+                    target: "dreamvm_node::dist_noproc_reply",
+                    peer_node = %reply.peer_node,
+                    "noproc MONITOR_P_EXIT: peer not connected, reply dropped"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_node::dist_noproc_reply",
+                    peer_node = %reply.peer_node,
+                    error = %e,
+                    "noproc MONITOR_P_EXIT: transport error, reply dropped"
+                );
+            }
+        }
+    }
+}
+
+/// Drain `pending_dist_spawn_requests` accumulated by
+/// `erts_internal:dist_spawn_request/4` and send each as a `DOP_SPAWN_REQUEST`
+/// to the appropriate remote peer.
+///
+/// The calling process has already blocked on a `receive` waiting for
+/// `{spawn_reply, Ref, ok, Pid}`. This helper fires the wire-level request
+/// that will eventually produce that reply (delivered by the incoming
+/// `DOP_SPAWN_REPLY` handler via `collect_dist_events` / `apply_dist_events`).
+///
+/// If the target peer is not connected, delivers an immediate
+/// `{spawn_reply, Ref, error, noconnection}` to the waiting process.
+///
+/// OTP source: `erts/emulator/beam/dist.c` `erts_dsig_send_spawn_request`.
+async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_spawn_requests();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        let result = node
+            .send_spawn_request(
+                &entry.target_node,
+                &entry.from,
+                &entry.group_leader,
+                entry.module.as_str(),
+                entry.function.as_str(),
+                entry.arity,
+                &entry.args,
+                entry.request_ref.clone(),
+                entry.link,
+                entry.monitor,
+            )
+            .await;
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                // Peer not connected: deliver immediate error reply.
+                tracing::trace!(
+                    target: "dreamvm_node::dist_spawn_request",
+                    target_node = %entry.target_node,
+                    "dist_spawn_request: peer not connected, delivering noconnection reply"
+                );
+                deliver_noconnection_spawn_reply(entry.from, entry.request_ref, scheduler);
+            }
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_node::dist_spawn_request",
+                    target_node = %entry.target_node,
+                    error = %e,
+                    "dist_spawn_request: transport error, delivering noconnection reply"
+                );
+                deliver_noconnection_spawn_reply(entry.from, entry.request_ref, scheduler);
+            }
+        }
+    }
+}
+
+/// Deliver `{Tag, Ref, error, noconnection}` to a process waiting for a remote
+/// spawn reply that will never arrive (the target node has no live connection
+/// and could not be connected -- e.g. it was never connected / is unreachable).
+///
+/// This is the local synthesis of OTP's `send_error` path in
+/// `erts_internal_dist_spawn_request_4` (`dist.c:6195` `noconnection:` ->
+/// `send_error:`): when `erts_dsig_prepare` reports `NOT_ALIVE` / `NOT_CONNECTED`
+/// the emulator delivers a LOCAL spawn-reply error to the requester via
+/// `erts_send_local_spawn_reply(..., tag, ref, am_noconnection, am_undefined)`
+/// (`erl_process.c:13146`, which builds `TUPLE4(tag, ref, am_error, result)`),
+/// gated by `!(monitor_oflags & ERTS_ML_FLG_SPAWN_NO_EMSG)`. Crucially it uses
+/// the request's `tag` (the `{reply_tag, T}` value, default `spawn_reply`), NOT
+/// a hard-coded `spawn_reply` atom, and NO origin monitor / DOWN is created on
+/// this path (the monitor is only created in the `CONNECTED`/`PENDING` arm).
+///
+/// The bug this closes: `erpc:multicall([Up, Down], M, F, A)` to a
+/// never-connected `Down` issues `spawn_request(Down, ..., [{reply, error_only},
+/// {reply_tag, T}, {monitor, [{tag, T}]}])` and its collection `receive` matches
+/// `{T, ReqId, error, Reason}` (the custom `reply_tag` `T`, a per-call ref).
+/// Synthesising a literal `{spawn_reply, ...}` here never matched that receive,
+/// so the collection blocked forever. The single-node `erpc:call(Down, ...)`
+/// path matched because IT uses the default `spawn_reply` tag.
+///
+/// Mirrors the initiator-side reply-state consumption in `dreamvm-sched`'s
+/// inbound `DistEvent::SpawnReply` handler (`run_loop/drain.rs`): look up +
+/// REMOVE the `dist_spawn_reply_state` keyed by the spawn ref, honour `no_emsg`
+/// (suppress the error reply under `success_only` / `no`), and use the recorded
+/// `reply_tag`. Absent state -> OTP defaults (tag `spawn_reply`, error reply
+/// enabled). Abandoned requests (`spawn_request_abandon/1`) never reach here --
+/// the abandon BIF removes the pending request before the flush.
+fn deliver_noconnection_spawn_reply(
+    to: erly_symbols::Pid,
+    request_ref: erly_symbols::Ref,
+    scheduler: &mut Scheduler,
+) {
+    use dreamvm_term::{Ref as DreamRef, Term};
+
+    // Consume the initiator-side reply state (reply tag + reply-mode flags),
+    // keyed by the spawn ref -- the same `remove` the inbound SpawnReply handler
+    // performs once the request resolves. The noconnection synthesis IS that
+    // resolution, so the state must not linger.
+    let reply_state = scheduler
+        .process_table_mut()
+        .dist_spawn_reply_state
+        .remove(&request_ref);
+
+    // OTP `send_error` is gated by `!(monitor_oflags & SPAWN_NO_EMSG)`: a
+    // `success_only` / `no` reply mode suppresses the error reply entirely. With
+    // no recorded state the default is "deliver" (a bare `spawn_request` / the
+    // default `spawn_reply` tag).
+    if reply_state.as_ref().map(|s| s.no_emsg).unwrap_or(false) {
+        return;
+    }
+
+    let atom_table = scheduler.arc_atom_table();
+    let (Ok(error_idx), Ok(noconn_idx)) = (
+        atom_table.intern("error"),
+        atom_table.intern("noconnection"),
+    ) else {
+        return;
+    };
+
+    // Use the recorded custom `reply_tag` (e.g. the erpc multicall per-call ref
+    // `T`); fall back to the default `spawn_reply` atom when no state was
+    // recorded (a plain `spawn_request` with the default reply config).
+    let reply_tag = match reply_state.map(|s| s.reply_tag) {
+        Some(t) => t.into_term(),
+        None => {
+            let Ok(spawn_reply_idx) = atom_table.intern("spawn_reply") else {
+                return;
+            };
+            Term::atom_indexed(spawn_reply_idx)
+        }
+    };
+
+    let msg = Term::tuple(vec![
+        reply_tag,
+        Term::reference(DreamRef::new(request_ref)),
+        Term::atom_indexed(error_idx),
+        Term::atom_indexed(noconn_idx),
+    ]);
+    if scheduler.process_table_mut().deliver_external(&to, msg) {
+        scheduler.wake_for_signal(to);
+    }
+}
+
+/// Drain `pending_dist_spawn_req_replies` accumulated by the scheduler when
+/// it handled incoming `DistEvent::SpawnRequest` events via the inbox path.
+///
+/// Sends each `DOP_SPAWN_REPLY` back to the remote node that originated the
+/// spawn request. If the peer is no longer connected, the reply is silently
+/// dropped (the remote will synthesise a `noconnection` error on disconnect).
+///
+/// OTP citation: `erts/emulator/beam/dist.c` spawn-reply emit path.
+async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_spawn_req_replies();
+    if pending.is_empty() {
+        return;
+    }
+    for entry in pending {
+        let res = node
+            .send_spawn_reply(
+                &entry.peer_node,
+                &entry.to,
+                entry.request_id.clone(),
+                entry.result.clone(),
+                &entry.error_reason,
+                entry.link_setup,
+                entry.monitor_setup,
+            )
+            .await;
+        match res {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::trace!(
+                    target: "dreamvm_node::dist_spawn_reply",
+                    peer_node = %entry.peer_node,
+                    "spawn_reply: peer not connected, reply dropped"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    target: "dreamvm_node::dist_spawn_reply",
+                    peer_node = %entry.peer_node,
+                    error = %e,
+                    "spawn_reply: transport error, reply dropped"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A throwaway `erly_symbols::Ref` for tests (local node, given low word).
+    fn test_ref(n: u32) -> erly_symbols::Ref {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("node atom");
+        erly_symbols::Ref::new(node, 0, &[n]).expect("valid ref")
+    }
+
+    fn new_test_scheduler() -> Scheduler {
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_bif_erlang::BifTable;
+        Scheduler::new(AtomTable::default(), BifTable::new())
+    }
+
+    /// The regression for the `erpc:multicall` noconnection hang:
+    /// a `spawn_request` whose recorded `reply_state` carries a CUSTOM
+    /// `reply_tag` (a per-call ref `T`, exactly the erpc multicall shape) must
+    /// synthesise `{T, Ref, error, noconnection}`, using `T` as the message
+    /// tag. Before the fix this delivered `{spawn_reply, Ref, error,
+    /// noconnection}` and the collection receive matching `{T, ReqId, ...}`
+    /// never fired -- the hang.
+    #[test]
+    fn noconnection_spawn_reply_uses_custom_reply_tag() {
+        use dreamvm_process::DistSpawnReplyState;
+        use dreamvm_term::{Ref as DreamRef, ReprView, Term};
+
+        let mut scheduler = new_test_scheduler();
+        let requester = scheduler.process_table_mut().spawn(Default::default());
+
+        let spawn_ref = test_ref(7);
+        // The custom reply tag `T` -- a distinct ref, as erpc multicall uses.
+        let custom_tag_ref = test_ref(42);
+        let custom_tag = Term::reference(DreamRef::new(custom_tag_ref.clone()));
+
+        // The `{reply, error_only}` + `{reply_tag, T}` + `{monitor, [{tag, T}]}`
+        // erpc multicall config: NO_SMSG set (suppress success), the error reply
+        // (which the noconnection synthesis IS) still delivered, custom tag `T`.
+        scheduler.process_table_mut().dist_spawn_reply_state.insert(
+            spawn_ref.clone(),
+            DistSpawnReplyState {
+                reply_tag: dreamvm_term::OffHeapTerm::detach(&custom_tag),
+                no_smsg: true,
+                no_emsg: false,
+                monitor: true,
+                monitor_tag: Some(dreamvm_term::OffHeapTerm::detach(&custom_tag)),
+            },
+        );
+
+        deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
+
+        // Exactly one message landed: `{T, SpawnRef, error, noconnection}`.
+        let proc = scheduler
+            .process_table()
+            .get(&requester)
+            .expect("requester alive");
+        let msgs = proc.inbox.peek_all();
+        assert_eq!(
+            msgs.len(),
+            1,
+            "exactly one noconnection spawn-reply must be delivered (the multicall \
+             collection receive blocks forever without it)"
+        );
+
+        let ReprView::Tuple(elems) = msgs[0].view() else {
+            panic!("expected a 4-tuple spawn reply, got {:?}", msgs[0]);
+        };
+        assert_eq!(elems.len(), 4, "spawn reply is a 4-tuple");
+
+        // Element 0 must be the custom reply tag `T` (a reference), not the
+        // literal `spawn_reply` atom. This is the load-bearing assertion: it
+        // fails on the pre-fix hard-coded `spawn_reply`.
+        match elems[0].view() {
+            ReprView::Ref(r) => assert_eq!(
+                r.inner(),
+                &custom_tag_ref,
+                "reply tag must be the recorded custom reply_tag T"
+            ),
+            other => panic!(
+                "reply tag must be the custom reference T, got {other:?} \
+                 (a literal `spawn_reply` atom is the pre-fix bug)"
+            ),
+        }
+        // Element 1: the spawn ref.
+        match elems[1].view() {
+            ReprView::Ref(r) => {
+                assert_eq!(r.inner(), &spawn_ref, "element 1 is the spawn ref")
+            }
+            other => panic!("element 1 must be the spawn ref, got {other:?}"),
+        }
+        // Element 2 == `error`, element 3 == `noconnection`.
+        assert!(
+            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+            "element 2 must be the `error` atom"
+        );
+        assert!(
+            matches!(elems[3].view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection"),
+            "element 3 must be the `noconnection` atom"
+        );
+
+        // The reply state must be consumed (the noconnection synthesis resolves
+        // the request, the same as the inbound SpawnReply handler's `remove`).
+        assert!(
+            !scheduler
+                .process_table()
+                .dist_spawn_reply_state
+                .contains_key(&spawn_ref),
+            "the reply state must be removed once the request resolves"
+        );
+    }
+
+    /// With NO recorded reply state (a bare `spawn_request` / default reply
+    /// config), the synthesis falls back to the default `spawn_reply` tag --
+    /// the shape the single-node `erpc:call(Down, ...)` path (and any plain
+    /// `spawn_request`) matches.
+    #[test]
+    fn noconnection_spawn_reply_defaults_to_spawn_reply_tag() {
+        use dreamvm_term::ReprView;
+
+        let mut scheduler = new_test_scheduler();
+        let requester = scheduler.process_table_mut().spawn(Default::default());
+        let spawn_ref = test_ref(11);
+
+        deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
+
+        let proc = scheduler
+            .process_table()
+            .get(&requester)
+            .expect("requester alive");
+        let msgs = proc.inbox.peek_all();
+        assert_eq!(msgs.len(), 1, "one default spawn-reply must be delivered");
+        let ReprView::Tuple(elems) = msgs[0].view() else {
+            panic!("expected a 4-tuple spawn reply");
+        };
+        assert!(
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_reply"),
+            "absent reply state -> default `spawn_reply` tag"
+        );
+        assert!(
+            matches!(elems[3].view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection"),
+            "element 3 is `noconnection`"
+        );
+    }
+
+    /// `SPAWN_NO_EMSG` (`{reply, success_only}` / `{reply, no}`) suppresses the
+    /// error reply entirely -- OTP `send_error:` is gated on
+    /// `!(monitor_oflags & ERTS_ML_FLG_SPAWN_NO_EMSG)`. No message must land.
+    #[test]
+    fn noconnection_spawn_reply_honours_no_emsg_suppression() {
+        use dreamvm_process::DistSpawnReplyState;
+        use dreamvm_term::{Ref as DreamRef, Term};
+
+        let mut scheduler = new_test_scheduler();
+        let requester = scheduler.process_table_mut().spawn(Default::default());
+        let spawn_ref = test_ref(13);
+        let tag = Term::reference(DreamRef::new(test_ref(99)));
+
+        scheduler.process_table_mut().dist_spawn_reply_state.insert(
+            spawn_ref.clone(),
+            DistSpawnReplyState {
+                reply_tag: dreamvm_term::OffHeapTerm::detach(&tag),
+                no_smsg: false,
+                no_emsg: true, // success_only: suppress the error reply
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+
+        deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
+
+        let proc = scheduler
+            .process_table()
+            .get(&requester)
+            .expect("requester alive");
+        assert!(
+            proc.inbox.message_is_empty(),
+            "SPAWN_NO_EMSG must suppress the noconnection error reply entirely"
+        );
+        // The state is still consumed (the request resolved, just silently).
+        assert!(
+            !scheduler
+                .process_table()
+                .dist_spawn_reply_state
+                .contains_key(&spawn_ref),
+            "reply state consumed even when the reply is suppressed"
+        );
+    }
+}

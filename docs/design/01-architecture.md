@@ -147,9 +147,11 @@ same lower-level crates available to embedders, not part of the VM core.
 The reusable embedded distribution driver is not yet exposed through
 `dreamvm-native`. `dreamvm-node::EpmdLease` now provides reusable ownership for
 embedded or external EPMD services, including private ephemeral instances for
-local nodes. Node naming, listeners, reconnects, polling, scheduler routing,
-and distributed shutdown are still composed in the CLI daemon. This limitation
-is tracked in the [Rust interop issue register](../rust-interop/known-issues.md).
+local nodes. `DreamNode::drive_scheduler_once` now owns the ordered scheduler
+queue drains, peer poll, and BIF-visible node-state publication used by both CLI
+distribution paths. Node naming, listener tasks, reconnect timing, and
+distributed shutdown are still composed in the CLI daemon. This limitation is
+tracked in the [Rust interop issue register](../rust-interop/known-issues.md).
 
 ## Test structure
 

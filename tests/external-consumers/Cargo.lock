@@ -1730,6 +1730,7 @@ name = "dreamvm-node"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
  "dreamvm-distribution",
  "dreamvm-error",
  "dreamvm-host-runtime",

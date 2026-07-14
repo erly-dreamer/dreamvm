@@ -54,9 +54,9 @@
 //!
 //! - calling [`DreamNode::listen`] and driving inbound accepts when the node
 //!   should be discoverable;
-//! - calling [`DreamNode::poll_all`] often enough to service peer traffic and
-//!   distribution ticks;
-//! - draining the distribution inbox through the scheduler; and
+//! - calling [`DreamNode::drive_scheduler_once`] between scheduler batches to
+//!   route outbound work, service peer traffic and ticks, and publish inbound
+//!   work to the scheduler;
 //! - coordinating process exit, peer disconnect, and shutdown.
 //!
 //! [`DreamNode`] supports EPMD discovery, a fixed-port EPMD bypass, custom
@@ -64,6 +64,7 @@
 //! reconnect backoff. It uses Tokio for network operations. OTP compatibility
 //! is covered by live round trips against the repository's pinned OTP version.
 
+mod driver;
 mod epmd;
 mod epmd_dispatch;
 mod error;

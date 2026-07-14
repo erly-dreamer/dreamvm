@@ -295,10 +295,13 @@ runtime remains the embedder's responsibility.
 
 ## Current limitations
 
-- Embedded configuration is local-only. It does not configure distribution,
-  EPMD, or an arbitrary release boot script. Runtime-profile and explicitly
-  requested applications use the real OTP application controller. Multiple
-  `Dream` instances are independent local VMs, not a cluster.
+- Embedded configuration is local-only. Lower-level EPMD ownership and the
+  scheduler-facing node drive step live in `dreamvm-node`, but this crate does
+  not yet compose node identity, listener tasks, reconnects, or distributed
+  shutdown into `Dream`. It also does not configure an arbitrary release boot
+  script. Runtime-profile and explicitly requested applications use the real
+  OTP application controller. Multiple `Dream` instances are independent local
+  VMs, not a cluster.
 - Coexisting VMs share one OS process, allocator, native code, tracing
   subscriber, CPU topology, and other process-wide facilities. This is not a
   hostile-tenant or crash-isolation boundary.
@@ -338,8 +341,9 @@ fiber, and resource crates, and the substrate-generic erly behavior
 cores. Its optional `beam` edges add the VM, code server, ETS, distribution,
 and BEAM-facing host adapters.
 
-`dreamvm-cli` and `dreamvm-node` sit above this crate and own daemon boot,
-distribution orchestration, EPMD, OS signals, and service-install policy.
+`dreamvm-cli` and `dreamvm-node` sit above this crate. `dreamvm-node` owns EPMD
+and scheduler-facing distribution routing; the CLI still owns process-level
+node setup, listener tasks, reconnect timing, OS signals, and shutdown policy.
 `dreamvm-native` sits above it as the public SDK facade. Keep protocol behavior
 in its lower-level owner; this crate should add only the composition required
 to run that behavior inside DREAM.

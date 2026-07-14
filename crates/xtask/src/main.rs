@@ -1436,36 +1436,33 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
 
 /// The DREAM layer map.
 ///
-/// Layer numbers follow the v0.1 dependency graph in
-/// `docs/design/01-architecture.md`. A crate at layer N may depend
-/// on workspace crates at layer <= N (same-layer DAGs allowed, no
+/// Layer numbers follow `docs/design/01-architecture.md`. A crate at layer N
+/// may depend on workspace crates at layer <= N (same-layer DAGs allowed, no
 /// upward dependencies). See ADR 0001.
 ///
 /// Layer 4: foundation -- term layout and loader (consume only erly).
 /// Layer 5: subsystems that build on `dreamvm-term` (atom GC, exceptions).
-/// Layer 6: IR + BIF surface that consume layer-5 subsystems; v0.3 BIF crates.
-/// Layer 7: interpreter + top-level VM facade; v0.3 ETS, code-server, port.
-/// Layer 8: distribution wire-format layer (dreamvm-distribution); v0.4 JIT + pg.
+/// Layer 6: IR, processes, GC, and BIF implementations.
+/// Layer 7: interpreter, scheduler, VM facade, ETS, code server, and ports.
+/// Layer 8: host and protocol adapters.
 /// Layer 9: node coordinator (dreamvm-node) + CLI binary (dreamvm-cli).
+/// Layer 10: external Rust SDK facade (dreamvm-native).
 ///
-/// ## Layer split: distribution (8) vs node + cli (9)  [post-mortem #7]
+/// ## Layer split: distribution (8) vs node + CLI (9)
 ///
-/// `dreamvm-distribution` stays at layer 8: it is a pure wire-format /
+/// `dreamvm-distribution` is layer 8: it is a pure wire-format /
 /// protocol crate with no execution loop. Its direct consumers (layer 7 crates
 /// such as `dreamvm-sched` and eventually `dreamvm`) can depend on it without
 /// an upward-layer violation.
 ///
-/// `dreamvm-node` moves to layer 9: it has the coordinator execution loop and
+/// `dreamvm-node` is layer 9: it has the coordinator execution loop and
 /// depends on `dreamvm-distribution` (layer 8, downward) plus `dreamvm-process`
-/// (layer 6, downward). Putting it at 9 means `dreamvm` or `dreamvm-sched`
-/// (both layer 7) can depend on `dreamvm-distribution` (8) without touching
-/// the coordinator, and the coordinator itself can later depend on `dreamvm`
-/// (7) without a cycle.
+/// (layer 6, downward). The scheduler can depend on the wire protocol without
+/// depending upward on the coordinator, while the coordinator can compose the
+/// scheduler-facing drive step without a cycle.
 ///
-/// `dreamvm-cli` moves to layer 9: it depends only on `dreamvm` (layer 7) and
-/// lower-layer crates. There is no runtime dep from `dreamvm-cli` on
-/// `dreamvm-node`; both sit at layer 9 as independent crates. cli(9) depends
-/// on dreamvm(7) -- cleanly downward.
+/// `dreamvm-cli` is also layer 9 and depends on `dreamvm-node` through an
+/// acyclic same-layer edge. Nothing in `dreamvm-node` depends on the CLI.
 fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layer 4: foundation crates above erly.
@@ -1550,8 +1547,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-jit-cranelift", 8),
         ("dreamvm-bif-pg", 8),
         // Layer 9: node coordinator + CLI binary.
-        // dreamvm-node depends on dreamvm-distribution (8, downward).
-        // dreamvm-cli depends on dreamvm (7, downward); no dep on dreamvm-node.
+        // dreamvm-node depends on lower layers; dreamvm-cli depends on it through
+        // an acyclic same-layer edge.
         ("dreamvm-node", 9),
         ("dreamvm-cli", 9),
         // v0.4 new crates (W0 stub burst).

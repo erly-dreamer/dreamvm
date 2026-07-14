@@ -206,24 +206,27 @@ Current quality-of-life candidates:
   start machinery. Add explicit dynamic-child operations before considering a
   `simple_one_for_one` compatibility surface; do not expose the lower core's
   enum merely because it contains that variant.
-- **Reusable distribution composition.** `dreamvm-node::EpmdLease` now owns the
+- **Reusable distribution composition.** `dreamvm-node::EpmdLease` owns the
   embedded-or-external EPMD choice independently of the CLI, and a live test
-  registers and connects two local nodes through one private lease. Move node
-  identity and listener setup, distribution polling and queue drains,
-  reconnects, and shutdown behind a runtime driver before adding named
-  distributed `DreamConfig` or an in-process local-cluster facade.
+  registers and connects two local nodes through one private lease.
+  `DreamNode::drive_scheduler_once` now owns the ordered scheduler queue drains,
+  peer poll, disconnect requests, backpressure reconciliation, and node-state
+  publication shared by the daemon and on-demand distribution paths. Move node
+  identity, listener-task ownership, reconnect timing, and shutdown behind the
+  runtime composition before adding named distributed `DreamConfig` or an
+  in-process local-cluster facade.
 - **Mixed-language assembly completion.** Add remote pinned toolchain
-  acquisition, isolated package-object reuse, and filesystem development
-  overlays with defined precedence and reload invalidation. Generated crates
-  already carry the distribution's exact OTP and Elixir archives, and the
-  default Mix producer runs through that distribution. Ordinary application
-  assembly still needs acquisition and offline policy for the Rust toolchain,
-  Hex and package caches, and explicit producer overrides. Omitted rebar3 and
-  Gleam tools now import the repository-pinned host executable into a
-  content-addressed cache and verify its digest for offline reuse; downloading
-  those pins without a seed installation remains open. Creating or customizing
-  a DREAM distribution also needs pinned OTP and Elixir source or archive
-  acquisition plus a deliberate runtime-content manifest. A compiled
+  acquisition, isolated package-object reuse, and filesystem development overlays
+  with defined precedence and reload invalidation. Generated crates already
+  carry the distribution's exact OTP and Elixir archives, and the default Mix
+  producer runs through that distribution. Ordinary application assembly still
+  needs acquisition and offline policy for the Rust toolchain, Hex and package
+  caches, and explicit producer overrides. Omitted rebar3 and Gleam tools now
+  import the repository-pinned host executable into a content-addressed cache
+  and verify its digest for offline reuse; downloading those pins without a
+  seed installation remains open. Creating or customizing a DREAM distribution
+  also needs pinned OTP and Elixir source or archive acquisition plus a
+  deliberate runtime-content manifest. A compiled
   Gleam application and `gleam_stdlib` remain ordinary application bundles of
   BEAM modules; they do not need a separate runtime archive. The remaining
   virtual-resource compatibility work is narrower: `read_link_info` and the

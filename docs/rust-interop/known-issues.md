@@ -10,14 +10,14 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
-### Embedded distribution has no reusable driver
+### Embedded distribution lifecycle is incomplete
 
-`DreamConfig` starts local VMs. EPMD service ownership is reusable at the
-lower-level `dreamvm-node` boundary, but node naming, listeners, distribution
-polling, reconnects, queue drains, and distributed shutdown remain composed in
-the CLI daemon. Until that orchestration moves behind a runtime driver, an
-application cannot create a named embedded node or a local in-process cluster
-through the SDK.
+`DreamConfig` starts local VMs. EPMD ownership and the scheduler-facing
+distribution step are reusable at the lower-level `dreamvm-node` boundary.
+Node naming, listener-task ownership, reconnect timing, and distributed
+shutdown remain composed in the CLI daemon. Until that orchestration moves
+behind the embedding lifecycle, an application cannot create a named embedded
+node or a local in-process cluster through the SDK.
 
 Owner: host-runtime composition; tracked in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).

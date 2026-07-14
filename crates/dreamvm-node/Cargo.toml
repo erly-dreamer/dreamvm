@@ -14,6 +14,9 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-resources = { path = "../dreamvm-resources" }
+# Scheduler-facing distribution drive state is parked by the Erlang BIF layer
+# and published back through its per-VM registries.
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # The coordinator owns the L9 -> L8 peer-lifecycle wiring into the pg host:
 # peer connections trigger discovery and nodedown removes the remote view.
 # Nodes without a pg host leave the handle unset. Downward dep (9 -> 8).
@@ -56,7 +59,6 @@ dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 # listen/connect while pumping the scheduler so callbacks resolve on the VM.
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # Hosts the OTP compiler for the custom epmd_module test. Compiler output is
 # setup here; callback dispatch and distribution behavior are the subject.
 dreamvm-test = { path = "../dreamvm-test" }

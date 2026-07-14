@@ -44,6 +44,11 @@ The root module is the supported import path:
 - `SeedDialOutcome`: newly connected and failed peers from a dial sweep; and
 - `NodeCoordError`: configuration, lifecycle, callback, and transport errors.
 
+`DreamNode::drive_scheduler_once` is the reusable scheduler-facing drive step.
+It drains outbound work in signal order, polls peers into the distribution
+inbox, applies requested disconnects and node flags, reconciles backpressure,
+and refreshes the BEAM-visible peer snapshot.
+
 The source modules are private. Consumers should not depend on their layout.
 
 ### Construction and configuration
@@ -121,13 +126,16 @@ tools that have no local link or monitor state to release.
 
 ### Drive loop and routing
 
-`poll_all` is one receive-side drive step. It gathers socket events across all
-peers concurrently, then pushes typed distribution events into the scheduler's
-inbox. The scheduler remains the single owner that mutates process state.
+`drive_scheduler_once` is the normal runtime drive step. Call it between bounded
+scheduler batches. It flushes scheduler-owned outbound queues before polling
+all peers concurrently, then pushes typed distribution events into the
+scheduler's inbox. The scheduler remains the single owner that mutates process
+state and drains that inbox on its next slot.
 
-A runtime must call `poll_all` often enough to service traffic and distribution
-ticks. It must also drain the inbox. Keeping only one half of that contract
-alive produces a connected socket that does not deliver process messages.
+`poll_all` remains available for transport-focused integrations and tests that
+own a distribution inbox directly. Such callers must drain the inbox
+themselves. Keeping only the socket poll alive produces a connected peer that
+does not deliver process messages.
 
 Registered process names live in `dreamvm-process::ProcessTable`, alongside the
 `register/2`, `whereis/1`, `unregister/1`, and `registered/0` behavior. The
@@ -176,11 +184,10 @@ There is no static oracle for nonces, sockets, and assigned ports.
 
 ## Current limitations
 
-- `DreamConfig` does not yet expose this coordinator. The stock CLI owns the
-  distribution drive behavior that must be extracted before embedded
-  applications can configure named nodes or local clusters. EPMD hosting is
-  reusable through `EpmdLease`; listener setup, scheduler routing, reconnects,
-  and distributed shutdown are not yet part of the `Dream` lifecycle.
+- `DreamConfig` does not yet expose this coordinator. EPMD hosting and the
+  scheduler-facing routing/poll step are reusable through `EpmdLease` and
+  `DreamNode::drive_scheduler_once`; node identity, listener tasks, reconnect
+  timing, and distributed shutdown are not yet part of the `Dream` lifecycle.
 - Multiple `DreamNode` values do not by themselves form an in-process cluster;
   each still needs a complete runtime driver and independent process state.
 - This is not a hostile-tenant boundary. Erlang distribution assumes a trusted
@@ -199,6 +206,7 @@ Integration tests cover:
 - two local nodes sharing one runtime-owned private EPMD service;
 - fixed-port EPMD bypass;
 - custom `epmd_module` callbacks;
+- scheduler-facing connect request draining;
 - simultaneous inbound and outbound peers;
 - concurrent polling with quiet peers;
 - node-down link and monitor cleanup;
@@ -218,6 +226,7 @@ cargo test -p dreamvm-node
 
 The crate is layer 9 in the workspace dependency map. Its principal runtime
 dependencies are `dreamvm-distribution`, `dreamvm-process`,
-`dreamvm-host-runtime`, `dreamvm-sched`, `dreamvm-resources`, `dreamvm-term`,
-`dreamvm-atom-table`, and the Tokio erly distribution crates. Layering is
-enforced by `cargo xtask check-layers` and `just gate`.
+`dreamvm-host-runtime`, `dreamvm-sched`, `dreamvm-bif-erlang`,
+`dreamvm-resources`, `dreamvm-term`, `dreamvm-atom-table`, and the Tokio erly
+distribution crates. Layering is enforced by `cargo xtask check-layers` and
+`just gate`.
