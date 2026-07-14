@@ -36,7 +36,7 @@
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let dream = Dream::start_blocking(DreamConfig::new())?;
-//!     let name = Atom::from_utf8(b"calculator")?;
+//!     let name = Atom::known("calculator");
 //!     let calculator = dream.node().spawn_typed_gen_server_blocking(name, Calculator)?;
 //!     assert_eq!(
 //!         calculator.call_blocking(

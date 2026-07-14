@@ -85,7 +85,7 @@ impl HandleCall<Increment> for Counter {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dream = Dream::start_blocking(DreamConfig::new())?;
-    let name = Atom::from_utf8(b"counter")?;
+    let name = Atom::known("counter");
     let counter = dream
         .node()
         .spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
@@ -99,6 +99,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+Use `Atom::known` for fixed names written in the program. For a name supplied
+at runtime, use `name.parse::<Atom>()` and return the `AtomError` instead of
+panicking.
 
 The [complete example](../../examples/native-counter/src/main.rs) adds a
 second request that reads the state. Its manifest enables only the

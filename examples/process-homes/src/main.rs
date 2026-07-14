@@ -28,7 +28,7 @@ struct RunReport {
 }
 
 fn atom(name: &str) -> Atom {
-    Atom::from_utf8(name.as_bytes()).expect("example names are valid atoms")
+    Atom::known(name)
 }
 
 fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {

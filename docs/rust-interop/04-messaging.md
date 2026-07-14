@@ -50,7 +50,7 @@ struct Add {
 }
 
 fn atom(name: &str) -> Atom {
-    Atom::from_utf8(name.as_bytes()).expect("valid atom")
+    Atom::known(name)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
