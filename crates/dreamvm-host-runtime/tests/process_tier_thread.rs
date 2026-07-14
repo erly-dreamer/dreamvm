@@ -73,7 +73,7 @@ fn thread_tier_serves_a_call_through_its_context_with_blocking_recv() {
         }
     });
 
-    let pid = node.spawn_process(spec).expect("spawn multiplier");
+    let pid = node.spawn_process_blocking(spec).expect("spawn multiplier");
     let reply: i64 = node
         .call_blocking(pid, MulReq { a: 6, b: 7 })
         .expect("call multiplier");
@@ -87,7 +87,7 @@ fn thread_context_sends_a_typed_message() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-    node.spawn_process(ProcessSpec::thread(
+    node.spawn_process_blocking(ProcessSpec::thread(
         atom("thread_send_target"),
         move |mut ctx| {
             if let Some(Delivery::Info(value)) = ctx.recv::<u64>() {
@@ -98,7 +98,7 @@ fn thread_context_sends_a_typed_message() {
     ))
     .expect("spawn send target");
 
-    node.spawn_process(ProcessSpec::thread(atom("thread_sender"), move |ctx| {
+    node.spawn_process_blocking(ProcessSpec::thread(atom("thread_sender"), move |ctx| {
         ctx.send((atom("thread_send_target"), atom(NODE)), 42_u64)
             .expect("send from thread body");
         Ok(())
@@ -119,7 +119,7 @@ fn thread_context_owns_scheduler_timers() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-    node.spawn_process(ProcessSpec::thread(
+    node.spawn_process_blocking(ProcessSpec::thread(
         atom("thread_timer_owner"),
         move |mut ctx| {
             let own = ctx.self_pid();
@@ -159,7 +159,7 @@ fn thread_context_can_link_to_a_live_process() {
     let node = vm.node().clone();
     let (cancel_release_tx, cancel_release_rx) = std::sync::mpsc::channel::<()>();
     let cancelled = node
-        .spawn_process(ProcessSpec::thread(
+        .spawn_process_blocking(ProcessSpec::thread(
             atom("thread_monitor_target"),
             move |mut ctx| {
                 ctx.ready();
@@ -170,7 +170,7 @@ fn thread_context_can_link_to_a_live_process() {
         .expect("spawn thread monitor target");
     let (target_release_tx, target_release_rx) = std::sync::mpsc::channel::<()>();
     let target = node
-        .spawn_process(ProcessSpec::thread(
+        .spawn_process_blocking(ProcessSpec::thread(
             atom("thread_link_target"),
             move |mut ctx| {
                 ctx.ready();
@@ -208,7 +208,8 @@ fn thread_context_can_link_to_a_live_process() {
         }
     })
     .trap_exit(true);
-    node.spawn_process(observer).expect("spawn thread observer");
+    node.spawn_process_blocking(observer)
+        .expect("spawn thread observer");
 
     armed_rx
         .recv_timeout(Duration::from_secs(5))
@@ -229,7 +230,7 @@ fn thread_context_unlink_is_idempotent_and_stops_exit_delivery() {
     let node = vm.node().clone();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let target = node
-        .spawn_process(ProcessSpec::thread(
+        .spawn_process_blocking(ProcessSpec::thread(
             atom("thread_unlink_target"),
             move |mut ctx| {
                 ctx.ready();
@@ -262,7 +263,8 @@ fn thread_context_unlink_is_idempotent_and_stops_exit_delivery() {
         Ok(())
     })
     .trap_exit(true);
-    node.spawn_process(observer).expect("spawn unlink observer");
+    node.spawn_process_blocking(observer)
+        .expect("spawn unlink observer");
 
     armed_rx
         .recv_timeout(Duration::from_secs(5))
@@ -296,7 +298,7 @@ fn thread_tier_recv_timeout_idiom_does_real_blocking_work() {
         }
     });
 
-    let pid = node.spawn_process(spec).expect("spawn ticker");
+    let pid = node.spawn_process_blocking(spec).expect("spawn ticker");
     let reply: i64 = node
         .call_blocking(pid, MulReq { a: 7, b: 3 })
         .expect("call ticker");
@@ -322,7 +324,7 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
         let _ = release_rx.recv();
         Ok(())
     });
-    node.spawn_process(hog).expect("spawn the hog");
+    node.spawn_process_blocking(hog).expect("spawn the hog");
 
     // A second spawn while the hog holds the only permit: a loud PoolSaturated,
     // not silent queueing.
@@ -332,7 +334,7 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
     });
     assert!(
         matches!(
-            node.spawn_process(overflow),
+            node.spawn_process_blocking(overflow),
             Err(SpawnProcessError::PoolSaturated)
         ),
         "spawning past the ceiling must be PoolSaturated"
@@ -347,7 +349,7 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
             ctx.ready();
             Ok(())
         });
-        match node.spawn_process(after) {
+        match node.spawn_process_blocking(after) {
             Ok(_) => {
                 freed = true;
                 break;
@@ -374,7 +376,7 @@ fn thread_body_err_before_ack_is_a_typed_init_failure() {
     let spec = ProcessSpec::thread(atom("bad_thread_init"), |_ctx| {
         Err(ExitReason::stop(InitFailure { code: 42 }))
     });
-    match node.spawn_process(spec) {
+    match node.spawn_process_blocking(spec) {
         Err(SpawnProcessError::InitFailed { reason }) => {
             assert_eq!(reason.decode::<InitFailure>(), Ok(InitFailure { code: 42 }))
         }
@@ -392,7 +394,7 @@ fn thread_body_panic_before_ack_preserves_the_rust_panic_reason() {
     let spec = ProcessSpec::thread(atom("panic_thread_init"), |_ctx| {
         panic!("kaboom in thread init");
     });
-    match node.spawn_process(spec) {
+    match node.spawn_process_blocking(spec) {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
             reason.decode::<RustPanic>(),
             Ok(RustPanic {

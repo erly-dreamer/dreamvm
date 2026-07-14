@@ -274,10 +274,11 @@ pipeline. A cancelled final load can still have installed the module before
 its reply was dropped. Sends complete once the scheduler accepts the message;
 they do not wait for the receiver to consume it.
 
-The blocking call, eval, and source-compilation variants park the calling OS
-thread and must not run on a Tokio worker. Public spawn operations are blocking
-setup calls; process-home spawns also wait for their initialization handshake.
-Async callers should use `tokio::task::spawn_blocking` for this setup work.
+The blocking call, eval, source-compilation, lifecycle, and spawn variants park
+the calling OS thread and must not run on a Tokio worker. Async start, stop, and
+spawn operations await the scheduler directly. A spawn request retains cleanup
+ownership until initialization succeeds and the caller claims the child, so
+cancelling the future cannot leave an unowned process behind.
 
 `SchedulerRuntime::quiesce` fences work already accepted on the same HostOp
 lane and drives finite runnable work until the scheduler reports drained.

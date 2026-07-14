@@ -140,18 +140,38 @@ pub(crate) enum InitAck {
 /// fires `Ready` on first recv / ready) and the drive finalizer (which fires
 /// `Ready` on completion or `Failed` on a pre-ack fault). Sending is a no-op
 /// after the first fire.
+enum InitAckSender {
+    Blocking(StdSender<InitAck>),
+    Async(tokio::sync::oneshot::Sender<InitAck>),
+}
+
 #[derive(Clone)]
-pub(crate) struct AckLatch(std::sync::Arc<Mutex<Option<StdSender<InitAck>>>>);
+pub(crate) struct AckLatch(std::sync::Arc<Mutex<Option<InitAckSender>>>);
 
 impl AckLatch {
     pub(crate) fn new(tx: StdSender<InitAck>) -> Self {
-        Self(std::sync::Arc::new(Mutex::new(Some(tx))))
+        Self(std::sync::Arc::new(Mutex::new(Some(
+            InitAckSender::Blocking(tx),
+        ))))
+    }
+
+    pub(crate) fn new_async(tx: tokio::sync::oneshot::Sender<InitAck>) -> Self {
+        Self(std::sync::Arc::new(Mutex::new(Some(InitAckSender::Async(
+            tx,
+        )))))
     }
 
     /// Fire the ACK if it has not fired yet; a no-op otherwise.
     fn fire(&self, ack: InitAck) {
         if let Some(tx) = self.0.lock().expect("ack latch poisoned").take() {
-            let _ = tx.send(ack);
+            match tx {
+                InitAckSender::Blocking(tx) => {
+                    let _ = tx.send(ack);
+                }
+                InitAckSender::Async(tx) => {
+                    let _ = tx.send(ack);
+                }
+            }
         }
     }
 }
@@ -1065,13 +1085,13 @@ impl SupervisedProcessHome for crate::home::AsyncTask {
                 trap_exit,
                 init_timeout,
             } = make_spec();
-            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = async_spawn_factory(
                 home.body,
                 name,
                 link_to_parent,
                 trap_exit,
-                AckLatch::new(ack_tx),
+                AckLatch::new_async(ack_tx),
             );
             let pid = factory(sched)?;
             Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
@@ -1095,13 +1115,13 @@ impl SupervisedProcessHome for crate::home::Thread {
                 trap_exit,
                 init_timeout,
             } = make_spec();
-            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = thread_spawn_factory(
                 home.body,
                 name,
                 link_to_parent,
                 trap_exit,
-                AckLatch::new(ack_tx),
+                AckLatch::new_async(ack_tx),
                 permit,
             );
             let pid = factory(sched)?;
@@ -1123,7 +1143,7 @@ impl SupervisedProcessHome for crate::home::Fiber {
                 trap_exit,
                 init_timeout,
             } = make_spec();
-            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = sync_spawn_factory(
                 home.body,
                 name,
@@ -1131,7 +1151,7 @@ impl SupervisedProcessHome for crate::home::Fiber {
                 trap_exit,
                 home.stack_bytes
                     .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES),
-                AckLatch::new(ack_tx),
+                AckLatch::new_async(ack_tx),
             )
             .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
             let pid = factory(sched)?;

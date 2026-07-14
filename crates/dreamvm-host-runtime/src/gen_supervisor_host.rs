@@ -25,7 +25,7 @@
 //!   seam.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
+use std::sync::mpsc::Sender as StdSender;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ use dreamvm_node_substrate::{
 };
 use dreamvm_process::{ExitReason, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
-use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
+use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildLease, SpawnChildRequest};
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServerError;
@@ -66,8 +66,8 @@ pub struct StartedChild {
 }
 
 enum ChildInitialization {
-    Process(StdReceiver<InitAck>, Option<Duration>),
-    Supervisor(StdReceiver<Result<(), SupervisorStartError>>),
+    Process(tokio::sync::oneshot::Receiver<InitAck>, Option<Duration>),
+    Supervisor(tokio::sync::oneshot::Receiver<Result<(), SupervisorStartError>>),
 }
 
 impl StartedChild {
@@ -83,7 +83,7 @@ impl StartedChild {
 
     pub(crate) fn initializing(
         pid: ErlPid,
-        init: StdReceiver<InitAck>,
+        init: tokio::sync::oneshot::Receiver<InitAck>,
         timeout: Option<Duration>,
     ) -> Self {
         Self {
@@ -111,7 +111,7 @@ impl StartedChild {
 /// uses the scheduler child-spawn seam to start each child in order.
 pub(crate) struct StartedSupervisor {
     pid: ErlPid,
-    init: StdReceiver<Result<(), SupervisorStartError>>,
+    init: tokio::sync::oneshot::Receiver<Result<(), SupervisorStartError>>,
     parent: Arc<OnceLock<ErlPid>>,
     nested_exit: Arc<dyn HostExitControl>,
 }
@@ -135,7 +135,15 @@ impl StartedSupervisor {
     }
 
     pub(crate) fn wait(self) -> Result<ErlPid, SupervisorStartError> {
-        match self.init.recv() {
+        match self.init.blocking_recv() {
+            Ok(Ok(())) => Ok(self.pid),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(SupervisorStartError::AcknowledgementLost),
+        }
+    }
+
+    pub(crate) async fn wait_async(self) -> Result<ErlPid, SupervisorStartError> {
+        match self.init.await {
             Ok(Ok(())) => Ok(self.pid),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(SupervisorStartError::AcknowledgementLost),
@@ -154,6 +162,16 @@ impl HostExitControl for NestedExitSender {
 struct SpawnedChild {
     pid: ErlPid,
     nested_exit: Option<Arc<dyn HostExitControl>>,
+    lease: Option<SpawnChildLease>,
+}
+
+impl SpawnedChild {
+    fn claim(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            debug_assert_eq!(lease.pid(), &self.pid);
+            let _ = lease.claim();
+        }
+    }
 }
 
 /// A factory that spawns one instance of a supervised child on the scheduler
@@ -187,23 +205,33 @@ pub struct SupervisedChildSpec {
 /// `Drop` closes the inbound channel and the drive loop ends.
 pub struct SupervisedSupervisor {
     inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
+    _cancel_tx: tokio::sync::watch::Sender<()>,
 }
 
 /// The receiver half of the inbound bridge, handed to the drive task.
 struct SupervisorInbound {
     rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    cancel_rx: tokio::sync::watch::Receiver<()>,
 }
 
 impl SupervisedSupervisor {
     fn new() -> (Self, SupervisorInbound) {
         let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
-        (Self { inbound_tx }, SupervisorInbound { rx })
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(());
+        (
+            Self {
+                inbound_tx,
+                _cancel_tx: cancel_tx,
+            },
+            SupervisorInbound { rx, cancel_rx },
+        )
     }
 }
 
 impl Drop for SupervisedSupervisor {
     fn drop(&mut self) {
-        // Dropping the only sender ends the drive task's `recv().await`.
+        // Dropping both senders wakes the drive task whether it is waiting on
+        // the mailbox or on a child initialization handshake.
     }
 }
 
@@ -273,7 +301,7 @@ pub(crate) fn spawn_supervisor_initializing(
     runtime: &Handle,
 ) -> Result<StartedSupervisor, GenServerError<SubstrateError>> {
     let (supervised, inbound) = SupervisedSupervisor::new();
-    let (startup_tx, startup_rx) = std::sync::mpsc::channel();
+    let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
     let parent = Arc::new(OnceLock::new());
     let (nested_exit_tx, nested_exit_rx) = unbounded_channel();
     let nested_exit: Arc<dyn HostExitControl> = Arc::new(NestedExitSender(nested_exit_tx.clone()));
@@ -327,6 +355,7 @@ pub(crate) fn spawn_supervisor_initializing(
         exit_route,
         drive(
             inbound.rx,
+            inbound.cancel_rx,
             host_op_tx,
             spawn_child_tx,
             pid_gen,
@@ -355,107 +384,106 @@ pub(crate) fn spawn_supervisor_initializing(
 /// Spawn one child on the scheduler thread via the [`SpawnChildRequest`]
 /// round-trip.
 ///
-/// The standard-channel waits run on Tokio's blocking pool. This matters for a
-/// nested supervisor: its parent waits for the nested tree's acknowledgement,
-/// while that nested tree needs an ordinary Tokio worker to drive its own
-/// starts. Blocking an ordinary worker here can deadlock a single-worker
-/// runtime and can exhaust a larger pool with sufficiently deep nesting.
+/// The request and both initialization handshakes are awaitable. The returned
+/// lease stays armed until initialization succeeds, so cancelling the
+/// supervisor drive task reaps a child that has not joined the tree.
 async fn spawn_child_via_scheduler(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
     factory: &ChildFactory,
     supervisor_pid: &ErlPid,
-) -> Result<SpawnedChild, SupervisorChildStartError> {
-    let factory = Arc::clone(factory);
-    let spawn_child_tx = spawn_child_tx.clone();
-    let supervisor_pid = supervisor_pid.clone();
-    tokio::task::spawn_blocking(move || {
-        spawn_child_via_scheduler_blocking(&spawn_child_tx, &factory, &supervisor_pid)
-    })
-    .await
-    .map_err(|source| SupervisorChildStartError::Spawn {
-        source: Box::new(source),
-    })?
-}
-
-fn spawn_child_via_scheduler_blocking(
-    spawn_child_tx: &StdSender<SpawnChildRequest>,
-    factory: &ChildFactory,
-    supervisor_pid: &ErlPid,
+    mut cancel_rx: tokio::sync::watch::Receiver<()>,
 ) -> Result<SpawnedChild, SupervisorChildStartError> {
     let factory = Arc::clone(factory);
     let supervisor_pid = supervisor_pid.clone();
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let request = SpawnChildRequest {
-        factory: Box::new(move |sched| {
-            let started = factory(sched)?;
-            started.set_nested_parent(supervisor_pid.clone());
-            let pid = started.pid.clone();
-            started_tx.send(started).map_err(|_| -> ChildSpawnError {
-                "supervisor stopped during child start".into()
-            })?;
-            Ok(pid)
-        }),
-        reply: reply_tx,
-    };
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (request, reply) = SpawnChildRequest::new_async(Box::new(move |sched| {
+        let started = factory(sched)?;
+        started.set_nested_parent(supervisor_pid.clone());
+        let pid = started.pid.clone();
+        // Returning the pid is what gives the request an armed cleanup lease.
+        // If the drive task vanished, the failed handoff must not turn a
+        // successfully created process into a bare factory error.
+        let _ = started_tx.send(started);
+        Ok(pid)
+    }));
     if spawn_child_tx.send(request).is_err() {
         return Err(SupervisorChildStartError::Spawn {
             source: "scheduler spawn-child channel closed".into(),
         });
     }
-    let pid = reply_rx
-        .recv()
-        .unwrap_or_else(|_| Err("scheduler dropped the spawn-child reply".into()))
-        .map_err(|source| SupervisorChildStartError::Spawn { source })?;
-    let started = started_rx
-        .recv()
-        .map_err(|_| SupervisorChildStartError::AcknowledgementLost)?;
-    let spawned = SpawnedChild {
+    let lease = tokio::select! {
+        reply = reply => reply
+            .map_err(|_| SupervisorChildStartError::Spawn {
+                source: "scheduler dropped the spawn-child reply".into(),
+            })?
+            .map_err(|source| SupervisorChildStartError::Spawn { source })?,
+        _ = cancel_rx.changed() => {
+            return Err(SupervisorChildStartError::AcknowledgementLost);
+        }
+    };
+    let pid = lease.pid().clone();
+    let started = tokio::select! {
+        started = started_rx => started
+            .map_err(|_| SupervisorChildStartError::AcknowledgementLost)?,
+        _ = cancel_rx.changed() => {
+            return Err(SupervisorChildStartError::AcknowledgementLost);
+        }
+    };
+    let mut spawned = SpawnedChild {
         pid: pid.clone(),
         nested_exit: started.nested_exit,
+        lease: Some(lease),
     };
     let Some(init) = started.init else {
+        spawned.claim();
         return Ok(spawned);
     };
 
-    match init {
+    let initialized = match init {
         ChildInitialization::Process(init, timeout) => {
             let ack = match timeout {
-                Some(timeout) => init.recv_timeout(timeout).map_err(|error| match error {
-                    std::sync::mpsc::RecvTimeoutError::Timeout => {
-                        SupervisorChildStartError::InitTimeout { timeout }
+                Some(timeout) => tokio::select! {
+                    result = tokio::time::timeout(timeout, init) => match result {
+                        Ok(Ok(ack)) => Ok(ack),
+                        Ok(Err(_)) => Err(SupervisorChildStartError::AcknowledgementLost),
+                        Err(_) => Err(SupervisorChildStartError::InitTimeout { timeout }),
+                    },
+                    _ = cancel_rx.changed() => {
+                        Err(SupervisorChildStartError::AcknowledgementLost)
                     }
-                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                        SupervisorChildStartError::AcknowledgementLost
+                },
+                None => tokio::select! {
+                    result = init => result
+                        .map_err(|_| SupervisorChildStartError::AcknowledgementLost),
+                    _ = cancel_rx.changed() => {
+                        Err(SupervisorChildStartError::AcknowledgementLost)
                     }
-                }),
-                None => init
-                    .recv()
-                    .map_err(|_| SupervisorChildStartError::AcknowledgementLost),
+                },
             };
             match ack {
-                Ok(InitAck::Ready) => Ok(spawned),
+                Ok(InitAck::Ready) => Ok(()),
                 Ok(InitAck::Failed(reason)) => {
-                    let _ = terminate_child_via_scheduler_blocking(spawn_child_tx, pid);
                     Err(SupervisorChildStartError::InitFailed { reason })
                 }
-                Err(error) => {
-                    let _ = terminate_child_via_scheduler_blocking(spawn_child_tx, pid);
-                    Err(error)
-                }
+                Err(error) => Err(error),
             }
         }
-        ChildInitialization::Supervisor(init) => match init.recv() {
-            Ok(Ok(())) => Ok(spawned),
-            Ok(Err(source)) => Err(SupervisorChildStartError::NestedSupervisor {
-                source: Box::new(source),
-            }),
-            Err(_) => {
-                let _ = terminate_child_via_scheduler_blocking(spawn_child_tx, pid);
+        ChildInitialization::Supervisor(init) => tokio::select! {
+            result = init => match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(source)) => Err(SupervisorChildStartError::NestedSupervisor {
+                    source: Box::new(source),
+                }),
+                Err(_) => Err(SupervisorChildStartError::AcknowledgementLost),
+            },
+            _ = cancel_rx.changed() => {
                 Err(SupervisorChildStartError::AcknowledgementLost)
             }
         },
-    }
+    };
+    initialized?;
+    spawned.claim();
+    Ok(spawned)
 }
 
 fn boxed_child_start_error(error: SupervisorChildStartError) -> ChildSpawnError {
@@ -524,26 +552,24 @@ fn terminate_process_via_scheduler_blocking(
         ExitReason::Kill => Some((true, None)),
         ExitReason::Abnormal(term) => Some((false, Some(dreamvm_term::OffHeapTerm::detach(&term)))),
     };
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let request_pid = pid.clone();
+    let (request, reply_rx) = SpawnChildRequest::new_blocking(Box::new(move |sched| {
+        let reason = match reason {
+            None => ExitReason::Normal,
+            Some((true, _)) => ExitReason::Kill,
+            Some((false, Some(term))) => ExitReason::Abnormal(term.into_term()),
+            Some((false, None)) => unreachable!("abnormal exit carries a reason"),
+        };
+        sched.process_table_mut().exit_process(&request_pid, reason);
+        Ok(request_pid)
+    }));
     spawn_child_tx
-        .send(SpawnChildRequest {
-            factory: Box::new(move |sched| {
-                let reason = match reason {
-                    None => ExitReason::Normal,
-                    Some((true, _)) => ExitReason::Kill,
-                    Some((false, Some(term))) => ExitReason::Abnormal(term.into_term()),
-                    Some((false, None)) => unreachable!("abnormal exit carries a reason"),
-                };
-                sched.process_table_mut().exit_process(&request_pid, reason);
-                Ok(request_pid)
-            }),
-            reply: reply_tx,
-        })
+        .send(request)
         .map_err(|_| -> ChildSpawnError { "scheduler closed while stopping child".into() })?;
-    reply_rx
+    let lease = reply_rx
         .recv()
         .map_err(|_| -> ChildSpawnError { "scheduler dropped child-stop reply".into() })??;
+    let _ = lease.claim();
     Ok(())
 }
 
@@ -567,12 +593,20 @@ async fn drain_pending_starts(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
     supervisor_pid: &ErlPid,
     starters: &HashMap<Atom, ChildFactory>,
+    cancel_rx: &tokio::sync::watch::Receiver<()>,
 ) {
     while let Some(idx) = sup.next_pending_start() {
         let id = sup.spec_at(idx).id.clone();
         let result = match starters.get(&id) {
             Some(factory) => {
-                match spawn_child_via_scheduler(spawn_child_tx, factory, supervisor_pid).await {
+                match spawn_child_via_scheduler(
+                    spawn_child_tx,
+                    factory,
+                    supervisor_pid,
+                    cancel_rx.clone(),
+                )
+                .await
+                {
                     Ok(spawned) => {
                         if let Some(control) = spawned.nested_exit {
                             tx.register_controlled_exit(spawned.pid.clone(), control);
@@ -592,6 +626,7 @@ async fn drain_pending_starts(
 
 /// Start one initial named child: validate, spawn through the seam, register
 /// (installs the monitor), then drain any follow-on starts.
+#[allow(clippy::too_many_arguments)]
 async fn start_initial_child(
     sup: &mut SupervisorHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
@@ -600,11 +635,13 @@ async fn start_initial_child(
     starters: &mut HashMap<Atom, ChildFactory>,
     spec: ChildSpec,
     factory: ChildFactory,
+    cancel_rx: &tokio::sync::watch::Receiver<()>,
 ) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
     sup.validate_for_start(&spec)?;
-    let spawned = spawn_child_via_scheduler(spawn_child_tx, &factory, supervisor_pid)
-        .await
-        .map_err(|reason| start_failed(spec.id.clone(), boxed_child_start_error(reason)))?;
+    let spawned =
+        spawn_child_via_scheduler(spawn_child_tx, &factory, supervisor_pid, cancel_rx.clone())
+            .await
+            .map_err(|reason| start_failed(spec.id.clone(), boxed_child_start_error(reason)))?;
     let pid = spawned.pid;
     if let Some(control) = spawned.nested_exit {
         tx.register_controlled_exit(pid.clone(), control);
@@ -616,7 +653,7 @@ async fn start_initial_child(
         let _ = terminate_child_via_scheduler(spawn_child_tx, pid).await;
         return Err(error);
     }
-    drain_pending_starts(sup, tx, spawn_child_tx, supervisor_pid, starters).await;
+    drain_pending_starts(sup, tx, spawn_child_tx, supervisor_pid, starters, cancel_rx).await;
     Ok(())
 }
 
@@ -634,10 +671,11 @@ async fn drive_retries_until_settled(
     spawn_child_tx: &StdSender<SpawnChildRequest>,
     supervisor_pid: &ErlPid,
     starters: &HashMap<Atom, ChildFactory>,
+    cancel_rx: &tokio::sync::watch::Receiver<()>,
 ) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
     while sup.has_pending_retries() {
         sup.drive_retries(tx)?;
-        drain_pending_starts(sup, tx, spawn_child_tx, supervisor_pid, starters).await;
+        drain_pending_starts(sup, tx, spawn_child_tx, supervisor_pid, starters, cancel_rx).await;
     }
     Ok(())
 }
@@ -655,6 +693,7 @@ async fn apply_event_until_blocked(
     supervisor_pid: &ErlPid,
     starters: &HashMap<Atom, ChildFactory>,
     event: SubstrateEvent,
+    cancel_rx: &tokio::sync::watch::Receiver<()>,
 ) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
     let mut next = Some(event);
     while let Some(event) = next {
@@ -670,8 +709,9 @@ async fn apply_event_until_blocked(
             return Ok(());
         }
 
-        drain_pending_starts(sup, tx, spawn_child_tx, supervisor_pid, starters).await;
-        drive_retries_until_settled(sup, tx, spawn_child_tx, supervisor_pid, starters).await?;
+        drain_pending_starts(sup, tx, spawn_child_tx, supervisor_pid, starters, cancel_rx).await;
+        drive_retries_until_settled(sup, tx, spawn_child_tx, supervisor_pid, starters, cancel_rx)
+            .await?;
         if sup.has_pending_termination() {
             return Ok(());
         }
@@ -870,6 +910,7 @@ fn decode_supervisor_event(etf: &EtfTerm) -> Option<SubstrateEvent> {
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    cancel_rx: tokio::sync::watch::Receiver<()>,
     host_op_tx: HostOpSender,
     spawn_child_tx: StdSender<SpawnChildRequest>,
     pid_gen: Arc<PidGenerator>,
@@ -883,7 +924,7 @@ async fn drive(
     max_seconds: u64,
     auto_shutdown: AutoShutdown,
     children: Vec<SupervisedChildSpec>,
-    startup_tx: StdSender<Result<(), SupervisorStartError>>,
+    startup_tx: tokio::sync::oneshot::Sender<Result<(), SupervisorStartError>>,
 ) {
     // Keep the raw HostOp sender + a pid copy for the supervisor's own
     // stop-exit (the drive task can't hold &mut Scheduler); `tx` consumes the
@@ -929,6 +970,7 @@ async fn drive(
             &mut starters,
             child.spec,
             child.factory,
+            &cancel_rx,
         )
         .await
         {
@@ -1052,6 +1094,7 @@ async fn drive(
             &sup_pid_for_stop,
             &starters,
             event,
+            &cancel_rx,
         )
         .await
         .is_err();

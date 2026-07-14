@@ -84,15 +84,15 @@ impl HandleCall<Increment> for Counter {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start(DreamConfig::new())?;
+    let dream = Dream::start_blocking(DreamConfig::new())?;
     let name = Atom::from_utf8(b"counter")?;
     let counter = dream
         .node()
-        .spawn_typed_gen_server(name, Counter { value: 0 })?;
+        .spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
 
     let count = counter.call_blocking(Increment { by: 42 })?;
     assert_eq!(count, Count { value: 42 });
-    assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
 }
 ```
@@ -182,10 +182,9 @@ can produce equal pid values, so a `Node` rejects a process handle from another
 VM instead of routing by the colliding value. `Node::bind_pid` is an explicit
 assertion that a raw pid belongs to that node; it is not a liveness check.
 
-Do not call `Node::*_blocking` from a Tokio worker. Use the async operation or
-move the blocking call to `tokio::task::spawn_blocking`. The same rule applies
-to synchronous VM start and shutdown in a latency-sensitive async application.
-See [Embedding DREAM](14-embedding.md).
+Do not call `Dream::*_blocking` or `Node::*_blocking` from a Tokio worker. The
+async start, spawn, and stop methods can be awaited directly. See
+[Embedding DREAM](14-embedding.md).
 
 ## Define protocols as ordinary BEAM terms
 

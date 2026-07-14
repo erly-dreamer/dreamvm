@@ -130,7 +130,7 @@ let worker = ProcessSpec::thread(name, move |mut ctx| {
     Ok(())
 });
 
-let handle = node.spawn_process(worker)?;
+let handle = node.spawn_process_blocking(worker)?;
 ```
 
 `Ok(())` exits with reason `normal`. `ExitReason::stop(value)` creates an
@@ -291,7 +291,7 @@ Runtime shutdown cancellation is not reported as a process panic. Call
 Prefer matching the public enum and decoding owned BEAM reasons:
 
 ```rust
-match node.spawn_process(spec) {
+match node.spawn_process_blocking(spec) {
     Err(SpawnProcessError::InitFailed { reason }) => {
         let failure: InitFailure = reason.decode()?;
         assert_eq!(failure.code, 42);

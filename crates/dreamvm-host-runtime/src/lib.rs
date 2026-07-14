@@ -11,11 +11,11 @@
 //! use dreamvm_host_runtime::{Dream, DreamConfig, ShutdownOutcome};
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let dream = Dream::start(DreamConfig::new())?;
+//!     let dream = Dream::start_blocking(DreamConfig::new())?;
 //!     let node = dream.node().clone();
 //!     // Spawn native processes or make VM calls through `node`.
 //!     drop(node);
-//!     assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+//!     assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 //!     Ok(())
 //! }
 //! ```

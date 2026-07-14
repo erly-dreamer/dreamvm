@@ -27,8 +27,8 @@
 //! - [`Node::spawn_gen_server`] launches a native gen_server and returns a
 //!   VM-scoped [`ProcessHandle`].
 
-#[cfg(feature = "beam")]
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
@@ -47,7 +47,9 @@ use dreamvm_nif::{
 use dreamvm_nif::{ExceptionClass, encode_to_term};
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryError, QueryHandle, SendDest};
 use dreamvm_process::CompletionSender;
-use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildRequest};
+use dreamvm_sched::{
+    ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildLease, SpawnChildRequest,
+};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{GenServer, GenServerError};
@@ -352,7 +354,16 @@ mod sealed_process_home {
 #[doc(hidden)]
 pub trait ProcessHome: sealed_process_home::Sealed + Sized {
     #[doc(hidden)]
-    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<ProcessHandle, SpawnProcessError>;
+    fn spawn_leased<'a>(
+        node: &'a Node,
+        spec: ProcessSpec<Self>,
+    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnProcessError>> + Send + 'a>>;
+
+    #[doc(hidden)]
+    fn spawn_leased_blocking(
+        node: &Node,
+        spec: ProcessSpec<Self>,
+    ) -> Result<SpawnChildLease, SpawnProcessError>;
 }
 
 impl Node {
@@ -1119,10 +1130,12 @@ impl Node {
     /// a VM-scoped [`ProcessHandle`]. Construction and registration run on the
     /// scheduler thread; the service drive task uses the VM's runtime.
     ///
-    /// Blocking: the caller parks until the scheduler runs the factory and
-    /// replies. This is a blocking setup operation; call it outside a Tokio
-    /// worker or use `tokio::task::spawn_blocking`.
-    pub fn spawn_gen_server<G>(
+    ///
+    /// # Cancellation
+    ///
+    /// Cancelling the future before it returns reaps any child the scheduler
+    /// created for this request.
+    pub async fn spawn_gen_server<G>(
         &self,
         name: Atom,
         init_args: EtfTerm,
@@ -1130,7 +1143,6 @@ impl Node {
     where
         G: GenServer + 'static,
     {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
             spawn_gen_server::<G>(
                 scheduler,
@@ -1140,25 +1152,41 @@ impl Node {
             )
             .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
-        self.spawn_child
-            .send(SpawnChildRequest {
-                factory,
-                reply: reply_tx,
-            })
-            .map_err(|_| SpawnError::SchedulerGone)?;
-        let pid = reply_rx
-            .recv()
-            .map_err(|_| SpawnError::SchedulerGone)?
-            .map_err(map_gen_server_spawn_error)?;
-        Ok(self.bind_pid(pid))
+        let lease = self.run_spawn_factory(factory).await?;
+        Ok(self.bind_pid(lease.claim()))
+    }
+
+    /// Blocking twin of [`Self::spawn_gen_server`] for ordinary OS threads.
+    pub fn spawn_gen_server_blocking<G>(
+        &self,
+        name: Atom,
+        init_args: EtfTerm,
+    ) -> Result<ProcessHandle, SpawnError>
+    where
+        G: GenServer + 'static,
+    {
+        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            spawn_gen_server::<G>(
+                scheduler,
+                name,
+                init_args,
+                &tokio::runtime::Handle::current(),
+            )
+            .map_err(|error| -> ChildSpawnError { Box::new(error) })
+        });
+        let lease = self.run_spawn_factory_blocking(factory)?;
+        Ok(self.bind_pid(lease.claim()))
     }
 
     /// Spawn a [`TypedGenServer`] whose callbacks receive decoded protocol
-    /// values.
-    /// The caller constructs the service with ordinary Rust values before
-    /// spawning it. The spawn itself has the same blocking contract as
-    /// [`Node::spawn_gen_server`].
-    pub fn spawn_typed_gen_server<T>(
+    /// values. The caller constructs the service with ordinary Rust values
+    /// before spawning it.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancelling the future before it returns reaps any child the scheduler
+    /// created for this request.
+    pub async fn spawn_typed_gen_server<T>(
         &self,
         name: Atom,
         service: T,
@@ -1166,7 +1194,6 @@ impl Node {
     where
         T: TypedGenServer,
     {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
             crate::spawn_typed_gen_server(
                 scheduler,
@@ -1176,17 +1203,31 @@ impl Node {
             )
             .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
-        self.spawn_child
-            .send(SpawnChildRequest {
-                factory,
-                reply: reply_tx,
-            })
-            .map_err(|_| SpawnError::SchedulerGone)?;
-        let pid = reply_rx
-            .recv()
-            .map_err(|_| SpawnError::SchedulerGone)?
-            .map_err(map_gen_server_spawn_error)?;
-        Ok(self.bind_pid(pid))
+        let lease = self.run_spawn_factory(factory).await?;
+        Ok(self.bind_pid(lease.claim()))
+    }
+
+    /// Blocking twin of [`Self::spawn_typed_gen_server`] for ordinary OS
+    /// threads.
+    pub fn spawn_typed_gen_server_blocking<T>(
+        &self,
+        name: Atom,
+        service: T,
+    ) -> Result<ProcessHandle, SpawnError>
+    where
+        T: TypedGenServer,
+    {
+        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            crate::spawn_typed_gen_server(
+                scheduler,
+                name,
+                service,
+                &tokio::runtime::Handle::current(),
+            )
+            .map_err(|error| -> ChildSpawnError { Box::new(error) })
+        });
+        let lease = self.run_spawn_factory_blocking(factory)?;
+        Ok(self.bind_pid(lease.claim()))
     }
 
     /// Spawn a typed service that can compact its state while hibernating.
@@ -1197,10 +1238,11 @@ impl Node {
     /// callback hibernates immediately, even when the idle policy is
     /// [`HibernateAfter::Never`].
     ///
-    /// This is a blocking setup operation, like
-    /// [`Node::spawn_typed_gen_server`]. Call it outside a Tokio worker or use
-    /// `tokio::task::spawn_blocking`.
-    pub fn spawn_hibernating_typed_gen_server<T>(
+    /// # Cancellation
+    ///
+    /// Cancelling the future before it returns reaps any child the scheduler
+    /// created for this request.
+    pub async fn spawn_hibernating_typed_gen_server<T>(
         &self,
         name: Atom,
         service: T,
@@ -1209,7 +1251,6 @@ impl Node {
     where
         T: TypedHibernate,
     {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
             crate::spawn_hibernating_typed_gen_server(
                 scheduler,
@@ -1220,17 +1261,61 @@ impl Node {
             )
             .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
+        let lease = self.run_spawn_factory(factory).await?;
+        Ok(self.bind_pid(lease.claim()))
+    }
+
+    /// Blocking twin of [`Self::spawn_hibernating_typed_gen_server`] for
+    /// ordinary OS threads.
+    pub fn spawn_hibernating_typed_gen_server_blocking<T>(
+        &self,
+        name: Atom,
+        service: T,
+        hibernate_after: HibernateAfter,
+    ) -> Result<ProcessHandle, SpawnError>
+    where
+        T: TypedHibernate,
+    {
+        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            crate::spawn_hibernating_typed_gen_server(
+                scheduler,
+                name,
+                service,
+                &tokio::runtime::Handle::current(),
+                hibernate_after,
+            )
+            .map_err(|error| -> ChildSpawnError { Box::new(error) })
+        });
+        let lease = self.run_spawn_factory_blocking(factory)?;
+        Ok(self.bind_pid(lease.claim()))
+    }
+
+    async fn run_spawn_factory(
+        &self,
+        factory: SpawnChildFactory,
+    ) -> Result<SpawnChildLease, SpawnError> {
+        let (request, reply) = SpawnChildRequest::new_async(factory);
         self.spawn_child
-            .send(SpawnChildRequest {
-                factory,
-                reply: reply_tx,
-            })
+            .send(request)
             .map_err(|_| SpawnError::SchedulerGone)?;
-        let pid = reply_rx
+        reply
+            .await
+            .map_err(|_| SpawnError::SchedulerGone)?
+            .map_err(map_gen_server_spawn_error)
+    }
+
+    fn run_spawn_factory_blocking(
+        &self,
+        factory: SpawnChildFactory,
+    ) -> Result<SpawnChildLease, SpawnError> {
+        let (request, reply) = SpawnChildRequest::new_blocking(factory);
+        self.spawn_child
+            .send(request)
+            .map_err(|_| SpawnError::SchedulerGone)?;
+        reply
             .recv()
             .map_err(|_| SpawnError::SchedulerGone)?
-            .map_err(map_gen_server_spawn_error)?;
-        Ok(self.bind_pid(pid))
+            .map_err(map_gen_server_spawn_error)
     }
 
     /// Start a Rust-authored supervision tree in this VM.
@@ -1240,19 +1325,69 @@ impl Node {
     /// [`ProcessSpec`] for the initial start and each restart, while thread
     /// children share this node's configured thread ceiling.
     ///
-    /// Blocking setup: this parks until the scheduler installs the supervisor
-    /// and every initial child has acknowledged initialization. Call this
-    /// outside a Tokio worker or use `tokio::task::spawn_blocking`.
-    ///
     /// # Errors
     ///
     /// Returns [`SpecError`] when the tree is invalid, its registered name is
     /// already taken, an initial child fails to initialize, or the VM stops
     /// during the start request. Runtime failures retain their typed source
     /// chain through [`SupervisorStartError`].
-    pub fn spawn_supervisor(&self, spec: SupervisorSpec) -> Result<ProcessHandle, SpecError> {
+    ///
+    /// # Cancellation
+    ///
+    /// Cancelling the future before the initial tree is ready reaps the
+    /// unclaimed supervisor. Its normal teardown owns any children already
+    /// started beneath it.
+    pub async fn spawn_supervisor(&self, spec: SupervisorSpec) -> Result<ProcessHandle, SpecError> {
         spec.validate()?;
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<StartedSupervisor>();
+        let thread_pool = Arc::clone(&self.thread_pool);
+        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            let started = spec
+                .start_with_thread_pool(scheduler, &tokio::runtime::Handle::current(), thread_pool)
+                .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
+            let pid = started.pid().clone();
+            // The pid must still reach the spawn request so a cancelled caller
+            // leaves an armed cleanup lease behind.
+            let _ = started_tx.send(started);
+            Ok(pid)
+        });
+        let (request, reply) = SpawnChildRequest::new_async(factory);
+        self.spawn_child
+            .send(request)
+            .map_err(|_| SpecError::StartFailed {
+                source: SupervisorStartError::VmStopped,
+            })?;
+        let lease = reply
+            .await
+            .map_err(|_| SpecError::StartFailed {
+                source: SupervisorStartError::VmStopped,
+            })?
+            .map_err(map_supervisor_spawn_error)?;
+        let started = started_rx.await.map_err(|_| SpecError::StartFailed {
+            source: SupervisorStartError::AcknowledgementLost,
+        })?;
+        let pid = started
+            .wait_async()
+            .await
+            .map_err(|source| SpecError::StartFailed { source })?;
+        debug_assert_eq!(&pid, lease.pid());
+        Ok(self.bind_pid(lease.claim()))
+    }
+
+    /// Blocking twin of [`Self::spawn_supervisor`] for ordinary OS threads.
+    pub fn spawn_supervisor_blocking(
+        &self,
+        spec: SupervisorSpec,
+    ) -> Result<ProcessHandle, SpecError> {
+        self.spawn_supervisor_leased_blocking(spec)
+            .map(|lease| self.bind_pid(lease.claim()))
+    }
+
+    fn spawn_supervisor_leased_blocking(
+        &self,
+        spec: SupervisorSpec,
+    ) -> Result<SpawnChildLease, SpecError> {
+        spec.validate()?;
         let (started_tx, started_rx) = std::sync::mpsc::channel::<StartedSupervisor>();
         let thread_pool = Arc::clone(&self.thread_pool);
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
@@ -1260,20 +1395,16 @@ impl Node {
                 .start_with_thread_pool(scheduler, &tokio::runtime::Handle::current(), thread_pool)
                 .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
             let pid = started.pid().clone();
-            started_tx.send(started).map_err(|_| -> ChildSpawnError {
-                Box::new(SupervisorStartError::AcknowledgementLost)
-            })?;
+            let _ = started_tx.send(started);
             Ok(pid)
         });
+        let (request, reply_rx) = SpawnChildRequest::new_blocking(factory);
         self.spawn_child
-            .send(SpawnChildRequest {
-                factory,
-                reply: reply_tx,
-            })
+            .send(request)
             .map_err(|_| SpecError::StartFailed {
                 source: SupervisorStartError::VmStopped,
             })?;
-        reply_rx
+        let lease = reply_rx
             .recv()
             .map_err(|_| SpecError::StartFailed {
                 source: SupervisorStartError::VmStopped,
@@ -1285,7 +1416,8 @@ impl Node {
         let pid = started
             .wait()
             .map_err(|source| SpecError::StartFailed { source })?;
-        Ok(self.bind_pid(pid))
+        debug_assert_eq!(&pid, lease.pid());
+        Ok(lease)
     }
 
     /// Spawn a typed native process spec in its selected home.
@@ -1295,27 +1427,39 @@ impl Node {
     /// [`ProcessSpec::thread`] on the bounded OS-thread pool. The caller does
     /// not repeat that choice here, so a spec cannot be sent to the wrong home.
     ///
-    /// Blocking setup: this parks until the scheduler installs the process and
-    /// its body acknowledges init, bounded by the spec's `init_timeout` when
-    /// configured. Call it outside a Tokio worker or use
-    /// `tokio::task::spawn_blocking`.
-    pub fn spawn_process<H: ProcessHome>(
+    /// The future returns after the process body acknowledges initialization,
+    /// bounded by the spec's `init_timeout` when configured.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancelling the future while it is queued or waiting for initialization
+    /// reaps the unclaimed child.
+    pub async fn spawn_process<H: ProcessHome>(
         &self,
         spec: ProcessSpec<H>,
     ) -> Result<ProcessHandle, SpawnProcessError> {
-        H::spawn(self, spec)
+        let lease = H::spawn_leased(self, spec).await?;
+        Ok(self.bind_pid(lease.claim()))
+    }
+
+    /// Blocking twin of [`Self::spawn_process`] for ordinary OS threads.
+    pub fn spawn_process_blocking<H: ProcessHome>(
+        &self,
+        spec: ProcessSpec<H>,
+    ) -> Result<ProcessHandle, SpawnProcessError> {
+        H::spawn_leased_blocking(self, spec).map(|lease| self.bind_pid(lease.claim()))
     }
 
     /// Push a built spawn factory through [`SpawnChildRequest`] and block for
     /// the minted pid (the fast half of a tier spawn: the factory
     /// returns the pid immediately, never blocking on init).
-    fn run_spawn_factory(&self, factory: SpawnChildFactory) -> Result<Pid, SpawnProcessError> {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    fn run_process_spawn_factory_blocking(
+        &self,
+        factory: SpawnChildFactory,
+    ) -> Result<SpawnChildLease, SpawnProcessError> {
+        let (request, reply_rx) = SpawnChildRequest::new_blocking(factory);
         self.spawn_child
-            .send(SpawnChildRequest {
-                factory,
-                reply: reply_tx,
-            })
+            .send(request)
             .map_err(|_| SpawnProcessError::SchedulerGone)?;
         reply_rx
             .recv()
@@ -1323,15 +1467,47 @@ impl Node {
             .map_err(SpawnProcessError::Spawn)
     }
 
-    /// Block on the init handshake for a just-spawned tier process. A finite
-    /// timeout expiring kills the pid and returns
-    /// [`SpawnProcessError::InitTimeout`].
-    fn await_init(
+    async fn run_process_spawn_factory(
         &self,
-        pid: Pid,
+        factory: SpawnChildFactory,
+    ) -> Result<SpawnChildLease, SpawnProcessError> {
+        let (request, reply) = SpawnChildRequest::new_async(factory);
+        self.spawn_child
+            .send(request)
+            .map_err(|_| SpawnProcessError::SchedulerGone)?;
+        reply
+            .await
+            .map_err(|_| SpawnProcessError::SchedulerGone)?
+            .map_err(SpawnProcessError::Spawn)
+    }
+
+    async fn await_init_async(
+        &self,
+        lease: SpawnChildLease,
+        ack_rx: tokio::sync::oneshot::Receiver<InitAck>,
+        init_timeout: Option<Duration>,
+    ) -> Result<SpawnChildLease, SpawnProcessError> {
+        let ack = match init_timeout {
+            None => ack_rx.await.map_err(|_| SpawnProcessError::SchedulerGone)?,
+            Some(duration) => match tokio::time::timeout(duration, ack_rx).await {
+                Ok(Ok(ack)) => ack,
+                Ok(Err(_)) => return Err(SpawnProcessError::SchedulerGone),
+                Err(_) => return Err(SpawnProcessError::InitTimeout),
+            },
+        };
+        match ack {
+            InitAck::Ready => Ok(lease),
+            InitAck::Failed(reason) => Err(SpawnProcessError::InitFailed { reason }),
+        }
+    }
+
+    /// Block on the init handshake while retaining cleanup ownership.
+    fn await_init_blocking(
+        &self,
+        lease: SpawnChildLease,
         ack_rx: std::sync::mpsc::Receiver<InitAck>,
         init_timeout: Option<Duration>,
-    ) -> Result<Pid, SpawnProcessError> {
+    ) -> Result<SpawnChildLease, SpawnProcessError> {
         let ack = match init_timeout {
             None => ack_rx
                 .recv()
@@ -1339,7 +1515,6 @@ impl Node {
             Some(dur) => match ack_rx.recv_timeout(dur) {
                 Ok(ack) => ack,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    self.kill_pid(pid);
                     return Err(SpawnProcessError::InitTimeout);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1348,32 +1523,42 @@ impl Node {
             },
         };
         match ack {
-            InitAck::Ready => Ok(pid),
+            InitAck::Ready => Ok(lease),
             InitAck::Failed(reason) => Err(SpawnProcessError::InitFailed { reason }),
         }
-    }
-
-    /// Kill a pid through the child-spawn seam (the only scheduler-mutating door
-    /// a `Node` holds): a factory that `exit_process`es it with `kill`. Used on
-    /// an init-timeout so an abandoned, still-initialising task does not linger.
-    fn kill_pid(&self, pid: Pid) {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        let factory: SpawnChildFactory = Box::new(move |sched: &mut Scheduler| {
-            sched
-                .process_table_mut()
-                .exit_process(&pid, dreamvm_process::ExitReason::Kill);
-            Ok(pid.clone())
-        });
-        let _ = self.spawn_child.send(SpawnChildRequest {
-            factory,
-            reply: reply_tx,
-        });
-        let _ = reply_rx.recv();
     }
 }
 
 impl ProcessHome for home::AsyncTask {
-    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<ProcessHandle, SpawnProcessError> {
+    fn spawn_leased<'a>(
+        node: &'a Node,
+        spec: ProcessSpec<Self>,
+    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnProcessError>> + Send + 'a>> {
+        Box::pin(async move {
+            let ProcessSpec {
+                name,
+                home,
+                link_to_parent,
+                trap_exit,
+                init_timeout,
+            } = spec;
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let factory = async_spawn_factory(
+                home.body,
+                name,
+                link_to_parent,
+                trap_exit,
+                AckLatch::new_async(ack_tx),
+            );
+            let lease = node.run_process_spawn_factory(factory).await?;
+            node.await_init_async(lease, ack_rx, init_timeout).await
+        })
+    }
+
+    fn spawn_leased_blocking(
+        node: &Node,
+        spec: ProcessSpec<Self>,
+    ) -> Result<SpawnChildLease, SpawnProcessError> {
         let ProcessSpec {
             name,
             home,
@@ -1384,14 +1569,46 @@ impl ProcessHome for home::AsyncTask {
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
         let latch = AckLatch::new(ack_tx);
         let factory = async_spawn_factory(home.body, name, link_to_parent, trap_exit, latch);
-        let pid = node.run_spawn_factory(factory)?;
-        node.await_init(pid, ack_rx, init_timeout)
-            .map(|pid| node.bind_pid(pid))
+        let lease = node.run_process_spawn_factory_blocking(factory)?;
+        node.await_init_blocking(lease, ack_rx, init_timeout)
     }
 }
 
 impl ProcessHome for home::Thread {
-    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<ProcessHandle, SpawnProcessError> {
+    fn spawn_leased<'a>(
+        node: &'a Node,
+        spec: ProcessSpec<Self>,
+    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnProcessError>> + Send + 'a>> {
+        Box::pin(async move {
+            let permit = node
+                .thread_pool
+                .try_acquire()
+                .ok_or(SpawnProcessError::PoolSaturated)?;
+            let ProcessSpec {
+                name,
+                home,
+                link_to_parent,
+                trap_exit,
+                init_timeout,
+            } = spec;
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let factory = thread_spawn_factory(
+                home.body,
+                name,
+                link_to_parent,
+                trap_exit,
+                AckLatch::new_async(ack_tx),
+                permit,
+            );
+            let lease = node.run_process_spawn_factory(factory).await?;
+            node.await_init_async(lease, ack_rx, init_timeout).await
+        })
+    }
+
+    fn spawn_leased_blocking(
+        node: &Node,
+        spec: ProcessSpec<Self>,
+    ) -> Result<SpawnChildLease, SpawnProcessError> {
         let permit = node
             .thread_pool
             .try_acquire()
@@ -1407,14 +1624,45 @@ impl ProcessHome for home::Thread {
         let latch = AckLatch::new(ack_tx);
         let factory =
             thread_spawn_factory(home.body, name, link_to_parent, trap_exit, latch, permit);
-        let pid = node.run_spawn_factory(factory)?;
-        node.await_init(pid, ack_rx, init_timeout)
-            .map(|pid| node.bind_pid(pid))
+        let lease = node.run_process_spawn_factory_blocking(factory)?;
+        node.await_init_blocking(lease, ack_rx, init_timeout)
     }
 }
 
 impl ProcessHome for home::Fiber {
-    fn spawn(node: &Node, spec: ProcessSpec<Self>) -> Result<ProcessHandle, SpawnProcessError> {
+    fn spawn_leased<'a>(
+        node: &'a Node,
+        spec: ProcessSpec<Self>,
+    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnProcessError>> + Send + 'a>> {
+        Box::pin(async move {
+            let ProcessSpec {
+                name,
+                home,
+                link_to_parent,
+                trap_exit,
+                init_timeout,
+            } = spec;
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let stack_bytes = home
+                .stack_bytes
+                .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES);
+            let factory = sync_spawn_factory(
+                home.body,
+                name,
+                link_to_parent,
+                trap_exit,
+                stack_bytes,
+                AckLatch::new_async(ack_tx),
+            )?;
+            let lease = node.run_process_spawn_factory(factory).await?;
+            node.await_init_async(lease, ack_rx, init_timeout).await
+        })
+    }
+
+    fn spawn_leased_blocking(
+        node: &Node,
+        spec: ProcessSpec<Self>,
+    ) -> Result<SpawnChildLease, SpawnProcessError> {
         let ProcessSpec {
             name,
             home,
@@ -1435,9 +1683,8 @@ impl ProcessHome for home::Fiber {
             stack_bytes,
             latch,
         )?;
-        let pid = node.run_spawn_factory(factory)?;
-        node.await_init(pid, ack_rx, init_timeout)
-            .map(|pid| node.bind_pid(pid))
+        let lease = node.run_process_spawn_factory_blocking(factory)?;
+        node.await_init_blocking(lease, ack_rx, init_timeout)
     }
 }
 

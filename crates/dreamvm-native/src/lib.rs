@@ -35,11 +35,11 @@
 //! }
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let dream = Dream::start(DreamConfig::new())?;
+//!     let dream = Dream::start_blocking(DreamConfig::new())?;
 //!     let name = Atom::from_utf8(b"calculator")?;
-//!     let calculator = dream.node().spawn_typed_gen_server(name, Calculator)?;
+//!     let calculator = dream.node().spawn_typed_gen_server_blocking(name, Calculator)?;
 //!     assert_eq!(calculator.call_blocking(Add { left: 20, right: 22 })?, 42);
-//!     assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+//!     assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 //!     Ok(())
 //! }
 //! ```

@@ -104,11 +104,18 @@ impl Dream {
     /// or [`BootError::BootPanicked`] when runtime construction fails before the
     /// scheduler starts.
     ///
-    /// # Blocking
+    /// # Cancellation
     ///
-    /// This call creates the runtime and scheduler thread synchronously and
-    /// waits for the scheduler's startup acknowledgement.
-    pub fn start(config: DreamConfig) -> Result<Self, BootError> {
+    /// Cancelling startup does not leak a VM. Construction finishes on the
+    /// runtime's blocking pool and the unobserved `Dream` is then dropped.
+    pub async fn start(config: DreamConfig) -> Result<Self, BootError> {
+        tokio::task::spawn_blocking(move || Self::start_blocking(config))
+            .await
+            .map_err(|_| BootError::BootPanicked)?
+    }
+
+    /// Blocking twin of [`Self::start`] for callers outside an async runtime.
+    pub fn start_blocking(config: DreamConfig) -> Result<Self, BootError> {
         if cfg!(panic = "abort") {
             return Err(BootError::PanicAbort);
         }
@@ -148,12 +155,18 @@ impl Dream {
     /// Consuming `self` makes the graceful shutdown point explicit. Dropping
     /// `Dream` instead performs immediate teardown.
     ///
-    /// # Blocking
+    /// # Cancellation
     ///
-    /// This method waits for the drain and joins the scheduler thread. In async
-    /// host code, move it to [`tokio::task::spawn_blocking`], especially when
-    /// DREAM borrowed that Tokio runtime through [`DreamConfig::tokio_handle`].
-    pub fn stop(mut self) -> ShutdownOutcome {
+    /// Once polled, shutdown continues to own and stop the VM even if the
+    /// awaiting task is cancelled.
+    pub async fn stop(self) -> ShutdownOutcome {
+        tokio::task::spawn_blocking(move || self.stop_blocking())
+            .await
+            .unwrap_or(ShutdownOutcome::SchedulerStopped)
+    }
+
+    /// Blocking twin of [`Self::stop`] for callers outside an async runtime.
+    pub fn stop_blocking(mut self) -> ShutdownOutcome {
         self.runtime.shutdown_with_timeout(self.shutdown_timeout)
     }
 }

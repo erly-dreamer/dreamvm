@@ -611,8 +611,23 @@ impl ProcessKernel {
     fn drain_spawn_requests(&mut self) -> bool {
         let requests: Vec<_> = self.spawn_child_rx.try_iter().collect();
         let progressed = !requests.is_empty();
+        let cleanup = self.spawn_child_tx.clone();
         for request in requests {
-            let factory = request.factory;
+            let (factory, reply) = match request.into_kind() {
+                crate::spawn_child::SpawnChildRequestKind::Spawn { factory, reply } => {
+                    (factory, reply)
+                }
+                crate::spawn_child::SpawnChildRequestKind::Reap { pid } => {
+                    let killed = Term::atom(erly_symbols::Atom::known("killed"));
+                    for host in self.rust_hosts.iter_mut().filter(|host| host.pid() == &pid) {
+                        host.exit(killed.clone());
+                    }
+                    self.rust_hosts.retain(|host| !host.is_closed());
+                    self.fibers.remove(&pid);
+                    self.table.exit_process(&pid, ExitReason::Kill);
+                    continue;
+                }
+            };
             let result = {
                 let _caught = dreamvm_resources::CaughtDispatch::new();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factory(self)))
@@ -625,7 +640,7 @@ impl ProcessKernel {
                     .unwrap_or_else(|| "non-string panic payload".to_owned());
                 Err(format!("child factory panicked: {message}").into())
             });
-            let _ = request.reply.send(result);
+            reply.send(result.map(|pid| crate::SpawnChildLease::new(pid, cleanup.clone())));
         }
         progressed
     }

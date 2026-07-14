@@ -2420,18 +2420,14 @@ impl Scheduler {
     /// home scheduler (the same generalisation `HostOp::Reply` gets); the v0.6
     /// global host runs single-scheduler, so the direct read is faithful. The
     /// routing point is this method, marked for the multi-scheduler series.
-    /// Run every queued runtime child-spawn request under `&mut Scheduler` and
-    /// answer its one-shot reply (v0.8 C1 supervisor seam).
+    /// Run queued child factories and cleanup requests under `&mut Scheduler`.
     ///
     /// The `&mut Scheduler` sibling of [`Self::drain_substrate_queries`]: a
-    /// tokio-hosted supervisor's start / restart closure cannot hold
-    /// `&mut Scheduler` to spawn a real child, so it pushes a
-    /// [`crate::SpawnChildRequest`] carrying a factory and blocks on the reply.
-    /// This runs each factory (which spawns + installs a child gen_server host)
-    /// on the scheduler thread and sends the pid back. Requests are collected
-    /// first so the `&self.io` borrow is released before each factory runs
-    /// against `&mut self`. Non-blocking + empty for any node without a Rust
-    /// supervisor.
+    /// Rust hosts cannot hold `&mut Scheduler`, so they push a
+    /// [`crate::SpawnChildRequest`] and wait off-thread. Successful factories
+    /// return an armed child lease; cleanup requests reap leases that were not
+    /// claimed. Requests are collected first so the channel borrow is released
+    /// before each factory runs against `&mut self`.
     pub(super) fn drain_spawn_child_requests(&mut self) {
         // Collect first: a factory takes `&mut Scheduler`, which conflicts with
         // holding the `self.io.spawn_child_rx` borrow the `try_recv` loop needs.
@@ -2439,7 +2435,29 @@ impl Scheduler {
         while let Ok(req) = self.io.spawn_child_rx.try_recv() {
             requests.push(req);
         }
+        let cleanup = self.io.spawn_child_tx.clone();
         for req in requests {
+            let (factory, reply) = match req.into_kind() {
+                crate::spawn_child::SpawnChildRequestKind::Spawn { factory, reply } => {
+                    (factory, reply)
+                }
+                crate::spawn_child::SpawnChildRequestKind::Reap { pid } => {
+                    self.reap_pending_fiber_bootstrap(&pid);
+                    let killed = Term::atom(erly_symbols::Atom::known("killed"));
+                    for host in self
+                        .io
+                        .rust_hosts
+                        .iter_mut()
+                        .filter(|host| host.pid() == &pid)
+                    {
+                        host.exit(killed.clone());
+                    }
+                    self.io.rust_hosts.retain(|host| !host.is_closed());
+                    self.table
+                        .exit_process(&pid, dreamvm_process::ExitReason::Kill);
+                    continue;
+                }
+            };
             // Run the factory under catch_unwind: a panicking child factory is a
             // child-START failure delivered to the waiting supervisor, NEVER a
             // scheduler-thread death (the P-family rule -- the scheduler survives
@@ -2449,7 +2467,6 @@ impl Scheduler {
             // down and the scheduler continues; no observer sees a torn `T`. The
             // `CaughtDispatch` guard tells the daemon panic hook this panic is
             // being isolated, so it skips the VM-crash banner.
-            let factory = req.factory;
             let result = {
                 let _caught = dreamvm_resources::CaughtDispatch::new();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factory(self)))
@@ -2462,10 +2479,7 @@ impl Scheduler {
                     .unwrap_or_else(|| "<non-string panic payload>".to_owned());
                 Err(format!("child factory panicked: {msg}").into())
             });
-            // A dropped reply receiver means the supervisor task already ended;
-            // the spawned child (if any) is orphaned, which the supervisor's own
-            // teardown reclaims. Benign no-op.
-            let _ = req.reply.send(result);
+            reply.send(result.map(|pid| crate::SpawnChildLease::new(pid, cleanup.clone())));
         }
     }
 

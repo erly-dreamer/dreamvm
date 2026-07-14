@@ -45,26 +45,23 @@ struct RunReport {
 }
 
 async fn run() -> Result<RunReport, Error> {
-    let tokio = tokio::runtime::Handle::current();
-
-    // VM startup and process spawning wait on the scheduler. Keep both off the
-    // async workers while DREAM borrows this Tokio runtime.
-    let (dream, multiplier) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
-        let dream = Dream::start(DreamConfig::new().tokio_handle(tokio))?;
-        let name = Atom::from_utf8(b"multiplier")?;
-        let multiplier = dream.node().spawn_typed_gen_server(name, Multiplier)?;
-        Ok((dream, multiplier))
-    })
-    .await??;
+    let dream = Dream::start(
+        DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
+    )
+    .await?;
+    let name = Atom::from_utf8(b"multiplier")?;
+    let multiplier = dream
+        .node()
+        .spawn_typed_gen_server(name, Multiplier)
+        .await?;
 
     // Calls from a Tokio task use the async method and an explicit deadline.
     let product = multiplier
         .call(Multiply { value: 6, by: 7 }, Duration::from_secs(1))
         .await?;
 
-    // stop() drains and joins synchronously, so it belongs on the blocking
-    // pool as well. DREAM leaves the borrowed Tokio runtime running.
-    let shutdown = tokio::task::spawn_blocking(move || dream.stop()).await?;
+    // DREAM leaves the borrowed Tokio runtime running after the VM drains.
+    let shutdown = dream.stop().await;
 
     Ok(RunReport { product, shutdown })
 }

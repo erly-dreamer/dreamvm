@@ -688,6 +688,15 @@ pub struct Scheduler {
     /// would be pure latency for them. Only a host that relocates opts in.
     defer_fiber_polls: bool,
 
+    /// Fibers deposited for a synthetic bootstrap that has not run yet.
+    ///
+    /// The future itself lives in `dreamvm_fiber`'s scheduler-thread-local
+    /// registry. Keeping the token beside its pid gives every pre-bootstrap
+    /// exit path an explicit owner that can remove and drop that future on the
+    /// scheduler thread. Once `dreamvm_fiber:boot_trap/1` hands the future to
+    /// `Process::pending_trap`, the run loop removes this entry.
+    pending_fiber_bootstraps: HashMap<ErlPid, u64>,
+
     /// Per-scheduler native-drive ledger (substrate delta R3): timing +
     /// reduction attribution for the [`Self::drive_rust_hosts`] pass, keyed by
     /// native process type.
@@ -1003,6 +1012,7 @@ impl Scheduler {
             // thread that built it never relocates. A host that DOES relocate
             // opts in via `set_defer_fiber_polls`.
             defer_fiber_polls: false,
+            pending_fiber_bootstraps: HashMap::new(),
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
         };
         sched.register_socket_delivery_waker();
@@ -1121,6 +1131,7 @@ impl Scheduler {
             // needs no deferral, and inheriting the primary's boot-time `true`
             // would strand a fiber spawned on a sibling.
             defer_fiber_polls: false,
+            pending_fiber_bootstraps: HashMap::new(),
             drive_ledger: crate::drive_ledger::DriveLedger::default(),
         };
         sched.register_socket_delivery_waker();
@@ -2053,15 +2064,13 @@ impl Scheduler {
         )
     }
 
-    /// Clone the runtime child-spawn request sender (v0.8 C1 supervisor seam).
+    /// Clone the runtime child-spawn request sender.
     ///
     /// A tokio-hosted supervisor's start / restart closure builds a
-    /// [`SpawnChildRequest`] (a factory + a one-shot reply), pushes it here, and
-    /// blocks on the reply for the spawned child's pid; the scheduler runs the
-    /// factory under `&mut Scheduler` at the slot boundary via
-    /// `Self::drain_spawn_child_requests`. The exact request/reply sibling of
-    /// [`Self::substrate_query_sender`], for the one host-side action that needs
-    /// `&mut Scheduler` (spawning a real child process) rather than a table read.
+    /// [`SpawnChildRequest`] containing a factory and reply channel, then waits
+    /// off the scheduler thread. The scheduler runs the factory under
+    /// `&mut Scheduler` at a slot boundary. Unclaimed successful replies retain
+    /// cleanup ownership and queue a reap request when dropped.
     pub fn spawn_child_sender(&self) -> std::sync::mpsc::Sender<SpawnChildRequest> {
         self.io.spawn_child_tx.clone()
     }

@@ -18,7 +18,7 @@ fn config(environment: BeamEnvironment) -> DreamConfig {
 fn dream_config_controls_beam_environment_and_child_inheritance() {
     assert_eq!(std::env::var(KEY), Err(std::env::VarError::NotPresent));
 
-    let dream = Dream::start(config(
+    let dream = Dream::start_blocking(config(
         BeamEnvironment::from_pairs([(KEY, "configured")]).expect("valid explicit environment"),
     ))
     .expect("start with explicit environment");
@@ -52,25 +52,25 @@ fn dream_config_controls_beam_environment_and_child_inheritance() {
             .expect("os:cmd/1 inherits current VM environment");
         assert_eq!(output.as_slice(), b"changed-in-vm");
     }
-    dream.stop();
+    dream.stop_blocking();
 
-    let dream =
-        Dream::start(config(BeamEnvironment::empty())).expect("start with empty environment");
+    let dream = Dream::start_blocking(config(BeamEnvironment::empty()))
+        .expect("start with empty environment");
     let missing: Atom = dream
         .node()
         .eval_blocking("environment_probe", "getenv", &[KEY.to_string()])
         .expect("os:getenv/1 returns false for missing variable");
     assert_eq!(missing.as_str(), "false");
-    dream.stop();
+    dream.stop_blocking();
 
     if let Ok(host_path) = std::env::var("PATH") {
-        let dream = Dream::start(config(BeamEnvironment::host_snapshot()))
+        let dream = Dream::start_blocking(config(BeamEnvironment::host_snapshot()))
             .expect("start with host snapshot");
         let vm_path: IoData = dream
             .node()
             .eval_blocking("environment_probe", "getenv", &["PATH".to_string()])
             .expect("default environment snapshots PATH");
         assert_eq!(vm_path.as_slice(), host_path.as_bytes());
-        dream.stop();
+        dream.stop_blocking();
     }
 }

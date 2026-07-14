@@ -296,12 +296,10 @@ fn panicking_child_factory_is_a_start_failure_not_a_scheduler_death() {
     );
 
     let tx = sched.spawn_child_sender();
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    tx.send(dreamvm_sched::SpawnChildRequest {
-        factory: Box::new(|_sched| panic!("child init exploded")),
-        reply: reply_tx,
-    })
-    .expect("scheduler holds the receiver");
+    let (request, reply_rx) = dreamvm_sched::SpawnChildRequest::new_blocking(Box::new(|_sched| {
+        panic!("child init exploded")
+    }));
+    tx.send(request).expect("scheduler holds the receiver");
 
     let _ = sched.run_one(); // drains the request; the factory panics INSIDE.
 
@@ -314,16 +312,13 @@ fn panicking_child_factory_is_a_start_failure_not_a_scheduler_death() {
     );
 
     // The scheduler thread survived: a SECOND, well-behaved request succeeds.
-    let (reply_tx2, reply_rx2) = std::sync::mpsc::channel();
-    tx.send(dreamvm_sched::SpawnChildRequest {
-        factory: Box::new(|sched| {
-            Ok(sched
-                .process_table_mut()
-                .spawn(dreamvm_process::SpawnOpts::default()))
-        }),
-        reply: reply_tx2,
-    })
-    .expect("scheduler still holds the receiver");
+    let (request, reply_rx2) = dreamvm_sched::SpawnChildRequest::new_blocking(Box::new(|sched| {
+        Ok(sched
+            .process_table_mut()
+            .spawn(dreamvm_process::SpawnOpts::default()))
+    }));
+    tx.send(request)
+        .expect("scheduler still holds the receiver");
     let _ = sched.run_one();
     assert!(
         reply_rx2
@@ -331,6 +326,41 @@ fn panicking_child_factory_is_a_start_failure_not_a_scheduler_death() {
             .expect("second reply arrives")
             .is_ok(),
         "the scheduler must keep serving spawn requests after a factory panic"
+    );
+}
+
+#[test]
+fn dropping_a_spawn_reply_reaps_the_unclaimed_child() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let mut sched = Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm_bif_erlang::BifTable::new(),
+    );
+
+    let tx = sched.spawn_child_sender();
+    let (pid_tx, pid_rx) = std::sync::mpsc::channel();
+    let (request, reply_rx) =
+        dreamvm_sched::SpawnChildRequest::new_blocking(Box::new(move |sched| {
+            let pid = sched
+                .process_table_mut()
+                .spawn(dreamvm_process::SpawnOpts::default());
+            pid_tx.send(pid.clone()).expect("test receives the pid");
+            Ok(pid)
+        }));
+    tx.send(request).expect("scheduler holds the receiver");
+
+    // Cancelling a spawn drops its reply receiver. Once the scheduler has
+    // created the child, ownership must remain with the request until a caller
+    // explicitly claims it.
+    drop(reply_rx);
+    let _ = sched.run_one();
+    let pid = pid_rx.recv().expect("factory reports the spawned pid");
+    let _ = sched.run_one();
+
+    assert!(
+        !sched.process_table().is_alive(&pid),
+        "a child whose spawn result was never claimed must not survive"
     );
 }
 

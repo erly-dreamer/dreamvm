@@ -61,17 +61,17 @@ impl HandleCall<Get> for Counter {
 fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     // This build contains only DREAM's native process runtime. Enable the
     // default `beam` feature when an application also needs BEAM modules.
-    let dream = Dream::start(DreamConfig::new())?;
+    let dream = Dream::start_blocking(DreamConfig::new())?;
     let node = dream.node();
     let name = Atom::from_utf8(b"counter").expect("counter is a valid atom");
 
     // The handle keeps off-VM routing attached to this DREAM instance. Its
     // `pid()` remains the canonical pid encoded into process protocols.
-    let counter = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
+    let counter = node.spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
     let incremented = counter.call_blocking(Increment { by: 42 })?;
     let current = counter.call_blocking(Get)?;
 
-    let shutdown = dream.stop();
+    let shutdown = dream.stop_blocking();
     Ok(RunReport {
         incremented,
         current,

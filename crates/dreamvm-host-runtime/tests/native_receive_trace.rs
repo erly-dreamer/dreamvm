@@ -79,7 +79,7 @@ fn spawn_trace_sink(node: &dreamvm_host_runtime::Node) -> (ProcessHandle, Receiv
         }
         Ok(())
     });
-    let tracer = node.spawn_process(spec).expect("spawn trace sink");
+    let tracer = node.spawn_process_blocking(spec).expect("spawn trace sink");
     (tracer, rx)
 }
 
@@ -173,7 +173,7 @@ fn async_home_emits_receive_events_in_enqueue_order() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let target = node
-        .spawn_process(ProcessSpec::async_task(
+        .spawn_process_blocking(ProcessSpec::async_task(
             atom("traced_async"),
             move |mut ctx| async move {
                 loop {
@@ -198,7 +198,7 @@ fn context_reply_uses_the_native_process_as_trace_sender() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let target = node
-        .spawn_process(ProcessSpec::async_task(
+        .spawn_process_blocking(ProcessSpec::async_task(
             atom("reply_trace_sender"),
             move |mut ctx| async move {
                 loop {
@@ -245,7 +245,7 @@ fn thread_home_emits_receive_events_in_enqueue_order() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let target = node
-        .spawn_process(ProcessSpec::thread(
+        .spawn_process_blocking(ProcessSpec::thread(
             atom("traced_thread"),
             move |mut ctx| {
                 loop {
@@ -270,7 +270,7 @@ fn fiber_home_emits_receive_events_in_enqueue_order() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let target = node
-        .spawn_process(ProcessSpec::fiber(atom("traced_fiber"), move |fiber| {
+        .spawn_process_blocking(ProcessSpec::fiber(atom("traced_fiber"), move |fiber| {
             loop {
                 if let Delivery::Call { msg, from } = fiber.recv::<TraceReq>() {
                     fiber.reply(from, msg.sequence).ok();

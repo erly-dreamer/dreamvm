@@ -1,68 +1,140 @@
-//! The runtime child-spawn seam for a tokio-hosted supervisor (v0.8 C1).
+//! Scheduler-owned child spawning for Rust hosts.
 //!
-//! A DREAM Rust supervisor (`dreamvm-host-runtime`'s `spawn_supervisor`) runs its
-//! restart logic on a tokio drive task holding only a push-only
-//! `DreamSubstrateTx`. But spawning / restarting a real supervised child (a
-//! gen_server `RustProcess`) needs `&mut Scheduler` -- `spawn_rust_process` +
-//! `install_rust_host` + `register_name` -- which the tokio task cannot hold
-//! (the `ProcessTable` is owned by the scheduler thread by value, ADR 0014).
-//! `DreamSubstrateTx::spawn_local` only mints a bare pid with no process-table
-//! slot, so a monitored / crashable / restartable child cannot be created off
-//! the scheduler thread.
-//!
-//! This is the request/reply round-trip that closes that gap, built as the exact
-//! sibling of the ADR-0015 [`SubstrateQuery`](dreamvm_node_substrate::SubstrateQuery)
-//! `is_process_alive` handshake: the supervisor task pushes a
-//! [`SpawnChildRequest`] carrying a factory closure + a one-shot reply, blocks
-//! the drive-task thread on the reply, and the scheduler runs the factory under
-//! its `&mut Scheduler` at the next slot boundary
-//! (`Scheduler::drain_spawn_child_requests`). Blocking the drive-task thread is
-//! sound for the same reason the query handshake's block is: it is a DIFFERENT
-//! thread than the scheduler (no deadlock), and supervisor (re)starts are a
-//! low-frequency lifecycle event, not a hot path.
-//!
-//! The factory names [`Scheduler`], so this type lives in `dreamvm-sched`
-//! (not `dreamvm-node-substrate`, which must stay below the scheduler) -- the
-//! consumer, `dreamvm-host-runtime`, is layered ABOVE `dreamvm-sched` and can
-//! name it.
+//! Rust tasks cannot mutate a scheduler's process table directly. They submit a
+//! factory through [`SpawnChildRequest`] and await its result instead. A
+//! successful request returns a [`SpawnChildLease`], not a bare pid. The lease
+//! keeps cleanup ownership until the caller has finished initialization and
+//! explicitly claims the child.
 
 use erly_symbols::Pid as ErlPid;
 
 use crate::Scheduler;
 
-/// The spawn action a [`SpawnChildRequest`] carries: run once, on the scheduler
-/// thread, with `&mut Scheduler`, returning the spawned child's pid or a
-/// failure reason.
+/// A child factory run once on the scheduler thread.
 pub type SpawnChildFactory =
     Box<dyn FnOnce(&mut Scheduler) -> Result<ErlPid, ChildSpawnError> + Send>;
 
-/// The typed error a child factory can fail with.
-///
-/// Structurally identical to erly's `StartError` (`Box<dyn Error + Send +
-/// Sync>`), named locally so `dreamvm-sched` carries no
-/// `erly-supervisor-host-core` edge. A child `init` failure (OTP's `{error, _}`
-/// from a start function -- e.g. `spawn_gen_server`'s `init_it` teardown), a
-/// name collision, OR a PANIC in the factory all surface as one of these: they
-/// are child-START failures, NOT crashes, so the supervisor counts them against
-/// restart intensity and reports `ChildStartFailed` rather than treating them as
-/// a running child that died. The typed error (not a lossy `String`) is what
-/// lets that distinction, and any OTP-faithful reason term, flow back.
+/// A typed failure returned by a child factory.
 pub type ChildSpawnError = Box<dyn std::error::Error + Send + Sync>;
 
-/// A request to spawn a supervised child process on the scheduler thread.
+/// Result delivered for a scheduler-owned child spawn.
+pub type SpawnChildResult = Result<SpawnChildLease, ChildSpawnError>;
+
+pub(crate) enum SpawnChildReply {
+    Async(tokio::sync::oneshot::Sender<SpawnChildResult>),
+    Blocking(std::sync::mpsc::Sender<SpawnChildResult>),
+}
+
+impl SpawnChildReply {
+    pub(crate) fn send(self, result: SpawnChildResult) {
+        match self {
+            Self::Async(reply) => {
+                let _ = reply.send(result);
+            }
+            Self::Blocking(reply) => {
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+pub(crate) enum SpawnChildRequestKind {
+    Spawn {
+        factory: SpawnChildFactory,
+        reply: SpawnChildReply,
+    },
+    Reap {
+        pid: ErlPid,
+    },
+}
+
+/// A scheduler request to create or reap a native child process.
 ///
-/// The `factory` is invoked once, under `&mut Scheduler`, by
-/// `Scheduler::drain_spawn_child_requests` -- inside a `catch_unwind`, so a
-/// panicking factory becomes a child-start failure delivered on `reply`, never a
-/// scheduler-thread death (the P-family rule: the scheduler survives everything a
-/// child does). Its returned pid (or error) is sent back on `reply`. A
-/// supervisor's start / restart closure builds one of these (the factory calling
-/// `spawn_gen_server::<ChildG>`), pushes it onto the scheduler's
-/// `spawn_child_sender()`, and blocks on `reply`.
-pub struct SpawnChildRequest {
-    /// The spawn action, run once on the scheduler thread with `&mut Scheduler`.
-    pub factory: SpawnChildFactory,
-    /// The one-shot reply channel the scheduler answers on (pid, or the typed
-    /// start failure -- an `init` error, a name collision, or a caught panic).
-    pub reply: std::sync::mpsc::Sender<Result<ErlPid, ChildSpawnError>>,
+/// Use [`Self::new_async`] from an async caller and [`Self::new_blocking`] from
+/// an explicitly blocking API. Successful spawn replies carry a
+/// [`SpawnChildLease`], which must be held through the child's initialization
+/// handshake.
+pub struct SpawnChildRequest(SpawnChildRequestKind);
+
+impl SpawnChildRequest {
+    /// Build a request whose reply can be awaited without blocking a Tokio
+    /// worker.
+    pub fn new_async(
+        factory: SpawnChildFactory,
+    ) -> (Self, tokio::sync::oneshot::Receiver<SpawnChildResult>) {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        (
+            Self(SpawnChildRequestKind::Spawn {
+                factory,
+                reply: SpawnChildReply::Async(reply),
+            }),
+            receiver,
+        )
+    }
+
+    /// Build a request for an explicitly blocking caller.
+    pub fn new_blocking(
+        factory: SpawnChildFactory,
+    ) -> (Self, std::sync::mpsc::Receiver<SpawnChildResult>) {
+        let (reply, receiver) = std::sync::mpsc::channel();
+        (
+            Self(SpawnChildRequestKind::Spawn {
+                factory,
+                reply: SpawnChildReply::Blocking(reply),
+            }),
+            receiver,
+        )
+    }
+
+    pub(crate) fn into_kind(self) -> SpawnChildRequestKind {
+        self.0
+    }
+
+    pub(crate) fn reap(pid: ErlPid) -> Self {
+        Self(SpawnChildRequestKind::Reap { pid })
+    }
+}
+
+/// Temporary ownership of a child created by the scheduler.
+///
+/// Dropping an unclaimed lease asks the same VM to reap the child. This covers
+/// cancellation before the reply is observed as well as cancellation during a
+/// later initialization handshake.
+#[derive(Debug)]
+pub struct SpawnChildLease {
+    pid: Option<ErlPid>,
+    cleanup: std::sync::mpsc::Sender<SpawnChildRequest>,
+}
+
+impl SpawnChildLease {
+    pub(crate) fn new(pid: ErlPid, cleanup: std::sync::mpsc::Sender<SpawnChildRequest>) -> Self {
+        Self {
+            pid: Some(pid),
+            cleanup,
+        }
+    }
+
+    /// Borrow the child pid while the lease still owns cleanup.
+    #[must_use]
+    pub fn pid(&self) -> &ErlPid {
+        self.pid
+            .as_ref()
+            .expect("a claimed spawn lease cannot be inspected")
+    }
+
+    /// Transfer ownership to the caller and disarm automatic cleanup.
+    #[must_use]
+    pub fn claim(mut self) -> ErlPid {
+        self.pid
+            .take()
+            .expect("a spawn lease can only be claimed once")
+    }
+}
+
+impl Drop for SpawnChildLease {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            let _ = self.cleanup.send(SpawnChildRequest::reap(pid));
+        }
+    }
 }

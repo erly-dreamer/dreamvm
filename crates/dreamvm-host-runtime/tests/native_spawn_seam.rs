@@ -1,24 +1,14 @@
-//! v0.8 (the reachability unblock): the daemon's native child-spawn seam, end
-//! to end against the real pieces.
+//! End-to-end coverage for BEAM-to-Rust native child spawning.
 //!
-//! The chain this proves is the one that did not exist before: a child type
-//! registered at LINK TIME by a native crate, looked up through the ERASED
-//! `NativeSpawner` hook that a BIF (far below the scheduler) can reach, spawned
-//! through the C1 `SpawnChildRequest` seam under a real `&mut Scheduler`, and
-//! handed back as a real, registered, LINKED, callable pid.
+//! A child type is registered at link time, found through the type-erased
+//! `NativeSpawner` hook, created on the scheduler, and returned as a registered,
+//! linked, callable pid.
 //!
-//! Everything here is real: a real `Scheduler` owning a real `ProcessTable`, the
-//! real `install_native_spawner` the daemon calls at boot, the real inventory
-//! registry, the real `spawn_gen_server` home, and a real `$gen_call` round trip
-//! against the spawned service.
+//! These tests use a real scheduler, process table, inventory registry, native
+//! host, and `$gen_call` round trip.
 //!
-//! What this file does NOT cover, deliberately: the BEAM-bytecode half
-//! (`:dreamvm.spawn_native(...)` compiled into a `.beam` and run in the shipped
-//! daemon). That needs a native child type COMPILED INTO the shipped binary,
-//! which is `dreamvm build`'s job (E1 assembly) -- the stock binary registers no
-//! types, by design. The BIF-side half of the chain (the `wants_env` pole
-//! dispatching and its `Env` verbs reaching the live `ProcessTable`) is proved in
-//! `dreamvm-interp`'s `wants_env_bif_dispatches_through_the_production_path_and_sends`.
+//! The shipped-binary assembly path is covered separately because the stock
+//! binary intentionally registers no application-native child types.
 
 #![cfg(feature = "beam")]
 
@@ -237,6 +227,50 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
         DreamTerm::atom(atom("pong")),
         "the Rust gen_server spawned through the daemon seam answers real calls"
     );
+
+    drop(rt);
+}
+
+#[test]
+fn dropping_the_native_spawn_reply_reaps_the_unclaimed_child() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    install_native_spawner(&mut sched, rt.handle());
+    let spawner = Arc::clone(
+        sched
+            .process_table()
+            .native_spawner()
+            .expect("the hook the BIF reads through"),
+    );
+    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    let reply = spawner
+        .request_spawn(
+            "planner",
+            vec![131, 106],
+            Some(atom("abandoned_planner")),
+            caller,
+        )
+        .expect("a registered type issues a request");
+
+    // A caller that exits while its BIF is trapped drops this receiver. The
+    // bridge must retain cleanup ownership until it has delivered the pid.
+    drop(reply);
+    let mut observed_child = false;
+    let mut reaped = false;
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        match whereis(&sched, "abandoned_planner") {
+            Some(_) => observed_child = true,
+            None if observed_child => {
+                reaped = true;
+                break;
+            }
+            None => {}
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(observed_child, "the scheduler must have created the child");
+    assert!(reaped, "an undelivered native spawn must reap its child");
 
     drop(rt);
 }

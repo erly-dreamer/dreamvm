@@ -34,13 +34,13 @@ fn atom(name: &str) -> Atom {
 fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     // Thread processes are deliberately scarce. A blocking integration should
     // meet a visible admission limit instead of quietly creating more threads.
-    let dream = Dream::start(DreamConfig::new().thread_ceiling(1))?;
+    let dream = Dream::start_blocking(DreamConfig::new().thread_ceiling(1))?;
     let node = dream.node();
 
     // This pair exercises the fiber-side gen_call machinery in the native-only
     // kernel. The fiber parks while the async process handles the request; no
     // BEAM interpreter is linked into this example.
-    let echo = node.spawn_process(ProcessSpec::async_task(
+    let echo = node.spawn_process_blocking(ProcessSpec::async_task(
         atom("echo"),
         move |mut ctx| async move {
             loop {
@@ -59,7 +59,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     ))?;
     let echo_pid = echo.pid().clone();
     let (fiber_call_tx, fiber_call_rx) = mpsc::channel();
-    let _fiber_call = node.spawn_process(ProcessSpec::fiber(atom("fiber_call"), move |fiber| {
+    let _fiber_call = node.spawn_process_blocking(ProcessSpec::fiber(atom("fiber_call"), move |fiber| {
         let result = fiber
             .call(echo_pid, JobProtocol::Run(41), Deadline::ms(1_000))
             .expect("native fiber call succeeds");
@@ -74,7 +74,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     let (fiber_waiting_tx, fiber_waiting_rx) = mpsc::channel();
     let (worker_exit_tx, worker_exit_rx) = mpsc::channel();
     let (worker_started_tx, worker_started_rx) = mpsc::channel();
-    let result_board = node.spawn_process(
+    let result_board = node.spawn_process_blocking(
         ProcessSpec::fiber(atom("result_board"), move |fiber| {
             loop {
                 if let Delivery::Call {
@@ -146,7 +146,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
         .init_timeout(Duration::from_secs(1))
     })
     .restart(RestartType::Transient);
-    let _supervisor = node.spawn_supervisor(
+    let _supervisor = node.spawn_supervisor_blocking(
         SupervisorSpec::new()
             .named(atom("job_supervisor"))
             .intensity(5, 60)
@@ -161,13 +161,13 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
         Ok(())
     });
     let thread_overflow_rejected = matches!(
-        node.spawn_process(overflow),
+        node.spawn_process_blocking(overflow),
         Err(SpawnProcessError::PoolSaturated)
     );
 
     let async_node = node.clone();
     let async_result_board = result_board.clone();
-    let coordinator = node.spawn_process(
+    let coordinator = node.spawn_process_blocking(
         ProcessSpec::async_task(atom("coordinator"), move |mut ctx| async move {
             loop {
                 match ctx.recv::<JobProtocol>().await {
@@ -224,7 +224,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     let restarted_result = coordinator.call_blocking(JobProtocol::Run(input))?;
     assert_eq!(restarted_result, coordinator_result);
 
-    let shutdown = dream.stop();
+    let shutdown = dream.stop_blocking();
     Ok(RunReport {
         result: fiber_result,
         thread_overflow_rejected,

@@ -207,19 +207,16 @@ pub struct SchedulerIo {
     /// one-shot `Sender`.
     pub query_rx: MpscReceiver<SubstrateQuery>,
 
-    /// Runtime child-spawn request channel -- producer half (v0.8 C1 supervisor
-    /// seam). A tokio-hosted supervisor pushes a
-    /// [`crate::SpawnChildRequest`] (a `&mut Scheduler` factory + a one-shot
-    /// reply) via `Scheduler::spawn_child_sender` and blocks on the reply for the
-    /// spawned child's pid. Held here so the receiver outlives every supervisor
-    /// task. The sibling of `query_tx` for the one host action that needs
-    /// `&mut Scheduler` (spawning a real child) rather than a table read.
+    /// Runtime child-spawn request channel, producer half.
+    ///
+    /// A Rust host submits a [`crate::SpawnChildRequest`] containing a factory
+    /// that needs `&mut Scheduler`, then awaits or blocks on its matching reply.
+    /// The channel also carries cleanup requests for children whose replies or
+    /// initialization handshakes were abandoned.
     pub spawn_child_tx: MpscSender<crate::SpawnChildRequest>,
 
-    /// Runtime child-spawn request channel -- consumer half (v0.8 C1). Drained
-    /// at slot entry by `drain_spawn_child_requests`, ordered alongside
-    /// `drain_substrate_queries`. Non-blocking `try_recv`; empty for every node
-    /// without a Rust supervisor, so the drain is a no-op there.
+    /// Runtime child-spawn request channel, consumer half. Drained at slot
+    /// entry by `drain_spawn_child_requests`, alongside substrate queries.
     pub spawn_child_rx: MpscReceiver<crate::SpawnChildRequest>,
 
     /// Cross-scheduler signal inbox -- producer half (multi-scheduler R2).

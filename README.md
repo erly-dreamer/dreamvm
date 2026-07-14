@@ -25,13 +25,13 @@ application, spawns a typed Rust gen server, and calls it through the public
 SDK:
 
 ```rust
-let dream = Dream::start(DreamConfig::new())?;
+let dream = Dream::start_blocking(DreamConfig::new())?;
 let node = dream.node();
 
-let counter = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
+let counter = node.spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
 let count: Count = counter.call_blocking(Increment { by: 42 })?;
 
-assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 ```
 
 It prints:

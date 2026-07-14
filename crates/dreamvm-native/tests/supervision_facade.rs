@@ -23,7 +23,7 @@ fn atom(name: &str) -> Atom {
 
 #[test]
 fn initial_child_init_failure_fails_the_supervisor_start() {
-    let dream = Dream::start(DreamConfig::new()).expect("start minimal VM");
+    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
     let node = dream.node().clone();
     let later_attempts = Arc::new(AtomicUsize::new(0));
 
@@ -48,7 +48,7 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
     });
 
     let error = node
-        .spawn_supervisor(
+        .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .named(atom("failed_start_sup"))
                 .children([started, cannot_start, must_not_start]),
@@ -85,19 +85,20 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
         })
     });
     let _replacement = node
-        .spawn_supervisor(
+        .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .named(atom("failed_start_sup"))
                 .child(replacement_child),
         )
         .expect("failed startup releases the supervisor and child names");
 
-    assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn a_minimal_native_application_restarts_a_process_spec_child() {
-    let dream = Dream::start(DreamConfig::new().thread_ceiling(1)).expect("start minimal VM");
+    let dream =
+        Dream::start_blocking(DreamConfig::new().thread_ceiling(1)).expect("start minimal VM");
     let node = dream.node().clone();
     let (started_tx, started_rx) = mpsc::channel();
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -128,7 +129,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
     .restart(RestartType::Transient);
 
     let _supervisor: ProcessHandle = node
-        .spawn_supervisor(
+        .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .named(atom("doubler_sup"))
                 .intensity(5, 60)
@@ -155,12 +156,12 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
         22
     );
 
-    assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn async_and_fiber_process_specs_are_restartable_children() {
-    let dream = Dream::start(DreamConfig::new()).expect("start minimal VM");
+    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
     let node = dream.node().clone();
     let (started_tx, started_rx) = mpsc::channel();
 
@@ -198,7 +199,7 @@ fn async_and_fiber_process_specs_are_restartable_children() {
     });
 
     let _supervisor = node
-        .spawn_supervisor(
+        .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .intensity(5, 60)
                 .children([async_child, fiber_child]),
@@ -230,5 +231,5 @@ fn async_and_fiber_process_specs_are_restartable_children() {
         "fiber"
     );
 
-    assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 }

@@ -140,7 +140,7 @@ fn node_start_preserves_the_gen_server_init_error_source() {
     let vm = SchedulerRuntime::spawn(scheduler());
     let error = vm
         .node()
-        .spawn_supervisor(
+        .spawn_supervisor_blocking(
             SupervisorSpec::new().child(Child::gen_server::<FailingWorker>(
                 atom("failing_worker"),
                 EtfTerm::Nil,
@@ -187,7 +187,7 @@ fn nested_initial_failure_reaches_the_top_level_start_call() {
         ));
     let error = vm
         .node()
-        .spawn_supervisor(
+        .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .named(atom("top_supervisor"))
                 .child(Child::supervisor(atom("nested"), nested)),
@@ -219,7 +219,7 @@ fn nested_initial_failure_reaches_the_top_level_start_call() {
             EtfTerm::Nil,
         ));
     vm.node()
-        .spawn_supervisor(
+        .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .named(atom("top_supervisor"))
                 .child(Child::supervisor(atom("nested"), replacement_nested)),

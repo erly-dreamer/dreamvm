@@ -77,7 +77,7 @@ impl HandleCall<Increment> for Counter {
 Spawn the service from a `Node` and call through the VM-scoped handle:
 
 ```rust
-let counter = node.spawn_typed_gen_server(name, Counter { value: 0 })?;
+let counter = node.spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
 let count = counter.call_blocking(Increment { by: 1 })?;
 ```
 
@@ -109,7 +109,7 @@ let spec = ProcessSpec::async_task(name, move |mut ctx| async move {
     Ok(())
 });
 
-let worker = node.spawn_process(spec)?;
+let worker = node.spawn_process_blocking(spec)?;
 ```
 
 Call `ctx.ready()` after initialization when the body does work before its
@@ -133,7 +133,7 @@ let spec = ProcessSpec::thread(name, move |mut ctx| {
     Ok(())
 });
 
-let worker = node.spawn_process(spec)?;
+let worker = node.spawn_process_blocking(spec)?;
 ```
 
 `ThreadCtx::recv` blocks that process's thread. `recv_timeout` provides a
@@ -161,7 +161,7 @@ let spec = ProcessSpec::fiber(name, move |fiber| {
 })
 .stack_size(128 * 1024);
 
-let worker = node.spawn_process(spec)?;
+let worker = node.spawn_process_blocking(spec)?;
 ```
 
 `Fiber` methods such as `recv`, `recv_for`, `sleep`, `send`, and `call` park
@@ -196,7 +196,7 @@ gaps.
 The smallest Rust-only VM is explicit:
 
 ```rust
-let dream = Dream::start(DreamConfig::new())?;
+let dream = Dream::start_blocking(DreamConfig::new())?;
 let node = dream.node();
 ```
 
@@ -217,11 +217,10 @@ The execution resources belong to the `Dream` instance:
 - thread processes use dedicated, admission-controlled OS threads;
 - fibers run on the VM scheduler.
 
-`Dream::start`, `Node::spawn_*`, `Node::spawn_supervisor`, `Dream::stop`, and
-the `Node::*_blocking` methods wait on OS threads. Do not call them on a Tokio
-worker. Use async `Node` operations where available and move blocking setup or
-shutdown to `tokio::task::spawn_blocking`. The
-[embedding guide](14-embedding.md) shows both owned and lent Tokio runtimes.
+`Dream::start`, `Node::spawn_*`, `Node::spawn_supervisor`, and `Dream::stop`
+are async. Their explicit `*_blocking` twins wait on OS threads and must not run
+on a Tokio worker. The [embedding guide](14-embedding.md) shows both owned and
+lent Tokio runtimes.
 
 ## Plan process shutdown explicitly
 
@@ -259,7 +258,7 @@ let child = Child::process(worker_id, move || {
 })
 .restart(RestartType::Transient);
 
-let supervisor = node.spawn_supervisor(
+let supervisor = node.spawn_supervisor_blocking(
     SupervisorSpec::new().child(child),
 )?;
 ```

@@ -90,7 +90,7 @@ where
         .parse::<Atom>()
         .map_err(|source| StubServerError::InvalidName { source })?;
     vm.node()
-        .spawn_typed_gen_server(atom, Stub::<R, _>::new(handler))
+        .spawn_typed_gen_server_blocking(atom, Stub::<R, _>::new(handler))
         .map_err(|source| StubServerError::Spawn {
             name: name.to_owned(),
             source: Box::new(source),

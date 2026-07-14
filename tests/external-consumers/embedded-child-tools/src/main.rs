@@ -39,7 +39,7 @@ fn runtime_bundle() -> Result<RuntimeBundle, Box<dyn std::error::Error>> {
 }
 
 fn start(bundle: RuntimeBundle, policy: ChildCommandPolicy) -> Result<Dream, Box<dyn std::error::Error>> {
-    Ok(Dream::start(
+    Ok(Dream::start_blocking(
         DreamConfig::new()
             .runtime_bundle(bundle)
             .beam_environment(BeamEnvironment::empty())
@@ -71,8 +71,8 @@ fn run(bundle: RuntimeBundle) -> Result<(), Box<dyn std::error::Error>> {
     assert_ne!(first_mix.0, second_mix.0);
     assert_ne!(first_rebar.0, second_rebar.0);
 
-    assert_eq!(first.stop(), ShutdownOutcome::Drained);
-    assert_eq!(second.stop(), ShutdownOutcome::Drained);
+    assert_eq!(first.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(second.stop_blocking(), ShutdownOutcome::Drained);
     println!("nested child commands used two isolated VM paths");
     Ok(())
 }

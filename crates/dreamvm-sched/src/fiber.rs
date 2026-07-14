@@ -145,7 +145,28 @@ pub fn spawn_fiber(sched: &mut Scheduler, fiber: dreamvm_fiber::FiberFuture) -> 
         // that predicates on the flag rather than the status.
         proc.flags.migration_pinned = true;
     }
+    sched.track_pending_fiber_bootstrap(pid.clone(), token);
     pid
+}
+
+impl Scheduler {
+    fn track_pending_fiber_bootstrap(&mut self, pid: ErlPid, token: u64) {
+        let replaced = self.pending_fiber_bootstraps.insert(pid, token);
+        debug_assert!(replaced.is_none(), "a fresh pid cannot replace a pending fiber");
+    }
+
+    /// Transfer cleanup ownership from the pre-bootstrap registry to the
+    /// process's installed trap future.
+    pub(crate) fn finish_pending_fiber_bootstrap(&mut self, pid: &ErlPid) {
+        self.pending_fiber_bootstraps.remove(pid);
+    }
+
+    /// Drop a fiber that exited before its bootstrap BIF claimed the deposit.
+    pub(crate) fn reap_pending_fiber_bootstrap(&mut self, pid: &ErlPid) {
+        if let Some(token) = self.pending_fiber_bootstraps.remove(pid) {
+            let _ = dreamvm_fiber::take_pending_fiber(token);
+        }
+    }
 }
 
 /// The synthetic `dreamvm_fiber:boot/1` module, retrieved from the dispatch

@@ -89,12 +89,12 @@ struct SumReq {
 #[test]
 fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
     let _serial = serial_embed_test();
-    let dream = Dream::start(DreamConfig::new()).expect("embedded boot");
+    let dream = Dream::start_blocking(DreamConfig::new()).expect("embedded boot");
 
     // Spawn the service on the running VM off the caller thread, through the Node.
     dream
         .node()
-        .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
+        .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
         .expect("spawn sum");
 
     // Serve the typed call end-to-end and decode the reply.
@@ -111,16 +111,17 @@ fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
         .expect("call sum again");
     assert_eq!(again, 3);
 
-    assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn explicit_zero_shutdown_budget_reports_timeout() {
     let _serial = serial_embed_test();
-    let dream = Dream::start(DreamConfig::new().shutdown_timeout(std::time::Duration::ZERO))
-        .expect("embedded boot");
+    let dream =
+        Dream::start_blocking(DreamConfig::new().shutdown_timeout(std::time::Duration::ZERO))
+            .expect("embedded boot");
 
-    assert_eq!(dream.stop(), ShutdownOutcome::TimedOut);
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::TimedOut);
 }
 
 /// The host-lends-a-runtime mode: DREAM's tasks ride the caller's tokio runtime
@@ -135,23 +136,25 @@ fn embedded_dream_on_a_lent_runtime_serves_a_call() {
         .expect("test runtime");
 
     runtime.block_on(async {
-        let dream_a =
-            Dream::start(DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()))
-                .expect("first embedded boot on a lent runtime");
-        let dream_b =
-            Dream::start(DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()))
-                .expect("second embedded boot on the same lent runtime");
+        let dream_a = Dream::start_blocking(
+            DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
+        )
+        .expect("first embedded boot on a lent runtime");
+        let dream_b = Dream::start_blocking(
+            DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
+        )
+        .expect("second embedded boot on the same lent runtime");
 
         // Spawning + call_blocking park the calling thread, so run them off the
         // async worker while the lent runtime keeps driving the VM.
         let reply = tokio::task::spawn_blocking(move || {
             let sum_a = dream_a
                 .node()
-                .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
+                .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
                 .expect("spawn sum A");
             let sum_b = dream_b
                 .node()
-                .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
+                .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
                 .expect("spawn sum B");
             assert_eq!(sum_a.pid(), sum_b.pid());
             assert_eq!(
@@ -161,11 +164,11 @@ fn embedded_dream_on_a_lent_runtime_serves_a_call() {
                 42
             );
 
-            assert_eq!(dream_a.stop(), ShutdownOutcome::Drained);
+            assert_eq!(dream_a.stop_blocking(), ShutdownOutcome::Drained);
             let reply = sum_b
                 .call_blocking(SumReq { a: 20, b: 22 })
                 .expect("sum B remains live after A stops");
-            assert_eq!(dream_b.stop(), ShutdownOutcome::Drained);
+            assert_eq!(dream_b.stop_blocking(), ShutdownOutcome::Drained);
             reply
         })
         .await
@@ -185,7 +188,7 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
         .expect("test runtime");
 
     runtime.block_on(async {
-        let dream = Dream::start(
+        let dream = Dream::start_blocking(
             DreamConfig::new()
                 .tokio_handle(tokio::runtime::Handle::current())
                 .thread_ceiling(1),
@@ -201,7 +204,7 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
             });
             dream
                 .node()
-                .spawn_process(first)
+                .spawn_process_blocking(first)
                 .expect("first thread starts");
 
             let overflow = ProcessSpec::thread(atom("overflow"), |mut ctx| {
@@ -209,22 +212,22 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
                 Ok(())
             });
             assert!(matches!(
-                dream.node().spawn_process(overflow),
+                dream.node().spawn_process_blocking(overflow),
                 Err(SpawnProcessError::PoolSaturated)
             ));
 
             release_tx.send(()).expect("release first thread");
-            dream.stop();
+            dream.stop_blocking();
         })
         .await
         .expect("blocking task joins");
     });
 }
 
-/// Clean teardown: [`Dream::stop`] joins the scheduler thread synchronously, so
-/// no `dreamvm-scheduler` thread survives a start/stop round trip. Counting live
-/// threads by name is exact here -- the scheduler thread is deterministically
-/// joined (unlike the owned runtime's workers, which tear down in the background).
+/// Clean teardown: [`Dream::stop_blocking`] joins the scheduler thread before it
+/// returns, so no `dreamvm-scheduler` thread survives a start/stop round trip.
+/// Counting live threads by name is exact here. The owned runtime's workers may
+/// still tear down in the background.
 #[cfg(target_os = "linux")]
 #[test]
 fn start_stop_round_trip_leaks_no_scheduler_thread() {
@@ -252,7 +255,7 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
     let baseline = scheduler_threads();
 
     for _ in 0..3 {
-        let dream = Dream::start(DreamConfig::new()).expect("boot");
+        let dream = Dream::start_blocking(DreamConfig::new()).expect("boot");
         // The scheduler thread sets its name shortly after spawn; wait bounded for
         // it to appear (the naming races `start`'s return, but the join at stop is
         // deterministic).
@@ -266,8 +269,8 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         }
         assert!(came_up, "the scheduler thread came up and is named");
 
-        dream.stop();
-        // `stop()` joined the thread, but its /proc entry can linger briefly
+        dream.stop_blocking();
+        // `stop_blocking()` joined the thread, but its /proc entry can linger briefly
         // under load. Wait for the observed count to return to baseline.
         let mut went_down = false;
         for _ in 0..200 {
@@ -279,7 +282,7 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         }
         assert!(
             went_down,
-            "stop() did not restore the scheduler-thread baseline"
+            "stop_blocking() did not restore the scheduler-thread baseline"
         );
     }
 }
@@ -291,7 +294,7 @@ fn racing_starts_both_produce_live_vms() {
     let start = |barrier: std::sync::Arc<std::sync::Barrier>| {
         std::thread::spawn(move || {
             barrier.wait();
-            Dream::start(DreamConfig::new()).expect("racing embedded boot")
+            Dream::start_blocking(DreamConfig::new()).expect("racing embedded boot")
         })
     };
     let first = start(barrier.clone());
@@ -302,12 +305,12 @@ fn racing_starts_both_produce_live_vms() {
     let second = second.join().expect("second boot thread joins");
     first
         .node()
-        .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
+        .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
         .expect("first racing VM serves work");
     second
         .node()
-        .spawn_gen_server::<Sum>(atom("sum"), EtfTerm::Nil)
+        .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
         .expect("second racing VM serves work");
-    assert_eq!(first.stop(), ShutdownOutcome::Drained);
-    assert_eq!(second.stop(), ShutdownOutcome::Drained);
+    assert_eq!(first.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(second.stop_blocking(), ShutdownOutcome::Drained);
 }

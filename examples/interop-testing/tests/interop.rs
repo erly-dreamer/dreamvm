@@ -19,7 +19,7 @@ fn erlang_module_calls_the_real_rust_service() -> Result<(), Box<dyn std::error:
     // OTP tree. It does not shell out to erlc or start a second VM.
     let vm = LiveVm::with_otp()?;
     vm.node()
-        .spawn_typed_gen_server(atom("risk_engine"), RiskEngine)?;
+        .spawn_typed_gen_server_blocking(atom("risk_engine"), RiskEngine)?;
 
     // Small protocol modules can be compiled and loaded directly in a test.
     // Keep larger application fixtures as committed .beam files instead.

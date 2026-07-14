@@ -58,11 +58,11 @@ fn bundle() -> ApplicationBundle {
 #[test]
 fn dream_config_loads_a_module_from_an_immutable_bundle() {
     let runtime = RuntimeBundle::minimal(bundle());
-    let dream = Dream::start(DreamConfig::new().runtime_bundle(runtime)).unwrap();
+    let dream = Dream::start_blocking(DreamConfig::new().runtime_bundle(runtime)).unwrap();
     let result: i64 = dream
         .node()
         .eval_blocking("factorial", "fact", &[5_i64])
         .unwrap();
     assert_eq!(result, 120);
-    dream.stop();
+    dream.stop_blocking();
 }

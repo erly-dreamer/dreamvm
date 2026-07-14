@@ -19,7 +19,9 @@ mod process_kernel;
 mod spawn_child;
 
 pub use process_kernel::{NATIVE_SCHEDULER_STACK_SIZE, ProcessKernel};
-pub use spawn_child::{ChildSpawnError, SpawnChildFactory, SpawnChildRequest};
+pub use spawn_child::{
+    ChildSpawnError, SpawnChildFactory, SpawnChildLease, SpawnChildRequest, SpawnChildResult,
+};
 
 #[cfg(feature = "beam")]
 include!("beam.rs");

@@ -106,13 +106,13 @@ fn find_otp_root() -> Result<PathBuf, io::Error> {
 
 fn run() -> Result<Quote, Box<dyn std::error::Error>> {
     let otp_lib = find_otp_root()?.join("lib");
-    let dream = Dream::start(DreamConfig::new().library_dir(otp_lib))?;
+    let dream = Dream::start_blocking(DreamConfig::new().library_dir(otp_lib))?;
     let node = dream.node();
 
     // BEAM code sees this as an ordinary registered gen_server. The derive
     // attributes keep its request and reply tuples typed on the Rust side.
     let name = Atom::from_utf8(b"discount_rules").expect("static service name is a valid atom");
-    let _rules = node.spawn_typed_gen_server(name, DiscountRules)?;
+    let _rules = node.spawn_typed_gen_server_blocking(name, DiscountRules)?;
 
     // The source is part of this Rust binary. OTP's compiler modules execute
     // inside DREAM; this does not invoke erlc or start another VM.
@@ -125,7 +125,7 @@ fn run() -> Result<Quote, Box<dyn std::error::Error>> {
     // order_rules:quote/2 calls the typed Rust service before it replies.
     let quote = order_rules::quote(node, 120, 20)?;
 
-    let shutdown = dream.stop();
+    let shutdown = dream.stop_blocking();
     if shutdown != ShutdownOutcome::Drained {
         return Err(
             io::Error::other(format!("DREAM did not shut down cleanly: {shutdown:?}")).into(),

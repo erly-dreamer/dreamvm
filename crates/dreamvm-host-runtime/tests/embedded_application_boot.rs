@@ -98,9 +98,9 @@ fn otp_profile_reports_a_missing_kernel_application_at_boot() {
     )
     .unwrap();
 
-    let error = match Dream::start(DreamConfig::new().runtime_bundle(runtime)) {
+    let error = match Dream::start_blocking(DreamConfig::new().runtime_bundle(runtime)) {
         Ok(dream) => {
-            let _ = dream.stop();
+            let _ = dream.stop_blocking();
             panic!("an OTP profile without kernel.app must not report a usable VM");
         }
         Err(error) => error,
@@ -127,7 +127,7 @@ fn embedded_elixir_code_can_compile_a_module() {
         return;
     };
 
-    let dream = Dream::start(
+    let dream = Dream::start_blocking(
         DreamConfig::new()
             .library_dirs(library_dirs)
             .start_application("elixir"),
@@ -141,7 +141,7 @@ fn embedded_elixir_code_can_compile_a_module() {
         .expect("the compiled Elixir module is loaded");
     assert_eq!(answer, 42);
 
-    assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -151,13 +151,13 @@ fn elixir_profile_boot_is_isolated_per_vm() {
         return;
     };
     let runtime = elixir_profile();
-    let alpha = Dream::start(
+    let alpha = Dream::start_blocking(
         DreamConfig::new()
             .library_dirs(library_dirs.clone())
             .runtime_bundle(runtime.clone()),
     )
     .expect("the first Elixir profile boots");
-    let beta = Dream::start(
+    let beta = Dream::start_blocking(
         DreamConfig::new()
             .library_dirs(library_dirs)
             .runtime_bundle(runtime),
@@ -177,6 +177,6 @@ fn elixir_profile_boot_is_isolated_per_vm() {
     assert_eq!(alpha_answer, 11);
     assert_eq!(beta_answer, 22);
 
-    assert_eq!(alpha.stop(), ShutdownOutcome::Drained);
-    assert_eq!(beta.stop(), ShutdownOutcome::Drained);
+    assert_eq!(alpha.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(beta.stop_blocking(), ShutdownOutcome::Drained);
 }

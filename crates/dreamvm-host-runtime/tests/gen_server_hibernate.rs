@@ -415,7 +415,7 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
     let vm = SchedulerRuntime::spawn(sched);
     let server = vm
         .node()
-        .spawn_hibernating_typed_gen_server(
+        .spawn_hibernating_typed_gen_server_blocking(
             atom("typed_cached_service"),
             TypedCached {
                 count: 0,

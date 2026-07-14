@@ -1,24 +1,20 @@
-//! The native child-type registry and the daemon's spawn seam (v0.8).
+//! The native child-type registry and BEAM-to-Rust spawn bridge.
 //!
-//! This is the half of the reachability unblock that lives where `Scheduler` is
-//! nameable. `dreamvm:spawn_native/2,3` (a `#[bif]` in `dreamvm-bif-erlang`,
-//! far below the scheduler) reaches it through the erased
+//! `dreamvm:spawn_native/2,3` reaches the scheduler through the erased
 //! [`NativeSpawner`](dreamvm_bif_traits::NativeSpawner) hook installed on the
 //! per-scheduler `ProcessTable` by [`install_native_spawner`].
 //!
 //! ## Registering a spawnable type
 //!
-//! A native crate declares its spawnable service types at link time, the same
-//! way `#[bif]` and `#[resource]` declare theirs -- no first-party VM source is
-//! edited to add one:
+//! A native crate declares spawnable service types at link time, alongside its
+//! own code:
 //!
 //! ```ignore
 //! dreamvm_host_runtime::register_native_gen_server!(my_planner, MyPlanner);
 //! ```
 //!
 //! The macro submits a [`NativeChildType`] whose factory closes over the
-//! concrete `G: GenServer`, so the type parameter is erased at registration and
-//! the BIF never needs to name it.
+//! concrete `G: GenServer`. The BIF only needs the registered type name.
 
 use std::sync::Arc;
 
@@ -317,7 +313,6 @@ impl NativeSpawner for SchedulerNativeSpawner {
         let runtime = self.runtime.clone();
         let blocking_pool = Arc::clone(&self.blocking_pool);
 
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let (init_ack_tx, init_ack_rx) = std::sync::mpsc::channel();
         let (out_tx, out_rx) = tokio::sync::oneshot::channel();
         let initial_link_to = link_to.clone();
@@ -337,11 +332,9 @@ impl NativeSpawner for SchedulerNativeSpawner {
             Ok(pid)
         });
 
+        let (request, reply_rx) = SpawnChildRequest::new_blocking(spawn);
         self.spawn_child
-            .send(SpawnChildRequest {
-                factory: spawn,
-                reply: reply_tx,
-            })
+            .send(request)
             .map_err(|_| NativeSpawnError::SchedulerGone)?;
 
         // Bridge the scheduler's blocking reply channel onto the oneshot the BIF
@@ -351,65 +344,75 @@ impl NativeSpawner for SchedulerNativeSpawner {
         let spawn_child = self.spawn_child.clone();
         self.runtime.spawn_blocking(move || {
             blocking_pool.run_tracked(move || {
-                let reply = match reply_rx.recv() {
-                    Ok(Ok(pid)) => match init_ack_rx.recv() {
-                        Ok(None) => Ok(pid),
-                        Ok(Some(ack_rx)) => match ack_rx.recv() {
-                            Ok(crate::process_tier::InitAck::Ready) => {
-                                // Complete start_link on the scheduler only
-                                // after init succeeds, and still before the BIF
-                                // receives `{ok, Pid}`.
-                                let (link_tx, link_rx) = std::sync::mpsc::channel();
-                                let child = pid.clone();
-                                let parent = link_to.clone();
-                                let link_factory: dreamvm_sched::SpawnChildFactory =
-                                    Box::new(move |sched: &mut Scheduler| {
-                                        if sched.process_table_mut().link(&parent, &child) {
-                                            Ok(child)
-                                        } else {
-                                            if sched.process_table().is_alive(&child) {
-                                                sched.process_table_mut().exit_process(
-                                                    &child,
-                                                    dreamvm_process::ExitReason::Kill,
-                                                );
+                let (reply, lease) = match reply_rx.recv() {
+                    Ok(Ok(lease)) => {
+                        let pid = lease.pid().clone();
+                        let initialized = match init_ack_rx.recv() {
+                            Ok(None) => Ok(pid.clone()),
+                            Ok(Some(ack_rx)) => match ack_rx.recv() {
+                                Ok(crate::process_tier::InitAck::Ready) => {
+                                    // Complete start_link on the scheduler only
+                                    // after init succeeds, and still before the BIF
+                                    // receives `{ok, Pid}`.
+                                    let child = pid.clone();
+                                    let parent = link_to.clone();
+                                    let link_factory: dreamvm_sched::SpawnChildFactory =
+                                        Box::new(move |sched: &mut Scheduler| {
+                                            if sched.process_table_mut().link(&parent, &child) {
+                                                Ok(child)
+                                            } else {
+                                                if sched.process_table().is_alive(&child) {
+                                                    sched.process_table_mut().exit_process(
+                                                        &child,
+                                                        dreamvm_process::ExitReason::Kill,
+                                                    );
+                                                }
+                                                Err("native fiber or caller exited during init"
+                                                    .into())
                                             }
-                                            Err("native fiber or caller exited during init".into())
-                                        }
-                                    });
-                                if spawn_child
-                                    .send(SpawnChildRequest {
-                                        factory: link_factory,
-                                        reply: link_tx,
-                                    })
-                                    .is_err()
-                                {
-                                    Err("scheduler shut down before linking the child".to_owned())
-                                } else {
-                                    match link_rx.recv() {
-                                        Ok(Ok(linked_pid)) => Ok(linked_pid),
-                                        Ok(Err(e)) => Err(e.to_string()),
-                                        Err(_) => {
-                                            Err("scheduler shut down before linking the child"
-                                                .to_owned())
+                                        });
+                                    let (request, link_rx) =
+                                        SpawnChildRequest::new_blocking(link_factory);
+                                    if spawn_child.send(request).is_err() {
+                                        Err("scheduler shut down before linking the child"
+                                            .to_owned())
+                                    } else {
+                                        match link_rx.recv() {
+                                            Ok(Ok(linked)) => Ok(linked.claim()),
+                                            Ok(Err(e)) => Err(e.to_string()),
+                                            Err(_) => {
+                                                Err("scheduler shut down before linking the child"
+                                                    .to_owned())
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            Ok(crate::process_tier::InitAck::Failed(reason)) => {
-                                Err(reason.into_raw().to_string())
-                            }
+                                Ok(crate::process_tier::InitAck::Failed(reason)) => {
+                                    Err(reason.into_raw().to_string())
+                                }
+                                Err(_) => {
+                                    Err("native fiber ended before acknowledging init".to_owned())
+                                }
+                            },
                             Err(_) => {
-                                Err("native fiber ended before acknowledging init".to_owned())
+                                Err("scheduler shut down before publishing child init state"
+                                    .to_owned())
                             }
-                        },
-                        Err(_) => {
-                            Err("scheduler shut down before publishing child init state".to_owned())
-                        }
-                    },
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => Err("scheduler shut down before the child started".to_owned()),
+                        };
+                        (initialized, Some(lease))
+                    }
+                    Ok(Err(e)) => (Err(e.to_string()), None),
+                    Err(_) => (
+                        Err("scheduler shut down before the child started".to_owned()),
+                        None,
+                    ),
                 };
-                let _ = out_tx.send(reply);
+                let claim = reply.is_ok();
+                let delivered = out_tx.send(reply).is_ok();
+                if claim && delivered {
+                    let lease = lease.expect("a successful spawn retains its lease");
+                    let _ = lease.claim();
+                }
             });
         });
 

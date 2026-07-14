@@ -42,13 +42,13 @@ source or path dependencies.
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start(DreamConfig::new())?;
+    let dream = Dream::start_blocking(DreamConfig::new())?;
     let node = dream.node().clone();
 
     // Spawn native processes or make calls through `node`.
     drop(node);
 
-    match dream.stop() {
+    match dream.stop_blocking() {
         ShutdownOutcome::Drained => Ok(()),
         outcome => Err(std::io::Error::other(format!(
             "DREAM stopped without a clean drain: {outcome:?}"
@@ -79,7 +79,7 @@ contains application directories with `ebin` children:
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start(
+    let dream = Dream::start_blocking(
         DreamConfig::new().library_dir("/usr/lib/erlang/lib"),
     )?;
 
@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .eval_blocking("lists", "sum", &[vec![1_i64, 2, 3]])?;
     assert_eq!(total, 6);
 
-    let _ = dream.stop();
+    let _ = dream.stop_blocking();
     Ok(())
 }
 ```
@@ -139,7 +139,7 @@ Name the application when the VM should boot it before returning:
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start(
+    let dream = Dream::start_blocking(
         DreamConfig::new()
             .library_dirs([
                 "/usr/lib/erlang/lib",
@@ -154,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &["defmodule Sample do\n  def answer, do: 42\nend".to_owned()],
     )?;
     drop(modules);
-    let _ = dream.stop();
+    let _ = dream.stop_blocking();
     Ok(())
 }
 ```
@@ -277,7 +277,7 @@ fn main() -> ExitCode {
     }
 
     let policy = ChildCommandPolicy::current_executable();
-    let dream = Dream::start(
+    let dream = Dream::start_blocking(
         DreamConfig::new()
             .runtime_bundle(bundle)
             .beam_environment(BeamEnvironment::empty())
@@ -287,7 +287,7 @@ fn main() -> ExitCode {
 
     // Run the Rust application. System.cmd("mix", ...) inside this VM now
     // starts the bundled Mix launcher even when the host has no Mix install.
-    let _ = dream.stop();
+    let _ = dream.stop_blocking();
     ExitCode::SUCCESS
 }
 ```
@@ -316,27 +316,23 @@ processes and VM work. An async host can lend its current runtime with
 `DreamConfig::tokio_handle`. The host needs its own Tokio dependency because
 `dreamvm-native` does not re-export Tokio.
 
-Starting and stopping a VM are synchronous operations. Move them to the
-blocking pool in latency-sensitive async code, especially when DREAM work runs
-on the lent runtime:
+Start, spawn, and stop operations have async forms for Tokio applications:
 
 ```rust,no_run
 use dreamvm_native::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let handle = tokio::runtime::Handle::current();
-    let dream = tokio::task::spawn_blocking(move || {
-        Dream::start(DreamConfig::new().tokio_handle(handle))
-    })
-    .await??;
+    let dream = Dream::start(
+        DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
+    )
+    .await?;
 
     let node = dream.node().clone();
-    // Use async Node operations here. Move Node::*_blocking calls to
-    // spawn_blocking as well.
+    // Async Node spawn, call, and send operations can be awaited directly.
     drop(node);
 
-    let outcome = tokio::task::spawn_blocking(move || dream.stop()).await?;
+    let outcome = dream.stop().await;
     assert_eq!(outcome, ShutdownOutcome::Drained);
     Ok(())
 }
@@ -395,10 +391,10 @@ budget directly:
 use std::time::Duration;
 use dreamvm_native::prelude::*;
 
-let dream = Dream::start(
+let dream = Dream::start_blocking(
     DreamConfig::new().shutdown_timeout(Duration::from_secs(2)),
 )?;
-let outcome = dream.stop();
+let outcome = dream.stop_blocking();
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 

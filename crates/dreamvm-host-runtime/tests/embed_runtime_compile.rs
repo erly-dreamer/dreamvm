@@ -202,11 +202,11 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
     };
     let _vm = exclusive_vm();
 
-    let dream = Dream::start(DreamConfig::new().library_dir(otp.join("lib")))
+    let dream = Dream::start_blocking(DreamConfig::new().library_dir(otp.join("lib")))
         .expect("embedded DREAM boots");
     let node = dream.node();
 
-    node.spawn_gen_server::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
+    node.spawn_gen_server_blocking::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
         .expect("spawn the native gen_server");
 
     let module = define_erlang_module(
@@ -222,14 +222,14 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
         .expect("bridge:add/2 -> gen_server:call(adder, ..) -> the Rust server");
     assert_eq!(sum, 42);
 
-    dream.stop();
+    dream.stop_blocking();
 }
 
 /// A bare `DreamConfig::new()` has no filesystem or bundled BEAM modules.
 #[test]
 fn default_config_without_library_dirs_reaches_no_beam_module() {
     let _vm = exclusive_vm();
-    let dream = Dream::start(DreamConfig::new()).expect("embedded DREAM boots");
+    let dream = Dream::start_blocking(DreamConfig::new()).expect("embedded DREAM boots");
     let node = dream.node();
 
     let outcome: Result<i64, _> = node.eval_blocking("lists", "sum", &[vec![1i64, 2, 3]]);
@@ -238,7 +238,7 @@ fn default_config_without_library_dirs_reaches_no_beam_module() {
         "an embedded VM with no code source must not resolve `lists` (got {outcome:?})"
     );
 
-    dream.stop();
+    dream.stop_blocking();
 }
 
 /// The async facade compiles, loads, and calls a module on one running VM.
@@ -250,11 +250,11 @@ fn compile_and_load_async_runs_the_complete_pipeline() {
     };
     let _vm = exclusive_vm();
 
-    let dream = Dream::start(DreamConfig::new().library_dir(otp.join("lib")))
+    let dream = Dream::start_blocking(DreamConfig::new().library_dir(otp.join("lib")))
         .expect("embedded DREAM boots with a code path");
     let node = dream.node();
 
-    node.spawn_gen_server::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
+    node.spawn_gen_server_blocking::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
         .expect("the native Rust gen_server starts");
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -278,7 +278,7 @@ fn compile_and_load_async_runs_the_complete_pipeline() {
         .expect("the freshly-compiled Erlang calls the Rust server");
     assert_eq!(sum, 42);
 
-    dream.stop();
+    dream.stop_blocking();
 }
 
 /// Compiler diagnostics retain OTP's structured error and warning terms.
@@ -290,7 +290,7 @@ fn compile_and_load_async_surfaces_compiler_errors() {
     };
     let _vm = exclusive_vm();
 
-    let dream = Dream::start(DreamConfig::new().library_dir(otp.join("lib")))
+    let dream = Dream::start_blocking(DreamConfig::new().library_dir(otp.join("lib")))
         .expect("embedded DREAM boots");
     let node = dream.node();
 
@@ -309,7 +309,7 @@ fn compile_and_load_async_surfaces_compiler_errors() {
         "expected compiler diagnostics, got {err:?}"
     );
 
-    dream.stop();
+    dream.stop_blocking();
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn dream_config_controls_breaking_import_reloads() {
                     -export([other/0]).\n\
                     other() -> 2.\n";
 
-    let strict = Dream::start(
+    let strict = Dream::start_blocking(
         DreamConfig::new()
             .library_dir(otp_lib.clone())
             .strict_imports(true),
@@ -353,9 +353,9 @@ fn dream_config_controls_breaking_import_reloads() {
         strict_import::value(strict.node()).expect("the previous generation stays active"),
         1
     );
-    strict.stop();
+    strict.stop_blocking();
 
-    let permissive = Dream::start(
+    let permissive = Dream::start_blocking(
         DreamConfig::new()
             .library_dir(otp_lib)
             .strict_imports(false),
@@ -373,5 +373,5 @@ fn dream_config_controls_breaking_import_reloads() {
         strict_import::value(permissive.node()),
         Err(ImportError::Undef { .. })
     ));
-    permissive.stop();
+    permissive.stop_blocking();
 }

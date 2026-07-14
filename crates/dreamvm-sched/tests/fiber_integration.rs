@@ -33,7 +33,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, TestCoroutine, channel};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_process::{ExitReason, FiberPark, ProcessStatus, SpawnOpts};
+use dreamvm_process::{ExitReason, FiberPark, ProcessPriority, ProcessStatus, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, ReprView, Term};
@@ -222,6 +222,69 @@ impl Drop for DropProbe {
     fn drop(&mut self) {
         DROPS.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+struct CapturedDrop(Arc<AtomicBool>);
+
+impl Drop for CapturedDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn reaping_before_fiber_bootstrap_drops_the_deposited_future() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let spin = sched.atom_table().intern("spin").expect("intern spin");
+    let sibling = sched.spawn(
+        sibling_mod,
+        EntryPoint {
+            function: spin,
+            args: vec![Term::int(2_000_000)],
+        },
+        SpawnOpts {
+            priority: Some(ProcessPriority::High),
+            ..SpawnOpts::default()
+        },
+    );
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let captured = CapturedDrop(Arc::clone(&dropped));
+    let coroutine = TestCoroutine::new(move |_yielder, ()| -> FiberOutcome {
+        let _captured = captured;
+        let _ = channel::take_resume();
+        Ok(atom(b"never_polled"))
+    });
+    let fiber = test_fiber(coroutine, "cancelled-before-bootstrap");
+    let (pid_tx, pid_rx) = std::sync::mpsc::channel();
+    let (request, reply) = dreamvm_sched::SpawnChildRequest::new_blocking(Box::new(move |sched| {
+        let pid = spawn_fiber(sched, fiber);
+        pid_tx.send(pid.clone()).expect("test receives fiber pid");
+        Ok(pid)
+    }));
+    sched
+        .spawn_child_sender()
+        .send(request)
+        .expect("scheduler holds spawn receiver");
+    drop(reply);
+
+    // The request is drained, but strict priority gives this slot to the
+    // existing high-priority process. The fiber has not executed its synthetic
+    // entry and its future therefore remains in the deposit registry.
+    assert!(matches!(sched.run_one(), RunResult::Yielded(pid) if pid == sibling));
+    let fiber_pid = pid_rx.recv().expect("factory reports fiber pid");
+    assert!(sched.process_table().is_alive(&fiber_pid));
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    // Sending the spawn result to a dropped receiver queued a reap. It runs at
+    // the next slot boundary, before the fiber can bootstrap, and must remove
+    // the deposited future as well as its process-table entry.
+    let _ = sched.run_one();
+    assert!(!sched.process_table().is_alive(&fiber_pid));
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "reaping an unbootstrapped fiber must drop its captured resources"
+    );
 }
 
 #[test]

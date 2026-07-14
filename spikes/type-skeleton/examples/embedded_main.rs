@@ -6,7 +6,7 @@ use dreamvm_native::*;
 
 fn main() -> Result<(), BootError> {
     // Full cluster citizen (or DreamConfig::new() for the Lua mode).
-    let dream = Dream::start(DreamConfig::node("gateway@10.0.0.7", "cookie").schedulers(4))?;
+    let dream = Dream::start_blocking(DreamConfig::node("gateway@10.0.0.7", "cookie").schedulers(4))?;
 
     let node = dream.node(); // the same Node handle as 04
 
@@ -26,7 +26,7 @@ fn main() -> Result<(), BootError> {
 
     // ... host app runs ...
 
-    dream.stop() // graceful: supervision-tree shutdown, dist disconnect
+    dream.stop_blocking() // graceful: supervision-tree shutdown, dist disconnect
 }
 
 // minimal protocol for the echo process

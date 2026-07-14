@@ -9,17 +9,19 @@ Most developers use this crate through `dreamvm-native`:
 ```rust,ignore
 use dreamvm_native::prelude::*;
 
-let spec = ProcessSpec::fiber("worker".parse()?, |fiber| {
-    loop {
-        match fiber.recv::<Command>() {
-            Delivery::Info(Command::Stop) => return Ok(()),
-            Delivery::Foreign(_) => continue,
-            _ => {}
+async fn start_worker(node: &Node) -> Result<ProcessHandle, SpawnProcessError> {
+    let spec = ProcessSpec::fiber("worker".parse().unwrap(), |fiber| {
+        loop {
+            match fiber.recv::<Command>() {
+                Delivery::Info(Command::Stop) => return Ok(()),
+                Delivery::Foreign(_) => continue,
+                _ => {}
+            }
         }
-    }
-});
+    });
 
-node.spawn_process(spec)?;
+    node.spawn_process(spec).await
+}
 ```
 
 The fiber tier is experimental. Its safety and process semantics are covered,

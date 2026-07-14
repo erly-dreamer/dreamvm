@@ -66,11 +66,11 @@ fn colliding_pids_never_cross_vm_process_handles() {
     let vm_b = runtime();
     let process_a = vm_a
         .node()
-        .spawn_typed_gen_server(atom("counter"), Counter(0))
+        .spawn_typed_gen_server_blocking(atom("counter"), Counter(0))
         .expect("spawn A counter");
     let process_b = vm_b
         .node()
-        .spawn_typed_gen_server(atom("counter"), Counter(0))
+        .spawn_typed_gen_server_blocking(atom("counter"), Counter(0))
         .expect("spawn B counter");
 
     assert_eq!(
@@ -112,7 +112,7 @@ fn colliding_pids_never_cross_vm_process_handles() {
     let vm_c = runtime();
     let process_c = vm_c
         .node()
-        .spawn_typed_gen_server(atom("counter"), Counter(0))
+        .spawn_typed_gen_server_blocking(atom("counter"), Counter(0))
         .expect("spawn recreated counter");
     assert_eq!(process_a.pid(), process_c.pid());
 

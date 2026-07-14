@@ -7,13 +7,13 @@
 //! use dreamvm_host_runtime::{Dream, DreamConfig};
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let dream = Dream::start(DreamConfig::new())?;
+//!     let dream = Dream::start_blocking(DreamConfig::new())?;
 //!     let _node = dream.node(); // the same `Node` handle the off-VM callers use
 //!
 //!     // ... the host app runs; Rust processes spawn via `node.spawn_*`,
 //!     //     native gen_servers supervise, typed calls route ...
 //!
-//!     let outcome = dream.stop();
+//!     let outcome = dream.stop_blocking();
 //!     println!("DREAM stopped: {outcome:?}");
 //!     Ok(())
 //! }
@@ -335,12 +335,12 @@ impl DreamConfig {
     /// ```no_run
     /// # use dreamvm_host_runtime::{Dream, DreamConfig};
     /// // OTP only: `lists`, `gen_server`, `compile`, `erl_eval` all resolve.
-    /// let dream = Dream::start(
+    /// let dream = Dream::start_blocking(
     ///     DreamConfig::new().library_dir("/usr/lib/erlang/lib"),
     /// ).unwrap();
     ///
     /// // OTP + Elixir.
-    /// let dream = Dream::start(
+    /// let dream = Dream::start_blocking(
     ///     DreamConfig::new().library_dirs([
     ///         "/usr/lib/erlang/lib",
     ///         "/usr/lib/elixir/lib",
@@ -543,12 +543,18 @@ impl Dream {
     /// - [`BootError::BootPanicked`] if runtime construction panics before the
     ///   scheduler starts.
     ///
-    /// # Blocking
+    /// # Cancellation
     ///
-    /// This method constructs the runtime and waits for scheduler and
-    /// application boot to finish. In async host code, use
-    /// [`tokio::task::spawn_blocking`] when boot may perform substantial work.
-    pub fn start(config: DreamConfig) -> Result<Self, BootError> {
+    /// Cancelling startup does not leak a VM. Construction finishes on the
+    /// runtime's blocking pool and the unobserved `Dream` is then dropped.
+    pub async fn start(config: DreamConfig) -> Result<Self, BootError> {
+        tokio::task::spawn_blocking(move || Self::start_blocking(config))
+            .await
+            .map_err(|_| BootError::BootPanicked)?
+    }
+
+    /// Blocking twin of [`Self::start`] for callers outside an async runtime.
+    pub fn start_blocking(config: DreamConfig) -> Result<Self, BootError> {
         check_panic_strategy(cfg!(panic = "abort"))?;
         let (runtime, child_commands) = Self::boot(&config)?;
 
@@ -669,13 +675,18 @@ impl Dream {
     /// host's `main`. In contrast, [`Drop`] performs immediate teardown without
     /// the kernel hooks or application-master drain.
     ///
-    /// # Blocking
+    /// # Cancellation
     ///
-    /// This method waits for the graceful drain and joins the scheduler thread.
-    /// In async host code, move it to `tokio::task::spawn_blocking`, especially
-    /// when this VM borrowed that Tokio runtime through
-    /// [`DreamConfig::tokio_handle`].
-    pub fn stop(mut self) -> ShutdownOutcome {
+    /// Once polled, shutdown continues to own and stop the VM even if the
+    /// awaiting task is cancelled.
+    pub async fn stop(self) -> ShutdownOutcome {
+        tokio::task::spawn_blocking(move || self.stop_blocking())
+            .await
+            .unwrap_or(ShutdownOutcome::SchedulerStopped)
+    }
+
+    /// Blocking twin of [`Self::stop`] for callers outside an async runtime.
+    pub fn stop_blocking(mut self) -> ShutdownOutcome {
         self.runtime.shutdown_with_timeout(self.shutdown_timeout)
     }
 }

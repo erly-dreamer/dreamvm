@@ -174,7 +174,7 @@ fn test_rs(package_name: &str) -> String {
          fn calculator_serves_a_typed_request() -> Result<(), Box<dyn std::error::Error>> {{\n\
              let vm = LiveVm::new();\n\
              let name = Atom::from_utf8(b\"calculator\").expect(\"calculator is a valid atom\");\n\
-             let calculator = vm.node().spawn_typed_gen_server(name, Calculator)?;\n\
+             let calculator = vm.node().spawn_typed_gen_server_blocking(name, Calculator)?;\n\
          \n\
              let reply = calculator.call_blocking(CalculatorCall::Add(20, 22))?;\n\
              assert_eq!(reply, CalculatorReply::Sum(42));\n\

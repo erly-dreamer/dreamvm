@@ -173,7 +173,7 @@ fn atom(name: &str) -> Atom {
 }
 
 fn start_service(runtime: &Runtime, home: Home) -> (Dream, ProcessHandle) {
-    let dream = Dream::start(
+    let dream = Dream::start_blocking(
         DreamConfig::new()
             .tokio_handle(runtime.handle().clone())
             .thread_ceiling(1),
@@ -184,10 +184,10 @@ fn start_service(runtime: &Runtime, home: Home) -> (Dream, ProcessHandle) {
 
     let handle = match home {
         Home::TypedGenServer => node
-            .spawn_typed_gen_server(name, EchoService)
+            .spawn_typed_gen_server_blocking(name, EchoService)
             .expect("typed gen_server starts"),
         Home::AsyncTask => node
-            .spawn_process(ProcessSpec::async_task(name, move |mut ctx| async move {
+            .spawn_process_blocking(ProcessSpec::async_task(name, move |mut ctx| async move {
                 loop {
                     match ctx.recv::<BoundaryCall>().await {
                         Some(Delivery::Call { msg, from }) => {
@@ -200,7 +200,7 @@ fn start_service(runtime: &Runtime, home: Home) -> (Dream, ProcessHandle) {
             }))
             .expect("async process starts"),
         Home::Thread => node
-            .spawn_process(ProcessSpec::thread(name, move |mut ctx| {
+            .spawn_process_blocking(ProcessSpec::thread(name, move |mut ctx| {
                 loop {
                     match ctx.recv::<BoundaryCall>() {
                         Some(Delivery::Call { msg, from }) => {
@@ -213,7 +213,7 @@ fn start_service(runtime: &Runtime, home: Home) -> (Dream, ProcessHandle) {
             }))
             .expect("thread process starts"),
         Home::Fiber => node
-            .spawn_process(
+            .spawn_process_blocking(
                 ProcessSpec::fiber(name, move |fiber| {
                     loop {
                         if let Delivery::Call { msg, from } = fiber.recv::<BoundaryCall>() {
@@ -308,7 +308,7 @@ fn bench_round_trips(c: &mut Criterion, runtime: &Runtime) {
             });
         }
 
-        assert_eq!(dream.stop(), ShutdownOutcome::Drained);
+        assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
     }
     group.finish();
 }

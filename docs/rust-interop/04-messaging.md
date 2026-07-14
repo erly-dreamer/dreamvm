@@ -54,9 +54,9 @@ fn atom(name: &str) -> Atom {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start(DreamConfig::new())?;
+    let dream = Dream::start_blocking(DreamConfig::new())?;
     let node = dream.node();
-    let adder = node.spawn_process(ProcessSpec::async_task(
+    let adder = node.spawn_process_blocking(ProcessSpec::async_task(
         atom("adder"),
         move |mut ctx| async move {
             while let Some(delivery) = ctx.recv::<Add>().await {
@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let answer = adder.call_blocking(Add { left: 20, right: 22 })?;
     assert_eq!(answer, 42);
 
-    dream.stop();
+    dream.stop_blocking();
     Ok(())
 }
 ```

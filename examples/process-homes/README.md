@@ -55,14 +55,14 @@ let child = Child::process(atom("blocking_worker"), move || {
 })
 .restart(RestartType::Transient);
 
-let supervisor = node.spawn_supervisor(
+let supervisor = node.spawn_supervisor_blocking(
     SupervisorSpec::new().child(child),
 )?;
 ```
 
 `Child::process` takes a factory because a `ProcessSpec` owns an `FnOnce` body.
 The factory returns a fresh spec for the initial start and every restart.
-`spawn_supervisor` returns a VM-scoped `ProcessHandle`; applications never need
+`spawn_supervisor_blocking` returns a VM-scoped `ProcessHandle`; applications never need
 the scheduler or the Tokio handle that drives the supervisor internally.
 
 Tokio remains the engine beneath `ProcessSpec::async_task`; DREAM does not
