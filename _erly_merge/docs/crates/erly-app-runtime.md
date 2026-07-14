@@ -300,27 +300,30 @@ path cannot fail.
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+Tracked in `docs/process/backlog.md` under "BIF codec mutation
+gap." The `Status: ready` claim is in tension with these gaps.
+
+- **Mutation BIFs.** `application:load/1,2`, `unload/1`,
+  `start/1,2`, `stop/1`, `ensure_all_started/1,2,3`,
+  `ensure_started/1,2`, `takeover/2`, `permit/2`,
+  `set_env/1,2,3,4`, `unset_env/2,3`. Same module, same RPC codec
+  shape as the shipped query BIFs. The `erly-supervisor` codec
+  ships `start_child` / `terminate_child` / `delete_child`; the
+  `erly-sys` codec ships `suspend` / `resume`. A tool builder
+  using `erly-app-runtime-blocking` to query applications on a
+  remote peer would expect to `start` / `stop` them via the same
+  client. The former routing to `erly-app-control` was wrong for
+  the remote-RPC case: `erly-app-control` is a planned Layer 8
+  local host, not a remote-RPC codec. No engineering blocker.
+
 ### Out of domain
 
 - **Live drive loop.** `AppRuntimeClient`, `connect`, `peer`,
   `close`, and the four live-only error variants live in
   `erly-app-runtime-blocking`. ADR 0017 split that surface out so
   the sans-io property is preserved by construction.
-- **Mutating application lifecycle.** `application:load/1,2`,
-  `unload/1`, `start/1,2`, `stop/1`, `ensure_all_started/1,2,3`,
-  `ensure_started/1,2`, `takeover/2`, `permit/2`,
-  `set_env/1,2,3,4`, `unset_env/2,3` are not implemented. These
-  are in-domain: same module, same RPC codec shape (encode args,
-  send RPC, parse reply), and the `erly-supervisor` precedent
-  ships `start_child` / `terminate_child` / `delete_child` in its
-  codec. A tool builder using `erly-app-runtime-blocking` to
-  query applications on a remote peer would expect to also
-  `start` / `stop` them via the same client. The former scope-doc
-  language routed these to `erly-app-control`, but that crate is
-  a Layer 8 local-host (application controller on a
-  `NodeSubstrate`), not a remote-RPC codec; it does not cover
-  this use case. **No engineering blocker; implementation gap.
-  The `Status: ready` claim is in tension with this gap.**
 - **`get_supervisor/1`.** The supervisor-root pid lookup
   belongs next to `erly-cluster::app::supervision_tree` -- it
   walks into supervision-tree introspection, which is owned

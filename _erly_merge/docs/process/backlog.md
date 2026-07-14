@@ -26,6 +26,41 @@ removed entirely; git log carries the history.
 
 ## Cross-cutting work
 
+- **BIF codec mutation gap.** Seven codec crates defer in-domain
+  mutation BIFs to hypothetical `-control` sibling crates that do
+  not exist, are not in the roadmap, and have no scope docs. The
+  `erly-supervisor` codec ships `start_child` / `terminate_child`
+  / `delete_child` / `restart_child`; `erly-sys` ships `suspend`
+  / `resume` / `change_code` / `replace` / `terminate`;
+  `erly-system-info` ships `system_flag`; `erly-code` explicitly
+  decided mutation belongs in the codec. These four are the
+  precedent. The seven that got it wrong:
+
+  | Crate | Missing BIFs | Ghost routing target |
+  |---|---|---|
+  | erly-app-runtime | load, start, stop, ensure_all_started, ensure_started, takeover, permit, set_env, unset_env | erly-app-control (exists as a planned Wave 8 *local host*, not a remote-RPC codec; does not cover this use case) |
+  | erly-global | register_name, unregister_name, re_register_name, register_name_external, unregister_name_external | erly-global-control (does not exist) |
+  | erly-global | set_lock, del_lock | claimed "out of domain" (wrong; same codec shape) |
+  | erly-pg | join, leave | erly-pg-control (does not exist) |
+  | erly-persistent-term | put, erase | erly-persistent-term-control (does not exist) |
+  | erly-process-info | process_flag | erly-process-control (does not exist) |
+  | erly-net-kernel | start, stop, connect_node, disconnect, setopts, set_net_ticktime, allow | erly-net-kernel-control (does not exist) |
+
+  Each missing BIF has the same codec shape as the shipped query
+  BIFs: encode args, send RPC, parse typed reply. No engineering
+  blocker on any of them. The crates claim `Status: ready` despite
+  missing in-domain functionality. The scope docs now flag the
+  tension; this entry tracks the implementation work.
+
+  Legitimate out-of-domain items (different I/O model, not
+  affected): `global:send/2` (fire-and-forget), `global:trans`
+  (fun serialisation blocker), `pg:monitor` (async stream),
+  `net_kernel:monitor_nodes` (async stream).
+
+  `persistent_term:put_new/2` is OTP-28.4+ only and has a
+  legitimate OTP-version blocker (same shape as the
+  `supervisor:which_child/2` deferral).
+
 - **erly-sys oracle.** 11 of 12 BIF codecs that owe an ADR-0008 oracle
   have committed oracles; erly-sys is the remainder. Engineering
   reason: setup-then-read fixture orchestration for write/mutating sys

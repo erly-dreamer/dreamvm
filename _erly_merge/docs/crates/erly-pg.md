@@ -198,24 +198,28 @@ so the encode path cannot fail.
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+Tracked in `docs/process/backlog.md` under "BIF codec mutation
+gap." The `Status: ready` claim is in tension with the join/leave
+gap.
+
+- **Group membership.** `join/2,3`, `leave/2,3`. Same module,
+  same RPC codec shape as the shipped query BIFs. The
+  `erly-supervisor` precedent ships mutation BIFs in its codec.
+  A tool builder using `erly-pg-blocking` to query groups on a
+  remote peer would expect to join and leave groups via the
+  same client. `start/1` and `start_link/0,1` are server
+  lifecycle boot operations (on a standard OTP node `pg` is
+  started by kernel); calling them via RPC is unusual but not
+  unreasonable. No engineering blocker.
+
 ### Out of domain
 
 - **Blocking drive loop.** `PgClient`, `connect`, `peer`, `close`, and
   the four blocking-only error variants live in `erly-pg-blocking`.
   ADR 0017 split that surface out so the sans-io property is
   preserved by construction.
-- **Mutating `pg` operations.** `join/2,3`, `leave/2,3` are
-  not implemented. These are in-domain: same module, same RPC
-  codec shape as the query BIFs, and the `erly-supervisor`
-  precedent ships mutation BIFs in its codec. A tool builder
-  using `erly-pg-blocking` to query group membership on a
-  remote peer would expect to join and leave groups via the
-  same client. `start/1` and `start_link/0,1` are server
-  lifecycle boot operations; on a standard OTP node `pg` is
-  started by kernel, so calling these via RPC is unusual but
-  not unreasonable. **No engineering blocker on any of these;
-  implementation gap. The `Status: ready` claim is in tension
-  with the join/leave gap.**
 - **Subscriptions (`monitor_scope`, `monitor`, `demonitor`).**
   These return a `reference()` and start sending
   `{Ref, join|leave, Group, Pids}` messages to the calling

@@ -148,27 +148,27 @@ deletes. Dropped before ship.
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+Tracked in `docs/process/backlog.md` under "BIF codec mutation
+gap." The `Status: ready` claim is in tension with these gaps.
+
+- **Name registration.** `register_name/2,3`,
+  `unregister_name/1`, `re_register_name/2,3`,
+  `register_name_external/2,3`, `unregister_name_external/1`.
+  Same module, same RPC codec shape as the shipped query BIFs.
+  The `erly-supervisor` precedent ships mutation BIFs in its
+  codec. No engineering blocker.
+- **Locking.** `set_lock/1,2,3`, `del_lock/1,2`. Same codec
+  shape (encode args, send RPC, parse boolean reply). No
+  engineering blocker.
+
 ### Out of domain
 
 - **Blocking drive loop.** `GlobalClient`, `connect`, `peer`, `close`,
   and the four blocking-only error variants live in
   `erly-global-blocking`. ADR 0017 split that surface out so the
   sans-io property is preserved by construction.
-- **Mutating `global` operations.** `register_name/2,3`,
-  `unregister_name/1`, `re_register_name/2,3`,
-  `register_name_external/2,3`, `unregister_name_external/1`
-  are not implemented. These are in-domain: same module, same
-  RPC codec shape as the query BIFs, and the `erly-supervisor`
-  precedent ships `start_child` / `terminate_child` /
-  `delete_child` in its codec. A tool builder using
-  `erly-global-blocking` to look up names on a remote peer
-  would expect to also register and unregister names via the
-  same client. **No engineering blocker; implementation gap.
-  The `Status: ready` claim is in tension with this gap.**
-- **`set_lock/1,2,3`, `del_lock/1,2`.** Lock acquisition and
-  release. Same codec shape as the query BIFs (encode args, send
-  RPC, parse boolean reply). In-domain; not implemented. **Known
-  gap; the `Status: ready` claim is in tension with this gap.**
 - **`trans/2,3,4`.** Transaction primitive that takes a `fun()`
   argument. *Engineering reason:* serialising a Rust closure as
   an Erlang fun across the dist channel is not supported (same
