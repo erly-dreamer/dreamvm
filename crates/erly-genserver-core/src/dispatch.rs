@@ -1,23 +1,22 @@
 //! The gen_server dispatch surface and reply application.
 //!
-//! The crate is generic over [`NodeSubstrate`](erly_node_substrate::NodeSubstrate)
-//! (ADR 0034). Three pieces compose the substrate-neutral surface a foreign
-//! driver (DREAM) reuses unchanged:
+//! The crate is generic over [`NodeSubstrate`](erly_node_substrate::NodeSubstrate).
+//! Three pieces compose the substrate-neutral surface a custom drive loop
+//! reuses unchanged:
 //!
-//! - [`spawn_genserver`] -- run an init+spawn sequence inspired by OTP's
+//! - [`spawn_genserver`] - run an init+spawn sequence inspired by OTP's
 //!   `gen_server:init_it/6` (spawn the named pid, `G::init`, tear down via
 //!   [`NodeSubstrate::terminate_local`] on init failure) over the substrate.
-//!   See the function doc for the two simplifications relative to OTP.
-//! - [`dispatch_event`] -- map one [`SubstrateEvent`] through the
+//!   See the function doc for the simplifications relative to OTP.
+//! - [`dispatch_event`] - map one [`SubstrateEvent`] through the
 //!   [`GenServer`] callbacks into an [`Outcome`].
-//! - [`apply_outcome`] -- perform the reply I/O an [`Outcome`] carries and
+//! - [`apply_outcome`] - perform the reply I/O an [`Outcome`] carries and
 //!   report whether the loop continues.
 //!
 //! The dispatch is factored into [`classify`] (the routing decision) and the
-//! `outcome_from_*` mappers (the reply-to-outcome translation). This lets the
-//! tokio sibling's async dispatch loop reuse the same classify + mappers,
-//! killing reply-mapping drift between sync and async siblings: a bug fix or
-//! new reply variant changes one place.
+//! `outcome_from_*` mappers (the reply-to-outcome translation). Factoring the
+//! shared routing out keeps the sync and async siblings on the same path: a
+//! bug fix or new reply variant changes one place.
 
 use erly_etf::Term;
 use erly_node_substrate::{
@@ -287,7 +286,7 @@ pub fn outcome_from_sys_reply<St>(
 ///
 /// The substrate-neutral heart of the gen_server model: it performs **no** I/O
 /// and touches no substrate. It returns an [`Outcome`] the driver applies via
-/// [`apply_outcome`]. A foreign driver calls this exactly as
+/// [`apply_outcome`]. A custom drive loop calls this exactly as
 /// a concrete drive loop does.
 pub fn dispatch_event<G: GenServer>(event: SubstrateEvent, state: G::State) -> Outcome<G::State> {
     match classify(event) {
@@ -313,7 +312,7 @@ pub fn dispatch_event<G: GenServer>(event: SubstrateEvent, state: G::State) -> O
 ///
 /// The continue analogue of [`ApplyResult`]: a continue performs no reply I/O
 /// (it never answers a caller), so unlike [`apply_outcome`] there is nothing to
-/// send -- this is a pure classification of the [`ContinueReply`] the callback
+/// send; this is a pure classification of the [`ContinueReply`] the callback
 /// returned. A drive loop dispatches continues in a sub-loop, re-entering on
 /// [`Chain`](Self::Chain) until the state settles, and only then returns to the
 /// mailbox wait.
@@ -386,8 +385,8 @@ pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueA
 ///    `trap_exit` flag is taken from [`GenServer::trap_exit`] (default `false`,
 ///    matching OTP's ordinary process default).
 /// 2. Call `G::init(init_args)` on the caller's thread. On failure, tear the
-///    process down via [`NodeSubstrate::terminate_local`] -- which unregisters
-///    the name AND frees the mailbox slot, exactly as OTP's `init_it/6` does --
+///    process down via [`NodeSubstrate::terminate_local`], which unregisters
+///    the name AND frees the mailbox slot (exactly as OTP's `init_it/6` does),
 ///    and return [`GenServerError::InitFailed`]. A bare `unregister` would leak
 ///    one process slot per failed init under a supervisor restart loop.
 ///    **Simplification:** `init` runs on the caller's thread before step 3's
@@ -402,8 +401,7 @@ pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueA
 /// **`init` return shape:** `Result<State, Term>` collapses OTP's five init
 /// shapes into two: `Ok(State)` (= `{ok, State}`, no init-time action) and
 /// `Err(reason)` (= `{stop, Reason}` semantics; the distinction from OTP's
-/// `{error, Reason}` is not currently surfaced; see the scope doc's Deferred
-/// section for init-shape completeness).
+/// `{error, Reason}` is not surfaced).
 ///
 /// # Threading model
 ///
@@ -419,7 +417,7 @@ pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueA
 /// # Returns
 ///
 /// The allocated `Pid` on success (`thread_fn` consumes the mailbox), or
-/// [`GenServerError`] -- `Substrate(E)` if pid allocation / name registration
+/// [`GenServerError`]: `Substrate(E)` if pid allocation / name registration
 /// fails, or `InitFailed { reason }` if `G::init` returns `Err`.
 pub fn spawn_genserver<G: GenServer, S: NodeSubstrate>(
     substrate: &mut S,
@@ -519,7 +517,7 @@ pub enum Outcome<S> {
     /// Stop the server without sending a reply to the `'$gen_call'` caller.
     ///
     /// The caller hangs waiting for a reply until its timeout fires.
-    /// OTP reference: `gen_server.erl:2561-2562` -- `{ok, {stop, Reason, NState}}`
+    /// OTP reference: `gen_server.erl:2561-2562`. `{ok, {stop, Reason, NState}}`
     /// terminates without sending a reply to the caller.
     StopNoReply {
         /// The exit reason.
@@ -577,8 +575,8 @@ pub enum ApplyResult<S> {
     ///
     /// The drive loop threads this into
     /// [`TimeoutTimer::arm`](crate::TimeoutTimer::arm). A plain
-    /// [`Continue`](Self::Continue) leaves the timer untouched -- correct both
-    /// after a real message (whose delivery already cancelled any pending
+    /// [`Continue`](Self::Continue) leaves the timer untouched, which is correct
+    /// both after a real message (whose delivery already cancelled any pending
     /// timeout via [`TimeoutTimer::intercept`](crate::TimeoutTimer::intercept))
     /// and after a `sys` message (which OTP lets a pending timeout survive).
     ContinueTimeout {
@@ -624,7 +622,7 @@ pub enum ApplyResult<S> {
 
 /// Perform the reply I/O an [`Outcome`] carries and report loop continuation.
 ///
-/// The substrate-neutral reply-application step a foreign driver reuses: on
+/// The substrate-neutral reply-application step a custom drive loop reuses: on
 /// the reply-bearing variants it calls [`NodeSubstrate::reply_gen_call`];
 /// otherwise it is a pure state passthrough. Returns [`ApplyResult`] so the
 /// driver knows whether to continue or run `terminate` and stop.

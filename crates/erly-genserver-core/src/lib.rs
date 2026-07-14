@@ -1,40 +1,130 @@
-//! Runtime-neutral gen_server core for Rust-side BEAM processes.
+//! Implement OTP's `gen_server` behaviour on the Rust side, over any
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate).
 //!
-//! `erly-genserver-core` is the substrate-generic, sans-io heart of the
-//! `erly-genserver` family. A bring-your-own-runtime consumer (DREAM) links
-//! directly here; `erly-genserver-blocking` and `erly-genserver-tokio` are
-//! thin bridges that wire this crate onto the two shipped node runtimes.
+//! Implement the [`GenServer`] callback trait, then drive it over a
+//! substrate with [`spawn_genserver`], [`dispatch_event`], and
+//! [`apply_outcome`]. The crate is substrate-generic: it owns the callback
+//! shapes, the event routing, and the reply application, with no runtime
+//! dependency. The `erly-genserver-blocking` and `erly-genserver-tokio`
+//! sibling crates supply ready-made drive loops over the shipped node
+//! runtimes; a bring-your-own-runtime consumer links here directly.
 //!
-//! The crate holds everything that is genuinely runtime-neutral:
+//! ## Quick start
 //!
-//! - The [`GenServer`] callback trait and reply enums
-//!   ([`CallReply`], [`CastReply`], [`InfoReply`], [`SysReply`],
-//!   [`ContinueReply`]).
-//! - [`dispatch_continue`] -- the OTP `handle_continue/2` step (the
-//!   init-returns-fast contract): dispatch a `{continue, Continue}` through
-//!   [`GenServer::handle_continue`] before the next mailbox message. Pure.
-//! - [`Outcome`] and [`ApplyResult`] -- the dispatch product and apply result.
-//! - [`GenServerError`] -- generic over the substrate error `E`.
-//! - [`classify`] -- the routing decision (which callback an event drives and
-//!   with what argument), plus the `outcome_from_*` mappers. Pure; no I/O.
-//! - [`dispatch_event`] -- the ready-made sync dispatch surface over
-//!   [`classify`] + the mappers.
-//! - [`spawn_genserver`] -- an init+spawn sequence inspired by OTP's
-//!   `gen_server:init_it/6` over any
-//!   [`NodeSubstrate`](erly_node_substrate::NodeSubstrate); see the function
-//!   doc for simplifications relative to OTP.
-//! - [`apply_outcome`] -- performs reply I/O via the substrate seam and
-//!   reports loop continuation. Generic over `St` (not a callback trait) so
-//!   both runtimes call it.
-//! - [`Timeout`] + [`TimeoutTimer`] -- the receive-timeout leg (OTP's
-//!   `{noreply, State, Timeout}` / `{reply, Reply, State, Timeout}` / `{ok,
-//!   State, Timeout}`), expressed over the substrate `start_timer` /
-//!   `cancel_timer` ops. A drive loop threads each inbound event through
-//!   [`TimeoutTimer::intercept`] and arms what the applied outcome requested.
+//! The model is generic over [`erly_node_substrate::NodeSubstrate`]. You
+//! construct the process against your concrete substrate and drive it from
+//! your event loop.
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends only on
-//! `erly-node-substrate` (6), `erly-symbols` (1), `erly-etf` (2). See
-//! `docs/crates/erly-genserver-core.md` for full scope.
+//! ```ignore
+//! use erly_etf::Term;
+//! use erly_genserver_core::{
+//!     dispatch_event, apply_outcome, spawn_genserver, GenServer, CallReply,
+//!     CastReply, InfoReply, TimeoutTimer,
+//! };
+//! use erly_symbols::Atom;
+//!
+//! // 1. Implement the callback trait.
+//! struct Counter { count: u64 }
+//! impl GenServer for Counter {
+//!     type State = u64;
+//!     fn init(_args: Term) -> Result<u64, Term> { Ok(0) }
+//!     fn handle_call(state: u64, env: erly_node_substrate::GenCallEnvelope)
+//!         -> CallReply<u64> {
+//!         CallReply::Reply { reply_term: Term::Integer(state as i32), state }
+//!     }
+//!     fn handle_cast(state: u64, msg: Term) -> CastReply<u64> {
+//!         CastReply::Continue { state: state + 1 }
+//!     }
+//!     fn handle_info(state: u64, msg: Term) -> InfoReply<u64> {
+//!         InfoReply::Continue { state }
+//!     }
+//! }
+//!
+//! // 2. Spawn it under a name, then drive the loop yourself.
+//! let mut timer = TimeoutTimer::new();
+//! spawn_genserver::<Counter, _>(
+//!     &mut substrate, Atom::known("counter"), Term::Nil,
+//!     |mailbox, state, pid, init_timeout| {
+//!         // your drive loop: recv event, dispatch_event, apply_outcome
+//!     },
+//! )?;
+//! ```
+//!
+//! Use this core crate directly only with a custom substrate. For the
+//! shipped runtimes, prefer `erly-genserver-blocking` or
+//! `erly-genserver-tokio`, which own the wait loop for you.
+//!
+//! ## Background
+//!
+//! OTP's `gen_server` is the canonical server behaviour: a process that
+//! holds state, answers synchronous `call` requests, accepts asynchronous
+//! `cast` messages, and reacts to arbitrary `info` messages. The behaviour
+//! is defined by a set of callbacks (`init`, `handle_call`, `handle_cast`,
+//! `handle_info`, `handle_continue`, `terminate`) whose return shapes tell
+//! the drive loop whether to reply, continue, arm a timeout, hibernate, or
+//! stop.
+//!
+//! If you are coming from Rust and have not worked with the BEAM: a
+//! `gen_server` is roughly an actor with a typed message protocol. The
+//! `call`/`cast` distinction maps to request/response versus fire-and-forget.
+//! The state lives in the process, not shared; each event is handled in turn
+//! against the current state. This crate gives you that model in Rust,
+//! driven over a substrate that supplies the mailbox, pid allocation, and
+//! timer ops.
+//!
+//! **Substrate-generic** means the callback shapes, event routing, and
+//! reply application depend on no specific runtime. The
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) trait supplies the
+//! primitives the model needs (spawn a named pid, deliver to a mailbox,
+//! reply to a `gen_call`, arm and cancel timers). The blocking and tokio
+//! crates provide concrete substrates; a bring-your-own-runtime consumer
+//! implements the trait and gets the full model with no porting of the
+//! dispatch logic.
+//!
+//! ## Main entry points
+//!
+//! - [`GenServer`] - the callback trait. Implement `init`, `handle_call`,
+//!   `handle_cast`, `handle_info`; override `handle_sys`, `handle_continue`,
+//!   `trap_exit`, and `terminate` as needed.
+//! - [`CallReply`] / [`CastReply`] / [`InfoReply`] / [`SysReply`] /
+//!   [`ContinueReply`] - the reply enums each callback returns, mirroring
+//!   OTP's `{reply, ...}` / `{noreply, ...}` / `{stop, ...}` shapes.
+//! - [`spawn_genserver`] - allocate a named pid, run `init`, and hand the
+//!   initialised state to a drive loop.
+//! - [`classify`] - route one substrate event to the callback it drives.
+//!   Pure; no I/O, no callback invocation.
+//! - [`dispatch_event`] - classify plus invoke the matching callback and map
+//!   its reply into an [`Outcome`].
+//! - [`apply_outcome`] - perform the reply I/O an [`Outcome`] carries and
+//!   report whether the loop continues.
+//! - [`Outcome`] / [`ApplyResult`] - the dispatch product and apply result.
+//! - [`dispatch_continue`] - the `handle_continue` step (runs before the
+//!   next mailbox message when a callback returned `{continue, ...}`).
+//! - [`Timeout`] / [`TimeoutTimer`] - the receive-timeout leg, threaded
+//!   through the substrate timer ops.
+//! - [`GenServerError`] - typed errors from [`spawn_genserver`], generic
+//!   over the substrate's error type.
+//!
+//! ## Related crates
+//!
+//! - `erly-genserver-blocking` - blocking drive loop over
+//!   `erly-node-blocking`.
+//! - `erly-genserver-tokio` - async drive loop over `erly-node-tokio`.
+//! - `erly-node-substrate` - the runtime abstraction this model is generic
+//!   over.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Substrate-generic and sans-io. No direct runtime dependency, no socket,
+//! no threads: the crate holds the callback shapes, the event routing, and
+//! the reply application, and your drive loop owns the wait.
+//!
+//! The receive-timeout surface ([`Timeout`] / [`TimeoutTimer`]) requires a
+//! substrate that honours
+//! [`NodeSubstrate::start_timer`](erly_node_substrate::NodeSubstrate::start_timer);
+//! the shipped erly node runtimes report timers as unsupported, so a
+//! callback that returns a timeout on them fails loud rather than silently
+//! dropping it.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

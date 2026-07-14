@@ -95,11 +95,11 @@ pub enum CallReply<S> {
     /// Stop the server without replying to the caller.
     ///
     /// The caller hangs waiting for a reply until its timeout fires. Use this
-    /// when the server must stop but the design intends no reply to be sent --
-    /// for example, when the call itself triggered an unrecoverable error and
+    /// when the server must stop but the design intends no reply to be sent,
+    /// for example when the call itself triggered an unrecoverable error and
     /// the caller is expected to handle the timeout.
     ///
-    /// OTP reference: `gen_server.erl:2561-2562` -- `{ok, {stop, Reason, NState}}`
+    /// OTP reference: `gen_server.erl:2561-2562`. `{ok, {stop, Reason, NState}}`
     /// terminates without sending a reply.
     StopNoReply {
         /// The exit reason, delivered to [`GenServer::terminate`].
@@ -155,7 +155,7 @@ pub enum InfoReply<S> {
     ///
     /// OTP's `{noreply, State, Timeout}` returned from `handle_info`: continue
     /// with `state` and deliver the atom `timeout` to `handle_info` after
-    /// `after_ms` ms if no other message arrives first -- a self-rearming
+    /// `after_ms` ms if no other message arrives first, a self-rearming
     /// timeout loop. `infinity` is the plain [`Continue`](Self::Continue)
     /// variant. See [`Timeout`].
     ContinueTimeout {
@@ -213,8 +213,8 @@ pub enum SysReply<S> {
 /// The reply returned by [`GenServer::handle_continue`].
 ///
 /// OTP's `handle_continue/2` (added in OTP 21, `gen_server.erl:1160-1179`) is
-/// invoked *immediately after* a callback returns `{..., {continue, Continue}}`
-/// -- before the process handles its next mailbox message. Its return shapes are
+/// invoked *immediately after* a callback returns `{..., {continue, Continue}}`,
+/// before the process handles its next mailbox message. Its return shapes are
 /// the `noreply` family of `handle_cast` / `handle_info` **plus** the ability to
 /// chain a further `{continue, Continue}` (a continue may itself continue,
 /// `gen_server.erl:1173`). There is no `reply` shape: a continue never answers a
@@ -262,11 +262,11 @@ pub enum ContinueReply<S> {
     },
 }
 
-/// Callback trait for a blocking gen_server-style process.
+/// Callback trait for a `gen_server`-style process with synchronous callbacks.
 ///
-/// Implement this trait and call [`spawn_genserver`](crate::spawn_genserver) to host the process.
-/// The drive loop runs on a thread you supply and calls these callbacks for
-/// each inbound event.
+/// Implement this trait and drive it via
+/// [`spawn_genserver`](crate::spawn_genserver) to host the process. Your
+/// drive loop calls these callbacks for each inbound event.
 ///
 /// # Sys message handling
 ///
@@ -299,14 +299,14 @@ pub trait GenServer: Send + 'static {
     /// The receive-timeout to arm immediately after a successful [`init`](Self::init),
     /// OTP's `init` return `{ok, State, Timeout}` (gen_server.erl:2240-2247).
     ///
-    /// Default: [`Timeout::Infinity`] -- the `{ok, State}` shape, no init-time
+    /// Default: [`Timeout::Infinity`], the `{ok, State}` shape with no init-time
     /// timer. Override to arm a timeout from `init`; the initialised `state` is
-    /// passed so the deadline can derive from it (the common case -- a poll
+    /// passed so the deadline can derive from it (the common case: a poll
     /// interval or deadline the server just computed lives in its state).
     ///
     /// This is split from [`init`](Self::init) rather than folded into its
     /// return so the overwhelmingly common no-timeout `init` stays
-    /// `Result<State, Term>` -- the same "keep the common path clean, opt into
+    /// `Result<State, Term>`, the same "keep the common path clean, opt into
     /// the timeout surface" shape as the `…Timeout` reply variants. A timeout
     /// that depends on a value computed in `init` but neither stored in `state`
     /// nor derivable from `args` is the one shape this cannot express; no
@@ -319,18 +319,18 @@ pub trait GenServer: Send + 'static {
     }
 
     /// The continue instruction to dispatch immediately after a successful
-    /// [`init`](Self::init) -- OTP's `init` return `{ok, State, {continue,
+    /// [`init`](Self::init), OTP's `init` return `{ok, State, {continue,
     /// Continue}}` (`gen_server.erl:2247`).
     ///
     /// This is the **init-returns-fast** contract: `init` computes only what is
     /// needed to establish identity + register the name, returns quickly, and
     /// any heavy start-up work (opening connections, loading tables) runs in
     /// [`handle_continue`](Self::handle_continue) *after* the pid is live and
-    /// callable -- so a supervisor's synchronous start is not blocked on the
+    /// callable, so a supervisor's synchronous start is not blocked on the
     /// heavy work, and the process can already answer `sys:get_state` while it
     /// warms up.
     ///
-    /// Default: `None` -- the `{ok, State}` shape, no init-time continue. Split
+    /// Default: `None`, the `{ok, State}` shape with no init-time continue. Split
     /// from [`init`](Self::init) rather than folded into its return for the same
     /// reason as [`init_timeout`](Self::init_timeout): the common no-continue
     /// `init` stays `Result<State, Term>`. If a continue *and* a timeout are
@@ -352,7 +352,7 @@ pub trait GenServer: Send + 'static {
     /// `handle_continue` chained a [`ContinueReply::Continue`]. It runs before
     /// the process handles its next mailbox message, so a `gen_server:call` that
     /// arrives during start-up waits in the mailbox until the continue chain
-    /// settles -- exactly OTP's ordering.
+    /// settles, matching OTP's ordering.
     ///
     /// The argument order follows this crate's state-first callback convention
     /// (`handle_call` / `handle_cast` / `handle_info` all take `state` first),
@@ -360,7 +360,7 @@ pub trait GenServer: Send + 'static {
     ///
     /// Default: **stop loud**. OTP crashes a process that returns a continue but
     /// does not export `handle_continue/2` (an `undef`); this default is the
-    /// typed analogue -- a server that returns a continue shape MUST override
+    /// typed analogue: a server that returns a continue shape MUST override
     /// this, and until it does the server stops with an explicit
     /// `{bad_continue, Msg}` reason rather than silently dropping the deferred
     /// work.

@@ -4,26 +4,24 @@
 //! `noreply` / `reply` (or from `init`): `{noreply, State, Timeout}`,
 //! `{reply, Reply, State, Timeout}`, `{ok, State, Timeout}`. The atom `timeout`
 //! is delivered to [`handle_info`](crate::GenServer::handle_info) **iff** no
-//! other message arrives first -- OTP implements this as `receive ... after
+//! other message arrives first; OTP implements this as `receive ... after
 //! Time -> ... timeout` (gen_server.erl:2328-2334), so any arriving message
 //! makes the `receive` return and the `after` never fires.
 //!
-//! A sans-io substrate has no `receive ... after`, so the core emulates the leg
-//! with the two [`NodeSubstrate`] timer ops: arm a **wrapped** self-timer on
+//! A substrate has no `receive ... after`, so the core emulates the leg with
+//! the two [`NodeSubstrate`] timer ops: arm a **wrapped** self-timer on
 //! return, cancel it on the next delivered message, and drop a stale timer fire
-//! by ref -- exactly the recipe the timer-contract follow-on names
-//! (`docs/crates/erly-node-substrate.md`). This mirrors OTP's *other* timeout
-//! path, the `erlang:start_timer`-backed named-timeout, whose `decode_msg`
-//! recognises `{timeout, TRef, Tag}` and drops a stale `{timeout, _Stale, Tag}`
-//! (gen_server.erl:2373-2388) -- the same real-timer-plus-real-message shape a
-//! foreign substrate is forced into.
+//! by ref. This mirrors OTP's *other* timeout path, the
+//! `erlang:start_timer`-backed named-timeout, whose `decode_msg` recognises
+//! `{timeout, TRef, Tag}` and drops a stale `{timeout, _Stale, Tag}`
+//! (gen_server.erl:2373-2388): the same real-timer-plus-real-message shape a
+//! custom substrate is forced into.
 //!
-//! The engine lives substrate-side: only a timer-hosting substrate (DREAM's
-//! per-scheduler wheel, or the conformance stub's deterministic wheel) honours
-//! [`NodeSubstrate::start_timer`]. The shipped erly node runtimes inherit the
-//! trait's [`TimerError::Unsupported`] default, so a Rust gen_server that
-//! returns a timeout on them fails loud at [`TimeoutTimer::arm`] rather than
-//! silently dropping the requested timeout.
+//! The engine lives substrate-side: only a substrate that honours
+//! [`NodeSubstrate::start_timer`] can support receive-timeouts. The shipped
+//! erly node runtimes inherit the trait's [`TimerError::Unsupported`] default,
+//! so a Rust gen_server that returns a timeout on them fails loud at
+//! [`TimeoutTimer::arm`] rather than silently dropping the requested timeout.
 
 use erly_etf::Term;
 use erly_node_substrate::{NodeSubstrate, SubstrateEvent, TimerError};
@@ -35,7 +33,7 @@ use erly_symbols::{Atom, Pid, Ref};
 /// Mirrors OTP's `?is_rel_timeout` domain (gen_server.erl:248-250): `infinity`
 /// (no timer) or a non-negative integer millisecond deadline. The negative /
 /// non-integer "bad timeout" case OTP rejects with `{bad_return_value, _}` is
-/// unrepresentable here -- `u64` admits no negative, and the value is typed, not
+/// unrepresentable here; `u64` admits no negative, and the value is typed, not
 /// a term.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Timeout {
@@ -98,7 +96,7 @@ pub enum TimerVerdict {
     /// Dispatch this event through the callbacks as usual.
     ///
     /// For a live receive-timeout fire this carries the synthesised
-    /// `SubstrateEvent::Message(timeout)` -- OTP delivers the bare atom
+    /// `SubstrateEvent::Message(timeout)`; OTP delivers the bare atom
     /// `timeout` to `handle_info`, indistinguishable from a real message, so the
     /// drive loop dispatches it exactly like one.
     ///
@@ -116,8 +114,8 @@ pub enum TimerVerdict {
 
 /// The single in-flight receive-timeout a drive loop carries across iterations.
 ///
-/// One timeout is pending at a time -- OTP's `gen_server` arms exactly one
-/// `after` per loop turn. A foreign driver (DREAM) owns one of these per hosted
+/// One timeout is pending at a time; OTP's `gen_server` arms exactly one
+/// `after` per loop turn. A drive loop owns one of these per hosted
 /// gen_server and threads every inbound event through [`intercept`](Self::intercept)
 /// before dispatch, then [`arm`](Self::arm)s whatever the applied outcome
 /// requested.
@@ -192,9 +190,9 @@ impl TimeoutTimer {
     /// Panics if the substrate has no timer engine
     /// ([`TimerError::Unsupported`]): a gen_server that returns a timeout on a
     /// timer-less substrate is a **misconfiguration**, and failing loud beats
-    /// silently dropping a requested timeout (the anti-pattern the timer
-    /// contract names). This is the crate's `panic!`-on-invariant posture -- the
-    /// drive loop has no error channel to a callback that has already returned.
+    /// silently dropping a requested timeout. The drive loop has no error
+    /// channel to a callback that has already returned, so the panic surfaces
+    /// the misconfiguration at the arm site rather than losing the timeout.
     /// Also panics on a substrate-side arm failure ([`TimerError::Substrate`]),
     /// surfacing it rather than losing the timeout; on the shipped erly runtimes
     /// this arm never runs (they report `Unsupported` first).
@@ -211,7 +209,7 @@ impl TimeoutTimer {
             Err(TimerError::Unsupported) => panic!(
                 "gen_server returned a receive-timeout on a substrate with no timer engine \
                  (NodeSubstrate::start_timer reported Unsupported); a receive-timeout requires \
-                 a timer-hosting substrate (DREAM's wheel), not the shipped erly node runtimes"
+                 a timer-hosting substrate, not the shipped erly node runtimes"
             ),
             Err(TimerError::Substrate(e)) => {
                 panic!("gen_server receive-timeout arm failed at the substrate: {e}")

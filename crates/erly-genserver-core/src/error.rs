@@ -5,10 +5,9 @@ use thiserror::Error;
 /// Errors returned by [`spawn_genserver`][crate::spawn_genserver].
 ///
 /// Generic over the substrate's error `E` (`NodeSubstrate::Error`): the
-/// blocking caller (`S = Node`) gets `GenServerError<NodeError>`; a foreign
+/// blocking caller (`S = Node`) gets `GenServerError<NodeError>`; a custom
 /// substrate gets `GenServerError<its own error>`. The typed substrate error is
-/// preserved as the source, not stringified (resilience: keep the typed source
-/// chain).
+/// preserved as the source, not stringified.
 #[derive(Debug, Error)]
 pub enum GenServerError<E> {
     /// The substrate rejected the pid allocation or name registration.
