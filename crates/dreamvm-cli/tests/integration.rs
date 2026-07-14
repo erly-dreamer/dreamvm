@@ -943,7 +943,7 @@ fn namespaced_dialyzer_help_covers_the_otp_29_option_model() {
 }
 
 #[test]
-fn beam_project_tools_are_documented_as_build_time_dependencies() {
+fn beam_project_tool_selection_and_runtime_boundary_are_documented() {
     let output = dreamvm_cli()
         .args(["build", "--help"])
         .output()
@@ -955,9 +955,9 @@ fn beam_project_tools_are_documented_as_build_time_dependencies() {
     assert!(help.contains("gleam export erlang-shipment"));
     assert!(help.contains("--scratch-dir <DIR>"));
     assert!(help.contains("DREAM_BUILD_SCRATCH_DIR"));
-    assert!(help_words.contains(
-        "Explicit Mix tools, rebar3, and Gleam must be installed while assembling the executable"
-    ));
+    assert!(help_words.contains("Omitted rebar3 and Gleam tools use the versions pinned by DREAM"));
+    assert!(help_words.contains("reuse it without the host installation"));
+    assert!(help_words.contains("An explicit `tool` remains a build-host override"));
     assert!(help_words.contains("resulting executable contains the produced OTP applications"));
     assert!(help_words.contains("not the producer tools"));
 
