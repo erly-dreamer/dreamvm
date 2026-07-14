@@ -1,15 +1,82 @@
-//! Synchronous TCP adapter for `erly-epmd`.
+//! Blocking TCP client for the Erlang Port Mapper Daemon (EPMD).
 //!
-//! Drives the sans-io EPMD state machine over `std::net::TcpStream` for each
-//! of the four EPMD transactions. Owns socket lifetime, DNS resolution,
-//! address-family selection, and per-transaction timeouts.
+//! Drives the sans-io [`erly_epmd`] codec over `std::net::TcpStream` for
+//! each of the four EPMD transactions: register a node, look up a peer's
+//! distribution port, list registered nodes, and shut the daemon down.
+//! Owns socket lifetime, DNS resolution, address-family selection, and
+//! per-transaction timeouts.
 //!
-//! No async, no third-party socket abstractions; `std::net` only.
+//! ## Quick start
 //!
-//! See `docs/crates/erly-epmd-blocking.md` for full scope and lifecycle
-//! contracts. Reference: `lib/kernel/src/erl_epmd.erl`.
+//! ```no_run
+//! use erly_epmd_blocking::{
+//!     names, port_please, register, ConnectOptions, PortResponse,
+//!     RegisterRequest,
+//! };
 //!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`.
+//! let opts = ConnectOptions::default();
+//!
+//! // Register this node with the local EPMD and keep it alive.
+//! let request = RegisterRequest::new("mynode", 12345);
+//! let registration = register(&request, &opts).unwrap();
+//! eprintln!("registered with creation {}", registration.creation());
+//!
+//! // Ask the daemon where a peer node is listening.
+//! match port_please("peer", "127.0.0.1", &opts).unwrap() {
+//!     PortResponse::Found(node) => eprintln!("peer dist port: {}", node.port),
+//!     PortResponse::NotFound { .. } => eprintln!("peer not registered"),
+//! }
+//!
+//! // List every node the daemon knows about.
+//! let nodes = names("127.0.0.1", &opts).unwrap();
+//! for entry in &nodes.entries {
+//!     eprintln!("{} at port {}", entry.name, entry.port);
+//! }
+//!
+//! // Dropping the handle closes the socket, which unregisters the node.
+//! drop(registration);
+//! ```
+//!
+//! ## Background
+//!
+//! EPMD is the Erlang Port Mapper Daemon: a small name service every BEAM
+//! node registers with on startup. Peers consult it to discover another
+//! node's distribution port by name. This crate is the blocking Rust
+//! equivalent of OTP's `erl_epmd` client functions, returning typed
+//! replies ([`NamesResponse`], [`PortResponse`], an [`EpmdRegistration`]
+//! handle) rather than raw bytes.
+//!
+//! If you need async, use `erly-epmd-tokio`. If you want to drive the
+//! wire shapes yourself over a custom transport, use the [`erly_epmd`]
+//! codec directly.
+//!
+//! ## Main entry points
+//!
+//! - [`register`] - register a node and receive an [`EpmdRegistration`]
+//!   handle that keeps the registration alive.
+//! - [`port_please`] - look up a named node's distribution port.
+//! - [`names`] - list all nodes registered with a daemon.
+//! - [`kill`] - ask the daemon to shut down (it refuses while any node
+//!   is registered).
+//! - [`ConnectOptions`] - port, address override, address-family filter,
+//!   and per-stage timeouts; [`ConnectOptions::from_env`] honours
+//!   `ERL_EPMD_PORT` and `ERL_EPMD_ADDRESS`.
+//! - [`EpmdRegistration`] - the live registration handle; dropping it
+//!   unregisters the node.
+//!
+//! ## Related crates
+//!
+//! - `erly-epmd` - the sans-io codec this crate drives. Use it directly
+//!   if you own the transport.
+//! - `erly-epmd-tokio` - async tokio sibling with the same API shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking, `std::net` only. No tokio, no mio, no third-party socket
+//! abstraction. Each public function opens its own TCP connection and
+//! blocks until the transaction completes or a configured timeout fires;
+//! only [`register`] returns a handle ([`EpmdRegistration`]) that holds a
+//! socket open between calls.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -40,7 +107,7 @@ pub use erly_epmd::{
 /// Address-family preference for TCP connections.
 ///
 /// Controls which resolved addresses are tried when `ConnectOptions::address`
-/// is `None`. Reference: `erl_epmd.erl:428-431`'s `Family` switch.
+/// is `None`; mirrors OTP's address-family selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AddressFamily {
     /// Prefer IPv4 only. Filters out all IPv6 candidates.
@@ -81,7 +148,7 @@ impl fmt::Display for AddressFamily {
 /// entirely.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// EPMD port. Default: 4369 (`?erlang_daemon_port` in `erl_epmd.erl:47`).
+    /// EPMD port. Default: 4369 (Erlang's daemon port).
     pub port: u16,
     /// Override address; skips DNS when `Some`. Ignored by `register`.
     pub address: Option<IpAddr>,
@@ -166,9 +233,8 @@ impl ConnectOptions {
 pub enum TimeoutStage {
     /// Timeout during DNS resolution of the host name. std's blocking
     /// resolver has no timeout, so resolution runs on a worker thread
-    /// bounded by `connect_timeout` -- mirroring OTP threading the caller's
-    /// `Timeout` through `inet:gethostbyname/3` (`erl_epmd.erl`
-    /// `getepmdbyname/2`).
+    /// bounded by `connect_timeout`, mirroring OTP threading the caller's
+    /// `Timeout` through `inet:gethostbyname/3`.
     Resolve,
     /// Timeout during TCP connect.
     Connect,
@@ -283,9 +349,9 @@ pub enum EpmdBlockingError {
     },
     /// The NAMES_RESP port field does not match the port we connected to.
     ///
-    /// OTP's `get_epmd_port()` check in `erl_epmd.erl:664-671` cross-checks
-    /// the 4-byte EPMD port header in the NAMES_RESP against the expected port
-    /// and returns `{error, address}` on mismatch.
+    /// OTP cross-checks the 4-byte EPMD port header in the NAMES_RESP
+    /// against the expected port and returns `{error, address}` on
+    /// mismatch.
     EpmdPortMismatch {
         /// The port value the daemon included in its NAMES_RESP header.
         got: u32,
@@ -360,8 +426,6 @@ impl std::error::Error for EpmdBlockingError {
 /// Two handles are equal when their `creation`, `name`, and `listen_port`
 /// fields match. `TcpStream` is not comparable, so equality ignores the
 /// socket itself.
-///
-/// Reference: `erl_epmd.erl`'s gen_server state record `#state.socket`.
 #[derive(Debug)]
 pub struct EpmdRegistration {
     // Option so `into_inner` can take ownership without `unsafe`.
@@ -441,9 +505,8 @@ impl EpmdRegistration {
 
     /// Consume the handle, returning the raw `TcpStream`.
     ///
-    /// **Footgun:** calling this disables `Drop`-based unregistration. The
-    /// caller is responsible for closing the socket when they are done with
-    /// the registration.
+    /// Calling this disables `Drop`-based unregistration. The caller becomes
+    /// responsible for closing the socket when done with the registration.
     pub fn into_inner(mut self) -> TcpStream {
         // Take the socket out; Drop will see None and skip shutdown.
         self.socket.take().expect("into_inner called twice")
@@ -776,9 +839,8 @@ fn loopback_addr(family: AddressFamily, port: u16) -> SocketAddr {
 /// Register a node with the local EPMD daemon and return a live handle.
 ///
 /// Always connects to loopback (`127.0.0.1` for V4/Auto, `::1` for V6)
-/// regardless of `options.address`. This matches OTP's `do_register_node`
-/// which unconditionally dials 127.0.0.1 (or ::1 for inet6):
-/// `erl_epmd.erl:428-431`.
+/// regardless of `options.address`. This matches OTP's `do_register_node`,
+/// which unconditionally dials `127.0.0.1` (or `::1` for inet6).
 ///
 /// The returned `EpmdRegistration` keeps the TCP socket open. The daemon
 /// unregisters the node when the socket closes; `Drop` triggers that by
