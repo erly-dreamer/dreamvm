@@ -48,7 +48,7 @@ pub enum ReadMode {
 /// `file_io_server` defaults to `latin1` and accepts `{encoding, E}` /
 /// `latin1` / `unicode` (the latter two expand to `{encoding, _}`). This
 /// device implements `latin1` and `unicode` (UTF-8); the utf16 / utf32
-/// encodings are deferred (see the scope doc). Reference:
+/// encodings are deferred. Reference:
 /// `file_io_server.erl` `valid_enc/1` (lines 146-165).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnicodeMode {
@@ -628,7 +628,7 @@ impl FileIoDevice {
     /// core path implements `close`, `{position, At}`, `{pread, At, Sz}`,
     /// `{pwrite, At, Data}`, and `datasync` / `sync`; the remaining
     /// file_requests (`advise` / `allocate` / `truncate` / `read_handle_info`)
-    /// are deferred (scope doc).
+    /// are deferred.
     fn file_request(&mut self, request: &Term) -> (Term, bool) {
         if let Term::Atom(a) = request {
             match a.as_str() {

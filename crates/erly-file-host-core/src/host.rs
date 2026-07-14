@@ -6,7 +6,7 @@
 //! encodes the OTP wire reply, and answers via
 //! [`NodeSubstrate::reply_gen_call`].
 //!
-//! Generic over `S: NodeSubstrate` (ADR 0034). Never bound to a concrete
+//! Generic over `S: NodeSubstrate`. Never bound to a concrete
 //! `erly-node`; DREAM consumes this crate directly without pulling in
 //! `erly-node-blocking` or `erly-node-tokio`.
 //!
@@ -46,9 +46,8 @@ use crate::request::{FileRequest, TimeOption, decode_request};
 /// `prim_file` / `file_server_2` request surface.
 ///
 /// Filesystem I/O is synchronous (`std::fs`) on the drive thread. This is
-/// acceptable at v0.x for the boot-path workload (whole-file reads, infrequent
-/// `list_dir`); see the scope doc (Design notes: "Blocking file I/O on the
-/// drive thread").
+/// acceptable for the boot-path workload (whole-file reads, infrequent
+/// `list_dir`).
 ///
 /// Unrecognised request shapes produce **no reply**, matching OTP's
 /// `file_server_2` catch-all (`{noreply, State}` in `file_server.erl`).
@@ -106,7 +105,7 @@ struct DeviceEntry {
 impl<M> FileHost<M> {
     /// Spawn the host as `file_server_2` on the given substrate.
     ///
-    /// This is the `with_substrate` constructor (the ADR-0034-canonical shape
+    /// This is the `with_substrate` constructor (the canonical shape
     /// for generic hosts). Mirrors the spike's `EchoHost::start` but is named
     /// `with_substrate` to signal that it wires into an existing substrate
     /// rather than creating one. Generic over any `S: NodeSubstrate` whose
