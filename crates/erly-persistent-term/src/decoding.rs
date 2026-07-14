@@ -102,12 +102,10 @@ fn decode_kv_tuple(elem: Term, call: &'static str) -> Result<(Term, Term), Persi
 /// - Any other term -> `Ok(Some(term))` (key present, value returned).
 ///
 /// Note: because `get/1` returns the value directly (not wrapped in `{ok, V}`),
-/// there is no safe structural guard against accidentally treating an atom
-/// value like `badrpc` as a badrpc signal. The decoder inspects the full
-/// 3-level nested tuple structure (`{badrpc, {'EXIT', {badarg, _}}}`) which
-/// is specific enough that a legitimate value would have to exactly match
-/// that nested form to trigger a false positive -- an effectively impossible
-/// collision in practice.
+/// there is no structural guard against treating an atom value like `badrpc`
+/// as a badrpc signal. The decoder matches the full 3-level nested tuple
+/// structure (`{badrpc, {'EXIT', {badarg, _}}}`), so only a value with that
+/// exact nested shape would be misclassified.
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
 /// lines 192-196.
@@ -178,26 +176,24 @@ fn is_badarg_exit(term: &Term) -> bool {
 ///
 /// OTP returns the value if the key is present, or the Default term if the
 /// key is absent (`persistent_term.erl` lines 211-216). The BIF never raises
-/// `badarg`. From the codec's perspective there is no wire-level distinction
-/// between "present" and "absent" -- the returned term is the caller's chosen
-/// default in the absent case and the stored value in the present case. The
-/// decoder returns the term unconditionally, EXCEPT when the remote `rex`
-/// envelope surfaces a `{badrpc, Reason}` (e.g. the remote node went down
-/// mid-call, or some other RPC-layer failure occurred). Without the
-/// badrpc check the envelope would be returned to the consumer AS IF it
-/// were the stored value or default, silently fabricating a typed reply
-/// from an error tuple.
+/// `badarg`, so there is no wire-level distinction between "present" and
+/// "absent": the returned term is the caller's chosen default in the absent
+/// case and the stored value in the present case.
 ///
-/// **False-positive caveat.** Unlike [`parse_get_reply`] -- which gates a
-/// narrower `is_badarg_exit` check before the broad `is_badrpc` -- this
-/// decoder uses `is_badrpc` directly because `get/2` has no `{badarg, _}`
-/// EXIT envelope to distinguish (the BIF never raises `badarg`). A user-
-/// stored value whose shape happens to be `{badrpc, _}` (a 2-tuple whose
-/// first element is the atom `badrpc`) would be misclassified as an RPC
-/// error. The risk is narrow because no production persistent_term value
-/// is plausibly that shape, but consumers storing arbitrary user data
+/// The decoder returns the term unconditionally, except when the reply is
+/// a `{badrpc, Reason}` envelope (the remote node went down mid-call, or
+/// another RPC-layer failure occurred). Surfacing that envelope as
+/// `Err(PersistentTermError::BadRpc)` prevents the error tuple from being
+/// returned as if it were the stored value or default.
+///
+/// Unlike [`parse_get_reply`], which gates a narrower `is_badarg_exit`
+/// check before the broad `is_badrpc`, this decoder uses `is_badrpc`
+/// directly: `get/2` never raises `badarg`, so there is no EXIT envelope
+/// to distinguish. A user-stored value whose shape is exactly `{badrpc, _}`
+/// (a 2-tuple whose first element is the atom `badrpc`) would be
+/// misclassified as an RPC error. Consumers storing arbitrary user data
 /// should be aware that the badrpc envelope is structurally
-/// indistinguishable from a stored value that happens to share it.
+/// indistinguishable from a stored value of the same shape.
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
 /// lines 211-216.

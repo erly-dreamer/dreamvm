@@ -1,31 +1,77 @@
-//! Sans-io codec for the OTP `persistent_term` query surface.
+//! Encode and decode the OTP `persistent_term` query surface as
+//! Erlang terms.
 //!
-//! Covers the read-only BIFs:
-//! - `persistent_term:get/0` -- returns all stored key-value pairs as a list
-//!   of `{Key, Value}` 2-tuples.
-//! - `persistent_term:get/1` -- returns the value for a key; maps the
-//!   `badarg` EXIT shape (key absent) to `None`.
-//! - `persistent_term:get/2` -- returns the value for a key or a supplied
-//!   default; never raises.
-//! - `persistent_term:info/0` -- returns memory and count statistics as a
-//!   typed `PersistentTermInfo` struct.
+//! Pure functions over [`erly_etf::Term`]; no I/O, no connection
+//! management, no `Adapter`. If you want to call a live
+//! `persistent_term` from Rust, use `erly-persistent-term-blocking`
+//! or `erly-persistent-term-tokio`, which drive this codec over a
+//! dist connection.
 //!
-//! This crate owns the wire encoders, reply decoders, typed reply shapes,
-//! and the codec error type. Pure functions over `erly_etf::Term`; no I/O,
-//! no connection management, no `Adapter`.
+//! ## Quick start
 //!
-//! Consumers compose the codec with their own I/O strategy:
+//! ```
+//! use erly_persistent_term::encode_info_call;
+//! use erly_symbols::Atom;
 //!
-//! - The blocking consumer: `erly-persistent-term-blocking` calls the encoder,
-//!   drives the round trip through a `erly-erldist-blocking` adapter, and
-//!   feeds the reply back through the decoder.
+//! let call = encode_info_call();
 //!
-//! See `docs/crates/erly-persistent-term.md` for full scope, behavioural
-//! guarantees, performance budget, and test strategy.
+//! // `call` is an `RpcEnvelope` with module=persistent_term, function=info.
+//! // Hand it to your RPC driver; feed the reply back through
+//! // `parse_info_reply`.
+//! assert_eq!(call.module, Atom::known("persistent_term"));
+//! assert_eq!(call.function, Atom::known("info"));
+//! ```
 //!
-//! Layer 4 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-rpc` per ADR 0009. Sans-io per ADR 0002 (this crate is
-//! foundation-tier for the persistent_term codec).
+//! ## Background
+//!
+//! OTP's `persistent_term` module is a process-local store for terms
+//! that change rarely and are read from many processes. A
+//! `put(Key, Value)` stores a term; `get(Key)` reads it back without
+//! copying. The four read-only BIFs this codec covers:
+//!
+//! - `get/0` returns the entire dictionary as a list of `{Key, Value}`
+//!   2-tuples.
+//! - `get/1` returns the value for a key; raises `error:badarg` if the
+//!   key is absent (the decoder maps the wrapped EXIT shape to `None`).
+//! - `get/2` returns the value for a key, or a caller-supplied default
+//!   if the key is absent; never raises.
+//! - `info/0` returns `#{count, memory}` statistics as a typed
+//!   [`PersistentTermInfo`].
+//!
+//! If you are coming from Rust: think of `persistent_term` as a
+//! read-mostly concurrent map shared across the BEAM, where reads are
+//! cheap because the term is shared by reference rather than copied
+//! per reader.
+//!
+//! ## Main entry points
+//!
+//! **Encoding** (build call terms):
+//! - [`encode_get_all_call`], [`encode_get_call`],
+//!   [`encode_get_default_call`], [`encode_info_call`].
+//!
+//! **Decoding** (parse reply terms):
+//! - [`parse_get_all_reply`], [`parse_get_reply`],
+//!   [`parse_get_default_reply`], [`parse_info_reply`].
+//!
+//! **Types**: [`PersistentTermInfo`] (the `info/0` reply struct).
+//!
+//! **Errors**: [`PersistentTermError`] carries typed failures:
+//! `BadRpc` (the peer's RPC layer returned an error) and
+//! `UnexpectedReply` (the reply did not match the expected shape).
+//!
+//! ## Related crates
+//!
+//! - `erly-persistent-term-blocking` - blocking client that owns the
+//!   dist connection and drives this codec. Start here if you want to
+//!   call a live node.
+//! - `erly-persistent-term-tokio` - async tokio sibling.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
+//! connection management, no threads, no logging. The codec covers
+//! only the read-only BIFs; the mutating `put/2` and `erase/1` are
+//! out of scope by design.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

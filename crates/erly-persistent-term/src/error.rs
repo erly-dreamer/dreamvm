@@ -1,11 +1,11 @@
 //! Error type for the sans-io `persistent_term` codec.
 //!
-//! Per ADR 0017, the sans-io error captures the codec-side failure modes
-//! (decoder shape mismatches, missing required keys, encode-side RPC
-//! failures). The blocking-client failure modes (Connect, Adapter,
-//! RpcTimeout, NodeDown) live in
-//! `erly_persistent_term_blocking::PersistentTermClientError`, which wraps
-//! this type via `From<PersistentTermError>`.
+//! The sans-io error captures the codec-side failure modes (decoder
+//! shape mismatches, missing required keys, RPC-layer failures). The
+//! blocking-client failure modes (Connect, Adapter, RpcTimeout,
+//! NodeDown) live in
+//! `erly_persistent_term_blocking::PersistentTermClientError`, which
+//! wraps this type via `From<PersistentTermError>`.
 
 use erly_etf::Term;
 
