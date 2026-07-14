@@ -3442,7 +3442,7 @@ mod display_tests {
 /// | 8    | nil            |
 /// | 9    | list (cons)    |
 /// | 10   | binary         |
-fn term_rank(repr: ReprView<'_>) -> u8 {
+fn term_rank(repr: &ReprView<'_>) -> u8 {
     match repr {
         ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_) => 0,
         ReprView::Atom(_) => 1,
@@ -3689,13 +3689,15 @@ impl Ord for Term {
     /// (`SMALL_FLOAT` case) and `erts/emulator/beam/erl_utils.h` line 187
     /// (`erts_float_comp` macro: `(x<y)?-1:((x==y)?0:1)`).
     fn cmp(&self, other: &Self) -> Ordering {
-        let ra = term_rank(self.view());
-        let rb = term_rank(other.view());
+        let a = self.view();
+        let b = other.view();
+        let ra = term_rank(&a);
+        let rb = term_rank(&b);
         if ra != rb {
             return ra.cmp(&rb);
         }
         // Same rank -- compare within the type.
-        match (self.view(), other.view()) {
+        match (a, b) {
             (ReprView::Int(a), ReprView::Int(b)) => a.cmp(&b),
             // BigInt/BigInt: delegate to num_bigint's Ord.
             // OTP source: `erts/emulator/beam/utils.c` `compare_terms` BIG_BIG
