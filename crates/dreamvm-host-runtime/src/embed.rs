@@ -569,6 +569,16 @@ impl DreamConfig {
         }));
         self
     }
+
+    /// Whether a higher runtime layer already attached the VM-local service.
+    ///
+    /// This is runtime assembly plumbing used to reject compositions which
+    /// would otherwise replace one service factory with another silently.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_runtime_service(&self) -> bool {
+        self.runtime_service_factory.is_some()
+    }
 }
 
 impl Default for DreamConfig {

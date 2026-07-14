@@ -144,6 +144,13 @@ pub fn configure_named_node() -> DreamConfig {
     )
 }
 
+/// A full-mesh local cluster is configurable through the one-dependency SDK.
+pub fn configure_local_cluster() -> LocalClusterConfig {
+    LocalClusterConfig::new("consumer-cluster-cookie")
+        .node("consumer_a@127.0.0.1", DreamConfig::new())
+        .node("consumer_b@127.0.0.1", DreamConfig::new())
+}
+
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Pong)]

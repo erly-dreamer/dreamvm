@@ -1,5 +1,7 @@
 //! Runtime ownership for one distributed node's network lifecycle.
 
+use std::time::Duration;
+
 use dreamvm_host_runtime::SchedulerRuntimeService;
 use dreamvm_sched::Scheduler;
 
@@ -24,6 +26,68 @@ pub struct DistributionRuntime {
     listener: InboundListenerTask,
     epmd: Option<EpmdLease>,
     accepting: bool,
+    control: Option<tokio::sync::mpsc::UnboundedReceiver<DistributionControlRequest>>,
+}
+
+enum DistributionControlRequest {
+    Connect {
+        peer: String,
+        timeout: Duration,
+        reply: std::sync::mpsc::SyncSender<Result<(), DistributionControlError>>,
+    },
+    ConnectedNodes {
+        reply: std::sync::mpsc::SyncSender<Vec<String>>,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct DistributionControl {
+    sender: tokio::sync::mpsc::UnboundedSender<DistributionControlRequest>,
+}
+
+pub(crate) enum DistributionControlError {
+    Node(crate::NodeCoordError),
+    Timeout,
+    Stopped,
+}
+
+impl DistributionControl {
+    pub(crate) fn connect(
+        &self,
+        peer: &str,
+        timeout: Duration,
+    ) -> Result<(), DistributionControlError> {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        self.sender
+            .send(DistributionControlRequest::Connect {
+                peer: peer.to_owned(),
+                timeout,
+                reply,
+            })
+            .map_err(|_| DistributionControlError::Stopped)?;
+        result
+            .recv_timeout(timeout + Duration::from_secs(1))
+            .map_err(|error| match error {
+                std::sync::mpsc::RecvTimeoutError::Timeout => DistributionControlError::Timeout,
+                std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                    DistributionControlError::Stopped
+                }
+            })?
+    }
+
+    pub(crate) fn connected_nodes(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<String>, DistributionControlError> {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        self.sender
+            .send(DistributionControlRequest::ConnectedNodes { reply })
+            .map_err(|_| DistributionControlError::Stopped)?;
+        result.recv_timeout(timeout).map_err(|error| match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => DistributionControlError::Timeout,
+            std::sync::mpsc::RecvTimeoutError::Disconnected => DistributionControlError::Stopped,
+        })
+    }
 }
 
 impl DistributionRuntime {
@@ -39,7 +103,14 @@ impl DistributionRuntime {
             listener: InboundListenerTask::new(),
             epmd,
             accepting: true,
+            control: None,
         }
+    }
+
+    pub(crate) fn enable_control(&mut self) -> DistributionControl {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.control = Some(receiver);
+        DistributionControl { sender }
     }
 
     /// Borrow the distribution coordinator.
@@ -132,10 +203,14 @@ impl SchedulerRuntimeService for DistributionRuntime {
     fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
         runtime.block_on(async {
             trace_listener_event(self.service_listener().await);
+            let peer_queries = self.drive_control().await;
             if let Err(error) = self.node.drive_scheduler_once(scheduler).await {
                 tracing::debug!(%error, "embedded distribution drive failed");
             }
             trace_listener_event(self.service_listener().await);
+            for reply in peer_queries {
+                let _ = reply.send(self.node.nodes_connected());
+            }
         });
     }
 
@@ -155,6 +230,34 @@ impl SchedulerRuntimeService for DistributionRuntime {
         let mut distribution = *self;
         distribution.abort_listener();
         runtime.block_on(distribution.finish_shutdown());
+    }
+}
+
+impl DistributionRuntime {
+    async fn drive_control(&mut self) -> Vec<std::sync::mpsc::SyncSender<Vec<String>>> {
+        let mut peer_queries = Vec::new();
+        let Some(control) = self.control.as_mut() else {
+            return peer_queries;
+        };
+        while let Ok(request) = control.try_recv() {
+            match request {
+                DistributionControlRequest::Connect {
+                    peer,
+                    timeout,
+                    reply,
+                } => {
+                    let result = tokio::time::timeout(timeout, self.node.connect(&peer))
+                        .await
+                        .map_err(|_| DistributionControlError::Timeout)
+                        .and_then(|result| result.map_err(DistributionControlError::Node));
+                    let _ = reply.send(result);
+                }
+                DistributionControlRequest::ConnectedNodes { reply } => {
+                    peer_queries.push(reply);
+                }
+            }
+        }
+        peer_queries
     }
 }
 

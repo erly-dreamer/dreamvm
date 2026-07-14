@@ -87,8 +87,9 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
   code loading. The BEAM scheduler and native process kernel still have some
   duplicated lifecycle-driving code; see the
   [native-process compile boundary](design/native-process-capability-boundary.md);
-- embedded configuration is local-only; it does not yet configure distribution
-  or EPMD;
+- named embedded VMs can configure distribution and EPMD, and `LocalCluster`
+  can establish an in-process full mesh. The facade does not provide sparse or
+  dynamic membership, production discovery, or an automatic reconnect loop;
 - multiple embedded VMs share one OS process, allocator, native code, and
   process-wide host facilities. They provide independent VM state and lifecycle,
   not hostile-tenant or crash isolation;

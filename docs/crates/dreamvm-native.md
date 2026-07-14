@@ -19,7 +19,7 @@ The crate exposes two additive capability levels:
 
 | Feature selection | Available API |
 | --- | --- |
-| Default `beam` feature | Complete native process API plus BEAM execution, code loading, BIF authoring, typed imports, application configuration, named-node distribution, NIF interception, and runtime bundles |
+| Default `beam` feature | Complete native process API plus BEAM execution, code loading, BIF authoring, typed imports, application configuration, named-node and local-cluster distribution, NIF interception, and runtime bundles |
 | `default-features = false, features = ["native-processes"]` | Local pids, mailboxes, links, monitors, supervision, embedding, introspection, and async, thread, and fiber process homes |
 
 `beam` implies `native-processes`, so Cargo feature unification can add the
@@ -48,8 +48,8 @@ The named modules group the same API by purpose:
   capabilities.
 - `process` provides `Node`, VM-scoped `ProcessHandle` values, typed services,
   Rust supervisors, and the async, thread, and fiber process homes.
-- `embed` owns `Dream`, `DreamConfig`, runtime ownership, named-node
-  configuration, VM-local child commands, and shutdown.
+- `embed` owns `Dream`, `DreamConfig`, runtime ownership, named-node and
+  in-process full-mesh configuration, VM-local child commands, and shutdown.
 - `resources` exposes shared Rust state through resource terms.
 - `introspection` provides typed process and memory summaries.
 - `bif`, `env`, `imports`, `config`, and `interception` are available only with
@@ -107,8 +107,10 @@ envelopes, or system messages; it still starts through
   handle before delivery.
 - `Dream::start` can create several independent VMs in one process. With the
   default `beam` feature, `DreamConfig::named_node` gives each VM its own named
-  distribution service. Names do not connect peers or create a cluster
-  implicitly, and co-resident VMs are not security boundaries.
+  distribution service without connecting peers implicitly. `LocalCluster`
+  explicitly composes several member configs into a full mesh with shared EPMD
+  and Tokio ownership. Co-resident VMs remain independent VM states, not
+  security or crash-isolation boundaries.
 - `ChildCommandPolicy` changes only one VM's environment. The application owns
   argv-zero dispatch for every command it exposes.
 - `panic = "unwind"` is required for native panic containment. Embedded boot

@@ -1,11 +1,13 @@
 //! Named-node configuration for the embedded DREAM runtime.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::mpsc::SyncSender;
 
 use dreamvm_host_runtime::{DreamConfig, install_net_kernel_host};
 use dreamvm_term::AtomIndex;
 use erly_symbols::{Atom, NodeName};
 
+use crate::runtime::DistributionControl;
 use crate::{
     DistributionRuntime, DreamNode, EpmdLease, EpmdStartError, EpmdStrategy, NodeCoordError,
 };
@@ -16,7 +18,7 @@ use crate::{
 /// and EPMD in `Auto` mode at `127.0.0.1:4369`. `Auto` borrows a reachable
 /// daemon and otherwise hosts one in the VM's Tokio runtime. It does not dial
 /// peers or add a periodic reconnect policy.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct NamedNodeConfig {
     name: String,
     cookie: String,
@@ -26,7 +28,23 @@ pub struct NamedNodeConfig {
     visible: bool,
     longnames: bool,
     net_ticktime: u32,
+    control: Option<SyncSender<DistributionControl>>,
 }
+
+impl PartialEq for NamedNodeConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.cookie == other.cookie
+            && self.epmd_strategy == other.epmd_strategy
+            && self.epmd_address == other.epmd_address
+            && self.listen_address == other.listen_address
+            && self.visible == other.visible
+            && self.longnames == other.longnames
+            && self.net_ticktime == other.net_ticktime
+    }
+}
+
+impl Eq for NamedNodeConfig {}
 
 impl NamedNodeConfig {
     /// Configure a node identity and its shared authentication cookie.
@@ -41,6 +59,7 @@ impl NamedNodeConfig {
             visible: true,
             longnames: false,
             net_ticktime: 60,
+            control: None,
         }
     }
 
@@ -79,6 +98,11 @@ impl NamedNodeConfig {
     #[must_use]
     pub fn net_ticktime(mut self, seconds: u32) -> Self {
         self.net_ticktime = seconds;
+        self
+    }
+
+    pub(crate) fn publish_control(mut self, sender: SyncSender<DistributionControl>) -> Self {
+        self.control = Some(sender);
         self
     }
 }
@@ -212,6 +236,11 @@ fn build_named_node(
         // resolve `whereis(net_kernel)`.
         let _ = scheduler.run_one();
 
-        Ok(DistributionRuntime::new(node, Some(epmd)))
+        let mut distribution = DistributionRuntime::new(node, Some(epmd));
+        if let Some(publisher) = config.control {
+            let control = distribution.enable_control();
+            let _ = publisher.send(control);
+        }
+        Ok(distribution)
     })
 }

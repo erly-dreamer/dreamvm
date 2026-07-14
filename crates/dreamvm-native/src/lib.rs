@@ -290,8 +290,9 @@ pub mod embed {
     //! returns its typed [`Node`](crate::process::Node) handle, and
     //! [`Dream::stop`] runs the bounded application drain and reports a
     //! [`ShutdownOutcome`]. With `beam`, [`DreamConfigNodeExt::named_node`]
-    //! attaches a VM-local named distribution service. It does not connect
-    //! peers implicitly; stopping one instance does not stop its siblings.
+    //! attaches one VM-local named distribution service without implicit peer
+    //! connections. [`LocalCluster`] composes several such VMs into an explicit
+    //! in-process full mesh with shared EPMD ownership.
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
@@ -302,7 +303,10 @@ pub mod embed {
     #[cfg(not(feature = "beam"))]
     pub use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ShutdownOutcome};
     #[cfg(feature = "beam")]
-    pub use dreamvm_node::{DreamConfigNodeExt, EpmdStrategy, NamedNodeBootError, NamedNodeConfig};
+    pub use dreamvm_node::{
+        DreamConfigNodeExt, EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError,
+        NamedNodeBootError, NamedNodeConfig,
+    };
 }
 
 pub mod process {
@@ -584,7 +588,10 @@ pub mod prelude {
     #[cfg(not(feature = "beam"))]
     pub use crate::embed::{BootError, Dream, DreamConfig, ShutdownOutcome};
     #[cfg(feature = "beam")]
-    pub use crate::embed::{DreamConfigNodeExt, EpmdStrategy, NamedNodeBootError, NamedNodeConfig};
+    pub use crate::embed::{
+        DreamConfigNodeExt, EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError,
+        NamedNodeBootError, NamedNodeConfig,
+    };
     #[cfg(feature = "beam")]
     pub use crate::env::{BifEnv, Env, NoSuspend};
     #[cfg(feature = "beam")]

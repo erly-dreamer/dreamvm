@@ -58,7 +58,11 @@ for owned and borrowed `Dream` runtimes. Node identity, cookie, creation,
 listener, and `net_kernel` are established before requested applications start;
 later application failure aborts the service and releases its network resources.
 The primitive deliberately adds no seed list or periodic reconnect sweep.
-Static topology and local-cluster convenience remain higher-level composition.
+`LocalClusterConfig` supplies the narrow in-process composition: declared
+members form a startup-verified full mesh, share one EPMD lease and Tokio
+runtime, retain independent VM state, and roll back partial boot in reverse
+order. Dynamic membership and production reconnect cadence remain separate
+topology policy.
 
 `just gate` now applies strict rustdoc warnings to every workspace library and
 proc macro. Shared OTP test discovery lives in `dreamvm-test-toolchain`; the

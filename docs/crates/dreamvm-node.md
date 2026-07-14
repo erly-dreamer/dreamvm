@@ -43,6 +43,9 @@ The root module is the supported import path:
   service into owned or borrowed `Dream` boot;
 - `NamedNodeBootError`: typed configuration, EPMD, listener, and host-install
   failures preserved through `BootError::RuntimeService`;
+- `LocalClusterConfig`, `LocalCluster`, and `LocalClusterStartError`: an
+  in-process full-mesh composition with shared EPMD and runtime ownership,
+  typed partial-start rollback, member lookup, and deterministic shutdown;
 - `EpmdLease`, `EpmdStrategy`, and `EpmdOwnership`: explicit ownership of an
   embedded or external EPMD service;
 - `InboundListenerTask`: lifecycle owner for the off-scheduler inbound
@@ -77,6 +80,20 @@ callbacks observe the final node identity. If application boot subsequently
 fails, host-runtime invokes the service abort path and waits for listener and
 owned-EPMD release before returning the boot error.
 
+`LocalClusterConfig::new(cookie).node(name, dream_config)` declares a full
+mesh. The cluster root acquires one EPMD lease, lends its actual address and one
+Tokio runtime to every member, boots members in declaration order, and dials
+each pair once in deterministic order. Startup returns only after each
+coordinator and the BEAM-visible node registry observe every other member.
+Default EPMD ownership is a private embedded daemon on an OS-assigned loopback
+port. `tokio_handle` borrows a host runtime instead of creating one; `epmd`
+selects embedded, auto, or external ownership.
+
+Each member's `DreamConfig` still controls its code, applications,
+environment, process limits, and shutdown deadline. The cluster supplies the
+runtime handle and named-node service. A config which already carries another
+VM-local runtime service is rejected instead of silently replaced.
+
 `DreamNode::start` validates the local node name and constructs an idle
 coordinator. It performs no network I/O. `with_epmd` selects a non-default EPMD
 address, primarily for a private EPMD instance or test environment.
@@ -108,9 +125,10 @@ address includes an OS-assigned port when the configured port is zero.
 Keep the lease alive while nodes register through it. `shutdown` waits for an
 embedded task to release its listener; dropping the lease only signals that
 task. Several local nodes may share one lease, or separate VM compositions may
-own separate leases. This is discovery-service ownership, not the complete
-embedded distribution driver: `DistributionRuntime` can own the lease beside
-one `DreamNode`, while the caller still owns the scheduler and drive loop.
+own separate leases. `LocalCluster` is the application-facing shared owner:
+member services borrow external views of its lease, and the cluster releases
+EPMD only after every VM stops. This is discovery-service ownership, not
+process or memory isolation.
 
 ### Listening and accepting
 
@@ -178,6 +196,11 @@ The named-node embedding primitive does not install a seed list or call
 topology convergence policy belongs to a cluster composition that explicitly
 owns its seed set and cadence.
 
+`LocalCluster` establishes its declared full mesh once during startup. Passive
+connection loss is still recorded by each coordinator, but the cluster does
+not run `reconnect_dropped` or a periodic seed sweep. Production discovery and
+healing cadence require an explicit higher-level policy.
+
 ### Drive loop and routing
 
 `drive_scheduler_once` is the normal runtime drive step. Call it between bounded
@@ -242,8 +265,9 @@ There is no static oracle for nonces, sockets, and assigned ports.
   seed topology, periodic convergence, TLS, fixed-port bypass, or custom
   `epmd_module` through the application facade; those remain lower-level
   `DreamNode` capabilities until a coherent public configuration needs them.
-- Multiple `DreamNode` values do not by themselves form an in-process cluster;
-  each still needs a complete runtime driver and independent process state.
+- `LocalCluster` is deliberately a full mesh. Sparse or dynamic topology,
+  membership changes, and automatic reconnect policy are not part of this
+  facade.
 - This is not a hostile-tenant boundary. Erlang distribution assumes a trusted
   cluster, and a cookie or distribution TLS certificate is not per-service
   authorization.
@@ -266,6 +290,9 @@ Integration tests cover:
   peers, and shutdown;
 - owned and borrowed `Dream` named-node boot, application-start ordering,
   typed boot errors, and rollback after application failure;
+- owned and borrowed two- and three-VM `LocalCluster` startup, BEAM-visible
+  full-mesh convergence, independent VM state, deterministic shutdown, and
+  partial-boot rollback;
 - scheduler-facing connect request draining;
 - simultaneous inbound and outbound peers;
 - concurrent polling with quiet peers;

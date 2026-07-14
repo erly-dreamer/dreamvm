@@ -10,19 +10,6 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
-### Embedded distribution lifecycle is incomplete
-
-`dreamvm-node::DistributionRuntime` owns EPMD, inbound handshakes, peers, and
-ordered distributed shutdown as one VM-local scheduler service. `DreamConfig`
-can carry that type-erased service through owned or borrowed runtime boot.
-Node-specific configuration and reconnect cadence remain composed in the CLI
-daemon. Until those policies move above host-runtime into the embedding
-facade, an application cannot create a named embedded node or a local
-in-process cluster through the SDK.
-
-Owner: host-runtime composition; tracked in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).
-
 ### Assembly is not hermetic or development-aware
 
 Runtime inspection is self-contained: `dreamvm doctor` validates the selected

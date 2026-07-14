@@ -372,11 +372,40 @@ available when a protocol or diagnostic needs the canonical BEAM pid.
 `node.bind_pid(pid)` asserts that a raw pid belongs to that node; it does not
 look up whether the process is alive.
 
-Coexistence is not clustering. Embedded VMs have no configured node names,
-distribution listeners, or EPMD clients. They also share one address space,
-allocator, native code image, and process-wide host facilities. Use separate
-OS processes or containers when crash, memory, or hostile-tenant isolation
-matters.
+Independent `Dream` values do not connect merely because they coexist. Give one
+VM a distribution identity with `DreamConfig::named_node`, or declare an
+in-process full mesh explicitly:
+
+```rust,no_run
+use dreamvm_native::prelude::*;
+
+let cluster = LocalCluster::start_blocking(
+    LocalClusterConfig::new("development-cookie")
+        .node("alpha@127.0.0.1", DreamConfig::new())
+        .node("beta@127.0.0.1", DreamConfig::new()),
+)?;
+
+let alpha = cluster.node("alpha@127.0.0.1").expect("declared member");
+// Use `alpha` like any other VM-scoped `Node` handle.
+let _ = alpha;
+
+let outcomes = cluster.stop_blocking();
+assert!(outcomes
+    .iter()
+    .all(|(_, outcome)| *outcome == ShutdownOutcome::Drained));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The cluster root owns one private EPMD and Tokio runtime by default. Use
+`LocalClusterConfig::tokio_handle` to borrow a host runtime, or `epmd` to select
+an external service. Membership declares a full mesh which is verified before
+startup returns. The facade does not add dynamic membership or periodic
+reconnect policy.
+
+Clustered VMs still share one address space, allocator, native code image, and
+process-wide host facilities. Use separate OS processes or containers when
+crash, memory, or hostile-tenant isolation matters. A local cluster does not
+migrate workloads between VMs.
 
 ## Bound blocking process homes
 
@@ -422,8 +451,9 @@ application-master drain. The final binary must use `panic = "unwind"`;
 
 ## Current limits
 
-- Embedded configuration is local-only and does not configure distribution or
-  EPMD.
+- Named embedded nodes and fixed in-process full-mesh clusters configure
+  distribution and EPMD explicitly; dynamic membership, discovery, and
+  automatic reconnect are not implemented.
 - Filesystem code paths and minimal bundles are load-only unless
   `start_application` names an application.
 - Embedded application startup supports runtime profiles and ordered

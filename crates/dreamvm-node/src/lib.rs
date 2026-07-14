@@ -66,6 +66,7 @@
 //! reconnect backoff. It uses Tokio for network operations. OTP compatibility
 //! is covered by live round trips against the repository's pinned OTP version.
 
+mod cluster;
 mod driver;
 mod embed;
 mod epmd;
@@ -75,6 +76,7 @@ mod listener;
 mod node;
 mod runtime;
 
+pub use cluster::{LocalCluster, LocalClusterConfig, LocalClusterStartError};
 pub use embed::{DreamConfigNodeExt, NamedNodeBootError, NamedNodeConfig};
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use error::NodeCoordError;
