@@ -1,20 +1,17 @@
-//! DREAM <-> real C-BEAM distribution differential.
+//! DREAM-to-OTP distribution differential.
 //!
-//! # What this proves
+//! # What this covers
 //!
-//! Every other distribution integration test in this crate uses the *erly*
-//! initiator/acceptor as the far end (`loopback_acceptor.rs`, `tls_dist.rs`,
-//! `epmd_visible_node.rs`). erly is the same codebase DREAM ships, so those
-//! tests prove DREAM <-> DREAM interop, not DREAM <-> C-BEAM. This test stands
-//! up a *real* `erl -name` node (the pinned mise OTP 29.0.1 `erl`, registered
-//! against a real private C `epmd`) and drives the actual Erlang Distribution
-//! Protocol between DREAM and C BEAM:
+//! Most integration tests in this crate use an erly initiator or acceptor as
+//! the peer. This test instead starts an OTP `erl -name` node against a private
+//! OTP `epmd` and drives the Erlang distribution protocol between DREAM and
+//! OTP:
 //!
 //! - **Handshake** (`recv_name` / `recv_status` / `recv_challenge` /
 //!   `send_challenge_reply` / `recv_challenge_ack`): DREAM dials the real node;
 //!   the C BEAM emitter sends the challenge and validates DREAM's reply digest
-//!   with the real `gen_digest` (`dist_util.erl:546`). A completed handshake
-//!   proves DREAM's DFLAGS set is accepted by an OTP-29 node and DREAM's reply
+//!   with `gen_digest` (`dist_util.erl:546`). A completed handshake proves
+//!   DREAM's DFLAGS set is accepted by the reference OTP node and its reply
 //!   digest matches C BEAM's expectation byte-for-byte.
 //!
 //! - **ETF-over-dist round-trip + pid encoding**: DREAM sends a `DOP_REG_SEND`
@@ -25,12 +22,11 @@
 //!   round-trip proves the pid DREAM minted is wire-decodable by C BEAM, routable
 //!   back, and that DREAM decodes C BEAM's reply ETF.
 //!
-//! # Gating (headless-safe)
+//! # Toolchain
 //!
-//! Self-skips (returns `Ok` with a printed notice) unless the pinned mise OTP
-//! 29.0.1 `erl` + `epmd` are present at the well-known mise install path. CI
-//! without the toolchain skips; a local run with `mise install` done exercises
-//! the real differential.
+//! Discovery follows `DREAM_OTP_ROOT`, then `erl` on `PATH`. The tests skip
+//! when that installation does not also contain `epmd`; release preflight
+//! supplies and verifies the workspace-pinned version.
 //!
 //! # OTP reference
 //!
@@ -56,14 +52,15 @@ use erly_symbols::Pid as ErlPid;
 
 const COOKIE: &str = "dreamcbeamcookie";
 
-/// The mise OTP 29.0.1 install root, or `None` (skip) when absent.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.join("bin/erl").exists().then_some(root)
+/// The selected OTP root, or `None` when either required tool is absent.
+fn reference_otp_root() -> Option<PathBuf> {
+    let installation = dreamvm_test_toolchain::OtpInstallation::discover().ok()?;
+    installation.executable("erl").ok()?;
+    installation.executable("epmd").ok()?;
+    Some(installation.root().to_path_buf())
 }
 
-/// A real private C `epmd` from the pinned mise OTP. Killed on drop.
+/// A private `epmd` from the reference OTP installation. Killed on drop.
 struct EpmdProc {
     epmd: Child,
 }
@@ -91,7 +88,7 @@ impl Drop for EpmdProc {
     }
 }
 
-/// A real `erl -name` node from the pinned mise OTP. Killed on drop.
+/// An `erl -name` node from the reference OTP installation. Killed on drop.
 struct ErlNode {
     node: Child,
 }
@@ -204,18 +201,15 @@ fn free_port() -> u16 {
 /// message through a registered `echo` process.
 #[tokio::test]
 async fn dream_connects_to_real_cbeam_and_round_trips() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "cbeam_peer: mise OTP 29.0.1 not found -- skipping the real C-BEAM \
-             differential. Run `mise install` to provision the pinned toolchain."
-        );
+    let Some(otp_root) = reference_otp_root() else {
+        eprintln!("cbeam_peer: reference OTP `erl` or `epmd` is unavailable; skipping");
         return;
     };
 
     let epmd_port = free_port();
     let peer_node = "dream_cbeam_peer@127.0.0.1";
     let _epmd = EpmdProc::start(&otp_root, epmd_port)
-        .expect("the pinned private C epmd must start when the toolchain is present");
+        .expect("the reference OTP epmd must start when the toolchain is present");
     let _peer = ErlNode::start(
         &otp_root,
         epmd_port,
@@ -224,7 +218,7 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
         "DREAM_PEER_READY",
         Duration::from_secs(20),
     )
-    .expect("the pinned C-BEAM echo node must reach its readiness marker");
+    .expect("the reference OTP echo node must reach its readiness marker");
 
     let atom_table = Arc::new(AtomTable::default());
 
@@ -236,19 +230,19 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
     let client = DistClient::with_epmd(local_node, COOKIE, Arc::clone(&atom_table), epmd_addr)
         .expect("local node name parses");
 
-    // === Handshake DREAM -> real C BEAM ===
+    // Handshake: DREAM -> OTP.
     //
     // `connect_peer` performs the EPMD lookup + full initiator handshake against
-    // the real OTP-29 node and hands back the live connection. A C node accepts
-    // only ONE connection per remote node name, so we dial exactly once and drive
-    // the round-trip on this single `PeerConnection`.
+    // the reference OTP node and hands back the live connection. An OTP node
+    // accepts only one connection per remote node name, so we dial exactly once
+    // and drive the round-trip on this `PeerConnection`.
     let mut peer = client
         .connect_peer(peer_node)
         .await
         .unwrap_or_else(|e| panic!("DREAM handshake to the real C-BEAM node must complete: {e}"));
 
     // Diagnostic: the negotiated DFLAGS (the AND of DREAM's advertised set and
-    // the real OTP-29 node's). The atom-cache and fragmentation sub-checks below
+    // the reference OTP node's). The atom-cache and fragmentation checks below
     // are only a meaningful differential if these bits survived negotiation.
     let flags = peer.negotiated_flags;
     eprintln!(
@@ -264,11 +258,11 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
     );
     assert!(
         flags.contains(DFlag::DistHdrAtomCache),
-        "a real OTP-29 node must negotiate DFLAG_DIST_HDR_ATOM_CACHE with DREAM"
+        "the reference OTP node must negotiate DFLAG_DIST_HDR_ATOM_CACHE with DREAM"
     );
     assert!(
         flags.contains(DFlag::Fragments),
-        "a real OTP-29 node must negotiate DFLAG_FRAGMENTS with DREAM"
+        "the reference OTP node must negotiate DFLAG_FRAGMENTS with DREAM"
     );
     assert!(
         peer.peer_creation != 0,
@@ -517,7 +511,7 @@ fn assert_echo_reply(reply: &EtfTerm, expected_atom: &str, peer_node: &str) {
 ///
 /// `dream_connects_to_real_cbeam_and_round_trips` exercises DREAM as the
 /// *initiator* against a real C node. This exercises DREAM as the *acceptor*:
-/// the real OTP-29 node runs its initiator handshake (`send_name` /
+/// the reference OTP node runs its initiator handshake (`send_name` /
 /// `recv_status` / `recv_challenge` / `send_challenge_reply`) against DREAM's
 /// `DistServer::accept_one`, and DREAM validates the C node's reply digest with
 /// the shared cookie. A routed inbound message proves DREAM's acceptor handshake
@@ -535,14 +529,14 @@ async fn real_cbeam_initiates_to_dream_acceptor() {
     use dreamvm_process::{ProcessTable, SpawnOpts};
     use dreamvm_term::ReprView;
 
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("cbeam_peer (acceptor): mise OTP 29.0.1 not found -- skipping.");
+    let Some(otp_root) = reference_otp_root() else {
+        eprintln!("cbeam_peer (acceptor): reference OTP `erl` or `epmd` is unavailable; skipping");
         return;
     };
 
     let epmd_port = free_port();
     let _epmd = EpmdProc::start(&otp_root, epmd_port)
-        .expect("the pinned private C epmd must start when the toolchain is present");
+        .expect("the reference OTP epmd must start when the toolchain is present");
 
     let atom_table = Arc::new(AtomTable::default());
     let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));

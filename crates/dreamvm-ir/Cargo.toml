@@ -20,6 +20,7 @@ thiserror = { workspace = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 erly-beam-format = { workspace = true }
 
 [lints]

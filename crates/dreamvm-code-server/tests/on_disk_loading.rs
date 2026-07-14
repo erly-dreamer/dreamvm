@@ -1,20 +1,17 @@
-//! On-disk lazy module loading via the runtime code path (ADR 0010 / D1).
+//! On-disk lazy module loading through the runtime code path (ADR 0010).
 //!
-//! These tests prove the headline of D1: DREAM resolves a module name to a
-//! `.beam` on disk through a code search path and loads it lazily -- the way
-//! `erl` does -- NOT from a committed `include_bytes!` fixture.
+//! DREAM resolves a module name to a `.beam` file through its code search path
+//! and loads it lazily, rather than using committed fixture bytes.
 //!
-//! The reference toolchain is the `mise`-pinned OTP (`mise.toml`: erlang
-//! 29.0.1). The OTP install lays apps out as `<root>/lib/<app>-<vsn>/ebin`,
-//! which is exactly the `ERL_LIBS` structure (`<lib>/<app>/ebin`), so the
-//! same `CodePathSources::erl_libs` expansion that a release uses also
-//! discovers the stdlib here.
+//! OTP installations lay applications out as
+//! `<root>/lib/<app>-<vsn>/ebin`. That is also the `ERL_LIBS` structure, so the
+//! test exercises the same `CodePathSources::erl_libs` expansion as a release.
 //!
-//! If the pinned OTP is not installed (`mise install` not run), these tests
-//! skip with a clear message rather than fail -- the committed-fixture
-//! differential oracles still exercise the loader without a toolchain.
+//! Discovery follows `DREAM_OTP_ROOT`, then `erl` on `PATH`. The tests skip
+//! when no installation is available; release preflight supplies and verifies
+//! the workspace-pinned version.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -27,16 +24,14 @@ use erly_symbols::Atom;
 // OTP discovery + lowering harness
 // ---------------------------------------------------------------------------
 
-/// Locate the `lib` directory of the `mise`-pinned OTP install.
+/// Locate the selected OTP installation's `lib` directory.
 ///
 /// Returns `None` if the install is absent so tests can skip cleanly.
 fn otp_lib_dir() -> Option<PathBuf> {
-    // The mise install path is stable for a pinned version (mise.toml: 29.0.1).
-    // Resolve `$HOME` rather than hardcoding the user.
-    let home = std::env::var_os("HOME")?;
-    let lib = Path::new(&home)
-        .join(".local/share/mise/installs/erlang/29.0.1/lib")
-        .to_path_buf();
+    let lib = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .join("lib");
     lib.is_dir().then_some(lib)
 }
 
@@ -80,7 +75,7 @@ const CANDIDATE_MODULES: &[&str] = &["lists", "string", "proplists", "dict", "qu
 #[test]
 fn loads_a_real_otp_module_from_disk_via_the_code_path() {
     let Some(lib) = otp_lib_dir() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed; run `mise install`");
+        eprintln!("SKIP: no reference OTP installation found");
         return;
     };
 
@@ -188,8 +183,7 @@ fn pa_dir_takes_precedence_and_loads_from_there() {
     //
     // The fixture is `factorial.beam`; we write it as `factorial.beam` in the
     // -pa dir so `which(factorial)` resolves there, and ensure_loaded lowers
-    // it (factorial is known to lower -- it is the v0.1 success-criterion
-    // module).
+    // it (the committed factorial fixture is known to lower).
     let tmp = unique_tmpdir();
     std::fs::create_dir_all(&tmp).unwrap();
     let fixture = dreamvm_test_fixtures::fixture_bytes("factorial");
@@ -248,7 +242,7 @@ fn pa_dir_takes_precedence_and_loads_from_there() {
 ///    module from the archive.
 ///
 /// These tests use `factorial.beam` because it is a committed fixture known to
-/// lower cleanly (the v0.1 success-criterion module). The `.ez` file is
+/// lower cleanly. The `.ez` file is
 /// constructed from those bytes using the `zip` crate so no external toolchain
 /// is required; the test is self-contained.
 mod ez_archive_loading {

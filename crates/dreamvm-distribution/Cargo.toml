@@ -46,6 +46,7 @@ x509-parser         = { workspace = true }
 # the per-crate `tests/common/mod.rs` duplicate that lived alongside this one
 # under dreamvm-node.
 dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 tokio = { workspace = true, features = ["test-util"] }
 # Used by the etf_cross_version_roundtrip test to build bignum fixtures; the
 # crate's own source no longer touches num-bigint after the term_conv dedup.

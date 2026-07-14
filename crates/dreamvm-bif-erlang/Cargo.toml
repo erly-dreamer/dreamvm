@@ -90,6 +90,7 @@ criterion = { workspace = true }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 futures-util = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }

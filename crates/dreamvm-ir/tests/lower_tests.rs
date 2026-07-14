@@ -3618,34 +3618,25 @@ fn put_record_test_beam_lowers_without_error() {
 // user_drv.beam lowers without error (bs_skip_utf8 / opcode 139)
 //
 // user_drv is a kernel stdlib module that uses bs_skip_utf8 (genop.tab:139)
-// to scan user input for UTF-8 sequences. Phase 3 sidestepped this by
-// synthesising `{nouser, []}` in init:get_arguments/0; real CLI paths
-// (Elixir IO, mix release) load user_drv for real. This test pins that
-// the IR lowering handles opcode 139 and the module lowers cleanly.
+// to scan user input for UTF-8 sequences. Interactive Erlang and Elixir paths
+// load this module, so the lowerer must support its opcode set.
 //
-// The test is gated on the mise-pinned OTP install (29.0.1). If absent it
-// skips with a clear message rather than failing CI that lacks the
-// toolchain.
+// Discovery follows `DREAM_OTP_ROOT`, then `erl` on `PATH`. The test skips
+// when no reference installation is available; release preflight verifies the
+// selected version.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn user_drv_beam_lowers_without_error() {
-    let home = match std::env::var_os("HOME") {
-        Some(h) => h,
-        None => {
-            eprintln!("SKIP: $HOME not set; cannot locate mise OTP install");
-            return;
-        }
-    };
-    let beam_path = std::path::Path::new(&home)
-        .join(".local/share/mise/installs/erlang/29.0.1/lib/kernel-11.0.1/ebin/user_drv.beam");
-    if !beam_path.exists() {
-        eprintln!(
-            "SKIP: mise OTP 29.0.1 not installed ({}); run `mise install`",
-            beam_path.display()
-        );
+    let Some(beam_path) = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()
+        .and_then(|otp| otp.app_ebin("kernel").ok())
+        .map(|ebin| ebin.join("user_drv.beam"))
+        .filter(|path| path.is_file())
+    else {
+        eprintln!("SKIP: reference OTP kernel application does not contain user_drv.beam");
         return;
-    }
+    };
 
     let bytes = std::fs::read(&beam_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", beam_path.display()));
@@ -3667,8 +3658,8 @@ fn user_drv_beam_lowers_without_error() {
 // `AtomLowerer::try_lower_atom` is the entry the lowering pass uses for atoms
 // sourced from loaded bytecode. When the underlying atom table cannot intern
 // (cap-exceeded / over-long name), the lowering pass must surface a typed
-// `IrError::AtomLowering` rather than panic. These tests drive a REAL
-// cap-bounded `AtomTable` (no mocks) through a wrapper whose `try_lower_atom`
+// `IrError::AtomLowering` rather than panic. These tests drive a cap-bounded
+// `AtomTable` through a wrapper whose `try_lower_atom`
 // mirrors the production loader-path wrappers in `dreamvm` and `dreamvm-sched`.
 // ---------------------------------------------------------------------------
 

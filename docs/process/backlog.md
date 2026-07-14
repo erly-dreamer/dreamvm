@@ -268,9 +268,10 @@ Current quality-of-life candidates:
 
   Consider a file-based fixture helper only if `Vm::load_erl` and `load_ex`
   prove awkward for a real large fixture; avoid adding a build-time compiler
-  dependency by default. Continue migrating repository tests away from
-  hardcoded mise paths through `dreamvm-test`, and use committed fixtures or
-  in-VM compilation when exact `erlc` output is not the subject of the test.
+  dependency by default. Continue migrating the CLI integration tests away
+  from hardcoded installation paths through the shared toolchain support, and
+  use committed fixtures or in-VM compilation when exact `erlc` output is not
+  the subject of the test.
 
 ## 2. v0.8-PARALLEL -- the perf-parity completion program
 

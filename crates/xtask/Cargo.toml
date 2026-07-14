@@ -32,6 +32,7 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # with the covered surface unlikely. Any duplicate would still surface at
 # BifTable::new() panic during cargo test.
 dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 
 # `surface-inventory` parses `#[bif]` attributes, their `stability:` rustdoc
 # tags, and the SDK re-export tree, then checks the result against the BIF

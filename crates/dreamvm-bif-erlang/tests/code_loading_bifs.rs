@@ -1,7 +1,7 @@
-//! Tests for the code-loading pipeline BIFs added in v0.5 Phase 2 batch 4:
-//!   `erlang:prepare_loading/2`, `erlang:has_prepared_code_on_load/1`.
+//! Tests for `erlang:prepare_loading/2` and
+//! `erlang:has_prepared_code_on_load/1`.
 //!
-//! Coverage:
+//! The suite covers:
 //! - Happy path: a valid BEAM binary returns a sentinel-tagged tuple handle.
 //! - `has_prepared_code_on_load/1`: returns false for a module without an
 //!   on_load attribute, and true for one that has one (when erlc is present).
@@ -9,8 +9,8 @@
 //! - Registration: both BIFs are in the static BIF_REGISTRY.
 //! - Cost: registered with STDLIB_COST (1).
 //!
-//! The test compiles a tiny module with `erlc` when the `mise`-pinned OTP 29.0.1
-//! is present; all tests that require `erlc` skip cleanly when it is absent.
+//! Tests that compile a small module use the OTP installation selected by
+//! `DREAM_OTP_ROOT` or `erl` on `PATH`, and skip when `erlc` is unavailable.
 
 mod mock_interner;
 
@@ -61,9 +61,10 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 }
 
 fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
+    dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erlc")
+        .ok()
 }
 
 fn compile_to_beam(erlc: &Path, dir: &Path, name: &str, src: &str) -> Vec<u8> {
@@ -82,7 +83,7 @@ fn compile_to_beam(erlc: &Path, dir: &Path, name: &str, src: &str) -> Vec<u8> {
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!(
-        "dreamvm-phase2batch4-{tag}-{}-{:?}",
+        "dreamvm-code-loading-{tag}-{}-{:?}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -244,7 +245,7 @@ fn has_prepared_code_on_load_badarg_on_an_unknown_reference() {
 #[test]
 fn prepare_loading_on_valid_beam_returns_a_reference() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: reference OTP erlc is unavailable");
         return;
     };
     let dir = unique_tmpdir("prepare-loading");
@@ -279,7 +280,7 @@ fn prepare_loading_on_valid_beam_returns_a_reference() {
 #[test]
 fn has_prepared_code_on_load_false_for_plain_module() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: reference OTP erlc is unavailable");
         return;
     };
     let dir = unique_tmpdir("has-on-load-false");
@@ -310,7 +311,7 @@ fn has_prepared_code_on_load_false_for_plain_module() {
 #[test]
 fn has_prepared_code_on_load_true_for_on_load_module() {
     let Some(erlc) = erlc_path() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        eprintln!("skipping: reference OTP erlc is unavailable");
         return;
     };
     let dir = unique_tmpdir("has-on-load-true");

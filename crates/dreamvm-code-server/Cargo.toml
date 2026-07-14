@@ -36,6 +36,7 @@ zip = { workspace = true }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Real on-disk loading tests lower a resolved ModuleRepr to a DreamModule;
 # dreamvm-ir::lower (already a runtime dep) needs an AtomLowerer (atom-table)
 # + a BifResolver, which dreamvm-bif-erlang's BifTable provides. Dev-only.

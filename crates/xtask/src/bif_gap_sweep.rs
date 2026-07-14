@@ -3,7 +3,7 @@
 //!
 //! ## What it does
 //!
-//! 1. Walks `$OTP_ROOT/lib/*/ebin/*.beam` (mise-pinned OTP install).
+//! 1. Walks the selected OTP installation's `lib/*/ebin/*.beam` files.
 //! 2. For each `.beam`, extracts the `ImpT` chunk via `erly-beam-format`
 //!    and accumulates the set of `{module, function, arity}` imports.
 //! 3. Filters against DREAM's known BIFs: the static `BIF_REGISTRY` +
@@ -17,12 +17,9 @@
 //!
 //! ## Why an xtask, not a test
 //!
-//! The empirical Phase-3 loop (one missing primitive per iter) is the
-//! design; this tool doesn't *replace* it but *informs* it. Surfacing the
-//! whole gap up front lets us batch related additions (the bitwise BIF
-//! family, the type-test family, the `os:*` time family) instead of
-//! adding one per iter. Tests have a CI gate obligation; this is a
-//! developer-facing report tool. Plain print to stdout.
+//! This is an exploratory report rather than a release gate. Seeing the full
+//! gap set helps maintainers group related additions instead of discovering
+//! them one call at a time.
 //!
 //! ## Output shape
 //!
@@ -137,7 +134,7 @@ type ModuleMfaCallers = Vec<((String, u32), BTreeSet<String>)>;
 
 /// Entry point for the `bif-gap-sweep` xtask subcommand.
 pub fn cmd_bif_gap_sweep() -> Result<(), String> {
-    let otp_root = mise_otp_root()?;
+    let otp_root = otp_root()?;
     let ebins = collect_otp_ebin_dirs(&otp_root);
     if ebins.is_empty() {
         return Err(format!(
@@ -418,17 +415,10 @@ fn known_bifs() -> HashSet<(String, String, u32)> {
     set
 }
 
-fn mise_otp_root() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").ok_or("HOME unset")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    if root.is_dir() {
-        Ok(root)
-    } else {
-        Err(format!(
-            "mise OTP 29.0.1 not installed at {} -- run `mise install` from the workspace",
-            root.display()
-        ))
-    }
+fn otp_root() -> Result<PathBuf, String> {
+    dreamvm_test_toolchain::OtpInstallation::discover()
+        .map(|installation| installation.root().to_path_buf())
+        .map_err(|error| error.to_string())
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {

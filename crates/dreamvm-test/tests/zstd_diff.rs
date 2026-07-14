@@ -1,21 +1,22 @@
-//! NIF-5 zstd differential (ADR 0008).
+//! Zstandard interoperability tests (ADR 0008).
 //!
-//! The `zstd:compress`/`decompress` BIFs are exercised through REAL bytecode
-//! (the committed `zstd_probe.beam` calls `zstd:*`), so this proves native-BIF-
-//! wins dispatch end to end, not the shim in isolation.
+//! The committed `zstd_probe.beam` fixture calls `zstd:compress` and
+//! `zstd:decompress`, exercising bytecode dispatch rather than a BIF shim in
+//! isolation.
 //!
-//! ## The contract (a PRINCIPLED, KNOWN divergence -- see the crate doc)
+//! ## Comparison contract
 //!
-//! zstd frames are non-canonical, so `compress` output is NOT byte-compared to
-//! OTP's. The differential is cross-impl ROUND-TRIP:
+//! Zstandard frames are not canonical, so compressed output is not
+//! byte-compared with OTP's. The differential uses cross-implementation round
+//! trips:
 //! - DREAM round-trip: `decompress(compress(X)) == X`.
 //! - `our_decompress(OTP_compress(X)) == X` -- DREAM reads OTP's frames
-//!   (byte-EXACT, the strong half).
+//!   exactly.
 //! - `OTP_decompress(our_compress(X)) == X` -- OTP reads DREAM's frames.
 //!
-//! The cross-impl halves shell out to the `mise.toml`-pinned OTP `erl`; they
-//! SKIP (not fail) when no OTP install is found, mirroring the other
-//! `with_otp` tests.
+//! The cross-implementation halves use the OTP installation selected by
+//! `DREAM_OTP_ROOT` or `erl` on `PATH`. They skip when neither is available;
+//! release preflight supplies and verifies the workspace-pinned version.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -35,7 +36,7 @@ fn payloads() -> Vec<Vec<u8>> {
 
 fn vm_with_probe() -> Option<Vm> {
     // zstd:* dispatch is native-BIF-wins over the loaded `zstd.beam`, so the
-    // module must be present (as it is in any real system). with_otp
+    // module must be present (as it is in a standard OTP installation). with_otp
     // makes OTP's zstd.beam resolvable; SKIP when no OTP install is found.
     let mut vm = Vm::with_otp().ok()?;
     vm.load_beam(dreamvm_test_fixtures::fixture_bytes("zstd_probe"))
@@ -241,13 +242,12 @@ fn dream_frame_header_and_dict_id() {
 }
 
 // ---------------------------------------------------------------------------
-// Cross-impl halves (pinned OTP erl as the oracle; SKIP if absent)
+// Cross-implementation halves (reference OTP erl; skip if absent)
 // ---------------------------------------------------------------------------
 
-fn pinned_erl() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let erl = PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/bin/erl");
-    erl.exists().then_some(erl)
+fn reference_erl() -> Option<PathBuf> {
+    let erl = dreamvm_test::otp_root().ok()?.join("bin/erl");
+    erl.is_file().then_some(erl)
 }
 
 /// Run `erl -eval EXPR`, where EXPR prints a base64 line via
@@ -275,8 +275,8 @@ fn erl_binary_literal(bytes: &[u8]) -> String {
 
 #[test]
 fn dream_decompresses_otp_frames() {
-    let Some(erl) = pinned_erl() else {
-        eprintln!("SKIP dream_decompresses_otp_frames: no pinned OTP erl");
+    let Some(erl) = reference_erl() else {
+        eprintln!("SKIP dream_decompresses_otp_frames: no reference OTP erl");
         return;
     };
     let Some(vm) = vm_with_probe() else {
@@ -302,8 +302,8 @@ fn dream_decompresses_otp_frames() {
 
 #[test]
 fn otp_decompresses_dream_frames() {
-    let Some(erl) = pinned_erl() else {
-        eprintln!("SKIP otp_decompresses_dream_frames: no pinned OTP erl");
+    let Some(erl) = reference_erl() else {
+        eprintln!("SKIP otp_decompresses_dream_frames: no reference OTP erl");
         return;
     };
     let Some(vm) = vm_with_probe() else {
@@ -332,8 +332,8 @@ fn otp_decompresses_dream_frames() {
 /// emits a standard, interoperable frame.
 #[test]
 fn otp_decompresses_dream_streaming_frames() {
-    let Some(erl) = pinned_erl() else {
-        eprintln!("SKIP otp_decompresses_dream_streaming_frames: no pinned OTP erl");
+    let Some(erl) = reference_erl() else {
+        eprintln!("SKIP otp_decompresses_dream_streaming_frames: no reference OTP erl");
         return;
     };
     let Some(vm) = vm_with_probe() else {
