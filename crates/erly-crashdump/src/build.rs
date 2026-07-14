@@ -16,7 +16,7 @@
 //! sections the encoder reads and fills the parse-only fields with empty
 //! defaults, yielding a [`CrashDump`] the encoder consumes unchanged.
 //!
-//! Only the sections [`erly-crashdump-encode`] emits are settable. The
+//! Only the sections `erly-crashdump-encode` emits are settable. The
 //! lazy term-decoded sections (`proc_heaps`, `binaries`, allocators,
 //! timers, ...) stay empty because the encoder does not read them and a
 //! producer-built dump has no source bytes to lazily decode from.
@@ -166,8 +166,8 @@ impl<'a> CrashDumpBuilder<'a> {
     /// Set the local-node atom used when formatting identities.
     ///
     /// Defaults to `nonode@nohost`. The crash-dump text format prints the
-    /// local node as id `0` regardless, so this is informational for the
-    /// built value rather than load-bearing for the encoder.
+    /// local node as id `0` regardless, so the encoder does not read this
+    /// value; it is informational for the built value.
     pub fn local_node(mut self, local_node: Atom) -> Self {
         self.local_node_atom = local_node;
         self

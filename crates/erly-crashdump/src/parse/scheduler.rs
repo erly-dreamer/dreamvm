@@ -14,10 +14,8 @@ use crate::types::{
 /// Parse all `=scheduler:N` sections in source order.
 ///
 /// Sections that lack a numeric id, or whose body is malformed, are
-/// skipped silently -- the typed projections degrade gracefully on
-/// individual section issues per the resilience axis. A run-queue
-/// length value that does not parse records a [`ParseWarning`] and
-/// falls back to 0.
+/// skipped. A run-queue length value that does not parse records a
+/// [`ParseWarning`] and falls back to 0.
 pub fn parse_schedulers(
     sections: &[SectionRef<'_>],
     source: &[u8],

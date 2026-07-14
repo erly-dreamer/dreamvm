@@ -18,7 +18,7 @@ const ATOM_COUNT_CAP: u32 = 10_000_000;
 /// value signals "this is not a crash dump" or an attacker-shaped
 /// input rather than a routine truncation. Per-atom construction
 /// failures are recorded as [`ParseWarning`]s and the bad atom is
-/// skipped, matching the rest of the soft-degradation discipline.
+/// skipped.
 pub fn parse_atoms(
     body: &str,
     declared_count: u32,

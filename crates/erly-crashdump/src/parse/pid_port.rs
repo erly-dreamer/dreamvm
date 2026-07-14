@@ -4,13 +4,9 @@
 //! brackets) and ports as `#Port<node_id.id>` (two numbers). The node_id in
 //! both cases is always 0 for the local node. Creation is not emitted in
 //! the textual format; OTP's `crashdump_viewer` uses creation=0 internally
-//! for crashdump-local identifiers. ADR 0012 makes creation=0 valid wire-
-//! format, so we could pass it through unchanged -- but reusing
-//! creation=0 here would conflate "crashdump-origin pid (creation field
-//! unknown)" with "live pid emitted by a non-distributed node fast path."
-//! To keep the two distinguishable, we substitute creation=1 as a sentinel
-//! conveying "crashdump-origin, creation not meaningful." See scope doc
-//! open question 1.
+//! for crashdump-local identifiers. We substitute creation=1 as a sentinel
+//! instead, so crashdump-origin identifiers stay distinguishable from live
+//! local-encoding identifiers that carry creation=0.
 //!
 //! The `node` atom for local pids/ports is set to the supplied local node
 //! atom (from the dump header's distribution section, or "nonode@nohost"

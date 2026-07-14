@@ -798,8 +798,8 @@ pub struct ProcessSummary<'a> {
 /// `erts/emulator/beam/erl_monitor_link.h:503`) controls which shape OTP
 /// emits; the nested-tuple form is printed at `break.c:220`.
 ///
-/// Defined once in `erly-symbols` per ADR 0004; re-exported here for
-/// consumers of this crate.
+/// Re-exported from `erly-symbols` so consumers of this crate do not need
+/// a direct `erly-symbols` dependency to name the type.
 pub use erly_symbols::MonitorTarget;
 
 /// Summary fields extracted from a single `=proc:Pid` section.
@@ -1324,8 +1324,8 @@ pub struct FunEntry {
 /// `=proc_messages` lines, `=proc_dictionary` lines, the leaves of
 /// heap entries, and elsewhere. The encoding is the custom text
 /// format produced by `erts/emulator/beam/erl_process_dump.c`,
-/// distinct from ETF and from canonical Erlang source. See the
-/// scope doc for the tag-to-variant table.
+/// distinct from ETF and from canonical Erlang source. Each variant
+/// below documents the tag that produces it.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TermValue {
