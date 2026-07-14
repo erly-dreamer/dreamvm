@@ -63,12 +63,11 @@
 //! gen_server-state differential above; the RELEASES write-transition byte
 //! differential is R4's headline. R3 only observes the registry shape here.
 //!
-//! ## Skips cleanly when OTP 29.0.1 is not installed
+//! ## Skips when OTP is unavailable
 //!
-//! `mise install` provisions the pinned toolchain; CI has it. A local agent
-//! without it gets a skip notice instead of a failure.
+//! Set `DREAM_OTP_ROOT` or put `erl` on `PATH`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -81,6 +80,7 @@ use dreamvm_sched::{
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_release::ReleaseStatus;
 use erly_symbols::Atom;
@@ -88,26 +88,6 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 // Helpers (same shape as get_supervised_procs_probe.rs / r2_sys_chain_probe.rs)
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -320,20 +300,15 @@ fn assert_post_state(term: &Term) {
 /// and the post-upgrade gen_server state matches C BEAM.
 #[test]
 fn r3_install_release_gen_server_state_matches_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Ok(otp) = OtpInstallation::discover() else {
         eprintln!(
-            "skipping r3_install_release_probe: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
+            "skipping r3_install_release_probe: no OTP installation available. \
+             Set DREAM_OTP_ROOT or run `mise install`."
         );
         return;
     };
 
-    let otp_ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !otp_ebins.is_empty(),
-        "expected ebin dirs under {}/lib",
-        otp_root.display()
-    );
+    let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     // ---- Stage the on-disk inputs the relup reads -------------------------
     // The relup's load_object_code instruction reads the v2 .beam from a real

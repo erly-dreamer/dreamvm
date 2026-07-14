@@ -51,12 +51,11 @@
 //! is documented as only term-equivalent, not byte-identical, to OTP's `~tp` --
 //! that crate is the registry *reader* for R3, not the byte oracle for R4.)
 //!
-//! ## Skips cleanly when OTP 29.0.1 is not installed
+//! ## Skips when OTP is unavailable
 //!
-//! `mise install` provisions the pinned toolchain; CI has it. A local agent
-//! without it gets a skip notice instead of a failure.
+//! Set `DREAM_OTP_ROOT` or put `erl` on `PATH`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -70,32 +69,13 @@ use dreamvm_sched::{
 };
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use dreamvm_test_fixtures::R4ReleasesStep;
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Helpers (same shape as r3_install_release_probe.rs)
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -273,20 +253,15 @@ fn assert_bytes_match(step: &str, dream: &[u8], oracle: &[u8]) {
 /// RELEASES file bytes written after each lifecycle transition match C BEAM.
 #[test]
 fn r4_releases_file_bytes_match_c_beam_after_each_transition() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Ok(otp) = OtpInstallation::discover() else {
         eprintln!(
-            "skipping r4_releases_lifecycle_probe: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
+            "skipping r4_releases_lifecycle_probe: no OTP installation available. \
+             Set DREAM_OTP_ROOT or run `mise install`."
         );
         return;
     };
 
-    let otp_ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !otp_ebins.is_empty(),
-        "expected ebin dirs under {}/lib",
-        otp_root.display()
-    );
+    let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     // The driver writes $RELDIR/RELEASES at each step and reads it back; RELDIR
     // is a real on-disk dir passed as an Erlang string.
@@ -410,8 +385,8 @@ fn r4_releases_file_bytes_match_c_beam_after_each_transition() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
-/// #79 v0.7 SHIP LIST (pure coverage): `file:rename/2` + `file:make_link/2`
-/// are callable in a release-handler context. Real OTP's
+/// Verifies that `file:rename/2` and `file:make_link/2` are callable in a
+/// release-handler context. OTP's
 /// `write_releases_m/3` (`release_handler.erl:2620`) uses `file:rename/2`
 /// for the master-node atomic RELEASES swap (`RELEASES.change` ->
 /// `RELEASES`); this proves DREAM answers `ok` for that exact rename shape.
@@ -420,21 +395,15 @@ fn r4_releases_file_bytes_match_c_beam_after_each_transition() {
 /// exist in `dreamvm-bif-file`; this is a smoke check, not a new BIF.
 #[test]
 fn r4_rename_and_make_link_are_callable_in_release_handler_context() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Ok(otp) = OtpInstallation::discover() else {
         eprintln!(
             "skipping r4_rename_and_make_link_are_callable_in_release_handler_context: \
-             mise OTP 29.0.1 not installed. Run `mise install` to provision the pinned \
-             toolchain."
+             no OTP installation available. Set DREAM_OTP_ROOT or run `mise install`."
         );
         return;
     };
 
-    let otp_ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !otp_ebins.is_empty(),
-        "expected ebin dirs under {}/lib",
-        otp_root.display()
-    );
+    let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let work = unique_tmpdir("r4-rename-link-smoke");
     let rel_dir = work.join("releases");

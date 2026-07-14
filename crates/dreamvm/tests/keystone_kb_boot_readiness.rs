@@ -21,12 +21,10 @@
 //! boot that never hits the logger_olp overload path never starts it, which
 //! keeps the profiling call-count diffs green).
 //!
-//! ## Skipped (not failed) when the pinned OTP is absent
+//! ## Skipped when OTP is unavailable
 //!
-//! Mirrors `phase3_otp_ac_kernelprocess_boot.rs`: without the `mise`-pinned
-//! OTP 29.0.1 install, the probe prints a skip notice and returns clean.
-
-use std::path::{Path, PathBuf};
+//! Set `DREAM_OTP_ROOT` or put `erl` on `PATH`. Without either, the probe
+//! prints a skip notice and returns cleanly.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
@@ -34,29 +32,9 @@ use dreamvm_process::RegName;
 use dreamvm_sched::{
     BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -89,17 +67,12 @@ fn assert_live_registered(sched: &Scheduler, atoms: &AtomTable, name: &str) {
 /// KA-0 boot-readiness anchor. See module docs for the green-state contract.
 #[test]
 fn keystone_kb_boot_readiness_supervised_front_doors() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping KA-0 boot-readiness anchor: mise OTP 29.0.1 not installed");
+    let Ok(otp) = OtpInstallation::discover() else {
+        eprintln!("skipping boot-readiness probe: no OTP installation available");
         return;
     };
 
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {

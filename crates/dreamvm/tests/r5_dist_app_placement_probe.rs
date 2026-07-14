@@ -41,12 +41,11 @@
 //! app on n1 only) is R5b, tracked in
 //! `docs/design/release-handling-and-dist-applications.md`.
 //!
-//! # Skips cleanly when OTP 29.0.1 is not installed
+//! # Skips when OTP is unavailable
 //!
-//! `mise install` provisions the pinned toolchain; CI has it. A local agent
-//! without it gets a skip notice instead of a failure.
+//! Set `DREAM_OTP_ROOT` or put `erl` on `PATH`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -59,32 +58,13 @@ use dreamvm_sched::{
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Helpers (same shape as r3_install_release_probe.rs)
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -285,19 +265,14 @@ fn run_placement(otp_ebins: &[PathBuf], mode: &str) -> (bool, bool) {
 /// it loaded-not-running on a standby node, through the real AC.
 #[test]
 fn r5_dist_app_placement_primary_starts_standby_does_not() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Ok(otp) = OtpInstallation::discover() else {
         eprintln!(
-            "skipping r5_dist_app_placement_probe: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
+            "skipping r5_dist_app_placement_probe: no OTP installation available. \
+             Set DREAM_OTP_ROOT or run `mise install`."
         );
         return;
     };
-    let otp_ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !otp_ebins.is_empty(),
-        "expected ebin dirs under {}/lib",
-        otp_root.display()
-    );
+    let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     // Primary: the local node is the head of the node list -> the app starts.
     let (running_primary, sup_primary) = run_placement(&otp_ebins, "primary");

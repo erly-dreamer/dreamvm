@@ -2,7 +2,7 @@
 //!
 //! Phase 3's working model is "boot -> observe next `undef` -> implement ->
 //! repeat" (`docs/process/plan.md`). This integration test is the instrument:
-//! it drives the OTP-path `BootExecutor` against the real `mise`-pinned OTP
+//! it drives the OTP-path `BootExecutor` against the selected OTP
 //! 28.3 kernel modules on disk so each empirical-loop iteration names its own
 //! next target.
 //!
@@ -35,46 +35,18 @@
 //! dependency order, which is what the empirical loop wants. The start.boot
 //! walk is the Phase 5 verification gate, not a Phase 3 instrument.
 //!
-//! ## Skipped (not failed) when `mise` OTP 28.3 is not installed
+//! ## Skipped when OTP is unavailable
 //!
-//! `mise install` provisions the pinned OTP the test reads modules from; when
-//! it is absent the test prints a notice and returns cleanly. CI provisions
-//! mise (per `docs/process/bootstrap.md`).
-
-use std::path::{Path, PathBuf};
+//! Set `DREAM_OTP_ROOT` or put `erl` on `PATH`. When neither is available, the
+//! test prints a notice and returns cleanly.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_sched::{
     BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::Atom;
-
-/// The `mise`-pinned OTP install root. Returns `None` when not installed --
-/// the calling test prints a skip notice and returns cleanly.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// Walk `$OTP/lib/*/ebin` and return every ebin dir. The kernel/stdlib boot
-/// resolves modules by `<module>.beam` on the code path; OTP layouts each lib
-/// as `<otp_root>/lib/<name>-<vsn>/ebin/`.
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    // Deterministic order so a failure log names the same files across runs.
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -120,17 +92,12 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 #[test]
 
 fn phase3_application_ensure_all_started_kernel() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping phase3 probe: mise OTP 29.0.1 not installed");
+    let Ok(otp) = OtpInstallation::discover() else {
+        eprintln!("skipping OTP boot probe: no OTP installation available");
         return;
     };
 
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {

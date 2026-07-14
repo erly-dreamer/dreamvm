@@ -1,39 +1,17 @@
-//! Durable smoke test: verify that the OTP boot-critical modules DREAM
-//! relies on for Phase 3 / Phase 4 / Phase 5 can be lowered from their
-//! shipped `.beam` files into DREAM's IR.
+//! Checks that DREAM can lower the OTP modules required during kernel and
+//! standard-library boot. A failure names the module that no longer loads
+//! instead of surfacing later as an `undef` in a longer boot sequence.
 //!
-//! Why a separate test (rather than rolling this into the phase3 probe):
-//! the phase3 probe is the *empirical loop instrument* -- it surfaces one
-//! issue at a time. A blanket "do these modules load?" smoke gives an
-//! early-warning signal that something in the loader regressed before the
-//! probe descends far enough to hit the missing module. The smoke also
-//! pins which OTP modules DREAM expects to handle: when a future OTP
-//! version introduces an opcode that breaks one of these loads, the smoke
-//! fails specifically on that module instead of the failure showing up as
-//! a confusing `undef` inside a longer chain.
-//!
-//! Runs by default and skips cleanly when the mise-pinned OTP install is
-//! absent (the eprintln + early `return` arm). On dev boxes and CI runners
-//! that have run `mise install`, this test gates against loader
-//! regressions in `BOOT_CRITICAL_MODULES` -- a net the `#[ignore]`'d
-//! phase3 probe cannot provide. Run it directly:
+//! The test skips when neither `DREAM_OTP_ROOT` nor `erl` on `PATH` identifies
+//! an OTP installation. Run it directly with:
 //!
 //! ```sh
 //! cargo test -p dreamvm --test phase3_otp_module_loadability -- --nocapture
 //! ```
 
-use std::path::{Path, PathBuf};
-
 use dreamvm_atom_table::AtomTable;
 use dreamvm_sched::Scheduler;
-
-/// The `mise`-pinned OTP install root. Returns `None` when not installed --
-/// the calling test prints a skip notice and returns cleanly.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
+use dreamvm_test_toolchain::OtpInstallation;
 
 /// Modules that MUST load cleanly for Phase 3's empirical boot loop to make
 /// progress. Each entry is `(name, expected_outcome)` where `Ok` means
@@ -155,20 +133,13 @@ enum Expect {
 
 #[test]
 fn phase3_otp_boot_modules_lower_cleanly() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping: mise OTP 29.0.1 not installed");
+    let Ok(otp) = OtpInstallation::discover() else {
+        eprintln!("skipping: no OTP installation available");
         return;
     };
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
-    let lib = otp_root.join("lib");
-    let mut ebins: Vec<PathBuf> = std::fs::read_dir(&lib)
-        .expect("read lib dir")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
     for e in &ebins {
         sched.code_path_mut().add_pathz(e.clone());
     }
