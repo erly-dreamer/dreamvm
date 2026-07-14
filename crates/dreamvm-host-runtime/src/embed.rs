@@ -307,6 +307,7 @@ impl DreamConfig {
     /// DREAM owns the Tokio runtime unless [`Self::tokio_handle`] supplies one.
     /// No distribution, EPMD client, signal handler, or BEAM library path is
     /// installed implicitly.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             tokio_handle: None,
@@ -353,6 +354,7 @@ impl DreamConfig {
     /// This does not boot the application controller or any OTP application by
     /// itself. Add [`Self::start_application`] when a filesystem-backed
     /// application should start before [`Dream::start`] returns.
+    #[must_use]
     pub fn library_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.library_dirs.push(directory.into());
         self
@@ -362,6 +364,7 @@ impl DreamConfig {
     ///
     /// Directories are expanded in the supplied order. Within each directory,
     /// application `ebin` children are sorted so startup is reproducible.
+    #[must_use]
     pub fn library_dirs<I, P>(mut self, directories: I) -> Self
     where
         I: IntoIterator<Item = P>,
@@ -378,6 +381,7 @@ impl DreamConfig {
     /// splits it with the current platform's path separator. Rust applications
     /// should normally use [`Self::library_dir`] or [`Self::library_dirs`] so
     /// paths remain typed and non-Unicode paths are preserved.
+    #[must_use]
     pub fn erl_libs(mut self, erl_libs: impl Into<String>) -> Self {
         let erl_libs = erl_libs.into();
         self.library_dirs = std::env::split_paths(&erl_libs).collect();
@@ -391,6 +395,7 @@ impl DreamConfig {
     /// mode or archive registry is consulted. The OTP profile starts `kernel`
     /// and `stdlib`; the Elixir profile also starts `elixir`. A minimal bundle
     /// stays load-only unless [`Self::start_application`] names an application.
+    #[must_use]
     pub fn runtime_bundle(mut self, bundle: RuntimeBundle) -> Self {
         self.runtime_bundle = bundle;
         self
@@ -406,6 +411,7 @@ impl DreamConfig {
     /// OTP and Elixir runtime profiles already start their base applications.
     /// Use this for application code carried beside the runtime, or when a
     /// filesystem code path should be more than load-only.
+    #[must_use]
     pub fn start_application(mut self, application: impl Into<String>) -> Self {
         let application = application.into();
         if !self.start_applications.contains(&application) {
@@ -419,6 +425,7 @@ impl DreamConfig {
     /// This is the repeated form of [`Self::start_application`]. Dependencies
     /// are still resolved by OTP, so callers normally name only their top-level
     /// application.
+    #[must_use]
     pub fn start_applications<I, S>(mut self, applications: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -437,6 +444,7 @@ impl DreamConfig {
     ///
     /// This replaces the default host snapshot. See [`BeamEnvironment`] for
     /// the isolation boundary and available sources.
+    #[must_use]
     pub fn beam_environment(mut self, environment: BeamEnvironment) -> Self {
         self.beam_environment = environment;
         self
@@ -456,6 +464,7 @@ impl DreamConfig {
     /// `dreamvm_cli::dispatch_compat_tool_with_bundle` before the application's
     /// ordinary argument parser to handle those names. Application-defined
     /// entries such as `rebar3` need their own argv-zero dispatch.
+    #[must_use]
     pub fn child_commands(mut self, policy: ChildCommandPolicy) -> Self {
         self.child_commands = Some(policy);
         self
@@ -470,6 +479,7 @@ impl DreamConfig {
     /// Calling this method overrides the `DREAM_STRICT_IMPORTS` compatibility
     /// environment variable for this VM. Without an explicit choice, DREAM
     /// continues to sample that variable when it constructs the VM.
+    #[must_use]
     pub fn strict_imports(mut self, enabled: bool) -> Self {
         self.strict_imports = Some(enabled);
         self
@@ -481,6 +491,7 @@ impl DreamConfig {
     /// Offloaded async BIFs and native gen_server drive tasks run on `handle`.
     /// The runtime must outlive the [`Dream`]. [`Dream::stop`] joins the
     /// scheduler thread but does not shut down the host-owned runtime.
+    #[must_use]
     pub fn tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
         self.tokio_handle = Some(handle);
         self
@@ -491,6 +502,7 @@ impl DreamConfig {
     /// The default is [`DEFAULT_THREAD_CEILING`]. Once the pool reaches this
     /// limit, [`Node::spawn_process`] returns `PoolSaturated`. A ceiling of zero
     /// disables the thread home while leaving async tasks and fibers available.
+    #[must_use]
     pub fn thread_ceiling(mut self, ceiling: usize) -> Self {
         self.thread_ceiling = ceiling;
         self
@@ -502,6 +514,7 @@ impl DreamConfig {
     /// `shutdown_timeout` setting and otherwise uses five seconds. A zero
     /// duration requests immediate teardown and returns
     /// [`ShutdownOutcome::TimedOut`].
+    #[must_use]
     pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = Some(timeout);
         self
@@ -657,6 +670,7 @@ impl Dream {
     }
 
     /// The [`Node`] handle into the running VM. Cheap to clone.
+    #[must_use]
     pub fn node(&self) -> &Node {
         self.runtime.node()
     }

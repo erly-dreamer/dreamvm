@@ -426,9 +426,10 @@ impl Node {
     /// Run `module:function(args)` on a fresh crash-isolated runner and decode
     /// the result as `T`, awaiting the reply for at most `timeout`.
     ///
-    /// Backpressure-aware: awaits ingress capacity before the eval is queued. On
-    /// timeout the runner is cancelled (killed) and [`EvalError::Timeout`] is
-    /// returned; a raise surfaces as [`EvalError::Raised`].
+    /// Backpressure-aware: awaits ingress capacity before the eval is queued.
+    /// Once queued, the reply has the supplied timeout. On timeout the runner is
+    /// cancelled (killed) and [`EvalError::Timeout`] is returned; a raise
+    /// surfaces as [`EvalError::Raised`].
     ///
     /// # Cancellation
     ///
@@ -670,9 +671,10 @@ impl Node {
     ///
     /// The pipeline is `erl_scan:string/1` -> `erl_parse:parse_form/1` per
     /// form -> `compile:forms/2` -> `erlang:load_module/2`. The VM's code path
-    /// must include the OTP `compiler` and `stdlib` modules. `timeout` covers
-    /// the complete scan, parse, compile, and load pipeline. Once this returns,
-    /// the module is available to [`Self::eval`] and BEAM processes.
+    /// must include the OTP `compiler` and `stdlib` modules. `timeout` covers the
+    /// complete scan, parse, compile, and load pipeline, including waits for VM
+    /// ingress. Once this returns, the module is available to [`Self::eval`] and
+    /// BEAM processes.
     ///
     /// # Errors
     ///
@@ -787,15 +789,17 @@ impl Node {
         Ok(name)
     }
 
-    /// Call an existing process and decode its reply, waiting at most `timeout`.
+    /// Call an existing process and decode its reply.
     ///
     /// Builds the OTP 24+ alias-form envelope `{'$gen_call', {From, [alias |
     /// Ref]}, Req}` and sends it to the resolved server; the reply routes back
-    /// through the channel alias (the `reply_gen_call` local-alias route). On
-    /// timeout the alias is unregistered (a late reply then drops) and
-    /// [`CallError::Timeout`] returned. Global and via destinations resolve
-    /// through their ordinary `whereis_name/1` callbacks. A process handle from
-    /// another VM is rejected before dispatch.
+    /// through the channel alias (the `reply_gen_call` local-alias route). Once
+    /// the call is queued, `timeout` bounds the reply wait. Waiting for bounded
+    /// VM ingress is currently outside that duration. Global and via
+    /// destinations first use the same duration for their ordinary
+    /// `whereis_name/1` callback and then receive a fresh reply timeout. On a
+    /// reply timeout the alias is unregistered, so a late reply is dropped. A
+    /// process handle from another VM is rejected before dispatch.
     ///
     /// # Cancellation
     ///
@@ -842,8 +846,8 @@ impl Node {
     }
 
     /// The thread-tier twin of [`Self::call`]: block the calling thread until the
-    /// reply arrives (or the VM / reply channel closes). It deliberately has no
-    /// timeout.
+    /// reply arrives (or the VM / reply channel closes). This method has no
+    /// timeout; use [`Self::call`] when the wait must be bounded.
     ///
     /// # Panics
     ///
@@ -876,11 +880,10 @@ impl Node {
     ///
     /// Each dest is called through the ordinary [`Self::call`] machinery (its
     /// own alias + reply route), and the calls are awaited concurrently against
-    /// one `timeout`-derived deadline rather than independent ones, so a slow
-    /// server does not extend the wall time past `timeout`. A dest that does not
-    /// reply in time, or whose call errors (dispatch / decode / unresolved),
-    /// lands in `failed`; the OTP `multi_call` shape where `BadNodes` are the
-    /// non-repliers. No new scheduler state -- pure scatter/gather over `call`.
+    /// one `timeout`-derived reply deadline rather than independent reply
+    /// deadlines. Ingress waits and asynchronous name resolution can extend the
+    /// total wall time. A destination that does not reply in time, or whose call
+    /// fails during dispatch, decode, or resolution, lands in `failed`.
     ///
     /// `req` is cloned once per dest, so `R: Clone`.
     ///
@@ -1129,8 +1132,6 @@ impl Node {
     /// Spawn a native Rust gen_server `G`, register it under `name`, and return
     /// a VM-scoped [`ProcessHandle`]. Construction and registration run on the
     /// scheduler thread; the service drive task uses the VM's runtime.
-    ///
-    ///
     /// # Cancellation
     ///
     /// Cancelling the future before it returns reaps any child the scheduler
@@ -1969,9 +1970,7 @@ pub enum SendError {
     /// The blocking path was given a destination that needs async resolution,
     /// or a process handle belonging to another VM.
     Destination(NodeDestError),
-    /// A `reply_via` target term was neither a pid nor an alias ref (a
-    /// structurally invalid reply target -- unreachable for a `ReplyTo` built by
-    /// `classify`, kept honest for the trait's open surface).
+    /// A `reply_via` target term was neither a pid nor an alias reference.
     BadReplyTarget,
 }
 

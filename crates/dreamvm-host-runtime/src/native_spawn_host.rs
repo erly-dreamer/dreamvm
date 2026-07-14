@@ -27,8 +27,8 @@ use tokio::runtime::Handle;
 /// The spawn action a registered native child type carries: run once, on the
 /// scheduler thread, under `&mut Scheduler`.
 ///
-/// Erased over the concrete `GenServer` (or other host) type -- that is the
-/// whole point of the registry.
+/// The registry erases the concrete `GenServer` or fiber type behind this
+/// function pointer.
 pub type NativeChildFactory =
     fn(&mut Scheduler, Atom, EtfTerm, &Handle) -> Result<NativeChildStart, ChildSpawnError>;
 
@@ -68,8 +68,8 @@ impl NativeChildStart {
 ///
 /// Submitted by [`register_native_gen_server!`](crate::register_native_gen_server),
 /// collected by [`SchedulerNativeSpawner`]. Inventory-based rather than a
-/// hardcoded static array so a native crate registers its own types by being
-/// linked in -- the same discipline the BIF and resource registries follow.
+/// hardcoded static array so a native crate registers its own types when it is
+/// linked into the executable.
 pub struct NativeChildType {
     /// The atom `dreamvm:spawn_native/2,3` names this type by.
     pub name: &'static str,
@@ -145,7 +145,7 @@ macro_rules! register_native_typed_gen_server {
 }
 
 // ---------------------------------------------------------------------------
-// The FIBER arm of the registry (v0.8 E5, acceptance element 8)
+// Fiber registrations
 // ---------------------------------------------------------------------------
 
 /// A fiber-backed service that BEAM code can spawn by name, the way
@@ -198,9 +198,8 @@ pub fn spawn_native_fiber<F: NativeFiber>(
     _runtime: &Handle,
 ) -> Result<NativeChildStart, ChildSpawnError> {
     let init_poll_deferred = sched.fiber_polls_deferred();
-    // The fiber's reply route. A fiber has no `Env`, so it answers a gen_call
-    // through a captured `Node` -- whose `deliver` is a NON-BLOCKING `try_send`
-    // onto the scheduler ingress, which is what makes it legal to call from a
+    // A fiber has no `Env`, so it answers a gen_call through a captured `Node`.
+    // That route uses non-blocking scheduler ingress and is safe to call from a
     // body running on the scheduler thread.
     //
     // The thread-tier pool is a fresh default-ceiling semaphore rather than a
@@ -222,7 +221,7 @@ pub fn spawn_native_fiber<F: NativeFiber>(
     let factory = crate::process_tier::sync_spawn_factory(
         Box::new(move |fib: &mut dreamvm_fiber::Fiber<'_>| F::run(fib, node, init_args)),
         name,
-        // The C1 seam links the child to the caller itself, after the factory
+        // The spawn bridge links the child to its caller after this factory
         // returns, so the spec adds no link of its own.
         None,
         false,
@@ -233,11 +232,10 @@ pub fn spawn_native_fiber<F: NativeFiber>(
 
     factory(sched).map(|pid| {
         if init_poll_deferred {
-            // ADR 0033: this host will move the Scheduler to another OS thread,
-            // so the coroutine must remain unstarted until that final thread
-            // claims it. Waiting for its body ack would make this phase wait for
-            // the move it prevents. This is the explicit early-ack exception;
-            // ordinary spawns take the pending path below.
+            // This scheduler will move to its drive thread before polling
+            // fibers. Waiting for the body acknowledgement here would prevent
+            // that move, so this boot path acknowledges only pid, name, and link
+            // creation. Ordinary spawns wait for the body below.
             NativeChildStart::ready(pid)
         } else {
             NativeChildStart::pending(pid, ack_rx)

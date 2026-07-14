@@ -95,8 +95,8 @@ impl RustProcess for SupervisedGenServer {
     }
 }
 
-/// Bring a supervised Rust gen_server all the way up to "live pid, registered
-/// name, init run, host installed" -- everything except its drive task (v0.8 C1).
+/// Bring a supervised Rust gen_server up to a live pid, registered name, and
+/// initialized host, ready for its drive task.
 ///
 /// The shared prologue of [`spawn_gen_server`] and
 /// [`spawn_hibernating_gen_server`]: the two differ only in which drive loop
@@ -105,11 +105,11 @@ impl RustProcess for SupervisedGenServer {
 ///
 /// Follows OTP's `gen_server:init_it/6` (`gen_server.erl:2249-2272`) with the
 /// core's documented simplifications: the pid is minted and `name` registered
-/// atomically FIRST (no caller can race a call to the name before the mailbox is
-/// live), then `G::init(init_args)` runs on the caller's thread. On `init`
-/// failure the process is torn down (name unregistered + slot freed) and
-/// [`GenServerError::InitFailed`] is returned -- never leaking a slot under a
-/// supervisor restart loop.
+/// before initialization, so no caller can race a call to the name before the
+/// mailbox is live. `G::init(init_args)` then runs on the caller's thread. On
+/// initialization failure the process is torn down (name unregistered + slot
+/// freed) and [`GenServerError::InitFailed`] is returned -- never leaking a slot
+/// under a supervisor restart loop.
 ///
 /// The returned `wiring` bundles the scheduler-side channels; a gen_server
 /// answers from its own state and never gates on an authoritative arbitrary-pid
@@ -232,7 +232,7 @@ fn startup_panic_reason(payload: Box<dyn std::any::Any + Send>) -> EtfTerm {
 
 /// Everything `boot_gen_server` produced: a live, registered, mailbox-backed pid
 /// whose drive task has not started yet. Split out so the plain and the
-/// hibernating spawn share ONE boot path (name registration, init, teardown on
+/// hibernating spawn share one boot path (name registration, init, teardown on
 /// failure, host install) and differ only in which drive loop they launch.
 struct GenServerBoot<S> {
     pid: ErlPid,
@@ -394,8 +394,8 @@ where
 /// - `{system, {From, Tag}, Req}` -> [`SubstrateEvent::SysCall`];
 /// - anything else -> [`SubstrateEvent::Message`], which the core's `classify`
 ///   further routes -- a `{'$gen_cast', Msg}` to `handle_cast`, and a trapped
-///   `{'EXIT', From, Reason}` / `{'DOWN', ...}` (which arrive as ordinary
-///   mailbox messages, this process traps exits) to `handle_info`.
+///   `{'EXIT', From, Reason}` / `{'DOWN', ...}` received as ordinary mailbox
+///   messages to `handle_info`.
 fn decode_event(etf: &EtfTerm) -> SubstrateEvent {
     if let Some(envelope) = GenCallEnvelope::try_from_term(etf) {
         return SubstrateEvent::GenCall { envelope };
@@ -519,7 +519,7 @@ async fn drive<G: GenServer>(
     shutdown::<G>(state);
 }
 
-/// The hibernating drive loop (v0.8 F1): [`drive`] plus an idle deadline.
+/// The hibernating drive loop: [`drive`] plus an idle deadline.
 ///
 /// Identical message handling -- it calls the same [`serve_one`] -- and differs
 /// only in how it WAITS. After `hibernate_after` of silence the server trades its

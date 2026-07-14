@@ -389,10 +389,14 @@ pub trait TypedGenServer: Send + Sized + 'static {
         None
     }
 
-    /// Whether the service traps EXIT signals (default `true`, OTP's
-    /// `proc_lib`-spawned gen_server semantics).
+    /// Whether the service turns linked exits into messages.
+    ///
+    /// The default is `false`, matching an ordinary OTP `gen_server`. Override
+    /// this only when [`handle_info`](Self::handle_info) or
+    /// [`handle_foreign`](Self::handle_foreign) needs to handle `{'EXIT', ...}`
+    /// messages explicitly.
     fn trap_exit() -> bool {
-        true
+        false
     }
 
     /// Called when the service is stopping. `reason` is an open exit term.

@@ -195,6 +195,12 @@ Current quality-of-life candidates:
   exposing scheduler-owned state to host tasks. The daemon now boots on the
   scheduler's final thread, and internal `AwaitMailbox` specialists can resume
   one short continuation before bytecode continues.
+- **End-to-end host-operation deadlines.** The timeout on async `Node` eval and
+  call operations starts after bounded ingress accepts the request. A `global`
+  or `via` call can also spend one full timeout resolving the name and then a
+  second timeout awaiting the reply. Make these deadlines cover ingress,
+  resolution, execution, and reply as one operation, while preserving alias and
+  eval-runner cleanup on cancellation.
 - **Rust supervision dynamic children.** Keep the application facade on
   `Node::spawn_supervisor`, without exposing scheduler-level factories or raw
   start machinery. Add explicit dynamic-child operations before considering a

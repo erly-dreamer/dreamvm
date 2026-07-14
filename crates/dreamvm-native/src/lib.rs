@@ -357,6 +357,48 @@ pub mod process {
     //! messages while an asynchronous reply is prepared. DREAM routes the
     //! future's typed result through the original gen_call alias.
     //!
+    //! By default, a typed service exits when a linked process exits, as an OTP
+    //! `gen_server` does. Override
+    //! [`TypedGenServer::trap_exit`] only when the service needs linked exits as
+    //! mailbox messages.
+    //!
+    //! ### Starting a typed service from BEAM
+    //!
+    //! A service started by Rust code is constructed normally and passed to
+    //! [`Node::spawn_typed_gen_server`]. To let an Erlang or Elixir supervisor
+    //! start the same service through `dreamvm:spawn_native/2,3`, register a
+    //! constructor at link time:
+    //!
+    //! ```
+    //! # #[cfg(feature = "beam")]
+    //! # mod example {
+    //! use dreamvm_native::prelude::*;
+    //!
+    //! struct Pool;
+    //!
+    //! impl TypedGenServer for Pool {
+    //!     type Calls = NoMessage;
+    //!     type Cast = NoMessage;
+    //!     type Info = NoMessage;
+    //!
+    //!     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+    //!         TypedAction::Continue
+    //!     }
+    //! }
+    //!
+    //! fn from_beam_args(_args: EtfTerm) -> Result<Pool, EtfTerm> {
+    //!     Ok(Pool)
+    //! }
+    //!
+    //! register_native_typed_gen_server!(pool, Pool, from_beam_args);
+    //! # }
+    //! ```
+    //!
+    //! The macro adds the type atom and constructor to the executable's native
+    //! child registry. It does not start a process by itself. The constructor
+    //! runs for each `dreamvm:spawn_native(pool, InitArgs)` request and returns
+    //! either a fresh service value or a BEAM error term.
+    //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], and [`Ref`] are the identity
     //! types the host API speaks.
     //!

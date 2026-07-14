@@ -22,7 +22,7 @@ use dreamvm_host_runtime::{
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, Inspect, TermRef};
-use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_process::{ExitReason, ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
@@ -155,6 +155,23 @@ impl HandleCall<DeferredAdd> for DeferredCalc {
 impl HandleCall<Ping> for DeferredCalc {
     fn handle_call(&mut self, _request: Ping) -> TypedCallReply<i64> {
         TypedCallReply::Reply(7)
+    }
+}
+
+/// A typed service that explicitly turns linked exits into mailbox messages.
+struct TrappingTypedService;
+
+impl TypedGenServer for TrappingTypedService {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+
+    fn trap_exit() -> bool {
+        true
     }
 }
 
@@ -332,6 +349,68 @@ fn sum_and_foreign(reply: &DreamTerm) -> (i64, i64) {
 // ===========================================================================
 // Tests.
 // ===========================================================================
+
+#[test]
+fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let default_pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("default_typed_exit"),
+        Calc { foreign_count: 0 },
+        rt.handle(),
+    )
+    .expect("spawn default-policy typed server");
+    let default_peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    assert!(
+        sched.process_table_mut().link(&default_pid, &default_peer),
+        "default-policy typed server and peer must link"
+    );
+    sched.process_table_mut().exit_process(
+        &default_peer,
+        ExitReason::Abnormal(atom_term("peer_failed")),
+    );
+
+    for _ in 0..20 {
+        let _ = sched.run_one();
+        if sched.process_table().get(&default_pid).is_none() {
+            break;
+        }
+    }
+    assert!(
+        sched.process_table().get(&default_pid).is_none(),
+        "typed gen_servers must use OTP's non-trapping default"
+    );
+
+    let trapping_pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("trapping_typed_exit"),
+        TrappingTypedService,
+        rt.handle(),
+    )
+    .expect("spawn trapping typed server");
+    let trapping_peer = sched.process_table_mut().spawn(SpawnOpts::default());
+    assert!(
+        sched
+            .process_table_mut()
+            .link(&trapping_pid, &trapping_peer),
+        "trapping typed server and peer must link"
+    );
+    sched.process_table_mut().exit_process(
+        &trapping_peer,
+        ExitReason::Abnormal(atom_term("peer_failed")),
+    );
+
+    for _ in 0..20 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        sched.process_table().get(&trapping_pid).is_some(),
+        "an explicit trap_exit opt-in must keep the typed server alive"
+    );
+}
 
 /// (b) A raw wire `$gen_call` carrying the exact `{add, A, B}` shape reaches the
 /// typed service and gets a typed reply -- the Elixir-caller stand-in, decoded

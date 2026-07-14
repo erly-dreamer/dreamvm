@@ -1,26 +1,9 @@
-//! v0.8 C1 proof: a Rust service defined via the `erly-genserver-core`
-//! `GenServer` callbacks runs SUPERVISED on a real DREAM scheduler and answers
-//! ordinary BEAM `gen_server:call` / `gen_server:cast`, with receive-timeout and
-//! `handle_continue` semantics -- the default service home (the two-home rule's
-//! Home 1).
+//! Raw Rust gen_server integration on a running DREAM scheduler.
 //!
-//! The full seam against the REAL pieces, nothing mocked:
-//!
-//! - a real `dreamvm_sched::Scheduler` owning a real `ProcessTable` (so the C2
-//!   `drain_host_ops`, the per-slot `drive_rust_hosts`, and the A6 timer wheel
-//!   all run end to end);
-//! - the real `dreamvm_host_runtime::spawn_gen_server` install path (mint pid +
-//!   register name + `G::init` + launch the tokio drive task) on a real tokio
-//!   runtime;
-//! - the real `erly-genserver-core` callback dispatch driven over
-//!   `DreamSubstrateTx`.
-//!
-//! A caller enqueues the exact `{'$gen_call', {From, Mref}, Req}` wire term
-//! `gen_server:call` emits (and `{'$gen_cast', Msg}` for `cast`) and reads back
-//! the `{Mref, Reply}` reply from its own mailbox -- the same construction the
-//! seven shipped `DreamSubstrateTx` host round-trips use (a full real-`.beam`
-//! `gen_server:call` differential, loading gen/gen_server under a running
-//! daemon, is the acceptance-tier proof the file host defers to "C4").
+//! The tests exercise registration, callback dispatch, calls, casts,
+//! receive-timeouts, continuations, linked exits, termination, and failure
+//! cleanup. Callers send the standard gen_call and gen_cast wire terms and read
+//! replies from ordinary process mailboxes.
 
 #![cfg(feature = "beam")]
 

@@ -154,6 +154,11 @@ open `EtfTerm` reason. That reason is passed to `terminate` and becomes the
 process exit reason. A stop-without-reply leaves the caller waiting until its
 own timeout, just like the corresponding OTP gen_server return.
 
+Typed services do not trap linked exits by default. This matches an ordinary
+OTP `gen_server`: an abnormal linked exit stops the service. Override
+`TypedGenServer::trap_exit` only when `handle_info` or `handle_foreign` needs to
+receive `{'EXIT', Pid, Reason}` messages.
+
 `TypedCallReply::defer(future)` returns the service to its receive loop and
 sends the future's typed value later. `defer_timeout` also arms the service's
 receive timeout; `defer_hibernate` hibernates it. The future runs independently
@@ -247,7 +252,7 @@ is a double panic.
 
 ## Timeouts and cancellation
 
-The async `Node` methods own their explicit timeout:
+The async `Node` methods clean up the work governed by their explicit timeout:
 
 - `Node::eval(..., timeout)` and `Node::eval_terms(..., timeout)` unregister
   their reply alias and kill the temporary eval runner when the timeout expires
@@ -261,6 +266,12 @@ The async `Node` methods own their explicit timeout:
   and the target server is not killed.
 - Fiber call deadlines remove their pending reply and monitor state. A timeout
   does not kill the target.
+
+For `Node::eval` and direct-destination `Node::call`, the timeout starts after
+the bounded ingress queue accepts the request. A global or via call uses the
+duration once for name resolution and again for the reply. The interop backlog
+tracks making these end-to-end deadlines; callers that need a hard wall-clock
+bound should wrap the whole future in their async runtime's timeout as well.
 
 `eval_blocking`, `call_blocking`, and `compile_and_load_blocking` have no
 timeout. They park the calling OS thread until a reply arrives or the VM closes
