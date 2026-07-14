@@ -45,6 +45,22 @@ same executable; no loose `ebin`, application source, or system Elixir runtime
 is available to the child. The panic report in its captured output is expected:
 only the counter process dies, and its Elixir supervisor replaces it.
 
+## Work on the Elixir side
+
+The assembled executable is also the project's Elixir tool during development:
+
+```console
+./build/bin/dreamvm mix run --no-start -e 'IO.inspect(SupervisedCounter.__info__(:functions))'
+./build/bin/dreamvm mix test
+```
+
+Mix compiles current source and `priv` files into its ordinary `_build`
+directory. Those filesystem paths take precedence over the bundled production
+copy, while the linked Rust service and embedded language runtime stay
+available. Re-running the command recompiles changed files. A Phoenix project
+uses the same shape with `./build/bin/my_app mix phx.server`; Phoenix remains
+responsible for watching files and requesting reloads.
+
 The native crate names only the public `dreamvm-native` package. While DREAM's
 crates remain unpublished, `dreamvm build` resolves that exact package version
 from the source bundle carried by the distribution CLI.

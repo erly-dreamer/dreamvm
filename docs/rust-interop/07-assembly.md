@@ -440,8 +440,22 @@ Runtime configuration and secrets remain separate from `dream.build.toml` and
 are not embedded automatically.
 
 For development, keep using filesystem code paths such as `-pa`, `-pz`,
-`ERL_LIBS`, or `[code].paths` in `dream.toml`. Assembly does not yet provide a
-filesystem overlay or watch mode for Mix recompilation and Phoenix code reload.
+`ERL_LIBS`, or `[code].paths` in `dream.toml`. They take precedence over the
+bundled baseline. An assembled Elixir application can run its normal Mix tasks
+directly:
+
+```console
+./build/bin/my_app mix run
+./build/bin/my_app mix test
+./build/bin/my_app mix phx.server
+```
+
+Mix compiles current source and `priv` resources into `_build`; later commands
+recompile changed files. Phoenix's own code reloader keeps its usual role of
+watching the project and asking Mix to compile. DREAM does not add a second
+watcher or replace the framework's reload policy. The supervised-counter
+preflight check exercises this overlay twice, including a changed resource,
+with no host Erlang, Elixir, or Mix executable available.
 
 ## Inspect or keep the generated Cargo project
 

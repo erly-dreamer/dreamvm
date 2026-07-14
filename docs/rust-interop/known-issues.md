@@ -49,9 +49,11 @@ still relies on host-supplied inputs; pinned runtime acquisition and a
 fine-grained content manifest remain open.
 
 The application bundle is an immutable production baseline. Loose `-pa`,
-`-pz`, `ERL_LIBS`, and configured code paths work separately, but the assembly
-model has no explicit filesystem overlay, precedence contract, watch mode, or
-invalidation path for Mix recompilation and Phoenix code reload.
+`-pz`, `ERL_LIBS`, configured code paths, and Mix `_build` output take
+precedence over it. The checked supervised-counter workflow recompiles changed
+Elixir source and `priv` resources through the assembled executable. DREAM does
+not provide its own watcher; Phoenix-specific reload acceptance and equivalent
+checked rebar3 and Gleam development loops remain open.
 
 Owner: mixed-language assembly and code loading in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).

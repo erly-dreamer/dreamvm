@@ -1117,6 +1117,82 @@ fn check_source_free_erl_eval(
     Ok(())
 }
 
+fn write_supervised_counter_overlay(project: &std::path::Path, marker: &str) -> Result<(), String> {
+    let source = project.join("lib/supervised_counter.ex");
+    let resource = project.join("priv/overlay-marker.txt");
+    std::fs::create_dir_all(source.parent().expect("source file has a parent"))
+        .map_err(|error| format!("cannot create development overlay source directory: {error}"))?;
+    std::fs::create_dir_all(resource.parent().expect("resource file has a parent"))
+        .map_err(|error| format!("cannot create development overlay priv directory: {error}"))?;
+    std::fs::write(
+        source,
+        format!(
+            "defmodule SupervisedCounter do\n  def overlay_snapshot do\n    resource =\n      :supervised_counter\n      |> Application.app_dir(\"priv/overlay-marker.txt\")\n      |> File.read!()\n      |> String.trim()\n\n    {{{marker:?}, resource}}\n  end\nend\n"
+        ),
+    )
+    .map_err(|error| format!("cannot write development overlay source: {error}"))?;
+    std::fs::write(resource, format!("resource-{marker}\n"))
+        .map_err(|error| format!("cannot write development overlay resource: {error}"))
+}
+
+fn run_supervised_counter_overlay(
+    binary: &std::path::Path,
+    project: &std::path::Path,
+    marker: &str,
+) -> Result<(), String> {
+    let home = project.join("home");
+    std::fs::create_dir_all(&home)
+        .map_err(|error| format!("cannot create development overlay home: {error}"))?;
+    let output = Command::new(binary)
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", project)
+        .args([
+            "mix",
+            "run",
+            "--no-start",
+            "-e",
+            "IO.puts(\"DREAM_OVERLAY=#{inspect(SupervisedCounter.overlay_snapshot())}\")",
+        ])
+        .output()
+        .map_err(|error| format!("failed to run assembled development overlay: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "assembled development overlay failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected = format!("DREAM_OVERLAY={{\"{marker}\", \"resource-{marker}\"}}");
+    if !stdout.lines().any(|line| line == expected) {
+        return Err(format!(
+            "assembled development overlay did not load {expected:?}:\n{stdout}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_supervised_counter_development_overlay(example: &std::path::Path) -> Result<(), String> {
+    let project = tempfile::tempdir()
+        .map_err(|error| format!("cannot create development overlay project: {error}"))?;
+    std::fs::copy(example.join("mix.exs"), project.path().join("mix.exs"))
+        .map_err(|error| format!("cannot copy development overlay mix.exs: {error}"))?;
+    let binary = example.join(format!("build/bin/dreamvm{}", std::env::consts::EXE_SUFFIX));
+
+    write_supervised_counter_overlay(project.path(), "source-one")?;
+    run_supervised_counter_overlay(&binary, project.path(), "source-one")?;
+
+    // Mix detects source freshness from filesystem metadata. Cross a complete
+    // timestamp tick so filesystems with one-second precision cannot reuse the
+    // first compilation accidentally.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    write_supervised_counter_overlay(project.path(), "source-two")?;
+    run_supervised_counter_overlay(&binary, project.path(), "source-two")
+}
+
 fn cmd_check_supervised_counter() -> Result<(), String> {
     let metadata = workspace_metadata()?;
     let root = std::path::PathBuf::from(metadata.workspace_root.as_str());
@@ -1166,6 +1242,8 @@ fn cmd_check_supervised_counter() -> Result<(), String> {
                 .to_owned(),
         );
     }
+
+    check_supervised_counter_development_overlay(&example)?;
 
     let tests = Command::new("mise")
         .current_dir(&example)
