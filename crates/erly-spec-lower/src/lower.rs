@@ -301,16 +301,12 @@ fn is_singleton_key(ctx: &TypeCtx, key: Type) -> bool {
 /// A record type `#R{...}`.
 ///
 /// Erlang records are tagged tuples `{R, Field1, ..., FieldN}`, but the
-/// field *list* (declaration order + arity) lives in the `-record`
-/// attribute, not in the type form -- and `erly-spec`'s `SpecDb`
-/// carries no record table to thread here. Emitting a fixed tuple from
-/// the field *overrides* alone would put fields at hash-random positions
-/// (a soundness hazard), so we lower to `tuple()` (any-arity tuple).
-/// This is the documented v0.1 approximation (see the scope doc's
-/// Out-of-scope "Deferred" entry); the record's first element is the
-/// name atom `R`, but without the field list we cannot pin the arity, so
-/// the precise tagged-tuple lowering is deferred until a record table is
-/// threaded in.
+/// field list (declaration order + arity) lives in the `-record`
+/// attribute, not in the type form, and `SpecDb` carries no record table
+/// to thread here. Emitting a fixed tuple from the field overrides alone
+/// would put fields at arbitrary positions (a soundness hazard), so the
+/// lowering widens to `tuple()` (any-arity tuple). A concrete tagged
+/// tuple is still a subtype of this result.
 fn lower_record(ctx: &TypeCtx) -> Type {
     ctx.tuple_any()
 }
@@ -391,28 +387,21 @@ fn lower_local_call(
     ctx.any()
 }
 
-/// The canonical set of `(name, arity)` pairs that `lower_builtin` recognises.
-///
-/// This is the single source of truth for the builtin-type set.
-/// `is_builtin_type` is derived from it; `lower_builtin`'s match arms must
-/// each correspond to an entry here. The pinning test
-/// `builtin_types_const_covers_lower_builtin` enforces that every entry
-/// actually fires a `lower_builtin` arm (catches const entries with no arm;
-/// reverse drift surfaces as dead-code warnings or oracle failures).
+/// The canonical set of `(name, arity)` pairs that `lower_builtin`
+/// recognises. `is_builtin_type` is derived from it, and every
+/// `lower_builtin` match arm corresponds to an entry here.
 ///
 /// `record/0` is an OTP-29 predefined type added with native records
-/// (`-type record() :: record().` in `erts/preloaded/src/erlang.erl`);
-/// `erl_internal:is_type(record, 0) -> true`. Dialyzer's `erl_types`
-/// keeps `t_record()` as its own lattice node distinct from `t_tuple()`,
-/// but erly's lattice has no record-specific encoding and there is no
-/// engineering blocker to adding one. The OTP-faithful approximation is
-/// `tuple()`: every record value is a tagged tuple, so `tuple()` is a
-/// sound supertype that participates correctly in subtyping (a record
-/// value matches `tuple()` checks, and intersecting `record()` with a
-/// shape-specific tuple does not collapse to `none`). This is an
-/// approximation that loses the record-vs-arbitrary-tuple distinction;
-/// a dedicated lattice variant is deferred until a consumer surfaces
-/// that needs the distinction.
+/// (`-type record() :: record().` in `erts/preloaded/src/erlang.erl`;
+/// `erl_internal:is_type(record, 0) -> true`). Dialyzer's `erl_types`
+/// keeps `t_record()` as its own lattice node distinct from `t_tuple()`;
+/// this crate's lattice has no record-specific encoding, so `record/0`
+/// lowers to `tuple()`. Every record value is a tagged tuple, so
+/// `tuple()` is a sound supertype that participates correctly in
+/// subtyping (a record value matches `tuple()` checks, and intersecting
+/// `record()` with a shape-specific tuple does not collapse to `none`).
+/// The tradeoff is that the record-vs-arbitrary-tuple distinction is
+/// lost.
 pub(crate) const BUILTIN_TYPES: &[(&str, usize)] = &[
     // Universals.
     ("any", 0),
@@ -490,9 +479,7 @@ pub(crate) fn is_builtin_type(name: &str, arity: usize) -> bool {
 /// the name is not a known built-in (the caller decides whether that is
 /// a user type or a fall-through to `any()`).
 ///
-/// Every arm here must correspond to an entry in [`BUILTIN_TYPES`], which
-/// is the single source of truth for the builtin-type set. The pinning
-/// test `builtin_types_const_covers_lower_builtin` enforces this.
+/// Every arm here corresponds to an entry in [`BUILTIN_TYPES`].
 fn lower_builtin(
     ctx: &TypeCtx,
     name: &str,

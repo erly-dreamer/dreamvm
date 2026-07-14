@@ -31,8 +31,8 @@ impl TypeParamScope {
     }
 
     /// Bind `name` to a fresh [`ParamId`], returning it. If `name` is
-    /// already bound (a duplicate parameter -- malformed but accepted
-    /// defensively), the existing id is reused rather than shadowed.
+    /// already bound (a duplicate parameter, malformed but accepted), the
+    /// existing id is reused rather than shadowed.
     pub fn bind(&mut self, name: &str) -> ParamId {
         if let Some(&id) = self.bindings.get(name) {
             return id;

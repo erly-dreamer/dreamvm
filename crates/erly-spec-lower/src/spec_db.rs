@@ -33,9 +33,9 @@ use crate::lower::{LocalScope, is_builtin_type, lower_type_expr_in};
 use crate::scope::TypeParamScope;
 
 /// A lowered `-spec` / `-callback`: one [`LoweredClause`] per
-/// `;`-separated clause. The structured form (not a collapsed
-/// `function()` type) is what inference and the stdlib generator both
-/// want.
+/// `;`-separated clause. Keeping the clauses structured (rather than
+/// collapsing to a single `function()` type) preserves per-clause
+/// argument and return shapes for signature comparison and checking.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoweredSpec {
     /// One entry per `;`-separated clause.
@@ -65,19 +65,19 @@ pub struct LoweredSpecs {
     pub callbacks: BTreeMap<FunctionRef, LoweredSpec>,
     /// Lowered local `-type` / `-opaque` bodies, in declaration order.
     ///
-    /// A consumer that lowers and uses types in the *same* ctx ignores
-    /// this -- the lattice resolves references through the ctx body table
-    /// `lower_spec_db` populates. It exists for the stdlib corpus
-    /// generator, which lowers in one ctx and emits builder source that
-    /// reconstructs the types in the consumer's ctx: it re-emits each
-    /// transparent body as a `define_body` registration, and skips opaque
-    /// bodies (D-OPAQUE-VIEW makes them nominal outside their module).
+    /// A consumer that lowers and uses types in the same ctx can ignore
+    /// this: the lattice resolves references through the ctx body table
+    /// that [`lower_spec_db`] populates. The vec is for a consumer that
+    /// lowers types in one ctx and re-emits them into another: re-emit
+    /// each transparent body as a `define_body` registration, and skip
+    /// opaque bodies (they stay nominal outside their defining module).
     pub type_bodies: Vec<LoweredTypeBody>,
 }
 
-/// A single lowered local type body: its `TypeRef`, type-parameter
-/// `arity`, the lowered body `Type`, and whether it was declared
-/// `-opaque` (so a re-emitting consumer can honour D-OPAQUE-VIEW).
+/// A single lowered local type body: its [`TypeRef`], type-parameter
+/// arity, the lowered body [`Type`], and whether it was declared
+/// `-opaque` (a re-emitting consumer skips opaque bodies, since they
+/// stay nominal outside their defining module).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoweredTypeBody {
     /// The declared type's identity (`module:name/arity`).
@@ -215,8 +215,8 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
 ///    declaration's positional `Var` params in order.
 ///
 /// A non-built-in type with a self-referential body is a degenerate
-/// user-defined type and is left exactly as today (the existing recursive-
-/// type path handles it).
+/// user-defined type and is left as-is; the recursive-type path handles
+/// it.
 fn is_predefined_builtin_marker(type_ref: &TypeRef, decl: &erly_spec::TypeDecl) -> bool {
     let name = type_ref.name().as_str();
     let arity = decl.params.len();
