@@ -182,9 +182,10 @@ let spec = ProcessSpec::fiber(name, move |fiber| {
 The current `Fiber` surface provides receive, timed receive, reference-selective
 receive, sleep, self pid, send, call, local multi-call, pg monitoring, and
 local and distributed pid lifecycle effects, node monitoring, and timer
-effects. It does not dereference to `Env` and does not yet provide eval. The
-[interop issue register](known-issues.md) tracks that incomplete effect
-surface.
+effects. It can also evaluate a BEAM MFA with `eval` or `eval_terms`, parking
+the coroutine while a crash-isolated runner executes the call. It does not
+dereference to `Env`; scheduler-owned effects stay explicit methods on the
+fiber handle.
 
 Fiber methods that need process-table access may park for a scheduler slot even
 when the corresponding BEAM operation is normally immediate. For example, the

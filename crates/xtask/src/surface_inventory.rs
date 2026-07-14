@@ -712,7 +712,7 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
         "`ExitReasonExt` is sealed because it is an extension trait for the concrete\n\
          `ExitReason` type and no generic API consumes downstream implementations.\n\
          Application traits such as `Encode`, `Decode`, `Request`,\n\
-         `TypedGenServer`, `Resource`, `ChildFactory`, and `IntoDest` remain open\n\
+         `TypedGenServer`, `Resource`, and `IntoDest` remain open\n\
          for downstream implementations."
     );
     let _ = writeln!(s);

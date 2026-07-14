@@ -274,7 +274,7 @@ module.
 `ExitReasonExt` is sealed because it is an extension trait for the concrete
 `ExitReason` type and no generic API consumes downstream implementations.
 Application traits such as `Encode`, `Decode`, `Request`,
-`TypedGenServer`, `Resource`, `ChildFactory`, and `IntoDest` remain open
+`TypedGenServer`, `Resource`, and `IntoDest` remain open
 for downstream implementations.
 
 DREAM does not apply `#[non_exhaustive]` across the API before 1.0. ADR
