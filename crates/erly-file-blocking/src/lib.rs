@@ -1,28 +1,79 @@
-//! Live client for `file:read_file/1`, `file:list_dir/1`, and
-//! `file:read_file_info/1`.
+//! Blocking client for OTP file-system queries.
 //!
-//! This crate wraps the sans-io `erly-file` codec with a blocking I/O
-//! adapter and exposes the three BIFs as direct method calls on
-//! [`FileClient`].
+//! Connects to a BEAM node over the Erlang distribution protocol and reads
+//! files, lists directories, and stats paths with typed results. Owns the
+//! dist connection; each method is a synchronous round-trip.
 //!
-//! ## Entry points
+//! ## Quick start
 //!
-//! - [`FileClient::connect`] -- standalone Mode-A consumer (fabricated identity,
-//!   no `erly-node-blocking` needed). Uses [`erly_erldist_blocking::DistConnection`].
-//! - [`FileClient::with_adapter`] -- non-default transports (TLS, bespoke
-//!   adapters) and test injection via `MockAdapter`. Per ADR 0024, a future
-//!   `with_node(&Node)` entry point will cover multi-family adapter sharing.
+//! ```no_run
+//! use erly_file_blocking::{
+//!     ConnectOptions, DFlags, FileClient, HandshakeIdentity, HandshakeRole,
+//! };
+//! use erly_symbols::NodeName;
 //!
-//! ## Default cap
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
 //!
-//! `read_file` applies a default cap of 16 MiB. Use [`FileClient::read_file_with_max`]
-//! for an explicit cap when the file size is known to be bounded differently.
+//! let mut client = FileClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).unwrap();
 //!
-//! See `docs/crates/erly-file-blocking.md` for full scope, behavioural
-//! guarantees, and test strategy.
+//! let hostname = client.read_file("/etc/hostname").unwrap();
+//! let entries = client.list_dir("/etc").unwrap();
 //!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Sans-io rule: std::net
-//! only, no tokio, no async-std.
+//! client.close();
+//! ```
+//!
+//! ## Background
+//!
+//! This crate is the blocking sibling of the file family. The sans-io codec
+//! (`erly-file`) owns the wire shapes and reply parsers; this crate owns the
+//! connection lifecycle and the request/reply round-trip. You call
+//! [`FileClient::connect`], invoke methods, and get typed values back without
+//! hand-assembling RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of calling
+//! `rpc:call(Node, file, read_file, [Path])` from an Erlang shell, except the
+//! reply is typed (`Vec<u8>` rather than a raw binary, [`FileInfo`] rather than
+//! a `#file_info{}` record tuple).
+//!
+//! If you need full protocol control (custom transport, pooling, etc.), use the
+//! `erly-file` codec directly.
+//!
+//! ## Main entry points
+//!
+//! - [`FileClient`] - the client handle. Construct via
+//!   [`FileClient::connect`] (standalone) or [`FileClient::with_adapter`]
+//!   (pre-existing transport).
+//! - **Query methods**: `read_file`, `read_file_with_max`, `list_dir`,
+//!   `read_file_info`, `read_file_info_with_opts`.
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`FileInfo`], [`FileType`], [`Access`], etc.) are
+//! re-exported so you do not need a separate `erly-file` dependency for the
+//! common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-file` - the sans-io codec. Use directly if you drive your own
+//!   transport.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call blocks
+//! until the reply arrives or the configured timeout expires. [`FileClient`] is
+//! not `Clone`; share it via `Arc<Mutex<>>` if multiple callers need access.
+//!
+//! `read_file` applies a default cap of [`DEFAULT_MAX_BYTES`] (16 MiB) to bound
+//! heap use when the file size is not known in advance. Override per-call with
+//! [`FileClient::read_file_with_max`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -33,3 +84,8 @@ mod error;
 pub use client::{DEFAULT_MAX_BYTES, FileClient};
 pub use erly_file::{Access, FileError, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 pub use error::FileClientError;
+
+// Re-export the upstream dist / connection types consumers compose with, so a
+// live-client consumer does not need a second dep just to name them.
+pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
+pub use erly_erldist_blocking::{Adapter, ConnectOptions};

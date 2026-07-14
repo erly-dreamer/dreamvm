@@ -18,9 +18,9 @@ use crate::error::FileClientError;
 
 /// Default cap for `read_file`: 16 MiB.
 ///
-/// This is a correctness bound, not a security limit. It prevents accidentally
-/// consuming unbounded heap when reading a large file. Use
-/// [`FileClient::read_file_with_max`] to override.
+/// Bounds heap use when reading a file whose size is not known in advance.
+/// This is a memory bound, not a defence against untrusted input. Override
+/// per-call with [`FileClient::read_file_with_max`].
 pub const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// A live connection to a remote BEAM node for file-system inspection.
@@ -41,9 +41,6 @@ impl FileClient<DistConnection> {
     /// Performs the full EPMD lookup + dist handshake via
     /// [`erly_erldist_blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
-    ///
-    /// Entry point: standalone Mode-A consumer per ADR 0022. The identity
-    /// is fabricated (`LocalCaller::try_from(local)`); no `erly-node-blocking` needed.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -57,13 +54,13 @@ impl FileClient<DistConnection> {
 impl<A: Adapter> FileClient<A> {
     /// Build a `FileClient` from caller-supplied parts.
     ///
-    /// First-class entry point for non-default transports (TLS, bespoke
-    /// adapters) and for tests using `MockAdapter`. Production code that
-    /// wants plaintext dist uses [`FileClient::connect`].
-    ///
-    /// Per ADR 0024, `with_node` is the upcoming entry point for sharing an
-    /// existing `erly-node-blocking` adapter; `with_adapter` is the current
-    /// low-level building block.
+    /// Constructor for sharing an existing adapter across multiple BIF families
+    /// or wiring a non-default transport (TLS, bespoke). Bypasses
+    /// [`FileClient::connect`] when the consumer already holds an
+    /// authenticated `(adapter, rpc, peer_info)` triple, letting several client
+    /// constructors share a single connection without re-running EPMD lookup +
+    /// dist handshake. Also the entry point tests use to drive the lifecycle
+    /// through a recording `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
