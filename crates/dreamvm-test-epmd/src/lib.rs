@@ -1,20 +1,15 @@
-//! Shared in-process EPMD harness for the distribution / node integration tests.
+//! A private in-process EPMD daemon for integration tests.
 //!
-//! Both `dreamvm-node` (`DreamNode::listen` registers with EPMD) and
-//! `dreamvm-distribution` (`DistServer::bind` registers via the public erly
-//! `bind`) need a live daemon for their acceptor tests. We run the erly-owned
-//! EPMD daemon ([`erly_epmd_host_tokio::EpmdHost`]) *in process* on an ephemeral
-//! port and tear it down on drop, so the suites never touch a system-wide daemon
-//! and can run in parallel. Previously the harness shelled out to the external
-//! OTP `epmd` binary; the in-process daemon removes that dependency entirely
-//! (epmd is now always available, so the old self-skip is gone).
+//! Distribution and node tests need a live daemon for registration and lookup.
+//! [`EpmdGuard`] runs the erly-owned EPMD host on an OS-assigned loopback port
+//! and tears it down on drop, so suites do not touch a system-wide daemon and
+//! can run in parallel.
 //!
 //! The in-process daemon speaks the real EPMD protocol (ALIVE2_REQ register,
 //! PORT_PLEASE2_REQ, NAMES_REQ) and honours EPMD's unregister-on-connection-close
 //! semantics (`epmd_srv.c:615-635`), so DREAM nodes that register via
 //! `erly_epmd_tokio::EpmdClient` against this daemon's [`EpmdGuard::addr`] behave
-//! exactly as they would against C `epmd` -- the client registration lifecycle is
-//! unchanged.
+//! with the same registration lifecycle they use against C `epmd`.
 //!
 //! # OTP reference
 //!
@@ -46,19 +41,6 @@ pub struct EpmdGuard {
 }
 
 impl EpmdGuard {
-    /// Bind the in-process EPMD daemon to an OS-assigned ephemeral loopback port
-    /// and start serving.
-    ///
-    /// Returns `Some` once the daemon is bound and its accept loop is running.
-    /// The `Option` return is retained for source-compatibility with the call
-    /// sites (which previously skipped on `None`); the in-process daemon binds
-    /// `127.0.0.1:0` directly, so binding only fails on a genuine OS error, in
-    /// which case the test should fail rather than silently skip -- callers now
-    /// `expect`/`unwrap` instead of skipping.
-    pub fn start_on_free_port() -> Option<Self> {
-        Some(Self::start())
-    }
-
     /// Bind the in-process EPMD daemon to an OS-assigned ephemeral loopback port
     /// and start serving. Panics if the daemon cannot bind (a genuine OS
     /// failure, not a missing-toolchain skip).
