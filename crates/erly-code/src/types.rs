@@ -1,12 +1,14 @@
 //! Typed reply shapes for the `code` BIF family.
 //!
-//! `ModuleEntry` holds one element of the `all_loaded/0` list.
-//! `ModuleSource` represents the file-or-special-atom where a module lives.
-//! `ModuleStatus` represents the four states `module_status/1` returns.
-//! `PurgeResult` wraps the `purge/1` boolean: did the purge kill processes?
-//! `SoftPurgeResult` is the critical two-variant sum for `soft_purge/1`:
-//! the caller MUST distinguish between "purge succeeded" and "purge was
-//! blocked because a process is still using the old version".
+//! - [`ModuleEntry`] -- one element of the `all_loaded/0` list.
+//! - [`ModuleSource`] -- the file-or-special-atom where a module lives.
+//! - [`ModuleStatus`] -- the four states `module_status/1` returns.
+//! - [`CodeMode`] -- the two `get_mode/0` values (`interactive`, `embedded`).
+//! - [`PurgeResult`] -- wraps the `purge/1` boolean as `did_kill`.
+//! - [`SoftPurgeResult`] -- the two-variant sum for `soft_purge/1`. The
+//!   caller must distinguish "purge succeeded" from "purge was blocked
+//!   because a process is still using the old version"; that is why this
+//!   is a sum type rather than a boolean.
 //!
 //! Reference: `lib/kernel/src/code.erl` and
 //! `lib/kernel/doc/references/code.md`.

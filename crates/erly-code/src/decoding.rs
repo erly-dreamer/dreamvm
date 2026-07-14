@@ -19,7 +19,7 @@
 //!   `PurgeResult`.
 //! - [`parse_soft_purge_reply`]: decodes the `soft_purge/1` boolean as a
 //!   typed `SoftPurgeResult`. **`false` -> `BlockedByProcess`, not an
-//!   error.** The distinction is load-bearing for callers.
+//!   error.** Callers must handle this variant explicitly.
 //!
 //! **No fallback fabrication.** Any unexpected shape returns a typed error
 //! carrying a `TermDescription` of the bad term; nothing is synthesised.

@@ -1,8 +1,10 @@
 //! Error type for the sans-io `code` codec.
 //!
-//! Per ADR 0017, the sans-io error captures codec-side failure modes only.
-//! Live-drive-loop failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`)
-//! live in `erly_code_blocking::CodeClientError`.
+//! The sans-io error captures codec-side failure modes (decoder shape
+//! mismatches, unrecognised atoms, malformed list elements). The blocking
+//! drive loop's failure modes (Connect, Adapter, RpcTimeout, NodeDown) live
+//! in `erly_code_blocking::CodeClientError`, which wraps this type via
+//! `From<CodeError>`.
 
 use erly_etf::Term;
 
@@ -15,9 +17,14 @@ pub(crate) use erly_etf::describe_term;
 
 /// Errors returned by the sans-io codec for the `code` BIF family.
 ///
-/// Covers failure modes that surface without I/O: decoder shape mismatches
-/// and unrecognised atoms. Live-drive-loop failures live in
-/// `erly_code_blocking::CodeClientError`.
+/// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
+/// remote-crash envelope (`BadRpc`), decoder-shape mismatches
+/// (`UnexpectedReply`), malformed list elements (`WrongElementType`),
+/// per-field type mismatches (`WrongValueType`), and unrecognised atoms
+/// where a known set was expected (`UnknownAtomValue`,
+/// `UnknownCodeMode`). The blocking drive loop's failures (Connect,
+/// Adapter, RpcTimeout, NodeDown) live in
+/// `erly_code_blocking::CodeClientError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
 pub enum CodeError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
