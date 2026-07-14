@@ -20,7 +20,7 @@
 //! byte-identical to the OTP oracle) in `dream_hex_nif_packages_e2e`.
 
 mod support;
-use support::{mise_otp_root, result_lines, run_dream_escript, run_otp_escript};
+use support::{otp_root, result_lines, run_dream_escript, run_otp_escript};
 
 const BATTERY: &str = r##"#!/usr/bin/env escript
 %%! -noshell
@@ -90,8 +90,7 @@ es256() ->
 /// divergence would route straight into DREAM's crypto BIF layer.
 #[test]
 fn dream_jwt_crypto_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_jwt_crypto_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let dir = std::env::temp_dir().join(format!(

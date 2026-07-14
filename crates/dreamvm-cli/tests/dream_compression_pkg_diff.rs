@@ -15,7 +15,7 @@
 //! `tag|value` projection must match line-for-line.
 
 mod support;
-use support::{mise_otp_root, result_lines, run_dream_escript, run_otp_escript};
+use support::{otp_root, result_lines, run_dream_escript, run_otp_escript};
 
 const BATTERY: &str = r##"#!/usr/bin/env escript
 %%! -noshell
@@ -58,8 +58,7 @@ zlib_gzip(Data) ->
 /// A divergence routes into `dreamvm-bif-zstd` / DREAM's native zlib.
 #[test]
 fn dream_compression_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_compression_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let dir = std::env::temp_dir().join(format!(

@@ -28,15 +28,15 @@
 //! placeholders, leading newline) on both DREAM and the pinned OTP and asserts
 //! byte-identical `~p`-formatted output.
 //!
-//! ## Skips when the pinned toolchain is not installed
+//! ## Skips when the reference toolchain is unavailable
 //!
-//! `mise install` provisions OTP 29.0.1. Without it the test prints a skip
-//! line and exits clean.
+//! Without OTP on `PATH` or at `DREAM_OTP_ROOT`, the test prints an actionable
+//! skip reason and exits cleanly.
 
 mod support;
 
 use support::{
-    mise_otp_root, normalize_escript_module_names, run_dream_escript, run_otp_escript, tempdir,
+    normalize_escript_module_names, otp_root, run_dream_escript, run_otp_escript, tempdir,
 };
 
 /// Erlang probe exercising the Logger.Formatter regex path. The pattern is the
@@ -68,8 +68,7 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
 
 #[test]
 fn dream_logger_formatter_regex_path_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_logger_formatter_regex_path_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let dir = tempdir("logger-formatter-regex-split");

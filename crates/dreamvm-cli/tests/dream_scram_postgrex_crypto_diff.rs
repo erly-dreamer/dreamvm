@@ -20,7 +20,7 @@
 //! self-referential), then DREAM is checked against the oracle.
 
 mod support;
-use support::{mise_otp_root, result_lines, run_dream_escript, run_otp_escript};
+use support::{otp_root, result_lines, run_dream_escript, run_otp_escript};
 
 const BATTERY: &str = r##"#!/usr/bin/env escript
 %%! -noshell
@@ -73,8 +73,7 @@ const RFC7677_SERVER_SIG: &str =
 /// Postgres) is exercised in `dream_hex_nif_packages_e2e`'s ignored leg.
 #[test]
 fn dream_scram_crypto_matches_otp_and_rfc7677() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_scram_crypto_matches_otp_and_rfc7677 requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let dir = std::env::temp_dir().join(format!(

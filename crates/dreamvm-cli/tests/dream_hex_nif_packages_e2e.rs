@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod support;
-use support::{dream_bin, mise_elixir_root, mise_otp_root, result_lines};
+use support::{dream_bin, elixir_root, otp_root, result_lines};
 
 /// The mix project source: a `mix.exs` pinning the four packages plus the
 /// `drive.exs` that exercises their public APIs and emits `tag|value` lines.
@@ -114,7 +114,7 @@ fn tempdir(label: &str) -> PathBuf {
     p
 }
 
-/// Run a command with the mise OTP + Elixir toolchain on PATH, in `cwd`, with a
+/// Run a command with the selected OTP + Elixir toolchain on PATH, in `cwd`, with a
 /// generous timeout. Returns combined stdout+stderr.
 fn run(cmd: &mut Command, cwd: &Path, otp: &Path, elixir: &Path) -> (bool, String) {
     let path = format!(
@@ -161,8 +161,10 @@ fn code_path_args(proj: &Path) -> Vec<String> {
 #[test]
 #[ignore = "builds hex packages from source (network + C toolchain); run on a quiet host with --ignored"]
 fn dream_runs_real_hex_nif_packages() {
-    let (Some(otp), Some(elixir)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!("skip: requires mise OTP 29.0.1 + Elixir");
+    let Some(otp) = otp_root() else {
+        return;
+    };
+    let Some(elixir) = elixir_root() else {
         return;
     };
     let proj = tempdir("nifpkg-e2e");

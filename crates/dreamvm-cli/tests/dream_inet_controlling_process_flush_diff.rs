@@ -26,14 +26,14 @@
 //! must keep the unrelated one. No network timing is involved, so the comparison
 //! is exact on any box.
 //!
-//! Skips when the mise-pinned OTP is not installed (CI without `mise install`).
+//! Skips when the reference OTP installation is unavailable.
 
 mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use support::{dream_bin, mise_otp_root, otp_bin};
+use support::{dream_bin, otp_root, tool_bin};
 
 /// Probe exercising both `controlling_process/2` paths.
 ///
@@ -135,7 +135,7 @@ fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
 /// Run `script` under both OTP `escript` and `dreamvm escript`, returning
 /// `(otp_stdout, dream_stdout)`.
 fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
-    let otp_out = Command::new(otp_bin(otp_root, "escript"))
+    let otp_out = Command::new(tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -162,8 +162,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
 /// OTP forwards it to the new owner.
 #[test]
 fn controlling_process_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: controlling_process_matches_otp requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_probe("inet-cp-flush", PROBE);

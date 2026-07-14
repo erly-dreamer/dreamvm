@@ -28,7 +28,7 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use support::{dream_bin, mise_otp_root, otp_bin};
+use support::{dream_bin, otp_root, tool_bin};
 
 /// The inet_db config driver. Each probe prints one `<tag>|<term>` line via
 /// `p/2`; `get_rc/0` is sorted so its key order is deterministic, and every call
@@ -132,13 +132,12 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 /// `res_option` / `set_lookup` / `add_host` / `del_host` shapes.
 #[test]
 fn dream_inet_db_config_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_inet_db_config_matches_otp requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_driver();
 
-    let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 25,
         "sanity: OTP 29.0.1 inet_db driver emitted too few lines ({}); the driver \

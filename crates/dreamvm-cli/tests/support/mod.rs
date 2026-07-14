@@ -1,10 +1,8 @@
 //! Shared fixtures and oracle helpers for `dreamvm-cli` integration tests.
 //!
-//! Tests opt in with `mod support;`. Toolchain helpers read the workspace pins
-//! from `mise.toml`, honor explicit DREAM root overrides, and reject roots that
-//! do not match the pinned versions. A differential test must never drift to a
-//! different reference implementation just because another tool happens to be
-//! first on `PATH`.
+//! Tests opt in with `mod support;`. Toolchain helpers honor explicit DREAM
+//! root overrides, then discover the active reference tools from `PATH`.
+//! Release preflight verifies that those tools match the workspace pins.
 //!
 //! ## Bindings-aware oracle comparison
 //!
@@ -23,123 +21,69 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const MISE_CONFIG: &str = include_str!("../../../../mise.toml");
+use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation};
 
-fn pinned_version(tool: &str) -> String {
-    let config: toml::Value = MISE_CONFIG
-        .parse()
-        .expect("workspace mise.toml must be valid TOML");
-    config
-        .get("tools")
-        .and_then(|tools| tools.get(tool))
-        .and_then(toml::Value::as_str)
-        .unwrap_or_else(|| panic!("workspace mise.toml must pin {tool} as a string"))
-        .to_owned()
-}
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn mise_root(tool: &str, version: &str) -> Option<PathBuf> {
-    let specification = format!("{tool}@{version}");
-    let output = match Command::new("mise")
-        .args(["where", "-C"])
-        .arg(workspace_root())
-        .arg(&specification)
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) => {
-            eprintln!("cannot resolve pinned toolchain {specification}: {error}");
-            return None;
+/// Discover the OTP installation used by an optional differential test.
+///
+/// An explicitly selected root is required to be complete. With no override,
+/// an unavailable reference tool prints one actionable skip reason.
+pub fn otp_root() -> Option<PathBuf> {
+    let installation = if let Some(root) = std::env::var_os("DREAM_OTP_ROOT") {
+        OtpInstallation::from_root(root)
+            .unwrap_or_else(|error| panic!("invalid DREAM_OTP_ROOT: {error}"))
+    } else {
+        match OtpInstallation::discover() {
+            Ok(installation) => installation,
+            Err(error) => {
+                eprintln!("SKIP: {error}");
+                return None;
+            }
         }
     };
-    if !output.status.success() {
-        eprintln!(
-            "cannot resolve pinned toolchain {specification}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        return None;
-    }
-
-    let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    if root.as_os_str().is_empty() {
-        eprintln!("cannot resolve pinned toolchain {specification}: mise returned an empty root");
-        return None;
-    }
-    Some(root)
+    installation
+        .ebin_dirs()
+        .unwrap_or_else(|error| panic!("invalid selected OTP installation: {error}"));
+    installation
+        .executable("erl")
+        .unwrap_or_else(|error| panic!("invalid selected OTP installation: {error}"));
+    installation
+        .executable("escript")
+        .unwrap_or_else(|error| panic!("invalid selected OTP installation: {error}"));
+    Some(installation.root().to_path_buf())
 }
 
-fn otp_root_matches(root: &Path, version: &str) -> bool {
-    let Some(major) = version.split('.').next() else {
-        return false;
-    };
-    let version_file = root.join("releases").join(major).join("OTP_VERSION");
-    std::fs::read_to_string(version_file).is_ok_and(|installed| installed.trim() == version)
-        && root.join("bin/erl").is_file()
-        && root.join("bin/escript").is_file()
-        && root.join("lib").is_dir()
-}
-
-fn elixir_release_version(version: &str) -> &str {
-    version
-        .rsplit_once("-otp-")
-        .map_or(version, |(release, _)| release)
-}
-
-fn elixir_root_matches(root: &Path, version: &str) -> bool {
-    std::fs::read_to_string(root.join("VERSION"))
-        .is_ok_and(|installed| installed.trim() == elixir_release_version(version))
-        && root.join("bin/elixir").is_file()
-        && root.join("bin/mix").is_file()
-        && root.join("lib/elixir/ebin").is_dir()
-}
-
-fn discover_pinned_root(
-    tool: &str,
-    override_name: &str,
-    matches: impl FnOnce(&Path, &str) -> bool,
-) -> Option<PathBuf> {
-    let version = pinned_version(tool);
-    let (root, source) = if let Some(root) = std::env::var_os(override_name) {
-        (PathBuf::from(root), override_name)
+/// Discover the Elixir installation used by an optional differential test.
+pub fn elixir_root() -> Option<PathBuf> {
+    let installation = if let Some(root) = std::env::var_os("DREAM_ELIXIR_ROOT") {
+        ElixirInstallation::from_root(root)
+            .unwrap_or_else(|error| panic!("invalid DREAM_ELIXIR_ROOT: {error}"))
     } else {
-        (mise_root(tool, &version)?, "mise")
+        match ElixirInstallation::discover() {
+            Ok(installation) => installation,
+            Err(error) => {
+                eprintln!("SKIP: {error}");
+                return None;
+            }
+        }
     };
-    if matches(&root, &version) {
-        Some(root)
-    } else {
-        eprintln!(
-            "cannot use the {source} root for {}: {} does not match pinned version {version}",
-            tool,
-            root.display()
-        );
-        None
+    installation
+        .ebin_dirs()
+        .unwrap_or_else(|error| panic!("invalid selected Elixir installation: {error}"));
+    for executable in ["elixir", "mix"] {
+        tool_bin(installation.root(), executable);
     }
+    Some(installation.root().to_path_buf())
 }
 
-/// The OTP root pinned by `mise.toml`, or `None` when it is unavailable.
-///
-/// `DREAM_OTP_ROOT` takes precedence when set, but must contain the exact
-/// pinned release. Otherwise this asks `mise where` for that explicit version;
-/// it does not depend on mise's on-disk installation layout.
-pub fn mise_otp_root() -> Option<PathBuf> {
-    discover_pinned_root("erlang", "DREAM_OTP_ROOT", otp_root_matches)
-}
-
-/// The Elixir root pinned by `mise.toml`, or `None` when it is unavailable.
-///
-/// `DREAM_ELIXIR_ROOT` takes precedence when set and receives the same version
-/// validation as a root returned by `mise where`.
-pub fn mise_elixir_root() -> Option<PathBuf> {
-    discover_pinned_root("elixir", "DREAM_ELIXIR_ROOT", elixir_root_matches)
-}
-
-/// Resolve a binary named `name` inside an OTP (or Elixir) install root's
-/// `bin/` directory -- e.g. `otp_bin(&root, "escript")`.
-pub fn otp_bin(root: &Path, name: &str) -> PathBuf {
-    root.join("bin").join(name)
+/// Resolve a required executable inside a selected toolchain root.
+pub fn tool_bin(root: &Path, name: &str) -> PathBuf {
+    let path = root.join("bin").join(name);
+    assert!(
+        path.is_file(),
+        "selected toolchain root {} has no bin/{name}",
+        root.display()
+    );
+    path
 }
 
 /// The `dreamvm` CLI binary under test. Only resolvable from a
@@ -168,7 +112,7 @@ pub fn tempdir(label: &str) -> PathBuf {
 /// combined stdout+stderr (escript's warnings and a script's own output both
 /// matter to a differential assertion, so callers get both streams joined).
 pub fn run_otp_escript(otp_root: &Path, script: &Path, args: &[&str]) -> String {
-    let out = Command::new(otp_bin(otp_root, "escript"))
+    let out = Command::new(tool_bin(otp_root, "escript"))
         .arg(script)
         .args(args)
         .output()

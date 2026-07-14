@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use support::{dream_bin, mise_elixir_root, mise_otp_root, tempdir};
+use support::{dream_bin, elixir_root, otp_root, tempdir};
 
 const PROBE: &str = r#"
 try do
@@ -88,8 +88,10 @@ fn oracle_path(otp_root: &Path, elixir_root: &Path) -> OsString {
 #[cfg(unix)]
 #[test]
 fn system_cmd_arg0_and_non_stdio_ports_match_elixir() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!("skip: System.cmd port-option differential requires pinned OTP and Elixir");
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
     let scratch = tempdir("system-cmd-port-options");

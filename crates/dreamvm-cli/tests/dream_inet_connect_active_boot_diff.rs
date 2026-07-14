@@ -32,14 +32,14 @@
 //!
 //! Both are deterministic on any box (loopback + a dotless or dotted local
 //! hostname behave identically in DREAM and OTP), so the comparison is exact.
-//! Skips when the mise-pinned OTP is not installed (CI without `mise install`).
+//! Skips when the reference OTP installation is unavailable.
 
 mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use support::{dream_bin, mise_otp_root, otp_bin};
+use support::{dream_bin, otp_root, tool_bin};
 
 /// Probe for residual 1: a self-contained loopback round-trip exercising the
 /// `gen_tcp:connect` default `{active, true}` delivery (no epmd needed).
@@ -177,7 +177,7 @@ fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
 /// Run `script` under both OTP `escript` and `dreamvm escript`, returning
 /// `(otp_stdout, dream_stdout)`.
 fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
-    let otp_out = Command::new(otp_bin(otp_root, "escript"))
+    let otp_out = Command::new(tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -201,8 +201,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
 /// hung) where OTP delivered the bytes.
 #[test]
 fn connect_default_active_delivers_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: connect_default_active_* requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_probe("inet-connect-active", PROBE_ACTIVE);
@@ -237,8 +236,7 @@ fn connect_default_active_delivers_like_otp() {
 /// receive hung) where OTP delivered the bytes.
 #[test]
 fn accept_default_active_delivers_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: accept_default_active_* requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_probe("inet-accept-active", PROBE_ACCEPT_ACTIVE);
@@ -271,8 +269,7 @@ fn accept_default_active_delivers_like_otp() {
 /// (`einval`), not `enotconn`.
 #[test]
 fn recv_on_active_socket_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: recv_on_active_socket_* requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_probe("inet-recv-active", PROBE_RECV_ON_ACTIVE);
@@ -304,8 +301,7 @@ fn recv_on_active_socket_matches_otp() {
 /// and `domain="nodomain"` where OTP gives `ok` and `[]`.
 #[test]
 fn boot_udp_probe_sets_otp_correct_domain() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: boot_udp_probe_* requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_probe("inet-boot-probe", PROBE_BOOT);

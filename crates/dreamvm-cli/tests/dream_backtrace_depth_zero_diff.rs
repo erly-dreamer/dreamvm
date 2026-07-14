@@ -18,7 +18,7 @@
 mod support;
 
 use support::{
-    mise_otp_root, normalize_escript_module_names, run_dream_escript, run_otp_escript, tempdir,
+    normalize_escript_module_names, otp_root, run_dream_escript, run_otp_escript, tempdir,
 };
 
 const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
@@ -34,10 +34,7 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
 
 #[test]
 fn dream_backtrace_depth_zero_keeps_one_frame_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: dream_backtrace_depth_zero_keeps_one_frame_like_otp requires mise OTP 29.0.1"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let dir = tempdir("backtrace-depth-test");

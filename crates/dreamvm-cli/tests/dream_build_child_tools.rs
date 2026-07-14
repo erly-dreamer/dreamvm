@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use support::{dream_bin, mise_elixir_root, tempdir};
+use support::{dream_bin, elixir_root, tempdir, tool_bin};
 
 fn build_elixir_application() -> (PathBuf, PathBuf) {
     let workspace = tempdir("child-tools-build");
@@ -228,9 +228,10 @@ fn generated_application_keeps_mix_help_and_child_tools_self_contained() {
         .env("PATH", &empty_path)
         .output()
         .expect("run generated Mix basename help");
-    let upstream_mix = mise_elixir_root()
-        .expect("pinned Elixir installation is required")
-        .join("bin/mix");
+    let Some(elixir_root) = elixir_root() else {
+        return;
+    };
+    let upstream_mix = tool_bin(&elixir_root, "mix");
     let expected_help = Command::new(&upstream_mix)
         .arg("--help")
         .current_dir(&runtime)

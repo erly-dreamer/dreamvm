@@ -45,15 +45,14 @@
 //!    Fixed by intercepting `inet:ip/1` whole in `dreamvm-bif-inet`
 //!    (`bif_ip_1`), the same stance `gethostbyname/3` already takes.
 //!
-//! Skips when the mise-pinned OTP 29.0.1 is not installed (CI without
-//! `mise install`).
+//! Skips when the reference OTP installation is unavailable.
 
 mod support;
 
 use std::path::PathBuf;
 use std::process::Command;
 
-use support::{dream_bin, mise_otp_root, otp_bin};
+use support::{dream_bin, otp_root, tool_bin};
 
 /// The probe: every `Label=...` line is a deterministic parse / format /
 /// classify result that must match byte-for-byte between DREAM and OTP.
@@ -201,13 +200,12 @@ fn result_lines(stdout: &[u8]) -> Vec<String> {
 /// DREAM ever drift together.
 #[test]
 fn dream_inet_parse_address_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_inet_parse_address_matches_otp requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_probe();
 
-    let otp_out = Command::new(otp_bin(&otp_root, "escript"))
+    let otp_out = Command::new(tool_bin(&otp_root, "escript"))
         .arg(&script)
         .output()
         .expect("spawn OTP escript");

@@ -16,14 +16,14 @@
 //! through the same OTP `io_lib`, so an identical printed line means identical
 //! delivered terms.
 //!
-//! Skips when the mise-pinned OTP is not installed (CI without `mise install`).
+//! Skips when the reference OTP installation is unavailable.
 
 mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use support::{dream_bin, mise_otp_root, otp_bin};
+use support::{dream_bin, otp_root, tool_bin};
 
 /// One escript that drives four active-mode HTTP exchanges and prints the
 /// collected `Parsed` terms (socket handle stripped) for each. Exercises: a
@@ -103,7 +103,7 @@ fn result_lines(stdout: &str) -> Vec<(&str, &str)> {
 fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
     let otp_out = Command::new("timeout")
         .arg("60")
-        .arg(otp_bin(otp_root, "escript"))
+        .arg(tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -130,8 +130,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
 #[test]
 #[ignore = "requires the pinned OTP toolchain and spawns escript subprocesses; run via `cargo test -- --ignored` or `just acceptance`"]
 fn active_http_delivery_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: active_http_delivery_matches_otp requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_probe("http-active-diff", PROBE_HTTP_ACTIVE);

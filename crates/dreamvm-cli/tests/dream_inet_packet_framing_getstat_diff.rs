@@ -26,15 +26,15 @@
 //! `inet:getstat/1,2` as a BIF returning the live per-socket counters.
 //!
 //! Both are deterministic on any box (pure loopback round-trips), so the
-//! comparison is exact. Skips when the mise-pinned OTP is not installed (CI
-//! without `mise install`).
+//! comparison is exact. Skips when the reference OTP installation is
+//! unavailable.
 
 mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use support::{dream_bin, mise_otp_root, otp_bin};
+use support::{dream_bin, otp_root, tool_bin};
 
 /// Probe for residual 1: a `{packet, 2}` sender's wire bytes, read raw by the
 /// peer. OTP frames `<<"abc">>` as `<<0,3,97,98,99>>`; an unframed DREAM send
@@ -124,7 +124,7 @@ fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
 /// Run `script` under both OTP `escript` and `dreamvm escript`, returning
 /// `(otp_stdout, dream_stdout)`.
 fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
-    let otp_out = Command::new(otp_bin(otp_root, "escript"))
+    let otp_out = Command::new(tool_bin(otp_root, "escript"))
         .arg(script)
         .output()
         .expect("spawn OTP escript");
@@ -146,8 +146,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
 /// -- before the fix DREAM wrote the unframed `<<97,98,99>>`.
 #[test]
 fn packet2_send_frames_length_prefix_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: packet2_send_* requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_probe("inet-packet-framing", PROBE_FRAMING);
@@ -177,8 +176,7 @@ fn packet2_send_frames_length_prefix_like_otp() {
 /// `recv_oct` after a 3-byte recv must match OTP.
 #[test]
 fn getstat_returns_counters_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: getstat_* requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_probe("inet-getstat", PROBE_GETSTAT);

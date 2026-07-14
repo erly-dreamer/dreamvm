@@ -39,7 +39,7 @@
 
 mod support;
 
-use support::{dream_bin, mise_otp_root, tempdir};
+use support::{dream_bin, otp_root, tempdir, tool_bin};
 
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -74,14 +74,10 @@ fn run_dream_erl(tmp: &Path, args: &[&str]) -> String {
 
 #[test]
 fn application_controller_registered_in_noshell_eval() {
-    let otp_root = match mise_otp_root() {
-        Some(r) => r,
-        None => {
-            eprintln!("SKIP: OTP 29.0.1 not installed (mise install first)");
-            return;
-        }
+    let Some(otp_root) = otp_root() else {
+        return;
     };
-    let otp_erl = otp_root.join("bin").join("erl");
+    let otp_erl = tool_bin(&otp_root, "erl");
 
     let tmp = tempdir("gleam-ac-test");
 
@@ -124,14 +120,10 @@ fn application_controller_registered_in_noshell_eval() {
 
 #[test]
 fn ensure_all_started_kernel_in_noshell_eval() {
-    let otp_root = match mise_otp_root() {
-        Some(r) => r,
-        None => {
-            eprintln!("SKIP: OTP 29.0.1 not installed");
-            return;
-        }
+    let Some(otp_root) = otp_root() else {
+        return;
     };
-    let otp_erl = otp_root.join("bin").join("erl");
+    let otp_erl = tool_bin(&otp_root, "erl");
     let tmp = tempdir("gleam-eas-test");
 
     let args = &[
@@ -171,8 +163,7 @@ fn ensure_all_started_kernel_in_noshell_eval() {
 
 #[test]
 fn explicit_boot_no_dot_erlang_registers_ac() {
-    if mise_otp_root().is_none() {
-        eprintln!("SKIP: OTP 29.0.1 not installed");
+    if otp_root().is_none() {
         return;
     }
     let tmp = tempdir("gleam-boot-flag-test");

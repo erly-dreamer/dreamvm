@@ -29,14 +29,14 @@
 //! asserts the stdout matches OTP 29.0.1 on the same script. The literal-IP and
 //! loopback cases are deterministic on any box with the standard `/etc/hosts`
 //! `127.0.0.1 localhost` line, so the comparison is exact. Skips when the
-//! mise-pinned OTP is not installed (CI without `mise install`).
+//! reference OTP installation is unavailable.
 
 mod support;
 
 use std::path::PathBuf;
 use std::process::Command;
 
-use support::{dream_bin, mise_otp_root, otp_bin};
+use support::{dream_bin, otp_root, tool_bin};
 
 /// The probe script: each `_tm` entry point on a literal IP / loopback, plus
 /// the headline `ssh:connect` to a literal IP under the DEFAULT `[native]`
@@ -106,13 +106,12 @@ fn result_lines(stdout: &[u8]) -> Vec<String> {
 /// `ssh:connect` to a literal IP crashed the same way instead of reaching TCP.
 #[test]
 fn dream_inet_gethost_tm_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_inet_gethost_tm_matches_otp requires the pinned OTP toolchain");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_probe();
 
-    let otp_out = Command::new(otp_bin(&otp_root, "escript"))
+    let otp_out = Command::new(tool_bin(&otp_root, "escript"))
         .arg(&script)
         .output()
         .expect("spawn OTP escript");

@@ -1628,6 +1628,7 @@ dependencies = [
  "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",
+ "dreamvm-test-toolchain",
  "erly-app-resource",
  "erly-config",
  "erly-cookie",

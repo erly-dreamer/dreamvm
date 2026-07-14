@@ -31,7 +31,7 @@ mod support;
 use std::path::PathBuf;
 
 use support::{
-    mise_otp_root, normalize_escript_module_names, run_dream_escript, run_otp_escript, tempdir,
+    normalize_escript_module_names, otp_root, run_dream_escript, run_otp_escript, tempdir,
 };
 
 fn fixture_dir() -> PathBuf {
@@ -56,11 +56,7 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
 
 #[test]
 fn dream_custom_error_handler_dispatches_on_missing_module_like_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: dream_custom_error_handler_dispatches_on_missing_module_like_otp requires \
-             mise OTP 29.0.1"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let fixture = fixture_dir();
