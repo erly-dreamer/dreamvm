@@ -82,8 +82,9 @@ does not provide process crash isolation or a security sandbox.
 `dreamvm build` assembles a Rust executable with explicit `minimal`, `otp`, or
 `elixir` runtime content. Erlang, Elixir, and Gleam application modules and
 resources enter the same application bundle. The production bundle is an
-immutable baseline; development overlays and fully pinned, offline toolchain
-acquisition are still being completed.
+immutable baseline. Loose Mix build output can replace that baseline during
+development; equivalent rebar3, Gleam, and Phoenix workflows and complete
+offline toolchain acquisition are still being completed.
 
 The [assembly guide](../rust-interop/07-assembly.md) describes the supported
 project shapes. Current deployment constraints are kept in

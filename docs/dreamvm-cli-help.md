@@ -194,13 +194,14 @@ $ ./dreamvm daemon --start my_app
 
 The manifest may include Mix, rebar3, and Gleam project producers. Omitted
 rebar3 and Gleam tools use DREAM's pinned content-addressed build cache; the
-first build imports a matching host executable and later builds can reuse that
-tool offline. Producer tools are not added as commands to the result. rebar3 and
-Gleam use the distribution executable's standard Erlang tools for compiler
-subprocesses. Project tasks which call Git, a native compiler, or another
-program still need that program on the build host. Use `--target TRIPLE` for a
-configured Rust target, `--output FILE` to choose the destination, or
-`--eject DIR` to keep the generated Rust binary crate for customization.
+first build imports a matching host executable or downloads the checked
+official release. Later builds can reuse that tool offline. Producer tools are
+not added as commands to the result. rebar3 and Gleam use the distribution
+executable's standard Erlang tools for compiler subprocesses. Project tasks
+which call Git, a native compiler, or another program still need that program
+on the build host. Use `--target TRIPLE` for a configured Rust target,
+`--output FILE` to choose the destination, or `--eject DIR` to keep the
+generated Rust binary crate for customization.
 
 See [Assembling an application](rust-interop/07-assembly.md) for the manifest
 format, runtime profiles, native Rust crates, BEAM applications, and deployment

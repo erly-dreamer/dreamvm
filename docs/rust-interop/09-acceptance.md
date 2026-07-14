@@ -105,8 +105,11 @@ and starts the application through `[boot].start_apps`.
 That split is useful for fast source recompilation, but this particular harness
 does not package the Phoenix application into the executable. DREAM's Mix,
 rebar3, and Gleam producer acceptance tests cover self-contained mixed-language
-executables from clean directories. Development overlays and watch-based code
-reload remain tracked in the [interop issue register](known-issues.md) and
+executables from clean directories. The supervised-counter check also compiles
+changed Elixir source and `priv` content over its bundled baseline through the
+assembled executable. Phoenix-specific watch and reload behavior, plus
+equivalent rebar3 and Gleam development loops, remain tracked in the
+[interop issue register](known-issues.md) and
 [backlog](../process/backlog.md#1-the-interop-buildout).
 
 For a smaller example whose Mix application is embedded and run from a clean
