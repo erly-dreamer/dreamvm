@@ -1,184 +1,50 @@
-//! `erts_internal:*` BIFs (v0.6 sweep).
+//! Runtime support for OTP's internal `erts_internal` module.
 //!
-//! ## Sweep classification (OTP 29.0.1)
+//! OTP preloaded modules call this surface for low-level term operations,
+//! runtime queries, and services that C BEAM normally implements inside ERTS.
+//! This module owns the stateless entries and the entries backed by
+//! [`crate::VmRegistries`]. It also implements the native `atomics` resource
+//! and its public `atomics:*` operations.
 //!
-//! Source: `erts/preloaded/src/erts_internal.erl` (all `-export` lines).
+//! ## Dispatch boundaries
 //!
-//! ### WIRED -- fully or partially implemented
+//! An `erts_internal` export does not necessarily have a BIF body here:
 //!
-//! | BIF | Location |
-//! |-----|----------|
-//! | `erts_internal:map_next/3` | `dreamvm-bif-maps::erts_internal` |
-//! | `erts_internal:list_to_integer/2` | `dreamvm-bif-erlang::stdlib` |
-//! | `erts_internal:purge_module/2` | `dreamvm-interp::dispatch_erts_internal_bif` |
-//! | `erts_internal:scheduler_wall_time/1` | `dreamvm-interp::dispatch_erts_internal_bif` (task #120: real accumulators) |
+//! - Process-table operations such as garbage collection, process flags, and
+//!   monitor cleanup live in [`crate::process`].
+//! - Trace operations and system-monitor state live in [`crate::trace`].
+//! - Map iteration lives in `dreamvm-bif-maps`.
+//! - Port operations, code scans, ETS iteration, distribution work, and
+//!   debugger notifications that need scheduler state are intercepted by
+//!   `dreamvm-interp`.
+//! - Pure Erlang exports run from OTP's preloaded `erts_internal.beam` module.
+//! - DREAM registers `counters:*` directly, so it does not route those calls
+//!   through OTP's `erts_internal:counters_*` helpers.
 //!
-//! ### BYPASS -- native DREAM BIFs supersede the preloaded path
+//! Keep these ownership boundaries explicit. A stateless fallback must not be
+//! described as the scheduler-aware implementation that intercepts it.
 //!
-//! These BIFs *are* called by preloaded `counters.erl` but DREAM's native
-//! `counters:*` BIFs bypass the preloaded module entirely, so the
-//! `erts_internal:counters_*` entry points are never called.
+//! ## Compatibility limitations
 //!
-//! | BIF | Bypass reason |
-//! |-----|---------------|
-//! | `erts_internal:counters_new/1` | DREAM `counters:new/2` is native |
-//! | `erts_internal:counters_get/2` | DREAM `counters:get/2` is native |
-//! | `erts_internal:counters_add/3` | DREAM `counters:add/3` is native |
-//! | `erts_internal:counters_put/3` | DREAM `counters:put/3` is native |
-//! | `erts_internal:counters_info/1` | DREAM `counters:info/1` is native |
+//! Several entries preserve the return shape expected by OTP callers without
+//! providing the corresponding C BEAM subsystem:
 //!
-//! ### LANDED HERE (this module)
+//! - Allocator and carrier instrumentation report `not_enabled` through a
+//!   zero-message result because DREAM has no allocator histograms.
+//! - ETS binary introspection returns empty lists, and literal-area and code
+//!   cleaner operations are no-ops.
+//! - Dirty-scheduler requests remain on the normal scheduler. Scheduler wall
+//!   time collection helpers return disabled or empty results.
+//! - `new_connection/1`, `abort_pending_connection/2`, and
+//!   `create_dist_channel/3` return compatibility placeholders; actual
+//!   connection driving is owned by the runtime's distribution layer.
+//! - Off-scheduler port fallbacks return `badarg`. The interpreter owns the
+//!   real port path, while `port_control/3` and `port_call/3` also return
+//!   `badarg` because DREAM has no loadable port-driver substrate.
 //!
-//! | BIF | Status | Notes |
-//! |-----|--------|-------|
-//! | `erts_internal:atomics_new/2` | WIRED | Backs `atomics:new/2`; also registered natively as `atomics:new/2` |
-//! | `erts_internal:binary_to_integer/2` | WIRED | Alias to `erlang:binary_to_integer/2` logic |
-//! | `erts_internal:time_unit/0` | WIRED | Returns native Hz (1_000_000_000) |
-//! | `erts_internal:perf_counter_unit/0` | WIRED | Same as `time_unit/0` on this host |
-//! | `erts_internal:term_to_string/1` | WIRED | Returns `Display` rendering as binary |
-//! | `erts_internal:term_to_string/2` | WIRED | /1 + opts (opts ignored; for load) |
-//! | `erts_internal:cmp_term/2` | WIRED | Total-order comparison, returns integer |
-//! | `erts_internal:term_type/1` | WIRED | Internal map representation type atom |
-//! | `erts_internal:map_to_tuple_keys/1` | WIRED | Sorted key tuple for flatmap |
-//! | `erts_internal:map_hashmap_children/1` | WIRED | Hashmap node children list |
-//! | `erts_internal:beamfile_chunk/2` | WIRED | Decode a named chunk from a .beam binary |
-//! | `erts_internal:beamfile_module_md5/1` | WIRED | MD5 of module chunk |
-//! | `erts_internal:erase_persistent_terms/0` | WIRED | Authoritative path: `dreamvm-interp::dispatch_erts_internal_bif`; BIF-layer body is off-slot fallback |
-//! | `erts_internal:open_port/2` | WIRED (interp-delegated) | Off-slot stub; real path in `dreamvm-interp::try_intercept_port` |
-//! | `erts_internal:port_command/3` | WIRED (interp-delegated) | Off-slot stub; flags arg accepted but ignored (no nosuspend back-pressure) |
-//! | `erts_internal:port_connect/2` | WIRED (interp-delegated) | Off-slot stub; real path in `dreamvm-interp::try_intercept_port` |
-//! | `erts_internal:port_close/1` | WIRED (interp-delegated) | Off-slot stub; real path in `dreamvm-interp::try_intercept_port` |
-//! | `erts_internal:port_info/1` | WIRED (interp-delegated) | Off-slot stub; real path in `dreamvm-interp::try_intercept_port` |
-//! | `erts_internal:port_info/2` | WIRED (interp-delegated) | Off-slot stub; real path in `dreamvm-interp::try_intercept_port` |
-//! | `erts_internal:port_control/3` | HONEST-ERROR | No loadable port driver substrate; returns `badarg`; backlog: driver wiring (v0.6-post) |
-//! | `erts_internal:port_call/3` | HONEST-ERROR | No loadable port driver substrate; returns `badarg`; backlog: driver wiring (v0.6-post) |
-//! | `erts_internal:processes_next/1` | STUB | Honest stub; full iteration deferred |
-//! | `erts_internal:dynamic_node_name/0` | WIRED | Reads `VmRegistries::is_alive` (dynamic naming mode flag) |
-//! | `erts_internal:dynamic_node_name/1` | WIRED (task #123) | Sets/clears `VmRegistries::is_alive`; enables `is_alive/0` for dynamic nodes |
-//! | `erts_internal:no_aux_work_threads/0` | WIRED | Returns 1 (single-scheduler) |
-//! | `erts_internal:get_dflags/0` | WIRED | Returns the dist flags record |
-//! | `erts_internal:get_creation/0` | WIRED | Returns node creation (1) |
-//! | `erts_internal:is_system_process/1` | WIRED | `crate::process` (reads `ProcessFlags::system_process`; PROCESS_BIF_REGISTRY) |
-//! | `erts_internal:trace_session_create/3` | WIRED | `crate::trace` -- allocates a `SessionMap` entry keyed by a `TraceSessionHandle`, seeding the session name + session tracer |
-//! | `erts_internal:trace_session_destroy/1` | WIRED | `crate::trace` -- removes the session's registry; `true`/`false` per the OTP handle-validity contract |
-//! | `erts_internal:trace/4` | WIRED | `crate::trace` (Chain B keystone) |
-//! | `erts_internal:trace_pattern/4` | WIRED | `crate::trace` (Chain B keystone) |
-//! | `erts_internal:trace/3` | WIRED | `crate::trace` (Chain B keystone) |
-//! | `erts_internal:trace_pattern/3` | WIRED | `crate::trace` (Chain B keystone) |
-//! | `erts_internal:trace_info/2` | WIRED | `crate::trace` (Chain B keystone) |
-//! | `erts_internal:trace_info/3` | WIRED (task #119) | Per-session lookup: pid flags+tracer from `tracees` map; MFA call_count from session registry; destroyed session -> `{item, undefined}` |
-//! | `erts_internal:system_monitor/1` | WIRED | Reads from `crate::trace::SYSTEM_MONITOR` |
-//! | `erts_internal:system_monitor/3` | WIRED | Writes to `crate::trace::SYSTEM_MONITOR` |
-//! | `erts_internal:breakpoint/4` | WIRED (beam) | Pure Erlang in OTP; no BIF shadow, runs the real preloaded `erts_internal.beam` body (make_ref + closure + notify + `receive`). See `crate::debugger` |
-//! | `erts_internal:notify_breakpoint_hit/3` | WIRED (interp) | NIF in OTP; interpreter intercept delivers `{debugger_event, ...}` to the registered debugger. See `dreamvm-interp` `dispatch_erts_internal_bif` |
-//! | `erts_internal:mc_iterator/1` | WIRED (elsewhere) | MAP-comprehension iterator; lives in `dreamvm-bif-maps` |
-//! | `erts_internal:mc_refill/1` | WIRED (elsewhere) | MAP-comprehension refill; lives in `dreamvm-bif-maps` |
-//! | `erts_internal:prepare_loading/2` | WIRED | Validates .beam bytes; returns opaque prepared-code handle |
-//! | `erts_internal:check_process_code/3` | WIRED | Returns false (DREAM has no old-code tracking) |
-//! | `erts_internal:ets_lookup_binary_info/2` | WIRED (task #122) | Returns `[]`; no binary tracking in DREAM |
-//! | `erts_internal:ets_super_user/1` | WIRED (task #122) | Noop, returns `ok`; no per-process ETS access flags |
-//! | `erts_internal:ets_info_binary/1` | WIRED (task #122) | Returns `[]`; no binary tracking |
-//! | `erts_internal:ets_raw_first/1` | WIRED (task #122) | Delegates to `ets:first` in interp dispatch |
-//! | `erts_internal:ets_raw_next/2` | WIRED (task #122) | Delegates to `ets:next` in interp dispatch |
-//! | `erts_internal:wait_release_literal_area_switch/1` | WIRED (task #125) | Returns `ok`; no literal area tracking |
-//! | `erts_internal:get_internal_state/1` | WIRED (task #125) | Key-dispatched debug state query |
-//! | `erts_internal:set_internal_state/2` | WIRED (task #125) | Noop; returns `undefined` |
-//! | `erts_internal:system_check/1` | WIRED (task #125) | Returns `ok`; heart health check noop |
-//! | `erts_internal:request_dirty_io_dispatcher/0` | WIRED (task #125) | Returns `ok`; dirty-scheduler compat stub |
-//! | `erts_internal:flush_monitor_messages/3` | WIRED (task #124) | `crate::process` (`wants_process = true`); drains `{_, Ref, _, _, _}` from caller's mailbox |
-//! | `erts_internal:spawn_init/1` | WIRED (task #124) | Returns `ok`; DREAM's spawn path doesn't use spawn_request protocol |
-//! | `erts_internal:gather_io_bytes/2` | WIRED | Returns live cumulative console (stdin/stdout/stderr) byte counters from `VmRegistries`; file/socket port bytes not yet counted |
-//! | `erts_internal:gather_sched_wall_time_result/1` | STUB | Returns `[]`; no wall-time accumulators |
-//! | `erts_internal:await_sched_wall_time_modifications/2` | STUB | Returns `false`; short-circuits the scheduler ack wait |
-//! | `erts_internal:system_flag_scheduler_wall_time/1` | STUB | Returns `false` (previous state); wall-time always disabled |
-//! | `erts_internal:get_internal_state_blocked/1` | HONEST-ERROR | Returns `not_implemented`; no multi-scheduling block |
-//! | `erts_internal:crasher/6` | HONEST-ERROR | Raises `exit(Reason)`; mirrors OTP's own final action |
-//! | `erts_internal:set_code_and_literal_cleaner_prio/1` | STUB | Returns `[]`; no code purger / LAC processes |
-//!
-//! ### MISSING -- not yet implemented (deferred with engineering reason)
-//!
-//! | BIF | Deferred reason |
-//! |-----|-----------------|
-//! | `erts_internal:await_port_send_result/3` | Pure Erlang function (not a NIF) in `erts_internal.erl:142`; runs as BEAM bytecode via the preloaded module; no BIF entry needed |
-//! | `erts_internal:garbage_collect/1` | WIRED (`crate::process`) | Mode-targeted GC (major\|minor) for the calling process; `wants_process = true` |
-//! | `erts_internal:check_process_code/1` | Code loading lifecycle; 1-arg form needs process table; 3-arg form WIRED above |
-//! | `erts_internal:check_dirty_process_code/2` | Dirty schedulers (v0.6-OUT) |
-//! | `erts_internal:is_process_executing_dirty/1` | Dirty schedulers (v0.6-OUT) |
-//! | `erts_internal:dirty_process_handle_signals/1` | Dirty schedulers (v0.6-OUT) |
-//! | `erts_internal:wait_release_literal_area_switch/1` | WIRED (task #125) -- v0.6 noop: returns `ok` immediately; no literal area tracking |
-//! | `erts_internal:get_internal_state/1` | WIRED (task #125) -- key-dispatched: `dist_buf_busy_limit` -> configured limit; `node_and_dist_references` -> `{[], []}`; `monitor_size_limits` -> `{1, 1000000}`; unknown -> `undefined` |
-//! | `erts_internal:set_internal_state/2` | WIRED (task #125) -- noop: returns `undefined`; debug tooling should not affect production |
-//! | `erts_internal:system_check/1` | WIRED (task #125) -- returns `ok`; heart BIF; v0.6 noop (VM is responsive if this returns) |
-//! | `erts_internal:request_dirty_io_dispatcher/0` | WIRED (task #125) -- returns `ok`; dirty schedulers v0.6-OUT; BIF must exist for compat |
-//! | `erts_internal:flush_monitor_messages/3` | WIRED (task #124) -- `crate::process` (`wants_process = true`); drains `{_, Ref, _, _, _}` from caller's mailbox |
-//! | `erts_internal:await_result/1` | BYPASS | Pure Erlang receive loop in OTP (`erts_internal.erl:152`); no BIF body needed |
-//! | `erts_internal:request_system_task/3,4` | WIRED (task #116) -- `crate::process` (`wants_process = true`); v0.6 stub delivers `{RequestId, ok}` to requester without performing the real task |
-//! | `erts_internal:process_display/2` | WIRED (task #128) -- `crate::process` (`wants_process = true`); emits one-liner to stderr; returns `true` / `badopt` / `badarg` |
-//! | `erts_internal:process_flag/3` | WIRED (task #128) -- `crate::process` (`wants_process = true`); sets `save_calls` on target pid; returns prior value |
-//! | `erts_internal:suspend_process/2` | WIRED (task #128) -- `crate::process` (`wants_process = true`); supports `[]` / `[unless_suspending]`; `asynchronous` returns `not_supported` |
-//! | `erts_internal:is_process_alive/2` | WIRED (task #128) -- `crate::process` (`wants_process = true`); synchronous delivery of `{Ref, bool}` to caller's mailbox; returns `ok` |
-//! | `erts_internal:is_process_alive/1` | BYPASS | Pure Erlang wrapper in OTP (`erts_internal.erl:812`); calls `/2` NIF; `erlang:is_process_alive/1` already intercepted natively |
-//! | `erts_internal:group_leader/2` | WIRED (`crate::process`) | Fast sync path: sets GL, returns true/badarg; `wants_process = true` |
-//! | `erts_internal:group_leader/3` | Needs process table; async (dist) path not needed for single-node |
-//! | `erts_internal:await_microstate_accounting_modifications/3` | Microstate accounting (v0.6-deferred) |
-//! | `erts_internal:gather_microstate_accounting_result/2` | Microstate accounting |
-//! | `erts_internal:trace/3` | WIRED -- `crate::trace::bif_erts_internal_trace_3` (Chain B) |
-//! | `erts_internal:trace_pattern/3` | WIRED -- `crate::trace::bif_erts_internal_trace_pattern_3` (Chain B) |
-//! | `erts_internal:dist_ctrl_put_data/2` | BYPASS | Pure Erlang in OTP (`erts_internal.erl:687`): iolist-to-binary trampoline that restarts `erlang:dist_ctrl_put_data/2`; runs as bytecode; no NIF needed. `erlang:dist_ctrl_put_data/2` is already a `badarg` honest-error stub in `crate::dist_ctrl`. |
-//! | `erts_internal:new_connection/1` | WIRED (task #118) -- v0.6 stub: returns `{1, dist_handle_placeholder}` for any remote node; local node raises badarg. NOTE: BEAM-triggered outbound connect (`net_kernel:connect_node/1`, `net_adm:ping/1` auto-connect) does NOT route through this stub -- it is delivered by the connect queue in `crate::lifecycle` (`dreamvm_dist:connect_node/1` + the monitor auto-connect hook), drained by the daemon serve loop's `drain_beam_connect_requests` -> `DreamNode::connect`. This stub stays for the OTP `net_kernel` setup path (not reachable while DREAM withholds `-name` from `init`). |
-//! | `erts_internal:abort_pending_connection/2` | WIRED (task #118) -- v0.6 stub: returns `true` (OTP spec is `boolean()`; `net_kernel.erl:1885` has a strict two-clause case on the result) |
-//! | `erts_internal:create_dist_channel/3` | WIRED (task #126) -- v0.6 stub: returns `{ok, dist_channel_placeholder}` for any well-formed call; full impl needs DistEntry state machine |
-//! | `erts_internal:gather_alloc_histograms/1` | WIRED (noop) -- returns 0; instrument:allocations/1 gets {error, not_enabled} |
-//! | `erts_internal:gather_carrier_info/1` | WIRED (noop) -- returns 0; instrument:carriers/1 gets {error, not_enabled} |
-//! | `erts_internal:spawn_request/4` | Spawn request protocol; interp-layer |
-//! | `erts_internal:spawn_init/1` | WIRED (task #124) | Returns `ok`; DREAM's spawn path doesn't use spawn_request protocol |
-//! | `erts_internal:dist_spawn_request/4` | WIRED (task #115) | `crate::process`; queues `PendingDistSpawnRequest` for daemon to send |
-//! | `erts_internal:dist_spawn_init/1` | Dist spawn; dist-layer |
-//! | `erts_internal:prepare_loading/2` | WIRED -- see LANDED HERE above |
-//! | `erts_internal:spawn_system_process/3` | WIRED | `crate::process` (spawns + sets `ProcessFlags::system_process`; PROCESS_BIF_REGISTRY) |
-//! | `erts_internal:gather_system_check_result/1` | Health check gather; deferred (system_check/1 is now a noop that never sends results) |
-//! | `erts_internal:@flush_monitor_messages_refopt/0` | Internal compiler opt |
-//!
-//! ### Sweep summary
-//!
-//! OTP 29.0.1 `erts_internal` exports ~85 distinct BIF/function entries.
-//! - WIRED (pre-existing, elsewhere):  4
-//! - BYPASS (native path supersedes):  5  (+ 3 added task #128 = 8 total)
-//! - LANDED HERE (original sweep):    27
-//! - WIRED via `crate::trace` (Chain B): trace/3, trace/4, trace_pattern/3,
-//!   trace_pattern/4, trace_info/2, system_monitor/1 (read), system_monitor/3
-//!   (write) -- 7 additional entries promoted from stub to real.
-//! - WIRED via task #113: prepare_loading/2, check_process_code/3 -- 2 additional.
-//! - WIRED via `crate::process` (task #114): garbage_collect/1, group_leader/2
-//!   -- 2 additional entries wired as `wants_process = true` process BIFs.
-//! - WIRED via task #117 (noops): gather_alloc_histograms/1, gather_carrier_info/1
-//!   -- 2 additional entries; both return 0 so callers get {error, not_enabled}.
-//! - WIRED via task #122: ets_lookup_binary_info/2, ets_super_user/1,
-//!   ets_info_binary/1, ets_raw_first/1, ets_raw_next/2 -- 5 additional entries.
-//! - WIRED via task #125: wait_release_literal_area_switch/1,
-//!   get_internal_state/1, set_internal_state/2, system_check/1,
-//!   request_dirty_io_dispatcher/0 -- 5 additional entries.
-//! - WIRED (port task): open_port/2, port_command/3, port_connect/2,
-//!   port_close/1, port_info/1, port_info/2 (interp-delegated) +
-//!   port_control/3, port_call/3 (honest-error) -- 8 additional entries.
-//! - NOT a NIF (pure Erlang): await_port_send_result/3 runs as BEAM bytecode.
-//! - WIRED via task #128 (`crate::process`): process_flag/3, process_display/2,
-//!   suspend_process/2, is_process_alive/2 -- 4 additional entries.
-//! - BYPASS (task #128): await_result/1 (pure Erlang receive in OTP),
-//!   dist_spawn_init/1 (pure Erlang in OTP), is_process_alive/1 (pure Erlang
-//!   wrapper over /2 in OTP) -- 3 additional bypass entries.
-//! - BYPASS: dist_ctrl_put_data/2 (pure Erlang iolist trampoline in OTP,
-//!   `erts_internal.erl:687`; bottoms out at `erlang:dist_ctrl_put_data/2`
-//!   which is already a `badarg` stub in `crate::dist_ctrl`) -- 1 additional.
-//! - MISSING (deferred with reason):  ~18
-//!
-//! The 27 landed here cover all BIFs called by auto-loaded OTP modules that
-//! DREAM runs: `atomics.erl`, `erlang.erl` (binary_to_integer path, time,
-//! processes), `maps.erl` (cmp_term, term_type, map_*), `code.erl`
-//! (beamfile_chunk, beamfile_module_md5), `erl_init.erl`
-//! (erase_persistent_terms), `erlang.erl` (dynamic_node_name, no_aux_work_threads,
-//! get_dflags, get_creation), and `kernel/trace.erl` + `erl_debugger.erl`
-//! (trace session + breakpoint stubs).
+//! Function documentation below states each fallback's exact behavior. OTP's
+//! pinned `erts_internal.erl` and ERTS implementation remain the authority for
+//! argument validation, return shapes, and errors.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -199,9 +65,8 @@ fn atom_named(s: &str) -> Term {
 
 /// The `ok` result atom. Returned by `atomics:add/3`, `put/3`, `sub/3`,
 /// `exchange/3`, and `compare_exchange/4`, so on an `atomics:add` storm this is
-/// the hot path; the shared `Term::cached_ok()` hands out a clone (one atomic
-/// refcount bump, no allocation, no `Arc<str>` bump) instead of re-boxing an
-/// atom on every call (same fix as `counters`). See `dreamvm_term::cached_atom`.
+/// a hot path. `Term::cached_ok()` returns the immediate atom word without an
+/// atom-registry lookup.
 #[inline]
 fn ok() -> Term {
     Term::cached_ok()
@@ -892,11 +757,8 @@ pub fn bif_erts_internal_cmp_term(a: Term, b: Term) -> Result<Term, Exception> {
 /// | fun (local)     | `fun`               |
 /// | fun (external)  | `export`            |
 ///
-/// OTP does NOT raise `badarg` for non-map inputs -- it returns a type atom for
-/// every term.  The previous DREAM implementation incorrectly raised `badarg`
-/// for non-map types (fixing this is what the NIF-surface fabrication sweep
-/// caught: the old code only handled maps because `erts_debug:map_size/3` was
-/// the only known caller, but `erts_internal:term_type/1` is a general BIF).
+/// OTP does not raise `badarg` for non-map inputs. This is a general type query,
+/// so every supported BEAM term returns a type atom.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_type", arity = 1, cost = 1)]
 pub fn bif_erts_internal_term_type(term: Term) -> Result<Term, Exception> {
     let type_atom = match term.view() {
@@ -917,8 +779,8 @@ pub fn bif_erts_internal_term_type(term: Term) -> Result<Term, Exception> {
         // A sub-byte bitstring is a bitstring shape; DREAM reports it as
         // `sub_binary` like every other binary form (OTP's box-header
         // distinctions -- heap_bits / sub_bits -- are not modelled). No
-        // sub-byte BitBinary exists as of bit-binary chunk 1 (canonical-repr
-        // invariant), so this is currently unreachable.
+        // The canonical representation currently has no sub-byte BitBinary,
+        // so this arm is unreachable for valid terms.
         ReprView::BitBinary(_) => "sub_binary",
         ReprView::Pid(_) => "pid",
         ReprView::Resource(_) => "reference",
@@ -978,8 +840,8 @@ pub fn bif_erts_internal_map_to_tuple_keys(map: Term) -> Result<Term, Exception>
             // to walk the trie. DREAM has no HAMT trie nodes, so we materialise
             // the sorted-key tuple the same way the small-map arm does. A caller
             // that does not depend on the flatmap-vs-hashmap trie distinction gets
-            // a correct result; one that does would need the trie walk, which is
-            // out of DREAM's v0.6 scope (DREAM's HAMT is opaque to Erlang code).
+            // a correct result. DREAM's HAMT is opaque to Erlang code, so a
+            // caller cannot walk its internal trie as it can on C BEAM.
             // OTP source: `erts/emulator/beam/erl_map.c` `map_to_tuple_keys_1`.
             let mut keys: Vec<Term> = hamt.iter().map(|(k, _)| k.clone()).collect();
             keys.sort();
@@ -1152,9 +1014,8 @@ pub fn bif_erts_internal_erase_persistent_terms() -> Result<Term, Exception> {
 // registered in `PROCESS_BIF_REGISTRY` under the key
 // `("erts_internal", "processes_next", 1)`.
 //
-// The stub that previously lived here (returning `none` unconditionally) has
-// been replaced by the real implementation that collects a pid snapshot and
-// returns it in one batch.
+// The process-aware implementation collects a pid snapshot and returns it in
+// one batch.
 //
 // OTP source: `erts/preloaded/src/erts_internal.erl:1176` (NIF stub spec);
 // `erts/preloaded/src/erlang.erl:5651` (`erlang:processes_next/1` wrapper);
@@ -1249,9 +1110,8 @@ pub fn bif_erts_internal_dynamic_node_name_1(enable: Term) -> Result<Term, Excep
 ///
 /// Returns the number of auxiliary work threads. Used by `erlang.erl`'s
 /// `memory/0` implementation to allocate the right number of response slots.
-/// DREAM is single-scheduler with no aux-work thread pool; return 1 (the
-/// scheduler thread itself acts as the sole aux-work consumer, matching OTP's
-/// `no_aux_work_threads = num_schedulers + 1` - 1 simplification).
+/// DREAM does not expose a separate aux-work thread pool through this surface.
+/// It returns the compatibility count `1`.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:13220`;
 /// `erts/emulator/beam/global.h` `erts_no_aux_work_threads`.
@@ -1375,19 +1235,18 @@ pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
 // erts_internal:is_system_process/1
 // ---------------------------------------------------------------------------
 //
-// NOTE: moved to `crate::process` as a `wants_process = true` BIF so it can
-// read the real `ProcessFlags::system_process` flag on the target process.
+// This is a `wants_process = true` BIF in `crate::process`, where it can read
+// `ProcessFlags::system_process` on the target process.
 // Registered in `PROCESS_BIF_REGISTRY` under `("erts_internal", "is_system_process", 1)`.
-// The stateless stub that always returned `false` no longer exists here.
 //
 // OTP source: `erts/preloaded/src/erts_internal.erl:558` (NIF stub);
 // `erts/emulator/beam/erl_bif_info.c::erts_internal_is_system_process_1`.
 
 // ---------------------------------------------------------------------------
-// Trace session management (OTP 27+, kernel:trace)  -- task #106
+// Trace session management (OTP 27+, kernel:trace)
 // ---------------------------------------------------------------------------
 //
-// `TraceSessionHandle` and the session allocator now live in `crate::trace`
+// `TraceSessionHandle` and the session allocator live in `crate::trace`
 // so that the session-scoped `erts_internal:trace/4` and
 // `erts_internal:trace_pattern/4` BIFs can downcast the handle and route
 // to the correct per-session `TraceRegistry` inside `SessionMap`.
@@ -1454,10 +1313,8 @@ pub fn bif_erts_internal_trace_session_destroy(session: Term) -> Result<Term, Ex
     }
 }
 
-// NOTE: `erts_internal:trace/4` and `erts_internal:trace_pattern/4`
-// (session-scoped OTP 27+ forms) have been promoted from no-op stubs to
-// real implementations in `crate::trace`.  The stubs that were here have
-// been removed to avoid duplicate BIF registration panics.
+// `erts_internal:trace/4` and `erts_internal:trace_pattern/4`, the
+// session-scoped OTP 27+ forms, are implemented in `crate::trace`.
 // See `crate::trace::bif_erts_internal_trace_4` and
 // `crate::trace::bif_erts_internal_trace_pattern_4_impl`.
 
@@ -1469,9 +1326,6 @@ pub fn bif_erts_internal_trace_session_destroy(session: Term) -> Result<Term, Ex
 /// "which sessions trace this target?" -- and is handled by
 /// `crate::trace::trace_info_session_list` (returns `{session, [{Name,Index} |
 /// ...]}`).
-///
-/// Promoted from stub to real implementation (task #119).
-///
 /// OTP source: `kernel/src/trace.erl:1253`,
 ///   `erts/emulator/beam/erl_bif_trace.c:erts_internal_trace_info_3`.
 #[dreamvm_bif_macro::bif(
@@ -1599,17 +1453,16 @@ pub fn bif_erts_internal_breakpoint(
 // NOTE: erts_internal:mc_iterator/1 + mc_refill/1 are MAP-comprehension
 // iterators (OTP 26+, used by code generated from `[ ... || K := V <- Map ]`).
 // They are implemented in dreamvm-bif-maps (where map_next/3 lives) so they
-// can delegate to map_next directly. The earlier mistake here was treating
-// them as binary match-context iterators -- they are not; they only handle
-// map / map-iterator inputs.
+// can delegate to map_next directly. They accept map and map-iterator inputs,
+// not binary match contexts.
 
 // ---------------------------------------------------------------------------
-// erts_internal:prepare_loading/2  (task #113)
+// erts_internal:prepare_loading/2
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:prepare_loading(Module, Code) -> PreparedCode | {error, Reason}`.
 ///
-/// The real BIF that `erlang:prepare_loading/2` calls after optional
+/// The BIF that `erlang:prepare_loading/2` calls after optional
 /// decompression (see `erts/preloaded/src/erlang.erl:prepare_loading_1/2`).
 /// Validates that the .beam bytes are structurally loadable for `Module`,
 /// and returns an opaque `PreparedCode` handle on success.
@@ -1643,7 +1496,7 @@ pub fn bif_erts_internal_prepare_loading(module: Term, code: Term) -> Result<Ter
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:check_process_code/3  (task #113)
+// erts_internal:check_process_code/3
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:check_process_code(Pid, Module, OptionList) -> boolean() | aborted`.
@@ -1652,9 +1505,9 @@ pub fn bif_erts_internal_prepare_loading(module: Term, code: Term) -> Result<Ter
 /// "old code" (a previous version of the module that was reloaded and not yet
 /// purged), `false` otherwise.
 ///
-/// The real answer (does `Pid` hold a live frame in the OLD instance of
+/// The scheduler-aware answer (does `Pid` hold a live frame in the old instance of
 /// `Module`?) is computed by the interpreter-layer intercept
-/// `try_intercept_check_process_code` (R1) over the two-version code model and
+/// `try_intercept_check_process_code` over the two-version code model and
 /// `process_has_live_frame_in_old`, because the scan needs the target's
 /// layer-7 `call_stack` -- unreachable from a pure `#[bif]` body, which has no
 /// process handle. The intercept fires for `erlang:check_process_code/{2,3}`
@@ -1686,7 +1539,7 @@ pub fn bif_erts_internal_check_process_code(
 /// used by `erlang.erl::check_process_code/2` after a same-pid optimisation.
 ///
 /// Fallback only (no process handle here). The real self-scan runs in the
-/// `try_intercept_check_process_code` interpreter intercept (R1), which serves
+/// `try_intercept_check_process_code` interpreter intercept, which serves
 /// the `Pid == self()` case in-hand via `process_has_live_frame_in_old`. This
 /// body returns `false` (the no-reference answer) for a direct call that
 /// bypasses the intercept.
@@ -1768,7 +1621,7 @@ pub fn bif_erts_internal_gather_carrier_info(_arg: Term) -> Result<Term, Excepti
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:new_connection/1  (task #118)
+// erts_internal:new_connection/1
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:new_connection(Node) -> {ConnId, DHandle}`.
@@ -1783,16 +1636,16 @@ pub fn bif_erts_internal_gather_carrier_info(_arg: Term) -> Result<Term, Excepti
 /// both the entry pointer and the `conn_id` integer). Raises BADARG for the
 /// local node (same atom as `node()`).
 ///
-/// DREAM v0.6 stub: the full implementation requires the dist connection state
-/// machine (`DistEntry` + pending/connected/exiting lifecycle).  This stub
+/// DREAM does not implement the `DistEntry` pending/connected/exiting state
+/// machine on this path. This compatibility stub
 /// returns `{1, dist_handle_placeholder}` for any remote node and raises
 /// `badarg` for the local node (matching OTP's BADARG for the local-node path),
 /// which is sufficient for `net_kernel` to store a `conn_id` and call
 /// `abort_pending_connection/2` without crashing.
 ///
 /// `net_kernel` uses the result as an opaque key; it does not inspect the
-/// DHandle further until the real dist handshake protocol fires (which is not
-/// reachable in DREAM's current dist layer).
+/// DHandle further until the distribution handshake starts. DREAM's runtime
+/// distribution driver does not route through this placeholder.
 ///
 /// OTP source: `erts/emulator/beam/dist.c::erts_internal_new_connection_1`;
 /// `erts/preloaded/src/erts_internal.erl:728` (spec).
@@ -1822,12 +1675,12 @@ pub fn bif_erts_internal_new_connection(node: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:abort_pending_connection/2  (task #118)
+// erts_internal:abort_pending_connection/2
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:abort_pending_connection(Node, ConnId) -> boolean()`.
 ///
-/// Cancels a pending connection setup that was previously initiated by
+/// Cancels a pending connection setup initiated by
 /// `new_connection/1`.  Called by `net_kernel` when a handshake fails,
 /// an auto-connect is suppressed, or the connection is superseded.
 ///
@@ -1837,8 +1690,8 @@ pub fn bif_erts_internal_new_connection(node: Term) -> Result<Term, Exception> {
 /// entry was pending (abort succeeded) or `false` if it was already connected
 /// (the window where the connection raced to `up` while the abort arrived).
 ///
-/// DREAM v0.6 stub: the full implementation requires the dist connection state
-/// machine.  This stub returns `true` unconditionally.  The OTP spec is
+/// DREAM does not keep pending `DistEntry` state on this path, so this stub
+/// returns `true` unconditionally. The OTP spec is
 /// `boolean()`, not `ok`, and `net_kernel.erl:1885` has a strict two-clause
 /// `case` that matches only `false` and `true` -- returning `ok` would raise
 /// `{case_clause, ok}` and crash `net_kernel`.
@@ -1868,7 +1721,7 @@ pub fn bif_erts_internal_abort_pending_connection(
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal ETS observability stubs  (task #122)
+// erts_internal ETS observability
 // ---------------------------------------------------------------------------
 //
 // Five BIFs used by `erts_internal:ets_info_binary/1` (an OTP-internal binary-
@@ -1880,9 +1733,8 @@ pub fn bif_erts_internal_abort_pending_connection(
 //   - `ets_super_user` sets a per-process access-bypass flag in C BEAM;
 //     DREAM has no per-process ETS access flags, so this is a no-op
 //     returning `ok`.
-//   - `ets_raw_first` / `ets_raw_next` bypass lock ordering in C BEAM;
-//     DREAM's single-scheduler model has no locking, so they simply
-//     delegate to `ets:first` / `ets:next` (implemented in
+//   - `ets_raw_first` / `ets_raw_next` bypass lock ordering in C BEAM. DREAM
+//     delegates them to `ets:first` / `ets:next` (implemented in
 //     `dreamvm-interp::dispatch_erts_internal_bif` where `EtsRegistry`
 //     is reachable).
 
@@ -1922,9 +1774,8 @@ pub fn bif_erts_internal_ets_lookup_binary_info(_tab: Term, _key: Term) -> Resul
 ///
 /// DREAM has no per-process ETS access flags (all access checks are
 /// owner / public / protected comparisons handled inside `EtsRegistry`).
-/// Returning `ok` without setting any flag is correct: the caller only uses
-/// the super-user mode to iterate via `ets_raw_first` / `ets_raw_next`,
-/// which DREAM already allows when the table is accessible in the normal way.
+/// DREAM accepts the flag and returns `ok`, but does not grant additional ETS
+/// access. Raw iteration still uses DREAM's ordinary table access rules.
 ///
 /// OTP source: `erts/emulator/beam/erl_db.c:4713`
 ///   (`erts_internal_ets_super_user_1`);
@@ -1948,9 +1799,8 @@ pub fn bif_erts_internal_ets_super_user(flag: Term) -> Result<Term, Exception> {
 /// as a BIF -- the pure Erlang `ets_info_binary/1` function body
 /// recursively walks the table itself.
 ///
-/// Exposing a Rust stub ensures the atom `erts_internal:ets_info_binary`
-/// resolves to a registered BIF rather than falling through to a NIF error.
-/// Returns `[]` because DREAM does not track ETS binary references.
+/// The registered compatibility stub returns `[]` because DREAM does not
+/// track ETS binary references.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:947` (pure Erlang);
 /// no C implementation (not a NIF in this form).
@@ -1965,7 +1815,7 @@ pub fn bif_erts_internal_ets_info_binary(_tab: Term) -> Result<Term, Exception> 
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:create_dist_channel/3  (task #126)
+// erts_internal:create_dist_channel/3
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:create_dist_channel(Node, DistCtrlr, {Flags, Creation}) -> Result`.
@@ -1977,13 +1827,12 @@ pub fn bif_erts_internal_ets_info_binary(_tab: Term) -> Result<Term, Exception> 
 /// returning either `{ok, dist_handle()}` (connection up) or
 /// `{message, Ref}` (caller must wait for a completion message).
 ///
-/// ## DREAM v0.6 stub
+/// ## Compatibility stub
 ///
-/// The full implementation requires the dist connection state machine
-/// (`DistEntry` lifecycle: idle -> pending -> connected -> exiting).
-/// This stub exists so that `net_kernel.erl` can call the BIF without
-/// hitting an `undef` error -- the surface is required before the state
-/// machine is built.
+/// DREAM's runtime distribution driver does not use this entry to create a
+/// channel. This body provides the return shape expected by callers that do
+/// invoke the internal OTP path; it does not install a distribution channel or
+/// transition connection state.
 ///
 /// Returns `{ok, dist_channel_placeholder}` unconditionally.  The
 /// `setnode/3` caller pattern-matches on `{ok, DHandle}` and treats
@@ -2025,8 +1874,7 @@ pub fn bif_erts_internal_create_dist_channel(
         return Err(Exception::badarg_no_interner());
     }
 
-    // v0.6 stub: return {ok, dist_channel_placeholder}.
-    // Full impl: allocate/transition DistEntry, return {ok, real_dhandle}.
+    // Compatibility shape only: no DistEntry is allocated or transitioned.
     let placeholder = atom_named("dist_channel_placeholder");
     Ok(Term::tuple(vec![atom_named("ok"), placeholder]))
 }
@@ -2043,7 +1891,7 @@ pub fn bif_erts_internal_create_dist_channel(
 //   `erts/preloaded/src/erts_internal.erl:934,940` (NIF stub specs).
 
 // ---------------------------------------------------------------------------
-// erts_internal:wait_release_literal_area_switch/1  (task #125)
+// erts_internal:wait_release_literal_area_switch/1
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:wait_release_literal_area_switch(WaitMsg) -> ok`.
@@ -2054,7 +1902,7 @@ pub fn bif_erts_internal_create_dist_channel(
 /// It is the continuation trap target used during code purge when the literal
 /// area collector needs to wait for all schedulers to yield.
 ///
-/// DREAM v0.6 noop: there is no literal area tracking (code reloads replace
+/// DREAM has no literal-area tracking (code reloads replace
 /// the active module atomically without a concurrent-purge window).  Returning
 /// `ok` immediately is correct: callers (`code_server`, `erts_code_purger`)
 /// only wait on this when they have already confirmed that no process holds a
@@ -2078,7 +1926,7 @@ pub fn bif_erts_internal_wait_release_literal_area_switch(
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:get_internal_state/1  (task #125)
+// erts_internal:get_internal_state/1
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:get_internal_state(Key) -> term()`.
@@ -2096,9 +1944,9 @@ pub fn bif_erts_internal_wait_release_literal_area_switch(
 ///   `erlang:system_info(dist_buf_busy_limit)` and internal diagnostics.
 ///
 /// - `node_and_dist_references` -> `{[], []}`.  Returns node and dist
-///   reference lists; DREAM returns empty because single-node v0.6 has no
-///   dist connections to enumerate.  Used by `node_container_SUITE` (OTP
-///   emulator test suite).
+///   reference lists; DREAM returns empty because this query does not expose
+///   the runtime distribution driver's connections. Used by
+///   `node_container_SUITE` (OTP emulator test suite).
 ///
 /// - `monitor_size_limits` -> `{1, 1000000}`.  Returns `{Min, Max}` for the
 ///   internal monitor table size limits.  Used by the dist monitor subsystem.
@@ -2144,7 +1992,7 @@ pub fn bif_erts_internal_get_internal_state(key: Term) -> Result<Term, Exception
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:set_internal_state/2  (task #125)
+// erts_internal:set_internal_state/2
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:set_internal_state(Key, Value) -> OldValue`.
@@ -2174,7 +2022,7 @@ pub fn bif_erts_internal_set_internal_state(_key: Term, _value: Term) -> Result<
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:system_check/1  (task #125)
+// erts_internal:system_check/1
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:system_check(Type) -> ok`.
@@ -2184,16 +2032,11 @@ pub fn bif_erts_internal_set_internal_state(_key: Term, _value: Term) -> Result<
 /// and then traps into `gather_system_check_result/1` to collect the per-
 /// scheduler acknowledgements before returning `ok`.
 ///
-/// DREAM v0.6 noop: if this BIF is reached, the VM is by definition responsive
+/// DREAM treats reaching this BIF as proof that the scheduler is responsive
 /// (the calling process executed this instruction).  Return `ok` immediately
 /// without dispatching any work items or waiting for scheduler acks.  The only
 /// currently-defined `Type` value is `schedulers`; other values are also
 /// accepted per the noop contract.
-///
-/// This BIF was previously MISSING (no entry registered) causing `heart` to
-/// see `undef` and crash.  Registering the noop unblocks `heart`-supervised
-/// deployments.
-///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c:4945`
 ///   (`erts_internal_system_check_1`);
 ///   `erts/preloaded/src/erts_internal.erl:390` (NIF stub spec);
@@ -2206,7 +2049,7 @@ pub fn bif_erts_internal_system_check(_type: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:request_dirty_io_dispatcher/0  (task #125)
+// erts_internal:request_dirty_io_dispatcher/0
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:request_dirty_io_dispatcher() -> ok`.
@@ -2216,8 +2059,8 @@ pub fn bif_erts_internal_system_check(_type: Term) -> Result<Term, Exception> {
 /// execution on a dirty I/O thread; the calling process may then perform
 /// blocking I/O without stalling the normal scheduler pool.
 ///
-/// DREAM v0.6: dirty schedulers are out of scope (v0.6-OUT).  All processes
-/// run on the single normal scheduler.  This BIF must be registered for compat
+/// DREAM has no dirty schedulers. All processes remain on a normal scheduler.
+/// This BIF is registered for compatibility
 /// (callers inside OTP's dirty-scheduler plumbing check for its existence or
 /// call it unconditionally on certain code paths); returning `ok` is the
 /// correct noop that leaves the process on the normal scheduler.
@@ -2234,12 +2077,12 @@ pub fn bif_erts_internal_system_check(_type: Term) -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_erts_internal_request_dirty_io_dispatcher() -> Result<Term, Exception> {
-    // Dirty schedulers are v0.6-OUT; remain on the normal scheduler.
+    // DREAM has no dirty scheduler to transfer the process to.
     Ok(ok())
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:spawn_init/1  (task #124)
+// erts_internal:spawn_init/1
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:spawn_init({M, F, A}) -> ok`.
@@ -2248,12 +2091,9 @@ pub fn bif_erts_internal_request_dirty_io_dispatcher() -> Result<Term, Exception
 /// (OTP 25+). The real Erlang body does `apply(M, F, A)`. DREAM does not use
 /// the `spawn_request` protocol internally -- DREAM's spawn path directly
 /// invokes the MFA -- so this BIF is only reachable if preloaded Erlang code
-/// calls it explicitly. Returning `ok` is a safe stub for that case; the
-/// `apply` would be a no-op without the spawn_request machinery behind it.
-///
-/// Classification: honest stub. The caller (the spawned process) runs the
-/// applied function via DREAM's own spawn path before reaching this BIF; if
-/// it does reach this BIF, `ok` is the least surprising result.
+/// calls it explicitly. This compatibility stub returns `ok` without applying
+/// the MFA. It must not be used as a substitute for OTP's `spawn_request`
+/// protocol.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:1011` (`spawn_init/1`
 /// does `apply(M, F, A)`).
@@ -2266,31 +2106,30 @@ pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
 // Scheduler wall-time group
 // ---------------------------------------------------------------------------
 //
-// Four BIFs used by `erlang:statistics(io)` and `erlang:system_flag(scheduler_wall_time, _)`:
+// Four BIFs used by `erlang:statistics(io)` and
+// `erlang:system_flag(scheduler_wall_time, _)`:
 //
 // - `gather_io_bytes/2` -- pure Erlang in OTP: drives a per-scheduler message
 //   round-trip (started by C `statistics(io)` trap -> `erts_request_io_bytes`)
 //   to accumulate per-scheduler byte counts.  DREAM reports live cumulative
 //   console byte counters from `VmRegistries` (`io_input_bytes` /
 //   `io_output_bytes`): monotonic, never reset.  Console I/O only -- file and
-//   socket port bytes are not yet counted.  Classification: WIRED (console).
+//   socket port bytes are not counted by this fallback.
 //
 // - `gather_sched_wall_time_result/1` -- pure Erlang: collects per-scheduler
 //   wall-time messages and returns them as a list.  DREAM returns `[]`
 //   (empty list): same shape as "disabled" / "no data yet".
-//   Classification: STUB.
 //
 // - `await_sched_wall_time_modifications/2` -- pure Erlang: waits for N
 //   per-scheduler ack messages, then returns its second argument.  DREAM
-//   returns `false` (the `Result` arg when wall-time is not being enabled).
-//   Classification: STUB.
+//   returns `false`, the always-disabled fallback result.
 //
 // - `system_flag_scheduler_wall_time/1` -- pure Erlang: calls
 //   `kernel_refc:scheduler_wall_time/1` to reference-count the enablement.
 //   In OTP the underlying NIF `scheduler_wall_time/1` sets per-scheduler
-//   accumulator mode; DREAM has no accumulators, so both enable and disable
-//   are noops.  Returns `false` (the previous state, always "not enabled").
-//   Classification: STUB.
+//   accumulator mode. DREAM records wall-time in
+//   `crate::scheduler_wall_time`; this entry toggles that state and returns the
+//   previous value.
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:159` (gather_io_bytes/2 body);
@@ -2348,12 +2187,10 @@ pub fn bif_erts_internal_gather_io_bytes(_ref: Term, _no: Term) -> Result<Term, 
 /// Collects per-scheduler wall-time messages identified by `Ref` and returns
 /// them as a list of `{SchedId, ActiveTime, TotalTime}` triples.
 ///
-/// DREAM stub: no per-scheduler wall-time accounting; returns `[]`.
+/// DREAM does not collect the per-scheduler reply messages used by this OTP
+/// helper, so it returns `[]`.
 /// Same shape as "wall-time not enabled" or "no data" -- callers guard against
 /// `undefined` in the list but handle an empty list as "no schedulers reported".
-///
-/// Classification: STUB -- `[]` is indistinguishable from a VM with zero
-/// schedulers or wall-time not yet flushed.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:768`.
 #[dreamvm_bif_macro::bif(
@@ -2371,12 +2208,8 @@ pub fn bif_erts_internal_gather_sched_wall_time_result(_ref: Term) -> Result<Ter
 /// Waits for one ack message per scheduler (sent by `scheduler_wall_time/1`
 /// NIF when toggling per-scheduler accumulation), then returns `Result`.
 ///
-/// DREAM stub: no accumulators to toggle and no messages will arrive, so we
-/// short-circuit and return `false` (the value passed when disabling, matching
-/// the always-disabled state of DREAM's wall-time tracking).
-///
-/// Classification: STUB -- returning `false` is safe; callers only branch on
-/// the boolean to decide whether wall-time was previously enabled.
+/// DREAM does not send the per-scheduler acknowledgement messages consumed by
+/// this OTP helper. The compatibility fallback returns `false` immediately.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:759`.
 #[dreamvm_bif_macro::bif(
@@ -2399,8 +2232,8 @@ pub fn bif_erts_internal_await_sched_wall_time_modifications(
 /// returns the *previous* enable state.  The underlying NIF
 /// `erts_internal:scheduler_wall_time/1` sets per-scheduler accumulator mode.
 ///
-/// DREAM now has real per-scheduler wall-time accumulators
-/// (`crate::scheduler_wall_time`), so this drives the same enable flag as the
+/// DREAM records per-scheduler wall time in `crate::scheduler_wall_time`, so
+/// this drives the same enable flag as the
 /// direct `erlang:system_flag(scheduler_wall_time, _)` C BIF and returns the
 /// previous boolean. DREAM uses a simple VM-global enable rather than OTP's
 /// per-process refcount (single-tenant: no adversarial second enabler), so the
@@ -2444,14 +2277,12 @@ pub fn bif_erts_internal_system_flag_scheduler_wall_time(enable: Term) -> Result
 // - `get_internal_state_blocked/1` -- pure Erlang: blocks all schedulers,
 //   calls `erts_debug:get_internal_state({Arg, blocked})`, then unblocks.
 //   Requires the multi-scheduling block primitive which DREAM does not
-//   implement.  Classification: HONEST-ERROR -- returns `not_implemented`.
-//   Callers (OTP test suites) can distinguish this from real data.
+//   implement. DREAM returns `not_implemented` so callers can distinguish the
+//   limitation from runtime data.
 //
 // - `crasher/6` -- pure Erlang: called by the dist spawn-failure path when
 //   a spawned process on a remote node cannot start.  Logs a warning and
 //   calls `erlang:exit(Reason)`.  DREAM raises the exit signal directly.
-//   Classification: HONEST-ERROR -- raises `exit(Reason)` (matching OTP's
-//   own final action).
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:985` (get_internal_state_blocked/1);
@@ -2464,13 +2295,12 @@ pub fn bif_erts_internal_system_flag_scheduler_wall_time(enable: Term) -> Result
 /// then unblocks.  Used by OTP test suites to read globally-consistent
 /// internal state while no other scheduler is running.
 ///
-/// DREAM does not implement multi-scheduling block (`erlang:system_flag(multi_scheduling, block)`
-/// has no peer in DREAM's single-scheduler model), so this BIF cannot provide
-/// a semantically correct result.
+/// DREAM does not implement
+/// `erlang:system_flag(multi_scheduling, block)`, so this BIF cannot provide a
+/// semantically correct result.
 ///
-/// Classification: HONEST-ERROR -- returns the atom `not_implemented`.
-/// Callers are test-suite code; a distinct atom is better than a silently
-/// wrong value that passes assertions on garbage data.
+/// Returns the atom `not_implemented` rather than fabricating globally
+/// consistent state.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:983`;
 /// `erts/emulator/beam/erl_bif_info.c:4356`
@@ -2497,10 +2327,6 @@ pub fn bif_erts_internal_get_internal_state_blocked(_arg: Term) -> Result<Term, 
 /// The warning log is omitted (DREAM has no `error_logger` wired in the BIF
 /// layer); the essential semantic -- the spawned process exits with `Reason` --
 /// is preserved.
-///
-/// Classification: HONEST-ERROR -- raises `exit(Reason)`.  This matches OTP's
-/// own final action; no value is ever returned from `crasher/6`.
-///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:1073`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "crasher", arity = 6, cost = 1)]
 pub fn bif_erts_internal_crasher(
@@ -2529,7 +2355,7 @@ pub fn bif_erts_internal_crasher(
 // Returning `ok` would not match the expected list shape; callers that inspect
 // the return value would see a wrong-shape term.
 //
-// Classification: STUB -- returns `[]` (empty list).  Callers
+// DREAM returns `[]` (empty list). Callers
 // (`erlang:system_flag(code_and_literal_cleaner_prio, Prio)`) only use the
 // result to detect whether the flag is supported.  An empty list is accepted
 // by callers that fold over the result list.
@@ -2544,10 +2370,6 @@ pub fn bif_erts_internal_crasher(
 /// DREAM has no separate code purger or literal area collector processes
 /// (code reloads are handled atomically by the code server without dedicated
 /// background processes).  Returns `[]` as the old-priority keyword list.
-///
-/// Classification: STUB -- `[]` is safe; callers fold over the result list
-/// and an empty list produces the correct zero-iteration fold result.
-///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:564`.
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
@@ -2562,7 +2384,7 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(_prio: Term) -> Resul
 
 // ---------------------------------------------------------------------------
 // Port lifecycle BIFs -- open_port/2, port_command/3, port_connect/2,
-// port_close/1  (task: port BIF wiring)
+// port_close/1
 // ---------------------------------------------------------------------------
 //
 // These four BIFs are the lower-level entry points that `erlang.erl`'s port
@@ -2579,8 +2401,6 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(_prio: Term) -> Resul
 // When called *without* a scheduler context (e.g. direct `BifTable::dispatch`
 // in unit tests), these stubs return `badarg` -- the same conservative
 // behaviour the interpreter sees when no port table is wired.
-//
-// Classification: interp-layer-delegated (real path in try_intercept_port).
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:183`   (open_port/2)
@@ -2671,14 +2491,12 @@ pub fn bif_erts_internal_port_close(_port: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// Port info BIFs -- port_info/1, port_info/2  (task: port BIF wiring)
+// Port info BIFs -- port_info/1, port_info/2
 // ---------------------------------------------------------------------------
 //
 // `erlang:port_info/1,2` also delegate through `erts_internal:port_info/1,2`.
 // As with the lifecycle BIFs above, the real implementation is in
 // `try_intercept_port` in `dreamvm-interp`.
-//
-// Classification: interp-layer-delegated.
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:234`  (port_info/1 NIF stub)
@@ -2719,7 +2537,7 @@ pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, E
 }
 
 // ---------------------------------------------------------------------------
-// Port driver BIFs -- port_control/3, port_call/3  (task: port BIF wiring)
+// Port driver BIFs -- port_control/3, port_call/3
 // ---------------------------------------------------------------------------
 //
 // `port_control/3` and `port_call/3` are driver-model operations: they send
@@ -2734,13 +2552,10 @@ pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, E
 //   2. The `erlang:port_control/3` and `erlang:port_call/2,3` wrappers in
 //      `erlang.erl` can call the BIF without hitting `undef`.
 //
-// Classification: HONEST-ERROR.  The `erlang.erl` wrapper maps `badarg`
+// The `erlang.erl` wrapper maps `badarg`
 // from this BIF back to `badarg_with_info/error_with_info` for the caller,
 // which is the correct user-visible error for calling these on OS-process
 // ports that do not support the driver protocol.
-//
-// Backlog: full port driver substrate (dlopen + DriverEntry + port control)
-// is a v0.6-post item; no engineering justification for the cost right now.
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:208`  (port_control/3 NIF stub)
@@ -2751,13 +2566,10 @@ pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, E
 /// `erts_internal:port_control(Port, Operation, Data) -> iodata() | binary() | Ref | badarg`.
 ///
 /// Sends a synchronous control request to a loadable port driver.  DREAM does
-/// not implement loadable port drivers; returns `badarg` (honest-error).
+/// not implement loadable port drivers, so this entry returns `badarg`.
 ///
 /// The `erlang:port_control/3` wrapper maps `badarg` here back to a
 /// `badarg_with_info` call for the caller.
-///
-/// Classification: HONEST-ERROR -- no loadable port driver substrate in DREAM.
-/// Backlog: port driver dlopen/DriverEntry wiring (v0.6-post).
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:208` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12150` (calling wrapper).
@@ -2767,21 +2579,17 @@ pub fn bif_erts_internal_port_control(
     _operation: Term,
     _data: Term,
 ) -> Result<Term, Exception> {
-    // HONEST-ERROR: no loadable port driver substrate in DREAM.
-    // Backlog: port driver wiring (v0.6-post).
+    // DREAM has no loadable port-driver substrate.
     Err(Exception::badarg_no_interner())
 }
 
 /// `erts_internal:port_call(Port, Operation, Data) -> {ok, Result} | Ref | Error`.
 ///
 /// Performs a synchronous call into a loadable port driver.  DREAM does not
-/// implement loadable port drivers; returns `badarg` (honest-error).
+/// implement loadable port drivers, so this entry returns `badarg`.
 ///
 /// The `erlang:port_call/2,3` wrappers map `Error` from this BIF to
 /// `error_with_info` for the caller.
-///
-/// Classification: HONEST-ERROR -- no loadable port driver substrate in DREAM.
-/// Backlog: port driver dlopen/DriverEntry wiring (v0.6-post).
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:216` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12164,12215` (calling wrappers).
@@ -2791,8 +2599,7 @@ pub fn bif_erts_internal_port_call(
     _operation: Term,
     _data: Term,
 ) -> Result<Term, Exception> {
-    // HONEST-ERROR: no loadable port driver substrate in DREAM.
-    // Backlog: port driver wiring (v0.6-post).
+    // DREAM has no loadable port-driver substrate.
     Err(Exception::badarg_no_interner())
 }
 
@@ -3264,7 +3071,7 @@ mod tests {
     fn term_to_string_2_truncates_at_limit() {
         // A long atom rendered as a string longer than the limit.
         let long_term = atom_named("abcdefghijklmnopqrstuvwxyz");
-        // "abcdefghijklmnopqrstuvwxyz" is 26 chars; limit = 5 → "abcde..."
+        // "abcdefghijklmnopqrstuvwxyz" is 26 chars; limit = 5 gives "abcde..."
         let r = bif_erts_internal_term_to_string_2_inner(long_term, int(5)).unwrap();
         // Expected charlist: "abcde..."
         let expected = charlist("abcde...");
@@ -3273,7 +3080,7 @@ mod tests {
 
     #[test]
     fn term_to_string_2_no_truncation_when_under_limit() {
-        // Term renders as "hello" (5 chars); limit = 10 → no truncation.
+        // Term renders as "hello" (5 chars); limit = 10 does not truncate.
         let t = atom_named("hello");
         let r = bif_erts_internal_term_to_string_2_inner(t, int(10)).unwrap();
         assert_eq!(r, charlist("hello"));
@@ -3289,8 +3096,7 @@ mod tests {
 
     #[test]
     fn term_to_string_is_list_not_binary() {
-        // Regression: previously returned Repr::Binary; must be a list so that
-        // `++ ` (list concat) in init:things_to_string/1 does not crash.
+        // `init:things_to_string/1` concatenates this result as a list.
         let r = bif_erts_internal_term_to_string_1_inner(int(1)).unwrap();
         assert!(
             matches!(r.view(), ReprView::Cons(_, _) | ReprView::Nil),
@@ -3325,9 +3131,7 @@ mod tests {
         assert_eq!(r, atom_named("flatmap"));
     }
 
-    /// OTP 29.0.1: `erts_internal:term_type(42) -> fixnum` (NOT badarg).
-    /// Fixed by the NIF-surface fabrication sweep (2026-06-12): the old
-    /// implementation incorrectly raised badarg for non-map inputs.
+    /// OTP 29.0.1: `erts_internal:term_type(42) -> fixnum`, not `badarg`.
     #[test]
     fn term_type_integer_returns_fixnum_not_badarg() {
         let r = bif_erts_internal_term_type_inner(int(1)).unwrap();
@@ -3533,16 +3337,15 @@ mod tests {
     }
 
     // ---- is_system_process ----
-    // NOTE: `is_system_process/1` is now a `wants_process = true` BIF implemented
-    // in `crate::process`. Tests live there alongside `spawn_system_process/3`.
+    // `is_system_process/1` needs a ProcessTable, so its tests live in
+    // `crate::process` beside `spawn_system_process/3`.
 
-    // ---- trace session lifecycle (task #106) ----
+    // ---- trace session lifecycle ----
 
     /// `erts_internal:trace_session_create/3` returns the OTP `session()`
     /// strong handle `{StrongRef, {Name, Index}}` (`kernel/src/trace.erl`),
-    /// NOT a bare resource. dbg / :recon / trace:process|function all
-    /// pattern-match this 2-tuple shape; a bare resource crashed the dbg
-    /// server (`dbg_server_crash`) and broke iex call tracing.
+    /// not a bare resource. `dbg`, `recon`, and `trace:process|function` all
+    /// pattern-match this 2-tuple shape.
     #[test]
     fn trace_session_create_returns_otp_strong_handle() {
         // Name `s` (atom), Index 0 for the first custom session in this VM.
@@ -3586,11 +3389,11 @@ mod tests {
         assert_eq!(r, atom_false(), "destroy nil must return false");
     }
 
-    // trace/4 is a real implementation in crate::trace (wants_process = true);
+    // trace/4 is implemented in crate::trace (wants_process = true);
     // it cannot be tested via _inner() without a ProcessTable. End-to-end coverage
     // lives in crate::trace::tests.
 
-    // ---- trace_info/3 (task #119) ----
+    // ---- trace_info/3 ----
 
     /// Smoke-test the `session` item special case via the macro-generated
     /// `_inner` helper.  This also prevents the dead_code lint on `_inner`
@@ -3622,24 +3425,21 @@ mod tests {
         }
     }
 
-    // NOTE: processes_next/1 tests live in `crate::process` (the real
-    // implementation requires a ProcessTable; it was moved there for the
-    // `wants_process = true` dispatch path). Stub tests removed.
+    // processes_next/1 tests live in `crate::process` because the
+    // implementation requires a ProcessTable.
 
-    // mc_iterator / mc_refill moved to dreamvm-bif-maps -- see the note
+    // mc_iterator / mc_refill live in dreamvm-bif-maps -- see the note
     // above the test module.
 
-    // ---- erts_internal:prepare_loading/2 (task #113) ----
+    // ---- erts_internal:prepare_loading/2 ----
 
     /// prepare_loading with valid .beam bytes returns a REFERENCE handle.
     ///
-    /// Not a detail: OTP's `prepared_code()` IS a reference
+    /// OTP's `prepared_code()` is a reference
     /// (`erlang.erl:394`), and OTP's own `erlang.erl` guards on it --
     /// `load_module/2` matches `Prep when erlang:is_reference(Prep)`
-    /// (`erlang.erl:7513`). DREAM used to hand back a
-    /// `{'$dream_prepared_code', Mod, Beam}` tuple, which made
-    /// `erlang:load_module/2` `case_clause` where C BEAM returns
-    /// `{module, Mod}`. The reference is the contract; keep it.
+    /// (`erlang.erl:7513`). A tagged tuple fails this guard and makes
+    /// `erlang:load_module/2` raise `case_clause`.
     #[test]
     fn prepare_loading_valid_beam_returns_a_reference_handle() {
         let mod_name = atom_named("factorial");
@@ -3744,7 +3544,7 @@ mod tests {
         );
     }
 
-    // ---- erts_internal:check_process_code/3 (task #113) ----
+    // ---- erts_internal:check_process_code/3 ----
 
     /// check_process_code always returns false: DREAM has no old-code frames.
     #[test]
@@ -3757,7 +3557,7 @@ mod tests {
         assert_eq!(r, atom_false(), "check_process_code must return false");
     }
 
-    // ---- erts_internal:new_connection/1 + abort_pending_connection/2 (task #118) ----
+    // ---- erts_internal:new_connection/1 + abort_pending_connection/2 ----
 
     /// new_connection with the local node raises badarg.
     ///
@@ -3775,7 +3575,8 @@ mod tests {
 
     /// new_connection with a remote node returns a 2-tuple.
     ///
-    /// The v0.6 stub returns `{1, dist_handle_placeholder}`.  `net_kernel` treats
+    /// The compatibility stub returns `{1, dist_handle_placeholder}`.
+    /// `net_kernel` treats
     /// the result as an opaque `ConnId` and does not inspect the DHandle further
     /// until the real handshake protocol fires.
     #[test]
@@ -3786,7 +3587,7 @@ mod tests {
             assert_eq!(elems.len(), 2, "new_connection must return a 2-tuple");
             assert!(
                 matches!(elems[0].view(), ReprView::Int(1)),
-                "conn_id must be 1 (v0.6 stub)"
+                "placeholder conn_id must be 1"
             );
         } else {
             panic!("new_connection must return a tuple, got {:?}", r);
@@ -3803,7 +3604,7 @@ mod tests {
     ///
     /// OTP spec: `boolean()`.  `net_kernel.erl:1885` has a strict two-clause
     /// `case` on the result matching only `false` and `true`; returning `ok`
-    /// would crash net_kernel with `{case_clause, ok}`.  The v0.6 stub returns
+    /// would crash net_kernel with `{case_clause, ok}`. The stub returns
     /// `true` (abort always succeeds -- no dist state machine means no race to
     /// the `up` state).
     ///
@@ -3838,7 +3639,7 @@ mod tests {
         );
     }
 
-    // ---- erts_internal ETS observability stubs (task #122) ----
+    // ---- erts_internal ETS observability stubs ----
 
     /// ets_lookup_binary_info always returns [].
     ///
@@ -3901,12 +3702,12 @@ mod tests {
     // full ETS setup.  Smoke tests here cannot use the `_inner()` helpers for
     // those two BIFs because they are not registered as plain `#[bif]` functions.
 
-    // ---- erts_internal:create_dist_channel/3 (task #126) ----
+    // ---- erts_internal:create_dist_channel/3 ----
 
     /// create_dist_channel with valid arguments returns {ok, Placeholder}.
     ///
-    /// The v0.6 stub returns `{ok, dist_channel_placeholder}` for any
-    /// well-formed call.  `erlang:setnode/3` treats the handle opaquely.
+    /// The compatibility stub returns `{ok, dist_channel_placeholder}` for any
+    /// well-formed call. It does not install a distribution channel.
     #[test]
     fn create_dist_channel_returns_ok_tuple() {
         // Synthesise a pid for the DistCtrlr argument.
@@ -3974,7 +3775,7 @@ mod tests {
         );
     }
 
-    // ---- task #125: wait_release_literal_area_switch/1 ----
+    // ---- wait_release_literal_area_switch/1 ----
 
     /// wait_release_literal_area_switch always returns ok.
     ///
@@ -4003,7 +3804,7 @@ mod tests {
         );
     }
 
-    // ---- task #125: get_internal_state/1 ----
+    // ---- get_internal_state/1 ----
 
     /// get_internal_state(dist_buf_busy_limit) returns the configured limit.
     ///
@@ -4025,7 +3826,8 @@ mod tests {
 
     /// get_internal_state(node_and_dist_references) returns {[], []}.
     ///
-    /// DREAM has no dist connections; both reference lists are empty.
+    /// This compatibility query does not expose distribution-driver state, so
+    /// both reference lists are empty.
     #[test]
     fn get_internal_state_node_and_dist_references() {
         let key = atom_named("node_and_dist_references");
@@ -4076,7 +3878,7 @@ mod tests {
         assert_eq!(r, atom_named("undefined"));
     }
 
-    // ---- task #125: set_internal_state/2 ----
+    // ---- set_internal_state/2 ----
 
     /// set_internal_state is a noop returning undefined.
     ///
@@ -4106,7 +3908,7 @@ mod tests {
         );
     }
 
-    // ---- task #125: system_check/1 ----
+    // ---- system_check/1 ----
 
     /// system_check returns ok for the `schedulers` atom.
     ///
@@ -4123,7 +3925,7 @@ mod tests {
 
     #[test]
     fn system_check_any_arg_returns_ok() {
-        // Noop: any argument type is accepted per the v0.6 noop contract.
+        // The no-op accepts any argument type.
         assert_eq!(
             bif_erts_internal_system_check_inner(atom_named("unknown_type")).unwrap(),
             atom_named("ok")
@@ -4134,11 +3936,12 @@ mod tests {
         );
     }
 
-    // ---- task #125: request_dirty_io_dispatcher/0 ----
+    // ---- request_dirty_io_dispatcher/0 ----
 
     /// request_dirty_io_dispatcher returns ok.
     ///
-    /// Dirty schedulers are v0.6-OUT; the BIF is a compat stub.
+    /// DREAM has no dirty schedulers; this compatibility stub leaves the
+    /// process on its normal scheduler.
     #[test]
     fn request_dirty_io_dispatcher_returns_ok() {
         let r = bif_erts_internal_request_dirty_io_dispatcher_inner().unwrap();
@@ -4149,7 +3952,7 @@ mod tests {
         );
     }
 
-    // ---- erts_internal:spawn_init/1 (task #124) ----
+    // ---- erts_internal:spawn_init/1 ----
 
     /// spawn_init returns ok for any argument.
     ///
@@ -4169,7 +3972,7 @@ mod tests {
         assert_eq!(r, atom_named("ok"));
     }
 
-    // ---- gather_io_bytes/2 (wired -- live console byte counters) ----
+    // ---- gather_io_bytes/2 ----
 
     /// Extract `(In, Out)` from a `{{input,In},{output,Out}}` result, asserting
     /// the OTP shape (two `{atom, integer}` 2-tuples).
@@ -4192,8 +3995,8 @@ mod tests {
         (take(&outer[0], "input"), take(&outer[1], "output"))
     }
 
-    /// gather_io_bytes reports the live cumulative console byte counters held on
-    /// `VmRegistries`, not the historical `{{input,0},{output,0}}` stub.
+    /// gather_io_bytes reports the live cumulative console byte counters held
+    /// on `VmRegistries`.
     ///
     /// DELTA-based: snapshot, bump the VM input/output counters by known
     /// amounts (the same helpers the `io:format` / `prim_tty:read_nif` paths
@@ -4228,12 +4031,12 @@ mod tests {
         crate::vm_registries::clear_current_vm();
     }
 
-    // ---- gather_sched_wall_time_result/1 (stub) ----
+    // ---- gather_sched_wall_time_result/1 ----
 
     /// gather_sched_wall_time_result returns [] -- no scheduler data available.
     ///
-    /// DREAM has no per-scheduler wall-time accumulators.  Callers fold over
-    /// the result list; [] is the correct "no data" answer.
+    /// DREAM does not send the per-scheduler reply messages this helper
+    /// collects. Callers fold over the result list; [] is the "no data" answer.
     #[test]
     fn gather_sched_wall_time_result_returns_empty_list() {
         let r = bif_erts_internal_gather_sched_wall_time_result_inner(nil()).unwrap();
@@ -4244,13 +4047,12 @@ mod tests {
         );
     }
 
-    // ---- await_sched_wall_time_modifications/2 (stub) ----
+    // ---- await_sched_wall_time_modifications/2 ----
 
     /// await_sched_wall_time_modifications returns false -- wall time was not enabled.
     ///
-    /// DREAM never enables wall-time accumulators; the previous state is always
-    /// false.  OTP callers branch on the boolean to decide whether to publish
-    /// a snapshot; false means "no data to publish".
+    /// DREAM does not send the acknowledgement messages this helper waits for.
+    /// It returns `false` immediately.
     #[test]
     fn await_sched_wall_time_modifications_returns_false() {
         let r = bif_erts_internal_await_sched_wall_time_modifications_inner(nil(), atom_true())
@@ -4271,7 +4073,7 @@ mod tests {
     use crate::scheduler_wall_time::SWT_TEST_GUARD as ERTS_SWT_GUARD;
 
     /// system_flag_scheduler_wall_time returns the previous enable state and
-    /// drives the real accounting flag.
+    /// drives the accounting flag.
     #[test]
     fn system_flag_scheduler_wall_time_returns_prior_state() {
         let _g = ERTS_SWT_GUARD.lock().unwrap();
