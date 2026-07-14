@@ -46,8 +46,8 @@ pub enum NodeDownCause {
 impl From<erly_erldist::NodeDownReason> for NodeDownCause {
     /// Map the wire-level (`erly-erldist`) disconnect reason onto the
     /// consumer-facing event reason, preserving OTP's `nodedown_reason`
-    /// fidelity (ADR 0026) at the node boundary rather than coarsening every
-    /// disconnect to `Closed`.
+    /// at the node boundary rather than coarsening every disconnect to
+    /// `Closed`.
     fn from(reason: erly_erldist::NodeDownReason) -> Self {
         use erly_erldist::NodeDownReason as Wire;
         match reason {
@@ -70,9 +70,8 @@ impl From<erly_erldist::NodeDownReason> for NodeDownCause {
 ///
 /// Host crates that re-surface a [`NodeDownCause`] inside a
 /// [`SubstrateEvent::NodeDown`](crate::SubstrateEvent::NodeDown) (whose
-/// `reason` field is a `Term`) call this to produce the canonical OTP atom.
-/// The function is the single canonical home for the lowering -- prior to
-/// consolidation, every host crate had its own copy.
+/// `reason` field is a `Term`) call this to produce the canonical OTP
+/// atom.
 pub fn node_down_reason_term(reason: &NodeDownCause) -> Term {
     let name = match reason {
         NodeDownCause::Closed => "connection_closed",

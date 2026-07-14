@@ -6,12 +6,9 @@ use erly_symbols::{Atom, Pid};
 
 /// A decoded inbound `sys` system message.
 ///
-/// Lifted here (ADR 0034) so a single canonical definition serves the
-/// [`SubstrateEvent::SysCall`](crate::SubstrateEvent::SysCall) contract and
-/// every implementor; `erly-node-blocking` `pub use`s it so existing consumer
-/// import paths (`erly_node_blocking::SystemMessage`) keep working unchanged.
-/// The node-side `SystemMessageHandler` / `SystemMessageKind` (Node config /
-/// event-classifier types) stay in `erly-node-blocking`.
+/// Carried by [`SubstrateEvent::SysCall`](crate::SubstrateEvent::SysCall).
+/// The node-side `SystemMessageHandler` / `SystemMessageKind` (Node
+/// config / event-classifier types) stay in `erly-node-blocking`.
 ///
 /// Wire shape per `sys.erl:748-758`:
 /// `{system, {FromPid, Tag}, Request}`.
@@ -51,8 +48,8 @@ pub enum SystemMessage {
     ///
     /// All seven sys-debug APIs send the wire envelope `{debug, What}`
     /// (`sys.erl:577,598,605,617,624,637,652,671,676,686,696,698,720,722,730,742`)
-    /// and are dispatched through `do_cmd(_, {debug, What}, ...)` ->
-    /// `debug_cmd/2` (`sys.erl:943-1070`).
+    /// and are dispatched through `do_cmd(_, {debug, What}, ...)`
+    /// into `debug_cmd/2` (`sys.erl:943-1070`).
     Debug(DebugCmd),
     /// Any `Request` shape that the decoder did not recognise.
     Other(Term),
@@ -69,25 +66,25 @@ pub enum SystemMessage {
 /// `debug_cmd(_Unknown, Debug)` catch-all at `sys.erl:1069-1070`).
 #[derive(Debug, Clone)]
 pub enum DebugCmd {
-    /// `{debug, {trace, true | false}}` -- `sys.erl:1025-1028`.
+    /// `{debug, {trace, true | false}}` (`sys.erl:1025-1028`).
     Trace(bool),
-    /// `{debug, {log, true | {true, N} | false | print | get}}` --
-    /// `sys.erl:1029-1042`.
+    /// `{debug, {log, true | {true, N} | false | print | get}}`
+    /// (`sys.erl:1029-1042`).
     Log(LogCmd),
-    /// `{debug, {log_to_file, false | FileName}}` -- `sys.erl:1043-1052`.
+    /// `{debug, {log_to_file, false | FileName}}` (`sys.erl:1043-1052`).
     /// `false` disables, a charlist or binary filename enables.
     LogToFile(LogToFileCmd),
-    /// `{debug, {statistics, true | false | get}}` -- `sys.erl:1054-1058`.
+    /// `{debug, {statistics, true | false | get}}` (`sys.erl:1054-1058`).
     Statistics(StatsCmd),
-    /// `{debug, no_debug}` -- `sys.erl:1060-1062`.
+    /// `{debug, no_debug}` (`sys.erl:1060-1062`).
     NoDebug,
     /// `{debug, {install, {Func, FuncState} | {FuncId, Func, FuncState}}}`
-    /// -- `sys.erl:1063-1066`. Payload kept as `Term` (the inner tuple)
+    /// (`sys.erl:1063-1066`). Payload kept as `Term` (the inner tuple)
     /// because the two arities use the same wire tag.
     Install(Term),
-    /// `{debug, {remove, FuncOrFuncId}}` -- `sys.erl:1067-1068`.
+    /// `{debug, {remove, FuncOrFuncId}}` (`sys.erl:1067-1068`).
     Remove(Term),
-    /// `{debug, _Unknown}` -- the catch-all at `sys.erl:1069-1070`. The
+    /// `{debug, _Unknown}`: the catch-all at `sys.erl:1069-1070`. The
     /// raw payload is preserved so a host that knows an extension shape
     /// can still inspect it.
     Other(Term),
@@ -97,15 +94,15 @@ pub enum DebugCmd {
 /// (`sys.erl:1029-1042`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogCmd {
-    /// `true` -- enable logging at the default depth.
+    /// `true`: enable logging at the default depth.
     True,
-    /// `{true, N}` -- enable logging at depth `N` (`1 <= N`).
+    /// `{true, N}`: enable logging at depth `N` (`1 <= N`).
     TrueN(u64),
-    /// `false` -- disable logging.
+    /// `false`: disable logging.
     False,
-    /// `print` -- print accumulated log entries.
+    /// `print`: print accumulated log entries.
     Print,
-    /// `get` -- return accumulated log entries.
+    /// `get`: return accumulated log entries.
     Get,
 }
 
@@ -113,10 +110,10 @@ pub enum LogCmd {
 /// (`sys.erl:1043-1052`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogToFileCmd {
-    /// `false` -- disable file logging.
+    /// `false`: disable file logging.
     Disable,
-    /// A filename. OTP `FileName` is `file:name()` -- a charlist or a
-    /// binary -- and is decoded here via [`erly_etf::decode_string`].
+    /// A filename. OTP `FileName` is `file:name()`, a charlist or a
+    /// binary, decoded here via [`erly_etf::decode_string`].
     Enable(String),
 }
 
@@ -124,11 +121,11 @@ pub enum LogToFileCmd {
 /// (`sys.erl:1054-1058`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatsCmd {
-    /// `true` -- enable statistics collection.
+    /// `true`: enable statistics collection.
     True,
-    /// `false` -- disable statistics collection.
+    /// `false`: disable statistics collection.
     False,
-    /// `get` -- return collected statistics.
+    /// `get`: return collected statistics.
     Get,
 }
 
@@ -239,8 +236,7 @@ pub fn classify_system_message(request: Term) -> SystemMessage {
 /// Map the `What` of a `{debug, What}` sys message to a [`DebugCmd`].
 ///
 /// Shapes per `sys.erl:debug_cmd/2` (`sys.erl:1025-1070`). An unrecognised
-/// payload becomes [`DebugCmd::Other`] -- the canonical-decoder discipline:
-/// preserve, never coerce.
+/// payload becomes [`DebugCmd::Other`]: preserve, never coerce.
 fn classify_debug_cmd(what: Term) -> DebugCmd {
     // `no_debug` is the only bare-atom shape (`sys.erl:1060`).
     if let Term::Atom(a) = &what {

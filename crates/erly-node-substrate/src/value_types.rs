@@ -1,10 +1,8 @@
-//! Owned value types the substrate operations take and return that are not
-//! already owned by `erly-symbols` / `erly-etf`.
+//! Owned value types the substrate operations take and return that are
+//! not already owned by `erly-symbols` / `erly-etf`.
 //!
-//! These are lifted from `erly-node-blocking` (ADR 0034, Open Question 1) so a
-//! single canonical definition serves the trait and every implementor; the
-//! Node crates `pub use` them to keep existing consumer import paths working
-//! (`erly_node_blocking::SendTarget`, etc.).
+//! The Node crates re-export these so consumers can keep their existing
+//! import paths (`erly_node_blocking::SendTarget`, etc.).
 
 use erly_etf::Term;
 use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
@@ -76,8 +74,9 @@ impl GenCallEnvelope {
     ///
     /// Recognised shapes (per `gen.erl:240-282`):
     ///
-    /// - `{'$gen_call', {FromPid, Mref}, Request}` -- bare monitor ref (local)
-    /// - `{'$gen_call', {FromPid, [alias | Mref]}, Request}` -- alias cons cell
+    /// - `{'$gen_call', {FromPid, Mref}, Request}`: bare monitor ref (local)
+    /// - `{'$gen_call', {FromPid, [alias | Mref]}, Request}`: alias cons cell
+    ///   (remote, OTP 24+)
     pub fn try_from_term(term: &Term) -> Option<GenCallEnvelope> {
         let elements = match term {
             Term::Tuple(e) if e.len() == 3 => e,
@@ -117,7 +116,7 @@ impl GenCallEnvelope {
 /// monitored entity lives on.
 ///
 /// `MonitorTarget` is local-only (its `Name` variant is always a local-node
-/// registered name -- see `erly_symbols::MonitorTarget`); a fired monitor's
+/// registered name; see `erly_symbols::MonitorTarget`); a fired monitor's
 /// DOWN `Object`, by contrast, can name the monitored entity's node. The
 /// `node` argument carries that information: the local node sysname for an
 /// inbound or outbound-local-name monitor, the peer's node name for an
@@ -139,16 +138,11 @@ pub fn monitor_target_to_down_target(
 /// message, parameterized by the node the monitored entity lives on.
 ///
 /// A pid-target monitor's object is the bare pid; a name-target monitor's
-/// object is the `{Name, Node}` 2-tuple OTP `erl_bif_info.c:1810-1814` (and
-/// the `erlang:monitor/2` docs) prescribe. `node` is *which* node the
-/// monitored entity lives on: the local node sysname for an inbound or
-/// outbound-local-name monitor, the peer's node name for an outbound
-/// named-remote monitor.
-///
-/// Lifted from `erly-node-blocking` and `erly-node-tokio` (byte-identical
-/// helpers); single home so the two siblings stay in lockstep when the
-/// rendering rule evolves (e.g. if OTP ever adds an alias-target DOWN
-/// object).
+/// object is the `{Name, Node}` 2-tuple that OTP
+/// `erl_bif_info.c:1810-1814` (and the `erlang:monitor/2` docs)
+/// prescribe. `node` is *which* node the monitored entity lives on: the
+/// local node sysname for an inbound or outbound-local-name monitor,
+/// the peer's node name for an outbound named-remote monitor.
 pub fn monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term {
     match target {
         MonitorTarget::Pid(pid) => Term::Pid(pid.clone()),

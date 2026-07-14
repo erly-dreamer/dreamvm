@@ -1,36 +1,101 @@
-//! The `NodeSubstrate` seam (ADR 0034).
+//! Drive OTP-service host logic (a supervisor, gen_server, pg, global,
+//! code, io, net_kernel, or erpc host) against any erly Node
+//! implementation through a single sans-io trait.
 //!
-//! A single **sans-io** trait, [`NodeSubstrate`], that erly's OTP-service host
-//! crates (supervisor, gen_server, pg, global, code, io, net_kernel, erpc)
-//! target instead of a concrete `&mut Node`. It is *sans-io applied to the
-//! process substrate*: the trait exposes only the **non-blocking** operations
-//! the host logic performs (spawn, send, monitor, link, exit, register,
-//! reply, arm/cancel a timer); **all waiting is driver-supplied**. The consumer
-//! polls its own substrate and feeds the resulting [`SubstrateEvent`]s into the
-//! host. The trait carries no `recv`, no `poll(timeout)`, no `await`.
+//! Implement [`NodeSubstrate`] once on your runtime's node handle and a
+//! host crate runs against it unchanged, whether the runtime blocks on
+//! `poll`, awaits an async mailbox, or yields at reduction boundaries
+//! inside a cooperative scheduler. The trait carries no `recv`, no
+//! `poll(timeout)`, no `await`: every operation is a non-blocking state
+//! mutation, and the consumer's drive loop produces the
+//! [`SubstrateEvent`]s the host handles.
 //!
-//! Timers add **no** event variant: a fired timer arrives as an ordinary
-//! [`SubstrateEvent::Message`] through the existing delivery seam, and the two
-//! ops ([`NodeSubstrate::start_timer`] / [`NodeSubstrate::cancel_timer`]) are
-//! default-implemented to [`TimerError::Unsupported`] so a substrate with no
-//! wheel inherits them unchanged (the engine is substrate-side; the trait only
-//! names the contract).
+//! ## Quick start
 //!
-//! Three runtime shapes implement it from one synchronous definition:
+//! A host is generic over the substrate and calls only synchronous,
+//! non-blocking ops. Waiting lives in the consumer's drive loop, never
+//! behind a trait method.
 //!
-//! - `erly-node-blocking` -- the driver blocks on `node.poll(timeout)`; trait
-//!   ops are direct `NodeCore` (`Rc<RefCell<…>>`) mutations.
-//! - `erly-node-tokio` -- the driver `await`s its async mailbox / accept loop;
-//!   trait ops mutate the actor / `Arc<Mutex<NodeCore>>` state. The `await`
-//!   lives in the consumer's loop, not behind a trait method, so the sync
-//!   trait suffices.
-//! - A bring-your-own cooperative scheduler (DREAM) -- the VM's scheduler runs
-//!   the host logic on the owning thread and yields at reduction boundaries;
-//!   trait ops map onto the VM's process table, and the impl charges
-//!   reductions / yields inside itself, invisible to the host.
+//! ```
+//! use erly_node_substrate::{NodeSubstrate, SpawnOptions};
 //!
-//! See `docs/decisions/0034-node-substrate-seam.md` for the design rationale
-//! and `docs/crates/erly-node-substrate.md` for the scope doc.
+//! fn host_drives<S: NodeSubstrate>(substrate: &mut S) {
+//!     let _pid = substrate.local_pid();
+//!     let _ref = substrate.local_ref();
+//!     let _ = substrate.spawn_local(SpawnOptions::default());
+//! }
+//! ```
+//!
+//! Real substrates are provided by the Node crates; see *Related crates*
+//! below.
+//!
+//! ## Background
+//!
+//! OTP service behaviours (supervisor, gen_server, pg, ...) need a
+//! small set of process operations: spawn a child, send a message,
+//! monitor, link, register a name, reply to a caller. erly's blocking
+//! and tokio Node crates expose those as concrete methods on `Node`.
+//! This crate lifts the operation set into a single trait so a host
+//! crate is generic over the runtime. The blocking Node calls the trait
+//! ops as direct state mutations; the tokio Node calls them on a guard
+//! obtained by awaiting a mutex; a bring-your-own cooperative scheduler
+//! maps them onto the VM's process table. One synchronous trait serves
+//! all three runtimes because no operation waits: the wait is the
+//! driver's job, not the trait's.
+//!
+//! ## Main entry points
+//!
+//! - [`NodeSubstrate`] - the trait. Implement once per runtime.
+//! - [`SubstrateEvent`] - the inbound event the consumer's drive loop
+//!   produces and feeds into a host.
+//! - [`SpawnOptions`] - options carried into `spawn_local`.
+//! - [`SendTarget`] / [`LinkTarget`] - target enums for `send` and
+//!   `link`.
+//! - [`GenCallEnvelope`] / [`GenCallTag`] - decoded `'$gen_call'`
+//!   envelope and its reply-tag shape.
+//! - [`SystemMessage`] / [`DebugCmd`] - decoded `sys`-protocol message
+//!   and its debug-command family.
+//! - [`SpawnRequest`] / [`SpawnResponse`] - inbound spawn-request
+//!   protocol value types.
+//! - [`TimerError`] - the error returned by the default-implemented
+//!   timer ops.
+//! - [`NodeDownCause`] / [`node_down_reason_term`] - peer-disconnect
+//!   vocabulary shared by every implementor.
+//!
+//! ## Related crates
+//!
+//! - `erly-node-blocking` - the blocking Node impl. Trait ops are
+//!   direct `NodeCore` (`Rc<RefCell<...>>`) mutations.
+//! - `erly-node-tokio` - the tokio Node impl. Trait ops run on a
+//!   `NodeSubstrateGuard<'a>` obtained by awaiting the node mutex.
+//! - `erly-file-host-core`, `erly-genserver-core`,
+//!   `erly-supervisor-host-core`, `erly-pg-host-core`,
+//!   `erly-global-host-core`, `erly-erpc-host-core` - host crates
+//!   generic over this trait.
+//! - `erly-symbols` - identity types (`Pid`, `Ref`, `Atom`,
+//!   `NodeName`).
+//! - `erly-etf` - the `Term` type carried in messages and reasons.
+//! - `erly-erldist` - the wire-level `NodeDownReason` that lowers to
+//!   [`NodeDownCause`] at the node boundary.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io. No socket, no runtime, no threads, no async executor. Every
+//! op is non-blocking; all waiting is the driver's job. The trait is
+//! synchronous by design: an `async` variant would force a
+//! function-colour split and defeat the cooperative-scheduler consumer.
+//!
+//! Two deliberate gaps:
+//!
+//! - **Timers default to unsupported.** [`NodeSubstrate::start_timer`]
+//!   and [`NodeSubstrate::cancel_timer`] return
+//!   [`TimerError::Unsupported`] unless a substrate overrides them. A
+//!   substrate that hosts a timer engine overrides the two ops; one
+//!   that does not inherits the default unchanged.
+//! - **No waiting primitive on the trait.** Host logic that needs to
+//!   wait does so by recording the awaited state in its own state
+//!   machine and completing it when the matching [`SubstrateEvent`]
+//!   arrives.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

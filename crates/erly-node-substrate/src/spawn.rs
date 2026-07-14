@@ -1,16 +1,11 @@
-//! Inbound spawn-request value types (ADR 0034 follow-on).
+//! Inbound spawn-request value types.
 //!
-//! Lifted here from `erly-node-blocking` so the seam can model the inbound
-//! `SPAWN_REQUEST` sub-protocol substrate-neutrally: a host receives a
+//! A host receives a
 //! [`SubstrateEvent::SpawnRequest`](crate::SubstrateEvent::SpawnRequest)
 //! carrying a [`SpawnRequest`] and replies via
 //! [`NodeSubstrate::reply_spawn_request`](crate::NodeSubstrate::reply_spawn_request)
-//! with a [`SpawnResponse`]. The install / deferred-reply machinery
-//! (`SpawnRequestHandle` and friends) stays node-internal -- the substrate owns
-//! the deferred slot, and the host replies by request ref.
-//!
-//! `erly-node-blocking` re-exports these so existing consumer import paths keep
-//! working.
+//! with a [`SpawnResponse`]. The substrate owns the deferred reply
+//! slot keyed by request ref; the host replies by that ref.
 
 use erly_etf::{BigInt, Sign, Term, term_to_u64};
 use erly_symbols::{Atom, Pid};
@@ -204,19 +199,21 @@ fn u64_to_term(n: u64) -> Term {
 pub struct SpawnRequest {
     /// The requesting process.
     pub from: Pid,
-    /// The request reference (used as the SPAWN_REPLY correlation key, and as
-    /// the key a host passes to
-    /// [`reply_spawn_request`](crate::NodeSubstrate::reply_spawn_request)).
+    /// The request reference. Used as the SPAWN_REPLY correlation key,
+    /// and as the key a host passes to
+    /// [`reply_spawn_request`](crate::NodeSubstrate::reply_spawn_request).
     pub ref_: erly_symbols::Ref,
-    /// The group leader pid from the dedicated `SPAWN_REQUEST` control-tuple
-    /// field. OTP does not carry group leader in the opts list.
+    /// The group leader pid from the dedicated `SPAWN_REQUEST`
+    /// control-tuple field. OTP does not carry group leader in the opts
+    /// list.
     pub group_leader: Pid,
     /// The requested MFA.
     pub mfa: SpawnMfa,
-    /// The spawn argument list as a single payload term, matching OTP's wire
-    /// shape (`dist.c:1842-1876`). The spawned process destructures this term
-    /// itself; the substrate does not parse individual arguments. Typically a
-    /// `Term::List` or `Term::Nil` for zero-argument calls.
+    /// The spawn argument list as a single payload term, matching OTP's
+    /// wire shape (`dist.c:1842-1876`). The spawned process
+    /// destructures this term itself; the substrate does not parse
+    /// individual arguments. Typically a `Term::List` or `Term::Nil`
+    /// for zero-argument calls.
     pub args: Term,
     /// The spawn options.
     pub opts: SpawnOpts,

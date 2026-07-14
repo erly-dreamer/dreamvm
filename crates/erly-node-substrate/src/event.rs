@@ -9,19 +9,21 @@ use crate::value_types::{GenCallEnvelope, GenCallTag};
 
 /// The `Object` of a fired `'DOWN'` monitor signal.
 ///
-/// OTP's `'DOWN'` message carries either the monitored pid (for a pid-target
-/// monitor) or a `{Name, Node}` 2-tuple (for a registered-name monitor) per
-/// `erl_proc_sig_queue.c:4946-4960` and `erlang.erl:4546-4560` (the `monitor/2`
-/// docs). Prior to this typing the field was carried as a raw `Term`, leaving
-/// every consumer to re-decode the same two shapes.
+/// OTP's `'DOWN'` message carries either the monitored pid (for a
+/// pid-target monitor) or a `{Name, Node}` 2-tuple (for a
+/// registered-name monitor) per `erl_proc_sig_queue.c:4946-4960` and
+/// `erlang.erl:4546-4560` (the `monitor/2` docs). Prior to this typing
+/// the field was carried as a raw `Term`, leaving every consumer to
+/// re-decode the same two shapes.
 ///
-/// `erly_symbols::MonitorTarget` cannot be reused here even though the variant
-/// names match: it carries a *local* name (`MonitorTarget::Name(Atom)`) because
-/// monitor *origination* against a remote registered name is a distribution-
-/// layer concern, deliberately not on the `NodeSubstrate` seam (see the doc on
-/// `MonitorTarget::Name`). A *fired* monitor's `Object`, by contrast, can name
-/// the monitored entity's node -- it is the OTP-canonical `{Name, Node}`
-/// 2-tuple -- so this enum carries the node identity that the origination type
+/// `erly_symbols::MonitorTarget` cannot be reused here even though the
+/// variant names match: it carries a *local* name
+/// (`MonitorTarget::Name(Atom)`) because monitor *origination* against
+/// a remote registered name is a distribution-layer concern, not on the
+/// `NodeSubstrate` seam (see the doc on `MonitorTarget::Name`). A
+/// *fired* monitor's `Object`, by contrast, can name the monitored
+/// entity's node: it is the OTP-canonical `{Name, Node}` 2-tuple, so
+/// this enum carries the node identity that the origination type
 /// deliberately omits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorDownTarget {
@@ -65,13 +67,12 @@ impl MonitorDownTarget {
 /// Recognised shapes per `erl_proc_sig_queue.c:4946-4960` and
 /// `erlang.erl:4546-4560`:
 ///
-/// - `Term::Pid(pid)` -- pid-target monitor.
-/// - `Term::Tuple([Term::Atom(name), Term::Atom(node_atom)])` -- name-target
-///   monitor; the node atom must parse as a [`NodeName`].
+/// - `Term::Pid(pid)` - pid-target monitor.
+/// - `Term::Tuple([Term::Atom(name), Term::Atom(node_atom)])` -
+///   name-target monitor; the node atom must parse as a [`NodeName`].
 ///
-/// Returns `None` for any other shape so callers fail loud rather than coerce
-/// a malformed wire object into a typed value (the project's decoder
-/// discipline; see CLAUDE.md "Coercing malformed input at a format boundary").
+/// Returns `None` for any other shape so callers fail loud rather than
+/// coerce a malformed wire object into a typed value.
 pub fn try_from_down_object(object: &Term) -> Option<MonitorDownTarget> {
     if let Term::Pid(pid) = object {
         return Some(MonitorDownTarget::Pid(pid.clone()));
@@ -94,12 +95,12 @@ pub fn try_from_down_object(object: &Term) -> Option<MonitorDownTarget> {
 /// event handler.
 ///
 /// This is the inbound side of the [`NodeSubstrate`](crate::NodeSubstrate)
-/// contract: it specifies the *event type* a host handles, NOT a blocking
-/// `recv` that produces them. The consumer's loop produces these events by
-/// blocking, awaiting, or yielding on its own substrate (driver-supplied
-/// waiting) and hands each one to the host. Keeping the wait in the driver is
-/// what lets one synchronous trait serve the blocking, tokio, and cooperative
-/// runtimes alike (ADR 0034, Open Question 2).
+/// contract: it specifies the *event type* a host handles, not a blocking
+/// `recv` that produces them. The consumer's loop produces these events
+/// by blocking, awaiting, or yielding on its own substrate
+/// (driver-supplied waiting) and hands each one to the host. Keeping
+/// the wait in the driver is what lets one synchronous trait serve the
+/// blocking, tokio, and cooperative runtimes alike.
 #[derive(Debug, Clone)]
 pub enum SubstrateEvent {
     /// A plain message delivered to the process mailbox.
@@ -115,7 +116,7 @@ pub enum SubstrateEvent {
     MonitorDown {
         /// The monitor reference returned by `monitor`.
         ref_: Ref,
-        /// The monitored target -- a pid (pid-target monitor) or a
+        /// The monitored target: a pid (pid-target monitor) or a
         /// `{Name, Node}` pair (name-target monitor) per
         /// `erl_proc_sig_queue.c:4946-4960`.
         target: MonitorDownTarget,
@@ -130,10 +131,10 @@ pub enum SubstrateEvent {
     /// A decoded `'$gen_cast'` arrived for this process.
     ///
     /// Wire shape `{'$gen_cast', Msg}` per `gen.erl:240-340` and
-    /// `gen_server.erl:cast/2`. Symmetric with [`GenCall`](Self::GenCall): the
-    /// substrate strips the `'$gen_cast'` wrapper so substrate-generic hosts
-    /// (`erly-genserver-*`) don't repeat the same one-tag match in every
-    /// implementation. Cast is fire-and-forget -- no reply contract.
+    /// `gen_server.erl:cast/2`. Symmetric with [`GenCall`](Self::GenCall):
+    /// the substrate strips the `'$gen_cast'` wrapper so substrate-generic
+    /// hosts do not repeat the same one-tag match in every implementation.
+    /// Cast is fire-and-forget with no reply contract.
     Cast {
         /// The inner message (the stripped-`'$gen_cast'` payload).
         msg: Term,
@@ -156,14 +157,12 @@ pub enum SubstrateEvent {
     },
     /// An inbound `SPAWN_REQUEST` arrived from a peer (e.g. an `erpc:call`).
     ///
-    /// The substrate has stashed a reply slot keyed by `request.ref_`; the host
-    /// MUST reply -- accept or refuse -- via
-    /// [`reply_spawn_request`](crate::NodeSubstrate::reply_spawn_request) with
-    /// that ref, or the requesting peer waits (its spawn monitor times out).
-    /// This is the inbound counterpart of the node-internal spawn-handler
-    /// callback the seam replaces (ADR 0034 follow-on): every inbound request
-    /// surfaces as this event, and the host decides accept / refuse / dispatch
-    /// in its own event loop.
+    /// The substrate has stashed a reply slot keyed by `request.ref_`; the
+    /// host MUST reply, accept or refuse, via
+    /// [`reply_spawn_request`](crate::NodeSubstrate::reply_spawn_request)
+    /// with that ref, or the requesting peer waits (its spawn monitor
+    /// times out). Every inbound request surfaces as this event, and the
+    /// host decides accept / refuse / dispatch in its own event loop.
     SpawnRequest {
         /// The fully-decoded request; reply by `request.ref_`.
         request: Box<SpawnRequest>,
@@ -172,9 +171,11 @@ pub enum SubstrateEvent {
     NodeUp(NodeName),
     /// A peer node went down.
     ///
-    /// The reason is a substrate-neutral [`Term`]: the Node driver maps its
-    /// typed `NodeDownReason` (connection closed, net-tick timeout, ...) onto
-    /// a term so the host stays decoupled from any one substrate's error model.
+    /// The reason is a substrate-neutral [`Term`]: the Node driver maps
+    /// its typed `NodeDownReason` (connection closed, net-tick timeout,
+    /// ...) onto a term so the host stays decoupled from any one
+    /// substrate's error model. See [`node_down_reason_term`](crate::node_down_reason_term)
+    /// for the canonical lowering.
     NodeDown {
         /// The peer node that went down.
         node: NodeName,
