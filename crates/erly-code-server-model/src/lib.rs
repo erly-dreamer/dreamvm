@@ -1,24 +1,92 @@
-//! Static model of the BEAM code server's loading, purging, and aging rules.
+//! Predict what the BEAM code server will do when you load, purge, or
+//! delete a module, without touching a live node.
 //!
-//! See `docs/crates/erly-code-server-model.md` for scope, trust model,
-//! performance budget, and test strategy.
+//! Build a [`Snapshot`] of which modules are loaded and which processes
+//! hold old code, then call [`would_load`], [`would_purge`],
+//! [`would_soft_purge`], [`would_delete`], or [`would_atomic_load`] to get
+//! the next snapshot plus a typed outcome describing OTP's behavior
+//! (initial load, version shift, auto-purge with killed pids, refusal,
+//! and so on). Predicate queries ([`is_safe_to_load`],
+//! [`processes_holding_old`], [`versions_present`], [`is_holding_old`])
+//! answer specific analyzer questions directly, without inspecting an
+//! outcome.
 //!
-//! This crate is layer 5 per ADR 0001. It depends on `erly-symbols` (layer 1)
-//! and std only. Sans-io per ADR 0002: no I/O, no async, no logging.
+//! ## Quick start
 //!
-//! The entry point is [`Snapshot`], which describes what the BEAM code server
-//! currently has loaded on a given node. The [`would_load`], [`would_purge`],
-//! [`would_soft_purge`], [`would_delete`], and [`would_atomic_load`]
-//! (multi-module, all-or-nothing) operations each take a snapshot and
-//! return a new snapshot plus a typed outcome describing what OTP's code server
-//! would do. Predicate queries ([`is_safe_to_load`], [`processes_holding_old`],
-//! [`versions_present`], [`is_holding_old`]) answer specific analyzer questions
-//! directly without requiring outcome inspection.
+//! ```
+//! use std::borrow::Cow;
+//! use std::str::FromStr;
 //!
-//! The model is immutable: every operation returns a new [`Snapshot`] via
-//! cheap `BTreeMap` cloning. This lets analyzers explore hypotheticals
-//! ("if we load this then that, what happens?") without defensive cloning at
-//! every branch.
+//! use erly_symbols::Atom;
+//!
+//! use erly_code_server_model::{
+//!     would_load, LoadOutcome, ModuleVersion, Snapshot,
+//! };
+//!
+//! let module = Atom::from_str("my_app_worker").unwrap();
+//! let v1 = ModuleVersion(Cow::Borrowed("1.0.0"));
+//! let v2 = ModuleVersion(Cow::Borrowed("1.1.0"));
+//!
+//! let snap = Snapshot::default();
+//!
+//! // First load: the module was not loaded.
+//! let (snap, outcome) = would_load(&snap, &module, v1);
+//! assert!(matches!(outcome, LoadOutcome::InitialLoad));
+//!
+//! // Second load with a different version: current shifts to old.
+//! let (_snap, outcome) = would_load(&snap, &module, v2);
+//! assert!(matches!(outcome, LoadOutcome::LoadedAfterShift));
+//! ```
+//!
+//! ## Background
+//!
+//! Erlang supports hot code loading: a module can have two versions live
+//! at once. The `current` version is reached by fully-qualified calls
+//! (`M:F/A`); the `old` version keeps running in processes that have not
+//! yet made a fully-qualified call since the last load. Loading a third
+//! version purges the existing `old`, killing any process still executing
+//! it. `code:purge/1` removes the old version forcefully (killing
+//! holders); `code:soft_purge/1` refuses if any holder remains;
+//! `code:delete/1` moves current to old without loading a replacement;
+//! `code:atomic_load/1` loads a batch all-or-nothing, refusing any module
+//! that would need an auto-purge.
+//!
+//! This crate models those rules as pure functions over an immutable
+//! snapshot. Version labels are opaque strings (typically the `-vsn`
+//! module attribute or an MD5 of the `Code` chunk); how a label is
+//! derived from BEAM bytes is a higher-layer concern.
+//!
+//! ## Main entry points
+//!
+//! - [`Snapshot`] - the loaded-module table; immutable, cheap to clone.
+//! - [`would_load`] - `code:load_binary/3` (auto-purge) outcome.
+//! - [`would_purge`] / [`would_soft_purge`] - brutal vs. refusing purge.
+//! - [`would_delete`] - `code:delete/1` (current moves to old).
+//! - [`would_atomic_load`] - all-or-nothing multi-module load.
+//! - [`is_safe_to_load`] / [`is_safe_to_load_file`] - holder-aware vs.
+//!   slot-occupancy safety checks.
+//! - [`ModuleState`] / [`ModuleVersion`] - per-module state and the
+//!   opaque version label.
+//!
+//! ## Related crates
+//!
+//! - `erly-symbols` - the `Atom` and pid types this crate reuses.
+//! - `erly-cluster` - reads code server state from a live node into a
+//!   [`Snapshot`].
+//!
+//! ## Runtime stance
+//!
+//! Pure data, no I/O. No async, no logging, no threads. Every operation
+//! returns a new [`Snapshot`] (the original is unchanged) by cloning the
+//! backing map, so exploring hypothetical sequences ("load this, then
+//! that") needs no defensive cloning at each branch.
+//!
+//! The model covers the version-slot lifecycle (load, purge, soft-purge,
+//! delete, atomic load). It does not model failure conditions outside
+//! that lifecycle: `sticky_directory`, `pending_on_load`, `badfile`, or
+//! on-load replacement. Treat version labels as identities: equal labels
+//! mean the same version, different labels mean different versions, and
+//! reloading the current label is a no-op.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

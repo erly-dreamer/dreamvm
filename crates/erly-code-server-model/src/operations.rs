@@ -37,10 +37,9 @@ pub enum LoadOutcome {
     /// Returned for analyzer convenience so callers always get a uniform
     /// (snapshot, outcome) pair.
     ///
-    /// Also returned under the model simplification for the deleted-state case:
-    /// when `current=None` and `old=Some(v)`, loading a new version with the
-    /// same label `v` is treated as a no-op. See "Model simplifications" in
-    /// the scope doc.
+    /// Also returned for the deleted-state case (`current=None`,
+    /// `old=Some(v)`): loading a new version with the same label `v` is
+    /// treated as a no-op.
     AlreadyCurrent,
 
     /// New code was loaded into the empty `current` slot of a module in the
@@ -85,7 +84,7 @@ pub enum LoadOutcome {
 ///   prior old is purged (and its holders killed), current shifts to old,
 ///   new version becomes current.
 /// - Deleted state (`current=None, old=Some(v_old)`), new label equals v_old
-///   -> [`LoadOutcome::AlreadyCurrent`] (model simplification; see scope doc).
+///   -> [`LoadOutcome::AlreadyCurrent`].
 /// - Deleted state, new label differs
 ///   -> [`LoadOutcome::LoadedIntoDeletedSlot`]; the load succeeds
 ///   unconditionally (regardless of `holders_of_old`). `finish_loading`'s
