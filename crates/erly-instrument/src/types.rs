@@ -6,10 +6,10 @@ use erly_symbols::{Atom, Pid, Port};
 
 /// A parsed `instrument:allocations/0,1` result.
 ///
-/// One [`OriginEntry`] per origin (NIF / driver atom, registered
-/// process name, mfa, pid, or port -- depending on the flags the
-/// caller passed to `allocations/1`). With default options on
-/// OTP 28, only atom origins appear.
+/// One [`OriginEntry`] per origin (NIF or driver atom, registered
+/// process name, mfa, pid, or port, depending on the flags the
+/// caller passed to `allocations/1`). With default options, only
+/// atom origins appear.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Allocations {
     pub(crate) histogram_start: u64,
@@ -22,7 +22,7 @@ impl Allocations {
     /// 128 in OTP for `allocations/0`. Bucket 0 covers sizes in
     /// `[0, histogram_start)`. Bucket `i` (for `i >= 1`) covers
     /// `[histogram_start * 2^(i-1), histogram_start * 2^i)`,
-    /// except the last bucket has no upper bound -- OTP's
+    /// except the last bucket has no upper bound: OTP's
     /// `MIN(get_hist_slot(size / histogram_start), histogram_width - 1)`
     /// clamp folds the tail in.
     ///
@@ -121,7 +121,7 @@ impl Carriers {
         self.histogram_start
     }
 
-    /// Per-carrier summaries. Order is unspecified by OTP -- the
+    /// Per-carrier summaries. Order is unspecified by OTP: the
     /// BIF flattens results from per-scheduler workers in
     /// receive-order.
     pub fn carriers(&self) -> &[CarrierEntry] {
@@ -147,13 +147,13 @@ pub struct CarrierEntry {
     ///
     /// The list preserves OTP's emission order, which is reversed
     /// allocator-enum order (`ERTS_ALC_A_MAX` down to `ERTS_ALC_A_MIN`;
-    /// `erl_alloc_util.c:8153-8175` builds the list by prepending with CONS).
-    /// Consumers wanting alphabetical or any other ordering must sort.
+    /// the emitter builds the list by prepending with CONS). Consumers
+    /// wanting alphabetical or any other ordering must sort.
     pub allocations: Vec<CarrierAllocation>,
     /// Free-block histogram rooted at [`Carriers::histogram_start`]
-    /// (default 512). The carrier scan (`erl_alloc_util.c:8086-8089`)
-    /// adds a `+1` offset after computing the slot index, so bucket 0
-    /// is always zero (no free block produces slot 0). Bucket 1 covers
+    /// (default 512). The carrier scan adds a `+1` offset after
+    /// computing the slot index, so bucket 0 is always zero (no free
+    /// block produces slot 0). Bucket 1 covers
     /// `[0, histogram_start)`; bucket `i` (for `i >= 2`) covers
     /// `[histogram_start * 2^(i-2), histogram_start * 2^(i-1))`.
     /// The last bucket has no upper bound (OTP clamps to

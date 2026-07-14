@@ -15,9 +15,9 @@ pub enum InstrumentError {
         detail: String,
     },
 
-    /// The BIF returned `{error, not_enabled}` -- the requested
-    /// allocator types were not enabled when the scan ran.
-    /// Caller should enable them and retry.
+    /// The BIF returned `{error, not_enabled}`: the requested
+    /// allocator types were not enabled when the scan ran. Enable
+    /// them and retry.
     #[error("instrument BIF returned {{error, not_enabled}}")]
     NotEnabled,
 
