@@ -14,6 +14,8 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use dreamvm_build::pack_application;
+
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
 mod beam_project;
@@ -1512,9 +1514,13 @@ fn materialize_application_bundle(
             true,
         )
         .map_err(producer_error_as_application_error)?;
-        let bytes = pack_application(application, &canonical_root).map_err(|error| {
-            BuildError::BadApplication(format!("cannot pack {}: {error}", canonical_root.display()))
-        })?;
+        let bytes = pack_application(&application.name, &application.version, &canonical_root)
+            .map_err(|error| {
+                BuildError::BadApplication(format!(
+                    "cannot pack {}: {error}",
+                    canonical_root.display()
+                ))
+            })?;
         let digest = sha256_hex(&bytes);
         archive_bytes = archive_bytes
             .checked_add(bytes.len() as u64)
@@ -1688,144 +1694,6 @@ fn validate_application_resource(
     }
 }
 
-fn pack_application(application: &ApplicationSection, root: &Path) -> std::io::Result<Vec<u8>> {
-    let mut files = std::collections::BTreeMap::<String, Vec<u8>>::new();
-    let mut total_bytes = 0_u64;
-    collect_application_tree(root, &root.join("ebin"), &mut files, &mut total_bytes)?;
-    let priv_dir = root.join("priv");
-    if priv_dir.is_dir() {
-        collect_application_tree(root, &priv_dir, &mut files, &mut total_bytes)?;
-    }
-
-    let mut index = format!(
-        "{}\nname={}\nversion={}\n",
-        dreamvm_code_server::APPLICATION_INDEX_HEADER,
-        application.name,
-        application.version
-    );
-    for (path, bytes) in &files {
-        index.push_str(&format!(
-            "file={}\t{}\t{:o}\t{}\n",
-            path,
-            bytes.len(),
-            dreamvm_code_server::APPLICATION_FILE_MODE,
-            sha256_hex(bytes)
-        ));
-    }
-    let index = index.into_bytes();
-    enforce_application_file_size(".dreamvm/index", index.len() as u64)?;
-    total_bytes = total_bytes.checked_add(index.len() as u64).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "application payload aggregate size overflow",
-        )
-    })?;
-    if total_bytes > dreamvm_code_server::MAX_APPLICATION_TOTAL_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "application payload is {total_bytes} uncompressed bytes; limit is {} bytes",
-                dreamvm_code_server::MAX_APPLICATION_TOTAL_BYTES
-            ),
-        ));
-    }
-    files.insert(".dreamvm/index".to_string(), index);
-
-    let mut output = Vec::new();
-    {
-        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(&mut output));
-        let options = zip::write::FileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .last_modified_time(zip::DateTime::default())
-            .unix_permissions(dreamvm_code_server::APPLICATION_FILE_MODE);
-        for (path, bytes) in files {
-            archive.start_file(path, options)?;
-            std::io::Write::write_all(&mut archive, &bytes)?;
-        }
-        archive.finish()?;
-    }
-    Ok(output)
-}
-
-fn collect_application_tree(
-    root: &Path,
-    directory: &Path,
-    files: &mut std::collections::BTreeMap<String, Vec<u8>>,
-    total_bytes: &mut u64,
-) -> std::io::Result<()> {
-    if !directory.is_dir() {
-        return Ok(());
-    }
-    let mut entries: Vec<_> = std::fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-    for entry in entries {
-        let file_type = entry.file_type()?;
-        let path = entry.path();
-        if file_type.is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "symbolic link is not a normalized bundle input: {}",
-                    path.display()
-                ),
-            ));
-        }
-        if file_type.is_dir() {
-            collect_application_tree(root, &path, files, total_bytes)?;
-        } else if file_type.is_file() {
-            let relative = path
-                .strip_prefix(root)
-                .expect("collected application file is below its root")
-                .to_string_lossy()
-                .replace('\\', "/");
-            if files.len() + 1 >= dreamvm_code_server::MAX_APPLICATION_FILES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "application payload has too many files; limit is {} including .dreamvm/index",
-                        dreamvm_code_server::MAX_APPLICATION_FILES
-                    ),
-                ));
-            }
-            let (limit, limit_name) = if relative.ends_with(".app") {
-                (
-                    dreamvm_code_server::MAX_APP_RESOURCE_BYTES as u64,
-                    ".app resource limit",
-                )
-            } else {
-                (
-                    dreamvm_code_server::MAX_APPLICATION_FILE_BYTES,
-                    "per-file limit",
-                )
-            };
-            let bytes = read_bounded_file(&path, limit, limit_name)?;
-            let actual_size = bytes.len() as u64;
-            *total_bytes = total_bytes.checked_add(actual_size).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "application payload aggregate size overflow",
-                )
-            })?;
-            if *total_bytes > dreamvm_code_server::MAX_APPLICATION_TOTAL_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "application payload exceeds the {} byte uncompressed limit at {relative:?}",
-                        dreamvm_code_server::MAX_APPLICATION_TOTAL_BYTES
-                    ),
-                ));
-            }
-            if files.insert(relative.clone(), bytes).is_some() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("duplicate application path: {relative}"),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn read_bounded_file(path: &Path, limit: u64, limit_name: &str) -> std::io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
     let metadata_size = file.metadata()?.len();
@@ -1852,19 +1720,6 @@ fn read_bounded_file(path: &Path, limit: u64, limit_name: &str) -> std::io::Resu
         ));
     }
     Ok(bytes)
-}
-
-fn enforce_application_file_size(path: &str, size: u64) -> std::io::Result<()> {
-    if size > dreamvm_code_server::MAX_APPLICATION_FILE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "application file {path:?} is {size} bytes; per-file limit is {} bytes",
-                dreamvm_code_server::MAX_APPLICATION_FILE_BYTES
-            ),
-        ));
-    }
-    Ok(())
 }
 
 fn publish_artifact(built_binary: &Path, output: &Path) -> Result<(), u8> {
@@ -3376,8 +3231,8 @@ mod tests {
             path: root.clone(),
         };
 
-        let first = pack_application(&application, &root).unwrap();
-        let second = pack_application(&application, &root).unwrap();
+        let first = pack_application(&application.name, &application.version, &root).unwrap();
+        let second = pack_application(&application.name, &application.version, &root).unwrap();
         assert_eq!(first, second, "host timestamps must not affect the archive");
         let first_sha = sha256_hex(&first);
         let payload =
@@ -3387,7 +3242,8 @@ mod tests {
         assert_eq!(payload.version(), "1.0.0");
 
         std::fs::write(root.join("priv/nested/message.txt"), b"changed").unwrap();
-        let changed_sha = sha256_hex(&pack_application(&application, &root).unwrap());
+        let changed_sha =
+            sha256_hex(&pack_application(&application.name, &application.version, &root).unwrap());
         assert_ne!(
             first_sha, changed_sha,
             "payload changes must alter reported build provenance"
@@ -3617,10 +3473,11 @@ mod tests {
             path: dir.path().to_path_buf(),
         };
 
-        let error = pack_application(&application, dir.path()).unwrap_err();
+        let error =
+            pack_application(&application.name, &application.version, dir.path()).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("huge.beam"));
-        assert!(message.contains("per-file limit"));
+        assert!(message.contains("limit"));
     }
 
     #[test]

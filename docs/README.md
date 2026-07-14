@@ -8,7 +8,7 @@ example.
 - [Run the native counter example](../examples/native-counter/)
 - [Embed DREAM in a Tokio application](../examples/tokio-host/)
 - [Choose a Rust process home](../examples/process-homes/)
-- [Embed Erlang rules in a Rust application](../examples/embedded-rules/)
+- [Embed a BEAM application in a Rust binary](../examples/embedded-rules/)
 - [Assemble an Erlang and Rust application](../examples/erlang-interop/)
 - [Supervise a Rust service from Elixir](../examples/supervised-counter/)
 - [Test Erlang and Rust together](../examples/interop-testing/)

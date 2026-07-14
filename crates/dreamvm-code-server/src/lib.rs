@@ -90,7 +90,7 @@ pub mod runtime_bundle;
 pub use application_bundle::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundle, ApplicationBundleError,
     EmbeddedApplication, MAX_APP_RESOURCE_BYTES, MAX_APPLICATION_FILE_BYTES, MAX_APPLICATION_FILES,
-    MAX_APPLICATION_TOTAL_BYTES,
+    MAX_APPLICATION_TOTAL_BYTES, validate_application_archive,
 };
 pub use artifacts::{
     App, AppResourceError, SysConfig, SysConfigError, VmArgs, VmArgsError, parse_app_resource,

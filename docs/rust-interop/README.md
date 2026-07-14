@@ -28,9 +28,9 @@ Choose the example closest to the application you are building:
 - [Process homes](../../examples/process-homes/) uses the Rust-only
   `native-processes` feature and demonstrates async tasks, bounded OS threads,
   and scheduler fibers.
-- [Embedded rules](../../examples/embedded-rules/) uses a generated typed
-  import to call an Erlang module, which calls a typed Rust service in the same
-  VM.
+- [Embedded rules](../../examples/embedded-rules/) compiles and packages an
+  Erlang application during the Rust build, then uses a generated typed import
+  to call a module which calls a typed Rust service in the same VM.
 - [Interop testing](../../examples/interop-testing/) tests an Erlang caller and
   a typed Rust service in one live VM.
 - [Erlang interop](../../examples/erlang-interop/) assembles a rebar3

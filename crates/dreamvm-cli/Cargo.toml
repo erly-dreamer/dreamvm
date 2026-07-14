@@ -28,6 +28,7 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # Runtime code search path: -pa/-pz/ERL_LIBS resolve a module name to a .beam
 # on disk (ADR 0010). Layer 7 dep, downward from the CLI at layer 9.
 dreamvm-code-server = { path = "../dreamvm-code-server" }
+dreamvm-build = { path = "../dreamvm-build" }
 # Config surface (B2): the flag->VmConfig mapping + dream.toml parse +
 # precedence resolution live here so the CLI stays a thin shell.
 dreamvm-config = { path = "../dreamvm-config" }

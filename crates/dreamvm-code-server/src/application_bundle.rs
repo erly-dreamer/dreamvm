@@ -104,11 +104,8 @@ impl EmbeddedApplication {
     ) -> Result<Self, ApplicationBundleError> {
         let name = name.into();
         let version = version.into();
-        if !valid_identity_part(&name) || !valid_identity_part(&version) {
-            return Err(ApplicationBundleError::InvalidIdentity { name, version });
-        }
         let bytes = bytes.into();
-        validate_archive(&name, &version, bytes.as_ref())?;
+        validate_application_archive(&name, &version, bytes.as_ref())?;
 
         let root: Arc<str> = format!("/__dream_embedded_app__/{name}-{version}").into();
         Ok(Self {
@@ -137,6 +134,32 @@ impl EmbeddedApplication {
     pub fn ebin_dir(&self) -> std::path::PathBuf {
         Path::new(self.root()).join("ebin")
     }
+}
+
+/// Validate an assembled application archive without retaining its bytes.
+///
+/// This is the check used by [`EmbeddedApplication::from_zip_bytes`]. Build
+/// tooling can call it on a borrowed buffer before writing or embedding the
+/// archive, avoiding another full payload allocation.
+///
+/// # Errors
+///
+/// Returns [`ApplicationBundleError`] when the identity is unsafe, the ZIP is
+/// malformed, an entry violates path or size rules, the generated index does
+/// not match the payload, or `ebin/<name>.app` declares another name or
+/// version.
+pub fn validate_application_archive(
+    name: &str,
+    version: &str,
+    bytes: &[u8],
+) -> Result<(), ApplicationBundleError> {
+    if !valid_identity_part(name) || !valid_identity_part(version) {
+        return Err(ApplicationBundleError::InvalidIdentity {
+            name: name.to_owned(),
+            version: version.to_owned(),
+        });
+    }
+    validate_archive(name, version, bytes)
 }
 
 fn validate_archive(

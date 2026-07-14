@@ -751,6 +751,10 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
     }
 
     let native_only = HashSet::from([("dreamvm-native".to_owned(), DependencyKind::Normal)]);
+    let embedded_rules = HashSet::from([
+        ("dreamvm-native".to_owned(), DependencyKind::Normal),
+        ("dreamvm-build".to_owned(), DependencyKind::Build),
+    ]);
     let native_with_tokio = HashSet::from([
         ("dreamvm-native".to_owned(), DependencyKind::Normal),
         ("tokio".to_owned(), DependencyKind::Normal),
@@ -773,7 +777,7 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         (
             "embedded-rules",
             "dreamvm-embedded-rules-example",
-            native_only.clone(),
+            embedded_rules,
         ),
         (
             "process-homes",
@@ -1530,6 +1534,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-distribution", 8),
         ("dreamvm-jit-cranelift", 8),
         ("dreamvm-bif-pg", 8),
+        // Public application packer shared by Rust build scripts and the CLI.
+        // It depends on code-server validation (7) and feeds composition (9).
+        ("dreamvm-build", 8),
         // Layer 9: node coordinator + CLI binary.
         // dreamvm-node depends on lower layers; dreamvm-cli depends on it through
         // an acyclic same-layer edge.

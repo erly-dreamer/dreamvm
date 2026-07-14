@@ -9,3 +9,6 @@ publish = false
 
 [dependencies]
 dreamvm-native = { path = "../../crates/dreamvm-native" }
+
+[build-dependencies]
+dreamvm-build = { path = "../../crates/dreamvm-build" }

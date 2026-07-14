@@ -1331,6 +1331,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-build"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-code-server",
+ "sha2",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
 name = "dreamvm-cli"
 version = "0.8.0-dev"
 dependencies = [
@@ -1339,6 +1349,7 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
+ "dreamvm-build",
  "dreamvm-code-server",
  "dreamvm-config",
  "dreamvm-distribution",

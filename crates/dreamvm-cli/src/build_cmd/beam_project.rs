@@ -1651,7 +1651,12 @@ mod tests {
 
     fn assert_canonical_packer_accepts(applications: &[ApplicationSection]) {
         for application in applications {
-            let archive = super::super::pack_application(application, &application.path).unwrap();
+            let archive = super::super::pack_application(
+                &application.name,
+                &application.version,
+                &application.path,
+            )
+            .unwrap();
             assert!(!archive.is_empty());
         }
     }

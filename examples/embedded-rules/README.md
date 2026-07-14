@@ -1,32 +1,33 @@
-# Embed Erlang rules in a Rust application
+# Embed a BEAM application in a Rust binary
 
-This example starts an OTP-capable DREAM VM inside a Rust program. Rust calls
-`order_rules:quote/2` through a generated typed import. The Erlang function
-makes an ordinary `gen_server:call/2` back to a typed Rust service, then
-returns a tuple that Rust decodes as `Quote`.
+This example keeps a small Erlang rules application beside its Rust host. Cargo
+compiles the Erlang module, packages its `ebin` directory with the same
+deterministic packer used by `dreamvm build`, and includes the archive in the
+Rust executable. At runtime, Rust calls `order_rules:quote/2` through a typed
+import. The Erlang function calls a registered typed Rust service and returns a
+`Quote` value.
 
-The manifest has one dependency, `dreamvm-native`. Its default `beam` feature
-is the smallest SDK capability that can execute OTP bytecode.
+The executable uses DREAM's `minimal` runtime profile because this application
+needs only modules and BIFs implemented by the VM. It does not carry OTP's
+library applications. An application that calls `gen_server`, `application`,
+or another OTP module should supply an OTP runtime archive with
+`RuntimeBundle::otp`, or use `dreamvm build` to assemble the runtime and
+application together.
 
-The `#[beam_module]` declaration records the MFA and its Rust argument and
-return types. Its generated blocking wrapper is appropriate here because the
-example runs on its main OS thread; async applications use the generated
-`quote_async` wrapper with a timeout.
+There are two DREAM dependencies, each with one job:
 
-The Erlang source is included in the executable and compiled by OTP modules
-running inside DREAM through `compile_and_load_blocking`. Compilation does not
-invoke `erlc` or start another VM.
-This development setup reads the OTP modules from an installed code path. When
-`DREAM_OTP_ROOT` is unset, the example asks `erl` once for that path. Use a
-`RuntimeBundle::otp` archive or `dreamvm build` when the result must carry OTP
-without filesystem dependencies.
+- `dreamvm-native` is the runtime SDK used by the application.
+- `dreamvm-build` is a build dependency that packages an already-compiled OTP
+  application directory. It does not enter the runtime dependency graph.
 
-## Prerequisites
+`build.rs` invokes `erlc` while Cargo builds the project. Set `DREAM_ERLC` to an
+explicit compiler path when `erlc` is not on `PATH`. The compiler is a build
+prerequisite, not a runtime dependency.
 
-- the Rust toolchain pinned by `rust-toolchain.toml`;
-- the OTP version pinned by `mise.toml`.
+## Run it
 
-From the DREAM repository root:
+Install the Rust and OTP versions pinned by DREAM, then run the example from
+the repository root:
 
 ```console
 mise install
@@ -39,15 +40,16 @@ Expected output:
 quote: net=100 service_fee=10 total=110
 ```
 
-Run the exact-output smoke test with:
+The smoke test copies only the built executable to a clean directory, clears
+its environment, and checks the exact output. No Erlang installation or loose
+application file is available to that process:
 
 ```console
 mise exec -- cargo test --frozen \
   --manifest-path examples/embedded-rules/Cargo.toml
 ```
 
-Set `DREAM_OTP_ROOT` to an OTP installation root to use a tree that is not the
-one found through `erl` on `PATH`.
-
-Start with [`src/main.rs`](src/main.rs), then read
-[`beam/order_rules.erl`](beam/order_rules.erl) to see the return call into Rust.
+Read [`build.rs`](build.rs) for the build-time path, then
+[`src/main.rs`](src/main.rs) and
+[`beam/order_rules.erl`](beam/order_rules.erl) for the runtime call in each
+direction.

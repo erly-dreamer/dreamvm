@@ -129,8 +129,8 @@ installed. `CompileError::Compiler` retains OTP's error and warning terms.
 On an ordinary OS thread, use `compile_and_load_blocking`. It has no timeout
 and panics if called from a Tokio task. Both methods run OTP's compiler modules
 inside DREAM; they do not invoke `erlc` or start another VM. The
-[embedded rules example](../../examples/embedded-rules/) shows the blocking
-form with source included in the Rust binary.
+[interop testing example](../../examples/interop-testing/) uses this path for a
+small module created during a test.
 
 Adding modules to the code path does not start the applications that own them.
 Name the application when the VM should boot it before returning:
@@ -205,6 +205,14 @@ sizes, modes, and payload hashes before it can enter an `ApplicationBundle`.
 `RuntimeBundle::otp` and `RuntimeBundle::elixir` reject unreadable runtime
 ZIPs, unsafe or duplicate paths, non-file entries, and archives without a
 `lib/<application>/ebin/<file>` payload.
+
+A Rust-owned Cargo project can create the application archive in `build.rs`
+with `dreamvm-build::pack_application`. The helper accepts an already-compiled
+OTP application directory containing `ebin` and optional `priv`, and uses the
+same deterministic format and runtime validator as `dreamvm build`. The
+[embedded rules example](../../examples/embedded-rules/) compiles with `erlc`,
+embeds the resulting archive with `include_bytes!`, and proves that only the
+copied executable is needed at runtime.
 
 `Dream::start` runs the selected profile's base applications through the real
 OTP application controller before returning. Additional application archives

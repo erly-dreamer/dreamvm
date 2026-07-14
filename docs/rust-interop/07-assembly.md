@@ -345,6 +345,35 @@ archives, 2 GiB uncompressed, and 65,536 archive entries. One application is
 limited to 16,384 entries and 512 MiB uncompressed; one file may be at most 128
 MiB, and an `.app` resource at most 1 MiB.
 
+## Package an application from a Rust build script
+
+A Rust-owned executable does not need to hand its `main` function to
+`dreamvm build`. Add `dreamvm-build` under `[build-dependencies]`, compile the
+BEAM sources into an ordinary OTP application directory, and package it from
+`build.rs`:
+
+```rust,no_run
+let bytes = dreamvm_build::pack_application(
+    "my_app",
+    "1.2.3",
+    std::path::Path::new("target/beam/my_app"),
+)?;
+std::fs::write(std::path::Path::new(&std::env::var("OUT_DIR")?).join("my_app.zip"), bytes)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The root must contain `ebin/my_app.app`, compiled modules, and optional `priv`
+files. At runtime, include the archive and pass it through
+`EmbeddedApplication`, `ApplicationBundle`, and `RuntimeBundle` from the
+`dreamvm-native` facade. `minimal` is sufficient only when the complete
+application graph needs no OTP library modules. Use `RuntimeBundle::otp` when
+the application calls modules such as `gen_server` or `application`.
+
+The [embedded rules example](../../examples/embedded-rules/) shows the complete
+path and runs its copied binary with an empty environment. Compiler tools are
+needed while Cargo builds the project, but the resulting executable does not
+read the source tree, application output, or host language installation.
+
 ## Link native Rust crates
 
 Every `[native].crates` entry names one Cargo package and exactly one source:

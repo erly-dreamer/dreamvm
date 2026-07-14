@@ -89,6 +89,7 @@ The following concerns belong elsewhere:
 | Embeddable VM behavior | [`dreamvm`](dreamvm.md) and the runtime crates below it |
 | Configuration schema, validation, and precedence | [`dreamvm-config`](dreamvm-config.md) |
 | Runtime and application archive validation | [`dreamvm-code-server`](dreamvm-code-server.md) |
+| Deterministic application archive packing | [`dreamvm-build`](dreamvm-build.md) |
 | Scheduler and process semantics | [`dreamvm-sched`](dreamvm-sched.md) and [`dreamvm-process`](dreamvm-process.md) |
 | Erlang distribution and node coordination | [`dreamvm-distribution`](dreamvm-distribution.md) and [`dreamvm-node`](dreamvm-node.md) |
 | Log records, sinks, and crashdump encoding | [`dreamvm-logging`](dreamvm-logging.md) |
@@ -278,6 +279,11 @@ packages the tools itself. Build-only commands belong in the producer phase.
 or Gleam. It reads `dream.build.toml`, invokes the selected build tools, checks
 their lockfiles and output layout, packages complete OTP applications, emits a
 small Rust binary crate, and asks Cargo to build it.
+
+The application ZIP encoder is shared with Rust-owned Cargo build scripts
+through `dreamvm-build`. This crate adds manifest ordering, runtime-profile
+closure, aggregate limits, producer execution, provenance, and generated
+executable composition around that packer.
 
 Non-ejected builds use a self-cleaning workspace under
 `$XDG_CACHE_HOME/dreamvm/build` or `$HOME/.cache/dreamvm/build`; they never

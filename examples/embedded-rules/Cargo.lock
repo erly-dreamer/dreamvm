@@ -1026,6 +1026,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-build"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-code-server",
+ "sha2",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
 name = "dreamvm-code-server"
 version = "0.8.0-dev"
 dependencies = [
@@ -1096,6 +1106,7 @@ dependencies = [
 name = "dreamvm-embedded-rules-example"
 version = "0.0.0"
 dependencies = [
+ "dreamvm-build",
  "dreamvm-native",
 ]
 

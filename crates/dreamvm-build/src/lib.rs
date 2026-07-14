@@ -1,0 +1,391 @@
+//! Build-time helpers for applications that embed BEAM code in a Rust binary.
+//!
+//! [`pack_application`] turns an already-built OTP application directory into
+//! the same deterministic archive used by `dreamvm build`. The directory must
+//! contain `ebin/<name>.app`, its compiled `.beam` modules, and optionally a
+//! `priv` tree. The resulting bytes can be included in the executable and
+//! passed to `dreamvm_native::EmbeddedApplication::from_zip_bytes`.
+//!
+//! This crate packages build output; it does not choose or run an Erlang,
+//! Elixir, or Gleam compiler. Keeping compilation separate lets Cargo projects
+//! use `erlc`, rebar3, Mix, Gleam, or another producer without teaching DREAM a
+//! second project model.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let archive = dreamvm_build::pack_application(
+//!     "my_app",
+//!     "1.2.3",
+//!     "target/beam/my_app",
+//! )?;
+//! std::fs::write(std::path::Path::new(&std::env::var("OUT_DIR")?).join("my_app.zip"), archive)?;
+//! # Ok(())
+//! # }
+//! ```
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use dreamvm_code_server::{
+    APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundleError,
+    MAX_APP_RESOURCE_BYTES, MAX_APPLICATION_FILE_BYTES, MAX_APPLICATION_FILES,
+    MAX_APPLICATION_TOTAL_BYTES, validate_application_archive,
+};
+use sha2::{Digest, Sha256};
+
+/// A failure while packaging an OTP application directory.
+#[derive(Debug, thiserror::Error)]
+pub enum PackApplicationError {
+    /// A source path could not be inspected or read.
+    #[error("cannot read application input {path}: {source}")]
+    Read {
+        /// Path being read.
+        path: PathBuf,
+        /// Filesystem failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The input contains a symlink or another unsupported filesystem object.
+    #[error("application input must be a regular file or directory: {0}")]
+    UnsupportedFileType(PathBuf),
+    /// A payload limit or path invariant was violated.
+    #[error("invalid application input: {0}")]
+    InvalidInput(String),
+    /// ZIP encoding failed.
+    #[error("cannot encode application archive: {0}")]
+    Encode(#[from] zip::result::ZipError),
+    /// Writing an archive entry failed.
+    #[error("cannot write application archive: {0}")]
+    Write(#[source] std::io::Error),
+    /// The completed archive failed the runtime's canonical validation.
+    #[error("packed application failed validation: {0}")]
+    Validate(#[source] ApplicationBundleError),
+}
+
+/// Package one built OTP application into DREAM's deterministic archive format.
+///
+/// `root` contains `ebin/` and may contain `priv/`. Only regular files are
+/// accepted. The `.app` resource, generated index, paths, sizes, and declared
+/// identity are checked with the same validator used when a VM installs the
+/// archive.
+///
+/// The returned bytes are stable when the file contents are unchanged; host
+/// timestamps and permissions do not enter the archive.
+///
+/// # Errors
+///
+/// Returns [`PackApplicationError`] when an input cannot be read, contains a
+/// symlink or unsupported file type, exceeds the application payload limits,
+/// cannot be encoded, or does not describe `name` and `version` in its `.app`
+/// resource.
+pub fn pack_application(
+    name: impl AsRef<str>,
+    version: impl AsRef<str>,
+    root: impl AsRef<Path>,
+) -> Result<Vec<u8>, PackApplicationError> {
+    let name = name.as_ref();
+    let version = version.as_ref();
+    let root = root.as_ref();
+    let mut files = BTreeMap::<String, Vec<u8>>::new();
+    let mut total_bytes = 0_u64;
+
+    require_directory(root, "application root")?;
+    let ebin = root.join("ebin");
+    require_directory(&ebin, "application ebin")?;
+    collect_application_tree(root, &ebin, &mut files, &mut total_bytes)?;
+    let priv_dir = root.join("priv");
+    if optional_directory(&priv_dir)? {
+        collect_application_tree(root, &priv_dir, &mut files, &mut total_bytes)?;
+    }
+
+    let mut index = format!("{APPLICATION_INDEX_HEADER}\nname={name}\nversion={version}\n");
+    for (path, bytes) in &files {
+        index.push_str(&format!(
+            "file={path}\t{}\t{APPLICATION_FILE_MODE:o}\t{}\n",
+            bytes.len(),
+            sha256_hex(bytes)
+        ));
+    }
+    let index = index.into_bytes();
+    enforce_file_size(".dreamvm/index", index.len() as u64)?;
+    total_bytes = total_bytes.checked_add(index.len() as u64).ok_or_else(|| {
+        PackApplicationError::InvalidInput("application payload aggregate size overflow".to_owned())
+    })?;
+    if total_bytes > MAX_APPLICATION_TOTAL_BYTES {
+        return Err(PackApplicationError::InvalidInput(format!(
+            "application payload is {total_bytes} uncompressed bytes; limit is {MAX_APPLICATION_TOTAL_BYTES} bytes"
+        )));
+    }
+    files.insert(".dreamvm/index".to_owned(), index);
+
+    let mut output = Vec::new();
+    {
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(&mut output));
+        let options = zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default())
+            .unix_permissions(APPLICATION_FILE_MODE);
+        for (path, bytes) in files {
+            archive.start_file(path, options)?;
+            archive
+                .write_all(&bytes)
+                .map_err(PackApplicationError::Write)?;
+        }
+        archive.finish()?;
+    }
+
+    validate_application_archive(name, version, &output).map_err(PackApplicationError::Validate)?;
+    Ok(output)
+}
+
+fn collect_application_tree(
+    root: &Path,
+    directory: &Path,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut u64,
+) -> Result<(), PackApplicationError> {
+    if !path_is_dir(directory)? {
+        return Ok(());
+    }
+    let mut entries = std::fs::read_dir(directory)
+        .map_err(|source| PackApplicationError::Read {
+            path: directory.to_owned(),
+            source,
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| PackApplicationError::Read {
+            path: directory.to_owned(),
+            source,
+        })?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|source| PackApplicationError::Read {
+                path: path.clone(),
+                source,
+            })?;
+        if file_type.is_dir() {
+            collect_application_tree(root, &path, files, total_bytes)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            return Err(PackApplicationError::UnsupportedFileType(path));
+        }
+
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| {
+                PackApplicationError::InvalidInput(format!(
+                    "{} is outside application root {}",
+                    path.display(),
+                    root.display()
+                ))
+            })?
+            .to_str()
+            .ok_or_else(|| {
+                PackApplicationError::InvalidInput(format!(
+                    "application path is not valid UTF-8: {}",
+                    path.display()
+                ))
+            })?
+            .replace('\\', "/");
+        if files.len() + 1 >= MAX_APPLICATION_FILES {
+            return Err(PackApplicationError::InvalidInput(format!(
+                "application payload has too many files; limit is {MAX_APPLICATION_FILES} including .dreamvm/index"
+            )));
+        }
+        let limit = if relative.ends_with(".app") {
+            MAX_APP_RESOURCE_BYTES as u64
+        } else {
+            MAX_APPLICATION_FILE_BYTES
+        };
+        let bytes = read_bounded_file(&path, limit)?;
+        *total_bytes = total_bytes.checked_add(bytes.len() as u64).ok_or_else(|| {
+            PackApplicationError::InvalidInput(
+                "application payload aggregate size overflow".to_owned(),
+            )
+        })?;
+        if *total_bytes > MAX_APPLICATION_TOTAL_BYTES {
+            return Err(PackApplicationError::InvalidInput(format!(
+                "application payload exceeds the {MAX_APPLICATION_TOTAL_BYTES} byte uncompressed limit at {relative:?}"
+            )));
+        }
+        if files.insert(relative.clone(), bytes).is_some() {
+            return Err(PackApplicationError::InvalidInput(format!(
+                "duplicate application path {relative:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn path_is_dir(path: &Path) -> Result<bool, PackApplicationError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(PackApplicationError::UnsupportedFileType(path.to_owned()))
+        }
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(PackApplicationError::Read {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+fn require_directory(path: &Path, label: &str) -> Result<(), PackApplicationError> {
+    if path_is_dir(path)? {
+        Ok(())
+    } else {
+        Err(PackApplicationError::InvalidInput(format!(
+            "{label} is not a directory: {}",
+            path.display()
+        )))
+    }
+}
+
+fn optional_directory(path: &Path) -> Result<bool, PackApplicationError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(PackApplicationError::UnsupportedFileType(path.to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(PackApplicationError::Read {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, PackApplicationError> {
+    let file = std::fs::File::open(path).map_err(|source| PackApplicationError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let size = file
+        .metadata()
+        .map_err(|source| PackApplicationError::Read {
+            path: path.to_owned(),
+            source,
+        })?
+        .len();
+    if size > limit {
+        return Err(PackApplicationError::InvalidInput(format!(
+            "{} is {size} bytes; limit is {limit} bytes",
+            path.display()
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| PackApplicationError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+    if bytes.len() as u64 > limit {
+        return Err(PackApplicationError::InvalidInput(format!(
+            "{} grew beyond the {limit} byte limit while being read",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn enforce_file_size(path: &str, size: u64) -> Result<(), PackApplicationError> {
+    if size > MAX_APPLICATION_FILE_BYTES {
+        return Err(PackApplicationError::InvalidInput(format!(
+            "application file {path:?} is {size} bytes; limit is {MAX_APPLICATION_FILE_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_code_server::EmbeddedApplication;
+
+    fn application_tree() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("ebin")).unwrap();
+        std::fs::create_dir_all(root.path().join("priv")).unwrap();
+        std::fs::write(
+            root.path().join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}, {modules, [probe]}, {applications, []}]}.",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("ebin/probe.beam"), b"FOR1fixture").unwrap();
+        std::fs::write(root.path().join("priv/message.txt"), b"hello").unwrap();
+        root
+    }
+
+    #[test]
+    fn output_is_deterministic_and_runtime_validated() {
+        let root = application_tree();
+        let first = pack_application("probe", "1.0.0", root.path()).unwrap();
+        let second = pack_application("probe", "1.0.0", root.path()).unwrap();
+        assert_eq!(first, second);
+        EmbeddedApplication::from_zip_bytes("probe", "1.0.0", first).unwrap();
+    }
+
+    #[test]
+    fn app_identity_must_match_the_requested_archive() {
+        let root = application_tree();
+        let error = pack_application("probe", "2.0.0", root.path()).unwrap_err();
+        assert!(matches!(error, PackApplicationError::Validate(_)));
+        assert!(error.to_string().contains("identity"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_links_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let root = application_tree();
+        symlink(
+            root.path().join("priv/message.txt"),
+            root.path().join("priv/alias.txt"),
+        )
+        .unwrap();
+        let error = pack_application("probe", "1.0.0", root.path()).unwrap_err();
+        assert!(matches!(
+            error,
+            PackApplicationError::UnsupportedFileType(_)
+        ));
+    }
+
+    #[test]
+    fn priv_must_be_a_directory_when_present() {
+        let root = application_tree();
+        std::fs::remove_dir_all(root.path().join("priv")).unwrap();
+        std::fs::write(root.path().join("priv"), b"not a directory").unwrap();
+
+        let error = pack_application("probe", "1.0.0", root.path()).unwrap_err();
+        assert!(matches!(
+            error,
+            PackApplicationError::UnsupportedFileType(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_rejected() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = application_tree();
+        let name = std::ffi::OsString::from_vec(b"message-\xff.txt".to_vec());
+        std::fs::write(root.path().join("priv").join(name), b"hello").unwrap();
+
+        let error = pack_application("probe", "1.0.0", root.path()).unwrap_err();
+        assert!(matches!(error, PackApplicationError::InvalidInput(_)));
+        assert!(error.to_string().contains("UTF-8"));
+    }
+}

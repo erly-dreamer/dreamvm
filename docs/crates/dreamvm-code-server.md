@@ -145,6 +145,9 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `EmbeddedArchive` handles applies the same validation. `EmbeddedArchive::sha256`
   hashes the exact compressed bytes so generated build provenance and `doctor`
   can agree without repacking the archive.
+  `validate_application_archive` exposes the application check without
+  retaining the bytes; `dreamvm-build` uses it after deterministic packing,
+  while `EmbeddedApplication` uses it before installing an archive.
   A self-contained OTP `lib/` tree therefore remains served from an in-memory
   deflate ZIP blob, so a `dreamvm` binary
   built with the `embedded-otp` feature boots with no OTP install on disk. The
