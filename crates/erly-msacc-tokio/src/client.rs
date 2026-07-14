@@ -53,14 +53,14 @@ impl MsaccTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
     /// Build a `MsaccTokioClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`MsaccTokioClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`MsaccTokioClient::connect`] when the consumer already
+    /// holds an authenticated `(adapter, rpc, peer_info)` triple: chain
+    /// several client constructors on a single connection without
+    /// re-running EPMD lookup + dist handshake. Also the entry point
+    /// tests use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(AsyncClient::spawn(adapter, rpc), peer_info)
     }
@@ -190,9 +190,9 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
 
 /// Decode the reply from `msacc:stats/0`.
 ///
-/// Per Behavioural Guarantee 6: `stats/0` returns the list of msacc maps
-/// directly -- no `{ok, _}` envelope. Anything that is not a proper list
-/// (or `Nil` for an empty result) is `UnexpectedReply`. A list that fails
+/// `stats/0` returns the list of msacc maps directly, with no `{ok, _}`
+/// envelope. Anything that is not a proper list (or `Nil` for an empty
+/// result) is `UnexpectedReply`. A list that fails
 /// `erly_msacc::parse_term` maps to `Decode`.
 fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccTokioClientError> {
     let call = "msacc:stats";
@@ -219,8 +219,11 @@ fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccTokioClientError> {
 // Timeout helpers (public for _internals)
 // ---------------------------------------------------------------------------
 
-/// Compute the per-call `run_rpc_with_timeout` deadline for the `msacc:start/1`
-/// leg of a `sample(duration)` call.
+/// Compute the per-call `run_rpc_with_timeout` deadline for the
+/// `msacc:start/1` leg of a `sample(duration)` call. The remote BIF
+/// blocks for `duration`, so the deadline must include it on top of the
+/// base budget; otherwise any window above the current `rpc_timeout`
+/// would always trip `RpcTimeout`.
 ///
 /// Used both by `sample()` (production) and by the window-arithmetic
 /// tests via `_internals`.
@@ -232,8 +235,10 @@ pub fn sample_start_timeout(duration: Duration) -> Duration {
 /// duration produces a non-zero ms value.
 ///
 /// `as_millis` truncates, which would silently turn a sub-millisecond
-/// window into a 0 ms `msacc:start(0)` call -- a useless measurement
+/// window into a 0 ms `msacc:start(0)` call, a useless measurement
 /// that bypasses the [`MsaccTokioClientError::InvalidWindow`] guard.
+/// Ceiling rounding keeps `sample(any_nonzero_duration)` consistent
+/// with the guard's intent.
 pub fn duration_to_ms(d: Duration) -> u64 {
     let nanos = d.as_nanos();
     let ms_u128 = nanos.div_ceil(1_000_000);
