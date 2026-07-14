@@ -372,9 +372,10 @@ pub struct HoBifEntry {
 
 /// Higher-order `maps:*` BIF registry (v0.4 A4 + v0.6 gap-fill).
 ///
-/// `update_with/{3,4}` remain native (single-key, no iterator fallthrough).
-/// v0.6 adds `merge_with/3`, `intersect_with/3`, and `iterator/2` with fun
-/// comparator. All use the sync `apply_fun` path.
+/// `update_with/{3,4}` remain native (single-key, no iterator fallthrough),
+/// alongside `merge_with/3`, `intersect_with/3`, and `iterator/2` with a fun
+/// comparator. Interpreter processes use resumable closure entry; process
+/// stubs fall back to synchronous `apply_fun`.
 pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
     HoBifEntry {
         module: "maps",

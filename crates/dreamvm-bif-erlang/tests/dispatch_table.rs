@@ -273,9 +273,9 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     // v0.5 Phase 5 substrate: math:* native BIFs (math.erl
                     // ships as a NIF module in OTP; DREAM owns the surface).
                     | "math"
-                    // `rand.beam` cannot IR-lower (opcode-118 bs_get_float2);
-                    // Xoshiro256++ natives replace the lying iter-46 stubs.
-                    // See `crate::rand_mod`.
+                    // DREAM provides the supported rand surface with a native
+                    // Xoshiro256++ generator. See `crate::rand_mod` for the
+                    // sequence-compatibility contract.
                     | "rand"
                     // v0.6 erts_internal sweep: `atomics:*` NIFs are
                     // implemented natively here (atomics.erl uses nif_error;

@@ -20,8 +20,9 @@
 //! - `update_with/{3,4}` use the trap+resume substrate via `NativeOutcome::
 //!   ApplyFunCall` when the implementation is a real interpreter; sync
 //!   `apply_fun` fallback on stub processes.
-//! - `merge_with`, `intersect_with`, and fun-order `iterator/2` use the sync
-//!   `apply_fun` path. Trap-conversion is deferred to the `NativeOutcome::Trap` sweep.
+//! - `merge_with`, `intersect_with`, and fun-order `iterator/2` use the same
+//!   resumable closure-entry path in the interpreter, with synchronous
+//!   `apply_fun` reserved for process stubs.
 //! - `map/2`, `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` intercepts are
 //!   DROPPED (run via maps.beam's user-module body through `erts_internal:map_next`).
 //! - `iterator/1`, `iterator/2` (non-fun), `next/1` are implemented as pure
@@ -75,9 +76,9 @@ fn callback_requested_halt<P: BifProcess + ?Sized>(
 //
 // `maps:update_with/{3,4}` keeps its native HO BIF below: those don't
 // use the iterator protocol -- they're a single-key lookup + single
-// Fun call -- so there is no user-module body to fall through to that
-// avoids the apply_fun path. They stay blocked on the trap+resume
-// substrate alongside the lists:* / ets:* HO families.
+// Fun call -- so there is no user-module body to fall through to. They use
+// the resumable closure-entry substrate alongside the lists:* / ets:* HO
+// families.
 
 // ---------------------------------------------------------------------------
 // maps:update_with/3

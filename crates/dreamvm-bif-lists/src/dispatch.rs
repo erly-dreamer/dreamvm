@@ -481,8 +481,8 @@ pub struct HoBifEntry {
 /// - `filtermap/2`: combined filter+map (arity-1 fun returning bool or {true,V}).
 /// - `zipwith/3`, `zipwith3/4`: element-wise mapping across 2 or 3 lists.
 ///
-/// All use the sync `apply_fun` path; trap-conversion is deferred to the
-/// `apply_fun -> NativeOutcome::Trap` sweep.
+/// Interpreter processes use the resumable closure-entry path. Process stubs
+/// that cannot lay out a closure use the synchronous `apply_fun` fallback.
 pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
     HoBifEntry {
         module: "lists",

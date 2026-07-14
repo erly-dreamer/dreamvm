@@ -23,13 +23,13 @@
 //! This is BEAM's "ordering function" convention -- NOT a 3-way comparator.
 //! OTP source: `lib/stdlib/src/lists.erl`, comment at line ~1885.
 //!
-//! ## Sync-fun path
+//! ## Callback execution
 //!
-//! All HO BIFs here use the synchronous `apply_fun` path. The trap-conversion
-//! sweep (`apply_fun` -> `NativeOutcome::Trap`) is deferred and will pick these
-//! up when that substrate lands. Until then, funs that park on a receive
-//! inside the comparator will trip the apply_fun fault (same as
-//! `maps:update_with/{3,4}`).
+//! In the interpreter, these operations enter each closure through
+//! `BifProcess::setup_closure_entry` and return `NativeOutcome::ApplyFunCall`.
+//! The matching continuation resumes the operation after the callback returns.
+//! This keeps callbacks preemptible and lets them park on `receive`. Unit-test
+//! process stubs use the synchronous `apply_fun` fallback instead.
 
 #![forbid(unsafe_code)]
 
