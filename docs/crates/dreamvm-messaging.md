@@ -1,113 +1,112 @@
 # dreamvm-messaging
 
-Status: building (v0.8 C2 -- the messaging vocabulary: `Delivery` +
-`classify`, `ReplyTo`, `Request`, `Dest`/`IntoDest`, the gen_call
-client wire helper). Consumed by the service tiers (host-runtime
-gen_server home, the future `Node` handle C3, the SDK C3b) and by the
-in-scheduler native-receive specialist.
-Milestone: v0.8 C2 (`docs/rust-interop/04-messaging.md`).
-Layer: 5 (see `crates/xtask/src/main.rs::layer_map`).
+Status: active
 
-## What this crate is
+Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
-The typed messaging surface a native process reaches for when it
-speaks the OTP mailbox protocol -- the vocabulary that turns an
-untyped BEAM mailbox into typed, exhaustively-matched deliveries and
-typed request/reply. It sits one step above the codec
-(`dreamvm-nif`) and the call context (`dreamvm-bif-traits`),
-composing them into the messaging layer every service tier wraps.
+`dreamvm-messaging` defines the typed mailbox vocabulary shared by DREAM's
+native process homes. Applications normally import it through
+`dreamvm_native::messaging` or `dreamvm_native::prelude` rather than depending
+on this crate directly.
 
-- [`Delivery<T>`] -- the OTP envelope unwrapped exactly once. An
-  Elixir `GenServer.call` and a native `.call()` land in the SAME
-  match arm. `Delivery::Foreign` is a variant of the enum ITSELF, so
-  rustc's ordinary match-exhaustiveness makes the open world
-  unskippable -- no protocol-side catch-all.
-- [`classify`] -- THE envelope unwrap, used by every native receiver
-  (the fiber recv, the in-scheduler specialist, the test facade). NOT
-  used by the erly `GenServer` core, which owns its own service-side
-  classify; they coexist by design.
-- [`ReplyTo`] -- an owned, single-use reply capability. An in-VM callback uses
-  `ReplyTo::reply`; async, thread, and fiber process homes expose matching
-  context-local `reply` methods. `ReplyTo::reply_via` is reserved for work that
-  has deliberately left its receiving process.
-- [`Request`] -- one call shape defined once, consumed by every
-  caller tier; `type Reply` carries both `Encode + Decode`.
-- [`Dest`] / [`IntoDest`] -- the full OTP destination grammar
-  (`Pid`, registered name, `{name, node}`, `{global, _}`,
-  `{via, M, N}`).
-- [`gen_call_send`] -- the internal gen_call CLIENT wire helper the
-  tiers wrap. Mints the correlation ref, emits the `$gen_call`
-  request, and hands back the refs to await on.
-- [`ProcessMonitor`] and [`ProcessEffectError`] -- the monitor handle and
-  shared error vocabulary used by fiber, async, and thread process homes for
-  standalone links and monitors.
+For application examples, see
+[`docs/rust-interop/04-messaging.md`](../rust-interop/04-messaging.md).
 
-## Two design laws (load-bearing)
+## Responsibilities
 
-### The owned-delivery invariant (`03-env-and-suspend.md`)
+- `Delivery<T>` classifies mailbox terms as calls, casts, ordinary messages,
+  monitor downs, trapped exits, subscribed kernel events, or foreign terms.
+- `ReplyTo` is the single-use reply capability extracted from a valid
+  `'$gen_call'` envelope.
+- `Request` associates an encoded request with its encoded and decoded reply
+  type. The crate re-exports `#[derive(Request)]`.
+- `Dest` and `IntoDest` describe the destination forms available inside a
+  native process: pids, registered names, `{name, node}`, `global`, and `via`.
+- `gen_call_send` constructs the in-scheduler client request and returns the
+  references needed to await its reply.
+- `ProcessMonitor` and `ProcessEffectError` provide the common vocabulary for
+  links and monitors across fiber, async, and thread process homes.
 
-`Delivery<T>` borrows NOTHING from the fiber or its `Env` -- it owns
-its detached [`OffHeapTerm`] backings (`Foreign`, and the `Down`/`Exit`
-reasons) outright. That is the single fact the whole suspend borrow
-story rests on: an owned `Delivery` can be held across a suspend and a
-`Delivery::borrow()` survives it, because no collection moves detached
-storage. A future zero-copy `Delivery` that BORROWED from the fiber
-(`'a`-tied) would re-entangle them and break the marquee
-classify-and-destructure pattern; it is rejected by construction (the
-type owns, never borrows). Tribunal F3-positive pins it.
+The crate owns protocol shapes, not process execution. Scheduler admission,
+mailbox waiting, VM-scoped handles, timeout policy, and process-home APIs live
+in higher layers.
 
-`Delivery::borrow()` is `Option`, not `Result` (a landed-shape
-refinement of `03`'s "fallible" wording): only the raw-bearing arm
-(`Foreign`) carries a `TermRef`; there is no error to report, just
-arms with no raw backing.
+## Wire compatibility
 
-### classify accepts BOTH gen_call From shapes
+`classify` accepts both `gen_call` sender forms used by OTP:
 
-`classify` unwraps `{'$gen_call', {FromPid, Tag}, Msg}` where `Tag` is
-EITHER a plain `reference()` OR the OTP-24+ `[alias | Ref]` improper
-list -- the alias form is what a modern `GenServer.call` emits
-(`gen.erl` `do_call/4`: local-infinity uses `{self(), Mref}`, the
-general/timeout/remote path uses `Tag = [alias | Mref]`, gen.erl
-lines 239-268; `gen:reply/2` sends `{Tag, Reply}` to the caller for
-the plain form and to the alias ref for the alias form, gen.erl lines
-549-554). A `Call` whose inner `Msg` fails to decode becomes
-`Foreign(whole original term)` with the `ReplyTo` NOT extracted -- an
-un-replied foreign call times out caller-side, BEAM-faithfully.
-`Foreign` always carries the ORIGINAL bytes intact; a
-partially-consumed foreign term is a bug class.
+- `{FromPid, Ref}`, used by the local call path without a timeout; and
+- `{FromPid, [alias | Ref]}`, used by timeout-aware and remote call paths.
 
-## The in-scheduler gen_call physics (landed-shape note)
+A call whose payload does not decode as `T` becomes
+`Delivery::Foreign(original_term)`. DREAM does not expose a `ReplyTo` for a
+partially decoded call, and it preserves the complete original term. This
+keeps protocol mismatches visible to the receiver and leaves the caller to
+follow its normal timeout behavior.
 
-`gen_call_send` emits OTP's **local-infinity plain-ref From form**
-(`{'$gen_call', {self, Ref}, Req}`), the shape whose reply
-`{Ref, Reply}` the shipped A5 `take_matching` scan matches at tuple
-element 0 (`mailbox_await_ref_match`, `dreamvm-process`). This is
-genuinely OTP-faithful -- it is `gen.erl`'s own local-infinity path,
-where the single `Ref` is BOTH the reply tag and the monitor ref. The
-alias-form From (`{self, [alias|Ref]}`) belongs to the OFF-VM / tokio
-caller path (the R1 channel-alias, C3), whose reply routes through the
-channel alias, NOT the A5 mailbox scan; emitting it in-scheduler would
-require (a) an alias-mint verb on `Env` (not yet present) and (b) an
-A5 scan that probes INSIDE `[alias|Ref]` at element 0 (the shipped
-scan matches only a bare ref). See the C2 report + `04-messaging.md`
-landed note. `classify` still accepts both From shapes on the RECEIVE
-side (independent of the scan), so an inbound alias-form call from a
-future off-VM caller already unwraps correctly.
+`gen_call_send` emits the plain-reference form expected by the scheduler's
+selective receive path. Off-VM callers use a process alias managed by the host
+runtime, where a timed-out call can cancel its alias and safely discard a late
+reply.
 
-## Coexistence with the erly gen_server core
+## Ownership and suspension
 
-The erly `GenServer` core (C1's home) owns its OWN service-side
-classify; `dreamvm-messaging::classify` is the NATIVE-receiver unwrap
-(fiber recv, in-scheduler specialist, test facade). They coexist by
-design -- adopting `Request`/`ReplyTo` in a typed service example is
-ADDITIVE; it does not rewire the erly core.
+Every `Delivery<T>` owns its data. `Foreign`, `Down`, and `Exit` contain
+detached `OffHeapTerm` values rather than borrows into a movable process heap.
+A native process can therefore keep a delivery across a cooperative suspension
+or move it to another task when `T` is `Send`.
 
-## Layering
+`Delivery::borrow()` returns a `TermRef` only for `Delivery::Foreign`. Down and
+exit reasons are already exposed as owned fields; decoded variants contain
+`T`.
 
-Deps: `dreamvm-term` (L4, downward) + `dreamvm-nif` /
-`dreamvm-bif-traits` / `dreamvm-error` (all L5, same-layer DAG) +
-`erly-symbols`. `dreamvm-nif-derive` (proc-macro, layer-exempt)
-supplies `#[derive(Request)]`, re-exported here. No `tokio`, no
-process/scheduler crate -- the vocabulary is transport-agnostic; the
-`Env` boundary is the only privileged seam it reaches, and only
-through `dreamvm-bif-traits`.
+Do not change `Delivery` to borrow from an `Env` or process heap. Doing so
+would make the ordinary receive, match, suspend, and resume flow unsound or
+needlessly restrictive.
+
+## Reply routing
+
+`ReplyTo` is consumed by a reply, preventing accidental double replies. A
+process body should reply through its local context:
+
+- `AsyncCtx::reply`
+- `ThreadCtx::reply`
+- `Fiber::reply`
+- `ReplyTo::reply` when an in-scheduler `Env` is already available
+
+Those paths preserve the receiving process as the sender for tracing and
+sequential-trace propagation. `ReplyTo::reply_via` exists for work that has
+deliberately left the receiving process and only retains a runtime handle.
+
+`ReplyTo` contains canonical BEAM identities but does not itself carry a VM
+scope token. Process contexts provide the normal scoped path. Code that moves
+a reply capability between independent VMs has stepped outside the supported
+process-local flow and must keep the originating runtime with it.
+
+## Kernel events
+
+`classify_with_kernel` recognizes signals, node topology changes, and `pg`
+membership events only when their `KernelMask` bit is enabled. A protocol may
+therefore use a tuple that resembles a kernel event without having it captured
+unless the process subscribed to that event source.
+
+## Dependencies
+
+The crate depends on:
+
+- `dreamvm-term` for terms and detached storage;
+- `dreamvm-nif` for `Encode`, `Decode`, and `TermRef`;
+- `dreamvm-bif-traits` for `EnvOps`, `KernelMask`, and signal vocabulary;
+- `dreamvm-error` for shared exception types;
+- `erly-symbols` for canonical atoms, pids, and references; and
+- `dreamvm-nif-derive` for `#[derive(Request)]`.
+
+It intentionally has no dependency on Tokio, the process table, or the
+scheduler. Runtime effects cross the `EnvOps` or `ReplyHost` traits instead.
+
+## Verification
+
+Unit tests cover envelope classification, preservation of foreign terms,
+destination conversion, reply wire shapes, and kernel-event gating. The
+`tests/tribunal.rs` trybuild suite checks the `Request` derive and the owned
+delivery guarantees at compile time.

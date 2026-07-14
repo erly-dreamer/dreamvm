@@ -4,24 +4,24 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The native messaging vocabulary: Delivery, classify, ReplyTo, Request, Dest/IntoDest, and the gen_call client wire helper (v0.8 C2)."
+description = "Typed mailbox protocols and request/reply vocabulary for native DREAM processes."
 
 [dependencies]
-# Layer 4 (downward): term construction + identity wrappers (Pid/Ref) + OffHeapTerm.
+# Terms, identity wrappers, and detached mailbox storage.
 dreamvm-term = { path = "../dreamvm-term" }
-# Layer 5 (same-layer DAG): the typed conversion codec (Decode/Encode/TermRef).
+# Typed term conversion.
 dreamvm-nif = { path = "../dreamvm-nif" }
-# Layer 5 (same-layer DAG): the native call context (Env + the suspend pole).
+# The privileged in-scheduler environment boundary.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-# Layer 5 (same-layer DAG): Exception (ReplyError/GenCallError fold onto it).
+# Shared VM exceptions.
 dreamvm-error = { path = "../dreamvm-error" }
-# Canonical identity types the Env boundary speaks (Pid/Ref/Atom).
+# Canonical atoms, pids, and references.
 erly-symbols = { workspace = true }
-# `#[derive(Request)]` re-exported from here; proc-macro crate, not layer-mapped.
+# `#[derive(Request)]`, re-exported by this crate.
 dreamvm-nif-derive = { path = "../dreamvm-nif-derive" }
 
 [dev-dependencies]
-# The derive error-quality + F3 tribunal (compile-pass/-fail snapshots).
+# Compile-pass and compile-fail coverage for the derive and ownership contract.
 trybuild = { workspace = true }
 
 [lints]
