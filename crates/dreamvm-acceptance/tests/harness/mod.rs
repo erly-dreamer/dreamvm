@@ -90,7 +90,7 @@ pub fn dream_cli_bin() -> Option<PathBuf> {
 // Private EPMD
 // ---------------------------------------------------------------------------
 
-/// A private `epmd` daemon on an EPHEMERAL port, killed on drop.
+/// A private `epmd` process on an ephemeral port, killed on drop.
 ///
 /// The harness uses an OS-assigned port and points every daemon at it through
 /// `--epmd-address`, so parallel clusters do not contend for port 4369.
@@ -112,11 +112,18 @@ impl EpmdGuard {
         // but on a loopback test box it is negligible and the wait-loop below
         // catches a failed bind by timing out (-> skip, not a false failure).
         let port = free_port();
-        let child = Command::new(&epmd)
-            .arg("-daemon")
+        // Keep EPMD in the foreground. `-daemon` double-forks and starts a new
+        // session, leaving this `Child` attached only to the launcher. That
+        // detached process survives if a test runner cancels the test binary
+        // before `Drop` runs. A foreground child remains directly owned here
+        // and in the test's process group.
+        let mut child = Command::new(&epmd)
             .arg("-relaxed_command_check")
             .arg("-port")
             .arg(port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .ok()?;
 
@@ -126,7 +133,12 @@ impl EpmdGuard {
             if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
                 break;
             }
+            if child.try_wait().ok().flatten().is_some() {
+                return None;
+            }
             if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
                 return None;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -138,6 +150,16 @@ impl EpmdGuard {
     /// --epmd-address`.
     pub fn address(&self) -> String {
         format!("127.0.0.1:{}", self.port)
+    }
+
+    /// Whether this guard still owns the running EPMD process.
+    ///
+    /// This is test-only because callers normally care about the listening
+    /// address, while the lifecycle regression must distinguish a foreground
+    /// child from the completed launcher returned by `epmd -daemon`.
+    #[cfg(test)]
+    pub fn owns_running_process(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 }
 
