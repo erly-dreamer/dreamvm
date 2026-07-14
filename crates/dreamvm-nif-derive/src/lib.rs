@@ -1396,8 +1396,8 @@ fn import_return_type(ret: &ReturnType) -> syn::Result<TokenStream2> {
 ///
 /// Each plain `#[import]` declaration generates a blocking function with the
 /// declared name, an asynchronous `<name>_async` function, and a
-/// `<name>_fiber` function. The latter two take a timeout. All three run on an
-/// isolated BEAM process through their respective host context.
+/// `<name>_fiber` function. All three take a timeout and run on an isolated
+/// BEAM process through their respective host context.
 /// An `#[import(inline)]` declaration generates only the declared function and
 /// requires an `EnvImportHost`, so it can run on the calling BEAM process.
 /// Every generated function returns `Result<DeclaredType, ImportError>`.
@@ -1540,11 +1540,17 @@ fn expand_beam_module(
                 #(#fn_docs)*
                 #fn_vis fn #fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
                     host: &__H,
-                    #(#arg_decls),*
+                    #(#arg_decls,)*
+                    __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
                     let __args: [dreamvm_nif::__private::Term; #arity_usize] =
                         [ #(#arg_encodes),* ];
-                    dreamvm_nif::imports::invoke_and_decode(host, &#reg_name, &__args)
+                    dreamvm_nif::imports::invoke_and_decode(
+                        host,
+                        &#reg_name,
+                        &__args,
+                        __timeout,
+                    )
                 }
 
                 #[doc = concat!("Asynchronously call [`", stringify!(#fn_name),

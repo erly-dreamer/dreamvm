@@ -168,11 +168,13 @@ pub fn registered_imports() -> impl Iterator<Item = &'static BeamImportRegistrat
 /// typed wrapper with a `Node`; it does not implement this trait.
 #[doc(hidden)]
 pub trait BlockingImportHost {
-    /// Run the MFA on a crash-isolated helper and block for its result.
+    /// Run the MFA on a crash-isolated helper and block for its result,
+    /// bounded by `timeout`.
     fn invoke_import(
         &self,
         reg: &BeamImportRegistration,
         args: &[Term],
+        timeout: Duration,
     ) -> Result<Term, ImportError>;
 }
 
@@ -218,8 +220,9 @@ pub fn invoke_and_decode<T: crate::Decode, H: BlockingImportHost>(
     host: &H,
     reg: &BeamImportRegistration,
     args: &[Term],
+    timeout: Duration,
 ) -> Result<T, ImportError> {
-    let outcome = host.invoke_import(reg, args)?;
+    let outcome = host.invoke_import(reg, args, timeout)?;
     crate::TermRef::new(&outcome)
         .decode::<T>()
         .map_err(ImportError::Decode)

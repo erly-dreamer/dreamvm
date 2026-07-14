@@ -7,6 +7,7 @@
 #![cfg(feature = "beam")]
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use dreamvm_host_runtime::{CompileError, Dream, DreamConfig, Node};
 use dreamvm_nif::{ImportError, OwnedTerm, beam_module};
@@ -120,6 +121,7 @@ fn eval_terms(node: &Node, module: &str, function: &str, args: Vec<Term>) -> Ter
         module,
         function,
         args.iter().map(OwnedTerm::from_raw).collect(),
+        Duration::from_secs(10),
     )
     .map(OwnedTerm::into_raw)
     .unwrap_or_else(|error| panic!("{module}:{function} failed: {error}"))
@@ -218,7 +220,7 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
     assert_eq!(module, "bridge");
 
     let sum: i64 = node
-        .eval_blocking("bridge", "add", &[2i64, 40i64])
+        .eval_blocking("bridge", "add", &[2i64, 40i64], Duration::from_secs(2))
         .expect("bridge:add/2 -> gen_server:call(adder, ..) -> the Rust server");
     assert_eq!(sum, 42);
 
@@ -232,7 +234,8 @@ fn default_config_without_library_dirs_reaches_no_beam_module() {
     let dream = Dream::start_blocking(DreamConfig::new()).expect("embedded DREAM boots");
     let node = dream.node();
 
-    let outcome: Result<i64, _> = node.eval_blocking("lists", "sum", &[vec![1i64, 2, 3]]);
+    let outcome: Result<i64, _> =
+        node.eval_blocking("lists", "sum", &[vec![1i64, 2, 3]], Duration::from_secs(2));
     assert!(
         outcome.is_err(),
         "an embedded VM with no code source must not resolve `lists` (got {outcome:?})"
@@ -274,7 +277,7 @@ fn compile_and_load_async_runs_the_complete_pipeline() {
     assert_eq!(module, "bridge");
 
     let sum: i64 = node
-        .eval_blocking("bridge", "add", &[2i64, 40i64])
+        .eval_blocking("bridge", "add", &[2i64, 40i64], Duration::from_secs(2))
         .expect("the freshly-compiled Erlang calls the Rust server");
     assert_eq!(sum, 42);
 
@@ -335,22 +338,23 @@ fn dream_config_controls_breaking_import_reloads() {
     .expect("strict embedded DREAM boots");
     strict
         .node()
-        .compile_and_load_blocking(good)
+        .compile_and_load_blocking(good, Duration::from_secs(10))
         .expect("initial import target loads");
     assert_eq!(
-        strict_import::value(strict.node()).expect("initial import works"),
+        strict_import::value(strict.node(), Duration::from_secs(2)).expect("initial import works"),
         1
     );
     let rejection = strict
         .node()
-        .compile_and_load_blocking(breaking)
+        .compile_and_load_blocking(breaking, Duration::from_secs(10))
         .expect_err("strict mode rejects a breaking reload");
     assert!(
         rejection.to_string().contains("native_imports"),
         "the rejection should name the import policy: {rejection}"
     );
     assert_eq!(
-        strict_import::value(strict.node()).expect("the previous generation stays active"),
+        strict_import::value(strict.node(), Duration::from_secs(2))
+            .expect("the previous generation stays active"),
         1
     );
     strict.stop_blocking();
@@ -363,14 +367,14 @@ fn dream_config_controls_breaking_import_reloads() {
     .expect("permissive embedded DREAM boots");
     permissive
         .node()
-        .compile_and_load_blocking(good)
+        .compile_and_load_blocking(good, Duration::from_secs(10))
         .expect("initial import target loads");
     permissive
         .node()
-        .compile_and_load_blocking(breaking)
+        .compile_and_load_blocking(breaking, Duration::from_secs(10))
         .expect("permissive mode accepts a breaking reload");
     assert!(matches!(
-        strict_import::value(permissive.node()),
+        strict_import::value(permissive.node(), Duration::from_secs(2)),
         Err(ImportError::Undef { .. })
     ));
     permissive.stop_blocking();

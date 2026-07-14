@@ -141,7 +141,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
         .recv_timeout(Duration::from_secs(1))
         .expect("initial child starts");
     assert_eq!(
-        node.call_blocking(atom("doubler"), Double(21))
+        node.call_blocking(atom("doubler"), Double(21), Duration::from_secs(2))
             .expect("call initial child"),
         42
     );
@@ -151,7 +151,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
         .expect("supervisor retries after one restart init failure");
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert_eq!(
-        node.call_blocking(atom("doubler"), Double(11))
+        node.call_blocking(atom("doubler"), Double(11), Duration::from_secs(2))
             .expect("call restarted child"),
         22
     );
@@ -214,7 +214,7 @@ fn async_and_fiber_process_specs_are_restartable_children() {
     assert_eq!(initial, ["async", "fiber"]);
 
     assert!(
-        node.call_blocking(atom("async_worker"), Stop)
+        node.call_blocking(atom("async_worker"), Stop, Duration::from_secs(2))
             .expect("stop async child")
     );
     assert_eq!(
@@ -223,7 +223,7 @@ fn async_and_fiber_process_specs_are_restartable_children() {
     );
 
     assert!(
-        node.call_blocking(atom("fiber_worker"), Stop)
+        node.call_blocking(atom("fiber_worker"), Stop, Duration::from_secs(2))
             .expect("stop fiber child")
     );
     assert_eq!(

@@ -1,5 +1,7 @@
 //! Off-VM process handles keep colliding local pid values attached to one VM.
 
+use std::time::Duration;
+
 #[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
@@ -12,6 +14,8 @@ use dreamvm_messaging::{Delivery, ProcessEffectError, ReplyScopeError, Request};
 use dreamvm_nif::{Decode, Encode, TermRef};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Decode, Encode, Request)]
 #[term(tuple)]
@@ -83,11 +87,23 @@ fn colliding_pids_never_cross_vm_process_handles() {
         encoded.as_pid().expect("handle encodes as pid").inner(),
         process_a.pid()
     );
-    assert_eq!(process_a.call_blocking(Add(7)).expect("call A"), 7);
+    assert_eq!(
+        process_a
+            .call_blocking(Add(7), CALL_TIMEOUT)
+            .expect("call A"),
+        7
+    );
     let explicitly_bound = vm_a.node().bind_pid(process_a.pid().clone());
-    assert_eq!(explicitly_bound.call_blocking(Get).expect("bound A"), 7);
+    assert_eq!(
+        explicitly_bound
+            .call_blocking(Get, CALL_TIMEOUT)
+            .expect("bound A"),
+        7
+    );
 
-    let cross: Result<i64, CallError> = vm_b.node().call_blocking(&process_a, Add(100));
+    let cross: Result<i64, CallError> =
+        vm_b.node()
+            .call_blocking(&process_a, Add(100), CALL_TIMEOUT);
     assert!(matches!(
         cross,
         Err(CallError::Destination(
@@ -95,7 +111,7 @@ fn colliding_pids_never_cross_vm_process_handles() {
         ))
     ));
     assert_eq!(
-        process_b.call_blocking(Get).expect("read B"),
+        process_b.call_blocking(Get, CALL_TIMEOUT).expect("read B"),
         0,
         "rejecting A's handle must happen before B's colliding process receives"
     );
@@ -106,7 +122,12 @@ fn colliding_pids_never_cross_vm_process_handles() {
     );
     assert!(replies.is_empty());
     assert_eq!(failed.len(), 1);
-    assert_eq!(process_b.call_blocking(Get).expect("read B again"), 0);
+    assert_eq!(
+        process_b
+            .call_blocking(Get, CALL_TIMEOUT)
+            .expect("read B again"),
+        0
+    );
 
     drop(vm_a);
     let vm_c = runtime();
@@ -116,15 +137,24 @@ fn colliding_pids_never_cross_vm_process_handles() {
         .expect("spawn recreated counter");
     assert_eq!(process_a.pid(), process_c.pid());
 
-    let stale: Result<i64, CallError> = vm_c.node().call_blocking(process_a, Add(100));
+    let stale: Result<i64, CallError> =
+        vm_c.node().call_blocking(process_a, Add(100), CALL_TIMEOUT);
     assert!(matches!(
         stale,
         Err(CallError::Destination(
             NodeDestError::ForeignProcessHandle { .. }
         ))
     ));
-    assert_eq!(process_c.call_blocking(Get).expect("read C"), 0);
-    assert_eq!(process_c.call_blocking(Add(3)).expect("call C"), 3);
+    assert_eq!(
+        process_c.call_blocking(Get, CALL_TIMEOUT).expect("read C"),
+        0
+    );
+    assert_eq!(
+        process_c
+            .call_blocking(Add(3), CALL_TIMEOUT)
+            .expect("call C"),
+        3
+    );
 }
 
 #[test]

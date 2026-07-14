@@ -181,19 +181,72 @@ fn call_blocking_reaches_a_supervised_gen_server_over_the_alias_wire() {
     // which routed back through the channel alias.
     let reply: i64 = vm
         .node()
-        .call_blocking(atom("sum"), SumReq { a: 20, b: 22 })
+        .call_blocking(
+            atom("sum"),
+            SumReq { a: 20, b: 22 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("call sum");
     assert_eq!(reply, 42);
 
     // A second call on the same running VM (a fresh alias each time).
     let again: i64 = vm
         .node()
-        .call_blocking(atom("sum"), SumReq { a: 1, b: 2 })
+        .call_blocking(
+            atom("sum"),
+            SumReq { a: 1, b: 2 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("call sum again");
     assert_eq!(again, 3);
 
     drop(vm);
     drop(rt);
+}
+
+#[test]
+fn call_blocking_timeout_reclaims_the_reply_alias() {
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let node = Node::new(
+        sched.eval_handle(),
+        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
+        sched.spawn_child_sender(),
+        ThreadTierPool::new(1),
+    );
+    let caller = std::thread::spawn(move || {
+        let reply: Result<i64, CallError> = node.call_blocking(
+            atom("missing_server"),
+            SumReq { a: 20, b: 22 },
+            std::time::Duration::from_millis(25),
+        );
+        reply
+    });
+
+    let admission_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while sched.off_vm_eval_pending_count() == 0 && std::time::Instant::now() < admission_deadline {
+        let _ = sched.run_one();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        sched.off_vm_eval_pending_count(),
+        1,
+        "the unanswered call must own one pending alias before its deadline"
+    );
+    assert!(matches!(
+        caller.join().expect("caller thread"),
+        Err(CallError::Timeout)
+    ));
+
+    let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while sched.off_vm_eval_pending_count() != 0 && std::time::Instant::now() < cleanup_deadline {
+        let _ = sched.run_one();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        sched.off_vm_eval_pending_count(),
+        0,
+        "timeout must unregister the reply alias so a late reply is dropped"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -372,7 +425,11 @@ fn send_blocking_reaches_a_gen_server_from_an_os_thread() {
 
     let count: i64 = vm
         .node()
-        .call_blocking(atom("blocking_ic"), Count {})
+        .call_blocking(
+            atom("blocking_ic"),
+            Count {},
+            std::time::Duration::from_secs(2),
+        )
         .expect("count call");
     assert_eq!(count, 3, "each blocking send arrived as handle_info");
 
@@ -432,7 +489,11 @@ fn spawn_gen_server_through_the_node_then_call_it() {
 
     let reply: i64 = vm
         .node()
-        .call_blocking(pid, SumReq { a: 30, b: 12 })
+        .call_blocking(
+            pid,
+            SumReq { a: 30, b: 12 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("call the node-spawned pid directly");
     assert_eq!(reply, 42);
 
@@ -529,6 +590,7 @@ fn call_to_an_unresolved_global_dest_is_a_typed_error() {
             &dreamvm_term::Term::atom_indexed(dreamvm_term::AtomIndex::pack(atom("svc"), 0, 0)),
         )),
         SumReq { a: 1, b: 1 },
+        std::time::Duration::from_secs(2),
     );
     assert!(
         matches!(outcome, Err(CallError::Destination(_))),

@@ -1,4 +1,5 @@
 use std::io;
+use std::time::Duration;
 
 use dreamvm_native::prelude::*;
 
@@ -72,7 +73,7 @@ fn run() -> Result<Quote, Box<dyn std::error::Error>> {
 
     // build.rs compiled and packed the Erlang application. The generated
     // import gives its stable MFA an ordinary Rust signature.
-    let quote = order_rules::quote(node, 120, 20)?;
+    let quote = order_rules::quote(node, 120, 20, Duration::from_secs(2))?;
 
     let shutdown = dream.stop_blocking();
     if shutdown != ShutdownOutcome::Drained {

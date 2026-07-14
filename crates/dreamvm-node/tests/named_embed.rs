@@ -4,6 +4,7 @@ use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ShutdownOutcome};
 use dreamvm_node::{DreamConfigNodeExt, EpmdStrategy, NamedNodeBootError, NamedNodeConfig};
@@ -51,7 +52,12 @@ fn named_source(error: &BootError) -> &NamedNodeBootError {
 fn assert_identity(dream: &Dream, expected: &str) {
     let (node, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) = dream
         .node()
-        .eval_blocking("named_boot_probe", "identity", &[] as &[i64])
+        .eval_blocking(
+            "named_boot_probe",
+            "identity",
+            &[] as &[i64],
+            Duration::from_secs(2),
+        )
         .expect("the committed BEAM probe observes the embedded VM identity");
 
     assert_eq!(node.as_str(), expected);

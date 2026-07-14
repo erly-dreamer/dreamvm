@@ -259,7 +259,7 @@ is a double panic.
 
 ## Timeouts and cancellation
 
-The async `Node` methods clean up the work governed by their explicit timeout:
+Request/reply operations clean up the work governed by their explicit timeout:
 
 - `Node::eval(..., timeout)` and `Node::eval_terms(..., timeout)` unregister
   their reply alias and kill the temporary eval runner when the timeout expires
@@ -271,6 +271,13 @@ The async `Node` methods clean up the work governed by their explicit timeout:
 - `Node::call(..., timeout)` unregisters its reply alias. A late reply is
   dropped; dropping the pending Rust future performs the same alias cleanup,
   and the target server is not killed.
+- `Node::call_blocking(..., timeout)` applies the same deadline and alias
+  cleanup while parking an ordinary OS thread.
+- `Node::eval_blocking(..., timeout)` and
+  `Node::eval_blocking_terms(..., timeout)` unregister the reply alias and kill
+  the transient runner on timeout.
+- `Node::compile_and_load_blocking(..., timeout)` shares one deadline across
+  scan, parse, compile, and load. A completed stage is not rolled back.
 - Fiber call deadlines remove their pending reply and monitor state. A timeout
   does not kill the target.
 
@@ -280,10 +287,10 @@ same deadline. Timing out while a request is still waiting for ingress reclaims
 its pending reply sender; timing out after dispatch unregisters the alias and,
 for eval, kills the transient runner.
 
-`eval_blocking`, `call_blocking`, and `compile_and_load_blocking` have no
-timeout. They park the calling OS thread until a reply arrives or the VM closes
-the channel, and they must not be called from a Tokio worker. Use the async
-methods when a bounded wait matters.
+The blocking variants park an ordinary OS thread, but never wait without a
+deadline: call, eval, typed imports, and runtime source compilation all require
+an explicit `Duration`. Do not call them from a Tokio worker or the DREAM
+scheduler thread.
 
 Cancellation cleanup never blocks a dropping Rust task. A VM-scoped guard
 queues the alias unregister on the scheduler's cleanup ingress; eval cleanup

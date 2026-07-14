@@ -140,13 +140,21 @@ fn sync_tier_serves_a_call_through_its_context() {
     let pid = node.spawn_process_blocking(spec).expect("spawn fib_adder");
 
     let reply: i64 = node
-        .call_blocking(pid.clone(), AddReq { a: 20, b: 22 })
+        .call_blocking(
+            pid.clone(),
+            AddReq { a: 20, b: 22 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("call fib_adder");
     assert_eq!(reply, 42);
 
     // A second call on the same live fiber (fresh alias each time).
     let again: i64 = node
-        .call_blocking(pid, AddReq { a: 1, b: 2 })
+        .call_blocking(
+            pid,
+            AddReq { a: 1, b: 2 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("call fib_adder again");
     assert_eq!(again, 3);
 

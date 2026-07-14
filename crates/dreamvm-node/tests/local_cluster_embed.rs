@@ -4,6 +4,7 @@ use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use dreamvm_host_runtime::{BootError, DreamConfig, ShutdownOutcome};
 use dreamvm_node::{EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError};
@@ -30,7 +31,12 @@ fn connected_nodes(cluster: &LocalCluster, member: &str) -> Vec<String> {
     let mut nodes = cluster
         .node(member)
         .expect("cluster member exists")
-        .eval_blocking::<Vec<Atom>, i64>("named_boot_probe", "connected_nodes", &[])
+        .eval_blocking::<Vec<Atom>, i64>(
+            "named_boot_probe",
+            "connected_nodes",
+            &[],
+            Duration::from_secs(2),
+        )
         .expect("read connected nodes")
         .into_iter()
         .map(|node| node.as_str().to_owned())
@@ -72,7 +78,12 @@ fn owned_three_node_cluster_is_a_full_mesh_with_isolated_vm_state() -> Result<()
             cluster
                 .node(name)
                 .expect("cluster member exists")
-                .eval_blocking("named_boot_probe", "identity", &[] as &[i64])?;
+                .eval_blocking(
+                    "named_boot_probe",
+                    "identity",
+                    &[] as &[i64],
+                    Duration::from_secs(2),
+                )?;
         assert_eq!(observed.as_str(), name);
         assert!(alive);
         assert_eq!(cookie.as_str(), COOKIE);
@@ -82,16 +93,34 @@ fn owned_three_node_cluster_is_a_full_mesh_with_isolated_vm_state() -> Result<()
 
     let alpha = cluster.node("alpha@127.0.0.1").expect("alpha exists");
     let beta = cluster.node("beta@127.0.0.1").expect("beta exists");
-    let _: Atom =
-        alpha.eval_blocking("named_boot_probe", "put_state", &["alpha-state".to_owned()])?;
-    let _: Atom =
-        beta.eval_blocking("named_boot_probe", "put_state", &["beta-state".to_owned()])?;
+    let _: Atom = alpha.eval_blocking(
+        "named_boot_probe",
+        "put_state",
+        &["alpha-state".to_owned()],
+        Duration::from_secs(2),
+    )?;
+    let _: Atom = beta.eval_blocking(
+        "named_boot_probe",
+        "put_state",
+        &["beta-state".to_owned()],
+        Duration::from_secs(2),
+    )?;
     assert_eq!(
-        alpha.eval_blocking::<String, i64>("named_boot_probe", "state", &[])?,
+        alpha.eval_blocking::<String, i64>(
+            "named_boot_probe",
+            "state",
+            &[],
+            Duration::from_secs(2),
+        )?,
         "alpha-state"
     );
     assert_eq!(
-        beta.eval_blocking::<String, i64>("named_boot_probe", "state", &[])?,
+        beta.eval_blocking::<String, i64>(
+            "named_boot_probe",
+            "state",
+            &[],
+            Duration::from_secs(2),
+        )?,
         "beta-state"
     );
 

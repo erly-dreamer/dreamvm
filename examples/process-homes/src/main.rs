@@ -207,10 +207,13 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     // While this host thread waits for its reply, the VM remains free to run
     // the coordinator and deliver the completion message.
     let waiting_board = result_board.clone();
-    let waiting_host = std::thread::spawn(move || waiting_board.call_blocking(JobProtocol::Await));
+    let waiting_host = std::thread::spawn(move || {
+        waiting_board.call_blocking(JobProtocol::Await, Duration::from_secs(2))
+    });
     fiber_waiting_rx.recv_timeout(Duration::from_secs(1))?;
 
-    let coordinator_result = coordinator.call_blocking(JobProtocol::Run(input))?;
+    let coordinator_result =
+        coordinator.call_blocking(JobProtocol::Run(input), Duration::from_secs(2))?;
     let fiber_result = waiting_host
         .join()
         .expect("result waiter thread must not panic")?;
@@ -221,7 +224,8 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     // first worker exits. A second job resolves the registered name again and
     // therefore reaches the restarted instance rather than a stale handle.
     worker_started_rx.recv_timeout(Duration::from_secs(1))?;
-    let restarted_result = coordinator.call_blocking(JobProtocol::Run(input))?;
+    let restarted_result =
+        coordinator.call_blocking(JobProtocol::Run(input), Duration::from_secs(2))?;
     assert_eq!(restarted_result, coordinator_result);
 
     let shutdown = dream.stop_blocking();

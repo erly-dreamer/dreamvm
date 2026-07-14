@@ -8,6 +8,7 @@ use dreamvm::Vm;
 use dreamvm_host_runtime::SchedulerRuntime;
 use dreamvm_test_fixtures::fixture_bytes;
 use erly_symbols::Atom;
+use std::time::Duration;
 
 fn boot() -> SchedulerRuntime {
     let mut vm = Vm::new();
@@ -30,13 +31,23 @@ fn sibling_vms_do_not_share_the_public_key_ca_cache() {
 
     let loaded: Atom = vm_a
         .node()
-        .eval_blocking("cacerts_vm_isolation_probe", "load", &[fixture_path()])
+        .eval_blocking(
+            "cacerts_vm_isolation_probe",
+            "load",
+            &[fixture_path()],
+            Duration::from_secs(2),
+        )
         .expect("load VM A's CA cache");
     assert_eq!(loaded.as_str(), "ok");
 
     let b_was_loaded: Atom = vm_b
         .node()
-        .eval_blocking("cacerts_vm_isolation_probe", "clear", &[] as &[String])
+        .eval_blocking(
+            "cacerts_vm_isolation_probe",
+            "clear",
+            &[] as &[String],
+            Duration::from_secs(2),
+        )
         .expect("clear VM B's CA cache");
     assert_eq!(
         b_was_loaded.as_str(),
@@ -46,7 +57,12 @@ fn sibling_vms_do_not_share_the_public_key_ca_cache() {
 
     let a_was_loaded: Atom = vm_a
         .node()
-        .eval_blocking("cacerts_vm_isolation_probe", "clear", &[] as &[String])
+        .eval_blocking(
+            "cacerts_vm_isolation_probe",
+            "clear",
+            &[] as &[String],
+            Duration::from_secs(2),
+        )
         .expect("clear VM A's CA cache");
     assert_eq!(
         a_was_loaded.as_str(),

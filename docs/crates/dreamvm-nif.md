@@ -105,7 +105,9 @@ isolated calls, asynchronous isolated calls, inline apply, and component-level
 application environment reads. Through `dreamvm-native`, generated application
 environment accessors instead accept the same `&mut dyn EnvOps` as an
 environment-aware BIF. Generated plain imports provide blocking, `_async`, and
-`_fiber` wrappers; generated inline imports accept only an in-scheduler host.
+`_fiber` wrappers. Each isolated wrapper requires an explicit timeout;
+generated inline imports accept only an in-scheduler host and must finish in
+the current scheduler turn.
 The immutable import inventory is process-wide; every VM owns a separate
 `NativeImportState` for strict posture and dangling-import diagnostics. Boot
 validates through the target scheduler, and every module visibility path

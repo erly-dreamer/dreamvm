@@ -77,6 +77,10 @@ asynchronous reply is prepared. DREAM encodes the future's result and routes it
 through the original gen_call alias; callers that already timed out do not
 receive stale mailbox messages.
 
+Both `Node::call` and `ProcessHandle::call` require a `Duration`. Their blocking
+twins require the same explicit deadline for ordinary OS-thread callers. A call
+timeout releases its reply alias without stopping the target service.
+
 Rust code starts a constructed service through
 `Node::spawn_typed_gen_server`. A service that BEAM code starts through
 `dreamvm:spawn_native/2,3` also supplies a fallible constructor from its

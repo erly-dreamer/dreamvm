@@ -65,8 +65,21 @@ fn generated_import_round_trips_typed_against_a_real_beam() {
 
     // The generated `probe::add` encodes (7, 35), evals node_import_probe:add/2
     // on a crash-isolated runner through Node and decodes the i64.
-    let result = probe::add(vm.node(), 7, 35).expect("import add/2");
+    let result = probe::add(vm.node(), 7, 35, Duration::from_secs(1)).expect("import add/2");
     assert_eq!(result, 42);
+
+    drop(vm);
+}
+
+#[test]
+fn generated_blocking_import_honors_its_timeout() {
+    let vm = boot();
+
+    let outcome = probe::slow(vm.node(), Duration::from_millis(25));
+    assert!(
+        matches!(outcome, Err(ImportError::Timeout)),
+        "a stuck blocking import must time out, got {outcome:?}"
+    );
 
     drop(vm);
 }
@@ -142,7 +155,7 @@ fn a_missing_export_surfaces_as_import_error_undef() {
 
     // node_import_probe:gone/1 is not exported: the runner raises undef, which
     // surfaces as Undef -- the BEAM-shaped stale-target contract.
-    match probe::gone(vm.node(), 1) {
+    match probe::gone(vm.node(), 1, Duration::from_secs(1)) {
         Err(ImportError::Undef {
             function, arity, ..
         }) => {
@@ -161,7 +174,7 @@ fn a_crash_reason_containing_undefined_is_not_misclassified_as_undef() {
 
     // boom/0 raises {badmatch, undefined}. The target exists and ran, so this
     // is the callee's own exception, never a stale-target Undef.
-    match probe::boom(vm.node()) {
+    match probe::boom(vm.node(), Duration::from_secs(1)) {
         Err(ImportError::Raised(exception)) => {
             let reason = format!("{:?}", exception.reason);
             assert!(
@@ -182,7 +195,7 @@ fn an_undef_deeper_in_the_callee_is_the_callees_crash_not_a_stale_target() {
     // deep_undef/0 EXISTS and runs, then calls a missing module: the undef
     // names no_such_module_anywhere, not the import's own target, so the
     // structural classifier must report the callee's crash.
-    match probe::deep_undef(vm.node()) {
+    match probe::deep_undef(vm.node(), Duration::from_secs(1)) {
         Err(ImportError::Raised(exception)) => {
             let stacktrace = format!("{:?}", exception.stacktrace);
             assert!(

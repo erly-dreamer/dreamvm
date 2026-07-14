@@ -22,8 +22,18 @@ fn typed_stub_can_keep_state_between_real_calls() {
     })
     .expect("start counter stub");
 
-    assert_eq!(counter.call_blocking(Add { amount: 20 }).unwrap(), 20);
-    assert_eq!(counter.call_blocking(Add { amount: 22 }).unwrap(), 42);
+    assert_eq!(
+        counter
+            .call_blocking(Add { amount: 20 }, std::time::Duration::from_secs(2))
+            .unwrap(),
+        20
+    );
+    assert_eq!(
+        counter
+            .call_blocking(Add { amount: 22 }, std::time::Duration::from_secs(2))
+            .unwrap(),
+        42
+    );
 }
 
 #[test]

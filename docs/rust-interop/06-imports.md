@@ -137,7 +137,8 @@ let reply = node
 
 `eval_terms` consumes its `OwnedTerm` arguments and returns the result as an
 `OwnedTerm`. It has the same timeout, exception, and cancellation behavior as
-`eval`. Its blocking counterpart is `eval_blocking_terms`.
+`eval`. Its blocking counterpart is `eval_blocking_terms`, which also requires
+an explicit timeout.
 
 An async process home can capture its `Node` and await `Node::eval`. A thread
 home can use `eval_blocking`. A fiber calls the same kind of isolated MFA
@@ -206,11 +207,17 @@ MFA is dynamic or its argument shapes are not worth declaring as an import.
 The wrapper without the `_async` suffix uses the blocking isolated runner:
 
 ```rust
-let quote = pricing::quote(&node, sku, quantity)?;
+let quote = pricing::quote(
+    &node,
+    sku,
+    quantity,
+    std::time::Duration::from_secs(2),
+)?;
 ```
 
-Call it only from an ordinary OS thread. It has no timeout and must not run on a
-Tokio worker or DREAM scheduler thread.
+Call it only from an ordinary OS thread. Its timeout bounds VM execution and
+the reply wait; on timeout DREAM unregisters the reply alias and kills the
+isolated helper. It must not run on a Tokio worker or DREAM scheduler thread.
 
 ### Inline apply is an in-scheduler integration tool
 
@@ -253,7 +260,12 @@ current scheduler turn or fail with `InlineSuspended`.
 Match `ImportError` rather than parsing its display text:
 
 ```rust
-match pricing::quote(&node, sku, quantity) {
+match pricing::quote(
+    &node,
+    sku,
+    quantity,
+    std::time::Duration::from_secs(2),
+) {
     Ok(quote) => use_quote(quote),
     Err(ImportError::Undef {
         module,
@@ -283,9 +295,9 @@ The variants are:
 - `Closed`: the VM stopped before replying; and
 - `InvalidReply`: the runtime returned an invalid transport envelope.
 
-`Timeout` is returned by generated `_async` and `_fiber` wrappers when their
-supplied deadline elapses. Blocking and inline wrappers have no timeout
-parameter.
+`Timeout` is returned by blocking, `_async`, and `_fiber` wrappers when their
+supplied deadline elapses. Inline wrappers have no timeout because they must
+finish in the current scheduler turn or return `InlineSuspended`.
 
 An `undef` raised deeper inside an existing import is `Raised`, not `Undef`.
 DREAM checks that the first stack frame names the declared target before using

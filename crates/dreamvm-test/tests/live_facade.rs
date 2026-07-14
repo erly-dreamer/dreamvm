@@ -80,7 +80,7 @@ fn loaded_modules_survive_the_transition_to_a_live_vm() {
     let vm = LiveVm::start(configured);
     let result: i64 = vm
         .node()
-        .eval_blocking("factorial", "fact", &[5_i64])
+        .eval_blocking("factorial", "fact", &[5_i64], Duration::from_secs(1))
         .expect("loaded module remains available to the live runtime");
 
     assert_eq!(result, 120);

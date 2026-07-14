@@ -321,10 +321,13 @@ before its reply was dropped. Sends complete once the scheduler accepts the
 message; they do not wait for the receiver to consume it.
 
 The blocking call, eval, source-compilation, lifecycle, and spawn variants park
-the calling OS thread and must not run on a Tokio worker. Async start, stop, and
-spawn operations await the scheduler directly. A spawn request retains cleanup
-ownership until initialization succeeds and the caller claims the child, so
-cancelling the future cannot leave an unowned process behind.
+the calling OS thread and must not run on a Tokio worker. Blocking calls, evals,
+and source compilation require an explicit deadline. Calls unregister their
+reply alias on timeout; eval and compilation also kill the active transient
+runner. Async start, stop, and spawn operations await the scheduler directly. A
+spawn request retains cleanup ownership until initialization succeeds and the
+caller claims the child, so cancelling the future cannot leave an unowned
+process behind.
 
 `SchedulerRuntime::quiesce` fences work already accepted on the same HostOp
 lane and drives finite runnable work until the scheduler reports drained.
@@ -350,11 +353,10 @@ runtime remains the embedder's responsibility.
 - Coexisting VMs share one OS process, allocator, native code, tracing
   subscriber, CPU topology, and other process-wide facilities. This is not a
   hostile-tenant or crash-isolation boundary.
-- Blocking eval and call have no caller timeout. Blocking multi-call uses one
-  shared deadline and currently polls outstanding receivers every millisecond,
-  making large fan-outs O(n) per poll. Off-VM `Node` calls to global and `via`
-  destinations require its async BEAM resolver; fibers run the same callbacks
-  through the scheduler.
+- Blocking multi-call uses one shared deadline and currently polls outstanding
+  receivers every millisecond, making large fan-outs O(n) per poll. Off-VM
+  `Node` calls to global and `via` destinations require its async BEAM resolver;
+  fibers run the same callbacks through the scheduler.
 - `compile_and_load` and `compile_and_load_blocking` have no filesystem or epp
   context. They do not resolve includes or preserve source-file chunks like
   `erlc`.

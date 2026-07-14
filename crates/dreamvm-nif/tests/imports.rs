@@ -6,7 +6,8 @@
 //! test). What this pins:
 //!
 //! - the generated typed wrapper encodes args, invokes, and decodes the reply
-//!   into the declared Rust type (`arith::add(&host, 2, 3) -> Ok(5)`);
+//!   into the declared Rust type
+//!   (`arith::add(&host, 2, 3, timeout) -> Ok(5)`);
 //! - `#[import]` registrations reach the `inventory` set boot/reload validation
 //!   walks (both `add/2` and `double/1` are collected);
 //! - `validate_registered_imports` over the REAL inventory flags a missing
@@ -40,6 +41,7 @@ impl BlockingImportHost for MockHost {
         &self,
         reg: &BeamImportRegistration,
         args: &[Term],
+        _timeout: std::time::Duration,
     ) -> Result<Term, ImportError> {
         match (reg.module, reg.function) {
             ("arith", "add") => {
@@ -65,11 +67,11 @@ impl AsyncImportHost for MockHost {
         &self,
         reg: &'static BeamImportRegistration,
         args: Vec<OwnedTerm>,
-        _timeout: std::time::Duration,
+        timeout: std::time::Duration,
     ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_ {
         let args: Vec<Term> = args.into_iter().map(OwnedTerm::into_raw).collect();
         std::future::ready(
-            self.invoke_import(reg, &args)
+            self.invoke_import(reg, &args, timeout)
                 .map(|term| OwnedTerm::from_raw(&term)),
         )
     }
@@ -80,10 +82,10 @@ impl FiberImportHost for MockHost {
         &mut self,
         reg: &BeamImportRegistration,
         args: Vec<OwnedTerm>,
-        _timeout: std::time::Duration,
+        timeout: std::time::Duration,
     ) -> Result<OwnedTerm, ImportError> {
         let args: Vec<Term> = args.into_iter().map(OwnedTerm::into_raw).collect();
-        self.invoke_import(reg, &args)
+        self.invoke_import(reg, &args, timeout)
             .map(|term| OwnedTerm::from_raw(&term))
     }
 }
@@ -110,6 +112,7 @@ impl BlockingImportHost for UndefHost {
         &self,
         reg: &BeamImportRegistration,
         _args: &[Term],
+        _timeout: std::time::Duration,
     ) -> Result<Term, ImportError> {
         Err(ImportError::Undef {
             module: reg.module.to_string(),
@@ -123,7 +126,10 @@ impl BlockingImportHost for UndefHost {
 fn typed_import_round_trips_through_the_host() {
     let host = MockHost;
     // The generated wrapper encodes 2 and 3, invokes, and decodes the i64 reply.
-    assert_eq!(arith::add(&host, 2, 3).unwrap(), 5);
+    assert_eq!(
+        arith::add(&host, 2, 3, std::time::Duration::from_secs(1)).unwrap(),
+        5
+    );
     assert_eq!(arith::double(&InlineHost, 21).unwrap(), 42);
 }
 
@@ -151,7 +157,7 @@ fn eval_import_generates_a_fiber_wrapper_with_a_timeout() {
 #[test]
 fn a_missing_target_surfaces_as_undef() {
     let host = UndefHost;
-    match arith::add(&host, 1, 1) {
+    match arith::add(&host, 1, 1, std::time::Duration::from_secs(1)) {
         Err(ImportError::Undef {
             function, arity, ..
         }) => {

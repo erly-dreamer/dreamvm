@@ -304,7 +304,7 @@ fn one_for_all_settles_reverse_shutdown_before_forward_restart() {
 
     assert_started(&events_rx, &[("ofa_a", 1), ("ofa_b", 1), ("ofa_c", 1)]);
     assert!(
-        node.call_blocking(atom("ofa_b"), Crash)
+        node.call_blocking(atom("ofa_b"), Crash, Duration::from_secs(2))
             .expect("crash middle child")
     );
 
@@ -368,8 +368,12 @@ fn one_for_all_restarts_non_temporary_siblings_only() {
         ],
     );
     assert!(
-        node.call_blocking(atom("restart_kind_permanent"), Crash)
-            .expect("crash permanent child")
+        node.call_blocking(
+            atom("restart_kind_permanent"),
+            Crash,
+            Duration::from_secs(2),
+        )
+        .expect("crash permanent child")
     );
     assert_eq!(
         next(&events_rx),
@@ -440,7 +444,7 @@ fn rest_for_one_leaves_earlier_children_running() {
 
     assert_started(&events_rx, &[("rfo_a", 1), ("rfo_b", 1), ("rfo_c", 1)]);
     assert!(
-        node.call_blocking(atom("rfo_b"), Crash)
+        node.call_blocking(atom("rfo_b"), Crash, Duration::from_secs(2))
             .expect("crash pivot child")
     );
 
@@ -498,7 +502,7 @@ fn rest_for_one_replays_a_sibling_failure_buffered_during_shutdown() {
         &[("buffered_a", 1), ("buffered_b", 1), ("buffered_c", 1)],
     );
     assert!(
-        node.call_blocking(atom("buffered_b"), Crash)
+        node.call_blocking(atom("buffered_b"), Crash, Duration::from_secs(2))
             .expect("crash pivot")
     );
     assert_eq!(next(&events_rx), Event::ShutdownBegan("buffered_c", 1));
@@ -506,7 +510,7 @@ fn rest_for_one_replays_a_sibling_failure_buffered_during_shutdown() {
     // This DOWN arrives while the supervisor is selectively waiting for C.
     // OTP handles it after the current group restart has settled.
     assert!(
-        node.call_blocking(atom("buffered_a"), Crash)
+        node.call_blocking(atom("buffered_a"), Crash, Duration::from_secs(2))
             .expect("crash earlier sibling")
     );
     assert_eq!(next(&events_rx), Event::ShutdownFinished("buffered_c", 1));
@@ -568,7 +572,7 @@ fn timed_shutdown_escalates_before_one_for_all_restarts() {
     );
     let crashed_at = Instant::now();
     assert!(
-        node.call_blocking(atom("timeout_b"), Crash)
+        node.call_blocking(atom("timeout_b"), Crash, Duration::from_secs(2))
             .expect("crash middle child")
     );
     assert_eq!(next(&events_rx), Event::ShutdownIgnored("timeout_c", 1));
@@ -621,7 +625,7 @@ fn group_restart_counts_once_against_intensity_and_then_stops() {
 
     assert_started(&events_rx, &[("intensity_a", 1), ("intensity_b", 1)]);
     assert!(
-        node.call_blocking(atom("intensity_a"), Crash)
+        node.call_blocking(atom("intensity_a"), Crash, Duration::from_secs(2))
             .expect("first crash")
     );
     assert_eq!(next(&events_rx), Event::ShutdownBegan("intensity_b", 1));
@@ -629,7 +633,7 @@ fn group_restart_counts_once_against_intensity_and_then_stops() {
     assert_started(&events_rx, &[("intensity_a", 2), ("intensity_b", 2)]);
 
     assert!(
-        node.call_blocking(atom("intensity_a"), Crash)
+        node.call_blocking(atom("intensity_a"), Crash, Duration::from_secs(2))
             .expect("second crash")
     );
     wait_until_dead(&supervisor);
@@ -678,7 +682,7 @@ fn one_for_all_restarts_a_nested_process_home_tree() {
 
     assert_started(&events_rx, &[("nested_trigger", 1), ("nested_worker", 1)]);
     assert!(
-        node.call_blocking(atom("nested_trigger"), Crash)
+        node.call_blocking(atom("nested_trigger"), Crash, Duration::from_secs(2))
             .expect("crash trigger")
     );
     assert_eq!(next(&events_rx), Event::ShutdownBegan("nested_worker", 1));
@@ -733,7 +737,7 @@ fn brutal_kill_of_a_nested_supervisor_releases_its_subtree_before_restart() {
         &[("nested_brutal_trigger", 1), ("nested_brutal_worker", 1)],
     );
     assert!(
-        node.call_blocking(atom("nested_brutal_trigger"), Crash)
+        node.call_blocking(atom("nested_brutal_trigger"), Crash, Duration::from_secs(2),)
             .expect("crash trigger")
     );
     assert_started(
@@ -787,8 +791,12 @@ fn timed_shutdown_of_a_nested_supervisor_escalates_the_whole_subtree() {
     );
     let crashed_at = Instant::now();
     assert!(
-        node.call_blocking(atom("nested_timeout_trigger"), Crash)
-            .expect("crash trigger")
+        node.call_blocking(
+            atom("nested_timeout_trigger"),
+            Crash,
+            Duration::from_secs(2),
+        )
+        .expect("crash trigger")
     );
     assert_eq!(
         next(&events_rx),

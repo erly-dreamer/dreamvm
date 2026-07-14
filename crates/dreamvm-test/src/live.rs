@@ -313,14 +313,23 @@ impl LiveVm {
     /// Evaluate an Erlang expression sequence inside the running VM.
     ///
     /// ```no_run
+    /// # use std::time::Duration;
     /// # use dreamvm_test::LiveVm;
     /// # let vm = LiveVm::with_otp().unwrap();
     /// // ... a native Rust gen_server is registered as `adder` ...
-    /// let sum = vm.eval_erl("gen_server:call(adder, {add, 2, 40}).").unwrap();
+    /// let sum = vm
+    ///     .eval_erl(
+    ///         "gen_server:call(adder, {add, 2, 40}).",
+    ///         Duration::from_secs(1),
+    ///     )
+    ///     .unwrap();
     /// ```
     ///
     /// Requires an OTP code path ([`LiveVm::with_otp`] or
     /// [`LiveVm::with_otp_root`]).
+    ///
+    /// `timeout` covers parsing and every VM call needed to evaluate the
+    /// expression.
     ///
     /// This is intended for short test expressions, not benchmarks. See
     /// [`Vm::eval_erl`](crate::Vm::eval_erl).
@@ -330,8 +339,8 @@ impl LiveVm {
     /// [`TestVmError::ErlSyntax`](crate::TestVmError::ErlSyntax) /
     /// [`TestVmError::ErlEval`](crate::TestVmError::ErlEval), or
     /// [`TestVmError::Eval`](crate::TestVmError::Eval) if the expression raised.
-    pub fn eval_erl(&self, src: &str) -> Result<Term, crate::TestVmError> {
-        crate::source::eval_erl(&mut LiveCall(self), src, &[])
+    pub fn eval_erl(&self, src: &str, timeout: Duration) -> Result<Term, crate::TestVmError> {
+        crate::source::eval_erl(&mut LiveCall::new(self, timeout), src, &[])
     }
 
     /// [`LiveVm::eval_erl`] with Rust-supplied variables pre-bound (hand the
@@ -344,28 +353,37 @@ impl LiveVm {
         &self,
         src: &str,
         bindings: &[(&str, Term)],
+        timeout: Duration,
     ) -> Result<Term, crate::TestVmError> {
-        crate::source::eval_erl(&mut LiveCall(self), src, bindings)
+        crate::source::eval_erl(&mut LiveCall::new(self, timeout), src, bindings)
     }
 
     /// Evaluate an Elixir expression inside the running VM.
     ///
     /// ```no_run
+    /// # use std::time::Duration;
     /// # use dreamvm_test::LiveVm;
     /// # let vm = LiveVm::with_elixir().unwrap();
-    /// let sum = vm.eval_ex("GenServer.call(:adder, {:add, 2, 40})").unwrap();
+    /// let sum = vm
+    ///     .eval_ex(
+    ///         "GenServer.call(:adder, {:add, 2, 40})",
+    ///         Duration::from_secs(1),
+    ///     )
+    ///     .unwrap();
     /// ```
     ///
     /// Requires [`LiveVm::with_elixir`]. Expressions only -- see
     /// [`Vm::eval_ex`](crate::Vm::eval_ex) for why `defmodule` needs a boot
     /// profile DREAM's test facade does not yet have.
+    /// `timeout` covers parsing and every VM call needed to evaluate the
+    /// expression.
     ///
     /// # Errors
     ///
     /// [`TestVmError::ErlEval`](crate::TestVmError::ErlEval) /
     /// [`TestVmError::Eval`](crate::TestVmError::Eval).
-    pub fn eval_ex(&self, src: &str) -> Result<Term, crate::TestVmError> {
-        crate::source::eval_ex(&mut LiveCall(self), src, &[])
+    pub fn eval_ex(&self, src: &str, timeout: Duration) -> Result<Term, crate::TestVmError> {
+        crate::source::eval_ex(&mut LiveCall::new(self, timeout), src, &[])
     }
 
     /// [`LiveVm::eval_ex`] with Rust-supplied variables pre-bound.
@@ -377,8 +395,9 @@ impl LiveVm {
         &self,
         src: &str,
         bindings: &[(&str, Term)],
+        timeout: Duration,
     ) -> Result<Term, crate::TestVmError> {
-        crate::source::eval_ex(&mut LiveCall(self), src, bindings)
+        crate::source::eval_ex(&mut LiveCall::new(self, timeout), src, bindings)
     }
 
     /// Compile an Erlang module and load it into the running VM.
@@ -386,14 +405,19 @@ impl LiveVm {
     /// The compiler modules run inside DREAM. The resulting module is loaded
     /// with `erlang:load_module/2` and is immediately available to live
     /// processes and [`LiveVm::eval_erl`].
+    /// `timeout` is shared by the complete compile-and-load operation.
     ///
     /// # Errors
     ///
     /// [`TestVmError::ErlSyntax`](crate::TestVmError::ErlSyntax) /
     /// [`TestVmError::ErlCompile`](crate::TestVmError::ErlCompile), or
     /// [`TestVmError::Eval`](crate::TestVmError::Eval) if the load was rejected.
-    pub fn load_erl(&self, src: &str) -> Result<crate::Compiled, crate::TestVmError> {
-        let mut call = LiveCall(self);
+    pub fn load_erl(
+        &self,
+        src: &str,
+        timeout: Duration,
+    ) -> Result<crate::Compiled, crate::TestVmError> {
+        let mut call = LiveCall::new(self, timeout);
         let compiled = crate::source::compile_erl(&mut call, src)?;
         crate::source::load_module(&mut call, &compiled)?;
         Ok(compiled)
@@ -408,7 +432,21 @@ fn request_termination(host_op_tx: &HostOpSender, pid: Pid) -> Result<(), crate:
 
 /// `TermCall` over a live VM. Each apply runs in a transient process through
 /// `Node::eval_blocking_terms`. Entry modules autoload from the code path.
-struct LiveCall<'a>(&'a LiveVm);
+struct LiveCall<'a> {
+    vm: &'a LiveVm,
+    started: std::time::Instant,
+    timeout: Duration,
+}
+
+impl<'a> LiveCall<'a> {
+    fn new(vm: &'a LiveVm, timeout: Duration) -> Self {
+        Self {
+            vm,
+            started: std::time::Instant::now(),
+            timeout,
+        }
+    }
+}
 
 impl crate::source::TermCall for LiveCall<'_> {
     fn call_terms(
@@ -418,9 +456,10 @@ impl crate::source::TermCall for LiveCall<'_> {
         args: Vec<Term>,
     ) -> Result<Term, crate::TestVmError> {
         let args = args.iter().map(OwnedTerm::from_raw).collect();
-        self.0
+        let remaining = self.timeout.saturating_sub(self.started.elapsed());
+        self.vm
             .node()
-            .eval_blocking_terms(module, function, args)
+            .eval_blocking_terms(module, function, args, remaining)
             .map(OwnedTerm::into_raw)
             .map_err(crate::TestVmError::Eval)
     }

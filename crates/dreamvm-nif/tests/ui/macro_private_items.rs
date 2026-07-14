@@ -22,6 +22,7 @@ impl BlockingImportHost for Host {
         &self,
         _registration: &BeamImportRegistration,
         _args: &[Term],
+        _timeout: std::time::Duration,
     ) -> Result<Term, ImportError> {
         unreachable!()
     }
@@ -34,6 +35,6 @@ impl AppEnvHost for Host {
 }
 
 fn main() {
-    let _ = beam_api::hidden(&Host);
+    let _ = beam_api::hidden(&Host, std::time::Duration::from_secs(1));
     let _ = config::hidden(&Host);
 }

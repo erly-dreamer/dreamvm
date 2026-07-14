@@ -30,6 +30,7 @@ impl BlockingImportHost for Host {
         &self,
         _registration: &BeamImportRegistration,
         args: &[Term],
+        _timeout: std::time::Duration,
     ) -> Result<Term, ImportError> {
         let value = TermRef::new(&args[0]).decode::<i64>().expect("integer arg");
         Ok(encode_to_term(&(value + 1)))
@@ -44,7 +45,10 @@ impl AppEnvHost for Host {
 
 #[test]
 fn documented_public_items_remain_public_and_callable() -> Result<(), AppEnvError> {
-    assert_eq!(beam_api::increment(&Host, 41).expect("import succeeds"), 42);
+    assert_eq!(
+        beam_api::increment(&Host, 41, std::time::Duration::from_secs(1)).expect("import succeeds"),
+        42
+    );
     assert_eq!(config::workers(&Host)?, 4);
     Ok(())
 }

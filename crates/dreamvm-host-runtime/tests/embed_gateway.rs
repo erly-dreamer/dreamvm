@@ -105,14 +105,22 @@ fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
     // Serve the typed call end-to-end and decode the reply.
     let reply: i64 = dream
         .node()
-        .call_blocking(atom("sum"), SumReq { a: 20, b: 22 })
+        .call_blocking(
+            atom("sum"),
+            SumReq { a: 20, b: 22 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("call sum");
     assert_eq!(reply, 42, "the embedded gen_server answered 20 + 22");
 
     // A second call on the same running VM (a fresh reply alias each time).
     let again: i64 = dream
         .node()
-        .call_blocking(atom("sum"), SumReq { a: 1, b: 2 })
+        .call_blocking(
+            atom("sum"),
+            SumReq { a: 1, b: 2 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("call sum again");
     assert_eq!(again, 3);
 
@@ -164,14 +172,14 @@ fn embedded_dream_on_a_lent_runtime_serves_a_call() {
             assert_eq!(sum_a.pid(), sum_b.pid());
             assert_eq!(
                 sum_a
-                    .call_blocking(SumReq { a: 40, b: 2 })
+                    .call_blocking(SumReq { a: 40, b: 2 }, std::time::Duration::from_secs(2))
                     .expect("call sum A"),
                 42
             );
 
             assert_eq!(dream_a.stop_blocking(), ShutdownOutcome::Drained);
             let reply = sum_b
-                .call_blocking(SumReq { a: 20, b: 22 })
+                .call_blocking(SumReq { a: 20, b: 22 }, std::time::Duration::from_secs(2))
                 .expect("sum B remains live after A stops");
             assert_eq!(dream_b.stop_blocking(), ShutdownOutcome::Drained);
             reply

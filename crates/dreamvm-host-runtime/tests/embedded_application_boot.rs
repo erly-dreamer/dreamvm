@@ -3,6 +3,7 @@
 #![cfg(feature = "beam")]
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use dreamvm_host_runtime::{
     ApplicationBundle, BootError, Dream, DreamConfig, RuntimeBundle, ShutdownOutcome,
@@ -116,7 +117,12 @@ fn compile_probe(dream: &Dream, module: &str, value: i64) {
     let source = format!("defmodule {module} do\n  def answer, do: {value}\nend");
     let _: OwnedTerm = dream
         .node()
-        .eval_blocking("Elixir.Code", "compile_string", &[source])
+        .eval_blocking(
+            "Elixir.Code",
+            "compile_string",
+            &[source],
+            Duration::from_secs(10),
+        )
         .expect("Code.compile_string/1 runs with the Elixir application started");
 }
 
@@ -137,7 +143,12 @@ fn embedded_elixir_code_can_compile_a_module() {
     compile_probe(&dream, "EmbeddedProfileProbe", 42);
     let answer: i64 = dream
         .node()
-        .eval_blocking("Elixir.EmbeddedProfileProbe", "answer", &[] as &[i64])
+        .eval_blocking(
+            "Elixir.EmbeddedProfileProbe",
+            "answer",
+            &[] as &[i64],
+            Duration::from_secs(2),
+        )
         .expect("the compiled Elixir module is loaded");
     assert_eq!(answer, 42);
 
@@ -168,11 +179,21 @@ fn elixir_profile_boot_is_isolated_per_vm() {
     compile_probe(&beta, "EmbeddedProfileIsolation", 22);
     let alpha_answer: i64 = alpha
         .node()
-        .eval_blocking("Elixir.EmbeddedProfileIsolation", "answer", &[] as &[i64])
+        .eval_blocking(
+            "Elixir.EmbeddedProfileIsolation",
+            "answer",
+            &[] as &[i64],
+            Duration::from_secs(2),
+        )
         .unwrap();
     let beta_answer: i64 = beta
         .node()
-        .eval_blocking("Elixir.EmbeddedProfileIsolation", "answer", &[] as &[i64])
+        .eval_blocking(
+            "Elixir.EmbeddedProfileIsolation",
+            "answer",
+            &[] as &[i64],
+            Duration::from_secs(2),
+        )
         .unwrap();
     assert_eq!(alpha_answer, 11);
     assert_eq!(beta_answer, 22);

@@ -86,7 +86,10 @@ Spawn the service from a `Node` and call through the VM-scoped handle:
 
 ```rust
 let counter = node.spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
-let count = counter.call_blocking(Increment { by: 1 })?;
+let count = counter.call_blocking(
+    Increment { by: 1 },
+    std::time::Duration::from_secs(2),
+)?;
 ```
 
 The complete program in

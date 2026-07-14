@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile};
 use dreamvm_native::embed::{
@@ -52,15 +53,29 @@ fn run(bundle: RuntimeBundle) -> Result<(), Box<dyn std::error::Error>> {
     let first = start(bundle.clone(), policy.clone())?;
     let second = start(bundle, policy)?;
 
-    let first_module = first.node().compile_and_load_blocking(PROBE)?;
-    let second_module = second.node().compile_and_load_blocking(PROBE)?;
+    let first_module = first
+        .node()
+        .compile_and_load_blocking(PROBE, Duration::from_secs(10))?;
+    let second_module = second
+        .node()
+        .compile_and_load_blocking(PROBE, Duration::from_secs(10))?;
     assert_eq!(first_module, "child_tool_probe");
     assert_eq!(second_module, "child_tool_probe");
 
     let (first_mix, first_rebar): (CommandResult, CommandResult) =
-        first.node().eval_blocking("child_tool_probe", "run", &[] as &[u8])?;
+        first.node().eval_blocking(
+            "child_tool_probe",
+            "run",
+            &[] as &[u8],
+            Duration::from_secs(5),
+        )?;
     let (second_mix, second_rebar): (CommandResult, CommandResult) =
-        second.node().eval_blocking("child_tool_probe", "run", &[] as &[u8])?;
+        second.node().eval_blocking(
+            "child_tool_probe",
+            "run",
+            &[] as &[u8],
+            Duration::from_secs(5),
+        )?;
 
     for (mix, rebar) in [(&first_mix, &first_rebar), (&second_mix, &second_rebar)] {
         assert_eq!(mix.1, 0, "mix failed: {}", mix.2);

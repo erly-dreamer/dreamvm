@@ -76,7 +76,11 @@ fn thread_tier_serves_a_call_through_its_context_with_blocking_recv() {
 
     let pid = node.spawn_process_blocking(spec).expect("spawn multiplier");
     let reply: i64 = node
-        .call_blocking(pid, MulReq { a: 6, b: 7 })
+        .call_blocking(
+            pid,
+            MulReq { a: 6, b: 7 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("call multiplier");
     assert_eq!(reply, 42);
 
@@ -342,7 +346,11 @@ fn thread_tier_recv_timeout_idiom_does_real_blocking_work() {
 
     let pid = node.spawn_process_blocking(spec).expect("spawn ticker");
     let reply: i64 = node
-        .call_blocking(pid, MulReq { a: 7, b: 3 })
+        .call_blocking(
+            pid,
+            MulReq { a: 7, b: 3 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("call ticker");
     assert_eq!(reply, 21);
 

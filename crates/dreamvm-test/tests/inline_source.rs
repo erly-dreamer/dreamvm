@@ -12,6 +12,8 @@
 //! - the requirement that the `:elixir` application be started before
 //!   evaluating `defmodule`.
 
+use std::time::Duration;
+
 use dreamvm_test::{
     Decode, Encode, EvalError, LiveVm, Request, Term, TestVmError, Vm, stub_server,
 };
@@ -238,8 +240,12 @@ fn inline_erlang_calls_a_native_rust_gen_server_on_a_live_vm() {
     // driven by the scheduler) registered under a name. Inline Erlang sends to
     // it by name, and the Rust side observes the delivery.
     let sink = vm.sink();
-    vm.eval_erl_with("Name ! {hello, 42}.", &[("Name", Term::atom(sink.clone()))])
-        .expect("inline send to the native process");
+    vm.eval_erl_with(
+        "Name ! {hello, 42}.",
+        &[("Name", Term::atom(sink.clone()))],
+        Duration::from_secs(2),
+    )
+    .expect("inline send to the native process");
 
     vm.drain();
     let (tag, n): (erly_symbols::Atom, i64) = vm.assert_received();
@@ -250,6 +256,7 @@ fn inline_erlang_calls_a_native_rust_gen_server_on_a_live_vm() {
         .eval_erl_with(
             "erlang:whereis(Name).",
             &[("Name", Term::atom(sink.clone()))],
+            Duration::from_secs(2),
         )
         .expect("whereis");
     assert!(
@@ -285,12 +292,15 @@ fn inline_erlang_gen_server_calls_a_native_rust_server() {
         .expect("start typed adder stub");
 
     let registered = vm
-        .eval_erl("erlang:whereis(adder).")
+        .eval_erl("erlang:whereis(adder).", Duration::from_secs(2))
         .expect("the native server is registered in the live VM");
     assert!(registered.is_pid(), "registered adder pid: {registered:?}");
 
     let sum = vm
-        .eval_erl("gen_server:call(adder, {add, 2, 40}).")
+        .eval_erl(
+            "gen_server:call(adder, {add, 2, 40}).",
+            Duration::from_secs(2),
+        )
         .expect("inline gen_server:call into the Rust server");
     assert_eq!(sum, Term::int(42));
 }
@@ -308,11 +318,13 @@ fn live_vm_loads_an_inline_compiled_module() {
         Err(e) => panic!("{e}"),
     };
 
-    let compiled = vm.load_erl(ADDER).expect("compile + load_binary");
+    let compiled = vm
+        .load_erl(ADDER, Duration::from_secs(10))
+        .expect("compile + load_binary");
     assert_eq!(compiled.module, "adder");
 
     let v = vm
-        .eval_erl("adder:twice(21).")
+        .eval_erl("adder:twice(21).", Duration::from_secs(2))
         .expect("call it from the VM");
     assert_eq!(v, Term::int(42));
 }
@@ -352,6 +364,7 @@ fn erlang_load_module_returns_the_module_tuple() {
                 ("M", Term::atom("adder".parse().unwrap())),
                 ("B", Term::binary(compiled.bytes.clone())),
             ],
+            Duration::from_secs(2),
         )
         .expect("erlang:load_module/2 must not raise");
 
@@ -364,7 +377,11 @@ fn erlang_load_module_returns_the_module_tuple() {
     assert_eq!(elems[1], Term::atom("adder".parse().unwrap()));
 
     // And the module is genuinely callable afterwards.
-    assert_eq!(vm.eval_erl("adder:add(1, 2).").expect("call"), Term::int(3));
+    assert_eq!(
+        vm.eval_erl("adder:add(1, 2).", Duration::from_secs(2))
+            .expect("call"),
+        Term::int(3)
+    );
 }
 
 /// A VM with no OTP code path gives a clear, actionable error rather than a
@@ -466,7 +483,10 @@ fn inline_elixir_gen_server_calls_a_native_rust_server() {
         .expect("start typed adder stub");
 
     let sum = vm
-        .eval_ex("GenServer.call(:adder, {:add, 2, 40})")
+        .eval_ex(
+            "GenServer.call(:adder, {:add, 2, 40})",
+            Duration::from_secs(2),
+        )
         .expect("inline Elixir GenServer.call into the Rust server");
     assert_eq!(sum, Term::int(42));
 }
@@ -488,7 +508,10 @@ fn elixir_module_definition_needs_an_application_controller() {
     };
 
     let err = vm
-        .eval_ex("defmodule Probe do\n  def go, do: :ok\nend")
+        .eval_ex(
+            "defmodule Probe do\n  def go, do: :ok\nend",
+            Duration::from_secs(2),
+        )
         .expect_err("defmodule needs the :elixir application started");
     let TestVmError::Eval(EvalError::Raised(exception)) = &err else {
         panic!("expected a raised BEAM exception, got: {err:?}");

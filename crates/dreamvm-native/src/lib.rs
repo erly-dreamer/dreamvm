@@ -38,7 +38,13 @@
 //!     let dream = Dream::start_blocking(DreamConfig::new())?;
 //!     let name = Atom::from_utf8(b"calculator")?;
 //!     let calculator = dream.node().spawn_typed_gen_server_blocking(name, Calculator)?;
-//!     assert_eq!(calculator.call_blocking(Add { left: 20, right: 22 })?, 42);
+//!     assert_eq!(
+//!         calculator.call_blocking(
+//!             Add { left: 20, right: 22 },
+//!             std::time::Duration::from_secs(2),
+//!         )?,
+//!         42,
+//!     );
 //!     assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 //!     Ok(())
 //! }

@@ -12,6 +12,7 @@
 use dreamvm::Vm;
 use dreamvm_host_runtime::SchedulerRuntime;
 use dreamvm_test_fixtures::fixture_bytes;
+use std::time::Duration;
 
 #[test]
 fn runtime_boot_evals_real_mfas_through_the_node_and_persists() {
@@ -24,7 +25,7 @@ fn runtime_boot_evals_real_mfas_through_the_node_and_persists() {
     // arith:add(20, 22) == 42, evaluated off-VM and decoded into an i64.
     let sum: i64 = runtime
         .node()
-        .eval_blocking("arith", "add", &[20_i64, 22])
+        .eval_blocking("arith", "add", &[20_i64, 22], Duration::from_secs(1))
         .expect("eval add/2");
     assert_eq!(sum, 42);
 
@@ -32,7 +33,7 @@ fn runtime_boot_evals_real_mfas_through_the_node_and_persists() {
     // first runner's exit.
     let diff: i64 = runtime
         .node()
-        .eval_blocking("arith", "sub", &[50_i64, 8])
+        .eval_blocking("arith", "sub", &[50_i64, 8], Duration::from_secs(1))
         .expect("eval sub/2");
     assert_eq!(diff, 42);
 

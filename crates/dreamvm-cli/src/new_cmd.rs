@@ -176,7 +176,10 @@ fn test_rs(package_name: &str) -> String {
              let name = Atom::from_utf8(b\"calculator\").expect(\"calculator is a valid atom\");\n\
              let calculator = vm.node().spawn_typed_gen_server_blocking(name, Calculator)?;\n\
          \n\
-             let reply = calculator.call_blocking(CalculatorCall::Add(20, 22))?;\n\
+             let reply = calculator.call_blocking(\n\
+                 CalculatorCall::Add(20, 22),\n\
+                 std::time::Duration::from_secs(2),\n\
+             )?;\n\
              assert_eq!(reply, CalculatorReply::Sum(42));\n\
              Ok(())\n\
          }}\n"

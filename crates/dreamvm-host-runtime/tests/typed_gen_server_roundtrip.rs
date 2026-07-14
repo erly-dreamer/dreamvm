@@ -656,7 +656,11 @@ fn native_node_call_speaks_the_same_protocol() {
     // gets back the typed `(i64, i64)` reply.
     let (sum, foreign): (i64, i64) = vm
         .node()
-        .call_blocking(atom("calc"), Add { a: 20, b: 22 })
+        .call_blocking(
+            atom("calc"),
+            Add { a: 20, b: 22 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("native call over the typed service");
     assert_eq!(
         sum, 42,
@@ -667,13 +671,21 @@ fn native_node_call_speaks_the_same_protocol() {
     // A second call on the same running VM.
     let (again, _): (i64, i64) = vm
         .node()
-        .call_blocking(atom("calc"), Add { a: 100, b: 1 })
+        .call_blocking(
+            atom("calc"),
+            Add { a: 100, b: 1 },
+            std::time::Duration::from_secs(2),
+        )
         .expect("second native call");
     assert_eq!(again, 101);
 
     let foreign_count: i64 = vm
         .node()
-        .call_blocking(atom("calc"), GetForeignCount)
+        .call_blocking(
+            atom("calc"),
+            GetForeignCount,
+            std::time::Duration::from_secs(2),
+        )
         .expect("a second request type with a distinct reply");
     assert_eq!(foreign_count, 0);
 
@@ -774,7 +786,12 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
     let process = vm.node().bind_pid(pid);
     let state: dreamvm_nif::OwnedTerm = vm
         .node()
-        .eval_blocking("native_get_state_probe", "get_state", &[process])
+        .eval_blocking(
+            "native_get_state_probe",
+            "get_state",
+            &[process],
+            Duration::from_secs(2),
+        )
         .expect("get_state succeeds");
     let raw = state.borrow().raw();
     let ReprView::Map(map) = raw.view() else {
@@ -805,7 +822,12 @@ fn dreamvm_native_get_state_softens_timeout_to_busy() {
 
     let result: Atom = vm
         .node()
-        .eval_blocking("native_get_state_probe", "busy", &[process])
+        .eval_blocking(
+            "native_get_state_probe",
+            "busy",
+            &[process],
+            Duration::from_secs(2),
+        )
         .expect("timeout is a value, not an exception");
     assert_eq!(result.as_str(), "$busy");
 }
@@ -825,7 +847,12 @@ fn dreamvm_native_get_state_returns_undefined_for_a_dead_process() {
 
     let result: Atom = vm
         .node()
-        .eval_blocking("native_get_state_probe", "get_state", &[process])
+        .eval_blocking(
+            "native_get_state_probe",
+            "get_state",
+            &[process],
+            Duration::from_secs(2),
+        )
         .expect("a dead process is a soft result");
     assert_eq!(result.as_str(), "undefined");
 }

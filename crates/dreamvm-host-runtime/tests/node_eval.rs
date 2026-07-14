@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{EvalError, Node, SchedulerRuntime, ThreadTierPool};
+use dreamvm_host_runtime::{CompileError, EvalError, Node, SchedulerRuntime, ThreadTierPool};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_nif::{ExceptionClass, OwnedTerm};
 use dreamvm_sched::Scheduler;
@@ -29,7 +29,7 @@ impl AtomLowerer for TableLowerer<'_> {
 
 /// Build a scheduler with the committed probe loaded and boot it persistently
 /// via `SchedulerRuntime`, the same off-VM embedding shape used by the facade.
-fn boot() -> SchedulerRuntime {
+fn scheduler() -> Scheduler {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let bytes = dreamvm_test_fixtures::fixture_bytes("node_eval_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
@@ -37,7 +37,11 @@ fn boot() -> SchedulerRuntime {
         lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(module));
 
-    SchedulerRuntime::spawn(sched)
+    sched
+}
+
+fn boot() -> SchedulerRuntime {
+    SchedulerRuntime::spawn(scheduler())
 }
 
 /// Build a public `Node` without starting the scheduler and fill its bounded
@@ -72,7 +76,14 @@ fn eval_blocking_runs_a_real_mfa_and_decodes_the_value() {
     // add(7, 35) == 42, evaluated off-VM and decoded into an i64.
     let result: i64 = vm
         .node()
-        .eval_blocking("node_eval_probe", "add", &[7_i64, 35])
+        .eval_blocking(
+            "node_eval_probe",
+            "add",
+            &[7_i64, 35],
+            // An oversized caller duration is a valid practically-unbounded
+            // deadline, not an `Instant` overflow panic.
+            Duration::MAX,
+        )
         .expect("eval add/2");
     assert_eq!(result, 42);
 
@@ -85,9 +96,12 @@ fn eval_blocking_preserves_exception_class_reason_and_stacktrace() {
 
     // boom() raises error:byebye. The public error retains all three BEAM
     // exception fields rather than rendering the exit reason to a string.
-    let outcome: Result<i64, EvalError> =
-        vm.node()
-            .eval_blocking("node_eval_probe", "boom", &[] as &[i64]);
+    let outcome: Result<i64, EvalError> = vm.node().eval_blocking(
+        "node_eval_probe",
+        "boom",
+        &[] as &[i64],
+        Duration::from_secs(1),
+    );
     match outcome {
         Err(EvalError::Raised(exception)) => {
             assert_eq!(exception.class, ExceptionClass::Error);
@@ -107,6 +121,85 @@ fn eval_blocking_preserves_exception_class_reason_and_stacktrace() {
     drop(vm);
 }
 
+#[test]
+fn eval_blocking_timeout_reclaims_the_alias_and_runner() {
+    let mut sched = scheduler();
+    let node = Node::new(
+        sched.eval_handle(),
+        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
+        sched.spawn_child_sender(),
+        ThreadTierPool::new(1),
+    );
+    let caller = std::thread::spawn(move || {
+        let outcome: Result<i64, EvalError> = node.eval_blocking(
+            "node_eval_probe",
+            "stuck",
+            &[] as &[i64],
+            Duration::from_millis(50),
+        );
+        outcome
+    });
+
+    let admission_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while sched.off_vm_eval_runner_count() == 0 && std::time::Instant::now() < admission_deadline {
+        let _ = sched.run_one();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        sched.off_vm_eval_runner_count(),
+        1,
+        "the eval must run on one transient BEAM process"
+    );
+    assert!(matches!(
+        caller.join().expect("caller thread"),
+        Err(EvalError::Timeout)
+    ));
+
+    let cleanup_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while (sched.off_vm_eval_pending_count() != 0 || sched.off_vm_eval_runner_count() != 0)
+        && std::time::Instant::now() < cleanup_deadline
+    {
+        let _ = sched.run_one();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        sched.off_vm_eval_pending_count(),
+        0,
+        "timeout must unregister the reply alias"
+    );
+    assert_eq!(
+        sched.off_vm_eval_runner_count(),
+        0,
+        "timeout must remove and kill the transient eval runner"
+    );
+}
+
+#[test]
+fn compile_blocking_applies_its_deadline_to_the_first_stage() {
+    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let node = Node::new(
+        sched.eval_handle(),
+        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
+        sched.spawn_child_sender(),
+        ThreadTierPool::new(1),
+    );
+
+    let outcome = node.compile_and_load_blocking(
+        "-module(deadline_probe).\n-export([value/0]).\nvalue() -> 42.\n",
+        Duration::ZERO,
+    );
+    assert!(
+        matches!(
+            outcome,
+            Err(CompileError::Eval {
+                stage: "erl_scan:string/1",
+                source: EvalError::Timeout,
+            })
+        ),
+        "the compiler deadline must cover its first stage, got {outcome:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn eval_async_runs_a_real_mfa_and_decodes_the_value() {
     let vm = boot();
@@ -117,7 +210,8 @@ async fn eval_async_runs_a_real_mfa_and_decodes_the_value() {
             "node_eval_probe",
             "add",
             &[40_i64, 2],
-            Duration::from_secs(5),
+            // Keep the async deadline path overflow-safe too.
+            Duration::MAX,
         )
         .await
         .expect("eval add/2");

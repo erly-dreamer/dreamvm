@@ -466,9 +466,34 @@ mod tests {
         .expect("start typed protocol stub");
 
         let reply = server
-            .call_blocking(Ping { sequence: 41 })
+            .call_blocking(Ping { sequence: 41 }, std::time::Duration::from_secs(2))
             .expect("call typed protocol stub");
         assert_eq!(reply.sequence, 42);
+    }
+
+    #[test]
+    fn blocking_call_deadline_cancels_an_unanswered_alias() {
+        let dream = Dream::start_blocking(DreamConfig::new()).expect("start external consumer VM");
+        let silent = dream
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(
+                Atom::known("silent_ping_server"),
+                |mut ctx| async move {
+                    while let Some(_delivery) = ctx.recv::<Ping>().await {}
+                    Ok(())
+                },
+            ))
+            .expect("start unanswered-call process");
+
+        let started = std::time::Instant::now();
+        let reply = silent.call_blocking(Ping { sequence: 41 }, Duration::from_millis(25));
+
+        assert!(matches!(reply, Err(CallError::Timeout)));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the blocking caller must not wait past its deadline"
+        );
+        assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
     }
 
     #[test]

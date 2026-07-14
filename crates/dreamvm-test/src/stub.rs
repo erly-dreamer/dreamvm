@@ -65,7 +65,10 @@ pub enum StubServerError {
 /// let vm = LiveVm::new();
 /// let doubler = stub_server::<Double>(&vm, "doubler", |request| request.0 * 2)?;
 ///
-/// assert_eq!(doubler.call_blocking(Double(21))?, 42);
+/// assert_eq!(
+///     doubler.call_blocking(Double(21), std::time::Duration::from_secs(2))?,
+///     42
+/// );
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///

@@ -3,6 +3,7 @@
 #![cfg(feature = "beam")]
 
 use std::io::{Cursor, Write};
+use std::time::Duration;
 
 use dreamvm_code_server::{APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER};
 use dreamvm_host_runtime::{
@@ -61,7 +62,7 @@ fn dream_config_loads_a_module_from_an_immutable_bundle() {
     let dream = Dream::start_blocking(DreamConfig::new().runtime_bundle(runtime)).unwrap();
     let result: i64 = dream
         .node()
-        .eval_blocking("factorial", "fact", &[5_i64])
+        .eval_blocking("factorial", "fact", &[5_i64], Duration::from_secs(2))
         .unwrap();
     assert_eq!(result, 120);
     dream.stop_blocking();

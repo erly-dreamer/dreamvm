@@ -76,7 +76,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     ))?;
 
-    let answer = adder.call_blocking(Add { left: 20, right: 22 })?;
+    let answer = adder.call_blocking(
+        Add { left: 20, right: 22 },
+        std::time::Duration::from_secs(2),
+    )?;
     assert_eq!(answer, 42);
 
     assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
@@ -204,7 +207,8 @@ liveness. Calls can additionally fail on timeout, VM shutdown, an invalid
 reply envelope, or reply decoding.
 
 Blocking callers use `ProcessHandle::call_blocking`, `Node::call_blocking`, or
-their `send_blocking` counterparts. A blocking send waits for ingress capacity,
+their `send_blocking` counterparts. Blocking calls require a timeout and drop
+their reply alias when it expires. A blocking send waits for ingress capacity,
 not for the receiver to consume the message. These methods must not run on a
 Tokio worker.
 

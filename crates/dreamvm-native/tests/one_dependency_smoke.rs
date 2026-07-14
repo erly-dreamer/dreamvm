@@ -178,6 +178,8 @@ mod end_to_end {
     // Typed and raw ETF callbacks use the ordinary application prelude.
     use dreamvm_native::prelude::*;
 
+    const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
     /// A counter service: `get` -> current value, `{add, N}` -> new value.
     /// Defined with nothing but `dreamvm_native::prelude`.
     pub struct Counter;
@@ -328,17 +330,18 @@ mod end_to_end {
 
         // {add, 5} -> 5, {add, 7} -> 12, get -> 12: real call round trips, typed.
         assert_eq!(
-            node.call_blocking(atom("counter"), Add { n: 5 })
+            node.call_blocking(atom("counter"), Add { n: 5 }, CALL_TIMEOUT)
                 .expect("add 5"),
             5_i64
         );
         assert_eq!(
-            node.call_blocking(atom("counter"), Add { n: 7 })
+            node.call_blocking(atom("counter"), Add { n: 7 }, CALL_TIMEOUT)
                 .expect("add 7"),
             12_i64
         );
         assert_eq!(
-            node.call_blocking(atom("counter"), Get {}).expect("get"),
+            node.call_blocking(atom("counter"), Get {}, CALL_TIMEOUT)
+                .expect("get"),
             12_i64
         );
     }
@@ -356,12 +359,14 @@ mod end_to_end {
 
         assert_eq!(
             counter
-                .call_blocking(AddPair { a: 20, b: 22 })
+                .call_blocking(AddPair { a: 20, b: 22 }, CALL_TIMEOUT)
                 .expect("add pair"),
             42_i64
         );
         assert_eq!(
-            counter.call_blocking(ReadTotal).expect("read total"),
+            counter
+                .call_blocking(ReadTotal, CALL_TIMEOUT)
+                .expect("read total"),
             Total { value: 42 }
         );
         let _: &Pid = counter.pid();
@@ -388,20 +393,21 @@ mod end_to_end {
         );
         assert_eq!(
             counter_a
-                .call_blocking(AddPair { a: 20, b: 22 })
+                .call_blocking(AddPair { a: 20, b: 22 }, CALL_TIMEOUT)
                 .expect("call counter A"),
             42
         );
         assert_eq!(
             counter_b
-                .call_blocking(AddPair { a: 1, b: 2 })
+                .call_blocking(AddPair { a: 1, b: 2 }, CALL_TIMEOUT)
                 .expect("call counter B"),
             3
         );
 
-        let foreign: Result<i64, CallError> = dream_b
-            .node()
-            .call_blocking(&counter_a, AddPair { a: 100, b: 100 });
+        let foreign: Result<i64, CallError> =
+            dream_b
+                .node()
+                .call_blocking(&counter_a, AddPair { a: 100, b: 100 }, CALL_TIMEOUT);
         assert!(matches!(
             foreign,
             Err(CallError::Destination(
@@ -409,7 +415,9 @@ mod end_to_end {
             ))
         ));
         assert_eq!(
-            counter_b.call_blocking(ReadTotal).expect("read B"),
+            counter_b
+                .call_blocking(ReadTotal, CALL_TIMEOUT)
+                .expect("read B"),
             Total { value: 3 },
             "rejecting A's handle must not dispatch to B's colliding pid"
         );
@@ -417,7 +425,7 @@ mod end_to_end {
         assert_eq!(dream_a.stop_blocking(), ShutdownOutcome::Drained);
         assert_eq!(
             counter_b
-                .call_blocking(AddPair { a: 4, b: 5 })
+                .call_blocking(AddPair { a: 4, b: 5 }, CALL_TIMEOUT)
                 .expect("B remains live after A stops"),
             9
         );
@@ -429,9 +437,10 @@ mod end_to_end {
             .expect("spawn counter C");
         assert_eq!(counter_a.pid(), counter_c.pid());
 
-        let stale: Result<i64, CallError> = dream_c
-            .node()
-            .call_blocking(&counter_a, AddPair { a: 100, b: 100 });
+        let stale: Result<i64, CallError> =
+            dream_c
+                .node()
+                .call_blocking(&counter_a, AddPair { a: 100, b: 100 }, CALL_TIMEOUT);
         assert!(matches!(
             stale,
             Err(CallError::Destination(
@@ -440,18 +449,20 @@ mod end_to_end {
         ));
         assert_eq!(
             counter_c
-                .call_blocking(ReadTotal)
+                .call_blocking(ReadTotal, CALL_TIMEOUT)
                 .expect("stale A handle leaves C untouched"),
             Total { value: 0 }
         );
         assert_eq!(
             counter_c
-                .call_blocking(AddPair { a: 8, b: 13 })
+                .call_blocking(AddPair { a: 8, b: 13 }, CALL_TIMEOUT)
                 .expect("call counter C"),
             21
         );
         assert_eq!(
-            counter_b.call_blocking(ReadTotal).expect("B still live"),
+            counter_b
+                .call_blocking(ReadTotal, CALL_TIMEOUT)
+                .expect("B still live"),
             Total { value: 12 }
         );
 
@@ -482,7 +493,7 @@ mod end_to_end {
             .expect("spawn echo_adder through the Node");
 
         assert_eq!(
-            node.call_blocking(atom("echo_adder"), AddPair { a: 19, b: 23 })
+            node.call_blocking(atom("echo_adder"), AddPair { a: 19, b: 23 }, CALL_TIMEOUT,)
                 .expect("call the async-tier process"),
             42_i64
         );

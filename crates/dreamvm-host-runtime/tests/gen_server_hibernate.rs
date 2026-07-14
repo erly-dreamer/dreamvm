@@ -427,7 +427,10 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
 
     assert_eq!(
         server
-            .call_blocking(BumpAndHibernate { amount: 2 })
+            .call_blocking(
+                BumpAndHibernate { amount: 2 },
+                std::time::Duration::from_secs(2),
+            )
             .expect("the first typed call must reply"),
         2
     );
@@ -441,7 +444,10 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
 
     assert_eq!(
         server
-            .call_blocking(BumpAndHibernate { amount: 3 })
+            .call_blocking(
+                BumpAndHibernate { amount: 3 },
+                std::time::Duration::from_secs(2),
+            )
             .expect("the waking typed call must reply"),
         5,
         "the next call must wake the service with its durable state intact"

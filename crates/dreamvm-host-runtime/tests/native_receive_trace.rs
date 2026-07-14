@@ -96,6 +96,7 @@ fn enable_receive_trace(
                 OwnedTerm::from_raw(&pid_term(target)),
                 OwnedTerm::from_raw(&pid_term(tracer)),
             ],
+            Duration::from_secs(2),
         )
         .expect("erlang:trace/3 succeeds");
     assert_eq!(result.decode::<i64>(), Ok(1));
@@ -114,6 +115,7 @@ fn enable_send_trace(
                 OwnedTerm::from_raw(&pid_term(target)),
                 OwnedTerm::from_raw(&pid_term(tracer)),
             ],
+            Duration::from_secs(2),
         )
         .expect("erlang:trace/3 succeeds");
     assert_eq!(result.decode::<i64>(), Ok(1));
@@ -161,7 +163,7 @@ fn assert_receive_events(
 fn exercise_traced_target(target: ProcessHandle, trace_rx: Receiver<OwnedTerm>) {
     for sequence in [11, 22] {
         let reply: i64 = target
-            .call_blocking(TraceReq { sequence })
+            .call_blocking(TraceReq { sequence }, std::time::Duration::from_secs(2))
             .expect("native target replies after consuming the call");
         assert_eq!(reply, sequence);
     }
@@ -217,7 +219,7 @@ fn context_reply_uses_the_native_process_as_trace_sender() {
     enable_send_trace(&node, &target, &tracer);
 
     let reply: i64 = target
-        .call_blocking(TraceReq { sequence: 42 })
+        .call_blocking(TraceReq { sequence: 42 }, std::time::Duration::from_secs(2))
         .expect("native target replies");
     assert_eq!(reply, 42);
 

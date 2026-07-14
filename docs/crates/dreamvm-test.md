@@ -58,7 +58,8 @@ operations.
 - `kill` asynchronously requests normal termination of a local pid and reports
   when the scheduler can no longer accept the request.
 - `load_erl`, `eval_erl`, and `eval_ex` run against the persistent VM, so inline
-  code can call registered native services.
+  code can call registered native services. Each accepts an explicit timeout;
+  multi-stage source operations share one deadline.
 
 `LiveVm::start(Vm)` turns an already configured stateless facade into a
 persistent runtime. This is useful after selecting an explicit root or loading

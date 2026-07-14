@@ -10,12 +10,12 @@
 //!
 //! - [`Node::eval`] and [`Node::eval_blocking`] (with the `beam` feature) run
 //!   `M:F(Args)` on a fresh, crash-isolated, BEAM-visible transient runner and
-//!   decode the result. The async form applies one caller deadline to ingress
-//!   and execution, cancelling and killing the runner on expiry or future
-//!   drop. The blocking form is for ordinary OS threads.
+//!   decode the result. Both forms apply one caller deadline to ingress and
+//!   execution, cancelling and killing the runner on expiry. The blocking form
+//!   is for ordinary OS threads.
 //! - [`Node::compile_and_load`] and [`Node::compile_and_load_blocking`] compile
 //!   a small Erlang source module with the compiler running inside this VM,
-//!   then install it. The async form has one timeout for the complete pipeline.
+//!   then install it. Both forms have one timeout for the complete pipeline.
 //! - [`Node::call`] and [`Node::call_blocking`] make a `gen_call` to an existing
 //!   process using the OTP 24+ alias-form envelope.
 //! - [`Node::send`] is fire-and-forget `!` (a gen_server sees it as
@@ -66,6 +66,69 @@ use crate::spawn_gen_server;
 use crate::supervisor_spec::{Child, SupervisorOperationError};
 use crate::supervisor_spec::{SpecError, SupervisorSpec, SupervisorStartError};
 use crate::typed_gen_server::{TypedGenServer, TypedHibernate};
+
+#[derive(Clone, Copy)]
+struct AsyncDeadline {
+    started: tokio::time::Instant,
+    timeout: Duration,
+}
+
+impl AsyncDeadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            timeout,
+        }
+    }
+
+    fn remaining(self) -> Duration {
+        self.timeout.saturating_sub(self.started.elapsed())
+    }
+
+    async fn run<F: Future>(self, future: F) -> Option<F::Output> {
+        let remaining = self.remaining();
+        match tokio::time::Instant::now().checked_add(remaining) {
+            Some(deadline) => tokio::time::timeout_at(deadline, future).await.ok(),
+            None => Some(future.await),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BlockingDeadline {
+    started: std::time::Instant,
+    timeout: Duration,
+}
+
+impl BlockingDeadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            timeout,
+        }
+    }
+
+    fn remaining(self) -> Duration {
+        self.timeout.saturating_sub(self.started.elapsed())
+    }
+
+    fn expired(self) -> bool {
+        self.started.elapsed() >= self.timeout
+    }
+
+    fn recv<T>(
+        self,
+        rx: &std::sync::mpsc::Receiver<T>,
+    ) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        let remaining = self.remaining();
+        if std::time::Instant::now().checked_add(remaining).is_some() {
+            rx.recv_timeout(remaining)
+        } else {
+            rx.recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+        }
+    }
+}
 
 /// Why an [`Node::eval`] did not produce a decoded value.
 #[cfg(feature = "beam")]
@@ -447,8 +510,12 @@ impl ProcessHandle {
     }
 
     /// Blocking counterpart to [`Self::call`].
-    pub fn call_blocking<R: Request>(&self, req: R) -> Result<R::Reply, CallError> {
-        self.node.call_blocking(self, req)
+    pub fn call_blocking<R: Request>(
+        &self,
+        req: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, CallError> {
+        self.node.call_blocking(self, req, timeout)
     }
 
     /// Send a message to this process without waiting for a reply.
@@ -760,43 +827,41 @@ impl Node {
         args: Vec<OffHeapTerm>,
         timeout: Duration,
     ) -> Result<Term, EvalError> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = AsyncDeadline::new(timeout);
         let alias = self.eval.mint_alias();
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = completion_channel();
-        match tokio::time::timeout_at(
-            deadline,
-            self.eval.request(
+        match deadline
+            .run(self.eval.request(
                 alias.clone(),
                 sender,
                 mfa_atom(module),
                 mfa_atom(function),
                 args,
-            ),
-        )
-        .await
+            ))
+            .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
                 cancellation.disarm();
                 return Err(EvalError::Dispatch(error));
             }
-            Err(_elapsed) => {
+            None => {
                 cancellation.cancel();
                 return Err(EvalError::Timeout);
             }
         }
 
-        match tokio::time::timeout_at(deadline, rx).await {
-            Ok(Ok(reply)) => {
+        match deadline.run(rx).await {
+            Some(Ok(reply)) => {
                 cancellation.disarm();
                 outcome_of(reply.as_term())
             }
-            Ok(Err(_closed)) => {
-                cancellation.disarm();
+            Some(Err(_closed)) => {
+                cancellation.cancel();
                 Err(EvalError::Closed)
             }
-            Err(_elapsed) => {
+            None => {
                 // The caller owns the timeout: unregister the alias and kill the
                 // runner so an abandoned eval does not run forever.
                 cancellation.cancel();
@@ -805,12 +870,11 @@ impl Node {
         }
     }
 
-    /// The thread-tier twin of [`Self::eval`]: queue the eval and BLOCK the
-    /// calling thread until the reply arrives (or the VM / eval channel closes).
-    ///
-    /// There is no timeout: an OS thread that calls the blocking API can
-    /// park until the answer arrives; a hung MFA blocks it (use [`Self::eval`]
-    /// with a timeout if that is not acceptable).
+    /// The thread-tier twin of [`Self::eval`]: queue the eval and block the
+    /// calling thread until the reply arrives, the VM closes the channel, or
+    /// `timeout` elapses. One deadline covers argument encoding, non-blocking
+    /// VM ingress, runner execution, and the reply wait. A timeout unregisters
+    /// the reply alias and kills the transient runner.
     ///
     /// # Panics
     ///
@@ -822,23 +886,11 @@ impl Node {
         module: &str,
         function: &str,
         args: &[A],
+        timeout: Duration,
     ) -> Result<T, EvalError> {
-        let alias = self.eval.mint_alias();
-        let (sender, rx) = completion_channel();
-        self.eval
-            .try_request(
-                alias,
-                sender,
-                mfa_atom(module),
-                mfa_atom(function),
-                encode_args(args),
-            )
-            .map_err(EvalError::Dispatch)?;
-
-        match rx.blocking_recv() {
-            Ok(reply) => decode_reply::<T>(reply.as_term()),
-            Err(_closed) => Err(EvalError::Closed),
-        }
+        let deadline = BlockingDeadline::new(timeout);
+        self.eval_blocking_detached_terms(module, function, encode_args(args), deadline)
+            .and_then(|term| T::decode(TermRef::new(&term)).map_err(EvalError::Decode))
     }
 
     /// Evaluate an MFA with heterogeneous owned term arguments.
@@ -858,12 +910,14 @@ impl Node {
         module: &str,
         function: &str,
         args: Vec<OwnedTerm>,
+        timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
+        let deadline = BlockingDeadline::new(timeout);
         let args = args
             .into_iter()
             .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
             .collect();
-        self.eval_blocking_detached_terms(module, function, args)
+        self.eval_blocking_detached_terms(module, function, args, deadline)
             .map(|term| OwnedTerm::from_raw(&term))
     }
 
@@ -875,8 +929,9 @@ impl Node {
         module: &str,
         function: &str,
         args: Vec<OffHeapTerm>,
+        deadline: BlockingDeadline,
     ) -> Result<Term, EvalError> {
-        self.eval_blocking_detached_terms(module, function, args)
+        self.eval_blocking_detached_terms(module, function, args, deadline)
     }
 
     /// Execute a blocking eval after the arguments have crossed the ownership
@@ -888,15 +943,32 @@ impl Node {
         module: &str,
         function: &str,
         args: Vec<OffHeapTerm>,
+        deadline: BlockingDeadline,
     ) -> Result<Term, EvalError> {
         let alias = self.eval.mint_alias();
-        let (sender, rx) = completion_channel();
-        self.eval
-            .try_request(alias, sender, mfa_atom(module), mfa_atom(function), args)
-            .map_err(EvalError::Dispatch)?;
-        match rx.blocking_recv() {
-            Ok(reply) => outcome_of(reply.as_term()),
-            Err(_closed) => Err(EvalError::Closed),
+        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
+        let (sender, rx) = blocking_completion_channel();
+        if let Err(error) =
+            self.eval
+                .try_request(alias, sender, mfa_atom(module), mfa_atom(function), args)
+        {
+            cancellation.disarm();
+            return Err(EvalError::Dispatch(error));
+        }
+
+        match deadline.recv(&rx) {
+            Ok(reply) => {
+                cancellation.disarm();
+                outcome_of(reply.as_term())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                cancellation.cancel();
+                Err(EvalError::Timeout)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                cancellation.cancel();
+                Err(EvalError::Closed)
+            }
         }
     }
 
@@ -1016,8 +1088,9 @@ impl Node {
     }
 
     /// Blocking counterpart to [`Self::compile_and_load`] for an ordinary OS
-    /// thread. It has no timeout and may remain parked while compiler code is
-    /// running.
+    /// thread. One `timeout` covers the complete compiler pipeline. Timing out
+    /// cancels the active runner but cannot roll back a stage that already
+    /// completed, including a final module load.
     ///
     /// # Errors
     ///
@@ -1031,13 +1104,19 @@ impl Node {
     /// [`Self::compile_and_load`] there, or move this call to
     /// `tokio::task::spawn_blocking`.
     #[cfg(feature = "beam")]
-    pub fn compile_and_load_blocking(&self, src: &str) -> Result<String, CompileError> {
+    pub fn compile_and_load_blocking(
+        &self,
+        src: &str,
+        timeout: Duration,
+    ) -> Result<String, CompileError> {
+        let deadline = BlockingDeadline::new(timeout);
         let eval = |stage: CompileStage, args: Vec<Term>| {
             let (module, function) = stage.mfa();
             self.eval_blocking_raw_terms(
                 module,
                 function,
                 args.iter().map(OffHeapTerm::detach).collect(),
+                deadline,
             )
             .map_err(|source| CompileError::Eval {
                 stage: stage.label(),
@@ -1079,8 +1158,8 @@ impl Node {
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let deadline = AsyncDeadline::new(timeout);
+        let remaining = deadline.remaining();
         let dest = self
             .resolve_dest(to.into_node_dest(), remaining)
             .await
@@ -1090,34 +1169,34 @@ impl Node {
         let envelope =
             OffHeapTerm::detach(&build_gen_call_envelope(self.eval.caller(), &alias, req));
         let (sender, rx) = completion_channel();
-        match tokio::time::timeout_at(
-            deadline,
-            self.eval
-                .request_call(alias.clone(), sender, dest, envelope),
-        )
-        .await
+        match deadline
+            .run(
+                self.eval
+                    .request_call(alias.clone(), sender, dest, envelope),
+            )
+            .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
                 cancellation.disarm();
                 return Err(CallError::Dispatch(error));
             }
-            Err(_elapsed) => {
+            None => {
                 cancellation.cancel();
                 return Err(CallError::Timeout);
             }
         }
 
-        match tokio::time::timeout_at(deadline, rx).await {
-            Ok(Ok(reply)) => {
+        match deadline.run(rx).await {
+            Some(Ok(reply)) => {
                 cancellation.disarm();
                 decode_call_reply::<R::Reply>(reply.as_term())
             }
-            Ok(Err(_closed)) => {
-                cancellation.disarm();
+            Some(Err(_closed)) => {
+                cancellation.cancel();
                 Err(CallError::Closed)
             }
-            Err(_elapsed) => {
+            None => {
                 cancellation.cancel();
                 Err(CallError::Timeout)
             }
@@ -1125,8 +1204,10 @@ impl Node {
     }
 
     /// The thread-tier twin of [`Self::call`]: block the calling thread until the
-    /// reply arrives (or the VM / reply channel closes). This method has no
-    /// timeout; use [`Self::call`] when the wait must be bounded.
+    /// reply arrives, the VM closes the reply channel, or `timeout` elapses.
+    /// One deadline covers destination validation, request construction,
+    /// non-blocking VM ingress, and the reply wait. A timeout unregisters the
+    /// reply alias, so a late reply is dropped.
     ///
     /// # Panics
     ///
@@ -1136,20 +1217,37 @@ impl Node {
         &self,
         to: impl IntoNodeDest,
         req: R,
+        timeout: Duration,
     ) -> Result<R::Reply, CallError> {
+        let deadline = BlockingDeadline::new(timeout);
         let dest = self
             .resolve_dest_blocking(to.into_node_dest())
             .map_err(CallError::Destination)?;
         let alias = self.eval.mint_alias();
+        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
-        let (sender, rx) = completion_channel();
-        self.eval
-            .try_request_call(alias, sender, dest, OffHeapTerm::detach(&envelope))
-            .map_err(CallError::Dispatch)?;
+        let (sender, rx) = blocking_completion_channel();
+        if let Err(error) =
+            self.eval
+                .try_request_call(alias, sender, dest, OffHeapTerm::detach(&envelope))
+        {
+            cancellation.disarm();
+            return Err(CallError::Dispatch(error));
+        }
 
-        match rx.blocking_recv() {
-            Ok(reply) => decode_call_reply::<R::Reply>(reply.as_term()),
-            Err(_closed) => Err(CallError::Closed),
+        match deadline.recv(&rx) {
+            Ok(reply) => {
+                cancellation.disarm();
+                decode_call_reply::<R::Reply>(reply.as_term())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                cancellation.cancel();
+                Err(CallError::Timeout)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                cancellation.cancel();
+                Err(CallError::Closed)
+            }
         }
     }
 
@@ -1176,11 +1274,11 @@ impl Node {
         req: R,
         timeout: Duration,
     ) -> (Vec<(NodeDest, R::Reply)>, Vec<NodeDest>) {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = AsyncDeadline::new(timeout);
         let calls = dests.into_iter().map(|dest| {
             let req = req.clone();
             async move {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining = deadline.remaining();
                 let result = self.call(dest.clone(), req, remaining).await;
                 (dest, result)
             }
@@ -1248,7 +1346,7 @@ impl Node {
         }
 
         // Gather: poll every receiver against one deadline.
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = BlockingDeadline::new(timeout);
         while !pending.is_empty() {
             let mut still = Vec::with_capacity(pending.len());
             for (dest, mut rx, mut cancellation) in pending.drain(..) {
@@ -1271,7 +1369,7 @@ impl Node {
             if pending.is_empty() {
                 break;
             }
-            if std::time::Instant::now() >= deadline {
+            if deadline.expired() {
                 for (dest, _rx, mut cancellation) in pending.drain(..) {
                     cancellation.cancel();
                     failed.push(dest);
@@ -2520,11 +2618,13 @@ impl BlockingImportHost for Node {
         &self,
         reg: &BeamImportRegistration,
         args: &[Term],
+        timeout: Duration,
     ) -> Result<Term, ImportError> {
         // Detach the wrapper-built arg terms off-heap before handing them to the
         // scheduler thread (the boundary-detach discipline).
         let detached: Vec<OffHeapTerm> = args.iter().map(OffHeapTerm::detach).collect();
-        self.eval_blocking_detached_terms(reg.module, reg.function, detached)
+        let deadline = BlockingDeadline::new(timeout);
+        self.eval_blocking_detached_terms(reg.module, reg.function, detached, deadline)
             .map_err(|error| eval_error_to_import(error, reg))
     }
 }
@@ -2596,6 +2696,14 @@ fn completion_channel() -> (
     (sender, rx)
 }
 
+fn blocking_completion_channel() -> (CompletionSender, std::sync::mpsc::Receiver<OffHeapTerm>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sender = CompletionSender::new(move |term| {
+        let _ = tx.send(term);
+    });
+    (sender, rx)
+}
+
 #[cfg(feature = "beam")]
 fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
     let ReprView::Tuple(outer) = reply.view() else {
@@ -2632,14 +2740,6 @@ fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
 #[cfg(feature = "beam")]
 fn invalid_eval_reply(reply: &Term) -> EvalError {
     EvalError::InvalidReply(format!("expected tagged eval reply, got {reply:?}"))
-}
-
-/// Unwrap + decode a `{Ref, Outcome}` eval reply into `T` (the blocking eval
-/// path; the async path uses [`outcome_of`] then decodes).
-#[cfg(feature = "beam")]
-fn decode_reply<T: Decode>(reply: &Term) -> Result<T, EvalError> {
-    let outcome = outcome_of(reply)?;
-    T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
 }
 
 #[cfg(test)]

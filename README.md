@@ -29,7 +29,10 @@ let dream = Dream::start_blocking(DreamConfig::new())?;
 let node = dream.node();
 
 let counter = node.spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
-let count: Count = counter.call_blocking(Increment { by: 42 })?;
+let count: Count = counter.call_blocking(
+    Increment { by: 42 },
+    std::time::Duration::from_secs(2),
+)?;
 
 assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 ```

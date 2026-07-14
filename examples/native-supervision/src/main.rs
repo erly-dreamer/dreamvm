@@ -85,12 +85,20 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     let first_worker = supervisor.start_child_blocking(worker)?;
 
     assert_eq!(started_rx.recv_timeout(Duration::from_secs(1))?, 1);
-    let first = node.call_blocking(atom("job_worker"), Run { value: 21 })?;
+    let first = node.call_blocking(
+        atom("job_worker"),
+        Run { value: 21 },
+        Duration::from_secs(2),
+    )?;
 
     // The registered name resolves to the replacement process. Callers do not
     // need to learn its new pid or rebuild their channels after the failure.
     assert_eq!(started_rx.recv_timeout(Duration::from_secs(1))?, 2);
-    let after_restart = node.call_blocking(atom("job_worker"), Run { value: 11 })?;
+    let after_restart = node.call_blocking(
+        atom("job_worker"),
+        Run { value: 11 },
+        Duration::from_secs(2),
+    )?;
     let children = supervisor.children_blocking()?;
     assert!(matches!(
         &children[0].status,

@@ -113,9 +113,12 @@ let vm = LiveVm::with_otp()?;
 let _pricing = stub_server::<PriceRequest>(&vm, "pricing", |request| {
     Price { cents: request.quantity * 125 }
 })?;
-vm.load_erl(include_str!("../beam/client.erl"))?;
+vm.load_erl(
+    include_str!("../beam/client.erl"),
+    std::time::Duration::from_secs(10),
+)?;
 
-let result = vm.eval_erl("client:run().")?;
+let result = vm.eval_erl("client:run().", std::time::Duration::from_secs(2))?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 

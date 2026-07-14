@@ -39,6 +39,7 @@ source or path dependencies.
 ## Start and stop
 
 ```rust,no_run
+use std::time::Duration;
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -85,7 +86,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let total: i64 = dream
         .node()
-        .eval_blocking("lists", "sum", &[vec![1_i64, 2, 3]])?;
+        .eval_blocking(
+            "lists",
+            "sum",
+            &[vec![1_i64, 2, 3]],
+            Duration::from_secs(2),
+        )?;
     assert_eq!(total, 6);
 
     assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
@@ -126,9 +132,9 @@ future stops the active compiler runner, but it cannot undo stages that already
 completed. If cancellation races with the final load, the module may already be
 installed. `CompileError::Compiler` retains OTP's error and warning terms.
 
-On an ordinary OS thread, use `compile_and_load_blocking`. It has no timeout
-and panics if called from a Tokio task. Both methods run OTP's compiler modules
-inside DREAM; they do not invoke `erlc` or start another VM. The
+On an ordinary OS thread, use `compile_and_load_blocking` with the same explicit
+pipeline timeout. It panics if called from a Tokio task. Both methods run OTP's
+compiler modules inside DREAM; they do not invoke `erlc` or start another VM. The
 [interop testing example](../../examples/interop-testing/) uses this path for a
 small module created during a test.
 
@@ -136,6 +142,7 @@ Adding modules to the code path does not start the applications that own them.
 Name the application when the VM should boot it before returning:
 
 ```rust,no_run
+use std::time::Duration;
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -152,6 +159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Elixir.Code",
         "compile_string",
         &["defmodule Sample do\n  def answer, do: 42\nend".to_owned()],
+        Duration::from_secs(10),
     )?;
     drop(modules);
     assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);

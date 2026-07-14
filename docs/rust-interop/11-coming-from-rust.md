@@ -90,7 +90,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .node()
         .spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
 
-    let count = counter.call_blocking(Increment { by: 42 })?;
+    let count = counter.call_blocking(
+        Increment { by: 42 },
+        std::time::Duration::from_secs(2),
+    )?;
     assert_eq!(count, Count { value: 42 });
     assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
@@ -229,7 +232,10 @@ let counter = stub_server::<Increment>(&vm, "counter", |request| Count {
 })?;
 
 assert_eq!(
-    counter.call_blocking(Increment { by: 42 })?,
+    counter.call_blocking(
+        Increment { by: 42 },
+        std::time::Duration::from_secs(2),
+    )?,
     Count { value: 42 }
 );
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -247,7 +253,10 @@ let _counter = stub_server::<Increment>(&vm, "counter", |request| Count {
     value: request.by,
 })?;
 
-let result = vm.eval_erl("gen_server:call(counter, {increment, 42}).")?;
+let result = vm.eval_erl(
+    "gen_server:call(counter, {increment, 42}).",
+    std::time::Duration::from_secs(2),
+)?;
 let count = Count::decode(TermRef::new(&result))?;
 assert_eq!(count, Count { value: 42 });
 # Ok::<(), Box<dyn std::error::Error>>(())

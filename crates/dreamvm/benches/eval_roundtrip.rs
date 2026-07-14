@@ -2,7 +2,8 @@
 // (v0.8 C3).
 //
 // Workload: a persistent `SchedulerRuntime` with the `arith` fixture loaded; the bench
-// thread (the off-VM caller) drives `Node::eval_blocking("arith", "add", [a, b])`
+// thread (the off-VM caller) drives
+// `Node::eval_blocking("arith", "add", [a, b], timeout)`
 // while the scheduler thread runs the eval. Each iteration exercises the whole
 // eval seam:
 //   - push `HostOp::Eval` onto the bounded external-ingress lane + poke the
@@ -21,6 +22,7 @@
 #![allow(missing_docs)]
 
 use std::hint::black_box;
+use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use dreamvm::Vm;
@@ -37,7 +39,12 @@ fn bench_eval_roundtrip(c: &mut Criterion) {
     c.bench_function("eval_roundtrip/arith_add", |b| {
         b.iter(|| {
             let result: i64 = node
-                .eval_blocking("arith", "add", black_box(&[20_i64, 22]))
+                .eval_blocking(
+                    "arith",
+                    "add",
+                    black_box(&[20_i64, 22]),
+                    Duration::from_secs(1),
+                )
                 .expect("arith:add/2 eval must not fail");
             black_box(result);
         });
