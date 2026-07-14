@@ -52,9 +52,9 @@ pub struct MsaccThread {
     /// Thread category (scheduler, async, ...).
     pub thread_type: MsaccThreadType,
     /// Thread / scheduler identifier. `None` for type-merged entries
-    /// produced by `msacc:stats(type, Data)` (OTP strips the `id` key via
-    /// `maps:remove(id, M0)` at `msacc.erl:443,469`); `Some` for all
-    /// per-thread entries from `msacc:stats/0` and `msacc:stats(realtime/runtime, _)`.
+    /// produced by `msacc:stats(type, Data)`, which aggregates threads
+    /// by type and strips the `id` key; `Some(n)` for per-thread
+    /// entries from `msacc:stats/0` and `msacc:stats(realtime/runtime, _)`.
     pub id: Option<u32>,
     /// Per-thread system percentage. `Some` only when
     /// [`MsaccData::kind`] is [`MsaccKind::Stats`].
@@ -66,8 +66,7 @@ pub struct MsaccThread {
     pub counters: Vec<(MsaccState, MsaccCounter)>,
 }
 
-/// Thread categories per
-/// `lib/runtime_tools/src/msacc.erl::msacc_type/0` (line 130).
+/// Thread category, per `msacc:msacc_type/0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccThreadType {
@@ -86,13 +85,11 @@ pub enum MsaccThreadType {
     Scheduler,
 }
 
-/// Microstates per
-/// `lib/runtime_tools/src/msacc.erl::msacc_state/0` (line 138).
+/// Microstate, per `msacc:msacc_state/0`.
 ///
-/// Closed enum: the 15-state OTP 28 catalogue is the complete set. An
-/// unknown wire atom returns `Err(MsaccError::InvalidShape)` rather than
-/// being silently wrapped. When OTP adds a state, bump `mise.toml`,
-/// regenerate oracles, and add the variant here.
+/// Closed enum pinned to the OTP 28 fifteen-state catalogue. An
+/// unknown wire atom returns `MsaccError::InvalidShape` rather than
+/// being silently wrapped in an `Unknown` variant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccState {
@@ -114,11 +111,9 @@ pub enum MsaccState {
     Gc,
     /// Time spent in a fullsweep garbage collection.
     ///
-    /// Wire atom is `"gc_full"` (from `erts/emulator/beam/erl_msacc.h:119`
-    /// C string table entry at index 8). The Erlang type spec in
-    /// `msacc.erl:138` documents `gc_fullsweep`, which is a doc-layer
-    /// artifact and disagrees with the C source; the C source is
-    /// authoritative for wire data.
+    /// Wire atom is `"gc_full"`, not the `gc_fullsweep` name the
+    /// Erlang type spec documents; the C source is authoritative for
+    /// wire data.
     GcFullsweep,
     /// Time inside a NIF (native implemented function).
     Nif,
@@ -138,11 +133,10 @@ pub enum MsaccState {
 /// [`MsaccData::kind`].
 ///
 /// The `WithCount` variants appear only when OTP is compiled with
-/// `ERTS_MSACC_STATE_COUNTERS` defined (`erl_msacc.c:190-194`). Standard
-/// `ERTS_ENABLE_MSACC=1` builds emit `Microseconds` / `Percent`; the
-/// `mise.toml`-pinned toolchain uses the standard build. The `WithCount`
-/// variants are decoded from constructed-input tests because they require
-/// a custom OTP build (see the "Deferred" section in the scope doc).
+/// `ERTS_MSACC_STATE_COUNTERS` defined. Standard OTP builds emit
+/// `Microseconds` (Data form) and `Percent` (Stats form); the
+/// `WithCount` variants carry an additional state-transition count
+/// and are decoded when present.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccCounter {
@@ -152,9 +146,8 @@ pub enum MsaccCounter {
     /// Raw microseconds plus a state-transition count, from
     /// `erlang:statistics(microstate_accounting)` on an OTP build with
     /// `ERTS_MSACC_STATE_COUNTERS` defined. The ERTS C layer emits a
-    /// `{PerfCount, StateCount}` 2-tuple (`erl_msacc.c:191-194`);
-    /// `msacc:stats/0` converts `PerfCount` to microseconds before wrapping
-    /// (`msacc.erl:308-312`).
+    /// `{PerfCount, StateCount}` 2-tuple; `msacc:stats/0` converts
+    /// `PerfCount` to microseconds before wrapping.
     MicrosecondsWithCount {
         /// Microseconds-since-reset for the state.
         us: u64,
@@ -173,8 +166,8 @@ pub enum MsaccCounter {
     },
     /// `(thread_percent, system_percent, state_transition_count)` from
     /// `msacc:stats/2` on an OTP build with `ERTS_MSACC_STATE_COUNTERS`
-    /// defined. `msacc.erl:427-434` adds a `cnt` key to the stats counter
-    /// map when the raw counter carried a `{Val, C}` tuple.
+    /// defined. The stats counter map carries an extra `cnt` key when
+    /// the raw counter was a `{Val, C}` tuple.
     PercentWithCount {
         /// Percent of the thread's accounted time spent in the state.
         thread: f64,
