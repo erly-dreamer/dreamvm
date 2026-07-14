@@ -36,7 +36,7 @@ pub fn render(ctx: &TypeCtx, t: Type) -> String {
 }
 
 /// Walk `t` once and return the set of types whose identity appears at
-/// multiple positions on the active descent stack -- the "cycle binders".
+/// multiple positions on the active descent stack (the "cycle binders").
 /// In practice the arena BDD is a DAG, so this is almost always empty; the
 /// pass keeps the printer total.
 fn discover_cycles(ctx: &TypeCtx, root: Type) -> HashSet<Type> {

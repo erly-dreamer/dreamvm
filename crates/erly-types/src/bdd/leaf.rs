@@ -19,12 +19,12 @@ use crate::kind::{AtomKind, ImproperListAtom, IntBound, IntRange, MapShape};
 
 /// Decide emptiness for a BDD-encoded type.
 ///
-/// `current_module` carries the calling context's module identity for the
-/// D-OPAQUE-VIEW rule: when a positive `Opaque(M, ...)` atom is observed
-/// and `current_module == Some(M)`, the lattice expands the opaque body
-/// via the ctx body table so the defining module sees its own opaque
-/// values transparently. `None` (or any other module) preserves the
-/// conservative always-opaque behaviour.
+/// `current_module` carries the calling context's module identity for
+/// in-module opaque transparency: when a positive `Opaque(M, ...)` atom
+/// is observed and `current_module == Some(M)`, the lattice expands the
+/// opaque body via the ctx body table so the defining module sees its own
+/// opaque values transparently. `None` (or any other module) preserves
+/// the conservative always-opaque behaviour.
 pub fn is_empty_bdd(ctx: &TypeCtx, t: Type, current_module: Option<&ModuleRef>) -> bool {
     is_empty_with_assumptions(ctx, t, &HashMap::new(), current_module)
 }
@@ -672,7 +672,7 @@ fn check_function_kind(
     false
 }
 
-/// `a \ b` -- difference via `a ∩ ¬b`. Helper for the FunctionAnyArity
+/// `a \ b`: difference via `a ∩ ¬b`. Helper for the FunctionAnyArity
 /// range checks where we ask "is some part of a outside b?".
 fn bdd_diff(ctx: &TypeCtx, a: Type, b: Type) -> Type {
     let nb = crate::bdd::apply::bdd_not(ctx, b);
@@ -1325,7 +1325,7 @@ fn check_bitstring_kind(line: &Line) -> bool {
 /// exceeds `u32::MAX`, so the (unit, base) representation cannot hold
 /// it. Callers must treat `Unknown` as "not provably empty" (the
 /// conservative bias of the lattice) rather than collapse it to
-/// `Empty` -- that would be unsound.
+/// `Empty`; that would be unsound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BitstringInter {
     Empty,
@@ -1605,10 +1605,10 @@ fn user_types_empty(
 /// In-module opaques are substituted with their bodies at the entry of
 /// [`is_empty_with_assumptions`], so by the time this check runs the line
 /// only carries out-of-module opaques (or in-module opaques whose bodies
-/// were unavailable -- the conservative fallback). Out-of-module opaques
+/// were unavailable, the conservative fallback). Out-of-module opaques
 /// keep the nominal view: distinct opaque identities in positives are
 /// disjoint; matching identities fall back to component-wise emptiness on
-/// the type arguments. See ADR 0011 D-OPAQUE-VIEW.
+/// the type arguments.
 fn check_opaque_kind(
     ctx: &TypeCtx,
     line: &Line,

@@ -199,20 +199,20 @@ pub enum AtomKind {
     /// A non-empty, possibly-improper list with a custom termination.
     /// The payload is an [`ImproperListAtom`] newtype; use
     /// [`crate::ctx::TypeCtx::improper_list_tail`] (or the higher-level
-    /// constructors) to build one -- the newtype's constructor is
-    /// crate-private so
-    /// the structural invariant is enforced by construction.
+    /// constructors) to build one. The newtype's constructor is
+    /// crate-private so the structural invariant is enforced by
+    /// construction.
     ///
     /// Semantically: `mu X. term | Cons(head, X)`, i.e. OTP's
-    /// `?nonempty_list(Contents, Termination)` / `?list(Contents,
-    /// Termination, ?nonempty_qual)` (`erl_types.erl`): a spine of
+    /// `?nonempty_list(Contents, Termination)` / `?list(
+    /// Contents, Termination, ?nonempty_qual)` (`erl_types.erl`): a spine of
     /// one-or-more `head` elements ending in a value from `term`.
     ///
     /// Distinct from [`AtomKind::ProperList`], which fixes the
     /// termination at `nil`. `ProperList(H)` is semantically
-    /// `EmptyList | ImproperList(H, nil)`; the two are kept apart so
-    /// the common proper-list path stays byte-identical and only
-    /// improper-list specs reach this atom. When `term` admits `nil`,
+    /// `EmptyList | ImproperList(H, nil)`; the two are kept apart so the
+    /// common proper-list path stays cheap and only improper-list specs
+    /// reach this atom. When `term` admits `nil`,
     /// `ImproperList(H, term)` includes the non-empty proper lists of
     /// `H`; the cross-atom rules in the BDD machinery decide those
     /// relationships.
@@ -224,7 +224,7 @@ pub enum AtomKind {
     /// All functions of any arity. Top of the function lattice.
     FunctionAny,
     /// All functions of any arity with a known return type. The Erlang
-    /// type `fun((...) -> R)` -- arity wildcarded, return type pinned.
+    /// type `fun((...) -> R)`: arity wildcarded, return type pinned.
     /// Strictly narrower than [`AtomKind::FunctionAny`] (when `R` is not
     /// `any()`), strictly broader than any specific
     /// [`AtomKind::Function`] arrow with range `<: R`. Semantically the
@@ -241,8 +241,9 @@ pub enum AtomKind {
     /// A reference to a user-defined named type, with type arguments.
     UserType(TypeRef, Vec<Type>),
     /// A reference to an opaque user-defined type, with type arguments.
-    /// Distinct from [`AtomKind::UserType`] so the D-OPAQUE-VIEW rule can
-    /// treat it nominally outside the defining module.
+    /// Distinct from [`AtomKind::UserType`] so the lattice can treat it
+    /// nominally outside its defining module while remaining transparent
+    /// inside it.
     Opaque(TypeRef, Vec<Type>),
 }
 

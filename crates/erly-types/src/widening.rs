@@ -14,12 +14,11 @@
 //!   consumer's solver widens. Carried for the consumer; the lattice does
 //!   not run a solver.
 //!
-//! Per ADR 0027 these are configuration the [`TypeCtx`] is built with
+//! These knobs are configuration the [`TypeCtx`] is built with
 //! ([`TypeCtx::with_widening`]); the expand-depth / expand-limit knobs are
 //! enforced here, the convergence knobs are applied during `union`
 //! construction, and the solver-iteration knob is the consumer's to read.
-//! Unlike the salsa-era implementation there is no thread-local registry:
-//! the limit state lives on the ctx ([`TypeCtx`] `expand_depth` /
+//! The limit state lives on the ctx ([`TypeCtx`] `expand_depth` /
 //! `bdd_node_count` / `bdd_op_toplevel`).
 
 use crate::bdd::node::BddNode;
@@ -128,7 +127,7 @@ impl Drop for ExpandDepthGuard<'_> {
 /// Bump the per-op BDD-node-count counter. Called from `bdd_and` /
 /// `bdd_or` for each new branch decision so the top-level guard can decide
 /// when the `expand_limit` cap is tripped. No-op when the cap is `0`
-/// (uncapped) -- avoids touching the cell on the common path.
+/// (uncapped), which avoids touching the cell on the common path.
 pub(crate) fn bump_node_count(ctx: &TypeCtx) {
     if ctx.widening().expand_limit == 0 {
         return;

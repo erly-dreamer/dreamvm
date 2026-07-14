@@ -1,17 +1,16 @@
-//! `Param` substitution and D-OPAQUE-VIEW opaque expansion for BDD types.
+//! `Param` substitution and in-module opaque expansion for BDD types.
 //!
 //! When a user-type body references type parameters and the caller
 //! supplies argument types, the body is rewritten to substitute the
 //! parameters with the supplied types. The substitution walks the BDD and
 //! rebuilds it through the apply primitives so the result stays canonical.
 //!
-//! [`substitute_in_module_opaques`] is the D-OPAQUE-VIEW companion: it
-//! walks a BDD and replaces every `Opaque(M, T)` atom whose module is
-//! `current_module` with the resolved body from the ctx body table.
-//! Out-of-module opaques (and nested opaques whose module differs) pass
-//! through unchanged. The recursion is memoised to break BDD back-edges
-//! and a per-call visiting set short-circuits a recursive opaque body that
-//! references itself.
+//! [`substitute_in_module_opaques`] is the companion: it walks a BDD and
+//! replaces every `Opaque(M, T)` atom whose module is `current_module`
+//! with the resolved body from the ctx body table. Out-of-module opaques
+//! (and nested opaques whose module differs) pass through unchanged. The
+//! recursion is memoised to break BDD back-edges and a per-call visiting
+//! set short-circuits a recursive opaque body that references itself.
 
 use std::collections::{HashMap, HashSet};
 
@@ -174,7 +173,7 @@ fn substitute_map_shape(
 /// Cap on the body-expansion depth in [`substitute_opaques_inner`].
 ///
 /// Decremented only when expanding an `Opaque` body. Structural BDD
-/// descent into `if_in` / `if_out` is not counted -- those are memoised
+/// descent into `if_in` / `if_out` is not counted; those are memoised
 /// against re-visits, so their contribution is bounded by the unique BDD
 /// nodes reachable from the root. The relevant unbounded path is `-opaque`
 /// alias chains; 32 is well past any realistic alias depth, and the
@@ -185,7 +184,7 @@ const SUBSTITUTE_DEPTH_LIMIT: u32 = 32;
 /// `current_module` with the body resolved through the ctx body table.
 /// Returns `t` unchanged when no body table is active.
 ///
-/// This is the D-OPAQUE-VIEW transparency primitive (ADR 0011): a caller
+/// This is the in-module opaque transparency primitive: a caller
 /// analysing module `M` sees `Opaque(M, ...)` as its body directly, so the
 /// emptiness machinery operates on the concrete shape rather than the
 /// nominal opaque atom. Out-of-module opaques pass through. Body-expansion

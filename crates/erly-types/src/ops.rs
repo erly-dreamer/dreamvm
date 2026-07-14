@@ -16,7 +16,7 @@
 //! - `negate(negate(A)) = A`
 //! - `is_subtype(A, B) iff is_empty(inf(A, negate(B)))`
 //!
-//! # D-OPAQUE-VIEW
+//! # In-module opaque transparency
 //!
 //! [`is_empty_in`] and [`is_subtype_in`] take an extra
 //! `current_module: Option<ModuleRef>`. When the caller is analysing
@@ -140,8 +140,8 @@ pub fn is_subtype_in(ctx: &TypeCtx, a: Type, b: Type, current_module: Option<&Mo
 }
 
 /// Subtype check: `is_subtype(A, B)` iff every value of `A` is also a
-/// value of `B`. Thin wrapper over [`is_subtype_in`] with no
-/// D-OPAQUE-VIEW transparency.
+/// value of `B`. Thin wrapper over [`is_subtype_in`] with no in-module
+/// opaque transparency.
 pub fn is_subtype(ctx: &TypeCtx, a: Type, b: Type) -> bool {
     is_subtype_in(ctx, a, b, None)
 }
@@ -172,8 +172,8 @@ pub fn is_empty_in(ctx: &TypeCtx, t: Type, current_module: Option<&ModuleRef>) -
     bdd::leaf::is_empty_bdd(ctx, t, current_module)
 }
 
-/// Emptiness check. Thin wrapper over [`is_empty_in`] with no
-/// D-OPAQUE-VIEW transparency.
+/// Emptiness check. Thin wrapper over [`is_empty_in`] with no in-module
+/// opaque transparency.
 pub fn is_empty(ctx: &TypeCtx, t: Type) -> bool {
     is_empty_in(ctx, t, None)
 }

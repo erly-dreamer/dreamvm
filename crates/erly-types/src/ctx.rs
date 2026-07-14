@@ -55,7 +55,7 @@ pub struct TypeCtx {
     computed_bin: RefCell<HashMap<(BinOp, Type, Type), Type>>,
     /// Cross-call apply memoisation for `negate`.
     computed_not: RefCell<HashMap<Type, Type>>,
-    /// User-type / opaque body resolution table (D-OPAQUE-VIEW).
+    /// User-type / opaque body resolution table.
     body: RefCell<TypeBodyTable>,
     /// Convergence + expand-limit configuration the ctx was built with.
     widening: WideningParams,
@@ -221,8 +221,9 @@ impl TypeCtx {
     }
 
     /// Register the underlying body of an `-opaque` declaration for `r` at
-    /// the given arity. The D-OPAQUE-VIEW transparency rule uses this body
-    /// inside the defining module.
+    /// the given arity. The body is visible to subtype and emptiness
+    /// checks that name `r`'s defining module, so an opaque is treated as
+    /// transparent inside its own module and opaque elsewhere.
     pub fn define_opaque_body(&self, r: &TypeRef, arity: usize, body: Type) {
         self.body
             .borrow_mut()
@@ -261,12 +262,12 @@ impl TypeCtx {
     // Constructors
     // -----------------------------------------------------------------
 
-    /// `any()` -- top of the lattice.
+    /// `any()`: top of the lattice.
     pub fn any(&self) -> Type {
         TRUE
     }
 
-    /// `none()` -- bottom of the lattice.
+    /// `none()`: bottom of the lattice.
     pub fn none(&self) -> Type {
         FALSE
     }
@@ -521,9 +522,10 @@ impl TypeCtx {
     }
 
     /// Reference to a user-defined named type (a type declared via
-    /// `-type` or `-spec`'s scaffolding). `r` identifies the declaration;
-    /// `args` are the parametric arguments. The body is resolved later via
-    /// the `LoweredTypeBody` mapping passed to lattice ops.
+    /// `-type`). `r` identifies the declaration; `args` are the parametric
+    /// arguments. Register the resolved body with
+    /// [`define_body`](Self::define_body) before running lattice ops that
+    /// need to unfold the alias.
     pub fn user_type(&self, r: TypeRef, args: Vec<Type>) -> Type {
         self.positive_atom(AtomKind::UserType(r, args))
     }
@@ -544,7 +546,7 @@ impl TypeCtx {
     /// The reduction tree depth is O(log N) instead of O(N) for a
     /// left-fold, which keeps stack-recursion bounded for large N. The
     /// resulting BDD depth depends on the atom ordering and the specific
-    /// types being unioned, not on N -- two unions of the same N types
+    /// types being unioned, not on N. Two unions of the same N types
     /// can produce BDDs of very different depths.
     ///
     /// `ctx.union(vec![])` is `none()`. Pre-reduces under the ctx's
@@ -581,8 +583,8 @@ impl TypeCtx {
         crate::bdd::view::to_kind(self, t)
     }
 
-    /// Reconstruct a [`Type`] from a [`TypeKind`] view. Structural --
-    /// NOT a round-trip inverse of [`kind`](Self::kind). A consumer that
+    /// Reconstruct a [`Type`] from a [`TypeKind`] view. Structural,
+    /// not a round-trip inverse of [`kind`](Self::kind). A consumer that
     /// does `ctx.from_kind(ctx.kind(t))` may get a `Type` index
     /// different from `t` because reconstruction goes through `union` /
     /// `intersection` / `negation` (which intern through the

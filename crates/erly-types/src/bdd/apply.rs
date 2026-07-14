@@ -79,7 +79,7 @@ pub fn mk_branch(ctx: &TypeCtx, atom: AtomKind, if_in: Type, if_out: Type) -> Ty
 
 /// Returns `true` when `t` is a union-of-positive-atoms BDD (the
 /// `Branch{A, True, rest}` chain shape) and every atom `A` in the chain
-/// satisfies `atom_implies_pos(A, outer) == Some(true)` -- i.e. every
+/// satisfies `atom_implies_pos(A, outer) == Some(true)`, i.e. every
 /// value accepted by `t` is guaranteed to satisfy `outer`.
 ///
 /// Conservative: returns `false` for any non-chain BDD shape (when
@@ -110,7 +110,7 @@ fn positive_chain_implies_atom(ctx: &TypeCtx, t: Type, outer: &AtomKind) -> bool
 
 /// Returns `true` when `t` is a union-of-positive-atoms BDD and every
 /// atom `A` in the chain satisfies `atom_implies_pos(A, outer) ==
-/// Some(false)` -- i.e. every value accepted by `t` is guaranteed NOT to
+/// Some(false)`, i.e. every value accepted by `t` is guaranteed NOT to
 /// satisfy `outer` (they are disjoint).
 ///
 /// Conservative: returns `false` for non-chain BDD shapes.

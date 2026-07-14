@@ -14,8 +14,7 @@
 //! - `leaf`: per-kind emptiness rules; the Frisch tally rule lives here.
 //! - `view`: reconstruct a `TypeKind` for pattern-matching consumers.
 //! - `body`: the body table for resolving `UserType` / `Opaque`.
-//! - `substitute`: `Param` substitution and D-OPAQUE-VIEW opaque
-//!   expansion.
+//! - `substitute`: `Param` substitution and in-module opaque expansion.
 
 pub(crate) mod apply;
 pub(crate) mod body;
@@ -36,10 +35,10 @@ pub(crate) mod view;
 /// One enum, three call sites, three *mappers*: the mapping from
 /// `AtomKind` to `TopKind` is not identical across uses, so each call
 /// site keeps its own mapper. `cross_kind_disjoint` (apply) and the
-/// per-line partition check (leaf) map `ImproperList` to `None` -- its
+/// per-line partition check (leaf) map `ImproperList` to `None`; its
 /// termination value-set can span any kind, so it must defer to the
-/// leaf for cross-kind disjointness -- while positive-top-kind detection
-/// (ops) folds `ImproperList` into `List`. The shared type is the
+/// leaf for cross-kind disjointness. Positive-top-kind detection (ops)
+/// folds `ImproperList` into `List`. The shared type is the
 /// partition's vocabulary; the per-site mappers are the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TopKind {

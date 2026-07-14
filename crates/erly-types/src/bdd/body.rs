@@ -4,10 +4,9 @@
 //! `-type` or `-opaque` declaration. The lattice consults it when
 //! expanding `UserType` and `Opaque` atoms during emptiness checking.
 //!
-//! Unlike the salsa-era implementation, the table is plain owned data on
-//! the [`TypeCtx`](crate::ctx::TypeCtx): no thread-local, no raw-pointer
-//! lifetime dance. The ctx threads itself through the algebra, so body
-//! resolution is a direct map lookup.
+//! The table is plain owned data on the
+//! [`TypeCtx`](crate::ctx::TypeCtx); the ctx threads itself through the
+//! algebra, so body resolution is a direct map lookup.
 
 use std::collections::HashMap;
 
@@ -23,9 +22,9 @@ use crate::ctx::Type;
 /// - `bodies`: what [`get`](TypeBodyTable::get) returns. For regular
 ///   `-type` declarations this is the underlying body.
 /// - `opaque_bodies`: what [`get_opaque`](TypeBodyTable::get_opaque)
-///   returns -- the underlying body of an opaque type, used by
+///   returns: the underlying body of an opaque type, used by
 ///   `substitute_in_module_opaques` to expand opaque references inside
-///   the defining module (D-OPAQUE-VIEW transparency).
+///   the defining module (in-module opaque transparency).
 #[derive(Debug, Default, Clone)]
 pub struct TypeBodyTable {
     bodies: HashMap<TypeBodyKey, Type>,
@@ -46,8 +45,8 @@ impl TypeBodyTable {
         self.bodies.insert(key, body);
     }
 
-    /// Register the underlying body of an `-opaque` type for
-    /// D-OPAQUE-VIEW expansion.
+    /// Register the underlying body of an `-opaque` type for in-module
+    /// opaque transparency expansion.
     pub fn insert_opaque_body(&mut self, key: TypeBodyKey, body: Type) {
         self.opaque_bodies.insert(key, body);
     }
