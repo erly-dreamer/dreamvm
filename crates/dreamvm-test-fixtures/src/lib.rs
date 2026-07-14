@@ -1,88 +1,24 @@
-//! `dreamvm-test-fixtures`: committed `.beam` fixtures + `.erl` sources + loader API.
+//! Committed BEAM fixtures and their loader API.
 //!
-//! Test-only crate; consumed via `[dev-dependencies]` of other DREAM crates.
-//! Per ADR 0001, exempt from the layer rule.
+//! Tests use these fixtures to exercise the VM with bytecode produced by the
+//! pinned OTP toolchain. Each `.beam` file has matching source and provenance
+//! under `fixtures/`; the bytes are embedded with `include_bytes!`, so loading
+//! a fixture does not read the filesystem at test runtime.
 //!
-//! The five v0.1 fixtures cover: factorial recursion, basic arithmetic,
-//! comparison operators, type-test guards, and exception paths. The v0.2
-//! `ring.beam` fixture exercises multi-process spawn and message passing.
-//! The v0.3 `gc_stress.beam` fixture runs an integer-arithmetic loop over
-//! 500 iterations to exercise the scheduler's slot-boundary GC trigger.
+//! The registry includes small instruction probes, complete OTP behavior
+//! scenarios, compatibility oracles, scheduler and GC stress cases, release
+//! artifacts, and benchmark workloads. Call [`fixture_bytes`] for a DREAM test
+//! fixture, [`otp_fixture_bytes`] for a committed OTP module, or
+//! [`fixture_path`] when an API specifically needs a path.
 //!
-//! Arithmetic coverage fixtures: `bignum_arith.beam` exercises bignum
-//! promotion and bignum-to-bignum limb-level arithmetic (small args whose
-//! results overflow i64); `float_arith.beam` exercises the float-arithmetic
-//! opcode family (a separate instruction set from integer arithmetic). The
-//! `guards.beam` fixture now exercises all ten type-test guard opcodes and a
-//! catch-all-free `classify_strict/1` that surfaces guard-failure semantics.
+//! Regenerate fixtures and their provenance with:
 //!
-//! ## v0.3 G1 fixtures: OTP behaviour acceptance
+//! ```console
+//! cargo xtask gen-fixtures
+//! ```
 //!
-//! The G1 set adds user-written callback-module fixtures and committed copies
-//! of the standard OTP behaviour `.beam` files from the pinned OTP installation
-//! (OTP 29.0.1, stdlib-8.0, kernel-11.0.1).
-//!
-//! User-written callback modules (compiled from `sources/g1_*.erl`):
-//! - `g1_counter`  -- minimal gen_server callback (increment/get_count).
-//! - `g1_crasher`  -- gen_server that exits abnormally on demand.
-//! - `g1_supervisor` -- one_for_one supervisor wrapping g1_crasher.
-//! - `g1_app`      -- OTP application callback that starts g1_supervisor.
-//!
-//! OTP behaviour modules (source: OTP 29.0.1 stdlib + kernel ebin):
-//! - `gen_server`, `gen`, `proc_lib`, `supervisor`, `gen_statem`
-//! - `application`, `code`, `error_logger`, `logger`
-//! - `lists`, `maps`, `io`, `io_lib`
-//!
-//! All `.beam` bytes are embedded at compile time via `include_bytes!`; no
-//! I/O at runtime.
-//!
-//! ## v0.6 G5 fixtures: supervisor strategy probes
-//!
-//! End-to-end probes for the three OTP supervisor strategies not covered by G1d/G4:
-//! - `g5_one_for_all_sup` / `g5_one_for_all_driver` -- two children; crash one,
-//!   assert both pids change (all-restart semantics).
-//! - `g5_rest_for_one_sup` / `g5_rest_for_one_driver` -- three children A/B/C;
-//!   crash B, assert B and C restart but A keeps its pid.
-//! - `g5_simple_one_for_one_sup` / `g5_simple_one_for_one_driver` -- dynamic
-//!   worker pool; start_child/2 spawns workers, crash one, assert the supervisor
-//!   restarts it with a new pid.
-//!
-//! ## v0.6 G7 fixtures: supervisor ADVANCED semantics
-//!
-//! Differential probes (vs OTP 29.0.1) for restart-type classification,
-//! auto_shutdown, and the introspection-API result shapes. The shared
-//! `g7_exit_worker` is a gen_server that exits on `cast` with a
-//! caller-chosen reason class (normal / shutdown / abnormal), letting a
-//! driver drive the supervisor's exit-reason classification exactly.
-//! - `g7_transient_sup` / `g7_transient_driver` -- transient child:
-//!   normal and shutdown exits leave an `undefined` placeholder (spec
-//!   retained, count active=0); an abnormal exit restarts. Also asserts
-//!   the `count_children/1` shape and `restart_child/2` revival.
-//! - `g7_temporary_sup` / `g7_temporary_driver` -- temporary child:
-//!   abnormal exit is never restarted AND the spec is removed entirely
-//!   (which_children=[], specs=0).
-//! - `g7_auto_shutdown_sup` / `g7_auto_shutdown_driver` -- a significant
-//!   transient child exiting normally trips auto_shutdown=any_significant,
-//!   shutting the supervisor down with reason `shutdown`.
-//! - `g7_introspect_driver` -- get_childspec/2 (normalized map +
-//!   `{error, not_found}`) and check_childspecs/1 (`ok` +
-//!   `{error, {invalid_child_spec, _}}`) result shapes.
-//! - `g7_order_worker` / `g7_order_sup` / `g7_brutal_sup` /
-//!   `g7_shutdown_order_driver` -- on supervisor shutdown, graceful
-//!   (timeout) children run terminate/2 in REVERSE start order
-//!   ([c, b, a]); `brutal_kill` children are killed untrappably and
-//!   never run terminate/2.
-//!
-//! ## v0.6 perf-bar benchmark fixtures
-//!
-//! - `sieve` -- Sieve of Eratosthenes over a list; compute-bound list-
-//!   allocation stress. Used by `crates/dreamvm/benches/sieve.rs` at N=100/1000/5000.
-//! - `ping_pong_bench` -- gen_server round-trip driver; N `increment` calls via
-//!   `gen_server:call/2`. Used by `crates/dreamvm/benches/gen_server_ping_pong.rs`
-//!   at N=10/100/1000. Requires the OTP behaviour stack pre-loaded.
-//!
-//! Regenerate the committed `.beam` files (and update `fixtures/.provenance.toml`)
-//! with `cargo xtask gen-fixtures`.
+//! This is a test-only crate and is exempt from the production layer rule in
+//! ADR 0001.
 
 use std::path::PathBuf;
 
@@ -103,26 +39,26 @@ static CPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/cprof_driver.beam"
 // eprof differential driver: runs the OTP `eprof` profiler (call_time
 // breakpoints via erlang:trace_pattern(_, true, [call_time]) +
 // erlang:trace_info(_, call_time)) over its own go/1 + helper/1 and returns the
-// deterministic per-pid CALL COUNTS for a differential against C BEAM (time is
+// deterministic per-pid call counts for a differential against C BEAM (time is
 // volatile and dropped). Source: sources/eprof_driver.erl.
 static EPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/eprof_driver.beam");
 // fprof differential driver: runs the OTP `fprof` profiler over its own
-// go/1 + helper/1 via the LIVE TRACER-PROCESS path (fprof:profile([start]) +
+// go/1 + helper/1 via the live tracer-process path (fprof:profile([start]) +
 // fprof:trace([start, {tracer, Pid}, ...]) + return_to tracing with the
 // {message,{{cp,{caller}}}} local match-spec), then fprof:analyse, and returns
-// the deterministic per-MFA CALL COUNTS parsed from the call-graph report (time
+// the deterministic per-MFA call counts parsed from the call-graph report (time
 // is volatile and dropped). The tracer-process path avoids fprof's default
-// `trace_file_drv` file-trace PORT, which DREAM does not implement (scoped out
-// of the trace layer). `run/1` takes a hermetic tempdir for the analysis file.
+// `trace_file_drv` file-trace port. `run/1` takes a hermetic temporary
+// directory for the analysis file.
 // Source: sources/fprof_driver.erl.
 static FPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/fprof_driver.beam");
 // tprof differential driver: runs the OTP 27+ unified `tprof` profiler over its
-// own heap-ALLOCATING go/1 + alloc/1 recursion, once for each of the three
+// own heap-allocating go/1 + alloc/1 recursion, once for each of the three
 // profile types (call_count / call_time / call_memory), and returns the
-// deterministic per-MFA hit COUNTS (the volatile time/words measurement is
+// deterministic per-MFA hit counts (the volatile time/words measurement is
 // dropped). On C BEAM all three types produce identical counts; the call_memory
-// list is the load-bearing differential -- a VM that does not account per-call
-// heap allocation returns an empty call_memory summary. Source:
+// list catches missing per-call heap accounting: a VM with that bug returns an
+// empty call_memory summary. Source:
 // sources/tprof_driver.erl.
 static TPROF_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/tprof_driver.beam");
 // Conversion-BIF differential oracle: drives pid/ref/port <-> charlist
@@ -146,33 +82,29 @@ static EXCEPTIONS_BEAM: &[u8] = include_bytes!("../fixtures/exceptions.beam");
 // the `?MODULE:fn` (call_ext) form (both must raise undef) plus an exported
 // target via apply (must return its value). Source: sources/export_table_gate.erl.
 static EXPORT_TABLE_GATE_BEAM: &[u8] = include_bytes!("../fixtures/export_table_gate.beam");
-// Stacktrace fidelity: {file, line} location slots on caught frames + the
-// erlang:raise/3 verbatim-trace round-trip. Compiled WITH line info (erlc
+// Stacktrace fidelity: {file, line} location slots on caught frames and the
+// erlang:raise/3 trace round trip. Compiled with line info (erlc
 // default) so the Line chunk threads through to the frame locations.
 static STACKTRACE_FIDELITY_BEAM: &[u8] = include_bytes!("../fixtures/stacktrace_fidelity.beam");
-// SSH KEXINIT decode regression guard: replays OTP's `ssh_message:decode/1`
-// (decode_kex_init/3) verbatim on a real OTP 29.0.1 `ssh:daemon` first-KEXINIT
-// payload captured off the wire. Proves DREAM decodes a FOREIGN (OTP/OpenSSH)
-// daemon's KEXINIT byte-faithfully (the post-quantum + strict-kex name-lists,
-// the Cookie:128 segment, the empty trailing language lists) -- refuting the
-// "ssh-client-vs-OTP-server badarg is a KEXINIT binary-decode bug" hypothesis.
+// SSH KEXINIT decode regression: replays OTP's `ssh_message:decode/1`
+// (`decode_kex_init/3`) on an OTP 29.0.1 `ssh:daemon` payload captured from the
+// wire. It covers the post-quantum and strict-kex name lists, the 128-bit
+// cookie, and the empty trailing language lists.
 static SSH_KEXINIT_DECODE_BEAM: &[u8] = include_bytes!("../fixtures/ssh_kexinit_decode.beam");
-// Phase 3 iter 11 reproduction: cross-module try-catch over apply/3.
+// Cross-module try/catch over apply/3.
 // `cross_module_try_caller` wraps `apply/3` of `cross_module_try_callee:F/0`
 // in a try-catch, asserting the catch fires for error / throw / exit / a
-// downstream case_clause. The iter-11 kernel-boot failure mode was that
-// case_clause raised inside a cross-module call did NOT propagate back to
-// the caller's try-handler.
+// downstream case_clause. Each exception must propagate to the caller's
+// try-handler.
 static CROSS_MODULE_TRY_CALLER_BEAM: &[u8] =
     include_bytes!("../fixtures/cross_module_try_caller.beam");
 static CROSS_MODULE_TRY_CALLEE_BEAM: &[u8] =
     include_bytes!("../fixtures/cross_module_try_callee.beam");
 // `cross_module_ho_fun_caller` calls `cross_module_ho_fun_callee:min_clock/2`,
 // whose body tail-calls a higher-order BIF (`maps:merge_with/3`) with a
-// closure defined in the CALLEE module. Regression fixture for the
+// closure defined in the callee module. Regression fixture for the
 // tail-HO-BIF cross-module closure dispatch bug: the closure resume must run
-// against the callee's instruction stream, not the caller's. Before the fix
-// it returned garbage or faulted the interpreter (ip-out-of-range).
+// against the callee's instruction stream, not the caller's.
 static CROSS_MODULE_HO_FUN_CALLER_BEAM: &[u8] =
     include_bytes!("../fixtures/cross_module_ho_fun_caller.beam");
 static CROSS_MODULE_HO_FUN_CALLEE_BEAM: &[u8] =
@@ -213,32 +145,30 @@ static NATIVE_GET_STATE_PROBE_BEAM: &[u8] =
 static NODE_EVAL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_eval_probe.beam");
 static NODE_IMPORT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_import_probe.beam");
 static GLOBAL_BEAM: &[u8] = include_bytes!("../fixtures/global.beam");
-/// NIF-5 zstd differential driver (`zstd:compress`/`decompress` via bytecode).
+/// Zstandard differential driver (`zstd:compress`/`decompress` via bytecode).
 static ZSTD_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/zstd_probe.beam");
-// v0.5 Phase 1 (task #70) driver: exercises the prim_file:* +
-// erl_prim_loader:read_file/1 BIFs from interpreted Erlang.
+// Exercises prim_file:* and erl_prim_loader:read_file/1 from interpreted Erlang.
 static FILE_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/file_bif_test.beam");
-// GC accounting observable probe (guards TIER-B GC work, ADR 0008).
+// GC accounting observable probe (ADR 0008).
 // Returns {ComputeResult, MinGcsBefore, MinGcsAfter, RedsBefore, RedsAfter}
 // so the oracle test can assert correctness + accounting monotonicity.
 static GC_STATS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gc_stats_probe.beam");
 static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
-// LATTICE-ACTIVE self-tail accumulator loop fixture: the loop-header test is
-// is_ge (NOT is_eq_exact like gc_stress), so the Tier-2 unboxed lattice stays
+// Self-tail accumulator loop whose header uses `is_ge`, unlike gc_stress's
+// `is_eq_exact`, so the unboxed type lattice stays
 // active across iterations. run/2 is the gc_stress-equivalent workload; sum/3
 // is a constant-addend loop for overflow-deopt testing.
 static LATTICE_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/lattice_loop.beam");
-// K3 allocation-pressure GC trigger probe: builds a large list in one
+// Allocation-pressure GC trigger: builds a large list in one
 // tail-recursive cons burst and returns {MinGcsBefore, MinGcsAfter, ListLen}
-// so the oracle can assert a GC fired DURING the build (mid-slot), not only
+// so the oracle can assert a GC fired during the build, not only
 // after the whole list was consed.
 static ALLOC_PRESSURE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/alloc_pressure_probe.beam");
-// v0.6 observability: statistics(garbage_collection | io) + system_profile/2
-// shape probe for the differential oracle (statistics_profile_oracle.rs).
+// statistics(garbage_collection | io) and system_profile/2 shapes for the
+// differential oracle in statistics_profile_oracle.rs.
 static STATISTICS_PROFILE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/statistics_profile_probe.beam");
-// v0.6 observability: run-queue statistics shape + invariant probe
-// (run_queue_oracle.rs in dreamvm-sched/tests/).
+// Run-queue statistics shapes and invariants for run_queue_oracle.rs.
 static RUN_QUEUE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/run_queue_probe.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
@@ -247,7 +177,7 @@ static NESTED_RECEIVE_SAVEPTR_BEAM: &[u8] =
 static REF_REPLY_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/ref_reply_match.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 perf-bar benchmarks: compute-bound + gen_server ping-pong.
+// Benchmark workloads
 //
 // sieve: Sieve of Eratosthenes over a list; compute-bound list-allocation
 //   stress. Used by crates/dreamvm/benches/sieve.rs at N=100/1000/5000.
@@ -277,8 +207,8 @@ static NATIVE_RECORDS_BEAM: &[u8] = include_bytes!("../fixtures/native_records.b
 static NATIVE_APP_ENV_FACADE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/native_app_env_facade_probe.beam");
 /// Coverage-instrumented module as produced by `cover:compile_beam/1` (OTP 27+
-/// native coverage: `executable_line` opcode markers). NOT a plain-erlc
-/// fixture -- regenerate via fixtures/cover_gen/gen_cover_fixtures.escript.
+/// native coverage: `executable_line` opcode markers). Regenerate it with
+/// `fixtures/cover_gen/gen_cover_fixtures.escript`, not plain `erlc`.
 static COVER_COMPILED_BEAM: &[u8] = include_bytes!("../fixtures/cover_compiled.beam");
 /// Same module compiled with `+beam_debug_info` (`debug_line` opcode markers
 /// for the line-level debugger). Companion to cover_compiled; same generator.
@@ -301,19 +231,16 @@ static XREC_USER_BEAM: &[u8] = include_bytes!("../fixtures/xrec_user.beam");
 // JIT Shape-1 recursion-unwind validation fixtures (non-tail self-recursion).
 static REC_RAISE_BEAM: &[u8] = include_bytes!("../fixtures/rec_raise.beam");
 static REC_HOLD_BEAM: &[u8] = include_bytes!("../fixtures/rec_hold.beam");
-// JIT increment-2 mutual-recursion (SCC) validation fixture.
+// JIT mutual-recursion validation fixture.
 static REC_MUTUAL_BEAM: &[u8] = include_bytes!("../fixtures/rec_mutual.beam");
 // JIT recursion-mode Y-register get_list/put_list validation fixture: `copy/1`
 // saves the list head in a Y slot across the recursive call and re-conses it
 // (`get_list {x,0},{y,0},{x,0}` + `put_list {y,0},{x,0},{x,0}`) -- sieve's
 // saved-P shape minus the list-comprehension helper. Source: sources/rec_saved_y.erl.
 static REC_SAVED_Y_BEAM: &[u8] = include_bytes!("../fixtures/rec_saved_y.beam");
-// JIT call-path perf-harness fixtures (crates/dreamvm/benches/jit_call_paths.rs):
-// jit_tailchain -- general (non-self) tail-call chain (S3e); jit_callext_a/_b --
-// cross-module CallExt loop (the DEOPT-path S7 leg: a recursion-mode body +
-// CallExt cannot coexist); jit_callext_native_drv/_a -- the NATIVE cross-module
-// CallExt lowering (P1/P2) leg: an acyclic caller head making K=4 head-level
-// cross-module CallExts to jit_callext_b:add/2. See each source for rationale.
+// JIT call-path benchmark fixtures (crates/dreamvm/benches/jit_call_paths.rs):
+// a non-self tail-call chain, a cross-module CallExt loop, and an acyclic
+// native CallExt caller. See each source for the workload details.
 static JIT_TAILCHAIN_BEAM: &[u8] = include_bytes!("../fixtures/jit_tailchain.beam");
 static JIT_CALLEXT_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_a.beam");
 static JIT_CALLEXT_B_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_b.beam");
@@ -323,14 +250,14 @@ static JIT_CALLEXT_NATIVE_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callex
 static CALLEXT_BIF_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/callext_bif_loop.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
-// Multi-scheduler M3 + M4 scheduler-fairness fixtures.
+// Multi-scheduler fairness fixtures.
 static FAIRNESS_BALANCED_BEAM: &[u8] = include_bytes!("../fixtures/fairness_balanced.beam");
 static FAIRNESS_PRODUCER_CONSUMER_BEAM: &[u8] =
     include_bytes!("../fixtures/fairness_producer_consumer.beam");
 static FAIRNESS_SPAWN_BURST_BEAM: &[u8] = include_bytes!("../fixtures/fairness_spawn_burst.beam");
 
 // ---------------------------------------------------------------------------
-// G1 user-written callback modules (compiled from sources/g1_*.erl).
+// User-written OTP callback modules (compiled from sources/g1_*.erl).
 // OTP 29.0.1, stdlib-8.0.
 // ---------------------------------------------------------------------------
 
@@ -338,26 +265,26 @@ static G1_COUNTER_BEAM: &[u8] = include_bytes!("../fixtures/g1_counter.beam");
 static G1_CRASHER_BEAM: &[u8] = include_bytes!("../fixtures/g1_crasher.beam");
 static G1_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/g1_supervisor.beam");
 static G1_APP_BEAM: &[u8] = include_bytes!("../fixtures/g1_app.beam");
-// G1b end-to-end driver: exercises gen_server start_link/call/cast/stop.
+// Exercises gen_server start_link/call/cast/stop.
 static G1B_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g1b_driver.beam");
-// G1d supervisor end-to-end driver + dedicated supervisor callback
+// Supervisor lifecycle driver and dedicated callback
 // (`g1_supervisor_drv` wraps `g1_counter` so an external exit(P, kill)
 // drives the restart path without needing the crasher gen_server).
 static G1D_SUP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_driver.beam");
 static G1_SUPERVISOR_DRV_BEAM: &[u8] = include_bytes!("../fixtures/g1_supervisor_drv.beam");
 static G1D_SUP_SMOKE_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_smoke.beam");
 static G1D_SUP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/g1d_sup_probe.beam");
-// ADR 0015 C12 convergence proof: an OTP supervisor supervises a child
-// gen_server end-to-end -- start, call the child, kill it, the supervisor
+// An OTP supervisor owns a child gen_server end to end: start and call the
+// child, kill it, let the supervisor
 // restarts it, then call the restarted child (fresh state). Reuses the
-// committed g1_supervisor_drv + g1_counter callbacks; only the driver is new.
+// committed g1_supervisor_drv and g1_counter callbacks.
 static C12_SUP_GEN_SERVER_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/c12_sup_gen_server_driver.beam");
-// G1d gen_statem two-state on/off FSM callback (priority 2).
+// gen_statem two-state on/off FSM callback.
 static G1D_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/g1d_statem.beam");
 // Config reload: prep_config_change/0, change_application_data/2,
-// and config_change/1. The callback module exports start/2 + stop/1 but NOT
-// config_change/3 (optional), exercising the undef-catch->ok path.
+// and config_change/1. The callback module omits the optional config_change/3
+// callback, exercising the undef-catch->ok path.
 static CFG_RELOAD_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload_driver.beam");
 static CFG_RELOAD_CB_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload_cb.beam");
 // Config reload callback variant: exports config_change/3 and verifies OTP's
@@ -366,7 +293,7 @@ static CFG_RELOAD_DRIVER_V2_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload
 static CFG_RELOAD_CB_V2_BEAM: &[u8] = include_bytes!("../fixtures/cfg_reload_cb_v2.beam");
 
 // ---------------------------------------------------------------------------
-// v0.4 A1a opcode-coverage fixtures.
+// Structural opcode coverage
 // Exercises the 14 structural opcodes: jump, case_end, get_hd/tl/list,
 // get_map_elements, put_map_assoc/exact, is_map/is_tuple, select_tuple_arity,
 // trim, update_record, wait_timeout.
@@ -382,10 +309,10 @@ static FOLDL_CLOSURE_ENV_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/foldl_closure_env_test.beam");
 static PARALLEL_POOL_APPLY_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/parallel_pool_apply_test.beam");
-// meck/proper apply_fun trap+resume (#183/#132): a dynamically-built FUN that
+// A dynamically built fun that mirrors the meck/proper apply pattern and
 // blocks in a `receive` (the meck mock / gen_server pattern), applied via
 // apply/2, erlang:apply/3->fun, direct call, and nested apply. The applied fun
-// must SUSPEND on the empty mailbox and RESUME with its captured env + X-regs
+// must suspend on the empty mailbox and resume with its captured environment and X registers
 // intact -- identical to a direct-call trap+resume. Source:
 // sources/meck_apply_fun_trap_test.erl.
 static MECK_APPLY_FUN_TRAP_TEST_BEAM: &[u8] =
@@ -402,10 +329,10 @@ static APPLY_INTERCEPT_DISPATCH_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/apply_intercept_dispatch_test.beam");
 static MAP_OPS_TEST_BEAM: &[u8] = include_bytes!("../fixtures/map_ops_test.beam");
 static MAPS_FOLD_THROW_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/maps_fold_throw_probe.beam");
-// Chain T: large-map iteration order (100-entry map) and cross-path map equality.
+// Large-map iteration order and cross-path map equality.
 static MAP_LARGE_ITERATION_BEAM: &[u8] = include_bytes!("../fixtures/map_large_iteration.beam");
 static MAP_COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/map_compare.beam");
-// Regression guard: map enumeration over a map whose KEYS are 2-tuples
+// Map enumeration over a map whose keys are 2-tuples
 // (the Phoenix.Tracker.State.replicas shape) must yield {Key, Value}
 // association data via every path -- maps:fold/3, next/1, to_list/1, and the
 // `K := V <- Map` generator -- never a bare key.
@@ -417,7 +344,7 @@ static UPDATE_RECORD_TEST_BEAM: &[u8] = include_bytes!("../fixtures/update_recor
 static WAIT_TIMEOUT_TEST_BEAM: &[u8] = include_bytes!("../fixtures/wait_timeout_test.beam");
 
 // ---------------------------------------------------------------------------
-// v0.4 A1d opcode-coverage fixture.
+// Selective-receive marker opcodes
 // Exercises recv_marker_reserve, recv_marker_bind, recv_marker_use,
 // recv_marker_clear (all four selective-receive marker opcodes).
 // ---------------------------------------------------------------------------
@@ -425,7 +352,7 @@ static WAIT_TIMEOUT_TEST_BEAM: &[u8] = include_bytes!("../fixtures/wait_timeout_
 static RECV_MARKER_TEST_BEAM: &[u8] = include_bytes!("../fixtures/recv_marker_test.beam");
 
 // ---------------------------------------------------------------------------
-// v0.4 A5 fix-pass: ETS basic round-trip fixture.
+// ETS basic round trip
 // Exercises ets:new/2, ets:insert/2, ets:lookup/2, ets:delete/1 from
 // interpreted bytecode via Vm::run_scheduled.
 // ---------------------------------------------------------------------------
@@ -433,7 +360,7 @@ static RECV_MARKER_TEST_BEAM: &[u8] = include_bytes!("../fixtures/recv_marker_te
 static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.beam");
 
 // ---------------------------------------------------------------------------
-// N5 (ADR 0013 section 3): magic-reference conformance fixture.
+// Magic-reference conformance (ADR 0013, section 3)
 // Exercises is_reference/1 on the unnamed-table tid and on a compiled
 // match-spec handle (ets:match_spec_compile/1), plus the round-trip that
 // both remain usable for their respective ets:*/N operations.
@@ -442,23 +369,21 @@ static ETS_BASIC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_basic_test.b
 static ETS_MAGIC_REF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_magic_ref_test.beam");
 
 // ---------------------------------------------------------------------------
-// #54 chunk 7: receive-park inside ets:foldl regression pin.
+// Receive parking inside ets:foldl.
 // The closure does `receive after 0` on every element, exercising the
-// trap+resume substrate (PendingApplyFun + WaitingForTimeout) that replaced
-// the synchronous apply_fun_inner recursion.  Pre-#54 this path would
-// promote to apply_fun_interp_fault; post-#54 it parks + resumes correctly.
+// trap-and-resume substrate (PendingApplyFun and WaitingForTimeout).
 // ---------------------------------------------------------------------------
 
 static ETS_FOLDL_RECEIVE_PARK_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/ets_foldl_receive_park_test.beam");
 
-// GAP-11: ets:foldl threading a heap-record accumulator through a DEEP
+// ets:foldl threads a heap-record accumulator through a deep
 // pure-Erlang callback call (the `dialyzer_codeserver:ets_dict_to_dict/1`
 // shape). The callback GCs mid-fold; the accumulator must survive.
 static ETS_FOLDL_DEEP_ACC_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/ets_foldl_deep_acc_test.beam");
 
-// GAP-14: `ets:foldl/3` reached via a TAIL call (`call_ext_only`), threading an
+// `ets:foldl/3` reached through a tail call (`call_ext_only`), threading an
 // accumulator through `dict:store/3` -- the `dialyzer_codeserver:
 // ets_dict_to_dict/1` shape that gates the dialyzer PLT build. The tail
 // dispatch arm popped the closure-entry sentinel and resumed at the closure
@@ -468,34 +393,34 @@ static ETS_FOLDL_TAIL_CALL_RESUME_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/ets_foldl_tail_call_resume_test.beam");
 
 // ---------------------------------------------------------------------------
-// #135: nested HO BIF stack regression pin.
+// Nested higher-order BIF continuations.
 // An outer ets:foldl whose closure calls an inner ets:foldl -- exercises the
-// Vec<PendingApplyFun> stack introduced in #135. Pre-#135 the inner fold's
-// ApplyFunCall would overwrite the outer continuation (single-slot clobber).
+// `Vec<PendingApplyFun>` stack. The inner fold must not overwrite the outer
+// continuation.
 // ---------------------------------------------------------------------------
 
 static NESTED_HO_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/nested_ho_bif_test.beam");
 
-// NIF-2 typed-conversion dogfood: echo/1 round-trips any term; make_point/2
+// Typed conversion fixture: echo/1 round-trips any term; make_point/2
 // builds a map the Erlang way; sum_point/1 consumes a map. Lets dreamvm-nif's
-// Decode/Encode dogfood a real VM round-trip (ADR 0025).
+// Decode and Encode exercise a real VM round trip (ADR 0025).
 static NIF_CONVERT_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/nif_convert_fixture.beam");
 
-// NIF-3 resource dogfood: echo/1 round-trips a Rust-built Resource<T> term
+// Resource fixture: echo/1 round-trips a Rust-built Resource<T> term
 // through real bytecode; resource_info/0,1 call the first-party
 // `dreamvm:resource_info` observability BIFs so the native dispatch route is
-// exercised end-to-end (ADR 0025, NIF-3).
+// exercised end to end (ADR 0025).
 static NIF_RESOURCE_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/nif_resource_fixture.beam");
 
 // ---------------------------------------------------------------------------
-// on_load execution fixtures (v0.6 G1 on_load actual execution).
+// on_load execution
 //
 // Two fixtures exercise the on_load hook protocol:
 //   - `on_load_ok`: `-on_load(init/0)` where `init/0` writes to
-//     `persistent_term` and returns `ok`. Proves the hook fires and side
+//     `persistent_term` and returns `ok`, checking that side
 //     effects land before the module is visible.
 //   - `on_load_fail`: `-on_load(init/0)` where `init/0` returns
-//     `{error, init_failed}`. Proves the module is rolled back (stays
+//     `{error, init_failed}`, checking that the module is rolled back (stays
 //     undef) when the hook returns non-ok.
 //
 // OTP reference: code_server.erl:schedule_on_load, beam_bif_load.c,
@@ -517,10 +442,10 @@ static NATIVE_WRAPPER_CALL_BEAM: &[u8] = include_bytes!("../fixtures/native_wrap
 static BIGNUM_LITERAL_BEAM: &[u8] = include_bytes!("../fixtures/bignum_literal.beam");
 
 // ---------------------------------------------------------------------------
-// Inline wide-integer operand coverage fixture (v0.5 A5).
+// Inline wide-integer operand coverage fixture.
 // Each function returns or operates on an inline integer constant that the
 // OTP compiler folds into an `i`-tag operand wider than i64. erly-beam-disasm
-// (post ERLY-2) yields `Operand::BigInteger`, which the IR lowerer must
+// erly-beam-disasm yields `Operand::BigInteger`, which the IR lowerer must
 // promote to a full-precision `Repr::BigInt` while honouring eager demote
 // (i64::MAX stays a small Int). Distinct from the LitT ETF path above.
 // ---------------------------------------------------------------------------
@@ -538,7 +463,7 @@ static BIGNUM_INLINE_BEAM: &[u8] = include_bytes!("../fixtures/bignum_inline.bea
 static BIGNUM_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/bignum_arith.beam");
 static FLOAT_ARITH_BEAM: &[u8] = include_bytes!("../fixtures/float_arith.beam");
 static LOGGER_CALLS_BEAM: &[u8] = include_bytes!("../fixtures/logger_calls.beam");
-// #54 chunk 6: telemetry handler attach+execute probe.
+// Telemetry handler attach-and-execute probe.
 // The probe calls telemetry:attach/4 from inside a lists:foreach closure to
 // exercise the apply_fun trap+resume path that replaced the no-op intercepts.
 // Telemetry module files (telemetry.beam, telemetry_handler_table.beam, etc.)
@@ -555,18 +480,17 @@ static TELEMETRY_ATTACH_MANY_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/telemetry_attach_many_probe.beam");
 
 // ---------------------------------------------------------------------------
-// v0.5 A1: real binary pattern matching.
+// Binary pattern matching
 // Exercises bs_start_match3, the bs_match command interpreter, and bs_get_tail
 // on byte-aligned binaries (the HTTP/header/proc_lib parsing shape).
 // ---------------------------------------------------------------------------
 static BIN_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bin_match.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 bit-binary chunk 2: the MATCH side returns sub-byte BitBinary tails.
+// Matching sub-byte BitBinary tails
 // Clauses that bind a genuinely non-byte-aligned sub-binary (<<Tag:3,
-// Rest/bitstring>>) and re-match it. Before chunk 2 every such clause raised
-// UnsupportedInstruction ("bitstring deferred"); now the tail is a real
-// Repr::BitBinary. Drives bs_match Binary/get_tail, bs_get_binary2 (fixed
+// Rest/bitstring>>) and re-match it. Drives bs_match Binary/get_tail,
+// bs_get_binary2 (fixed
 // sub-byte), bs_start_match4 seeding from a BitBinary, and the transitively
 // unblocked bs_get_integer2 (unaligned) / bs_get_utf8 / bs_get_utf16 /
 // bs_get_float2 in a clause that also binds a sub-byte tail.
@@ -574,17 +498,16 @@ static BIN_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bin_match.beam");
 static BIN_MATCH_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_match_bits.beam");
 
 // ---------------------------------------------------------------------------
-// P0 HTTP/2 bit-syntax fix: a FAILED sub-byte `bs_match` must leave the source
+// A failed sub-byte `bs_match` must leave the source
 // binary intact for the next clause. The OTP compiler saves the start position
 // (bs_get_position) before the match and restores it (bs_set_position) on the
-// fail label, then bs_get_tail rebinds the original binary. Before the fix
-// DREAM leaked the advanced offset into the fall-through clause
-// (`{fallthrough,0}` where OTP sees `{fallthrough,1}`), breaking every failable
-// sub-byte clause -- notably hpax/HPACK HTTP/2 header decoding. Oracle values
+// fail label, then bs_get_tail rebinds the original binary. This behavior is
+// required by failable sub-byte clauses such as hpax/HPACK HTTP/2 header
+// decoding. Oracle values are
 // pinned against OTP 29.0.1 in interp_oracle.toml.
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
-// Bit-syntax differential sweep: float SEGMENT MATCHING, NaN/inf rejection.
+// Bit-syntax float matching and non-finite-value rejection.
 // Matching `<<F:N/float>>` (16/32/64) against NaN or +/-inf bytes must FAIL the
 // clause (OTP's erts_bs_get_float_2 ERTS_FP_ERROR_THOROUGH -> THE_NON_VALUE,
 // erl_bits.c:574-592), not bind the non-finite float. Construction of a
@@ -598,19 +521,18 @@ static BS_MATCH_FAIL_RESTORE_BEAM: &[u8] = include_bytes!("../fixtures/bs_match_
 static BS_U64_FASTPATH_BEAM: &[u8] = include_bytes!("../fixtures/bs_u64_fastpath.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 bit-binary chunk 4: type-test and size BIFs on sub-byte BitBinary.
+// Type and size BIFs on sub-byte BitBinary values
 // Exercises bit_size/1, byte_size/1, and is_binary/1 on Repr::BitBinary
-// values produced by the chunk-2 match path, plus byte-aligned controls.
+// values produced by the match path, plus byte-aligned controls.
 // Sub-byte tails are extracted via bs_match / bs_get_tail from byte-aligned
 // binary inputs; the tail crosses a function boundary to prevent compile-time
-// constant folding. This fixture is the oracle vehicle for chunk 4; the BIF
-// correctness (bif_is_bitstring, bif_bit_size, bif_byte_size) is verified
+// constant folding. The BIF behavior is verified
 // against the expected OTP 29.0.1 values in interp_oracle.toml.
 // ---------------------------------------------------------------------------
 static BITSTRING_PREDICATES_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_predicates.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 bit-binary chunk 5: the Repr::Binary-consumer audit.
+// Whole-byte consumers receiving sub-byte values
 // Sweeps the whole-byte-only consumers that must badarg on a sub-byte
 // Repr::BitBinary (binary_to_list/1, binary_to_atom/2, binary_part/3), the
 // split_binary/2 path that ACCEPTS a sub-byte bitstring (second half may be
@@ -622,20 +544,20 @@ static BITSTRING_PREDICATES_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_
 static BITSTRING_BADARG_BEAM: &[u8] = include_bytes!("../fixtures/bitstring_badarg.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 bit-binary arc closing proof: json:decode/encode non-ASCII differential.
+// Non-ASCII JSON encode/decode differential
 // Exercises OTP 27+ `json.beam` (pure Erlang, auto-loads) on non-ASCII UTF-8
 // inputs: \uXXXX escape decoding (hex_to_int + <<SAcc/binary, CP/utf8>>
 // construction), raw multi-byte UTF-8 via the utf8t/utf8s table path, surrogate
 // pair decoding (U+1F600 via D83D/DE00), array of unicode strings, map decode
 // with unicode key (extracted by known key bytes), and encode/decode round-trips
-// for 2-, 3-, and 4-byte UTF-8 binaries. All expected values pinned against
-// OTP 29.0.1 in interp_oracle.toml. Closes the sole bit-binary arc residual.
+// for 2-, 3-, and 4-byte UTF-8 binaries. Expected values are pinned against
+// OTP 29.0.1 in interp_oracle.toml.
 // ---------------------------------------------------------------------------
 static JSON_DECODE_UNICODE_BEAM: &[u8] = include_bytes!("../fixtures/json_decode_unicode.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 OTP-27 `json` module encode/decode byte/structural differential.
-// Broadens the json_decode_unicode proof to the full lane surface: encode key
+// OTP `json` encode/decode byte and structure differential.
+// Covers encode key
 // ordering (small-map term order), float formatting (~p shortest), string
 // escaping (quote/backslash/control/raw-unicode), decode int-vs-float, surrogate
 // pairs, whitespace tolerance, duplicate keys, and the decode error reason
@@ -644,7 +566,7 @@ static JSON_DECODE_UNICODE_BEAM: &[u8] = include_bytes!("../fixtures/json_decode
 // ---------------------------------------------------------------------------
 static JSON_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/json_differential.beam");
 // ---------------------------------------------------------------------------
-// v0.6 OTP `json` encode/2 (custom encoder) and decode/3 (custom decoder map)
+// OTP `json` encode/2 (custom encoder) and decode/3 (custom decoder map)
 // differential. Extends json_differential to the higher-order surfaces:
 // custom atom / null encoding via encode/2, encode_key_value_list/2, and the
 // decode/3 decoder-map callbacks (object_push/3, object_finish/2,
@@ -653,7 +575,7 @@ static JSON_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/json_differen
 // ---------------------------------------------------------------------------
 static JSON_ENCODE2_DECODE3_BEAM: &[u8] = include_bytes!("../fixtures/json_encode2_decode3.beam");
 // ---------------------------------------------------------------------------
-// v0.6 OTP `base64` (stdlib, pure Erlang) encode/decode differential.
+// OTP `base64` encode/decode differential.
 // Sweeps encode/1,2 (urlsafe + padding options), decode/1,2, mime_decode/1,
 // encode_to_string/1, decode_to_string/1, mime_decode_to_string/1,
 // round-trip identity, and the four distinct error shapes (badarg / badarith /
@@ -663,7 +585,7 @@ static JSON_ENCODE2_DECODE3_BEAM: &[u8] = include_bytes!("../fixtures/json_encod
 static BASE64_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/base64_differential.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 OTP uri_string (RFC 3986) parse/recompose/normalize/percent-coding
+// OTP uri_string (RFC 3986) parse/recompose/normalize/percent-coding
 // differential. Drives the committed otp/uri_string.beam (+ its pure-Erlang
 // deps string/unicode/binary/proplists) and asserts byte/structural equality
 // with OTP 29.0.1 -- including the error-VALUE tuple shapes (uri_string never
@@ -686,7 +608,7 @@ static URI_STRING_DIFFERENTIAL_BEAM: &[u8] =
 static STRING_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/string_differential.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 opcode 121: bs_test_tail2 -- standalone tail-size assertion.
+// bs_test_tail2 standalone tail-size assertion.
 // Exercises the pre-OTP-25 form of the exact-remaining-bits check. OTP 25+
 // compilers fold this into bs_match's ensure_exactly command; the standalone
 // opcode still appears in .beam files compiled with OTP <= 24.
@@ -696,7 +618,7 @@ static STRING_DIFFERENTIAL_BEAM: &[u8] = include_bytes!("../fixtures/string_diff
 static BS_TEST_TAIL2_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/bs_test_tail2_fixture.beam");
 
 // ---------------------------------------------------------------------------
-// v0.5 A2: real binary construction.
+// Binary construction
 // Exercises the bs_create_bin combined opcode across integer (big/little),
 // binary/all, utf8, float, string-literal, append, and sub-byte WS-header
 // segments. OTP 28 emits only bs_create_bin for construction.
@@ -704,8 +626,8 @@ static BS_TEST_TAIL2_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/bs_test_t
 static BIN_CONSTRUCT_BEAM: &[u8] = include_bytes!("../fixtures/bin_construct.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 bit-binary chunk 3: sub-byte binary CONSTRUCTION results.
-// Mirror of bin_match_bits (chunk 2). Each clause constructs a genuinely
+// Sub-byte binary construction results
+// Each clause constructs a genuinely
 // non-byte-aligned bitstring via bs_create_bin (BinaryBuilder::finish now
 // returns Term::bitstring, demoting byte-aligned results to Repr::Binary and
 // keeping sub-byte results as Repr::BitBinary; BuildError::Unaligned deleted).
@@ -713,13 +635,12 @@ static BIN_CONSTRUCT_BEAM: &[u8] = include_bytes!("../fixtures/bin_construct.bea
 // sub-byte BitBinary source (concat), appending a sub-byte field to a whole
 // binary, and the canonical-demote control (a byte-multiple construction comes
 // back as Repr::Binary). Each function re-matches the constructed value back
-// into the integers it was built from -- no bit_size/byte_size on a BitBinary
-// (those size BIFs are chunk 4).
+// into the integers it was built from.
 // ---------------------------------------------------------------------------
 static BIN_CONSTRUCT_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_construct_bits.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 opcode-coverage: bs_skip_utf16 (opcode 141) + bs_skip_utf32 (opcode 143).
+// bs_skip_utf16 and bs_skip_utf32 opcode coverage.
 // Exercises the skip (discard-without-binding) forms of the UTF-16 and UTF-32
 // match opcodes across big-endian and little-endian variants, BMP and
 // supplementary codepoints, and truncation / invalid-codepoint rejection.
@@ -728,7 +649,7 @@ static BIN_CONSTRUCT_BITS_BEAM: &[u8] = include_bytes!("../fixtures/bin_construc
 static BS_SKIP_UTF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/bs_skip_utf_test.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 maps:iterator/2 with a *fun* comparator Order. Exercises the CallExt
+// maps:iterator/2 with a function comparator. Exercises the CallExt
 // routing that sends the fun-Order form to the maps HO BIF table (the
 // atom-Order forms stay on the regular maps:iterator/2 BIF). Each function
 // builds a map, makes a fun-ordered iterator, and walks it with maps:next/1.
@@ -746,17 +667,13 @@ static MAPS_ITERATOR_FUN_BEAM: &[u8] = include_bytes!("../fixtures/maps_iterator
 static MAPS_ADVANCED_DIFF_BEAM: &[u8] = include_bytes!("../fixtures/maps_advanced_diff.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 opcode-coverage: put_record (opcode 189) -- OTP-29 native-record
-// construction and update.
+// put_record opcode coverage for OTP native-record construction and update.
 //
-// Exercises the `put_record` lowering stub that was added so that OTP-29+
-// compiled modules containing native-record construction ops load cleanly
-// without an `UnsupportedOpcode` error.  The fixture exports `make/2` (fresh
-// creation, `Src=nil`) and `update/3` (copy-update, `Src=register`).
+// The fixture exports `make/2` (fresh creation, `Src=nil`) and `update/3`
+// (copy-update, `Src=register`).
 //
-// DREAM stubs opcode 189 as raising `error:{badrecord, Id}` when reached;
-// this fixture is used to verify loader acceptance, not execution correctness.
-// Full native-record runtime support is deferred pending `Repr::NativeRecord`.
+// DREAM currently raises `error:{badrecord, Id}` when opcode 189 is reached;
+// This fixture checks loader acceptance rather than execution correctness.
 //
 // OTP source: `erts/emulator/beam/erl_record.c`
 //   `erl_create_local_native_record`, `erl_update_native_record`;
@@ -772,12 +689,12 @@ static PUT_RECORD_TEST_BEAM: &[u8] = include_bytes!("../fixtures/put_record_test
 // the register (O(1)) rather than cloning it (O(N)), giving O(total_size)
 // for the hot <<Acc/binary, X>> loop.
 // OTP: bs_instrs.tab:285 (erts_bs_init_writable), beam_ssa_codegen.erl
-// (private_append SSA uniqueness proof).
+// (private_append SSA uniqueness analysis).
 // ---------------------------------------------------------------------------
 static WRITABLE_BINARY_BEAM: &[u8] = include_bytes!("../fixtures/writable_binary.beam");
 
 // ---------------------------------------------------------------------------
-// v0.4 G3: hot reload polish fixture.
+// gen_server code_change/3 lifecycle
 // Exercises code_change/3 callback via sys:suspend + sys:change_code +
 // sys:resume; validates the full gen_server system_code_change/4 chain.
 // OTP: gen_server.erl:2667, sys.erl:do_cmd/8 (suspended + change_code arm).
@@ -786,13 +703,13 @@ static WRITABLE_BINARY_BEAM: &[u8] = include_bytes!("../fixtures/writable_binary
 static G3_CODE_CHANGE_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_code_change_test.beam");
 
 // ---------------------------------------------------------------------------
-// Scenario 1 (DREAM 2PC) rolling-upgrade sentinel (v1 and v2).
+// Two-phase rolling-upgrade sentinel (v1 and v2)
 //
 // `dreamvm_rolling_sentinel` (v1) exports `which/0 -> v1`.
 // `dreamvm_rolling_sentinel_v2` has the same *module name* (`dreamvm_rolling_sentinel`)
 // but returns `v2` from `which/0`. Both are needed by the 2PC rolling-upgrade
-// smoke test in `crates/dreamvm-code-server-cluster/tests/rolling_upgrade_2pc.rs`:
-// the test pre-loads v1 on every node, then runs a 2PC reload with v2 bytecode
+// test in `crates/dreamvm-code-server-cluster/tests/rolling_upgrade_2pc.rs`:
+// the test pre-loads v1 on every node, then runs a two-phase reload with v2 bytecode
 // and asserts atomicity before/after the commit across all 3 instances.
 // ---------------------------------------------------------------------------
 
@@ -802,7 +719,7 @@ static DREAMVM_ROLLING_SENTINEL_V2_BEAM: &[u8] =
     include_bytes!("../fixtures/dreamvm_rolling_sentinel_v2.beam");
 
 // ---------------------------------------------------------------------------
-// C.3 failure-path fixtures: code_change/3 error paths.
+// code_change/3 error paths
 // Verify OTP semantics for the three code_change failure modes:
 //   g3_cc_error_test:     code_change/3 returns {error, Reason}
 //                         -> sys:change_code returns {error, {error, Reason}}
@@ -817,7 +734,7 @@ static DREAMVM_ROLLING_SENTINEL_V2_BEAM: &[u8] =
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// G3 gen_statem code_change/4 fixture.
+// gen_statem code_change/4
 // Exercises code_change/4 (arity 4, not 3) via sys:change_code on a gen_statem.
 // OTP: gen_statem:system_code_change/4 (gen_statem.erl:3398) dispatches
 //   try Module:code_change(OldVsn, State, Data, Extra) -> {ok, NewState, NewData}.
@@ -827,7 +744,7 @@ static DREAMVM_ROLLING_SENTINEL_V2_BEAM: &[u8] =
 static G3_STATEM_CC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_statem_cc_test.beam");
 
 // ---------------------------------------------------------------------------
-// G6 gen_statem callback-mode + feature probes.
+// gen_statem callback modes and actions
 //
 // Five probes cover the two callback modes and four advanced features that
 // often break independently:
@@ -843,8 +760,8 @@ static G3_STATEM_CC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_statem_cc_
 //                             shorthand), state_timeout, generic_timeout;
 //                             all use Time=0 for deterministic immediate firing.
 //
-// The g6_statem_adv_* probes drive the ADVANCED callback semantics against
-// the REAL timer wheel and pin the exact callback / timeout ordering that
+// The g6_statem_adv_* probes drive additional callback semantics against
+// the timer wheel and check callback and timeout ordering that
 // routes into DREAM's timer + selective-receive BIFs (gen_statem itself runs
 // as OTP stdlib bytecode, so any divergence is in the underlying substrate):
 //   g6_statem_adv_postpone_order  -- postpone re-delivery is FIFO and ahead
@@ -861,7 +778,7 @@ static G3_STATEM_CC_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_statem_cc_
 //                                    not on keep_state.
 //   g6_statem_adv_repeat_state    -- repeat_state re-fires the enter callback.
 //   g6_statem_adv_stop_and_reply  -- {stop_and_reply, R, Replies, D} answers
-//                                    the call THEN terminates (terminate/3
+//                                    the call, then terminates (terminate/3
 //                                    runs, the server is gone after).
 //   g6_statem_adv_enter_loop      -- gen_statem:enter_loop/4,5 turns a
 //                                    proc_lib process into a live state machine
@@ -908,7 +825,7 @@ static G6_STATEM_ADV_FORMAT_STATUS_BEAM: &[u8] =
 /// Phoenix-Channel-like gen_statem composed stress probe: drives a single
 /// interleaved event sequence (postponed pushes + postponed await CALLS, a
 /// transition that carries a next_event, state_enter callbacks, and a generic
-/// heartbeat timeout) and self-asserts the exact OTP-29.0.1 callback /
+/// heartbeat timeout) and checks the OTP-29.0.1 callback,
 /// transition / timeout trace. Pins the postpone-vs-next_event-vs-state_enter
 /// ordering and reply-from-a-different-state contract that Phoenix Channels
 /// lean on. Any divergence routes into DREAM's timer / message-ordering /
@@ -926,27 +843,24 @@ static STATEM_CALL_TIMEOUT_ASYNC_BEAM: &[u8] =
 
 /// gen_statem composed stress probe: same-slot multi-timeout ordering, an
 /// immediate next_event vs three zero-deadline generic timeouts, and
-/// hibernate-then-timeout wakeup. Verifies the just-landed monitor/hibernate
+/// hibernate-then-timeout wakeup. Verifies that monitor/hibernate
 /// interaction wakes the process for a real-deadline timeout while hibernating.
 /// Self-asserts the OTP-29.0.1 trace; divergence routes into DREAM's timer /
 /// message-ordering / selective-receive BIFs.
 static STATEM_HIBERNATE_SLOTS_BEAM: &[u8] =
     include_bytes!("../fixtures/statem_hibernate_slots.beam");
 
-/// Hibernation's two load-bearing duties, self-asserted against OTP 29 for BOTH
+/// Hibernation behavior checked against OTP 29 for both
 /// `erlang:hibernate/0` (the OTP-28+ `i_hibernate` instruction) and
-/// `erlang:hibernate/3` (the BIF): the full-sweep SHRINK
+/// `erlang:hibernate/3` (the BIF): full-sweep shrinking
 /// (`erts_garbage_collect_hibernate`, `erl_gc.c:973` -- BEAM-visible through
-/// `process_info(P, total_heap_size)`), and the NON-EMPTY-MAILBOX GUARD
+/// `process_info(P, total_heap_size)`) and the non-empty-mailbox guard
 /// (`erts_hibernate` skips the GC and stays runnable when anything is already
-/// queued, `beam_common.c:1568`). DREAM did neither for `hibernate/0` and
-/// neither guard for `hibernate/3`: idle `gen_server`s reclaimed nothing (OTP
-/// 29's `gen_server:loop_hibernate` calls `erlang:hibernate/0`), and a hibernate
-/// with a queued message parked FOREVER -- the message was already delivered, so
-/// no wake was coming. `probe/0` returns `ok` only if all four arms hold.
+/// queued, `beam_common.c:1568`). `probe/0` returns `ok` only when both
+/// contracts hold for both arities.
 static HIBERNATE_RECLAIM_BEAM: &[u8] = include_bytes!("../fixtures/hibernate_reclaim.beam");
 
-/// gen_statem composed stress probe: a state_timeout that fires WHILE events
+/// gen_statem composed stress probe: a state_timeout that fires while events
 /// sit postponed (the postpones are keep_state, so the deadline survives), then
 /// those postponed events re-deliver across a repeat_state re-entry. Pins the
 /// state_timeout-survives-postpone + postpone-queue-across-repeat_state ordering
@@ -955,7 +869,7 @@ static STATEM_STATE_TIMEOUT_POSTPONE_BEAM: &[u8] =
     include_bytes!("../fixtures/statem_state_timeout_postpone.beam");
 
 // ---------------------------------------------------------------------------
-// v0.6 process-model fixtures: async unlink protocol, error_handler flag,
+// Process-model fixtures: async unlink protocol, error_handler flag,
 // max_heap_size flag.
 // ---------------------------------------------------------------------------
 
@@ -977,14 +891,14 @@ static UNLINK_ACK_PROTOCOL_BEAM: &[u8] = include_bytes!("../fixtures/unlink_ack_
 
 /// Unlink-before-kill BEAM-compat regression: a non-trapping caller does
 /// `spawn_link(P)`, `unlink(P)`, `exit(P, kill)`, then `spawn_link(P2)`. The
-/// caller must SURVIVE -- per OTP, `unlink/1` severs the caller's half of the
+/// caller must survive: per OTP, `unlink/1` severs the caller's half of the
 /// link from the caller's view immediately, so the `kill` exit propagated back
 /// over the now-severed link is discarded. OTP `erl_proc_sig_queue.c`
 /// exit-signal handler: `unlinking` link -> `ignore = destroy = 1`.
 static UNLINK_KILL_SEVER_BEAM: &[u8] = include_bytes!("../fixtures/unlink_kill_sever.beam");
 
 /// kill_uncatchable_in_receive: an `exit(Child, kill)` to a process parked in a
-/// `receive` (with or without `after`) must terminate it UNTRAPPABLY -- never as
+/// `receive` (with or without `after`) must terminate it untrappably, never as
 /// a catchable `exit:killed` an enclosing `try` can swallow. The supervisor
 /// force-kill escalation path. OTP `erl_proc_sig_queue.c:4768-4782`:
 /// `erts_set_self_exiting(c_p, killed)`, bypassing the catch stack (EXF_PANIC).
@@ -996,52 +910,51 @@ static KILL_UNCATCHABLE_IN_RECEIVE_BEAM: &[u8] =
 static ERROR_HANDLER_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/error_handler_flag.beam");
 
 /// Cross-process `process_info(B, current_stacktrace)` snapshot oracle
-/// (observability O4a, ADR 0016). A introspects B parked in a known
-/// non-tail call chain; the reply is served via the O4a introspection signal.
+/// (ADR 0016). A introspects B parked in a known non-tail call chain; the
+/// reply is served through the process introspection signal.
 static PROCESS_INFO_CROSS_STACKTRACE_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_cross_stacktrace.beam");
 
-/// Cross-process `process_info/2` snapshot oracle for the O4b key set
-/// (observability O4b, ADR 0016): `dictionary`, `{dictionary, Key}`,
+/// Cross-process `process_info/2` snapshot oracle for `dictionary`,
+/// `{dictionary, Key}`,
 /// `stack_size`, `catchlevel`, `label`, `backtrace`. A introspects B (parked in
 /// a `receive` inside a live `try`, with a seeded pdict + process label); the
-/// replies are served via the O4a introspection signal + shared builder.
+/// replies are served through the process introspection signal and shared builder.
 static PROCESS_INFO_CROSS_O4B_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_cross_o4b.beam");
 
-/// Cross-process `process_info/2` snapshot oracle for the O4c key set
-/// (observability O4c, ADR 0016): `current_function`, `current_location`,
+/// Cross-process `process_info/2` snapshot oracle for `current_function`,
+/// `current_location`,
 /// `garbage_collection_info`. A introspects B (parked in a `receive` at the
-/// innermost frame of a known call chain) for each O4c key, plus a self
-/// garbage_collection_info probe; the replies are served via the O4a
+/// innermost frame of a known call chain), plus a self
+/// garbage_collection_info probe; the replies are served through the
 /// introspection signal + shared builder.
 static PROCESS_INFO_CROSS_O4C_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_cross_o4c.beam");
 
-/// Cross-process `process_info(B, [Key, ...])` LIST-form oracle (observability
-/// O4a, ADR 0016; DT-CT-3). A introspects B parked in a known non-tail chain
-/// with a MIX of snapshot keys (current_stacktrace, dictionary) and layer-6
+/// Cross-process `process_info(B, [Key, ...])` list-form oracle (ADR 0016).
+/// A introspects B parked in a known non-tail chain
+/// with a mix of snapshot keys (current_stacktrace, dictionary) and ordinary
 /// keys (messages, registered_name, status); the list form must return the
-/// same `{Key, Value}` pairs, same order, as N single-key calls (ALWAYS_WRAP).
+/// same `{Key, Value}` pairs, in the same order, as N single-key calls.
 /// See `sources/process_info_cross_list.erl`.
 static PROCESS_INFO_CROSS_LIST_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_cross_list.beam");
 
-/// Cross-process `process_info/2` over a TASK-LESS target (runtime_tools +
-/// observer backend sweep). Folds the single-key + list snapshot forms over the
-/// whole process list, including a task-less runtime helper that never runs a
-/// slot, proving no call hangs. See
+/// Cross-process `process_info/2` over a target with no scheduled task. Folds
+/// single-key and list snapshot forms over the whole process list, including a
+/// runtime helper that never runs a slot, and checks that no call hangs. See
 /// `sources/process_info_taskless.erl`.
 static PROCESS_INFO_TASKLESS_BEAM: &[u8] = include_bytes!("../fixtures/process_info_taskless.beam");
 
-/// `process_info(self(), [dictionary | _])` list-form must return the LIVE
-/// pdict (not the layer-6 stub's `[]`). See
+/// `process_info(self(), [dictionary | _])` must return the live process
+/// dictionary. See
 /// `sources/process_info_self_list_dict.erl`.
 static PROCESS_INFO_SELF_LIST_DICT_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_self_list_dict.beam");
 
-/// Cross-process `process_info/2` over OFF-SLOT parked states (HIBERNATED,
-/// SUSPENDED, plain WAITING). A hibernated / suspended target never reaches a
+/// Cross-process `process_info/2` over hibernated, suspended, and waiting
+/// states. A hibernated or suspended target never reaches a
 /// dispatch slot, so its snapshot keys are served from saved task state; this
 /// fixture pins the OTP 29.0.1 values (hibernate -> `{erlang, hibernate, 3}` +
 /// `{status, waiting}`; suspend -> `{status, suspended}` + the parked frame).
@@ -1050,10 +963,10 @@ static PROCESS_INFO_BLOCKED_STATES_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_blocked_states.beam");
 
 /// `soft_purge` / `check_process_code` live-frame correctness oracle
-/// (observability O4d, ADR 0016): a worker parked WITH a live frame in the OLD
+/// (ADR 0016): a worker parked with a live frame in the old
 /// instance of a module across a hot reload must keep `code:soft_purge/1` from
 /// succeeding (`false`); once the worker exits, soft_purge succeeds (`true`).
-/// The Phoenix-rolling-reload proof. Driven by
+/// This models a Phoenix rolling reload. Driven by
 /// `dreamvm-sched/tests/purge_live_frame_oracle.rs`, which stages the two
 /// generations.
 static PURGE_LIVE_FRAME_BEAM: &[u8] = include_bytes!("../fixtures/purge_live_frame.beam");
@@ -1068,48 +981,46 @@ static TRY_AFTER_RERAISE_CLASS_BEAM: &[u8] =
 /// OTP `bif.c::process_flag_2` am_max_heap_size arm; `erl_gc.c` kill path.
 static MAX_HEAP_SIZE_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/max_heap_size_flag.beam");
 
-/// max_heap_size monitor DOWN reason regression (F2): monitor a process killed
+/// `max_heap_size` monitor regression: monitor a process killed
 /// by max_heap_size enforcement; assert DOWN reason = `killed`.
 /// OTP `erl_gc.c:1177` `erts_set_self_exiting(c_p, am_killed)`; gc_SUITE:202.
 static MAX_HEAP_SIZE_MONITOR_DOWN_BEAM: &[u8] =
     include_bytes!("../fixtures/max_heap_size_monitor_down.beam");
 
-/// M1: on-heap mailbox flood folds into max_heap_size by word-size -> killed.
+/// An on-heap mailbox contributes to `max_heap_size`, so the flood is killed.
 /// OTP `erl_gc.c:616-625` (msgq fold) + `:1174-1177` (kill, reason `killed`).
 static MAX_HEAP_SIZE_MAILBOX_FLOOD_BEAM: &[u8] =
     include_bytes!("../fixtures/max_heap_size_mailbox_flood.beam");
 
-/// M1 negative gate: off_heap mailbox is NOT counted by max_heap_size; the
+/// An off-heap mailbox does not contribute to `max_heap_size`, so the
 /// same flood survives. OTP `erl_message.c:667-686` (off-heap, never folded).
 static MAX_HEAP_SIZE_OFFHEAP_MAILBOX_BEAM: &[u8] =
     include_bytes!("../fixtures/max_heap_size_offheap_mailbox.beam");
 
-/// M3: additive max_message_queue_len cap. Cap armed -> consumer dies with
+/// Additive max_message_queue_len cap. Cap armed -> consumer dies with
 /// `{message_queue_overflow, N}`; cap off -> drains in FIFO order (== C BEAM).
 static MAILBOX_CAP_OVERFLOW_BEAM: &[u8] = include_bytes!("../fixtures/mailbox_cap_overflow.beam");
 
-/// M3: with the cap armed but mailbox kept under it, FIFO + selective-receive
+/// With the cap armed but mailbox kept under it, FIFO and selective-receive
 /// semantics are untouched (the cap is a kill backstop, not a mailbox mutation).
 static MAILBOX_CAP_FIFO_INTACT_BEAM: &[u8] =
     include_bytes!("../fixtures/mailbox_cap_fifo_intact.beam");
 
-// Chain B trace hooks: emit_return_to, emit_send, emit_recv, emit_spawn, emit_exit, emit_gc.
+// Trace hooks: emit_return_to, emit_send, emit_recv, emit_spawn, emit_exit, emit_gc.
 static TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_events.beam");
 
-// `erlang:trace_pattern/3` wildcard MATCH-COUNT differential: a module-wildcard
+// `erlang:trace_pattern/3` wildcard match-count differential: a module wildcard
 // pattern returns the number of functions matched (exported for `global`, all
 // for `[local]` / `[call_count]`), not a constant 1. Driven by
 // trace_pattern_count_oracle.rs (full-boot harness, fixture traces itself).
 static TRACE_PATTERN_COUNT_BEAM: &[u8] = include_bytes!("../fixtures/trace_pattern_count.beam");
 
-// Observability O1: trace match-spec EVALUATION (guard gating, return_trace,
-// message). Driven by the O1 differential trace oracle.
+// Trace match-spec evaluation (guard gating, return_trace, message).
 static TRACE_MATCHSPEC_BEAM: &[u8] = include_bytes!("../fixtures/trace_matchspec.beam");
 
-// Observability O2: trace-event completeness -- procs sub-events
+// Trace-event completeness, including process sub-events
 // (register/unregister/link/unlink), the `{trace_ts, ...}` timestamp 5-tuple,
-// and the scheduler `running` in/out events. Driven by the O2 differential
-// trace oracle.
+// and the scheduler `running` in/out events.
 static TRACE_O2_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/trace_o2_events.beam");
 
 // set_on_link / set_on_first_link trace-flag inheritance: a SOL/SOL1-traced
@@ -1138,7 +1049,7 @@ static TRACE_SPAWN_LINK_EVENTS_BEAM: &[u8] =
 static SEQ_TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/seq_trace_events.beam");
 
 // ---------------------------------------------------------------------------
-// gen_event verification probe (v0.6 investigation).
+// gen_event lifecycle
 //
 // Exercises the full gen_event lifecycle: start, add_handler, which_handlers,
 // notify, sync_notify, call, swap_handler, delete_handler, stop.
@@ -1148,8 +1059,8 @@ static SEQ_TRACE_EVENTS_BEAM: &[u8] = include_bytes!("../fixtures/seq_trace_even
 static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe.beam");
 
 // ---------------------------------------------------------------------------
-// gen_event ADVANCED differential driver: supervised-handler crash semantics.
-// Proves add_sup_handler delivers {gen_event_EXIT, Handler, Reason} on handler
+// gen_event supervised-handler crash semantics.
+// Checks that add_sup_handler delivers {gen_event_EXIT, Handler, Reason} on handler
 // crash, handler-crash isolation (a sibling plain handler survives + the
 // manager stays alive), and the remove_handler return form.
 // Source: sources/ge_sup_driver.erl. Compiled against OTP 29.0.1 (mise-pinned).
@@ -1157,12 +1068,12 @@ static GEN_EVENT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gen_event_probe
 static GE_SUP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/ge_sup_driver.beam");
 
 // ---------------------------------------------------------------------------
-// os_mon application no-op + LiveDashboard callback probe (observability O-6).
+// os_mon application and LiveDashboard callback probe.
 //
-// Proves application:ensure_all_started(os_mon) succeeds on DREAM (no C ports)
+// Checks that application:ensure_all_started(os_mon) succeeds without C ports
 // and that Phoenix LiveDashboard's os_mon_callback/0 MFA sequence
 // (cpu_sup:util/1, disksup:get_disk_data/0, cpu_sup:avg1..15/0, nprocs/0,
-// memsup:get_system_memory_data/0) returns real, sane-shape data via the
+// memsup:get_system_memory_data/0) returns the expected data shapes through the
 // `try_intercept_os_mon` dispatch intercept.
 //
 // Used by crates/dreamvm/tests/os_mon_callback_probe.rs.
@@ -1172,7 +1083,7 @@ static GE_SUP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/ge_sup_driver.bea
 static OS_MON_CALLBACK_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/os_mon_callback_probe.beam");
 
 // ---------------------------------------------------------------------------
-// dets readiness probe (v0.6 investigation).
+// dets lifecycle
 //
 // Exercises the minimal dets path on DREAM:
 //   open_file -> insert -> lookup -> close
@@ -1197,11 +1108,11 @@ static TPL_XMOD_CALLEE_BEAM: &[u8] = include_bytes!("../fixtures/tpl_xmod_callee
 static DETS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/dets_probe.beam");
 
 // ---------------------------------------------------------------------------
-// ct_util startup probe (v0.6 re-investigation).
+// ct_util startup
 //
-// Exercises the ct_util:start/1 path through DREAM after the B1-B4 blocker
-// fixes (os:timestamp/0, init:script_id/0, code:objfile_extension/0,
-// io:format/3 with prim_file fd).  The probe calls ct_util:start/1 with a
+// Exercises the ct_util:start/1 path, including os:timestamp/0,
+// init:script_id/0, code:objfile_extension/0, and io:format/3 with a prim_file
+// descriptor. The probe calls ct_util:start/1 with a
 // tmp log dir, waits for the ct_util_server to become registered, then stops
 // cleanly via ct_util:stop/1.
 //
@@ -1220,7 +1131,7 @@ static DEEP_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/deep_SUITE.beam");
 static DEEP_SUITE_CFG: &[u8] = include_bytes!("../fixtures/deep_SUITE.cfg");
 // Common Test timetrap suite: one in-budget case + one that exceeds a 2s
 // timetrap. The over-budget case must be killed by the parked timetrap
-// watchdog (B-CT-TSSPIN regression guard) and counted Failed. OTP 29.0.1
+// watchdog and counted Failed. OTP 29.0.1
 // oracle: `ct:run_test/1 -> {1,1,{0,0}}`. Source: sources/timetrap_SUITE.erl.
 static TIMETRAP_SUITE_BEAM: &[u8] = include_bytes!("../fixtures/timetrap_SUITE.beam");
 // Common Test framework-feature suites (ct/eunit differential sweep).
@@ -1252,7 +1163,7 @@ static EUNIT_FRAMEWORK_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/eunit_framework_driver.beam");
 
 // ---------------------------------------------------------------------------
-// inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
+// inets boot and httpd round trip
 //
 // Exercises the inets application boot chain through DREAM:
 //   application:start(inets) -> inets:start(httpd, Config) ->
@@ -1279,20 +1190,19 @@ static INETS_WITH_ACTIVE_CHECK_BEAM: &[u8] =
 // string/binary, full_result, the async {sync,false} form, content-length +
 // chunked bodies, the 404 body, and the connection-refused error shape -- all
 // against a hand-rolled in-process gen_tcp HTTP/1.1 responder. Every assertion
-// matches C BEAM (OTP 29.0.1, verified by running the fixture under real `erl`).
+// matches C BEAM on OTP 29.0.1.
 // Source: sources/httpc_surface.erl.
 // ---------------------------------------------------------------------------
 static HTTPC_SURFACE_BEAM: &[u8] = include_bytes!("../fixtures/httpc_surface.beam");
 
 // ---------------------------------------------------------------------------
-// httpc_client_deep: DEEP differential probe of the httpc HTTP client. Layers
+// Additional httpc HTTP client differential cases. Layers
 // on top of httpc_surface: autoredirect (301/302/303/307/308 method+body
 // rules, autoredirect=false, the no-error redirect cap), the cookie store +
 // resend, the {stream,self} and {stream,{self,once}} async message shapes,
 // async cancel_request, keep-alive connection reuse, named profiles,
 // get_options defaults, and gzip-is-not-decompressed. Every assertion matches
-// C BEAM (OTP 29.0.1 / inets-9.7, verified by running the fixture under real
-// `erl`). Source: sources/httpc_client_deep.erl.
+// C BEAM (OTP 29.0.1 / inets-9.7). Source: sources/httpc_client_deep.erl.
 // ---------------------------------------------------------------------------
 static HTTPC_CLIENT_DEEP_BEAM: &[u8] = include_bytes!("../fixtures/httpc_client_deep.beam");
 
@@ -1301,7 +1211,7 @@ static HTTPC_CLIENT_DEEP_BEAM: &[u8] = include_bytes!("../fixtures/httpc_client_
 // Boots httpd on a loopback port serving a hermetic tempdir, then drives raw
 // gen_tcp HTTP/1.1 requests (GET file/200, missing/404, HEAD, dir/403) at its
 // own server and writes the normalized response bytes. Run on DREAM and C BEAM
-// from the IDENTICAL fixture; the byte-streams are diffed.
+// from the same fixture; the byte streams are compared.
 // Used by crates/dreamvm/tests/httpd_serve_diff.rs.
 // Source: sources/httpd_serve_probe.erl.
 // ---------------------------------------------------------------------------
@@ -1313,10 +1223,10 @@ static HTTPD_SERVE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/httpd_serve_p
 // TLS socket with a self-signed cert/key, then drives raw `ssl:connect`
 // HTTP/1.1 requests (static GET/200, mod_esi dynamic, missing/404, keep-alive
 // over one TLS session, large ~40KiB response) at its own server and writes the
-// normalized response bytes. This exercises the FULL TLS-over-httpd integration:
+// normalized response bytes. This exercises the TLS-over-httpd integration:
 // ssl:listen/transport_accept/handshake/controlling_process/setopts/recv/send/
-// close plus the in-VM ssl CLIENT. Run on DREAM and C BEAM from the IDENTICAL
-// fixture; the byte-streams are diffed.
+// close plus the in-VM SSL client. Run on DREAM and C BEAM from the same
+// fixture; the byte streams are compared.
 // httpd_https_esi is the mod_esi callback module the /esi scenario dispatches to.
 // Used by crates/dreamvm/tests/httpd_https_diff.rs.
 // Source: sources/httpd_https_probe.erl + sources/httpd_https_esi.erl.
@@ -1325,13 +1235,13 @@ static HTTPD_HTTPS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/httpd_https_p
 static HTTPD_HTTPS_ESI_BEAM: &[u8] = include_bytes!("../fixtures/httpd_https_esi.beam");
 
 // ---------------------------------------------------------------------------
-// httpd_modchain_probe: differential probe of the DEEP inets `httpd` request
+// httpd_modchain_probe: differential probe of the inets `httpd` request
 // pipeline. Boots httpd with the full mod chain (mod_alias / mod_esi /
 // mod_auth / mod_range / mod_responsecontrol / mod_get / mod_head) and drives
 // raw gen_tcp HTTP/1.1 requests exercising each: URL rewrite, dynamic Erlang
 // handlers (chunked + status override + crash->500), Range->206, conditional
 // GET->304, and Basic-auth (401/200/401). Run on DREAM and C BEAM from the
-// IDENTICAL fixture; the normalized byte-streams are diffed.
+// same fixture; the normalized byte streams are compared.
 // httpd_esi_callbacks is the ESI callback module mod_esi dispatches to.
 // Used by crates/dreamvm/tests/httpd_modchain_diff.rs.
 // Sources: sources/httpd_modchain_probe.erl, sources/httpd_esi_callbacks.erl.
@@ -1346,7 +1256,7 @@ static HTTPD_ESI_CALLBACKS_BEAM: &[u8] = include_bytes!("../fixtures/httpd_esi_c
 // requests: GET (CGI env-var passing), POST (entity body on the script's
 // stdin), a `Status:` CGI header -> HTTP 201, and HEAD. The script is exec'd
 // via `open_port({spawn, Script}, [binary, stream, {cd, Dir}, {env, Env}])`.
-// Run on DREAM and C BEAM from the IDENTICAL fixture; the normalized
+// Run on DREAM and C BEAM from the same fixture; the normalized
 // byte-streams are diffed. Used by crates/dreamvm/tests/httpd_cgi_diff.rs.
 // Source: sources/httpd_cgi_probe.erl.
 // ---------------------------------------------------------------------------
@@ -1452,7 +1362,7 @@ static LOGGER_OLP_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/logger_olp_pro
 // ---------------------------------------------------------------------------
 static HO_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle.beam");
 
-// HO BIF differential oracle EXPANSION fixture (ADR 0008). Companion to
+// Broad higher-order BIF differential fixture (ADR 0008). Companion to
 // ho_bif_oracle: comprehensively covers the fun-driven lists/maps surface plus
 // the stress behaviours where native HO BIFs most easily diverge from C BEAM --
 // a fun that raises (exact class+reason propagation), a fun that returns the
@@ -1462,11 +1372,11 @@ static HO_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle.bea
 // otp/maps.beam preloaded. Source: sources/ho_bif_oracle_ext.erl. OTP 29.0.1.
 static HO_BIF_ORACLE_EXT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle_ext.beam");
 
-// #54 preemption + park-survival pins for the yieldable native HO BIFs.
+// Preemption and park-survival coverage for yieldable native higher-order BIFs.
 // Source: sources/ho_bif_preempt.erl. OTP version: 29.0.1.
 static HO_BIF_PREEMPT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_preempt.beam");
 
-// K3 Gap B: size-proportional BIF reduction-cost differential probe.
+// Size-proportional BIF reduction-cost differential probe.
 // Source: sources/bif_reduction_cost.erl. OTP version: 29.0.1.
 static BIF_REDUCTION_COST_BEAM: &[u8] = include_bytes!("../fixtures/bif_reduction_cost.beam");
 
@@ -1496,7 +1406,7 @@ static G3_CC_EXCEPTION_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_exce
 static G3_CC_UNDEF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_undef_test.beam");
 
 // ---------------------------------------------------------------------------
-// pending_pdict_writes drain test fixture (F1 fix).
+// Deferred process-dictionary write coverage.
 //
 // `rand_pdict_drain` exercises the deferred pdict-write drain at the
 // `op_call_ext_only` (tail-call) dispatch site:
@@ -1511,7 +1421,7 @@ static G3_CC_UNDEF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_undef_te
 static RAND_PDICT_DRAIN_BEAM: &[u8] = include_bytes!("../fixtures/rand_pdict_drain.beam");
 
 // ---------------------------------------------------------------------------
-// R2 sys-chain fidelity fixtures (release-handling design doc §4 R2).
+// Release-handler `sys` call-chain fixtures.
 // A driver drives the relup suspend -> change_code -> resume cycle over a real
 // gen_server, gen_statem, and supervisor on DREAM's interpreter, asserting the
 // exact `sys:get_status/1` 5-element shape (the shape release_handler_1
@@ -1526,16 +1436,16 @@ static R2_SYS_GEN_STATEM_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_gen_st
 static R2_SYS_SUPERVISOR_BEAM: &[u8] = include_bytes!("../fixtures/r2_sys_supervisor.beam");
 
 // ---------------------------------------------------------------------------
-// sys ADVANCED introspection differential: replace_state / statistics / log /
-// get_state-2 / get_status-2 / no_debug over a real gen_server (the surface the
-// R2 sys-chain does not exercise). Driver + callback module.
+// `sys` introspection differential: replace_state / statistics / log /
+// get_state-2 / get_status-2 / no_debug over a real gen_server. Driver and
+// callback module.
 // Compiled from sources/sys_adv_*.erl against OTP 29.0.1.
 // ---------------------------------------------------------------------------
 static SYS_ADV_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/sys_adv_driver.beam");
 static SYS_ADV_SRV_BEAM: &[u8] = include_bytes!("../fixtures/sys_adv_srv.beam");
 
 // ---------------------------------------------------------------------------
-// proc_lib ADVANCED differential: $ancestors / $initial_call seeding,
+// `proc_lib` differential: $ancestors / $initial_call seeding,
 // initial_call/1, translate_initial_call/1 (incl. gen_server -> user module),
 // the init_ack handshake, and proc_lib:format/1 on a crash report (the suspect
 // VM-crash path). Source: sources/proc_lib_adv_driver.erl, OTP 29.0.1.
@@ -1543,7 +1453,7 @@ static SYS_ADV_SRV_BEAM: &[u8] = include_bytes!("../fixtures/sys_adv_srv.beam");
 static PROC_LIB_ADV_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/proc_lib_adv_driver.beam");
 
 // ---------------------------------------------------------------------------
-// proc_lib EXTENDED differential: start/3 init-failure, start/4 timeout,
+// Additional `proc_lib` coverage: start/3 init-failure, start/4 timeout,
 // set_label/get_label (self + cross-process), hibernate/3, stop/1.
 // Source: sources/proc_lib_ext_driver.erl + proc_lib_ext_gs.erl, OTP 29.0.1.
 // ---------------------------------------------------------------------------
@@ -1566,7 +1476,7 @@ static SUPERVISOR_BRIDGE_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/supervisor_bridge_driver.beam");
 
 // ---------------------------------------------------------------------------
-// R3 install_release end-to-end fixtures (release-handling design doc §4 R3).
+// End-to-end `install_release` fixtures.
 //
 // A two-version OTP application (`r3_relup_app`) whose supervised gen_server
 // (`r3_relup_server`) is upgraded v1 -> v2 over a real `systools:make_relup`
@@ -1576,13 +1486,13 @@ static SUPERVISOR_BRIDGE_DRIVER_BEAM: &[u8] =
 // asserts the gen_server's post-upgrade state matches C BEAM.
 //
 // `r3_relup_server` (v1, -vsn("1")) holds state {Count, v1}.
-// `r3_relup_server_v2` is the SAME module name (`r3_relup_server`, -vsn("2"))
+// `r3_relup_server_v2` has the same module name (`r3_relup_server`, -vsn("2"))
 // compiled from a separate source so both versions coexist in the fixture dir
 // (the mismatched-module compile pattern, like dreamvm_rolling_sentinel_v2).
 // Its code_change/3 transforms {Count, v1} -> {Count, v2, {OldVsn, Extra}}.
 //
 // The relup + RELEASES data files live under fixtures/r3/ and are generated by
-// the committed, reproducible sources/r3_make_relup.escript (NOT hand-authored).
+// the reproducible sources/r3_make_relup.escript.
 // Compiled from sources/r3_relup_*.erl against OTP 29.0.1.
 // ---------------------------------------------------------------------------
 static R3_INSTALL_RELEASE_DRIVER_BEAM: &[u8] =
@@ -1592,7 +1502,7 @@ static R3_RELUP_SERVER_V2_BEAM: &[u8] = include_bytes!("../fixtures/r3_relup_ser
 static R3_RELUP_SUP_BEAM: &[u8] = include_bytes!("../fixtures/r3_relup_sup.beam");
 static R3_RELUP_APP_BEAM: &[u8] = include_bytes!("../fixtures/r3_relup_app.beam");
 
-/// #79 v0.7 SHIP LIST: relup restart-instruction fail-loud probe -- proves
+/// Relup restart-instruction error probe. Checks that
 /// `release_handler:install_release/1` answers `{error, no_erts_upgrade_path}`
 /// for an ERTS-mismatched target release, and `heart:set_cmd/1` (etc.) no
 /// longer crash with `badarg` now that DREAM never runs a `heart` process.
@@ -1627,8 +1537,8 @@ static SYSTOOLS_RELUP_MOD_V2_BEAM: &[u8] = include_bytes!("../fixtures/systools_
 static SYSTOOLS_RELUP_EXTRA_BEAM: &[u8] = include_bytes!("../fixtures/systools_relup_extra.beam");
 
 // ---------------------------------------------------------------------------
-// R5 distributed-application placement fixtures (release-handling design doc,
-// R5a). A minimal `{distributed, ...}` application + a driver that proves
+// Distributed-application placement fixtures. A minimal `{distributed, ...}`
+// application and a driver check
 // dreamvm_dist_ac's boot-time primary-node placement through the real
 // application_controller.beam. Compiled from sources/r5_dist_app*.erl.
 // ---------------------------------------------------------------------------
@@ -1643,26 +1553,26 @@ static R5_DIST_APP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/r5_dist_app_
 // committed oracle is sources/dist_exit_link_make_oracle.escript -> C BEAM.
 static DIST_EXIT_LINK_DRV_BEAM: &[u8] = include_bytes!("../fixtures/dist_exit_link_drv.beam");
 
-// R3 release-artefact data files (generated by sources/r3_make_relup.escript).
-// Not `.beam`; committed verbatim so the probe reads the exact systools relup +
+// Release artifact data generated by sources/r3_make_relup.escript.
+// Not `.beam`; committed so the probe reads the systools relup and
 // the RELEASES registry erly-release observes.
 static R3_RELUP_DATA: &[u8] = include_bytes!("../fixtures/r3/relup");
 static R3_RELEASES_DATA: &[u8] = include_bytes!("../fixtures/r3/RELEASES");
 
 // ---------------------------------------------------------------------------
-// R4 RELEASES-lifecycle fixtures (release-handling design doc, R4).
+// RELEASES lifecycle fixtures
 // The driver replays release_handler's set_status/3 transitions over #release{}
 // records and serialises each step with release_handler:do_write_release/3 --
 // OTP's own writer running unmodified on DREAM. The three RELEASES.* byte
 // snapshots are the C BEAM differential oracle (generated by
-// sources/r4_make_oracle.escript on pinned OTP 29.0.1, running the IDENTICAL
+// sources/r4_make_oracle.escript on pinned OTP 29.0.1, running the same
 // lifecycle); the probe asserts DREAM's written bytes equal these.
 // ---------------------------------------------------------------------------
 static R4_RELEASES_LIFECYCLE_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/r4_releases_lifecycle_driver.beam");
 
-// R4 oracle byte snapshots (one per RELEASES write-transition). Not `.beam`;
-// committed verbatim as the C BEAM golden bytes for the byte-differential gate.
+// Oracle byte snapshots, one per RELEASES write transition. These are C BEAM
+// outputs rather than `.beam` fixtures.
 static R4_RELEASES_SET_UNPACKED_DATA: &[u8] =
     include_bytes!("../fixtures/r4/RELEASES.set_unpacked");
 static R4_RELEASES_MAKE_PERMANENT_DATA: &[u8] =
@@ -1670,7 +1580,7 @@ static R4_RELEASES_MAKE_PERMANENT_DATA: &[u8] =
 static R4_RELEASES_FALLBACK_DATA: &[u8] = include_bytes!("../fixtures/r4/RELEASES.fallback");
 
 // ---------------------------------------------------------------------------
-// C.4 supervisor max_restarts fixture.
+// Supervisor restart intensity
 // Exercises the exceeded-intensity path in supervisor.erl:add_restart/1.
 // With intensity=2,period=5: three kills within the window exceed the limit;
 // the supervisor terminates itself with reason `shutdown`.
@@ -1679,12 +1589,12 @@ static R4_RELEASES_FALLBACK_DATA: &[u8] = include_bytes!("../fixtures/r4/RELEASE
 
 static G4_MAX_RESTART_SUP_BEAM: &[u8] = include_bytes!("../fixtures/g4_max_restart_sup.beam");
 static G4_MAX_RESTART_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/g4_max_restart_driver.beam");
-// proc_lib:my_info_1/3-shaped self-introspection during a process's OWN
+// proc_lib:my_info_1/3-shaped self-introspection during a process's own
 // termination code: `process_info(self(), [registered_name, dictionary,
 // messages, ...])` must read live state, not `undefined`.
 static PROC_INFO_SELF_MY_INFO_BEAM: &[u8] =
     include_bytes!("../fixtures/proc_info_self_my_info.beam");
-// G6 max-restart-intensity via a SELF-crashing child (proc_lib crash-report
+// Restart intensity with a self-crashing child (proc_lib crash-report
 // path), distinct from g4's external `exit(Pid, kill)` (which bypasses the
 // crash report). Exercises `process_info(self(), ...)`-during-own-termination.
 static G6_CRASH_INTENSITY_SUP_BEAM: &[u8] =
@@ -1694,7 +1604,7 @@ static G6_CRASH_INTENSITY_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/g6_crash_intensity_driver.beam");
 
 // ---------------------------------------------------------------------------
-// G5 supervisor strategy probes: one_for_all, rest_for_one, simple_one_for_one.
+// Supervisor strategy probes: one_for_all, rest_for_one, simple_one_for_one.
 //
 // Three strategy-specific supervisor callbacks + drivers that exercise:
 //   g5_one_for_all_sup    -- two permanent workers; crash one -> both restart.
@@ -1722,7 +1632,7 @@ static G5_SIMPLE_ONE_FOR_ONE_SUP_BEAM: &[u8] =
 static G5_SIMPLE_ONE_FOR_ONE_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/g5_simple_one_for_one_driver.beam");
 
-// G7 supervisor ADVANCED-semantics probes: restart-type matrix
+// Additional supervisor semantics: restart-type matrix
 // (transient/temporary), auto_shutdown, and introspection-API shapes.
 // All four drivers are differential against OTP 29.0.1 (each returns
 // `pass` only when DREAM's observable behaviour matches the OTP oracle).
@@ -1754,7 +1664,7 @@ static SUP_INFINITY_ACCEPT_SUP_BEAM: &[u8] =
 static SUP_INFINITY_ACCEPT_DRIVER_BEAM: &[u8] =
     include_bytes!("../fixtures/sup_infinity_accept_driver.beam");
 
-// gss: the COMPOSED gen_server / sys / proc_lib stress battery. A feature-rich
+// Composed gen_server, sys, and proc_lib stress sequence. A feature-rich
 // worker (gss_worker), its supervised+registered variant (gss_worker_named),
 // a one_for_one supervisor (gss_sup), and the interleaved-sequence driver
 // (gss_composed_driver) that self-checks every leg against OTP 29.0.1.
@@ -1763,8 +1673,8 @@ static GSS_WORKER_NAMED_BEAM: &[u8] = include_bytes!("../fixtures/gss_worker_nam
 static GSS_SUP_BEAM: &[u8] = include_bytes!("../fixtures/gss_sup.beam");
 static GSS_COMPOSED_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/gss_composed_driver.beam");
 
-// gss_fs2: the LEGACY format_status/2 (arity-2) get_status leg. A gen_server
-// that exports ONLY format_status/2 (not /1), exercising the {false, true}
+// Legacy format_status/2 get_status path. A gen_server
+// that exports format_status/2 but not /1, exercising the {false, true}
 // branch of gen:format_status/4 -- Mod:format_status(Opt, [PDict, State]) is
 // invoked and its return spliced into sys:get_status's Misc as '$status'. The
 // callback scrubs a secret key to 'GONE'. gss_fs2_driver drives get_state /
@@ -1792,8 +1702,8 @@ static OTP_ERROR_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/error_logg
 static OTP_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger.beam");
 static OTP_LISTS_BEAM: &[u8] = include_bytes!("../fixtures/otp/lists.beam");
 static OTP_MAPS_BEAM: &[u8] = include_bytes!("../fixtures/otp/maps.beam");
-// GAP-11: real OTP `dict` -- the `ets:foldl(..,dict:store(..),dict:new(),T)`
-// callback the dialyzer codeserver runs (`ets_dict_to_dict/1`).
+// Real OTP `dict`, including the `ets:foldl(..,dict:store(..),dict:new(),T)`
+// callback the Dialyzer code server runs (`ets_dict_to_dict/1`).
 static OTP_DICT_BEAM: &[u8] = include_bytes!("../fixtures/otp/dict.beam");
 static OTP_IO_BEAM: &[u8] = include_bytes!("../fixtures/otp/io.beam");
 static OTP_IO_LIB_BEAM: &[u8] = include_bytes!("../fixtures/otp/io_lib.beam");
@@ -1877,7 +1787,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ring" => RING_BEAM,
         "nested_receive_saveptr" => NESTED_RECEIVE_SAVEPTR_BEAM,
         "ref_reply_match" => REF_REPLY_MATCH_BEAM,
-        // v0.6 perf-bar benchmark fixtures.
+        // Benchmark fixtures.
         "sieve" => SIEVE_BEAM,
         "fib" => FIB_BEAM,
         "native_records" => NATIVE_RECORDS_BEAM,
@@ -1889,7 +1799,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "erl_debugger_autohit_test" => ERL_DEBUGGER_AUTOHIT_TEST_BEAM,
         "xrec_defs" => XREC_DEFS_BEAM,
         "xrec_user" => XREC_USER_BEAM,
-        // JIT Shape-1 recursion-unwind validation fixtures.
+        // JIT recursion-unwind fixtures.
         "rec_raise" => REC_RAISE_BEAM,
         "rec_hold" => REC_HOLD_BEAM,
         "rec_mutual" => REC_MUTUAL_BEAM,
@@ -1904,23 +1814,23 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_callext_native_a" => JIT_CALLEXT_NATIVE_A_BEAM,
         "callext_bif_loop" => CALLEXT_BIF_LOOP_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
-        // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
+        // Multi-scheduler fairness fixtures.
         "fairness_balanced" => FAIRNESS_BALANCED_BEAM,
         "fairness_producer_consumer" => FAIRNESS_PRODUCER_CONSUMER_BEAM,
         "fairness_spawn_burst" => FAIRNESS_SPAWN_BURST_BEAM,
-        // G1 user-written callback modules.
+        // User-written OTP callback modules.
         "g1_counter" => G1_COUNTER_BEAM,
         "g1_crasher" => G1_CRASHER_BEAM,
         "g1_supervisor" => G1_SUPERVISOR_BEAM,
         "g1_app" => G1_APP_BEAM,
-        // G1b end-to-end driver fixture.
+        // gen_server lifecycle driver.
         "g1b_driver" => G1B_DRIVER_BEAM,
-        // G1d supervisor end-to-end driver + dedicated supervisor callback.
+        // Supervisor lifecycle driver and callback.
         "g1d_sup_driver" => G1D_SUP_DRIVER_BEAM,
         "g1_supervisor_drv" => G1_SUPERVISOR_DRV_BEAM,
         "g1d_sup_smoke" => G1D_SUP_SMOKE_BEAM,
         "g1d_sup_probe" => G1D_SUP_PROBE_BEAM,
-        // ADR 0015 C12: supervisor + child gen_server call-across-restart proof.
+        // Supervisor and child gen_server call across restart (ADR 0015).
         "c12_sup_gen_server_driver" => C12_SUP_GEN_SERVER_DRIVER_BEAM,
         "g1d_statem" => G1D_STATEM_BEAM,
         // Config reload driver + callback module.
@@ -1929,28 +1839,28 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Config reload callback variant; exercises callback invocation.
         "cfg_reload_driver_v2" => CFG_RELOAD_DRIVER_V2_BEAM,
         "cfg_reload_cb_v2" => CFG_RELOAD_CB_V2_BEAM,
-        // v0.6 bit-binary arc closing proof: json:decode/encode non-ASCII differential.
+        // Non-ASCII JSON encode/decode differential.
         "json_decode_unicode" => JSON_DECODE_UNICODE_BEAM,
-        // v0.6 OTP-27 json encode/decode byte/structural differential.
+        // OTP JSON byte and structure differential.
         "json_differential" => JSON_DIFFERENTIAL_BEAM,
-        // v0.6 json:encode/2 + json:decode/3 higher-order surface differential.
+        // json:encode/2 and json:decode/3 callback differential.
         "json_encode2_decode3" => JSON_ENCODE2_DECODE3_BEAM,
-        // v0.6 OTP base64 encode/decode differential.
+        // OTP base64 encode/decode differential.
         "base64_differential" => BASE64_DIFFERENTIAL_BEAM,
-        // v0.6 OTP uri_string (RFC 3986) byte/structural differential.
+        // OTP uri_string byte and structure differential.
         "uri_string_differential" => URI_STRING_DIFFERENTIAL_BEAM,
         "string_differential" => STRING_DIFFERENTIAL_BEAM,
-        // v0.4 A1a opcode-coverage fixtures.
+        // Structural opcode coverage.
         "jump_test" => JUMP_TEST_BEAM,
         "function_clause_test" => FUNCTION_CLAUSE_TEST_BEAM,
         "cons_ops_test" => CONS_OPS_TEST_BEAM,
-        // v0.4 A1c fun-call opcode-coverage fixture.
+        // Fun-call opcode coverage.
         "fun_call_test" => FUN_CALL_TEST_BEAM,
         // Wire-decoded fun apply: a closure round-tripped through
         // term_to_binary/binary_to_term then applied (the `erpc:call(Peer, Fun)`
         // resolution fix).
         "fun_roundtrip_apply_test" => FUN_ROUNDTRIP_APPLY_TEST_BEAM,
-        // v0.5 Phase 3 iter 30: closure-with-env passed to lists:foldl/3.
+        // Closure with an environment passed to lists:foldl/3.
         "foldl_closure_env_test" => FOLDL_CLOSURE_ENV_TEST_BEAM,
         "parallel_pool_apply_test" => PARALLEL_POOL_APPLY_TEST_BEAM,
         "meck_apply_fun_trap_test" => MECK_APPLY_FUN_TRAP_TEST_BEAM,
@@ -1961,61 +1871,61 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "hibernate_reclaim" => HIBERNATE_RECLAIM_BEAM,
         "statem_state_timeout_postpone" => STATEM_STATE_TIMEOUT_POSTPONE_BEAM,
         "apply_intercept_dispatch_test" => APPLY_INTERCEPT_DISPATCH_TEST_BEAM,
-        // v0.4 A1d receive-marker opcode-coverage fixture.
+        // Selective-receive marker opcodes.
         "recv_marker_test" => RECV_MARKER_TEST_BEAM,
         "map_ops_test" => MAP_OPS_TEST_BEAM,
         "maps_fold_throw_probe" => MAPS_FOLD_THROW_PROBE_BEAM,
-        // Chain T: large-map iteration order + cross-path equality.
+        // Large-map iteration order and cross-path equality.
         "map_large_iteration" => MAP_LARGE_ITERATION_BEAM,
         "map_compare" => MAP_COMPARE_BEAM,
         "map_enum_tuplekey" => MAP_ENUM_TUPLEKEY_BEAM,
-        // v0.4 A5 fix-pass: ETS basic round-trip.
+        // ETS basic round trip.
         "ets_basic_test" => ETS_BASIC_TEST_BEAM,
-        // N5 (ADR 0013 section 3): unnamed tid + compiled match-spec as references.
+        // Magic-reference conformance (ADR 0013, section 3).
         "ets_magic_ref_test" => ETS_MAGIC_REF_TEST_BEAM,
-        // #54 chunk 7: receive-park inside ets:foldl.
+        // Receive parking inside ets:foldl.
         "ets_foldl_receive_park_test" => ETS_FOLDL_RECEIVE_PARK_TEST_BEAM,
-        // GAP-11: ets:foldl deep-callback record-accumulator threading.
+        // ets:foldl deep-callback record-accumulator threading.
         "ets_foldl_deep_acc_test" => ETS_FOLDL_DEEP_ACC_TEST_BEAM,
-        // GAP-14: ets:foldl reached via a tail call (call_ext_only), threading a
+        // ets:foldl reached via a tail call (call_ext_only), threading a
         // dict accumulator -- the dialyzer_codeserver:ets_dict_to_dict/1 shape.
         "ets_foldl_tail_call_resume_test" => ETS_FOLDL_TAIL_CALL_RESUME_TEST_BEAM,
-        // #135: nested HO BIF stack (outer ets:foldl + inner ets:foldl per closure).
+        // Nested higher-order BIF stack.
         "nested_ho_bif_test" => NESTED_HO_BIF_TEST_BEAM,
         "nif_convert_fixture" => NIF_CONVERT_FIXTURE_BEAM,
         "nif_resource_fixture" => NIF_RESOURCE_FIXTURE_BEAM,
-        // v0.6 G1: on_load actual execution fixtures.
+        // on_load execution fixtures.
         "on_load_ok" => ON_LOAD_OK_BEAM,
         "on_load_fail" => ON_LOAD_FAIL_BEAM,
         "native_wrapper_call" => NATIVE_WRAPPER_CALL_BEAM,
         // BigInt ETF-literal loader coverage.
         "bin_match" => BIN_MATCH_BEAM,
-        // v0.6 bit-binary chunk 2: sub-byte BitBinary match tails.
+        // Sub-byte BitBinary match tails.
         "bin_match_bits" => BIN_MATCH_BITS_BEAM,
         // Bit-syntax sweep: float-segment match rejects NaN / +/-inf.
         "bs_float_match" => BS_FLOAT_MATCH_BEAM,
-        // P0 HTTP/2: failed sub-byte bs_match must restore the source binary.
+        // A failed sub-byte bs_match must restore the source binary.
         "bs_match_fail_restore" => BS_MATCH_FAIL_RESTORE_BEAM,
-        // v0.7 perf: u64 fast path for <=64-bit integer field extract/construct.
+        // u64 integer field extraction and construction.
         "bs_u64_fastpath" => BS_U64_FASTPATH_BEAM,
-        // v0.6 bit-binary chunk 4: type-test + size BIFs on BitBinary.
+        // Type and size BIFs on BitBinary.
         "bitstring_predicates" => BITSTRING_PREDICATES_BEAM,
-        // v0.6 bit-binary chunk 5: Repr::Binary-consumer audit + decode_hex path.
+        // Whole-byte consumers and the decode_hex path.
         "bitstring_badarg" => BITSTRING_BADARG_BEAM,
-        // v0.6 opcode 121: bs_test_tail2 standalone tail-size assertion.
+        // bs_test_tail2 standalone tail-size assertion.
         "bs_test_tail2_fixture" => BS_TEST_TAIL2_FIXTURE_BEAM,
-        // v0.5 A2 binary construction.
+        // Binary construction.
         "bin_construct" => BIN_CONSTRUCT_BEAM,
-        // v0.6 bit-binary chunk 3: sub-byte BitBinary construction results.
+        // Sub-byte BitBinary construction results.
         "bin_construct_bits" => BIN_CONSTRUCT_BITS_BEAM,
-        // v0.6 opcode-coverage: bs_skip_utf16 + bs_skip_utf32.
+        // bs_skip_utf16 and bs_skip_utf32.
         "bs_skip_utf_test" => BS_SKIP_UTF_TEST_BEAM,
-        // v0.6 maps:iterator/2 fun-comparator Order (HO routing).
+        // maps:iterator/2 with a function comparator.
         "maps_iterator_fun" => MAPS_ITERATOR_FUN_BEAM,
         "maps_advanced_diff" => MAPS_ADVANCED_DIFF_BEAM,
         // (registration order is dispatch-only; see ALL_FIXTURES for the
         // sorted public list.)
-        // v0.6 opcode 189: put_record -- OTP-29 native-record construction/update stub.
+        // put_record loader coverage for OTP native records.
         "put_record_test" => PUT_RECORD_TEST_BEAM,
         // bs_init_writable + private_append fast path.
         "writable_binary" => WRITABLE_BINARY_BEAM,
@@ -2025,11 +1935,11 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bignum_arith" => BIGNUM_ARITH_BEAM,
         "float_arith" => FLOAT_ARITH_BEAM,
         "logger_calls" => LOGGER_CALLS_BEAM,
-        // #54 chunk 6: telemetry handler attach+execute probe.
+        // Telemetry handler attach-and-execute probe.
         "telemetry_handler_fire_probe" => TELEMETRY_HANDLER_FIRE_PROBE_BEAM,
         // Phoenix-feature follow-on: attach_many/4 + detach/1 round-trip.
         "telemetry_attach_many_probe" => TELEMETRY_ATTACH_MANY_PROBE_BEAM,
-        // v0.6 process-model fixtures.
+        // Process-model fixtures.
         "closure_spawn_runs" => CLOSURE_SPAWN_RUNS_BEAM,
         "unicode_conv_wrapper" => UNICODE_CONV_WRAPPER_BEAM,
         "unlink_ack_protocol" => UNLINK_ACK_PROTOCOL_BEAM,
@@ -2052,32 +1962,32 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "max_heap_size_offheap_mailbox" => MAX_HEAP_SIZE_OFFHEAP_MAILBOX_BEAM,
         "mailbox_cap_overflow" => MAILBOX_CAP_OVERFLOW_BEAM,
         "mailbox_cap_fifo_intact" => MAILBOX_CAP_FIFO_INTACT_BEAM,
-        // v0.6 observability: statistics(gc|io) + system_profile shape probe.
+        // statistics(gc|io) and system_profile shapes.
         "statistics_profile_probe" => STATISTICS_PROFILE_PROBE_BEAM,
-        // v0.6 observability: run-queue statistics shape + invariant probe.
+        // Run-queue statistics shapes and invariants.
         "run_queue_probe" => RUN_QUEUE_PROBE_BEAM,
-        // v0.6 system_monitor production hooks.
+        // system_monitor hooks.
         "system_monitor_large_heap" => SYSTEM_MONITOR_LARGE_HEAP_BEAM,
         "system_monitor_long_gc" => SYSTEM_MONITOR_LONG_GC_BEAM,
         "system_monitor_long_schedule" => SYSTEM_MONITOR_LONG_SCHEDULE_BEAM,
         "system_monitor_long_message_queue" => SYSTEM_MONITOR_LONG_MESSAGE_QUEUE_BEAM,
-        // v0.4 G3: hot reload polish (code_change/3 callback chain).
+        // code_change/3 failure paths.
         "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,
         "g3_cc_undef_test" => G3_CC_UNDEF_TEST_BEAM,
-        // pending_pdict_writes drain fixture (F1 fix).
+        // pending_pdict_writes drain fixture.
         "rand_pdict_drain" => RAND_PDICT_DRAIN_BEAM,
-        // R2 sys-chain fidelity fixtures.
+        // sys protocol fidelity fixtures.
         "r2_sys_chain_driver" => R2_SYS_CHAIN_DRIVER_BEAM,
         "r2_sys_gen_server" => R2_SYS_GEN_SERVER_BEAM,
         "r2_sys_gen_statem" => R2_SYS_GEN_STATEM_BEAM,
         "r2_sys_supervisor" => R2_SYS_SUPERVISOR_BEAM,
-        // gen_event / proc_lib / sys ADVANCED differential drivers.
+        // Additional gen_event, proc_lib, and sys differentials.
         "ge_sup_driver" => GE_SUP_DRIVER_BEAM,
         "proc_lib_adv_driver" => PROC_LIB_ADV_DRIVER_BEAM,
         "sys_adv_driver" => SYS_ADV_DRIVER_BEAM,
         "sys_adv_srv" => SYS_ADV_SRV_BEAM,
-        // proc_lib EXTENDED differential: start/3 init-fail / timeout / set_label+get_label / hibernate / stop.
+        // proc_lib start, timeout, label, hibernate, and stop differential.
         "proc_lib_ext_driver" => PROC_LIB_EXT_DRIVER_BEAM,
         "proc_lib_ext_gs" => PROC_LIB_EXT_GS_BEAM,
         // gen:call/4 error-shape: noproc and timeout exits.
@@ -2085,21 +1995,21 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // supervisor_bridge differential.
         "sb_bridge_cb" => SB_BRIDGE_CB_BEAM,
         "supervisor_bridge_driver" => SUPERVISOR_BRIDGE_DRIVER_BEAM,
-        // R3 install_release end-to-end fixtures.
+        // install_release lifecycle fixtures.
         "r3_install_release_driver" => R3_INSTALL_RELEASE_DRIVER_BEAM,
         "r3_relup_server" => R3_RELUP_SERVER_BEAM,
         "r3_relup_server_v2" => R3_RELUP_SERVER_V2_BEAM,
         "r3_relup_sup" => R3_RELUP_SUP_BEAM,
         "r3_relup_app" => R3_RELUP_APP_BEAM,
-        // #79 relup restart-instruction fail-loud probe.
+        // Relup restart-instruction error probe.
         "release_restart_intercept_test" => RELEASE_RESTART_INTERCEPT_TEST_BEAM,
-        // systools BUILD-side (make_script / make_relup) drivers + relup app.
+        // systools make_script and make_relup drivers.
         "systools_make_script_driver" => SYSTOOLS_MAKE_SCRIPT_DRIVER_BEAM,
         "systools_make_relup_driver" => SYSTOOLS_MAKE_RELUP_DRIVER_BEAM,
         "systools_relup_mod" => SYSTOOLS_RELUP_MOD_BEAM,
         "systools_relup_mod_v2" => SYSTOOLS_RELUP_MOD_V2_BEAM,
         "systools_relup_extra" => SYSTOOLS_RELUP_EXTRA_BEAM,
-        // R5a distributed-application placement fixtures.
+        // Distributed-application placement fixtures.
         "r5_dist_app" => R5_DIST_APP_BEAM,
         "r5_dist_app_sup" => R5_DIST_APP_SUP_BEAM,
         "r5_dist_app_server" => R5_DIST_APP_SERVER_BEAM,
@@ -2108,15 +2018,15 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "dist_exit_link_drv" => DIST_EXIT_LINK_DRV_BEAM,
         "r4_releases_lifecycle_driver" => R4_RELEASES_LIFECYCLE_DRIVER_BEAM,
         "g3_code_change_test" => G3_CODE_CHANGE_TEST_BEAM,
-        // G3 gen_statem code_change/4 fixture.
+        // gen_statem code_change/4 fixture.
         "g3_statem_cc_test" => G3_STATEM_CC_TEST_BEAM,
-        // G6 gen_statem callback-mode + feature probes.
+        // gen_statem callback modes and actions.
         "g6_statem_hef" => G6_STATEM_HEF_BEAM,
         "g6_statem_state_enter" => G6_STATEM_STATE_ENTER_BEAM,
         "g6_statem_postpone" => G6_STATEM_POSTPONE_BEAM,
         "g6_statem_next_event" => G6_STATEM_NEXT_EVENT_BEAM,
         "g6_statem_timeouts" => G6_STATEM_TIMEOUTS_BEAM,
-        // G6 advanced gen_statem probes (real timer wheel + ordering).
+        // Additional gen_statem timer and ordering probes.
         "g6_statem_adv_postpone_order" => G6_STATEM_ADV_POSTPONE_ORDER_BEAM,
         "g6_statem_adv_state_timeout" => G6_STATEM_ADV_STATE_TIMEOUT_BEAM,
         "g6_statem_adv_event_timeout" => G6_STATEM_ADV_EVENT_TIMEOUT_BEAM,
@@ -2127,18 +2037,18 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g6_statem_adv_stop_and_reply" => G6_STATEM_ADV_STOP_AND_REPLY_BEAM,
         "g6_statem_adv_enter_loop" => G6_STATEM_ADV_ENTER_LOOP_BEAM,
         "g6_statem_adv_format_status" => G6_STATEM_ADV_FORMAT_STATUS_BEAM,
-        // Scenario 1 (DREAM 2PC) rolling-upgrade sentinel.
+        // Two-phase rolling-upgrade sentinel.
         // v1: `which/0 -> v1`. v2: same module name, `which/0 -> v2`.
         "dreamvm_rolling_sentinel" => DREAMVM_ROLLING_SENTINEL_BEAM,
         "dreamvm_rolling_sentinel_v2" => DREAMVM_ROLLING_SENTINEL_V2_BEAM,
-        // C.4 supervisor max_restarts exceeded.
+        // Supervisor restart intensity.
         "g4_max_restart_sup" => G4_MAX_RESTART_SUP_BEAM,
         "g4_max_restart_driver" => G4_MAX_RESTART_DRIVER_BEAM,
         "proc_info_self_my_info" => PROC_INFO_SELF_MY_INFO_BEAM,
         "g6_crash_intensity_sup" => G6_CRASH_INTENSITY_SUP_BEAM,
         "g6_self_crasher" => G6_SELF_CRASHER_BEAM,
         "g6_crash_intensity_driver" => G6_CRASH_INTENSITY_DRIVER_BEAM,
-        // G5 supervisor strategy probes: one_for_all, rest_for_one, simple_one_for_one.
+        // Supervisor strategy probes.
         "g5_one_for_all_sup" => G5_ONE_FOR_ALL_SUP_BEAM,
         "g5_one_for_all_driver" => G5_ONE_FOR_ALL_DRIVER_BEAM,
         "g5_rest_for_one_sup" => G5_REST_FOR_ONE_SUP_BEAM,
@@ -2173,15 +2083,15 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "wait_timeout_test" => WAIT_TIMEOUT_TEST_BEAM,
         // gen_event verification probe.
         "gen_event_probe" => GEN_EVENT_PROBE_BEAM,
-        // os_mon app no-op + LiveDashboard callback probe (observability O-6).
+        // os_mon application and LiveDashboard callback probe.
         "os_mon_callback_probe" => OS_MON_CALLBACK_PROBE_BEAM,
-        // ct_util startup probe (v0.6 re-investigation after B1-B4 fixes).
+        // ct_util startup probe.
         "ct_util_probe" => CT_UTIL_PROBE_BEAM,
-        // Common Test MVP suite: two passing and two failing cases.
+        // Small Common Test suite: two passing and two failing cases.
         "trivial_SUITE" => TRIVIAL_SUITE_BEAM,
         // Common Test deep-surface suite (groups/skip/ct:fail/comment/config).
         "deep_SUITE" => DEEP_SUITE_BEAM,
-        // Common Test timetrap suite (B-CT-TSSPIN regression guard).
+        // Common Test timetrap suite.
         "timetrap_SUITE" => TIMETRAP_SUITE_BEAM,
         // Common Test framework-feature suites (ct/eunit differential sweep).
         "hooks_SUITE" => HOOKS_SUITE_BEAM,
@@ -2192,38 +2102,38 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "discovery_SUITE" => DISCOVERY_SUITE_BEAM,
         // eunit framework-feature driver (generators/fixtures/assert shapes).
         "eunit_framework_driver" => EUNIT_FRAMEWORK_DRIVER_BEAM,
-        // :dbg / recon-style end-to-end trace smoke (observability O5).
+        // :dbg and recon-style trace smoke.
         "dbg_trace_smoke" => DBG_TRACE_SMOKE_BEAM,
         // :dbg empty-match-spec (`dbg:tpl(M, F, [])`) call-trace smoke.
         "dbg_tpl_empty_ms" => DBG_TPL_EMPTY_MS_BEAM,
-        // OTP 27+ SESSION-SCOPED trace smoke (trace:* / erts_internal:trace/4).
+        // Session-scoped trace smoke (trace:* / erts_internal:trace/4).
         "trace_session_smoke" => TRACE_SESSION_SMOKE_BEAM,
         // erlang:trace/3 flag validation + trace_info/2 MFA read-back.
         "trace_info_readback" => TRACE_INFO_READBACK_BEAM,
-        // dbg:tpl local-TAIL-call trace regression (observability O5).
+        // dbg:tpl local tail-call trace regression.
         "tpl_tail_call" => TPL_TAIL_CALL_BEAM,
         // dbg:tpl call-trace pattern whitelist: `call` flag without a pattern
-        // traces nothing; only the patterned MFA fires (observability O5).
+        // traces nothing; only the patterned MFA fires.
         "tpl_whitelist" => TPL_WHITELIST_BEAM,
-        // bare `trace_pattern(MFA, true, [local])` non-tail call-msg delivery (O5).
+        // bare `trace_pattern(MFA, true, [local])` non-tail call delivery.
         "tpl_bare_local" => TPL_BARE_LOCAL_BEAM,
-        // dbg:tpl cross-module-TAIL-call trace regression (observability O5).
+        // dbg:tpl cross-module tail-call trace regression.
         "tpl_xmod_driver" => TPL_XMOD_DRIVER_BEAM,
         "tpl_xmod_callee" => TPL_XMOD_CALLEE_BEAM,
-        // dets readiness probe (v0.6 investigation).
+        // dets lifecycle probe.
         "dets_probe" => DETS_PROBE_BEAM,
-        // inets boot + httpd round-trip probe (v0.6 investigation / acceptance).
+        // inets boot and httpd round trip.
         "inets_probe" => INETS_PROBE_BEAM,
         // Active-mode delivery check within the inets boot context.
         "inets_with_active_check" => INETS_WITH_ACTIVE_CHECK_BEAM,
-        // Deep differential probe of the httpc HTTP client surface.
+        // httpc HTTP client surface differential.
         "httpc_surface" => HTTPC_SURFACE_BEAM,
-        // Deep differential probe of httpc behaviours: redirects, cookies,
+        // Additional httpc behaviors: redirects, cookies,
         // streaming, async cancel, keep-alive, profiles, gzip.
         "httpc_client_deep" => HTTPC_CLIENT_DEEP_BEAM,
-        // Differential probe of the inets httpd HTTP SERVER (file serving).
+        // inets httpd file-serving differential.
         "httpd_serve_probe" => HTTPD_SERVE_PROBE_BEAM,
-        // Differential probe of the inets httpd HTTP SERVER over HTTPS (essl).
+        // inets httpd HTTPS differential.
         "httpd_https_probe" => HTTPD_HTTPS_PROBE_BEAM,
         "httpd_https_esi" => HTTPD_HTTPS_ESI_BEAM,
         "httpd_modchain_probe" => HTTPD_MODCHAIN_PROBE_BEAM,
@@ -2320,7 +2230,7 @@ pub fn discovery_suite_cfg_bytes() -> &'static [u8] {
     DISCOVERY_SUITE_CFG
 }
 
-/// Returns the committed R3 `relup` bytes (the `systools:make_relup` output for
+/// Returns the committed `relup` bytes (the `systools:make_relup` output for
 /// the `r3_relup_app` v1 -> v2 upgrade). Not a `.beam`; a `file:consult/1`-
 /// readable upgrade-script term generated by `sources/r3_make_relup.escript`.
 ///
@@ -2329,18 +2239,18 @@ pub fn r3_relup_bytes() -> &'static [u8] {
     R3_RELUP_DATA
 }
 
-/// Returns the committed R3 `RELEASES` registry bytes (the
+/// Returns the committed `RELEASES` registry bytes (the
 /// `release_handler`-format registry recording the v1 release as `permanent`
-/// and the v2 release as `unpacked`). Observed by `erly-release` in the R3
-/// probe. Generated by `sources/r3_make_relup.escript`.
+/// and the v2 release as `unpacked`). Generated by
+/// `sources/r3_make_relup.escript`.
 ///
 /// O(1): returns a compile-time-embedded `&'static [u8]`.
 pub fn r3_releases_bytes() -> &'static [u8] {
     R3_RELEASES_DATA
 }
 
-/// The named C BEAM `RELEASES`-byte oracle snapshots for the R4 lifecycle
-/// differential. Each variant maps to one RELEASES write-transition the
+/// C BEAM `RELEASES`-byte oracle snapshots for the release lifecycle
+/// differential. Each variant maps to one `RELEASES` write transition the
 /// `release_handler` state machine produces, captured by
 /// `sources/r4_make_oracle.escript` running the identical lifecycle on the
 /// pinned OTP 29.0.1.
@@ -2359,8 +2269,8 @@ pub enum R4ReleasesStep {
     Fallback,
 }
 
-/// Returns the committed C BEAM `RELEASES`-byte oracle for one R4 lifecycle
-/// transition (the differential-gate golden bytes; see [`R4ReleasesStep`]).
+/// Returns the committed C BEAM `RELEASES`-byte oracle for one lifecycle
+/// transition (see [`R4ReleasesStep`]).
 ///
 /// O(1): returns a compile-time-embedded `&'static [u8]`.
 pub fn r4_releases_oracle_bytes(step: R4ReleasesStep) -> &'static [u8] {
@@ -2801,9 +2711,8 @@ mod tests {
     #[test]
     fn list_fixtures_returns_expected_names_in_sorted_order() {
         let names = list_fixtures();
-        // The registry grows every milestone; an exact count is pure churn (it
-        // only ever fails when a fixture is correctly added). Assert the real
-        // invariants instead: non-empty, no duplicate names, and sorted order.
+        // Assert the useful registry invariants instead of coupling the test to
+        // a fixture count that changes whenever coverage grows.
         assert!(!names.is_empty(), "fixture registry must not be empty");
         let mut sorted = names.to_vec();
         sorted.sort_unstable();
