@@ -329,6 +329,35 @@ pub fn assert_public_error_contracts() {
     assert_error::<SpawnProcessError>();
 }
 
+/// Prove an SDK-only consumer can inspect dynamic eval-name failures without
+/// depending on `erly-symbols` directly.
+pub fn invalid_eval_target(error: &EvalError) -> bool {
+    matches!(
+        error,
+        EvalError::InvalidModuleName {
+            source: AtomError::TooLong,
+            ..
+        } | EvalError::InvalidFunctionName {
+            source: AtomError::TooLong,
+            ..
+        }
+    )
+}
+
+/// Prove fiber eval uses the same SDK-visible atom error contract.
+pub fn invalid_fiber_eval_target(error: &FiberEvalError) -> bool {
+    matches!(
+        error,
+        FiberEvalError::InvalidModuleName {
+            source: AtomError::TooLong,
+            ..
+        } | FiberEvalError::InvalidFunctionName {
+            source: AtomError::TooLong,
+            ..
+        }
+    )
+}
+
 /// Prove the facade exposes the matchable embedded-shutdown outcome.
 pub fn shutdown_completed(outcome: ShutdownOutcome) -> bool {
     matches!(outcome, ShutdownOutcome::Drained)
@@ -513,6 +542,16 @@ mod tests {
         assert!(
             eval.source()
                 .is_some_and(|error| error.is::<EvalDispatchError>())
+        );
+
+        let invalid_name = FiberEvalError::InvalidFunctionName {
+            name: "f".repeat(256),
+            source: AtomError::TooLong,
+        };
+        assert!(
+            invalid_name
+                .source()
+                .is_some_and(|error| error.is::<AtomError>())
         );
 
         let call = CallError::Destination(NodeDestError::NeedsAsyncResolver);

@@ -64,7 +64,9 @@ They do not require an interpreter. With `beam` enabled, `Node::eval` and
 transient process and runs the requested MFA through the interpreter. The
 owned-term form accepts heterogeneous arguments and leaves the reply detached
 instead of decoding it. Global and `via` destination resolution also uses BEAM
-eval; those destinations are absent from the native-only API.
+eval; those destinations are absent from the native-only API. Dynamic module
+and function strings are validated as BEAM atoms before dispatch. Invalid
+names return a typed `EvalError` with the canonical atom error as its source.
 
 `ProcessHandle` pairs a canonical pid with the `Node` that created it. This
 prevents equal pid values from independent local VMs being routed through the

@@ -46,7 +46,7 @@ use dreamvm_nif::{
     BeamException, Decode, Encode, OwnedTerm, TermRef, encode_owned_to_term, encode_to_term,
 };
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-use erly_symbols::{NodeName, Pid, Ref};
+use erly_symbols::{Atom, AtomError, NodeName, Pid, Ref};
 use std::time::Duration;
 
 use crate::channel::{self, Desire, Resume};
@@ -156,6 +156,20 @@ impl std::error::Error for CallError {
 /// Why a crash-isolated [`Fiber::eval`] did not produce a decoded value.
 #[derive(Debug)]
 pub enum EvalError {
+    /// The module name could not be represented as a BEAM atom.
+    InvalidModuleName {
+        /// The module name supplied by the caller.
+        name: String,
+        /// Why atom construction failed.
+        source: AtomError,
+    },
+    /// The function name could not be represented as a BEAM atom.
+    InvalidFunctionName {
+        /// The function name supplied by the caller.
+        name: String,
+        /// Why atom construction failed.
+        source: AtomError,
+    },
     /// This runtime was built without a BEAM engine.
     Unavailable,
     /// The caller-supplied deadline elapsed and the runner was cancelled.
@@ -170,6 +184,12 @@ pub enum EvalError {
 impl std::fmt::Display for EvalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidModuleName { name, source } => {
+                write!(f, "invalid eval module name {name:?}: {source}")
+            }
+            Self::InvalidFunctionName { name, source } => {
+                write!(f, "invalid eval function name {name:?}: {source}")
+            }
             Self::Unavailable => f.write_str("eval requires a BEAM-enabled runtime"),
             Self::Timeout => f.write_str("eval timed out (runner cancelled)"),
             Self::Raised(exception) => write!(f, "eval raised {exception}"),
@@ -181,6 +201,9 @@ impl std::fmt::Display for EvalError {
 impl std::error::Error for EvalError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::InvalidModuleName { source, .. } | Self::InvalidFunctionName { source, .. } => {
+                Some(source)
+            }
             Self::Raised(exception) => Some(exception),
             Self::Decode(error) => Some(error),
             _ => None,
@@ -738,7 +761,9 @@ impl<'y> Fiber<'y> {
     /// The fiber parks while the scheduler owns the transient runner. One
     /// deadline covers execution and reply delivery. A timeout cancels the
     /// runner; a raised BEAM exception is returned without taking down the
-    /// calling fiber. Native-only runtimes return [`EvalError::Unavailable`].
+    /// calling fiber. Module and function names are validated as BEAM atoms;
+    /// invalid names are returned without parking the fiber. Native-only
+    /// runtimes return [`EvalError::Unavailable`].
     pub fn eval<T: Decode, A: Encode>(
         &mut self,
         module: &str,
@@ -786,10 +811,11 @@ impl<'y> Fiber<'y> {
         args: Vec<OffHeapTerm>,
         timeout: Duration,
     ) -> Result<Term, EvalError> {
+        let (module, function) = eval_mfa_atoms(module, function)?;
         let deadline_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
         channel::record_desire(Desire::Eval {
-            module: module.parse().expect("valid MFA module atom"),
-            function: function.parse().expect("valid MFA function atom"),
+            module,
+            function,
             args,
             deadline_ms,
         });
@@ -894,12 +920,33 @@ impl FiberImportHost for Fiber<'_> {
     ) -> Result<OwnedTerm, ImportError> {
         self.eval_terms(reg.module, reg.function, args, timeout)
             .map_err(|error| match error {
+                error @ (EvalError::InvalidModuleName { .. }
+                | EvalError::InvalidFunctionName { .. }) => ImportError::Dispatch {
+                    source: Box::new(error),
+                },
                 EvalError::Unavailable => ImportError::Unavailable,
                 EvalError::Timeout => ImportError::Timeout,
                 EvalError::Raised(exception) => raised_import_error(exception, reg),
                 EvalError::Decode(error) => ImportError::Decode(error),
             })
     }
+}
+
+/// Validate a dynamic eval target before the fiber records a scheduler desire.
+fn eval_mfa_atoms(module: &str, function: &str) -> Result<(Atom, Atom), EvalError> {
+    let module = module
+        .parse::<Atom>()
+        .map_err(|source| EvalError::InvalidModuleName {
+            name: module.to_owned(),
+            source,
+        })?;
+    let function = function
+        .parse::<Atom>()
+        .map_err(|source| EvalError::InvalidFunctionName {
+            name: function.to_owned(),
+            source,
+        })?;
+    Ok((module, function))
 }
 
 /// Extract pg's `{Ref, [Pids]}` subscribe snapshot into the subscription ref +
@@ -989,6 +1036,32 @@ mod tests {
             on_init_ack,
             on_pre_ack_fault: None,
         }
+    }
+
+    #[test]
+    fn eval_rejects_an_invalid_function_name_without_parking() {
+        let function = "f".repeat(256);
+        let expected = function.clone();
+        let mut fut = FiberFuture::from_body(build("invalid-eval", None), move |fiber| {
+            let outcome: Result<i64, EvalError> =
+                fiber.eval("erlang", &function, &[] as &[i64], Duration::from_secs(1));
+            assert!(matches!(
+                outcome,
+                Err(EvalError::InvalidFunctionName {
+                    name,
+                    source: AtomError::TooLong,
+                }) if name == expected
+            ));
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc");
+
+        let (poll, desire) = poll_once(&mut fut, Resume::Start);
+        assert!(matches!(poll, Poll::Ready(Ok(_))));
+        assert!(
+            desire.is_none(),
+            "invalid eval must not reach the scheduler"
+        );
     }
 
     /// The GC-roots invariant (`03`): everything a suspended fiber's stack holds

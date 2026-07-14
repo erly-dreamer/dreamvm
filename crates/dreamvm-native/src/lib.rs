@@ -433,7 +433,8 @@ pub mod process {
     //! either a fresh service value or a BEAM error term.
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], and [`Ref`] are the identity
-    //! types the host API speaks.
+    //! types the host API speaks. [`AtomError`] explains why a dynamic name
+    //! could not be represented as a BEAM atom.
     //!
     //! Implement [`GenServer`] when the callback must inspect raw ETF terms,
     //! gen-call envelopes, or system messages. It uses the same
@@ -466,7 +467,7 @@ pub mod process {
         CallReply, CastReply, ContinueReply, GenServer, InfoReply, SysReply, SystemMessage, Timeout,
     };
     pub use erly_node_substrate::GenCallEnvelope;
-    pub use erly_symbols::{Atom, NodeName, Pid, Port, Ref};
+    pub use erly_symbols::{Atom, AtomError, NodeName, Pid, Port, Ref};
 }
 
 #[cfg(feature = "beam")]
@@ -614,7 +615,7 @@ pub mod prelude {
         ReplyError, ReplyScopeError, ReplyTo, Request, classify,
     };
     pub use crate::process::{
-        AsyncCtx, Atom, AutoShutdown, CallError, CallReply, CastReply, Child, ChildType,
+        AsyncCtx, Atom, AtomError, AutoShutdown, CallError, CallReply, CastReply, Child, ChildType,
         ContinueReply, Deadline, EtfTerm, EvalDispatchError, ExitReason, ExitReasonExt, Fiber,
         FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, GenCallEnvelope,
         GenServer, HandleCall, HibernateAfter, InfoReply, IntoNodeDest, Modules, NoMessage, Node,

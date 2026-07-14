@@ -53,6 +53,8 @@ use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Rep
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{GenServer, GenServerError};
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
+#[cfg(feature = "beam")]
+use erly_symbols::AtomError;
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::gen_supervisor_host::{StartedSupervisor, SupervisorControl};
@@ -134,6 +136,20 @@ impl BlockingDeadline {
 #[cfg(feature = "beam")]
 #[derive(Debug)]
 pub enum EvalError {
+    /// The module name could not be represented as a BEAM atom.
+    InvalidModuleName {
+        /// The module name supplied by the caller.
+        name: String,
+        /// Why atom construction failed.
+        source: AtomError,
+    },
+    /// The function name could not be represented as a BEAM atom.
+    InvalidFunctionName {
+        /// The function name supplied by the caller.
+        name: String,
+        /// Why atom construction failed.
+        source: AtomError,
+    },
     /// The eval could not be queued onto the VM's ingress lane (the VM is gone,
     /// or the non-blocking path found the bounded lane full).
     Dispatch(EvalDispatchError),
@@ -156,6 +172,12 @@ pub enum EvalError {
 impl std::fmt::Display for EvalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidModuleName { name, source } => {
+                write!(f, "invalid eval module name {name:?}: {source}")
+            }
+            Self::InvalidFunctionName { name, source } => {
+                write!(f, "invalid eval function name {name:?}: {source}")
+            }
             Self::Dispatch(e) => write!(f, "eval dispatch failed: {e}"),
             Self::Timeout => write!(f, "eval timed out (runner cancelled)"),
             Self::Raised(exception) => write!(f, "eval raised {exception}"),
@@ -170,6 +192,9 @@ impl std::fmt::Display for EvalError {
 impl std::error::Error for EvalError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::InvalidModuleName { source, .. } | Self::InvalidFunctionName { source, .. } => {
+                Some(source)
+            }
             Self::Dispatch(error) => Some(error),
             Self::Raised(exception) => Some(exception),
             Self::Decode(error) => Some(error),
@@ -756,7 +781,9 @@ impl Node {
     /// One deadline covers that wait and runner execution. On timeout the
     /// request is reclaimed or the runner is cancelled (killed), and
     /// [`EvalError::Timeout`] is returned; a raise surfaces as
-    /// [`EvalError::Raised`].
+    /// [`EvalError::Raised`]. Module and function names are validated as BEAM
+    /// atoms; invalid names return [`EvalError::InvalidModuleName`] or
+    /// [`EvalError::InvalidFunctionName`] without dispatching a request.
     ///
     /// # Cancellation
     ///
@@ -827,18 +854,16 @@ impl Node {
         args: Vec<OffHeapTerm>,
         timeout: Duration,
     ) -> Result<Term, EvalError> {
+        let (module, function) = eval_mfa_atoms(module, function)?;
         let deadline = AsyncDeadline::new(timeout);
         let alias = self.eval.mint_alias();
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = completion_channel();
         match deadline
-            .run(self.eval.request(
-                alias.clone(),
-                sender,
-                mfa_atom(module),
-                mfa_atom(function),
-                args,
-            ))
+            .run(
+                self.eval
+                    .request(alias.clone(), sender, module, function, args),
+            )
             .await
         {
             Some(Ok(())) => {}
@@ -945,13 +970,11 @@ impl Node {
         args: Vec<OffHeapTerm>,
         deadline: BlockingDeadline,
     ) -> Result<Term, EvalError> {
+        let (module, function) = eval_mfa_atoms(module, function)?;
         let alias = self.eval.mint_alias();
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = blocking_completion_channel();
-        if let Err(error) =
-            self.eval
-                .try_request(alias, sender, mfa_atom(module), mfa_atom(function), args)
-        {
+        if let Err(error) = self.eval.try_request(alias, sender, module, function, args) {
             cancellation.disarm();
             return Err(EvalError::Dispatch(error));
         }
@@ -2404,9 +2427,9 @@ fn name_to_send_dest(name: Atom, node: Atom, local_node: &Atom) -> SendDest {
 /// `[alias | Ref]` tag carries the reply route (the same `Ref` the caller
 /// registered as a channel alias).
 fn build_gen_call_envelope<R: Request>(caller: &Pid, alias: &Ref, req: R) -> Term {
-    let gen_call = Term::atom_indexed(AtomIndex::pack(mfa_atom("$gen_call"), 0, 0));
+    let gen_call = Term::atom_indexed(AtomIndex::pack(Atom::known("$gen_call"), 0, 0));
     let alias_tag = Term::cons(
-        Term::atom_indexed(AtomIndex::pack(mfa_atom("alias"), 0, 0)),
+        Term::atom_indexed(AtomIndex::pack(Atom::known("alias"), 0, 0)),
         Term::reference(DreamRef::new(alias.clone())),
     );
     let from = Term::tuple(vec![Term::pid(DreamPid::new(caller.clone())), alias_tag]);
@@ -2428,10 +2451,22 @@ fn decode_call_reply<T: Decode>(msg: &Term) -> Result<T, CallError> {
     T::decode(TermRef::new(&reply)).map_err(CallError::Decode)
 }
 
-/// Intern an MFA atom. `Atom` interning is content-addressed and needs no VM
-/// atom table, so this is safe off any thread.
-fn mfa_atom(name: &str) -> Atom {
-    name.parse::<Atom>().expect("valid MFA atom")
+/// Validate a dynamic eval target before it reaches the VM ingress lane.
+#[cfg(feature = "beam")]
+fn eval_mfa_atoms(module: &str, function: &str) -> Result<(Atom, Atom), EvalError> {
+    let module = module
+        .parse::<Atom>()
+        .map_err(|source| EvalError::InvalidModuleName {
+            name: module.to_owned(),
+            source,
+        })?;
+    let function = function
+        .parse::<Atom>()
+        .map_err(|source| EvalError::InvalidFunctionName {
+            name: function.to_owned(),
+            source,
+        })?;
+    Ok((module, function))
 }
 
 /// Is `t` the atom `name`?
@@ -2562,8 +2597,8 @@ fn compile_form_tokens(tokens: &Term) -> Vec<Term> {
 #[cfg(feature = "beam")]
 fn compile_forms_args(forms: Vec<Term>) -> Vec<Term> {
     let options = compile_list(vec![
-        Term::atom(mfa_atom("binary")),
-        Term::atom(mfa_atom("return_errors")),
+        Term::atom(Atom::known("binary")),
+        Term::atom(Atom::known("return_errors")),
     ]);
     vec![compile_list(forms), options]
 }
@@ -2666,6 +2701,11 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
         EvalError::Dispatch(source) => ImportError::Dispatch {
             source: Box::new(source),
         },
+        error @ (EvalError::InvalidModuleName { .. } | EvalError::InvalidFunctionName { .. }) => {
+            ImportError::Dispatch {
+                source: Box::new(error),
+            }
+        }
         EvalError::Closed => ImportError::Closed,
         EvalError::Decode(error) => ImportError::Decode(error),
         EvalError::InvalidReply(detail) => ImportError::InvalidReply { detail },

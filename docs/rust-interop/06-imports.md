@@ -114,8 +114,12 @@ let absolute: i64 = node
 
 If the BEAM code raises, the helper exits and the Rust caller receives
 `EvalError::Raised`; it does not crash the native process. On timeout, DREAM
-cancels the helper. Use `eval_blocking` only from an ordinary OS thread, never
-from a Tokio worker or the scheduler thread.
+cancels the helper. DREAM also validates the dynamic module and function names
+before dispatch. A name that cannot be a BEAM atom returns
+`EvalError::InvalidModuleName` or `EvalError::InvalidFunctionName`; the source
+is an `AtomError` available from the `dreamvm-native` prelude. Use
+`eval_blocking` only from an ordinary OS thread, never from a Tokio worker or
+the scheduler thread.
 
 `eval` accepts a slice whose arguments all have the same Rust type. When the
 argument shapes differ or the reply should remain open-ended, use detached
@@ -157,9 +161,9 @@ fn absolute(fiber: &mut Fiber<'_>) -> Result<i64, FiberEvalError> {
 
 `Fiber::eval` parks the coroutine rather than blocking the scheduler. It uses
 the same finite-timeout, runner-cancellation, detached exception, and decoded
-return contract as `Node::eval`. `Fiber::eval_terms` is its heterogeneous
-owned-term form. A native-only runtime returns
-`FiberEvalError::Unavailable` because no BEAM engine is present.
+return contract as `Node::eval`, including typed dynamic-name validation.
+`Fiber::eval_terms` is its heterogeneous owned-term form. A native-only runtime
+returns `FiberEvalError::Unavailable` because no BEAM engine is present.
 
 ### Await a typed import from async application code
 

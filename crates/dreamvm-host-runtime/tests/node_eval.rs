@@ -19,6 +19,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_nif::{ExceptionClass, OwnedTerm};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::ReprView;
+use erly_symbols::AtomError;
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -67,6 +68,56 @@ fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
         sched.spawn_child_sender(),
         ThreadTierPool::new(1),
     )
+}
+
+fn node_without_runtime(sched: &Scheduler) -> Node {
+    Node::new(
+        sched.eval_handle(),
+        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
+        sched.spawn_child_sender(),
+        ThreadTierPool::new(1),
+    )
+}
+
+#[test]
+fn eval_blocking_rejects_an_invalid_function_name_without_dispatching() {
+    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let node = node_without_runtime(&sched);
+    let function = "f".repeat(256);
+
+    let outcome: Result<i64, EvalError> = node.eval_blocking(
+        "node_eval_probe",
+        &function,
+        &[] as &[i64],
+        Duration::from_secs(1),
+    );
+
+    assert!(matches!(
+        outcome,
+        Err(EvalError::InvalidFunctionName {
+            name,
+            source: AtomError::TooLong,
+        }) if name == function
+    ));
+}
+
+#[tokio::test]
+async fn eval_async_rejects_an_invalid_module_name_without_dispatching() {
+    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let node = node_without_runtime(&sched);
+    let module = "m".repeat(256);
+
+    let outcome: Result<i64, EvalError> = node
+        .eval(&module, "add", &[] as &[i64], Duration::from_secs(1))
+        .await;
+
+    assert!(matches!(
+        outcome,
+        Err(EvalError::InvalidModuleName {
+            name,
+            source: AtomError::TooLong,
+        }) if name == module
+    ));
 }
 
 #[test]
