@@ -60,7 +60,11 @@
 //!
 //! ## OTP citation
 //!
-//! OTP 29.0.1; verified live with `~/.local/share/mise/installs/erlang/29.0.1/bin/escript`.
+//! The workspace-pinned OTP release is the live oracle.
+
+mod support;
+
+use support::otp_root;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -70,12 +74,6 @@ use std::time::Duration;
 // ---------------------------------------------------------------------------
 // Infrastructure
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 fn otp_escript(otp_root: &Path) -> PathBuf {
     otp_root.join("bin").join("escript")
@@ -460,10 +458,7 @@ os_deterministic() ->
 /// term and must match exactly.
 #[test]
 fn time_calendar_os_diff_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: OTP 29.0.1 not installed under ~/.local/share/mise/installs/erlang/29.0.1"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 

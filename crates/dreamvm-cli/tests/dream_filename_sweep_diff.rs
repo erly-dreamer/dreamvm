@@ -40,16 +40,12 @@
 //! Clean: DREAM matches OTP 29.0.1 on every case in the battery. No filename
 //! divergence was found; this test locks that parity against regression.
 
+mod support;
+
+use support::otp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
     otp_root.join("bin").join(name)
@@ -354,8 +350,7 @@ fn run_battery(
 /// rather than silently re-pinning.
 #[test]
 fn dream_filename_sweep_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_filename_sweep_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_escript(&build_battery_escript());

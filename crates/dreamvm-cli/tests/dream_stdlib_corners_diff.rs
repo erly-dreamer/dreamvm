@@ -13,15 +13,13 @@
 //!   Empty-list and single-element clauses in OTP DO have `is_function(Fun,2)`
 //!   guards, so those raise `function_clause` -- that path was already correct.
 
+mod support;
+
+use support::otp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
     otp_root.join("bin").join(name)
@@ -80,8 +78,7 @@ fn run_escript(bin: &Path, prefix: &[&str], script: &Path, otp_root: &Path) -> S
 /// `badarg`.
 #[test]
 fn re_run_named_capture_spec_raises_badarg() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let body = r#"#!/usr/bin/env escript
@@ -133,8 +130,7 @@ main(_) ->
 /// instead raise `{badfun, Fun}`.
 #[test]
 fn lists_sort2_badfun_on_non_function() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let body = r#"#!/usr/bin/env escript

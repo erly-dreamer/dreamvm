@@ -57,6 +57,10 @@
 //! cargo test -p dreamvm-cli --test dream_binary_unicode_diff -- --ignored
 //! ```
 
+mod support;
+
+use support::otp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -64,12 +68,6 @@ use std::time::{Duration, Instant};
 // ---------------------------------------------------------------------------
 // Harness helpers
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
     otp_root.join("bin").join(name)
@@ -411,11 +409,7 @@ main(_) ->
 /// Differential binary module sweep: DREAM vs OTP 29.0.1.
 #[test]
 fn binary_module_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: binary_module_matches_otp requires mise OTP 29.0.1 at \
-             ~/.local/share/mise/installs/erlang/29.0.1"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 
@@ -465,11 +459,7 @@ fn binary_module_matches_otp() {
 /// Differential unicode module sweep: DREAM vs OTP 29.0.1.
 #[test]
 fn unicode_module_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: unicode_module_matches_otp requires mise OTP 29.0.1 at \
-             ~/.local/share/mise/installs/erlang/29.0.1"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 

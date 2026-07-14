@@ -39,15 +39,13 @@
 //! reference. Heavier than the default unit loop; run with
 //! `cargo test -p dreamvm-cli --test dream_preloaded_module_info_diff -- --ignored`.
 
-use std::path::{Path, PathBuf};
+mod support;
+
+use support::otp_root;
+
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 fn dream_bin() -> PathBuf {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
@@ -131,8 +129,7 @@ pp(L, V) -> io:format("~s => ~p~n", [L, V]).
 
 #[test]
 fn preloaded_get_module_info_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: preloaded_get_module_info_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
 

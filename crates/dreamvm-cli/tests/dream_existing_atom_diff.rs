@@ -24,14 +24,12 @@
 //!   reached via the two-byte utf8 sequence `<<16#C3,16#88>>` resolves to the
 //!   one atom created under either encoding.
 
+mod support;
+
+use support::otp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
     otp_root.join("bin").join(name)
@@ -78,8 +76,7 @@ fn run_escript(bin: &Path, prefix: &[&str], script: &Path, otp_root: &Path) -> S
 /// on the `utf8`/`latin1` encoding edges.
 #[test]
 fn existing_atom_membership_and_encoding_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let body = r#"#!/usr/bin/env escript

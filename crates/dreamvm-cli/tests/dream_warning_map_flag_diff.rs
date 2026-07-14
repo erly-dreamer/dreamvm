@@ -22,16 +22,12 @@
 //! `error_logger:warning_map/0` under each `+W` mode and asserts it matches
 //! OTP-29 on the same invocation.
 
+mod support;
+
+use support::otp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 fn otp_erl(otp_root: &Path) -> PathBuf {
     otp_root.join("bin").join("erl")
@@ -83,8 +79,7 @@ fn run_dream(otp_root: &Path, w_mode: Option<&str>) -> String {
 /// must equal OTP-29's on the same invocation.
 #[test]
 fn warning_map_flag_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: warning_map_flag_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
 

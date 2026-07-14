@@ -32,16 +32,12 @@
 //! known-divergence). Integer-keyed maps (term order == OTP storage order) are
 //! safe and one is included to exercise a map inside a wrapped structure.
 
+mod support;
+
+use support::otp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 fn otp_escript(otp_root: &Path) -> PathBuf {
     otp_root.join("bin").join("escript")
@@ -185,8 +181,7 @@ fn run(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<
 /// crash-report-body pretty-printer against regression.
 #[test]
 fn dream_io_lib_pretty_wrap_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_io_lib_pretty_wrap_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_escript(&build_escript());
