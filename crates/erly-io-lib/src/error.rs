@@ -4,9 +4,9 @@
 //! malformed format string or an argument mismatch (the `{Scanned, []} =
 //! scan(...)` match in `io_lib_format:fwrite/2` fails when arguments are
 //! left over, and `collect_cc` fails when an argument is missing or the
-//! wrong type). A sans-io renderer surfaces those as typed errors rather
-//! than panicking, per the resilience discipline (errors are values at a
-//! rendering boundary; no coercion of malformed input).
+//! wrong type). This crate surfaces those as typed errors rather than
+//! panicking: errors are values at a rendering boundary, and malformed
+//! input is never coerced into a rendered string.
 
 use erly_etf::Term;
 use erly_etf::{TermDescription, describe_term};

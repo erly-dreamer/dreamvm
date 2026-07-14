@@ -6,9 +6,9 @@
 //!
 //! The interpreter is a single linear pass over the format string. Unlike
 //! OTP's two-pass `build` (which exists to apportion a `chars_limit` budget
-//! across `~p`/`~s` fields), we render directly: `chars_limit` is out of
-//! scope (see scope doc), so the budget machinery is unnecessary and the
-//! single pass is both simpler and faithful for the unlimited case.
+//! across `~p`/`~s` fields), this renderer works directly: `chars_limit` is
+//! not supported, so the budget machinery is unnecessary and the single
+//! pass produces identical output to OTP for the unlimited case.
 
 use erly_etf::Term;
 
@@ -744,7 +744,7 @@ const MAX_CHARDATA_DEPTH: usize = 256;
 ///
 /// Latin1 (plain `~s`): each byte becomes one char (`binary_to_list`).
 /// Unicode (`~ts`): UTF-8 decode, falling back to the latin1 byte mapping
-/// when the bytes are not valid UTF-8 -- mirroring OTP's `cdata_to_chars`
+/// when the bytes are not valid UTF-8, mirroring OTP's `cdata_to_chars`
 /// binary branch, which catches a failed `unicode:characters_to_list` and
 /// falls back to `binary_to_list`.
 fn decode_string_binary(bytes: &[u8], unicode: bool) -> String {

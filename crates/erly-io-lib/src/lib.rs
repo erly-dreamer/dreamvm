@@ -1,34 +1,73 @@
-//! Sans-io port of OTP's output-formatting library `io_lib`.
+//! Render [`erly_etf::Term`] values to text the way OTP's `io_lib` does.
 //!
-//! Renders `erly_etf::Term` values to text exactly as OTP's
-//! `io_lib:format/2` (the control-sequence interpreter), `io_lib:write/1,2`
-//! (the `~w` term form), and the single-line `~p` pretty path produce them.
-//! Pure functions over data: no runtime, no I/O (ADR 0002).
+//! Ports the three text-producing paths from OTP's standard library:
+//! `io_lib:format/2` (the `~` control-sequence interpreter, also called
+//! `fwrite/2`), `io_lib:write/1,2` (the `~w` term form), and the
+//! single-line `~p` pretty form. Pass a term in, get the same text OTP
+//! would print.
 //!
-//! # Entry points
+//! ## Quick start
 //!
-//! - [`format`](fn@format) -- `io_lib:format/2` / `fwrite/2`: interpret a format string
-//!   against a list of term arguments. The full control-sequence set is
-//!   supported (`~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b ~x ~X ~# ~+ ~n ~i ~~`)
-//!   with field-width / precision / pad-char / left-adjust modifiers, the
-//!   `~*` argument-supplied numeric modifier, and the `t` / `l` modifiers.
-//!   Defaults the host printable range to [`PrintableRange::Latin1`].
-//! - [`format_with_printable_range`](fn@format_with_printable_range) -- as
-//!   [`format`], but the caller supplies the host [`PrintableRange`]
+//! ```
+//! use erly_etf::Term;
+//! use erly_io_lib::{format, write};
+//!
+//! // io_lib:format/2: interpret a control string against term arguments.
+//! let args = [Term::Integer(2), Term::Integer(3), Term::Integer(5)];
+//! let rendered = format("~p + ~p = ~p", &args).unwrap();
+//! assert_eq!(rendered, "2 + 3 = 5");
+//!
+//! // io_lib:write/1: canonical (non-pretty) term rendering.
+//! let term = Term::Tuple(vec![Term::Integer(1), Term::Integer(2)]);
+//! assert_eq!(write(&term), "{1,2}");
+//! ```
+//!
+//! ## Background
+//!
+//! OTP's `io_lib` module is Erlang's text formatting library. `format/2`
+//! is the function behind `io:format/2` (the `~`-prefixed control
+//! sequences such as `~p`, `~s`, `~B`), and `write/1` renders a single
+//! term the way the Erlang shell prints it. This crate is **sans-io**:
+//! the functions take terms and return strings, with no socket, runtime,
+//! or I/O. Your code owns where the terms come from and where the text
+//! goes.
+//!
+//! ## Main entry points
+//!
+//! - [`format`](fn@format): `io_lib:format/2` / `fwrite/2`. Interprets a
+//!   format string against a slice of term arguments. The full
+//!   control-sequence set is supported (`~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b
+//!   ~x ~X ~# ~+ ~n ~i ~~`) with field-width, precision, pad-char, and
+//!   left-adjust modifiers, the `~*` argument-supplied numeric modifier,
+//!   and the `t` (unicode) and `l` modifiers. Defaults the host printable
+//!   range to [`PrintableRange::Latin1`].
+//! - [`format_with_printable_range`](fn@format_with_printable_range): as
+//!   [`format()`], but the caller supplies the host [`PrintableRange`]
 //!   (`io:printable_range/0`, set by the `+pc` emulator flag) that the
 //!   `t`-modified `~tp`/`~tP` controls consult.
-//! - [`write`](fn@write) -- `io_lib:write/1`: the canonical non-pretty term rendering.
-//! - [`write_limited`] -- `io_lib:write/2`: depth-limited `write`.
+//! - [`write`](fn@write): `io_lib:write/1`. Canonical non-pretty term
+//!   rendering (lists always render as `[..]`, with no printable-string
+//!   detection).
+//! - [`write_limited`](fn@write_limited): `io_lib:write/2`. Depth-limited
+//!   `write`.
 //!
-//! # Faithfulness
+//! ## Related crates
 //!
-//! Output is byte-for-byte against real OTP for every directive the
-//! differential oracle covers (see `tests/oracle.rs`). The known gaps are
-//! the `~p`/`~P` multi-line column-breaking layout and `chars_limit` soft
-//! truncation -- both deferred (see `docs/crates/erly-io-lib.md`). Pids,
-//! ports, references, and funs render in OTP shape but cannot be
-//! byte-faithful (the runtime-assigned identifiers are not in the Term);
-//! they are excluded from the oracle for that reason.
+//! - `erly-etf` supplies the `Term` values this crate renders.
+//! - `erly-symbols` supplies the atom type carried by `Term::Atom`.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io. Pure functions over [`erly_etf::Term`]; no I/O, no threads,
+//! no logging. Errors from a malformed format string or an argument
+//! mismatch come back as [`IoLibError`] values rather than panics.
+//!
+//! Two `io_lib` features are out of scope: the `~p`/`~P` multi-line
+//! column-breaking layout (only the single-line form is rendered), and
+//! `chars_limit` soft truncation. Pids, ports, and references render in
+//! OTP shape but their textual form depends on runtime state a sans-io
+//! crate does not have, so their node-index fields can differ from a live
+//! VM.
 
 mod error;
 mod float;

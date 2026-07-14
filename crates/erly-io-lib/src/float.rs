@@ -7,8 +7,9 @@
 //!   with Erlang's own notation-choice logic (fixed vs scientific). Ported
 //!   from `erts/emulator/ryu/to_chars.h::to_chars`. The shortest decimal
 //!   digit sequence and its power-of-ten exponent come from Rust's
-//!   `{:e}` formatter (also a shortest round-trip), then Erlang's
-//!   fixed-vs-scientific decision and layout are applied byte-for-byte.
+//!   `{:e}` formatter (also a shortest round-trip); Erlang's
+//!   fixed-vs-scientific decision and layout are then applied to those
+//!   digits.
 //!
 //! - **fixed precision** (`~e`/`~f`/`~g` with an explicit precision): OTP's
 //!   `io_lib_format:fwrite_e`/`fwrite_f`/`fwrite_g` operate on the *full*
@@ -17,7 +18,7 @@
 //!   parses that into `(digits, exponent)` and the `float_e`/`float_f`
 //!   rounding helpers are ported directly from `io_lib_format.erl`.
 
-/// `io_lib_format:fwrite_g/1` -- the shortest round-trip form
+/// `io_lib_format:fwrite_g/1`: the shortest round-trip form
 /// (`float_to_list(F, [short])`). Used by `~w`, `~p`, and `~g` default.
 ///
 /// `f` is always finite: every `f64` reaching this path comes from
@@ -238,7 +239,7 @@ fn abs_float_f(ds: &[u8], e: i32, p: i32) -> String {
     }
 }
 
-/// `float_man(Ds, I, Dc)` -- integer-part form: `I` digits before the dot,
+/// `float_man(Ds, I, Dc)`: integer-part form. `I` digits before the dot,
 /// `Dc` decimals. Returns `(chars, carry)`.
 fn float_man_i(ds: &[u8], i: i32, dc: i32) -> (Vec<u8>, bool) {
     if i == 0 {
@@ -262,7 +263,7 @@ fn float_man_i(ds: &[u8], i: i32, dc: i32) -> (Vec<u8>, bool) {
     }
 }
 
-/// `float_man(Ds, Dc)` -- decimals-only form. Returns `(chars, carry)`.
+/// `float_man(Ds, Dc)`: decimals-only form. Returns `(chars, carry)`.
 fn float_man_d(ds: &[u8], dc: i32) -> (Vec<u8>, bool) {
     if dc == 0 {
         return match ds.first() {
@@ -302,7 +303,7 @@ fn apply_carry(d: u8, cs: Vec<u8>, carry: bool) -> (Vec<u8>, bool) {
 }
 
 /// `float_exp(E)`: `"e+N"` for `E >= 0`, `"eN"` (with embedded minus) for
-/// `E < 0` -- i.e. `integer_to_list(E)` carries the sign for negatives.
+/// `E < 0`: `integer_to_list(E)` carries the sign for negatives.
 fn float_exp(e: i32) -> String {
     if e >= 0 {
         format!("e+{e}")

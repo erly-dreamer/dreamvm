@@ -3,13 +3,13 @@
 //!
 //! Two rendering modes share one recursive walk:
 //!
-//! - **write mode** (`~w`/`~W`, the `write`/`write_limited` API): faithful
-//!   to `io_lib.erl::write1/4` with `latin1` encoding. Lists always render
+//! - **write mode** (`~w`/`~W`, the `write`/`write_limited` API): matches
+//!   `io_lib.erl::write1/4` with `latin1` encoding. Lists always render
 //!   as `[..]` (no printable-string detection); binaries as `<<..>>`.
-//! - **print mode** (`~p`/`~P`): faithful to `io_lib_pretty.erl`'s
+//! - **print mode** (`~p`/`~P`): matches `io_lib_pretty.erl`'s
 //!   *single-line* form. Printable lists render as `"..."` strings,
 //!   printable binaries as `<<"...">>`, atoms quoted identically. The
-//!   multi-line column-breaking layout is out of scope (see scope doc).
+//!   multi-line column-breaking layout is not rendered.
 //!
 //! `depth` mirrors OTP's `D`: `< 0` is unlimited; the recursive walk
 //! decrements it and prints `...` when it reaches `1`.
@@ -32,8 +32,8 @@ use crate::float::fwrite_g_shortest;
 /// `erl(1)`). The default is `Latin1`; `Unicode` is only reachable when the
 /// emulator is started with `+pc unicode`. Per OTP's `io_lib_pretty.erl`
 /// routing the range is consulted *only* by the `t`-modified controls
-/// (`~tp`/`~tP`); plain `~p`/`~P` are always Latin1 (see
-/// [`print_single_line`]).
+/// (`~tp`/`~tP`); plain `~p`/`~P` are always Latin1 (the fold lives in the
+/// crate-private `print_single_line` entry point).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum PrintableRange {
     /// `+pc latin1` (default): only Latin-1 codepoints are printable.
@@ -462,19 +462,19 @@ fn bigint_decimal(digits: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 /// Returns the codepoints if `elements` is a printable proper-list string for
-/// the given `range` -- `io_lib:printable_latin1_list/1` for [`Latin1`] and
+/// the given `range`: `io_lib:printable_latin1_list/1` for [`Latin1`] and
 /// `io_lib:printable_unicode_list/1` for [`Unicode`].
 ///
 /// OTP routing (`lib/stdlib/src/io_lib_pretty.erl::printable_list/4`,
 /// `lib/stdlib/src/io_lib_format.erl`): `~p` formats with `encoding => latin1`
 /// and the `latin1` clause of `printable_list/4` calls `printable_latin1_list/1`
-/// *unconditionally* -- so `~p` is ALWAYS the latin1 range. `~tp` formats with
+/// *unconditionally*, so `~p` is ALWAYS the latin1 range. `~tp` formats with
 /// `encoding => unicode`, whose clause defers to `io_lib:printable_list/1` ->
 /// `io:printable_range/0`; the unicode codepoint range is reached only under
 /// `+pc unicode`. The caller ([`print_single_line`]) folds that routing into
 /// the effective `range` it passes here.
 ///
-/// `printable_latin1_list/1`: every element a printable latin1 char --
+/// `printable_latin1_list/1`: every element a printable latin1 char, namely
 /// `0x20..=0x7E`, `0xA0..=0xFF`, plus the named escapes `\t \n \v \f \r \b \e`.
 ///
 /// [`Latin1`]: PrintableRange::Latin1
@@ -500,7 +500,7 @@ fn as_printable_codepoints(elements: &[Term], range: PrintableRange) -> Option<V
     Some(cps)
 }
 
-/// `io_lib:printable_latin1_bin/2` -- a binary renders as `<<"...">>` under
+/// `io_lib:printable_latin1_bin/2`: a binary renders as `<<"...">>` under
 /// `~p` only when every byte is a printable latin1 char (each byte is one
 /// latin1 codepoint; no UTF-8 decode under the default latin1 range).
 fn printable_binary_codepoints(bytes: &[u8]) -> Option<Vec<u32>> {
@@ -531,9 +531,10 @@ fn is_printable_latin1(c: u32) -> bool {
 /// `io_lib:printable_unicode_list/1` per-char predicate (the `+pc unicode`
 /// range). OTP `lib/stdlib/src/io_lib.erl::printable_unicode_list/1`: printable
 /// ASCII `0x20..=0x7E`, then the Unicode printable set excluding the surrogate
-/// block (`0xD800..=0xDFFF`) and the non-characters `0xFFFE`/`0xFFFF` --
-/// `0xA0..=0xD7FF`, `0xE000..=0xFFFD`, `0x10000..=0x10FFFF` -- plus the same
-/// named escapes as latin1 (`\t \n \v \f \r \b \e`).
+/// block (`0xD800..=0xDFFF`) and the non-characters `0xFFFE`/`0xFFFF`. The
+/// printable ranges are `0xA0..=0xD7FF`, `0xE000..=0xFFFD`,
+/// `0x10000..=0x10FFFF`, plus the same named escapes as latin1
+/// (`\t \n \v \f \r \b \e`).
 fn is_printable_unicode(c: u32) -> bool {
     matches!(c,
         0x20..=0x7E
