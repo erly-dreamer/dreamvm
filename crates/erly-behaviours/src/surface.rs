@@ -51,11 +51,10 @@ pub(crate) fn extract(behaviour_module: &Module) -> CallbackSurface {
 ///
 /// The value is a `Term::List` of `{Atom, Integer}` 2-tuples in the canonical
 /// fun-reference shape used by OTP. If any element fails to decode, the entire
-/// list is dropped (nothing appended to `out`). This mirrors OTP's
+/// list is dropped (nothing appended to `out`). This mirrors
 /// `erl_lint:optional_callbacks/3` and `erl_internal:get_optional_callbacks/1`,
-/// which both gate on `is_fa_list/1` and atomically reject the whole list on
-/// any bad element (`% ignore others`, no warning). See
-/// `~/github/erlang/otp/lib/stdlib/src/erl_lint.erl:4278-4285` and `:4301-4303`.
+/// which both gate on `is_fa_list/1` and reject the whole list on any bad
+/// element, with no warning.
 fn decode_optional_callbacks(value: &Term, out: &mut Vec<FunRef>) {
     let elements = match value {
         Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
@@ -111,19 +110,16 @@ mod tests {
         Term::Tuple(vec![Term::Atom(a(name)), Term::SmallInteger(arity)])
     }
 
-    /// OTP-faithful: `erl_lint:optional_callbacks/3` and
+    /// `erl_lint:optional_callbacks/3` and
     /// `erl_internal:get_optional_callbacks/1` both gate on `is_fa_list/1`,
     /// which returns false the moment any element fails. The whole list is
-    /// then discarded (`% ignore others`). A list of [valid, bad, valid]
-    /// produces an empty optional set, not `[valid, valid]`.
-    /// See `~/github/erlang/otp/lib/stdlib/src/erl_lint.erl:4278-4285` and
-    /// `:4301-4303`.
-    /// OTP-faithful: `erl_lint:is_fa_list/1` returns `false` for any improper
-    /// tail (i.e., when the list tail is not `[]`). The caller
-    /// `optional_callbacks/3` then discards the whole attribute (`% ignore
-    /// others`) rather than extracting the proper prefix. See
-    /// `~/github/erlang/otp/lib/stdlib/src/erl_lint.erl:4278-4285` and
-    /// `:4301-4303`.
+    /// then discarded. A list of [valid, bad, valid] produces an empty
+    /// optional set, not [valid, valid].
+    ///
+    /// `erl_lint:is_fa_list/1` also returns `false` for any improper tail
+    /// (when the list tail is not `[]`); `optional_callbacks/3` then
+    /// discards the whole attribute rather than extracting the proper
+    /// prefix.
     #[test]
     fn decode_optional_callbacks_drops_improper_list_wholesale() {
         let value = Term::List {
