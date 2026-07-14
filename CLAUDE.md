@@ -246,6 +246,7 @@ cargo fmt --check --all
 cargo build --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo nextest run --workspace
+cargo test -p dreamvm-process --lib
 cargo test --workspace --doc
 cargo xtask check-sdk-consumer
 cargo test -p dreamvm-cli --test integration \

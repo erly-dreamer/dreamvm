@@ -1483,11 +1483,9 @@ mod tests {
         let accounting = GcAccounting::new();
         SignalDispatch::hibernate(&mut p, &[], &accounting);
         assert_eq!(p.status, ProcessStatus::Hibernated);
-        // The snapshot collector counts the two immediate root slots. The
-        // copying collector charges heap words, and immediates occupy none.
-        #[cfg(not(feature = "unsafe-arena"))]
-        assert_eq!(accounting.totals(), (1, 2));
-        #[cfg(feature = "unsafe-arena")]
+        // Accounting uses BEAM heap words, not the number of ProcessHeap
+        // bookkeeping slots. Small integers are immediate values and occupy no
+        // heap words under either collector.
         assert_eq!(accounting.totals(), (1, 0));
     }
 

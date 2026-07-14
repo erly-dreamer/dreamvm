@@ -463,6 +463,16 @@ fn cmd_preflight() -> Result<(), String> {
         // Doctests are few and not the throughput sink, so the split has no
         // perf cost worth chasing.
         ("test (nextest)", &["nextest", "run", "--workspace"], None),
+        // The workspace enables `dreamvm-process/unsafe-arena` through the
+        // top-level VM. Cargo feature unification therefore cannot prove that
+        // the process crate's own documented default test command works. Keep
+        // one isolated invocation so representation-sensitive assertions and
+        // cfg branches cannot hide behind the workspace feature set.
+        (
+            "dreamvm-process standalone default tests",
+            &["test", "-p", "dreamvm-process", "--lib"],
+            None,
+        ),
         ("doctest", &["test", "--workspace", "--doc"], None),
         (
             "default, native-only, and feature-unified Rust consumers",
