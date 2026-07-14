@@ -144,7 +144,10 @@ remain supported for OTP-release compatibility and are parsed here too.
 - `+`-prefixed capacity flags (`+P`/`+Q`/`+S`/`+e`/`+K`/`+stbt`/...) parse via
   `parse_vm_flags` into `VmFlags`; `RECOGNIZED_VM_FLAGS` is the recognition
   ground truth. Numeric flags accept OTP's split and glued forms (`+A 1` and
-  `+A1`, `+P 65536` and `+P65536`). Scheduler-bind flags accept split and
+  `+A1`, `+P 65536` and `+P65536`). `+S` retains its total and
+  initially-online halves separately, including omitted halves, zero/default,
+  and negative/default-offset forms; the daemon resolves those against host
+  parallelism before creating workers. Scheduler-bind flags accept split and
   glued bind-type values (`+sbt u`, `+sbtu`, `+stbt u`, `+stbtu`), preserving
   the existing readback value while DREAM leaves CPU affinity to the host
   runtime. The **filename-encoding flag** `+fnl` / `+fnu[wie]` /

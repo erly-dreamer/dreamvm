@@ -1402,24 +1402,13 @@ pub fn bif_system_flag_2(
                 // UNCHANGED. Probe at `+S 4`: set 2 -> prior 4, online now 2;
                 // set 1 -> prior 2, online now 1; 0 / -1 / 5 / foo -> badarg.
                 //
-                // What DREAM lands here is the OBSERVABLE surface: validate
-                // against the fixed total, STORE the online count, RETURN the
-                // prior -- the read-back path is `system_info(schedulers_online)`
-                // (plumbed through `SchedulerInfo::online_count`). This is the
-                // faithful observable at DREAM's operating point and matches the
-                // `scheduler_bind_type` posture (store / return-prior / read-back
-                // without the underlying OS effect).
-                //
-                // What it does NOT do is genuinely PARK the excess scheduler
-                // threads (stop steal + serve on them, resume on unpark). Real
-                // parking is R6 scheduler substrate DREAM has not landed: it
-                // needs a per-scheduler park flag the run loop honours at slot
-                // entry AND run-queue migration so a parked scheduler's resident
-                // processes are re-homed rather than stranded. Half-parking (flag
-                // a thread as parked without migrating its queue) would strand
-                // work, so we deliberately do the observable store only until
-                // the R6 serving/migration path lands. At the shipped N=1 default
-                // there is nothing to park regardless (online == total == 1).
+                // DREAM validates against the fixed total, stores the new online
+                // count, and returns the prior value. Scheduler drive loops read
+                // the same atomic through `run_one_gated`: surplus workers
+                // evacuate migratable work and park, while pinned residue remains
+                // serviced. Raising the count makes those workers eligible again.
+                // `system_info(schedulers_online)` reads the live atomic, including
+                // later in this same reduction slot.
                 //
                 // Secondary divergence, scoped OUT of this lane: OTP also nudges
                 // `dirty_cpu_schedulers_online` proportionally on this call

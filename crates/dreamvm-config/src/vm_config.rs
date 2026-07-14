@@ -570,13 +570,21 @@ pub struct SchedulerConfig {
     /// (useful in test setups). Wired into `EtsRegistry::set_max_tables`.
     pub max_ets_tables: Option<u32>,
 
-    /// `+S <N>` -- scheduler thread count (total).
+    /// `+S <N>` / `+S <N>:<M>` -- scheduler thread count (total).
     ///
     /// Distinct from [`Self::schedulers`], which is the `dream.toml` file-rung knob;
     /// this field carries the `+S` flag value (the highest-precedence source).
-    /// Multi-scheduler is a v0.6 target; the value is stored now so the config
-    /// reflects what was supplied even before the pool honours it.
-    pub scheduler_count: Option<u32>,
+    /// A value of `0` means the host default and a negative value is an offset
+    /// from that default, matching OTP. Resolution needs the host topology, so
+    /// the signed startup value is retained here for the daemon to resolve.
+    pub scheduler_count: Option<i32>,
+
+    /// The optional initially-online half (`M`) of `+S N:M` or `+S :M`.
+    ///
+    /// `None` preserves ordinary `+S N` behavior: start at the smaller of the
+    /// requested total and the host's default online count. Like the total,
+    /// zero selects the host default and negative values are default-relative.
+    pub scheduler_online_count: Option<i32>,
 
     /// `+K true|false` -- kernel-poll mode.
     ///
@@ -969,12 +977,18 @@ pub struct VmFlags {
     /// OTP default: 65 536. The OTP range is 1 024 -- 134 217 727.
     pub max_ports: Option<u64>,
 
-    /// `+S <N>` or `+S <N>:<M>` -- number of scheduler threads (total,
-    /// and optionally online). DREAM v0.6 target; wired from `dream.toml
-    /// [scheduler] schedulers` today. `+S` on the command line takes
-    /// highest precedence; absent: falls through to `dream.toml`, then
-    /// `num_cpus`.
-    pub schedulers: Option<u32>,
+    /// Total half of `+S N`, `+S N:M`, or `+S N:`.
+    ///
+    /// Zero selects the host default. Negative values subtract from the host
+    /// default. `None` means the total was omitted (`+S :M`) or no `+S` flag
+    /// was supplied; [`Self::schedulers_online`] distinguishes those cases.
+    pub schedulers: Option<i32>,
+
+    /// Initially-online half of `+S N:M` or `+S :M`.
+    ///
+    /// This uses the same zero/default and negative/default-offset semantics as
+    /// [`Self::schedulers`]. `None` with a total present is ordinary `+S N`.
+    pub schedulers_online: Option<i32>,
 
     /// `+t <N>` -- atom table capacity.
     ///
@@ -2194,9 +2208,12 @@ pub fn resolve(
     };
 
     // Scheduler knobs: vm_flags takes highest precedence (CLI rung), then the
-    // dream.toml file rung. `schedulers` (the Tokio worker count from the file
-    // rung) and `scheduler_count` (the `+S` value from vm.args) are kept as
-    // separate fields so callers can distinguish the sources.
+    // dream.toml file rung. The signed `+S` values are retained until daemon
+    // startup, where the host-relative zero and negative forms can be resolved.
+    let file_scheduler_count = file
+        .scheduler
+        .schedulers
+        .map(|n| i32::try_from(n).unwrap_or(i32::MAX));
     let scheduler = SchedulerConfig {
         schedulers: file.scheduler.schedulers.or(defaults.scheduler.schedulers),
         max_processes: vm_flags
@@ -2207,7 +2224,13 @@ pub fn resolve(
             .max_tables
             .or(file.scheduler.max_ets_tables)
             .or(defaults.scheduler.max_ets_tables),
-        scheduler_count: vm_flags.schedulers.or(defaults.scheduler.scheduler_count),
+        scheduler_count: vm_flags
+            .schedulers
+            .or(file_scheduler_count)
+            .or(defaults.scheduler.scheduler_count),
+        scheduler_online_count: vm_flags
+            .schedulers_online
+            .or(defaults.scheduler.scheduler_online_count),
         kernel_poll: vm_flags.kernel_poll.or(defaults.scheduler.kernel_poll),
         scheduler_bind_type: vm_flags
             .scheduler_bind_type
@@ -3640,6 +3663,7 @@ mod tests {
     fn vm_flags_plus_s_wires_to_scheduler_count() {
         let flags = VmFlags {
             schedulers: Some(4),
+            schedulers_online: Some(2),
             ..VmFlags::default()
         };
         let cfg = resolve(
@@ -3649,6 +3673,20 @@ mod tests {
             &flags,
         );
         assert_eq!(cfg.scheduler.scheduler_count, Some(4));
+        assert_eq!(cfg.scheduler.scheduler_online_count, Some(2));
+    }
+
+    #[test]
+    fn dream_toml_scheduler_count_is_the_plus_s_fallback() {
+        let file = DreamToml::parse("[scheduler]\nschedulers = 6\n").unwrap();
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.scheduler.scheduler_count, Some(6));
+        assert_eq!(cfg.scheduler.scheduler_online_count, None);
     }
 
     #[test]

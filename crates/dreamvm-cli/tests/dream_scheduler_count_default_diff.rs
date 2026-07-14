@@ -1,7 +1,7 @@
 //! Honest-reporting guard for the K-A chunk 6 scheduler-count flip.
 //!
 //! The non-distributed daemon's effective BEAM-scheduler count (`+S`) is
-//! resolved by `resolve_scheduler_count` in `daemon_cmd.rs`. This suite asserts
+//! resolved by `resolve_scheduler_counts` in `daemon_cmd.rs`. This suite asserts
 //! that the resolution is HONEST end to end: `erlang:system_info(schedulers)`
 //! reports the count the runtime is ACTUALLY running, at every rung of the
 //! precedence ladder. There is no reporting hack -- `system_info(schedulers)`
@@ -165,5 +165,57 @@ fn precedence_chain_plus_s_over_env_over_cores() {
         ),
         5,
         "rung 1 (+S)"
+    );
+}
+
+/// `+S N:M` creates all N scheduler workers and run queues while starting only
+/// M online. The live `system_flag/2` path can then bring the parked workers
+/// online and returns M as the prior value.
+#[test]
+fn explicit_total_and_initial_online_counts_are_coherent_end_to_end() {
+    let out = Command::new(dream_bin())
+        .arg("erl")
+        .arg("+S")
+        .arg("4:2")
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(
+            "S=erlang:system_info(schedulers), \
+             O=erlang:system_info(schedulers_online), \
+             R=erlang:system_info(run_queues), \
+             Q=erlang:statistics(run_queue_lengths), \
+             P=erlang:system_flag(schedulers_online, 4), \
+             A=erlang:system_info(schedulers_online), \
+             io:format(\"COUNTS=~p,~p,~p,~p,~p,~p~n\", [S,O,R,length(Q),P,A]), halt(0).",
+        )
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn dreamvm erl +S 4:2");
+    assert!(
+        out.status.success(),
+        "dreamvm erl +S 4:2 failed: {:?}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|line| line == "COUNTS=4,2,4,5,2,4"),
+        "expected total=4, online=2, four normal run queues plus the dirty queue, \
+         prior=2, online-after=4; stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn online_count_above_total_is_a_startup_error() {
+    let out = Command::new(dream_bin())
+        .args(["erl", "+S", "2:3", "-noshell", "-eval", "halt(0)."])
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn dreamvm erl +S 2:3");
+    assert!(!out.status.success(), "+S 2:3 must not start the VM");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("online scheduler count (3) cannot exceed total schedulers (2)"),
+        "unexpected startup error:\n{stderr}"
     );
 }

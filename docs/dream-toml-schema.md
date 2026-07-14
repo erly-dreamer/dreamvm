@@ -187,8 +187,10 @@ section) for the format comparison and `jq` workflow.
 - **Default:** absent (one per logical CPU, matching `erl +S`)
 - **Required:** no
 
-Number of scheduler threads. Absent means one scheduler per logical
-CPU, the OTP default.
+Number of scheduler threads. Absent means one scheduler per logical CPU, the
+OTP default. This sets the total count and starts all of them online. Use the
+OTP-compatible `+S N:M` flag when the initial online count should be smaller
+than the total.
 
 ## `[dist]` table
 

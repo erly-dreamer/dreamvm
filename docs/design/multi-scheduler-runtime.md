@@ -846,8 +846,9 @@ registries, the halt cell, the scheduler-count -- all shared by
 `Arc::clone`), sharing the one `Arc<PidGenerator>` so every minted pid is
 globally unique across the N tables. Each sibling owns a distinct
 `ProcessTable` / `Pool` / `SchedulerIo` and a distinct `SchedulerId(1..=N)`.
-`build` (i) calls `set_scheduler_count(N)` (R5 seam) so
-`system_info(schedulers / schedulers_online)` reports `N`, (ii) collects
+`build` (i) calls `set_scheduler_counts(N, M)` (R5 seam) so
+`system_info(schedulers)` reports `N` and `schedulers_online` reports the
+startup or runtime-adjusted `M`, (ii) collects
 every scheduler's `cross_sched_inbox_sender()` + `cross_sched_inbox_notify()`
 + `Pool::stealers()` (R3) into the routing registry, and (iii) installs the
 cross-scheduler outbox (R2 `install_cross_sched_outbox`) on every
@@ -856,20 +857,22 @@ scheduler's `ProcessTable` with the home resolver. **N=1 installs no outbox**
 inbox stays empty, and the runtime is byte-identical to the pre-R6 single
 scheduler -- the deterministic real-`.beam`-fixture suite is unchanged.
 
-**Default N.** `N = +S` (config `scheduler_count`), **defaulting to 1**.
-OTP defaults `+S` to the logical-core count; DREAM defaults to 1 so the
-deterministic suite stays single-scheduler unless an operator opts into
-N>1 with `+S`. The runtime honors `+S` truthfully:
-`erlang:system_info(schedulers)` returns the live count, and the
-non-distributed daemon spawns that many real OS threads.
+**Default N.** `N = +S` (config `scheduler_count`), defaulting to the host's
+available parallelism in release builds. Unconfigured debug test binaries use
+a modest two-scheduler guard to avoid multiplying the workspace test runner's
+thread count; explicit `+S` values are unaffected. `+S N:M` creates all `N`
+workers and starts only `M` online. The runtime reports both counts truthfully,
+keeps `N` normal run queues, and lets `system_flag(schedulers_online, ...)`
+park or reactivate the surplus workers.
 
 **Runtime facts flipped at N>1 (OTP-cited).** `smp_support` is now
 OTP-truth: **unconditionally `true`** (`erl_bif_info.c:3249`,
 `BIF_RET(am_true)` with no count guard -- SMP mandatory since OTP 21),
 replacing R1-R5's count-derived `scheduler_count > 1`. `multi_scheduling`
 (`system_info`) already returned `enabled` unconditionally (matching OTP's
-not-blocked default, `erl_bif_info.c:2790`). `system_info(schedulers /
-schedulers_online)` reads the live `Environment::scheduler_count` (= N).
+not-blocked default, `erl_bif_info.c:2790`). `system_info(schedulers)` reads the
+fixed total N, while `schedulers_online` reads the live per-VM online count
+(initially M and bounded by N).
 `statistics(reductions)` stays the existing monotonic time-proxy in the
 interp core (N-independent; it never read the process tables); the true
 cross-table reduction sum is a follow-on needing the interp to reach all N

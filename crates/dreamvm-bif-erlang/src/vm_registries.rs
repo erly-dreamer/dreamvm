@@ -347,10 +347,10 @@ pub struct VmRegistries {
     /// disabled default). Re-stamped on each enabling transition.
     pub sched_wall_enabled_at: std::sync::Mutex<Option<std::time::Instant>>,
 
-    /// The number of online normal schedulers (`+S`), `1` by default.
+    /// The number of online normal schedulers (`+S N:M`), `1` by default.
     ///
     /// Set once by the scheduler runtime at pool startup
-    /// (`SchedulerSet::set_scheduler_count`). Read by
+    /// (`Scheduler::set_scheduler_counts`). Read by
     /// `statistics(scheduler_wall_time)` to enumerate `1..=N` so that EVERY
     /// online scheduler appears in the result list -- with `Active=0` for the
     /// idle ones -- matching OTP, which gathers one record per scheduler
@@ -369,14 +369,14 @@ pub struct VmRegistries {
     /// `erlang:system_flag(schedulers_online, N)` writes and
     /// `erlang:system_info(schedulers_online)` reads back (bounded by
     /// [`Self::total_schedulers`]). At boot online == total (OTP's default:
-    /// `schedulers_online` starts equal to `schedulers`); reducing it stores a
-    /// smaller value without stranding work -- see the `schedulers_online` arm
-    /// of `system_flag/2` for the observable-vs-real-parking posture.
+    /// `schedulers_online` normally starts equal to `schedulers`; `+S N:M` may
+    /// initialize it lower. Reducing it parks surplus workers after evacuating
+    /// migratable work; pinned residue continues to be serviced.
     pub online_schedulers: AtomicUsize,
 
     /// The total number of normal schedulers (`+S`, `system_info(schedulers)`),
     /// `1` by default. Fixed at pool startup by
-    /// `SchedulerSet::set_scheduler_count`; never changes at runtime (OTP: the
+    /// `Scheduler::set_scheduler_counts`; never changes at runtime (OTP: the
     /// online count is adjustable, the total is not).
     ///
     /// The validation upper bound for `erlang:system_flag(schedulers_online, N)`:

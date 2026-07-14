@@ -1404,14 +1404,26 @@ impl Scheduler {
     /// `system_info` reply across all schedulers follows the new value. Takes
     /// `&self` (interior atomic) for the shared `Arc<Environment>`.
     pub fn set_scheduler_count(&self, n: u32) {
+        self.set_scheduler_counts(n, n);
+    }
+
+    /// Set the fixed total and initially-online scheduler counts at pool boot.
+    ///
+    /// This is the `+S N:M` counterpart of [`Self::set_scheduler_count`]. The
+    /// pool still creates all `N` scheduler workers; workers with ids above `M`
+    /// enter through [`Self::run_one_gated`] and remain parked until
+    /// `system_flag(schedulers_online, ...)` raises the online count.
+    pub fn set_scheduler_counts(&self, total: u32, online: u32) {
+        assert!(total >= 1, "scheduler count must be at least one");
+        assert!(online >= 1, "online scheduler count must be at least one");
+        assert!(online <= total, "online schedulers cannot exceed total");
         self.env
             .scheduler_count
-            .store(n, std::sync::atomic::Ordering::Relaxed);
-        // Mirror the count into the per-VM registries. Both the ONLINE cell and
-        // the fixed TOTAL cell start at `n`: OTP boots with
-        // `schedulers_online == schedulers`, and `erlang:system_flag(
-        // schedulers_online, K)` later reduces/raises the online cell against
-        // the fixed total (see `system_flag/2`'s `schedulers_online` arm).
+            .store(total, std::sync::atomic::Ordering::Relaxed);
+        // Mirror both counts into the per-VM registries. ONLINE starts at `M`
+        // while TOTAL starts at `N`; `erlang:system_flag(schedulers_online, K)`
+        // later adjusts the online cell against the fixed total (see
+        // `system_flag/2`'s `schedulers_online` arm).
         // `online_schedulers` also drives `statistics(scheduler_wall_time)`'s
         // `1..=N` enumeration (one record per online scheduler, Active=0 for the
         // idle ones -- OTP's one-record-per-scheduler gather). Single writer
@@ -1419,11 +1431,11 @@ impl Scheduler {
         self.env
             .vm_registries
             .online_schedulers
-            .store(n as usize, std::sync::atomic::Ordering::Relaxed);
+            .store(online as usize, std::sync::atomic::Ordering::Relaxed);
         self.env
             .vm_registries
             .total_schedulers
-            .store(n as usize, std::sync::atomic::Ordering::Relaxed);
+            .store(total as usize, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Install the parsed command-line flags for `init:get_argument/1`.

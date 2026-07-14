@@ -541,15 +541,19 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::from(n))
         }
         // `schedulers_online` -- the mutable ONLINE count that
-        // `erlang:system_flag(schedulers_online, N)` writes (snapshotted into
-        // `SchedulerInfo::online_count` from `VmRegistries::online_schedulers`
-        // each slot). Equals `schedulers` on a fully-online VM; a prior
-        // `system_flag` reduction is reflected here. OTP source:
+        // `erlang:system_flag(schedulers_online, N)` writes. Read the live
+        // per-VM atomic when running on a scheduler so a `system_info` call later
+        // in the SAME reduction slot observes the change immediately, as OTP
+        // does. Detached/unit contexts fall back to the slot snapshot. Equals
+        // `schedulers` on a fully-online VM. OTP source:
         // `erl_bif_info.c::system_info_1` `am_schedulers_online`.
         "schedulers_online" => {
-            let n = ctx
-                .scheduler_info
-                .map(|s| s.online_count as i64)
+            let n = dreamvm_bif_erlang::current_vm()
+                .map(|vm| {
+                    vm.online_schedulers
+                        .load(std::sync::atomic::Ordering::Relaxed) as i64
+                })
+                .or_else(|| ctx.scheduler_info.map(|s| s.online_count as i64))
                 .unwrap_or(1);
             Some(Term::from(n))
         }
@@ -866,10 +870,18 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         }
         "dirty_io_schedulers" => Some(Term::from(10_i64)),
 
-        // `run_queues` -- total run queue count (dirty + normal). Single
-        // scheduler: 1.
+        // `run_queues` -- fixed number of normal run queues, one per normal
+        // scheduler. Offline schedulers keep their queues, so `+S N:M` reports
+        // N here rather than M. Dirty queues are included by the `statistics`
+        // run-queue keys, not by this `system_info` key.
         // OTP source: `erl_bif_info.c::system_info_1` `am_run_queues`.
-        "run_queues" => Some(Term::from(1_i64)),
+        "run_queues" => {
+            let n = ctx
+                .scheduler_info
+                .map(|s| s.scheduler_count as i64)
+                .unwrap_or(1);
+            Some(Term::from(n))
+        }
 
         // GC tuning defaults -- read from this VM's SpawnDefaultsStore so
         // that `erlang:system_flag(Flag, Val)` mutations are reflected here.

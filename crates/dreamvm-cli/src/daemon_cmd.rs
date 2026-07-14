@@ -959,10 +959,7 @@ fn is_scheduler_bind_type_value(value: &str) -> bool {
 fn is_supported_glued_numeric_vm_flag(tok: &str) -> bool {
     glued_numeric_vm_flag_value(tok).is_some_and(|(prefix, value)| match prefix {
         "+P" | "+Q" | "+t" | "+zdbbl" => value.parse::<u64>().is_ok(),
-        "+S" => value
-            .split(':')
-            .next()
-            .is_some_and(|n| n.parse::<u32>().is_ok()),
+        "+S" => dreamvm_config::parse_scheduler_arg(value).is_some(),
         "+A" | "+e" => value.parse::<u32>().is_ok(),
         _ => false,
     })
@@ -1927,7 +1924,7 @@ fn resolve_config(
     // Parse the +P/+e/+S/+K/+stbt capacity flags from vm.args so VmConfig
     // reflects the operator's intent. `collect_vm_args` expands -args_file
     // chains; `parse_vm_flags` pulls the +flags out.
-    let vm_flags = collect_vm_args_flags(args, effective_vm_args);
+    let vm_flags = collect_vm_args_flags(args, effective_vm_args)?;
 
     let mut env = EnvOverrides::from_env();
     if let Some(layout) = release_layout {
@@ -1977,8 +1974,11 @@ fn resolve_config(
 /// scheduler is built). The same flags are re-parsed later by
 /// `configure_vm_flags` for live wiring; parsing twice is cheap and avoids
 /// threading a `VmFlags` through every intermediate caller.
-fn collect_vm_args_flags(args: &DaemonArgs, vm_args_path: Option<&Path>) -> VmFlags {
-    use dreamvm_config::parse_vm_flags;
+fn collect_vm_args_flags(
+    args: &DaemonArgs,
+    vm_args_path: Option<&Path>,
+) -> Result<VmFlags, DaemonError> {
+    use dreamvm_config::{parse_scheduler_arg, parse_vm_flags};
 
     let mut collected: Vec<erly_config::VmFlag> = Vec::new();
 
@@ -1991,9 +1991,36 @@ fn collect_vm_args_flags(args: &DaemonArgs, vm_args_path: Option<&Path>) -> VmFl
         collected.extend(erl_flags_to_vm_args(&args.erl_flags).flags);
     }
 
+    // `+S` is a startup topology contract, not an advisory tuning flag. OTP
+    // aborts startup for a missing or malformed value; do the same before the
+    // general unknown-flag warning path can silently fall back to defaults.
+    for flag in &collected {
+        let value = if flag.name == "+S" {
+            flag.args.first().map(String::as_str)
+        } else {
+            flag.name.strip_prefix("+S").filter(|value| {
+                !value.is_empty()
+                    && value
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_digit() || matches!(b, b':' | b'-' | b'+'))
+            })
+        };
+        if flag.name == "+S" && value.is_none() {
+            return Err(DaemonError::usage("+S requires a scheduler count"));
+        }
+        if let Some(value) = value
+            && parse_scheduler_arg(value).is_none()
+        {
+            return Err(DaemonError::usage(format!(
+                "invalid +S scheduler specification {value:?}; expected N, N:M, N:, or :M"
+            )));
+        }
+    }
+
     let synthetic = erly_config::VmArgs { flags: collected };
     let (vm_flags, _) = parse_vm_flags(&synthetic);
-    vm_flags
+    Ok(vm_flags)
 }
 
 /// Load the `dream.toml`, honouring `--config` then default-discovering a
@@ -2402,15 +2429,25 @@ async fn acquire_epmd(mode: EpmdMode, epmd_addr: SocketAddr) -> Result<EpmdLease
         .map_err(|error| DaemonError::load(format!("EPMD startup failed: {error}")))
 }
 
-/// Resolve the effective BEAM-scheduler count (`+S`) for the non-distributed
-/// daemon, matching OTP's default of one scheduler per logical core.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SchedulerCounts {
+    total: usize,
+    online: usize,
+}
+
+/// Resolve the effective BEAM scheduler counts (`+S N:M`) for the
+/// non-distributed daemon.
 ///
-/// Precedence (highest wins), all clamped to `>= 1`:
-/// 1. An explicit `+S N` on the command line (`scheduler_count == Some(N)`).
+/// Precedence (highest wins):
+/// 1. An explicit `+S` value on the command line.
 /// 2. The `DREAM_SCHEDULERS` environment variable (an integer).
 /// 3. The production default: `std::thread::available_parallelism()` (CPU
 ///    cores), matching C BEAM. If the OS cannot report parallelism, fall
 ///    back to 1.
+///
+/// A zero half selects its host default and a negative half subtracts from that
+/// default. The resolved values must be in `1..=1024`, with online <= total;
+/// invalid topology is a startup usage error rather than a silent clamp.
 ///
 /// ## Test-build pin (fork-bomb guard)
 ///
@@ -2429,33 +2466,66 @@ async fn acquire_epmd(mode: EpmdMode, epmd_addr: SocketAddr) -> Result<EpmdLease
 /// it sets `DREAM_SCHEDULERS_NO_TEST_PIN=1` to opt OUT of the debug pin (the
 /// pin is the ONLY thing that env disables; the explicit-`+S` and
 /// `DREAM_SCHEDULERS` precedence is unaffected).
-fn resolve_scheduler_count(scheduler_count: Option<u32>) -> usize {
+fn resolve_scheduler_counts(
+    scheduler_count: Option<i32>,
+    scheduler_online_count: Option<i32>,
+) -> Result<SchedulerCounts, DaemonError> {
     /// Modest N>1 default for unconfigured DEBUG (test) builds: enough to
     /// exercise the cross-scheduler paths, small enough to not fork-bomb a
     /// concurrent `cargo test --workspace`.
     const DEBUG_TEST_PIN: usize = 2;
 
-    if let Some(n) = scheduler_count {
-        // Explicit `+S N` always wins, at any build profile.
-        return (n as usize).max(1);
-    }
-    if let Some(env) = std::env::var("DREAM_SCHEDULERS")
+    let env_count = std::env::var("DREAM_SCHEDULERS")
         .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-    {
-        return env.max(1);
-    }
+        .and_then(|v| v.trim().parse::<i32>().ok());
     // Debug builds (cargo test) pin to a modest N>1 unless the caller opts out
     // -- the guard test sets DREAM_SCHEDULERS_NO_TEST_PIN to see the real
     // cores default. Release (production) builds always use cores.
     let no_test_pin = std::env::var_os("DREAM_SCHEDULERS_NO_TEST_PIN").is_some();
-    if cfg!(debug_assertions) && !no_test_pin {
-        return DEBUG_TEST_PIN;
+    let host_default = if cfg!(debug_assertions)
+        && !no_test_pin
+        && scheduler_count.is_none()
+        && scheduler_online_count.is_none()
+        && env_count.is_none()
+    {
+        DEBUG_TEST_PIN
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1)
+    };
+
+    let total_spec = scheduler_count.or(env_count);
+    let resolve_half = |label: &str, spec: Option<i32>| -> Result<usize, DaemonError> {
+        let resolved = match spec {
+            None | Some(0) => host_default as i64,
+            Some(n) if n > 0 => n as i64,
+            Some(n) => host_default as i64 + n as i64,
+        };
+        if !(1..=1024).contains(&resolved) {
+            return Err(DaemonError::usage(format!(
+                "+S: resolved {label} count must be between 1 and 1024, got {resolved}"
+            )));
+        }
+        Ok(resolved as usize)
+    };
+
+    let total = resolve_half("scheduler", total_spec)?;
+    // OTP's bare `+S N` keeps the current/default online count, capped by the
+    // new total. An explicit M (including zero or a negative offset) resolves
+    // independently against the host's default online count.
+    let online = match scheduler_online_count {
+        Some(spec) => resolve_half("online scheduler", Some(spec))?,
+        None => host_default.min(total),
+    };
+    if online > total {
+        return Err(DaemonError::usage(format!(
+            "+S: online scheduler count ({online}) cannot exceed total schedulers ({total})"
+        )));
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .max(1)
+
+    Ok(SchedulerCounts { total, online })
 }
 
 fn build_beam_environment(
@@ -3045,13 +3115,16 @@ async fn run_node(
     // `None` for the overwhelmingly common case (no boot-eval `net_kernel:start`),
     // keeping the loop below byte-identical.
     let mut on_demand_dist: Option<OnDemandDist> = None;
+    let scheduler_counts = resolve_scheduler_counts(
+        config.scheduler.scheduler_count,
+        config.scheduler.scheduler_online_count,
+    )?;
     let (shim_exit, shim_siblings) = if config.node.is_none() {
-        let shim_scheduler_count = resolve_scheduler_count(config.scheduler.scheduler_count);
         run_erl_shim_flags_scaled(
             &mut scheduler,
             &args,
             effective_vm_args,
-            shim_scheduler_count,
+            scheduler_counts,
             &mut on_demand_dist,
         )?
     } else {
@@ -3208,14 +3281,13 @@ async fn run_node(
         // Arc<Environment>; the distributed path stays N=1 (the DistInboxRouter
         // N-shard fan-out is the documented follow-on). See ADR 0014 /
         // multi-scheduler-runtime.md (R6 / K-A).
-        let scheduler_count = resolve_scheduler_count(config.scheduler.scheduler_count);
         // K-A: `shim_siblings` carries the (already-running, steal-wired) sibling
         // threads the `-eval`/`-run`/`-s` shim spawned (active only at N>1 here);
         // the drive loop REUSES them so a stolen compute child keeps running into
         // the serve/idle loop, and winds them down at shutdown.
         let exit_code = drive_scheduler_until_signal(
             scheduler,
-            scheduler_count,
+            scheduler_counts,
             args.shutdown_time,
             shim_siblings,
             on_demand_dist,
@@ -4913,14 +4985,14 @@ fn run_erl_shim_flags_scaled(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
-    scheduler_count: usize,
+    scheduler_counts: SchedulerCounts,
     on_demand_dist: &mut Option<OnDemandDist>,
 ) -> Result<(Option<u8>, ShimSiblings), DaemonError> {
     use dreamvm_sched::{RunResult, SchedulerSet};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let n = scheduler_count.max(1);
+    let n = scheduler_counts.total;
     if n <= 1 {
         // Single-scheduler: no siblings to spawn -- byte-identical to the
         // pre-K-A synchronous shim path.
@@ -4932,7 +5004,12 @@ fn run_erl_shim_flags_scaled(
     // runnable children beyond the primary. The siblings remain alive when the
     // shim hands off to the serving loop; that loop applies the optional
     // `DREAM_SERVING_STEAL` override to their shared gate.
-    let siblings = SchedulerSet::build_siblings_for(scheduler, n, /* enable_steal */ true);
+    let siblings = SchedulerSet::build_siblings_for_with_online(
+        scheduler,
+        n,
+        scheduler_counts.online,
+        /* enable_steal */ true,
+    );
 
     // Drive each sibling on its own OS thread (entered into the live tokio runtime
     // so `park_for_io_public`'s `block_on(sleep)` has a reactor). The thread loops
@@ -5798,7 +5875,16 @@ fn configure_vm_flags(
     // (`drive_scheduler_until_signal`). Logged here at the parse point for
     // operator visibility; the actual N-thread spawn happens later.
     if let Some(n) = vm_flags.schedulers {
-        tracing::info!(schedulers = n, "+S: BEAM scheduler count set");
+        tracing::info!(
+            schedulers = n,
+            schedulers_online = ?vm_flags.schedulers_online,
+            "+S: BEAM scheduler startup counts set"
+        );
+    } else if let Some(n) = vm_flags.schedulers_online {
+        tracing::info!(
+            schedulers_online = n,
+            "+S: initial online scheduler count set"
+        );
     }
 
     // +P: wire into the ProcessTable limit.
@@ -7899,7 +7985,7 @@ async fn wait_sync_nodes(
 /// and a fiber first-polled by a synchronous boot action never crosses threads.
 async fn drive_scheduler_until_signal(
     scheduler: Scheduler,
-    scheduler_count: usize,
+    scheduler_counts: SchedulerCounts,
     shutdown_time_ms: Option<u64>,
     shim_siblings: ShimSiblings,
     boot_on_demand_dist: Option<OnDemandDist>,
@@ -7918,7 +8004,7 @@ async fn drive_scheduler_until_signal(
     // as-is (a second `SchedulerSet::build` would re-install the outbox/steal state
     // with FRESH handles the already-running siblings do not share) and skip the
     // sibling-spawn block below.
-    let n = scheduler_count.max(1);
+    let n = scheduler_counts.total;
     let reused_siblings = shim_siblings.is_active();
 
     // Multi-scheduler R6: build the N-scheduler set over the booted primary's
@@ -7942,7 +8028,9 @@ async fn drive_scheduler_until_signal(
         }
         (scheduler, Vec::new())
     } else {
-        let mut set_schedulers = SchedulerSet::build(scheduler, n).into_schedulers();
+        let mut set_schedulers =
+            SchedulerSet::build_with_online(scheduler, n, scheduler_counts.online)
+                .into_schedulers();
         // A fresh scheduler set uses the same serving policy as a set reused
         // from the command shim. Stealing is on by default and migration pin
         // checks keep scheduler-bound work resident.
@@ -12437,6 +12525,54 @@ mod tests {
     #[test]
     fn erl_shim_oldshell_keeps_shell() {
         assert!(erl_shim_wants_shell(&flags(&["-oldshell"])));
+    }
+
+    #[test]
+    fn scheduler_counts_resolve_total_online_and_bare_forms() {
+        assert_eq!(
+            resolve_scheduler_counts(Some(8), Some(3)).unwrap(),
+            SchedulerCounts {
+                total: 8,
+                online: 3
+            }
+        );
+
+        let host = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        assert_eq!(
+            resolve_scheduler_counts(Some(4), None).unwrap(),
+            SchedulerCounts {
+                total: 4,
+                online: host.min(4)
+            },
+            "bare +S N keeps the default online count capped by N"
+        );
+        assert_eq!(
+            resolve_scheduler_counts(Some(0), Some(0)).unwrap(),
+            SchedulerCounts {
+                total: host,
+                online: host
+            },
+            "zero resets each half to its host default"
+        );
+        if host > 1 {
+            assert_eq!(
+                resolve_scheduler_counts(Some(-1), Some(-1)).unwrap(),
+                SchedulerCounts {
+                    total: host - 1,
+                    online: host - 1
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_counts_reject_invalid_topologies() {
+        assert!(resolve_scheduler_counts(Some(2), Some(3)).is_err());
+        assert!(resolve_scheduler_counts(Some(1025), Some(1)).is_err());
+        assert!(resolve_scheduler_counts(Some(1), Some(2)).is_err());
     }
 
     // CB-4f: compat flag support classes.

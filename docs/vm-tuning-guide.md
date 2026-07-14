@@ -133,18 +133,27 @@ Set `LimitNOFILE=131072` (or higher) in the systemd unit to match.
 
 **Support: HONORED**
 
-OTP semantics: `+S N` sets the total number of schedulers; `+S N:M` sets
-the total (`N`) and the number that are online at startup (`M`). OTP
-default: one scheduler per logical CPU. Multi-scheduler is the OTP
-default; reducing the count below `num_cpus` is rarely advisable.
+`+S N` sets the total number of schedulers. `+S N:M` creates `N` scheduler
+workers and starts `M` online; the other workers remain parked until
+`erlang:system_flag(schedulers_online, M2)` brings them online. OTP also accepts
+`:M` (keep the default total), `N:` (keep the default online count), zero (reset
+that half to its host default), and negative values (subtract from that host
+default). The resolved counts must be between 1 and 1024, and online cannot
+exceed total.
 
 DREAM: parsed and applied to the BEAM scheduler set. Release builds default to
 the host's available parallelism when no value is supplied. The active value
-is readable through `erlang:system_info(schedulers)`.
+is readable through `erlang:system_info(schedulers)`; the initial or current
+online count is `erlang:system_info(schedulers_online)`. Run-queue reporting
+continues to reflect all `N` normal scheduler queues, including parked workers.
 
 **vm.args**
 
     +S 8
+
+To reserve eight workers but begin with four online:
+
+    +S 8:4
 
 **dream.toml equivalent**
 
@@ -152,7 +161,8 @@ is readable through `erlang:system_info(schedulers)`.
     schedulers = 8
 
 The `vm.args` `+S` entry takes precedence over `[scheduler] schedulers` in
-`dream.toml`.
+`dream.toml`. The TOML setting configures the total only; use `vm.args` or the
+command-line form when the initial online count differs.
 
 **Production recommendation**
 

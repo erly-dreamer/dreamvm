@@ -120,6 +120,17 @@ impl SchedulerSet {
     /// the pre-R6 single scheduler. At `n > 1` it builds `n - 1` siblings, wires
     /// the full cross-scheduler registry, and sets the runtime count to `n`.
     pub fn build(primary: Scheduler, n: usize) -> Self {
+        Self::build_with_online(primary, n, n)
+    }
+
+    /// Build `total` scheduler workers with only `online` initially online.
+    ///
+    /// This implements startup `+S N:M`: all `N` workers and run queues exist,
+    /// while workers `M+1..=N` are gated by `run_one_gated` until the online
+    /// count is raised. `build(primary, N)` is the `M == N` convenience form.
+    pub fn build_with_online(primary: Scheduler, total: usize, online: usize) -> Self {
+        assert!(online >= 1, "online scheduler count must be >= 1");
+        assert!(online <= total, "online schedulers cannot exceed total");
         // Production resolver: home = pid.id() % N (see the module doc + the
         // `home_index` rationale). Pairs with home-by-pid-id placement.
         //
@@ -131,8 +142,9 @@ impl SchedulerSet {
         // builders pass `false` -- they own placement explicitly.
         Self::build_inner(
             primary,
-            n,
-            Arc::new(move |pid: &ErlPid| home_index(pid, n)),
+            total,
+            online,
+            Arc::new(move |pid: &ErlPid| home_index(pid, total)),
             true,
             true,
         )
@@ -156,7 +168,7 @@ impl SchedulerSet {
     ) -> Self {
         // Custom resolver: the caller owns placement, so no automatic residency
         // override is published (the resolver already names each pid's true home).
-        Self::build_inner(primary, n, home_of, true, false)
+        Self::build_inner(primary, n, n, home_of, true, false)
     }
 
     /// Build an `N`-scheduler set with an explicit resolver and steal-on-idle
@@ -177,21 +189,24 @@ impl SchedulerSet {
         home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
     ) -> Self {
         // Custom resolver, no auto residency publish (see `build_with_home_of`).
-        Self::build_inner(primary, n, home_of, false, false)
+        Self::build_inner(primary, n, n, home_of, false, false)
     }
 
     fn build_inner(
         primary: Scheduler,
         n: usize,
+        online: usize,
         home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
         enable_steal: bool,
         publish_residency: bool,
     ) -> Self {
         assert!(n >= 1, "scheduler count must be >= 1");
+        assert!(online >= 1, "online scheduler count must be >= 1");
+        assert!(online <= n, "online schedulers cannot exceed total");
 
         // The shared count drives system_info(schedulers / schedulers_online)
         // + smp_support + multi_scheduling across every scheduler (R5 seam).
-        primary.set_scheduler_count(n as u32);
+        primary.set_scheduler_counts(n as u32, online as u32);
 
         // M1: wrap the pure resolver with the post-migration override directory.
         // `home_of(pid) = override.get(pid).unwrap_or_else(|| pure(pid))`. The
@@ -253,13 +268,26 @@ impl SchedulerSet {
         n: usize,
         enable_steal: bool,
     ) -> Vec<Scheduler> {
+        Self::build_siblings_for_with_online(primary, n, n, enable_steal)
+    }
+
+    /// Borrowed-primary form of [`Self::build_with_online`].
+    pub fn build_siblings_for_with_online(
+        primary: &mut Scheduler,
+        n: usize,
+        online: usize,
+        enable_steal: bool,
+    ) -> Vec<Scheduler> {
         assert!(n >= 1, "scheduler count must be >= 1");
+        assert!(online >= 1, "online scheduler count must be >= 1");
+        assert!(online <= n, "online schedulers cannot exceed total");
         if n <= 1 {
+            primary.set_scheduler_counts(1, 1);
             return Vec::new();
         }
 
         // Shared count drives system_info(schedulers) across every scheduler.
-        primary.set_scheduler_count(n as u32);
+        primary.set_scheduler_counts(n as u32, online as u32);
 
         // Production resolver wrapped with the M1 migration-override directory --
         // identical to `build_inner`. Empty until the first migration, so routing
@@ -552,6 +580,16 @@ mod tests {
         assert_eq!(ids, vec![1, 2, 3, 4], "ids are 1..=N in order");
         // The runtime count is N, so system_info reports 4 + smp_support flips.
         assert_eq!(set.primary().scheduler_count(), 4);
+    }
+
+    #[test]
+    fn n4_m2_set_builds_all_workers_but_starts_two_online() {
+        let set = SchedulerSet::build_with_online(primary(), 4, 2);
+        assert_eq!(set.len(), 4);
+        assert_eq!(set.primary().scheduler_count(), 4);
+        assert_eq!(set.primary().online_scheduler_count(), 2);
+        let online: Vec<bool> = set.schedulers.iter().map(Scheduler::is_online).collect();
+        assert_eq!(online, vec![true, true, false, false]);
     }
 
     #[test]

@@ -153,7 +153,7 @@ impl CliOverrides {
 /// |---------|------------------------|--------------------------|
 /// | `+P`    | `max_processes`        | single integer           |
 /// | `+Q`    | `max_ports`            | single integer           |
-/// | `+S`    | `schedulers`           | `N` or `N:M`             |
+/// | `+S`    | scheduler counts       | `N`, `N:M`, `N:`, or `:M`|
 /// | `+t`    | `atom_table_size`      | single integer           |
 /// | `+A`    | `async_threads`        | single integer           |
 /// | `+e`    | `max_tables`           | single integer           |
@@ -217,13 +217,13 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
                     Ok(n) => flags.max_ports = Some(n),
                     Err(_) => unknown.push(flag.name.clone()),
                 },
-                "+S" => {
-                    let n_str = value.split(':').next().unwrap_or(value);
-                    match n_str.parse::<u32>() {
-                        Ok(n) => flags.schedulers = Some(n),
-                        Err(_) => unknown.push(flag.name.clone()),
+                "+S" => match parse_scheduler_arg(value) {
+                    Some((total, online)) => {
+                        flags.schedulers = total;
+                        flags.schedulers_online = online;
                     }
-                }
+                    None => unknown.push(flag.name.clone()),
+                },
                 "+t" => match value.parse::<u64>() {
                     Ok(n) => flags.atom_table_size = Some(n),
                     Err(_) => unknown.push(flag.name.clone()),
@@ -265,12 +265,16 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
                 }
             }
             "+S" => {
-                // `+S N` or `+S N:M` -- take the total count only.
+                // OTP accepts `N`, `N:M`, `N:`, and `:M`. Zero resets either
+                // side to its host default; negative values are offsets from
+                // that default. Host-relative resolution happens in the CLI.
                 if let Some(val) = flag.args.first() {
-                    let n_str = val.split(':').next().unwrap_or(val.as_str());
-                    match n_str.parse::<u32>() {
-                        Ok(n) => flags.schedulers = Some(n),
-                        Err(_) => unknown.push(flag.name.clone()),
+                    match parse_scheduler_arg(val) {
+                        Some((total, online)) => {
+                            flags.schedulers = total;
+                            flags.schedulers_online = online;
+                        }
+                        None => unknown.push(flag.name.clone()),
                     }
                 } else {
                     unknown.push(flag.name.clone());
@@ -343,6 +347,33 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
     }
 
     (flags, unknown)
+}
+
+/// Parse OTP's documented `+S` grammar without resolving host-relative values.
+///
+/// The two returned values are the total and initially-online halves. Either
+/// half may be omitted only when a colon is present (`N:` / `:M`); both cannot
+/// be omitted. Signed values are retained because zero and negatives are
+/// meaningful relative to the host defaults.
+pub fn parse_scheduler_arg(value: &str) -> Option<(Option<i32>, Option<i32>)> {
+    let parse_half = |half: &str| {
+        if half.is_empty() {
+            Some(None)
+        } else {
+            half.parse::<i32>().ok().map(Some)
+        }
+    };
+
+    if let Some((total, online)) = value.split_once(':') {
+        if online.contains(':') {
+            return None;
+        }
+        let total = parse_half(total)?;
+        let online = parse_half(online)?;
+        (total.is_some() || online.is_some()).then_some((total, online))
+    } else {
+        value.parse::<i32>().ok().map(|total| (Some(total), None))
+    }
 }
 
 fn glued_numeric_flag_arg(name: &str) -> Option<(&'static str, &str)> {
@@ -612,16 +643,43 @@ mod tests {
         let args = parse("+S 4\n");
         let (flags, unknown) = parse_vm_flags(&args);
         assert_eq!(flags.schedulers, Some(4));
+        assert_eq!(flags.schedulers_online, None);
         assert!(unknown.is_empty());
     }
 
     #[test]
-    fn plus_s_n_colon_m_uses_total_only() {
-        // OTP `+S N:M` -- N = schedulers, M = schedulers online. We take N.
+    fn plus_s_n_colon_m_keeps_total_and_online() {
         let args = parse("+S 8:4\n");
         let (flags, unknown) = parse_vm_flags(&args);
         assert_eq!(flags.schedulers, Some(8));
+        assert_eq!(flags.schedulers_online, Some(4));
         assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_s_accepts_omitted_zero_and_relative_halves() {
+        for (source, total, online) in [
+            ("+S :3\n", None, Some(3)),
+            ("+S 6:\n", Some(6), None),
+            ("+S 0:0\n", Some(0), Some(0)),
+            ("+S -1:-2\n", Some(-1), Some(-2)),
+            ("+S8:4\n", Some(8), Some(4)),
+        ] {
+            let (flags, unknown) = parse_vm_flags(&parse(source));
+            assert_eq!(flags.schedulers, total, "source: {source:?}");
+            assert_eq!(flags.schedulers_online, online, "source: {source:?}");
+            assert!(unknown.is_empty(), "source: {source:?}");
+        }
+    }
+
+    #[test]
+    fn plus_s_rejects_malformed_specs() {
+        for source in ["+S :\n", "+S nope\n", "+S 4:nope\n", "+S 4:2:1\n"] {
+            let (flags, unknown) = parse_vm_flags(&parse(source));
+            assert_eq!(flags.schedulers, None, "source: {source:?}");
+            assert_eq!(flags.schedulers_online, None, "source: {source:?}");
+            assert_eq!(unknown, vec!["+S"], "source: {source:?}");
+        }
     }
 
     #[test]

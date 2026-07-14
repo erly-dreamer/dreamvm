@@ -994,9 +994,9 @@ pub struct SchedulerInfo {
     pub scheduler_count: u32,
     /// Online scheduler count (`system_info(schedulers_online)`), the mutable
     /// value `erlang:system_flag(schedulers_online, N)` sets. Snapshotted from
-    /// `VmRegistries::online_schedulers` each slot so a `system_flag` change on
-    /// one slot is visible on the next. Bounded by `scheduler_count`; equal to
-    /// it on a fully-online VM (the default).
+    /// `VmRegistries::online_schedulers` each slot as a detached-context
+    /// fallback; scheduled `system_info` calls read the live VM atomic so a
+    /// same-slot change is visible immediately. Bounded by `scheduler_count`.
     pub online_count: u32,
     /// ID of the scheduler driving this slot (`scheduler_id`). Currently 1.
     pub scheduler_id: u32,

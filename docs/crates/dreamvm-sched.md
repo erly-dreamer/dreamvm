@@ -90,7 +90,8 @@ The BEAM runtime is composed from three ownership layers:
 - Each live BEAM process has one lifecycle `Process` in the table and one
   execution `Task` in the pool.
 
-`SchedulerSet` builds `N` sibling schedulers over the same environment and
+`SchedulerSet` builds `N` sibling schedulers over the same environment, with
+an optional initial online count `M` for `+S N:M`, and
 wires their inbox senders, wake notifies, run-queue observers, home resolver,
 and steal handles. `SchedulerId` is one-based, matching OTP's scheduler
 numbering. `erlang:system_info(schedulers)` and `schedulers_online` read the
