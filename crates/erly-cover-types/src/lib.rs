@@ -1,15 +1,99 @@
-//! The shared coverage data model.
+//! Typed output model for BEAM coverage captures.
 //!
-//! `CoverageSnapshot` and its sub-types are the typed output of a live
-//! coverage capture (`erly-cover-blocking`). They live here, at a low tier, so
-//! that future higher-layer renderers and analyzers can consume the model
-//! without depending on the live client and its dist / RPC / anchor stack.
-//! `erly-cover-blocking` re-exports every type defined here, so its public
-//! surface is unchanged.
+//! [`CoverageSnapshot`] and its sub-types describe what code ran on a
+//! BEAM peer during a coverage session: per-module, per-function,
+//! per-clause, per-line, and per-branch hit counts. The model lives in
+//! a low-tier crate of its own so that renderers, analyzers, and
+//! report generators can consume it without pulling in the live client
+//! (and its dist / RPC / anchor stack). `erly-cover-blocking` and
+//! `erly-cover-tokio` re-export every type defined here, so callers
+//! that already name `erly_cover_blocking::CoverageSnapshot` keep
+//! compiling.
 //!
-//! This crate is layer 4 per ADR 0001 (over `erly-erl-rewrite`, layer 3,
-//! which owns the `BranchLabel` / `BranchKind` identity for branch sites).
-//! Sans-io per ADR 0002 (pure data; no async, no salsa).
+//! ## Quick start
+//!
+//! Build a snapshot by hand to see the shape. A live capture fills the
+//! same struct for you:
+//!
+//! ```
+//! use erly_cover_types::{
+//!     CoverPath, CoverageMode, CoverageSnapshot, FunctionCoverage,
+//!     ModuleCoverage,
+//! };
+//! use erly_symbols::Atom;
+//!
+//! let module = ModuleCoverage {
+//!     module: Atom::known("mymod"),
+//!     file: Some("src/mymod.erl".to_string()),
+//!     functions: vec![FunctionCoverage {
+//!         function: Atom::known("go"),
+//!         arity: 0,
+//!         hit: Some(true),
+//!         call_count: Some(3),
+//!         clauses: vec![],
+//!         line_coverage: vec![],
+//!         branch_coverage: vec![],
+//!     }],
+//! };
+//!
+//! let snapshot = CoverageSnapshot {
+//!     modules: vec![module],
+//!     mode: CoverageMode::FunctionCounters,
+//!     path_used: CoverPath::Native,
+//!     at: std::time::SystemTime::now(),
+//! };
+//!
+//! assert_eq!(snapshot.modules.len(), 1);
+//! assert_eq!(snapshot.modules[0].functions[0].call_count, Some(3));
+//! ```
+//!
+//! ## Background
+//!
+//! BEAM coverage tools (Erlang/OTP's `cover`, the native
+//! `code:set_coverage_mode/1` BIFs introduced in OTP 27, and Elixir's
+//! `mix_cover`) all answer the same question: which lines, functions,
+//! and branches ran during a test or production run. They differ in
+//! how they instrument the code and what they can count. Native mode
+//! is fast and needs no recompilation, but cannot see branches. The
+//! form-patch path rewrites and hot-loads instrumented modules, so it
+//! can count branches and work on Elixir code. This crate carries the
+//! typed result of either path; the path is recorded in [`CoverPath`]
+//! and the granularity in [`CoverageMode`].
+//!
+//! ## Main types
+//!
+//! - [`CoverageSnapshot`] - the top-level point-in-time capture, one
+//!   entry per instrumented module.
+//! - [`ModuleCoverage`], [`FunctionCoverage`], [`ClauseCoverage`],
+//!   [`LineCoverage`], [`BranchCoverage`] - per-module / per-function
+//!   / per-clause / per-line / per-branch records, all with public
+//!   fields.
+//! - [`CoverageMode`] - the granularity a session ran in (`Function`,
+//!   `FunctionCounters`, `Line`, `LineCounters`, `Branch`).
+//! - [`CoverPath`] - which instrumentation path produced the snapshot
+//!   (`Native`, `FormPatch`, or `Auto` to let the client choose).
+//! - [`BranchLabel`] / [`BranchKind`] - re-exported from
+//!   `erly-erl-rewrite`, the canonical home for branch-site identity.
+//!
+//! ## Related crates
+//!
+//! - `erly-cover-blocking` / `erly-cover-tokio` - the live clients
+//!   that fill a `CoverageSnapshot` from a connected BEAM peer; both
+//!   re-export every type in this crate.
+//! - `erly-cover` - parses OTP's on-disk `.coverdata` format written
+//!   by `cover:export/1,2`. A different representation of coverage
+//!   data (file bumps rather than typed snapshots).
+//! - `erly-erl-rewrite` - owns the [`BranchLabel`] / [`BranchKind`]
+//!   types re-exported here.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Pure data types with public fields, no logic, no I/O, no async, no
+//! logging. Every type is `Send + Sync + 'static`.
+//!
+//! There is no `serde` impl at this revision; consumers work with the
+//! model in-process. Add one behind an optional feature when a
+//! serialization consumer surfaces.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -21,15 +105,16 @@ pub use erly_erl_rewrite::{BranchKind, BranchLabel};
 /// Which instrumentation path produced a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverPath {
-    /// OTP 27+ JIT-level instrumentation via `code:set_coverage_mode/1` etc.
-    /// Cheap; no recompilation.
+    /// OTP 27+ JIT-level instrumentation via `code:set_coverage_mode/1`
+    /// and friends. Cheap; no recompilation.
     Native,
-    /// Rewriter + recompile + hot-load via `erly-erl-rewrite`. Universal
-    /// across OTP versions; supports branches and Elixir line coverage.
+    /// Rewriter + recompile + hot-load via `erly-erl-rewrite`. Works
+    /// across OTP versions and is the only path that supports branch
+    /// coverage and Elixir line coverage.
     FormPatch,
-    /// Prefer `Native` when the peer supports it for the requested mode;
-    /// fall back to `FormPatch` otherwise. See *Path selection logic* in
-    /// `docs/crates/erly-cover-blocking.md`.
+    /// Let the client prefer [`Native`](CoverPath::Native) when the peer
+    /// supports it for the requested mode, falling back to
+    /// [`FormPatch`](CoverPath::FormPatch) otherwise.
     Auto,
 }
 
@@ -38,7 +123,8 @@ pub enum CoverPath {
 pub enum CoverageMode {
     /// Count function-level entries (native: `function` mode).
     Function,
-    /// Count function-level entries with a counter (native: `function_counters`).
+    /// Count function-level entries with a counter (native:
+    /// `function_counters`).
     FunctionCounters,
     /// Count line-level hits (native or form-patch).
     Line,
@@ -59,10 +145,11 @@ pub struct CoverageSnapshot {
     pub path_used: CoverPath,
     /// Wall-clock time when the snapshot was assembled on the Rust side.
     ///
-    /// Uses [`std::time::SystemTime`] so the timestamp can be correlated with
-    /// system logs and peer-side timestamps. Monotonic timing (e.g. elapsed
-    /// duration between two snapshots) requires capturing `SystemTime::now()`
-    /// at both snapshot sites and computing the difference.
+    /// Uses [`std::time::SystemTime`] so the timestamp can be
+    /// correlated with system logs and peer-side timestamps. Monotonic
+    /// timing (for example, elapsed duration between two snapshots)
+    /// requires capturing `SystemTime::now()` at both snapshot sites
+    /// and computing the difference.
     pub at: std::time::SystemTime,
 }
 
@@ -71,12 +158,14 @@ pub struct CoverageSnapshot {
 pub struct ModuleCoverage {
     /// Module atom.
     pub module: Atom,
-    /// Source file path for the compiled module, when a producer has one.
+    /// Source file path for the compiled module, when a producer has
+    /// one.
     ///
-    /// The current native and form-patch live producers leave this as `None`.
-    /// Tool builders that need report generation or source-line attribution
-    /// can populate it in their own snapshot construction path when they have
-    /// a trusted source path.
+    /// The live producers in `erly-cover-blocking` and
+    /// `erly-cover-tokio` leave this `None`. Populate it yourself when
+    /// you are building a snapshot by hand and have a trusted source
+    /// path (for example, to drive an HTML report or source-line
+    /// attribution).
     pub file: Option<String>,
     /// Per-function coverage, one entry per exported / local function.
     pub functions: Vec<FunctionCoverage>,
@@ -91,32 +180,32 @@ pub struct FunctionCoverage {
     pub arity: u32,
     /// Function-level hit indicator.
     ///
-    /// - **Native `Function` mode** (`ERTS_COV_FUNCTION`,
-    ///   `erts/emulator/beam/erl_bif_coverage.c:174-199`): OTP returns a
-    ///   boolean per function (`p[i] ? am_true : am_false`). Rust maps it
-    ///   directly to `Some(true)` / `Some(false)`.
-    /// - **Native `FunctionCounters` mode** (`ERTS_COV_FUNCTION_COUNTERS`,
-    ///   `erts/emulator/beam/erl_bif_coverage.c:201-227`): OTP returns an
-    ///   integer count per function (`make_small(MIN(p[i], MAX_SMALL))`).
-    ///   Rust derives `hit = count > 0` and preserves the OTP-reported count
-    ///   in `call_count`; values above OTP's small-integer ceiling have
-    ///   already been clamped by the BIF.
-    /// - **Form-patch path**: `None`; per-clause data is in `clauses`.
+    /// Populated only under the native instrumentation path:
+    ///
+    /// - **`Function` mode**: OTP reports a boolean per function; Rust
+    ///   stores it as `Some(true)` / `Some(false)`.
+    /// - **`FunctionCounters` mode**: OTP reports an integer count per
+    ///   function; Rust derives `hit = count > 0` and stores the count
+    ///   in [`call_count`](Self::call_count). Counts above OTP's
+    ///   small-integer ceiling have already been clamped by the BIF.
+    /// - **Form-patch path**: `None`; per-clause data lives in
+    ///   [`clauses`](Self::clauses).
     pub hit: Option<bool>,
     /// Function-level execution count.
     ///
     /// `Some(n)` under native `FunctionCounters` mode, where `n` is the
-    /// OTP-reported count after the BIF clamps the underlying `Uint` counter
-    /// to `MAX_SMALL`. `None` under native `Function` mode (wire format is
-    /// boolean) and on the form-patch path (per-clause
-    /// `ClauseCoverage::call_count` carries the data there instead).
+    /// OTP-reported count after the BIF clamps the underlying counter
+    /// to its small-integer ceiling. `None` under native `Function`
+    /// mode (wire format is boolean) and on the form-patch path
+    /// ([`clauses`](Self::clauses) carries per-clause counts there).
     pub call_count: Option<u64>,
     /// Per-clause coverage; one entry per function clause.
     pub clauses: Vec<ClauseCoverage>,
-    /// Line-level coverage. Populated when mode is `Line`, `LineCounters`,
-    /// or `Branch`.
+    /// Line-level coverage. Populated when mode is `Line`,
+    /// `LineCounters`, or `Branch`.
     pub line_coverage: Vec<LineCoverage>,
-    /// Branch coverage. Populated when mode is `Branch` (form-patch only).
+    /// Branch coverage. Populated when mode is `Branch` (form-patch
+    /// only).
     pub branch_coverage: Vec<BranchCoverage>,
 }
 
@@ -146,19 +235,21 @@ pub struct LineCoverage {
 /// Coverage data for one branch site (form-patch only).
 #[derive(Debug, Clone)]
 pub struct BranchCoverage {
-    /// Source line of the branch node (the `case`/`if`/`receive`/`try` keyword).
+    /// Source line of the branch node (the `case`/`if`/`receive`/`try`
+    /// keyword).
     pub node_line: u32,
     /// Which arm of the branch node, and how many arms total.
     pub label: BranchLabel,
     /// What kind of branch node this arm belongs to.
     pub branch_kind: BranchKind,
-    /// Compiler-synthesized arm (e.g. an Elixir `if`/`cond` else-arm).
+    /// Compiler-synthesized arm (for example, an Elixir `if`/`cond`
+    /// else-arm).
     pub generated: bool,
     /// Whether the branch was taken at least once.
     pub hit: bool,
-    /// Execution count; `Some(n)` on the form-patch branch path because the
-    /// instrumentation always uses `counters:add`. `None` is reserved for
-    /// manually constructed snapshots such as tests.
+    /// Execution count; `Some(n)` on the form-patch branch path because
+    /// the instrumentation always uses `counters:add`. `None` appears
+    /// only in manually constructed snapshots such as tests.
     pub call_count: Option<u64>,
 }
 
