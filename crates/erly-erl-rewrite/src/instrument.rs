@@ -2,8 +2,8 @@
 //!
 //! Inserts a `Call` expression at the start of each selected clause body,
 //! or before each statement with a new source line (`EveryLine`).
-//! Guard positions are skipped -- arbitrary `M:F` calls are not legal in
-//! guards (per `erl_internal:guard_bif/2`). See scope doc for details.
+//! Guard positions are skipped: arbitrary `M:F` calls are not legal in
+//! guards.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -33,9 +33,9 @@ pub enum BumpArgsTemplate {
     ///
     /// Emits the counter reference inline via `persistent_term:get({cover, Mod})`
     /// (where `Mod` is the module being instrumented), matching OTP's
-    /// `cover.erl::patch_code1/2` distributed mode (lines 2270-2277).
-    /// This avoids requiring an ambient `Cref` variable in scope at every
-    /// bump site and prevents silent reference to a user-defined `Cref` binding.
+    /// `cover.erl::patch_code1/2` distributed mode. This avoids requiring
+    /// an ambient `Cref` variable in scope at every bump site and prevents
+    /// silent reference to a user-defined `Cref` binding.
     CounterAdd,
     /// Caller-supplied arg-list builder. Use this when the counter
     /// mechanism is anything other than `counters` (e.g. `ets:update_counter`,
@@ -125,7 +125,7 @@ pub enum InstrumentSite {
     /// children of each qualifier: generator source expressions (right-hand side
     /// of `<-` / `<=` / map `<-`) and filter expressions. Generator patterns
     /// (LHS) are pattern position and are not descended into. This matches
-    /// `sys_coverage.erl::munge_qualifiers` (lines 640-673).
+    /// `sys_coverage.erl::munge_qualifiers`.
     ///
     /// `ctx.line` in the `Custom` closure carries the source line of the
     /// bump being emitted; `ctx.index` is the global per-site counter
@@ -434,7 +434,7 @@ fn make_bump_call_expr(bump: &BumpCall, ctx: &InstrumentContext, index: u32, ann
 /// [`walk_expr_bottom_up`](crate::walk::walk_expr_bottom_up): every `Expr`
 /// variant is descended into (children first), so a branch node nested in a
 /// tuple, a `Match` RHS, a `receive ... after` body, a `Maybe`, or inside
-/// another branch's arm body is reached and instrumented -- the nested-branch
+/// another branch's arm body is reached and instrumented; the nested-branch
 /// gap of the old hand-rolled walk is closed by construction.
 ///
 /// When the walker hands back a branch node, [`instrument_branch_node`]
@@ -1143,9 +1143,9 @@ fn instrument_clauses_every_line(
 /// for `EveryLine`.
 ///
 /// - Generator source (`expr` on the right of `<-` / `<=` / map `<-`):
-///   expression position -- descend with [`instrument_expr_every_line`].
-/// - Generator pattern (LHS): pattern position -- do NOT descend.
-/// - Filter `expr`: expression position -- descend.
+///   expression position; descend with [`instrument_expr_every_line`].
+/// - Generator pattern (LHS): pattern position; do NOT descend.
+/// - Filter `expr`: expression position; descend.
 /// - Zip sub-qualifiers: recurse.
 ///
 /// This mirrors `sys_coverage.erl::munge_qualifiers` (lines 640-673) which

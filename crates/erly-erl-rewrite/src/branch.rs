@@ -14,7 +14,7 @@
 ///
 /// The expression variants (`Case`/`If`/`Receive`/`Try`/`Fun`/`NamedFun`/
 /// `Maybe`) enumerate exactly the `Expr` node kinds the `EveryBranch`
-/// instrumentation walk treats as branch sites -- no more, no less. Adding
+/// instrumentation walk treats as branch sites (no more, no less). Adding
 /// a branch-bearing `Expr` variant means adding a kind here and teaching the
 /// walk to classify it. `Function` is the form-level companion: a
 /// function-clause-head bump (emitted by `EveryClauseBody` / `Functions` /
@@ -39,21 +39,19 @@ pub enum BranchKind {
     NamedFun,
     /// The `else` clauses of a `maybe ... else ... end` expression.
     ///
-    /// OTP's sys_coverage.erl:557-560 calls munge_clauses on else-clauses,
-    /// treating each as an independently reachable branch arm. The main
-    /// `maybe` body is the linear execution path and does NOT produce a
+    /// OTP's `sys_coverage.erl` treats each `else` clause as an
+    /// independently reachable branch arm via `munge_clauses`. The main
+    /// `maybe` body is the linear execution path and does not produce a
     /// branch site here; only the `else` arms do.
     Maybe,
 }
 
 /// What kind of branch arm a coverage/tracing consumer is looking at.
 ///
-/// v0.1 only emits `Clause` -- the canonical pipeline runs
-/// `DesugarBooleanOps` first, so `andalso`/`orelse` arms reach the
-/// instrument pass as `case` clauses, and per-guard arms are deferred.
-/// Additional variants (`AndalsoTrue`/`GuardArm`/...) would land alongside
-/// the consumer use cases that need them; until then they would be
-/// unexercised scaffolding.
+/// Only `Clause` is emitted. The canonical coverage pipeline runs
+/// [`DesugarBooleanOps`](crate::DesugarBooleanOps) first, so
+/// `andalso` / `orelse` arms reach the instrument pass as `case`
+/// clauses and are labelled as such.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BranchLabel {
     /// A `case`/`if`/`receive`/`try`/`fun` arm: clause `index` of `total`.

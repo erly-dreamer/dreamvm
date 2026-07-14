@@ -3,8 +3,8 @@
 //! Two filter policies cross the same recursion, selected by [`FilterMode`]:
 //!
 //! - [`walk_expr_bottom_up`] is the exhaustive workhorse ([`FilterMode::Descend`]):
-//!   it recurses into all sub-expressions -- including comprehension filter
-//!   qualifier expressions -- and then applies the closure to the result.
+//!   it recurses into all sub-expressions (including comprehension filter
+//!   qualifier expressions) and then applies the closure to the result.
 //!   Bottom-up order means nested `andalso`/`orelse` (or nested branch nodes)
 //!   are fully rewritten before the enclosing one is visited. This mirrors OTP
 //!   `sys_coverage.erl` munge_qs, which munges filter expressions via munge_expr
@@ -19,9 +19,9 @@
 //!   filter qualifier expressions are passed through only when they ARE guard
 //!   tests (`crate::guard::is_guard_test`, mirroring `erl_lint:is_guard_test/1`);
 //!   non-guard-test filters (calls, record ops, `f(X) andalso g(X)`) ARE
-//!   descended into. This matches OTP `sys_coverage.erl::expand_qualifiers`
-//!   (lines 166-187), which skips only filters for which
-//!   `erl_lint:is_guard_test/1` returns true.
+//!   descended into. This matches OTP `sys_coverage.erl::expand_qualifiers`,
+//!   which skips only filters for which `erl_lint:is_guard_test/1` returns
+//!   true.
 
 use erly_erl_ast::{
     Clause, Expr, Form, MapEntry, Module, Qualifier, ReceiveAfter, RecordFieldInit,
@@ -57,7 +57,7 @@ enum FilterMode {
 /// filter qualifier expressions are left alone only when they ARE guard tests;
 /// non-guard-test filters are descended into.
 ///
-/// Per OTP's `sys_coverage.erl::expand_qualifiers` (lines 166-187): expanding
+/// Per OTP's `sys_coverage.erl::expand_qualifiers`: expanding
 /// `andalso`/`orelse` in a guard-test position would change observable
 /// behaviour (silent guard-failure becomes a raised exception), so guard tests
 /// are skipped; non-guard-test filters are ordinary body expressions and are

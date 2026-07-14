@@ -1,27 +1,26 @@
 //! Guard-test classification over the erly AST.
 //!
 //! [`is_guard_test`] mirrors OTP `erl_lint:is_guard_test/1`
-//! (`lib/stdlib/src/erl_lint.erl`, `is_guard_test2` / `is_gexpr` around lines
-//! 2927-3022) so that the boolean-op desugaring pass can match OTP
-//! `sys_coverage.erl::expand_qualifiers` (`lib/compiler/src`, lines 166-187):
-//! a comprehension filter that IS a guard test is left intact (its
+//! (`lib/stdlib/src/erl_lint.erl`) so that the boolean-op desugaring pass
+//! can match OTP's `sys_coverage.erl::expand_qualifiers`: a comprehension
+//! filter that IS a guard test is left intact (its
 //! `andalso`/`orelse` are NOT expanded), because expanding them would turn a
 //! silent guard failure into a raised exception. A filter that is NOT a guard
 //! test is an ordinary body expression and is rewritten.
 //!
 //! Two OTP inputs are intentionally not modelled here, both biasing toward
-//! classifying *as* a guard test (the safe direction -- a false positive only
+//! classifying *as* a guard test (the safe direction: a false positive only
 //! leaves a filter un-rewritten; a false negative would change observable
 //! semantics by expanding a real guard's boolean ops):
 //!
 //! - Record definitions. OTP's `is_gexpr` for record construction validates
-//!   each init field against the record's declared fields (`RDs`). The
-//!   rewrite pass operates on a single module's forms without a resolved
-//!   record table, so a record-construction guard expression is accepted
-//!   when every supplied field value is itself a guard expression.
+//!   each init field against the record's declared fields. The rewrite pass
+//!   operates on a single module's forms without a resolved record table, so
+//!   a record-construction guard expression is accepted when every supplied
+//!   field value is itself a guard expression.
 //! - BIF-clash overriding (`IsOverridden`). OTP suppresses guard-BIF status
 //!   for a name a module locally overrides via `-import`/local definition.
-//!   We do not track that here, so an overriding module's same-named local
+//!   This is not tracked here, so an overriding module's same-named local
 //!   function is treated as the guard BIF. This only matters for the exotic
 //!   case of shadowing a guard BIF name, and again errs toward leaving the
 //!   filter intact.
@@ -34,7 +33,7 @@ use erly_erl_ast::{BinOpKind, Expr, MapEntry, UnaryOpKind};
 
 /// Returns `true` if `expr` is a valid Erlang guard test.
 ///
-/// Faithful to `erl_lint:is_guard_test/1`: the top level recognises a call to
+/// Mirrors `erl_lint:is_guard_test/1`: the top level recognises a call to
 /// a type test specially (so `is_record/2` with a literal record name is a
 /// guard test), then falls through to the general guard-expression grammar.
 pub fn is_guard_test(expr: &Expr) -> bool {
@@ -163,7 +162,7 @@ fn is_map_fields(entries: &[MapEntry]) -> bool {
 // erl_internal tables (ported faithfully)
 // ---------------------------------------------------------------------------
 
-/// `erl_internal:guard_bif/2` -- guard BIFs, falling through to
+/// `erl_internal:guard_bif/2`: guard BIFs, falling through to
 /// `new_type_test/2` only (erl_internal.erl:104:
 /// `guard_bif(Name, A) -> new_type_test(Name, A).`). Old-style type tests
 /// (`integer/1`, `list/1`, ...) are NOT guard BIFs: they are accepted only at

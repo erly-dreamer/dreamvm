@@ -3,7 +3,7 @@
 //! Identification is structural: any `Call` whose callee is the remote
 //! `bump_call_module:bump_call_function` is removed. If a user's original
 //! source legitimately called the configured `M:F`, those calls are removed
-//! too -- consumers that care should choose a bump-call name unlikely to
+//! too; consumers that care should choose a bump-call name unlikely to
 //! collide.
 //!
 //! Round-trip guarantee: `Uninstrument::run(Instrument::run(m))` == `m` for
@@ -16,8 +16,8 @@
 //! M:F we are stripping), the pass refuses with
 //! `RewriteError::BumpCallCollision` rather than silently synthesising an
 //! `Expr::Atom("ok")` placeholder. The synthetic-`ok` shape would produce a
-//! `Module` whose semantics diverge from the original -- the user wrote
-//! `Mod:fun(), Mod:fun()` expecting two calls, we would hand back `ok` --
+//! `Module` whose semantics diverge from the original: the user wrote
+//! `Mod:fun(), Mod:fun()` expecting two calls, we would hand back `ok`,
 //! and the user has no signal that the assumed-unique bump `M:F` actually
 //! collided. Surfacing as a typed error lets the consumer pick a different
 //! bump `M:F` and retry.

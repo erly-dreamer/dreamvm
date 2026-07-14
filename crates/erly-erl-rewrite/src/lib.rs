@@ -1,14 +1,97 @@
-//! Erlang abstract-format AST rewriter framework.
+//! Rewrite Erlang abstract-format ASTs with a pipeline of passes.
 //!
-//! Takes a [`erly_erl_ast::Module`] and produces a new `Module`
-//! shaped by a sequence of [`Pass`]es. Pure functions over typed AST
-//! values; sans-io.
+//! Each [`Pass`] is a pure `Module -> Result<Module, RewriteError>`
+//! transformation. Feed an `erly_erl_ast::Module` to [`run_passes`]
+//! and get back a rewritten `Module`: desugared boolean operators,
+//! instrumented branch arms, or the inverse uninstrumentation of each.
+//! No I/O, no mutation of the input.
 //!
-//! See `docs/crates/erly-erl-rewrite.md` for scope, performance budget,
-//! test strategy, and the open questions whose resolution will be
-//! reflected in the type bodies below.
+//! ## Quick start
 //!
-//! Layer 3 per ADR 0001; sans-io per ADR 0002.
+//! ```
+//! use erly_erl_ast::{Anno, BinOpKind, Clause, Expr, Form, Module};
+//! use erly_erl_rewrite::{DesugarBooleanOps, Pass, run_passes};
+//! use erly_symbols::Atom;
+//!
+//! let module = Module {
+//!     name: Atom::known("m"),
+//!     forms: vec![Form::Function {
+//!         name: Atom::known("f"),
+//!         arity: 0,
+//!         clauses: vec![Clause {
+//!             patterns: vec![],
+//!             guards: vec![],
+//!             body: vec![Expr::BinOp {
+//!                 op: BinOpKind::AndAlso,
+//!                 left: Box::new(Expr::Atom {
+//!                     value: Atom::known("true"),
+//!                     anno: Anno::new(1),
+//!                 }),
+//!                 right: Box::new(Expr::Atom {
+//!                     value: Atom::known("false"),
+//!                     anno: Anno::new(1),
+//!                 }),
+//!                 anno: Anno::new(1),
+//!             }],
+//!             anno: Anno::new(1),
+//!         }],
+//!         anno: Anno::new(1),
+//!     }],
+//! };
+//!
+//! let rewritten = run_passes(module, &[&DesugarBooleanOps::default()]).unwrap();
+//!
+//! // `true andalso false` is rewritten to a `case true of ...` expression.
+//! match &rewritten.forms[0] {
+//!     Form::Function { clauses, .. } => {
+//!         assert!(matches!(clauses[0].body[0], Expr::Case { .. }));
+//!     }
+//!     _ => unreachable!(),
+//! }
+//! ```
+//!
+//! ## Background
+//!
+//! Erlang's compiler works on an *abstract form*, a typed AST for
+//! Erlang source. `erly-erl-ast` parses the `abstract_code` payload
+//! of a `.beam` chunk into Rust values; this crate transforms those
+//! values and hands back a new `Module` ready to feed back through
+//! `compile:forms/2`.
+//!
+//! The canonical use case is branch coverage. The OTP `cover` tool
+//! instruments each branch arm with a counter-bump call
+//! (`counters:add/3`). [`Instrument`] does the same edit at the AST
+//! level, [`Uninstrument`] reverses it, and [`DesugarBooleanOps`]
+//! first rewrites `andalso` / `orelse` into `case` so every arm is
+//! reachable as a branch. The shape of each rewrite mirrors OTP's
+//! own `sys_coverage.erl` compile-pass transforms.
+//!
+//! ## Main entry points
+//!
+//! - [`Pass`] / [`run_passes`] - the trait and runner. Implement
+//!   `Pass` for a custom transform; [`run_passes`] threads a `Module`
+//!   through a slice of passes in order.
+//! - [`DesugarBooleanOps`] - rewrite `andalso` / `orelse` to `case`.
+//! - [`Instrument`] - insert counter-bump calls at selected sites
+//!   (every clause body, every branch arm, or every source line).
+//! - [`Uninstrument`] - strip the bump calls inserted by [`Instrument`].
+//! - [`BranchKind`] / [`BranchLabel`] - vocabulary shared with
+//!   coverage consumers that key on arm identity.
+//! - [`RewriteError`] - typed errors for malformed or unsupported
+//!   inputs.
+//!
+//! ## Related crates
+//!
+//! - `erly-erl-ast` - parses `.beam` abstract code into the `Module`
+//!   this crate rewrites.
+//! - `erly-cover-types` / `erly-cover-blocking` - consumers that
+//!   drive the instrumentation passes for branch coverage.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io: pure functions over typed AST values. No sockets, no
+//! runtime, no threads, no logging. Every pass takes a `Module` by
+//! value and returns a new one; the input is never mutated.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

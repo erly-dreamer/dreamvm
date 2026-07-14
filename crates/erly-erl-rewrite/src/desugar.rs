@@ -1,7 +1,7 @@
 //! `DesugarBooleanOps` pass.
 //!
 //! Rewrites `A andalso B` and `A orelse B` to `case` expressions following
-//! the pattern in `lib/compiler/src/sys_coverage.erl::bool_switch/5` (the
+//! the pattern in OTP's `sys_coverage.erl::bool_switch/5` (the
 //! cover-specific pre-lowering rewrite that operates on abstract forms).
 //!
 //! ```text
@@ -19,11 +19,11 @@
 //! ```
 //!
 //! The third (badarg) clause carries `generated=true` on its annotation,
-//! matching OTP's `erl_anno:set_generated(true, Anno)` convention in
-//! `sys_coverage.erl:207`.
+//! matching OTP's `erl_anno:set_generated/2` convention.
 //!
-//! Guard positions and comprehension Filter qualifiers are skipped -- see
-//! `sys_coverage.erl:122-187` and the rationale in the scope doc.
+//! Guard positions and comprehension filters that are guard tests are
+//! skipped: rewriting there would turn a silent guard failure into a
+//! raised exception, changing observable behaviour.
 
 use std::collections::HashSet;
 
@@ -38,8 +38,9 @@ use crate::walk::walk_module_bodies_no_guards;
 /// boolean-operand contract via a third badarg arm.
 ///
 /// Set `error_on_non_boolean = false` to emit a two-clause rewrite (without
-/// the badarg arm). This is a deliberate footgun for callers that have already
-/// proven operands are boolean; the default (`true`) matches OTP semantics.
+/// the badarg arm). Use this only when the operands are already known to be
+/// boolean; the default (`true`) matches OTP semantics and raises
+/// `{badarg, X}` on a non-boolean operand.
 pub struct DesugarBooleanOps {
     /// Whether to emit the third `X -> erlang:error({badarg, X})` clause.
     pub error_on_non_boolean: bool,
@@ -226,8 +227,8 @@ fn fresh_var(all_vars: &HashSet<String>, counter: &mut u32) -> String {
     }
 }
 
-/// Collect all variable names used anywhere in the module (module-wide scope
-/// for v0.1; per-clause binder analysis is deferred per scope doc).
+/// Collect all variable names used anywhere in the module (module-wide
+/// scope, mirroring OTP's `aux_var/2` all-variables collection).
 fn collect_var_names(module: &Module) -> HashSet<String> {
     let mut vars = HashSet::new();
     for form in &module.forms {

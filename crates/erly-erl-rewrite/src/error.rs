@@ -20,7 +20,7 @@ pub enum RewriteError {
         /// Human-readable description of what was wrong.
         reason: String,
     },
-    /// The pass encountered a construct it does not support at v0.1.
+    /// The pass encountered a construct it does not support.
     UnsupportedConstruct {
         /// Name of the pass that detected the unsupported construct.
         pass: &'static str,
@@ -43,20 +43,13 @@ pub enum RewriteError {
     /// because every expression in the body was a call to the
     /// configured bump `M:F`. This happens when the user's original
     /// source legitimately calls the same `M:F` chosen as the bump
-    /// callee, so structural removal cannot distinguish "bump call we
-    /// inserted" from "call the user wrote." Refusing rather than
-    /// silently producing an `ok`-atom body preserves the source-
-    /// equivalent semantics the pass is meant to guarantee. The
-    /// consumer's resolution is to pick a bump `M:F` unlikely to
-    /// collide (the scope doc names this as the consumer's
-    /// responsibility).
+    /// callee, so structural removal cannot distinguish a bump call
+    /// the pass inserted from a call the user wrote. Refusing rather
+    /// than silently producing an `ok`-atom body preserves the
+    /// source-equivalent semantics the pass is meant to guarantee.
+    /// Pick a bump `M:F` unlikely to collide and retry.
     BumpCallCollision {
         /// The function in which the collision was detected.
-        ///
-        /// Boxed to keep `RewriteError` under the
-        /// `clippy::result_large_err` 128-byte threshold;
-        /// `FunctionRef` carries a `ModuleRef` enum that pushes
-        /// the inline variant size to 136 bytes otherwise.
         function: Box<FunctionRef>,
         /// Source position of the clause whose body went empty.
         anno: Anno,
