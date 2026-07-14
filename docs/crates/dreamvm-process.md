@@ -515,8 +515,7 @@ Struct footprint: `Process` shrank from 1688 B to 1240 B (under
 `--features unsafe-arena`, 1224 B default), a 464 B / ~28% cut. The
 `process_hot_record_stays_compact` / `rare_state_holds_the_cold_cluster`
 tests pin the post-hoist size so a future field addition lands in the
-right cluster. See the "Process struct bloat" bullet in
-`docs/perf/investigate-later.md`.
+right cluster.
 
 ### monitor/link cluster hoist (2026-07-07)
 

@@ -247,8 +247,8 @@ pub(crate) enum Boxed {
     /// are rare next to tuple/map/binary construction). Inlining it forced every
     /// boxed term -- atom, float, small tuple -- to allocate the full
     /// `size_of::<Boxed>()`. Boxing the giant shrinks `Boxed` from 136 to ~64
-    /// bytes, so the common shapes alloc roughly half as much (arc A,
-    /// `docs/perf/investigate-later.md`; metered by `benches/term_alloc.rs`).
+    /// bytes, so the common shapes allocate roughly half as much (metered by
+    /// `benches/term_alloc.rs`).
     Fun(Box<FunClosure>),
     /// A port identifier -- boxed (canonical identity needs the node table).
     Port(Port),
@@ -1519,8 +1519,8 @@ mod tests {
 
     /// `Boxed` is allocated (as `Arc<Boxed>` / `Box<Boxed>`) for EVERY boxed
     /// term -- atom, float, small tuple, map node, binary -- so its size is the
-    /// per-term malloc cost (arc A, `docs/perf/investigate-later.md`; metered by
-    /// `benches/term_alloc.rs`). Its size is the max over all variants, so a
+    /// per-term malloc cost (metered by `benches/term_alloc.rs`). Its size is
+    /// the max over all variants, so a
     /// single fat COLD variant taxes every common term. `Fun` (~136 B) and the
     /// magic-ref payload (~64 B) are boxed away to keep `Boxed` at the `Ref`
     /// floor (~48 B + the enum discriminant). This guard fails loudly if a new
@@ -1534,7 +1534,7 @@ mod tests {
             size <= 56,
             "size_of::<Boxed>() = {size} > 56: a variant re-inflated the \
              per-term alloc. Box the new giant (cf. Fun / MagicRef) rather than \
-             taxing every boxed term. See arc A in docs/perf/investigate-later.md."
+             taxing every boxed term."
         );
     }
 

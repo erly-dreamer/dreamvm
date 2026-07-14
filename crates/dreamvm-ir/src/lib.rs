@@ -1484,7 +1484,7 @@ pub enum Instruction {
     /// that set `size_of::<Instruction>()` for the whole 592-variant enum. Boxing
     /// the cold giant shrinks every instruction toward the common case (denser
     /// instruction arrays -> better dispatch I-cache; the `Boxed`-shrink template
-    /// applied to the IR -- see `docs/perf/investigate-later.md`).
+    /// applied to the IR).
     MakeFun3(Box<MakeFun3Args>),
 
     /// `call_fun {arity}` -- call the fun in `X[arity]` with `X[0..arity-1]` as args.
@@ -4175,8 +4175,7 @@ mod instruction_size {
     /// `ExtFunc`-bearing `CallExt`/`CallExtOnly` (an external call target;
     /// boxing those would add an indirection on the HOT call path -- left
     /// inline). This guard fails if a new or grown variant re-inflates the
-    /// enum: box the cold giant rather than taxing every instruction. See arc A
-    /// / the Instruction-width note in `docs/perf/investigate-later.md`.
+    /// enum: box the cold giant rather than taxing every instruction.
     #[test]
     fn instruction_stays_dense() {
         let size = std::mem::size_of::<Instruction>();

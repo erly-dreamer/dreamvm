@@ -46,9 +46,8 @@ name = "map_ops"
 harness = false
 
 # Per-term construction (malloc + flat-tuple double-alloc) + boxed-term
-# clone/drop (the atomic-Arc refcount RMW pair) -- the meter for arc A in
-# `docs/perf/investigate-later.md` (the doc's #1 "bench first" cluster: the
-# largest plausible win outside the dispatch loop). Distinct from `term_copy`,
+# clone/drop (the atomic-Arc refcount RMW pair) -- the meter for the
+# `docs/design/term-build-arena.md` allocation work. Distinct from `term_copy`,
 # which measures the cross-arena send deep-copy; this measures the
 # intra-process allocation + refcount cost a term pays just being built and
 # shared.
@@ -57,13 +56,12 @@ name = "term_alloc"
 harness = false
 
 # Meter for the <=64-bit binary integer-field u64 fast path (u64 register vs
-# the arbitrary-precision BigInt reference), per docs/perf/investigate-later.md.
+# the arbitrary-precision BigInt reference).
 [[bench]]
 name = "binary_bitfield"
 harness = false
 
-# Meter for the FunClosure construction-vs-share trade (the arc-B-style fun
-# sharing design pass), per docs/perf/investigate-later.md.
+# Meter for the FunClosure construction-vs-share trade.
 [[bench]]
 name = "fun_closure"
 harness = false

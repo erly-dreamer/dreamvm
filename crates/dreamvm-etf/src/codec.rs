@@ -1,9 +1,10 @@
 //! The `term_to_binary` / `binary_to_term` external-format codec.
 //!
-//! These wrap the [`crate::conv`] conversion with erly-etf's
-//! `encode_with_prefix` / `decode_term`, producing and consuming the
-//! 131-version-prefixed external term format that OTP's
-//! `erlang:term_to_binary/1,2` and `erlang:binary_to_term/1,2` use.
+//! These produce and consume the 131-version-prefixed external term format
+//! used by OTP's `erlang:term_to_binary/1,2` and
+//! `erlang:binary_to_term/1,2`. Encoding and decoding walk DREAM terms
+//! directly; [`crate::conv`] remains available to callers that need an
+//! `erly_etf::Term` tree.
 //!
 //! No `AtomTable` is threaded through: an `AtomIndex` carries its canonical
 //! `erly_symbols::Atom` (ADR 0004), so encoding reads the atom name straight
@@ -663,10 +664,8 @@ fn inflate_compressed_payload(
 /// Serialise a DREAM term to the 131-prefixed external term format.
 ///
 /// The building block for `erlang:term_to_binary/1,2`. Compression is not
-/// applied -- DREAM always emits the uncompressed form. OTP decodes
-/// uncompressed bytes regardless of whether `compressed` was requested on the
-/// encode side, so this is a size-only divergence (see `dreamvm-bif-erlang`'s
-/// `term_to_binary/2`, which documents compression as a deferred follow-up).
+/// applied here; `dreamvm-bif-erlang` applies the requested compression and
+/// falls back to this uncompressed form when compression would not shrink it.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `erts_term_to_binary_int` ->
 /// `enc_term`, prefixed with `VERSION_MAGIC` (131).
@@ -694,9 +693,8 @@ pub fn term_to_binary_opts(term: &Term, minor_version: MinorVersion) -> Result<V
 /// OTP's `binary_to_term/1,2` silently ignores any bytes that follow the
 /// successfully-decoded term.  This matters for callers like `dets_v9`'s
 /// `do_trav_bins`, which passes sub-binaries that may contain padding or
-/// subsequent bucket data after the encoded object.  `decode_with_prefix`
-/// (erly-etf's strict form) rejects such payloads with `TrailingBytes`;
-/// this helper mirrors OTP by discarding the remainder.
+/// subsequent bucket data after the encoded object. This helper mirrors OTP by
+/// discarding the remainder.
 ///
 /// A missing or wrong version byte is still a hard error (no silent
 /// correction), matching OTP's behaviour for structurally invalid input.
@@ -716,9 +714,8 @@ fn decode_one_term_from_prefix(bytes: &[u8]) -> Result<Term, EtfError> {
 /// `{Term, BytesUsed}`.  For a COMPRESSED_EXT payload the count is the
 /// *compressed* outer length (version byte + COMPRESSED framing + deflate
 /// stream), NOT the decompressed size -- matching OTP, which reports the bytes
-/// physically read from the input binary.  erly-etf's `decode_term` advances its
-/// cursor past the whole compressed term, so `len - remaining` is exact for both
-/// the plain and the compressed forms.
+/// physically read from the input binary. The direct decoder reports the outer
+/// cursor position, so the result is exact for plain and compressed forms.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_int` -- with
 /// `ERTS_DIST_EXT_BTT_USED`, returns `{Term, size}` where `size` is the byte
@@ -771,7 +768,7 @@ pub fn binary_to_term_used(bytes: &[u8]) -> Result<(Term, usize), EtfError> {
 ///   decode.  The depth cap is enforced by erly-etf's `DEPTH_CAP` constant
 ///   (1024), which is tighter than `limits.max_depth` when below 1024 and the
 ///   same or less restrictive above it; DREAM's additional depth check catches
-///   values below the erly cap.
+///   values below the codec's hard defensive cap.
 ///
 /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_2`;
 /// `ERTS_DIST_EXT_BTT_SAFE` guard; `dest_len > 32*1024*1024` compressed-size
@@ -797,7 +794,7 @@ pub fn binary_to_term_with_opts(
         });
     }
 
-    // erly-etf's internal DEPTH_CAP is 1024; we enforce our stricter cap by
+    // The direct decoder's internal DEPTH_CAP is 1024; enforce a stricter cap by
     // checking that a deeply-nested payload (one with more nesting than
     // max_depth allows) is rejected.  The version byte is at bytes[0]; the
     // payload for the depth heuristic starts at bytes[1].
@@ -807,10 +804,9 @@ pub fn binary_to_term_with_opts(
     }
 
     // Safe-mode atom prescan: must run BEFORE the full decode so that no new
-    // atoms are interned. erly-etf's `decode_with_prefix` interns atoms into
-    // the global erly-symbols table immediately -- we cannot undo that after
-    // the fact. The prescan catches all atom tags and rejects if any name is
-    // absent from `atom_table`.
+    // atoms are interned. The direct decoder interns canonical symbols while
+    // decoding, which cannot be undone afterward. The prescan catches all atom
+    // tags and rejects if any name is absent from `atom_table`.
     //
     // OTP source: `external.c` `binary_to_term_2` atom tag handling with
     // `ERTS_DIST_EXT_BTT_SAFE` set.

@@ -132,8 +132,7 @@ Move `Pool` and per-scheduler `ProcessTable` maps toward a compact local key:
 - derive the home scheduler and local key once at boundaries
 - retain exact creation and stale pid checks at ingress
 
-This is the branch-sized form of the local identity idea in
-`investigate-later.md`.
+This is the branch-sized form of the local identity idea.
 
 Expected upside: medium for every slot and wakeup. It also helps registry and
 host routing experiments.

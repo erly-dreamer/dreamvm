@@ -2390,8 +2390,7 @@ impl SpawnIntent {
 ///
 /// `process_hot_record_stays_compact` (in `tests`) pins the post-hoist
 /// `size_of::<Process>()` so a future field addition lands in the right
-/// cluster rather than silently re-inflating the hot record. See the
-/// "Process struct bloat" bullet in `docs/perf/investigate-later.md`.
+/// cluster rather than silently re-inflating the hot record.
 #[derive(Default)]
 pub struct ProcessRareState {
     /// The bidirectional link set: pids this process is linked to. Empty for
@@ -4174,8 +4173,7 @@ mod tests {
     /// only this many bytes at spawn / per slot / at exit. A future field
     /// addition that re-inflates this number should land on `ProcessRareState`
     /// instead (cf. the `boxed_stays_at_the_ref_floor` guard in `dreamvm-term`
-    /// and the `instruction_stays_dense` guard in `dreamvm-ir`). See
-    /// `docs/perf/investigate-later.md` "Process struct bloat".
+    /// and the `instruction_stays_dense` guard in `dreamvm-ir`).
     #[test]
     fn process_hot_record_stays_compact() {
         let size = std::mem::size_of::<Process>();

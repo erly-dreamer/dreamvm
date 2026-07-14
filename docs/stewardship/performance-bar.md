@@ -10,7 +10,7 @@ performance claims get measured rather than asserted.
 > lives in `docs/perf/`. Two things in the body below are now historical: the
 > narrow-`Term` flip has SHIPPED (so the "17x-1500x gap is the boxed-`Term`
 > representation cost" framing is dated -- the residual is interpreter dispatch +
-> the boxed *interiors*, see `docs/perf/investigate-later.md`), and the JIT is no
+> the boxed *interiors*, see `docs/design/term-build-arena.md`), and the JIT is no
 > longer "a ~2x amplifier we defer" but the v0.7 dispatch keystone (its
 > narrow-`Term` precondition is met). The BEAM-relative measurement discipline
 > below still holds.

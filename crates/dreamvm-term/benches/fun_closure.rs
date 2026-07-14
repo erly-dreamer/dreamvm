@@ -1,5 +1,5 @@
-// Criterion meter for the FunClosure construction-vs-share trade
-// (docs/perf/investigate-later.md "FunClosure clone/drop" entry).
+// Criterion meter for the FunClosure construction-vs-share trade tracked in
+// `docs/perf/investigate-later.md`.
 //
 // The cross-scheduler stress profile attributes ~9% to FunClosure clone/drop:
 // a fun-carrying message pays a DEEP copy of the closure (env terms included)

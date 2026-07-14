@@ -39,7 +39,7 @@ don't touch:
 ## perf attribution -- LANDED 2026-07-02 (refines the "all dispatch" hypothesis)
 
 `perf` now works in-sandbox (`task-clock:u` user-space sampling; see
-`../investigate-later.md`), so the attribution chunk (S) has real data -- and it
+`../quiet-host-measurement.md`), so the attribution chunk (S) has real data -- and it
 partly CORRECTS the "essentially ALL the cost is boot bytecode on the switch
 interpreter" claim above. A flat profile of a noop escript boot (`main(_) -> ok`,
 ~0.5s wall, single-threaded) shows the module LOAD pipeline is a large share, not

@@ -1,5 +1,5 @@
 //! `dreamvm-etf` -- the single home for DREAM-term <-> external-term-format
-//! conversion and the `term_to_binary` / `binary_to_term` codec.
+//! conversion and codecs.
 //!
 //! # Why this crate exists
 //!
@@ -18,9 +18,9 @@
 //! # Surface
 //!
 //! - [`dream_to_etf`] / [`etf_to_dream`]: the canonical conversion.
-//! - [`term_to_binary`] / [`binary_to_term`]: the 131-prefixed external-format
-//!   codec built on the conversion plus erly-etf's `encode_with_prefix` /
-//!   `decode_with_prefix`.
+//! - [`term_to_binary`] / [`binary_to_term`]: direct DREAM-term codecs for the
+//!   131-prefixed external format. They avoid an intermediate
+//!   `erly_etf::Term` tree.
 //! - [`EtfError`]: the typed error for unsupported shapes and malformed bytes.
 //!
 //! # Layer

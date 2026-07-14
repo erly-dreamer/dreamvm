@@ -2,10 +2,9 @@
 // (malloc + the flat-tuple double-alloc) and boxed-term CLONE/DROP (the atomic
 // `Arc` refcount RMW pair under the copying-collector flip).
 //
-// This is the meter for arc A in `docs/perf/investigate-later.md` -- the doc's
-// #1 "bench first" cluster (the largest plausible win OUTSIDE the dispatch
-// loop): "Arc-refcount + per-term malloc + flat tuples -- a record/map/tuple-
-// allocation bench (NOT fib/sieve, which stay immediate)."
+// This is the meter for the allocation work designed in
+// `docs/design/term-build-arena.md`: refcount traffic, per-term malloc, and flat
+// tuple construction outside the dispatch loop.
 //
 // It is distinct from `term_copy`, which measures `copy_into`, the CROSS-arena
 // deep copy a message send pays into the receiver. This bench measures what a

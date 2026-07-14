@@ -427,8 +427,8 @@ non-tail self-recursion.
   the batch sweep (pingpong/gs_pingpong/gc_stress/parscale all hold or improve).
   All four gate parts are now green; increment 1 is COMPLETE and merged.
 - Known headroom for the next increments: fib's Y-operand `+` still routes
-  through `shim_bif2` (the Tier-2 Y-operand inline load is the queued follow-on
-  in `investigate-later.md`), and each burst pays the unwind/reconstruct cadence
+  through `shim_bif2` (the Tier-2 Y-operand inline load follows below), and each
+  burst pays the unwind/reconstruct cadence
   (burst = 2048, env-tunable -- not yet swept). Increment 2 remains
   mutual/general recursion (multi-function unwind; the machinery generalizes --
   spill records are module-level ips).

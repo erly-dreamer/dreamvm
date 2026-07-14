@@ -7,22 +7,21 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 ## What this crate is
 
 The single home for DREAM-term <-> Erlang external-term-format (ETF)
-conversion, plus the `term_to_binary` / `binary_to_term` codec built on top of
-it.
+conversion and codecs.
 
 `erly-etf` (layer 2) owns the ETF wire encode/decode against `erly_etf::Term`.
 `dreamvm-etf` owns the bridge between `erly_etf::Term` and DREAM's in-VM
-`dreamvm_term::Term`, and the 131-version-prefixed external-format codec the
-`erlang:` BIFs and the distribution layer both need.
+`dreamvm_term::Term`. It also owns direct, 131-version-prefixed codecs over
+DREAM terms for the `erlang:` BIFs, avoiding an intermediate term tree.
 
 ## Scope
 
 - The `dreamvm_term::Term` <-> `erly_etf::Term` conversion, both table-aware
   (interning) and table-free, for every shape with a DREAM analogue.
-- The `term_to_binary` / `binary_to_term` / `binary_to_term_with_opts`
-  codec (131-prefix handling, trailing-byte tolerance, `[safe]` prescan, depth
-  and size limits) that backs the four `erlang:` ETF BIFs and the distribution
-  term-conv wrapper.
+- The direct `term_to_binary` / `binary_to_term` /
+  `binary_to_term_with_opts` codec (131-prefix handling, trailing-byte
+  tolerance, `[safe]` prescan, depth and size limits) that backs the four
+  `erlang:` ETF BIFs.
 - The typed `EtfError` surface for unsupported shapes and malformed bytes.
 
 The concrete API and `EtfError` variants are enumerated under *Surface*; the
@@ -47,7 +46,8 @@ terms, distributed RPC, serialised state all route through these BIFs).
 
 Layer 5. Dependencies:
 
-- `erly-etf` (layer 2) -- the wire codec and `erly_etf::Term`.
+- `erly-etf` (layer 2) -- the generic wire representation, minor-version
+  selector, and shared decode error vocabulary.
 - `erly-symbols` -- the canonical identity types (`Atom`, `Pid`, `Port`, `Ref`)
   the conversion reads and rebuilds (ADR 0004).
 - `dreamvm-term` (layer 4) -- the in-VM `Term` / `Repr` / `AtomIndex` /
@@ -67,7 +67,7 @@ permits.
   `&AtomTable` decode path interns atoms into the node atom table.
 - `term_to_binary(&Term) -> Result<Vec<u8>, EtfError>` and
   `binary_to_term(&[u8]) -> Result<Term, EtfError>` -- the 131-prefixed
-  external-format codec, built on table-free conversions (see below).
+  external-format codec, implemented directly over DREAM terms.
 - `binary_to_term_with_opts(&[u8], safe, &AtomTable, DecodeLimits) ->
   Result<Term, EtfError>` -- the `binary_to_term/2` form: safe-mode atom
   prescan plus depth / size limits.
@@ -189,13 +189,12 @@ OTP source of truth: `erts/emulator/beam/external.c` `term_to_binary_1` /
 
 ## Differential oracle (ADR 0008)
 
-The wire format itself is owned and oracle-tested by `erly-etf`
-(`crates/erly-etf/tests/fixtures/etf_oracle.toml`). `dreamvm-etf` adds no new
-wire bytes; it bridges representations and round-trips through erly-etf's
-prefixed codec. The crate's own unit tests cover round-trip equivalence
-(encode -> decode preserves the term) for the shapes it converts, the 131-prefix
-assertion, malformed-bytes -> error, the safe-mode prescan (including atoms
-nested inside funs and pid node names), and the depth / size limits.
+The generic `erly_etf::Term` wire format is owned and oracle-tested by
+`erly-etf` (`crates/erly-etf/tests/fixtures/etf_oracle.toml`). DREAM's direct
+codec independently emits and reads those bytes, so its golden and differential
+tests are a compatibility boundary rather than tests of a thin wrapper. The
+crate also covers round trips, malformed input, safe-mode atom checks, trailing
+bytes, and depth and size limits.
 
 For the BEAM-visible shapes whose wire bytes this crate selects -- fun encoding
 in particular -- the tests bake in OTP-29.0.1 golden byte vectors verified
@@ -226,10 +225,9 @@ round-trip are wired and tested.
 
 ### Out of domain
 
-- Wire encode/decode of `erly_etf::Term` -- owned by `erly-etf` (layer 2), not
-  duplicated here. This crate bridges `erly_etf::Term` <-> `dreamvm_term::Term`
-  and prefixes/decodes the 131 version byte; the byte-level tag emission is
-  erly's.
+- Wire encode/decode of `erly_etf::Term` -- owned by `erly-etf` (layer 2).
+  This crate's byte-level codec is deliberately specific to
+  `dreamvm_term::Term`; it does not replace erly's generic representation.
 - Shapes DREAM cannot represent as a term -- `UnsupportedTermShape`:
   the internal sentinels `NonValue` / `MatchContext` (never serialisable) and
   `Resource` (OTP: not distributable). (`BitBinary` and `NativeRecord` are both
@@ -248,23 +246,20 @@ round-trip are wired and tested.
 
 ## Performance budget
 
-No standalone benchmark target. The crate is a thin allocating bridge over
-`erly-etf`'s codec; its cost is dominated by erly-etf's encode/decode (which
-carries the wire-format benchmark) plus one term-tree walk per direction. The
-safe prescan and depth/size checks are single linear passes over the raw bytes,
-bounded by payload length. No hot-path claim is made here; if ETF conversion
-ever shows on a profile, the benchmark lives with the wire codec in `erly-etf`.
+The direct codec walks a DREAM term once in each direction and does not build an
+intermediate `erly_etf::Term` tree. The safe prescan and depth/size checks add
+bounded linear passes when requested. ETF round-trip cost is measured by the
+maintained subsystem rig; optimize it here when that row and a profile identify
+a local cost.
 
 ## Test strategy
 
-Constructed-input round-trip tests for every converted shape (the conversion is
-DREAM-internal plumbing over erly-etf's already-oracle-tested wire codec, so
-constructed terms are the right granularity). Fun encoding additionally pins
-OTP-29.0.1 golden byte vectors (`round_trip_external_fun`) verified by feeding
-DREAM's output back through OTP's `binary_to_term`. The safe prescan, depth, and
-size limits have direct behavioural tests, including atoms nested inside funs and
-pid node names. A fuzz target (`fuzz/decode_etf.rs`) enforces the resilience
-guarantee that malformed bytes never panic.
+Constructed-input round trips cover every supported shape. Golden tests pin the
+direct encoder to the `mise.toml`-selected OTP, including funs and map ordering,
+and feed DREAM output back through OTP where appropriate. The safe prescan,
+depth, and size limits have direct behavioural tests, including atoms nested
+inside funs and pid node names. A fuzz target (`fuzz/decode_etf.rs`) enforces the
+resilience guarantee that malformed bytes never panic.
 
 ## Runtime stance
 

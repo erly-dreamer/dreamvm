@@ -1,5 +1,4 @@
-//! Compute-parallel scaling harness for R6 #31 -- the "+S8 regresses vs +S4"
-//! caveat (`docs/perf/investigate-later.md`).
+//! Compute-parallel scheduler-scaling harness.
 //!
 //! Reproduces the shape of `docs/perf/rigs/parscale.escript`: `M` independent
 //! CPU-bound worker processes, ALL seeded on scheduler 0 (the escript-main clump),

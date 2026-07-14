@@ -377,13 +377,9 @@ mod shims_impl {
         static TRUE_TERM: OnceLock<OffHeapTerm> = OnceLock::new();
         static FALSE_TERM: OnceLock<OffHeapTerm> = OnceLock::new();
 
-        // These terms live in a process-independent `static` and are cloned into
-        // a register on EVERY scheduler thread that runs this shim, so the cached
-        // box must be ATOMICALLY (`Arc`) refcounted -- `with_shared_boxes` is the
-        // same idiom module-literal lowering uses. A bare `Term::atom` box is a
-        // process-local NON-atomic `Rc`; sharing it cross-thread races the
-        // refcount into a double-free (the mix-compile `malloc(): unaligned tcache
-        // chunk` heap corruption; arc A, `docs/perf/experiments/arc-a-refcount.md`).
+        // Atoms are immediate words. Cache detached values once to avoid a
+        // registry lookup on every comparison; cloning them is a word copy and
+        // is safe on every scheduler thread.
         let term = if result != 0 {
             TRUE_TERM
                 .get_or_init(|| {
@@ -3261,16 +3257,10 @@ mod tests {
         }
     }
 
-    /// Regression: `shim_store_bool` caches its `true`/`false` result terms in
-    /// process-independent `static`s shared by every scheduler thread, then
-    /// hands out `.clone()`s. The cached box MUST be atomically (`Arc`)
-    /// refcounted -- a process-local (`Rc`) box there is refcount-raced across
-    /// scheduler threads into a double-free (the mix-compile `malloc(): unaligned
-    /// tcache chunk` heap corruption; arc A,
-    /// `docs/perf/experiments/arc-a-refcount.md`). This asserts the stored terms
-    /// are thread-shareable; the end-to-end proof is the ASan mix-compile repro.
+    /// `shim_store_bool` caches immediate `true` and `false` atoms in
+    /// process-independent statics shared by every scheduler thread.
     #[test]
-    fn store_bool_caches_thread_shareable_terms() {
+    fn store_bool_caches_immediate_atoms() {
         let mut x = vec![Term::nil(); X_REG_COUNT];
         let mut frame = frame_for(&mut x);
 
@@ -3280,8 +3270,7 @@ mod tests {
         assert_eq!(stored_true, Term::atom("true".parse().unwrap()));
         assert!(
             stored_true.is_atomically_boxed(),
-            "cached `true` term must be atomically boxed (safe to clone/drop across \
-             schedulers); a process-local Rc box double-frees under concurrent access (arc A)"
+            "cached `true` term must be safe to clone and drop across schedulers"
         );
 
         // result == 0 -> the `false` atom.
@@ -3290,7 +3279,7 @@ mod tests {
         assert_eq!(stored_false, Term::atom("false".parse().unwrap()));
         assert!(
             stored_false.is_atomically_boxed(),
-            "cached `false` term must be atomically boxed (arc A)"
+            "cached `false` term must be safe to clone and drop across schedulers"
         );
     }
 

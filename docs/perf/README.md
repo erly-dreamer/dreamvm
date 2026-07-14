@@ -78,8 +78,8 @@ The durable implementation queue belongs in
 - [runs/](runs/): selected dated evidence referenced by a maintained document.
 - [subsystem-measurements.md](subsystem-measurements.md): current subsystem
   rows, method, and coverage gaps.
-- [investigate-later.md](investigate-later.md): performance leads that still
-  need measurement.
+- [investigate-later.md](investigate-later.md): a short list of current
+  implementation leads that still need measurement.
 - [branches.md](branches.md): useful unmerged experiment branches.
 - [quiet-host-measurement.md](quiet-host-measurement.md): reproducible host and
   counter setup.

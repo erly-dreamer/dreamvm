@@ -526,6 +526,15 @@ erly FIRST when authorized.
   plain-data load from cache mutation and process-heap term construction. Add a
   boundary that can capture the VM-owned cache and decode owned
   `filename_all()` input, or implement a purpose-built trap with that split.
+- **[Password/fairness]** Move bcrypt, Argon2, and scrypt-compatible hashing
+  and verification off normal scheduler threads. Their upstream NIFs use dirty
+  CPU scheduling, but DREAM's NIF-stub intercept currently invokes synchronous
+  BIF wrappers. Route the intercept through the dirty-worker or trap boundary,
+  then add a ticker-progress regression and output differential. While doing
+  so, verify `Argon2.Base:hash_nif/10`: it currently calls both
+  `hash_password_into` and `hash_password` for the same input and may perform
+  the expensive hash twice. Reuse the raw output to build the PHC string only
+  if the library permits byte-identical formatting.
 - **[Port]** Complete non-Unix child-spawn option parity. Unix now matches the
   pinned OTP and Elixir for `{arg0, ...}`, `nouse_stdio` / `use_stdio: false`,
   and fd-level `stderr_to_stdout` merging. Other targets still need native
