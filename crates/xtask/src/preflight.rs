@@ -216,6 +216,29 @@ pub(crate) fn pinned_rebar3(root: &Path) -> Result<PathBuf, String> {
     find_pinned_rebar3(&elixir_root)
 }
 
+pub(crate) fn pinned_gleam(root: &Path) -> Result<PathBuf, String> {
+    let gleam = command_stdout(root, "mise", &["which", "gleam"])
+        .map(PathBuf::from)
+        .map_err(|error| format!("mise cannot locate the pinned Gleam executable: {error}"))?;
+    let metadata = fs::metadata(&gleam).map_err(|error| {
+        format!(
+            "cannot inspect pinned Gleam at {}: {error}",
+            gleam.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!("pinned Gleam is not a file: {}", gleam.display()));
+    }
+    #[cfg(unix)]
+    if !is_executable(&metadata) {
+        return Err(format!(
+            "pinned Gleam is not executable: {}",
+            gleam.display()
+        ));
+    }
+    Ok(gleam)
+}
+
 fn check_pinned_hex(root: &Path, errors: &mut Vec<String>) {
     let elixir_root = match command_stdout(root, "mise", &["where", "elixir"]) {
         Ok(path) => PathBuf::from(path),

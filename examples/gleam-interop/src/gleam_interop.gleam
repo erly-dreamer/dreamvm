@@ -35,6 +35,9 @@ fn spawn_native(
 @external(erlang, "gen_server", "call")
 fn call(server: Pid, request: CounterCall) -> CounterReply
 
+@external(erlang, "gleam_interop_ffi", "read_priv")
+fn read_priv() -> BitArray
+
 /// Starts the Rust counter and calls it through the standard `gen_server`
 /// protocol. The returned tuple makes the cross-language state change easy to
 /// inspect from an Erlang shell or another Gleam module.
@@ -43,4 +46,11 @@ pub fn run() -> #(Int, Int) {
   let Count(first) = call(counter, Increment(40))
   let Count(second) = call(counter, Increment(2))
   #(first, second)
+}
+
+/// Returns a source marker and an application resource. The development
+/// workflow uses both values to show that loose build output takes precedence
+/// over the immutable application bundled into the executable.
+pub fn development_snapshot() -> #(String, BitArray) {
+  #("source-baseline", read_priv())
 }

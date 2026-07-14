@@ -44,9 +44,10 @@ precedence over it. The checked supervised-counter workflow recompiles changed
 Elixir source and `priv` resources through the assembled executable. The
 checked Erlang workflow likewise runs an external rebar3 archive through the
 assembled OTP runtime and loads two changed source and `priv` revisions ahead
-of the bundle without host `erl` or `erlc`. DREAM does not provide its own
-watcher; Phoenix-specific reload acceptance and an equivalent checked Gleam
-development loop remain open.
+of the bundle without host `erl` or `erlc`. The checked Gleam workflow invokes
+the external compiler with only DREAM's BEAM commands on `PATH`, then loads two
+changed source and `priv` revisions ahead of the bundle. DREAM does not provide
+its own watcher; Phoenix-specific reload acceptance remains open.
 
 Owner: mixed-language assembly and code loading in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).

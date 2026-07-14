@@ -344,7 +344,11 @@ loading and reload workflows are preferable. A checked rebar3 workflow invokes
 the external rebar3 archive through the assembled executable's `escript`, then
 places the resulting loose `ebin` ahead of the bundle. Its compiler and runtime
 proof runs with an empty host `PATH`; plugins and hooks that call unrelated
-programs remain host-tool requirements.
+programs remain host-tool requirements. The checked Gleam workflow creates the
+assembled executable's compatibility entries, invokes the external native
+compiler with only those entries on `PATH`, and loads two changed shipments
+ahead of the bundle. Gleam's package cache, network access, credentials, and
+project-specific external tools remain build-host inputs.
 
 Each producer command has a 30-minute default deadline. A `beam_projects`
 entry can set `timeout_seconds` for slower or deliberately shorter builds.

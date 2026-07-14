@@ -28,7 +28,7 @@
 # `just check-sdk-consumer` -- compile the standalone Rust consumer fixtures.
 # `just supervised-counter` -- assemble and test the Elixir supervision example.
 # `just native-extension` -- assemble and run the BIF/resource/config example.
-# `just gleam-interop` -- assemble and run the Gleam and Rust example.
+# `just gleam-interop` -- assemble, run, and recompile the Gleam and Rust example.
 # `just compat-cli` -- compare launcher help, version, status, and streams with
 #                     the OTP and Elixir tools selected by mise.
 # `just native-boundary-bench` -- release-profile codec and process-home
@@ -116,7 +116,9 @@ erlang-interop: _guard-cargo-target
 native-extension: _guard-cargo-target
     cargo xtask check-native-extension
 
-# Assemble and test the source-free Gleam and Rust example (slow; preflight only).
+# Assemble the Gleam and Rust example, then check source-free execution and two
+# development recompiles using the assembled executable's BEAM tools (slow;
+# preflight only).
 gleam-interop: _guard-cargo-target
     cargo xtask check-gleam-interop
 

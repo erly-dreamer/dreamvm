@@ -69,7 +69,9 @@ External example gates (wired into preflight and exposed as `just` recipes):
   directory and exercise the BEAM-to-Rust boundary with no language tool or
   source tree available. The Erlang check also runs its pinned rebar3 archive
   through the assembled executable twice, changing source and `priv` data
-  between runs while the host `PATH` is empty.
+  between runs while the host `PATH` is empty. The Gleam check runs two
+  equivalent source and `priv` revisions with only the assembled executable's
+  BEAM tool entries on `PATH`.
 
 Oracle generation + verification (ADR 0008):
 

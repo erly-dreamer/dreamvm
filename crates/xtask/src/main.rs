@@ -16,8 +16,9 @@
 //!   compile two development revisions through its embedded runtime.
 //! - `check-native-extension` -- assemble the checked BIF/resource/config
 //!   example and run the resulting executable without source files or tools.
-//! - `check-gleam-interop` -- assemble the checked Gleam-and-Rust example and
-//!   run the resulting executable without source files or language tools.
+//! - `check-gleam-interop` -- assemble the checked Gleam-and-Rust example, run
+//!   it without source files or language tools, and compile two development
+//!   revisions using only its BEAM tool entries.
 //! - `check-layers`       -- enforce the layered-architecture rule (ADR 0001).
 //! - `gen-fixtures`       -- recompile `.beam` fixtures from sources under
 //!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
@@ -1573,11 +1574,172 @@ fn assembled_release_artifact(assembled: &std::path::Path) -> Result<std::path::
     }
 }
 
+fn prepare_gleam_interop_development_project(
+    example: &std::path::Path,
+    project: &std::path::Path,
+) -> Result<(), String> {
+    for directory in ["src", "priv", "home", "cache", "dream-tools"] {
+        std::fs::create_dir_all(project.join(directory)).map_err(|error| {
+            format!("cannot create Gleam development {directory} directory: {error}")
+        })?;
+    }
+    for file in ["gleam.toml", "manifest.toml"] {
+        std::fs::copy(example.join(file), project.join(file))
+            .map_err(|error| format!("cannot copy Gleam development file {file}: {error}"))?;
+    }
+    std::fs::copy(
+        example.join("src/gleam_interop_ffi.erl"),
+        project.join("src/gleam_interop_ffi.erl"),
+    )
+    .map_err(|error| format!("cannot copy Gleam development FFI module: {error}"))?;
+    Ok(())
+}
+
+fn write_gleam_interop_overlay(
+    example: &std::path::Path,
+    project: &std::path::Path,
+    generation: &str,
+) -> Result<(), String> {
+    let template = std::fs::read_to_string(example.join("src/gleam_interop.gleam"))
+        .map_err(|error| format!("cannot read Gleam development source template: {error}"))?;
+    const BASELINE: &str = "source-baseline";
+    if template.matches(BASELINE).count() != 1 {
+        return Err(format!(
+            "Gleam development source must contain exactly one {BASELINE:?} marker"
+        ));
+    }
+    std::fs::write(
+        project.join("src/gleam_interop.gleam"),
+        template.replacen(BASELINE, &format!("source-{generation}"), 1),
+    )
+    .map_err(|error| format!("cannot write Gleam development source: {error}"))?;
+    std::fs::write(
+        project.join("priv/overlay-marker.txt"),
+        format!("resource-{generation}\n"),
+    )
+    .map_err(|error| format!("cannot write Gleam development resource: {error}"))
+}
+
+fn install_gleam_interop_development_tools(
+    binary: &std::path::Path,
+    project: &std::path::Path,
+) -> Result<(), String> {
+    let output = Command::new(binary)
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", project.join("home"))
+        .arg("link")
+        .arg(project.join("dream-tools"))
+        .output()
+        .map_err(|error| format!("failed to create Gleam development tool entries: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "creating Gleam development tool entries failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn compile_gleam_interop_overlay(
+    gleam: &std::path::Path,
+    project: &std::path::Path,
+) -> Result<(), String> {
+    // Gleam is a native build input, but every BEAM tool it starts resolves to
+    // the assembled executable. With no other PATH entries, the compiler
+    // cannot borrow host erl, erlc, escript, Elixir, or project hook tools.
+    let output = Command::new(gleam)
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", project.join("home"))
+        .env("PATH", project.join("dream-tools"))
+        .env("XDG_CACHE_HOME", project.join("cache"))
+        .args(["export", "erlang-shipment"])
+        .output()
+        .map_err(|error| format!("failed to compile Gleam development overlay: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Gleam development overlay compilation failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn run_gleam_interop_overlay(
+    binary: &std::path::Path,
+    project: &std::path::Path,
+    generation: &str,
+) -> Result<(), String> {
+    let ebin = project.join("build/erlang-shipment/gleam_interop/ebin");
+    let output = Command::new(binary)
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", project.join("home"))
+        .env("PATH", project.join("dream-tools"))
+        .env("ERL_LIBS", "")
+        .arg("erl")
+        .arg("-pa")
+        .arg(&ebin)
+        .args([
+            "-noshell",
+            "-eval",
+            "io:format(\"DREAM_GLEAM_RUST=~p~nDREAM_GLEAM_OVERLAY=~p~n\", [gleam_interop:run(),gleam_interop:development_snapshot()]), halt(0).",
+        ])
+        .output()
+        .map_err(|error| format!("failed to run Gleam development overlay: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Gleam development overlay failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected_rust = "DREAM_GLEAM_RUST={40,42}";
+    let expected_overlay = format!(
+        "DREAM_GLEAM_OVERLAY={{<<\"source-{generation}\">>,<<\"resource-{generation}\\n\">>}}"
+    );
+    if !stdout.lines().any(|line| line == expected_rust)
+        || !stdout.lines().any(|line| line == expected_overlay)
+    {
+        return Err(format!(
+            "Gleam development overlay did not load {expected_rust:?} and {expected_overlay:?}:\n{stdout}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_gleam_interop_development_overlay(
+    example: &std::path::Path,
+    output: &str,
+    gleam: &std::path::Path,
+) -> Result<(), String> {
+    let project = tempfile::tempdir()
+        .map_err(|error| format!("cannot create Gleam development project: {error}"))?;
+    prepare_gleam_interop_development_project(example, project.path())?;
+    let binary = example.join(output);
+    install_gleam_interop_development_tools(&binary, project.path())?;
+
+    for generation in ["one", "two"] {
+        write_gleam_interop_overlay(example, project.path(), generation)?;
+        compile_gleam_interop_overlay(gleam, project.path())?;
+        run_gleam_interop_overlay(&binary, project.path(), generation)?;
+    }
+    Ok(())
+}
+
 fn cmd_check_gleam_interop() -> Result<(), String> {
     let metadata = workspace_metadata()?;
     let root = std::path::PathBuf::from(metadata.workspace_root.as_str());
     let example = root.join("examples/gleam-interop");
     check_mixed_example_native_crate(&metadata, &example, "native/counter", "Gleam interop")?;
+    let gleam = preflight::pinned_gleam(&root)?;
 
     let gleam_format = Command::new("mise")
         .current_dir(&example)
@@ -1720,10 +1882,12 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
         &example,
         &output,
         "gleam-interop",
-        "io:format(\"GLEAM_RUST=~p~n\", [gleam_interop:run()]), halt(0).",
-        "GLEAM_RUST={40,42}",
+        "Result=gleam_interop:run(), {40,42}=Result, Snapshot=gleam_interop:development_snapshot(), {<<\"source-baseline\">>,<<\"resource-baseline\\n\">>}=Snapshot, io:format(\"GLEAM_RUST=~p~nDREAM_GLEAM_BASELINE=~p~nGLEAM=~p~n\", [Result,Snapshot,os:find_executable(\"gleam\")]), halt(0).",
+        "GLEAM_RUST={40,42}\nDREAM_GLEAM_BASELINE={<<\"source-baseline\">>,<<\"resource-baseline\\n\">>}\nGLEAM=false",
         "Gleam",
     )?;
+
+    check_gleam_interop_development_overlay(&example, &output, &gleam)?;
 
     eprintln!("check-gleam-interop: ok");
     Ok(())

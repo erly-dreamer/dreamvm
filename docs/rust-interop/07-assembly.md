@@ -505,6 +505,31 @@ their own host tools. The Erlang interop preflight check compiles and runs two
 source and `priv` revisions with an empty host `PATH`, proving the ordinary
 compiler path does not borrow host `erl` or `erlc`.
 
+A Gleam project keeps the native Gleam compiler outside the assembled
+executable. Create DREAM's standard BEAM tool entries, then run the compiler by
+absolute path with those entries first:
+
+```console
+mkdir -p build/dream-tools
+./build/bin/my_app link "$PWD/build/dream-tools" --force
+PATH="$PWD/build/dream-tools" \
+  XDG_CACHE_HOME="$PWD/build/gleam-cache" \
+  /path/to/gleam export erlang-shipment
+./build/bin/my_app erl \
+  -pa "$PWD/build/erlang-shipment/my_app/ebin" \
+  -noshell -eval 'my_app:run(), halt(0).'
+```
+
+The private path gives Gleam DREAM-backed `erl`, `erlc`, and `escript`
+commands without adding a `gleam` runtime command. The package-cache setting
+controls placement and reuse; it neither seeds packages nor disables the
+network. Dependencies may need registry credentials and network access, while
+Git dependencies, native compilation, or project-specific subprocesses need
+their own host tools. Put any deliberately supplied tool directories after the
+DREAM tool directory. The Gleam interop preflight check rebuilds two source and
+`priv` revisions this way with no other program on `PATH`, then loads each
+shipment ahead of the bundled application and calls the linked Rust service.
+
 ## Inspect or keep the generated Cargo project
 
 Pass `--eject` to retain the generated crate:
@@ -558,11 +583,12 @@ instead.
   build host. The explicit package-object cache does not seed itself or make
   arbitrary producer work offline, and there is no complete offline mode for
   the whole build.
-- Loose Mix build output takes precedence over the bundled application and is
-  checked across source and `priv` changes. The checked rebar3 loop does the
-  same through the assembled OTP runtime. The build manifest does not yet
-  describe named overlays, and Phoenix-specific reload plus an equivalent
-  Gleam development loop do not have acceptance coverage.
+- Loose Mix, rebar3, and Gleam build output takes precedence over the bundled
+  application and is checked across source and `priv` changes. rebar3 runs
+  through the assembled OTP runtime; Gleam uses its external compiler with
+  only the assembled executable's BEAM commands on `PATH`. The build manifest
+  does not yet describe named overlays, and Phoenix-specific reload does not
+  have acceptance coverage.
 - Native libraries and executable ports inside BEAM application payloads are
   rejected rather than copied into an archive where the operating system could
   not execute them.

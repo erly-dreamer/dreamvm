@@ -117,9 +117,10 @@ does not package the Phoenix application into the executable. DREAM's Mix,
 rebar3, and Gleam producer acceptance tests cover self-contained mixed-language
 executables from clean directories. The supervised-counter check also compiles
 changed Elixir source and `priv` content over its bundled baseline through the
-assembled executable. Phoenix-specific watch and reload behavior, plus
-an equivalent Gleam development loop, remain tracked in the
-[interop issue register](known-issues.md) and
+assembled executable. The Erlang and Gleam examples cover the equivalent
+two-revision loose-output workflows using their external producer tools and the
+assembled executable's BEAM commands. Phoenix-specific watch and reload
+behavior remains tracked in the [interop issue register](known-issues.md) and
 [backlog](../process/backlog.md#1-the-interop-buildout).
 
 For a smaller example whose Mix application is embedded and run from a clean
