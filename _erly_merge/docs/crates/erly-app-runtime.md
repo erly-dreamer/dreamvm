@@ -187,8 +187,8 @@ pub enum ApplicationKey {
 `maxP` / `maxT` are camelCase per
 `application_controller.erl:387-390`; variant names CamelCase
 the wire form. Long-tail / vendor keys land in `AppKeys::other`
-from `get_all_key`; closed-typing them is premature without a
-consumer profile that needs them strongly typed.
+from `get_all_key`; closed-typing them would require enumerating
+an open-ended vendor space, which is speculative.
 
 `runtime_dependencies` is parsed by `systools` from the `.app`
 source but is not stored in the application controller's ETS
@@ -311,9 +311,11 @@ path cannot fail.
   `ensure_started/1,2`, `takeover/2`, `permit/2`,
   `set_env/1,2,3,4`, `unset_env/2,3` are out of scope. This is
   a *runtime-only-query* crate; mutating the application
-  lifecycle belongs to a `erly-app-control` sibling earned by
-  a consumer profile (deploy automation, controlled restarts)
-  that does not yet exist.
+  lifecycle belongs to `erly-app-control`, a planned Wave 8
+  host crate (roadmap line 480). The split keeps the query codec
+  focused; mutation operations have different lifecycle and error
+  semantics (partial failures, restart semantics, supervisor
+  interaction) that warrant their own codec + host surface.
 - **`get_supervisor/1`.** The supervisor-root pid lookup
   belongs next to `erly-cluster::app::supervision_tree` -- it
   walks into supervision-tree introspection, which is owned
@@ -328,18 +330,19 @@ path cannot fail.
   between releases"). *Engineering reason:* typing a value
   whose shape OTP explicitly does not promise commits the
   scope doc to a shape that may drift across OTP versions.
-  Earns its place when an OTP release pins the shape OR when
-  a consumer profile surfaces that needs the (currently
-  opaque) information enough to accept the per-OTP-version
-  decoder maintenance cost.
+  Deferred until OTP pins the shape or a concrete wire-shape
+  fixture makes the per-version decoder maintenance cost
+  worth bearing.
 - **`Custom(Atom)` escape hatch for `get_key`.** A vendor-key
   variant on `ApplicationKey` that takes an arbitrary atom and
   returns the raw `Term`. *Engineering reason:* the typed enum
   covers the OTP catalogue; vendor extensions live in
   `AppKeys::other` already (no escape hatch needed for
-  `get_all_key`). Earns its place when a consumer wants to
-  fetch a single vendor key via `get_key` without pulling
-  `get_all_key` and walking `other`.
+  `get_all_key`). A `Custom(Atom)` variant is speculative
+  ergonomics: the `get_all_key` + `other` path already provides
+  access to vendor keys; the convenience of a single-`get_key`
+  call for a vendor name does not clear the bar for widening
+  the typed enum at v0.1.
 
 ## Definition of done for v0.1
 
@@ -450,10 +453,9 @@ foundation-tier for the application-BIF codec.
 
 ## Open questions
 
-1. **`Custom(Atom)` escape hatch.** See *Deferred*. Worth
-   surfacing for v0.2? Trigger: a tool builder needs to fetch
-   a vendor key via `get_key` rather than walking
-   `AppKeys::other`.
+1. **`Custom(Atom)` escape hatch.** See *Deferred*. Speculative
+   ergonomics; the `get_all_key` + `other` path already covers
+   vendor keys. Not needed for v0.1 completeness.
 
 ## Notes on design choices
 
