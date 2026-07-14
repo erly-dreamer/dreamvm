@@ -1,20 +1,88 @@
-//! Tokio TCP listener driving the `erly-epmd-host-core` EPMD daemon.
+//! Serve the Erlang Port Mapper Daemon (EPMD) protocol from a tokio TCP
+//! listener.
 //!
-//! Binds the EPMD port (4369 by default), accepts connections, and drives
-//! the sans-io [`EpmdDaemon`] state machine: each connection reads
-//! length-prefixed request frames, the daemon turns them into responses
-//! plus a [`ConnDirective`], and the listener honours the directive --
-//! including EPMD's defining behaviour, **unregistering a node when its
-//! connection closes** (`epmd_srv.c:615-635` -> `node_unreg_sock`).
+//! Bind the EPMD port, accept connections, and drive the sans-io daemon
+//! from [`erly_epmd_host_core`]: each connection reads length-prefixed
+//! request frames, the daemon turns them into reply bytes plus a
+//! connection directive, and this crate honours the directive. That
+//! includes EPMD's defining behaviour: **a node stays registered only for
+//! as long as its registration connection stays open, and closing that
+//! connection unregisters the node.**
 //!
-//! The daemon state is shared across connection tasks behind a
-//! `tokio::sync::Mutex`. A per-connection close channel lets a `STOP_REQ`
-//! force-close another node's connection (`ConnDirective::CloseAlso`), and
-//! a shutdown notifier lets an honoured `KILL_REQ` stop the whole server
-//! (`ConnDirective::StopDaemon`).
+//! ## Quick start
 //!
-//! Reference: `erts/epmd/src/epmd_srv.c`. See
-//! `docs/crates/erly-epmd-host-tokio.md` for scope and lifecycle.
+//! ```no_run
+//! use erly_epmd_host_tokio::EpmdHost;
+//! use std::net::{Ipv4Addr, SocketAddr};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! // Bind the stock loopback EPMD port.
+//! let host = EpmdHost::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 4369))).await?;
+//! let _addr = host.local_addr()?;
+//!
+//! // Drive the accept loop on a task. `serve` returns when an honoured
+//! // KILL_REQ stops the daemon, or when the returned future is dropped.
+//! tokio::spawn(async move {
+//!     let _ = host.serve().await;
+//! });
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! EPMD is the Erlang Port Mapper Daemon: a small name service every BEAM
+//! node registers with on startup, telling it the node name, distribution
+//! listen port, and protocol version. When one node wants to talk to
+//! another, it asks EPMD for the target's port, the same role DNS plays
+//! for hostnames but for Erlang node names. OTP ships an `epmd` binary
+//! that does this job; this crate is its Rust-side equivalent, so a tool
+//! that embeds a BEAM node can run an EPMD in-process instead of relying
+//! on a system-installed daemon.
+//!
+//! The protocol's defining rule is connection liveness: a registration is
+//! tied to the TCP connection it arrived on, and the node is
+//! unregistered automatically when that connection closes. [`EpmdHost`]
+//! honours that rule by tracking each connection and evicting its node(s)
+//! on close.
+//!
+//! The daemon logic (request decoding, the registration table, reply
+//! encoding) lives in [`erly_epmd_host_core`] and is runtime-neutral.
+//! This crate is the tokio I/O driver that frames requests, shares the
+//! daemon across connection tasks behind a mutex, and enforces EPMD's
+//! local-peer rules: registration, stop, and kill requests are served
+//! only to loopback peers, while port-please and names are served to any
+//! peer.
+//!
+//! ## Main entry points
+//!
+//! - [`EpmdHost`] - a bound, ready-to-serve EPMD host. Construct with
+//!   [`EpmdHost::bind`], resolve the bound address with
+//!   [`EpmdHost::local_addr`], then run the accept loop with
+//!   [`EpmdHost::serve`].
+//! - [`WallClock`] - the wall-clock seed for a new node's creation
+//!   counter, matching OTP's use of the current time.
+//! - [`EpmdHostError`] - typed errors for bind and accept failures.
+//!
+//! ## Related crates
+//!
+//! - `erly-epmd-host-core` - the sans-io daemon this crate drives. Use it
+//!   directly if you own the transport.
+//! - `erly-epmd-tokio` - the async EPMD *client*: register a node, look
+//!   up a peer, list the table, ask the daemon to stop.
+//! - `erly-epmd` - the sans-io EPMD client codec.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Tokio. The listener and every connection run on tokio tasks; the
+//! daemon state is shared across them behind a `tokio::sync::Mutex`.
+//! Dropping the [`EpmdHost::serve`] future stops accepting and leaves the
+//! daemon state consistent.
+//!
+//! This crate is purely the I/O driver: it adds no protocol of its own.
+//! It inherits `erly-epmd-host-core`'s out-of-scope set, so it does not
+//! serve `DUMP_REQ`, does not support TLS, and does not implement OTP's
+//! brutal-kill relaxed mode.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -37,9 +105,9 @@ use erly_epmd_host_core::{
 
 pub use error::EpmdHostError;
 
-/// Wall-clock creation seed, matching OTP's `current_time(g)` seed for a
-/// brand-new node's creation counter (`epmd_srv.c:1475`). Unix time in
-/// seconds, truncated to `u32` (the field width).
+/// Wall-clock creation seed for a new node's creation counter, matching
+/// OTP's use of the current time. Unix seconds, truncated to `u32` (the
+/// creation field width).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WallClock;
 
@@ -75,8 +143,8 @@ pub struct EpmdHost {
 }
 
 impl EpmdHost {
-    /// Bind the EPMD host to `addr`. Use `([127, 0, 0, 1], EPMD_PORT)` for
-    /// the stock loopback EPMD; tests bind port 0 for an ephemeral port.
+    /// Bind the EPMD host to `addr`. Use `127.0.0.1:4369` for the stock
+    /// loopback EPMD; bind port 0 to let the OS choose an ephemeral port.
     pub async fn bind(addr: SocketAddr) -> Result<Self, EpmdHostError> {
         let listener = TcpListener::bind(addr)
             .await
@@ -107,8 +175,8 @@ impl EpmdHost {
     /// Run the accept loop until an honoured `KILL_REQ` stops the server.
     ///
     /// Each accepted connection is handled on its own task. The loop ends
-    /// when [`ConnDirective::StopDaemon`] fires; dropping the returned
-    /// future also stops accepting.
+    /// when the daemon signals a stop (an honoured kill request); dropping
+    /// the returned future also stops accepting.
     pub async fn serve(mut self) -> Result<(), EpmdHostError> {
         loop {
             tokio::select! {
