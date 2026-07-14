@@ -1369,7 +1369,6 @@ mod tests {
 
     #[test]
     fn otp_gen_server_lowers_to_ir() {
-        // G1 core: gen_server.beam must lower to DREAM IR without error.
         let mut vm = Vm::new();
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes("gen_server")
             .expect("gen_server fixture must be registered");
@@ -1379,7 +1378,6 @@ mod tests {
 
     #[test]
     fn otp_gen_lowers_to_ir() {
-        // G1 core: gen.beam must lower to DREAM IR without error.
         let mut vm = Vm::new();
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes("gen")
             .expect("gen fixture must be registered");
@@ -1389,7 +1387,6 @@ mod tests {
 
     #[test]
     fn otp_proc_lib_lowers_to_ir() {
-        // G1 core: proc_lib.beam must lower to DREAM IR without error.
         let mut vm = Vm::new();
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes("proc_lib")
             .expect("proc_lib fixture must be registered");
@@ -1399,7 +1396,6 @@ mod tests {
 
     #[test]
     fn otp_supervisor_lowers_to_ir() {
-        // G1 core: supervisor.beam must lower to DREAM IR without error.
         let mut vm = Vm::new();
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes("supervisor")
             .expect("supervisor fixture must be registered");
@@ -1409,7 +1405,6 @@ mod tests {
 
     #[test]
     fn otp_gen_statem_lowers_to_ir() {
-        // G1 core: gen_statem.beam must lower to DREAM IR without error.
         let mut vm = Vm::new();
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes("gen_statem")
             .expect("gen_statem fixture must be registered");
@@ -1419,7 +1414,6 @@ mod tests {
 
     #[test]
     fn otp_application_lowers_to_ir() {
-        // G1 core: application.beam must lower to DREAM IR without error.
         let mut vm = Vm::new();
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes("application")
             .expect("application fixture must be registered");
@@ -1502,7 +1496,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // A5: BIF dispatch shim sweep -- merged table MFA resolution
+    // Merged BIF table resolution
     //
     // build_bif_table() merges erlang:*, lists:*, maps:*, crypto:*,
     // persistent_term:*, asn1rt_nif:*, and gen_tcp:*/inet:* into a single
@@ -1526,7 +1520,6 @@ mod tests {
 
     #[test]
     fn merged_table_resolves_lists_reverse() {
-        // dreamvm-bif-lists wired via A5.
         let table = build_bif_table();
         assert!(
             table.lookup("lists", "reverse", 1).is_some(),
@@ -1536,7 +1529,6 @@ mod tests {
 
     #[test]
     fn merged_table_resolves_maps_new() {
-        // dreamvm-bif-maps wired via A5.
         let table = build_bif_table();
         assert!(
             table.lookup("maps", "new", 0).is_some(),
@@ -1546,7 +1538,6 @@ mod tests {
 
     #[test]
     fn merged_table_resolves_crypto_hash() {
-        // dreamvm-bif-crypto wired via A5.
         let table = build_bif_table();
         assert!(
             table.lookup("crypto", "hash", 2).is_some(),
@@ -1556,7 +1547,6 @@ mod tests {
 
     #[test]
     fn merged_table_resolves_persistent_term_get() {
-        // dreamvm-persistent-term wired via A5.
         let table = build_bif_table();
         assert!(
             table.lookup("persistent_term", "get", 1).is_some(),
@@ -1566,7 +1556,6 @@ mod tests {
 
     #[test]
     fn merged_table_resolves_asn1rt_nif_encode_per_complete() {
-        // dreamvm-bif-asn1 wired via A5.
         let table = build_bif_table();
         assert!(
             table
@@ -1578,7 +1567,6 @@ mod tests {
 
     #[test]
     fn merged_table_resolves_gen_tcp_listen() {
-        // dreamvm-bif-inet wired via A5 (includes gen_tcp:*).
         let table = build_bif_table();
         assert!(
             table.lookup("gen_tcp", "listen", 2).is_some(),
@@ -1598,7 +1586,6 @@ mod tests {
 
     #[test]
     fn merged_table_resolves_ssl_listen() {
-        // dreamvm-bif-ssl wired via A5 fix-pass.
         let table = build_bif_table();
         assert!(
             table.lookup("ssl", "listen", 2).is_some(),
@@ -1608,10 +1595,9 @@ mod tests {
 
     #[test]
     fn merged_table_resolves_prim_file_read_file() {
-        // dreamvm-bif-file wired at v0.5 Phase 1 (task #70). The boot-path
-        // application:load/1 needs prim_file:read_file/1 reachable through
-        // the canonical BIF builder, or `application_controller:prim_consult`
-        // dies on undef before reading the first .app.
+        // `application:load/1` needs these functions in the canonical table;
+        // otherwise `application_controller:prim_consult` fails before it can
+        // read the first `.app` file.
         let table = build_bif_table();
         assert!(
             table.lookup("prim_file", "read_file", 1).is_some(),
@@ -1624,9 +1610,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Phase 1 DoD: prim_file:* + erl_prim_loader:read_file/1 reachable from
-    // interpreted Erlang, returning OTP-shape reply terms against real
-    // on-disk fixtures.
+    // File loading from interpreted Erlang
     //
     // The driver fixture `file_bif_test` calls each BIF directly and returns
     // the reply term verbatim, so the Rust side asserts on the actual
@@ -1645,7 +1629,7 @@ mod tests {
         std::fs::write(
             &path,
             b"{application, demo, [\
-                {description, \"phase 1 file_bif_test fixture\"}, \
+                {description, \"file_bif_test fixture\"}, \
                 {vsn, \"0.1.0\"}, \
                 {modules, []}, \
                 {applications, [kernel, stdlib]} \
@@ -1668,9 +1652,9 @@ mod tests {
     }
 
     #[test]
-    fn phase1_prim_file_read_file_returns_ok_binary_for_real_dot_app() {
-        // The Phase 1 boot-path read: `prim_file:read_file/1` against a real
-        // `.app` file on disk. Drives the equivalent of
+    fn prim_file_read_file_returns_ok_binary_for_real_dot_app() {
+        // Read a real `.app` file from interpreted Erlang. This drives the
+        // equivalent of
         // `prim_consult/1`'s first step from interpreted Erlang and verifies
         // the reply term is `{ok, <binary containing 'application'>}`.
         let dir = tempfile::TempDir::new().expect("tempdir");
@@ -1705,9 +1689,9 @@ mod tests {
     }
 
     #[test]
-    fn phase1_erl_prim_loader_read_file_collapses_failure_to_bare_error() {
-        // Phase 1 DoD half 2: erl_prim_loader:read_file/1 is the actual
-        // entry point application_controller:prim_consult calls. Its
+    fn erl_prim_loader_read_file_collapses_failure_to_bare_error() {
+        // `erl_prim_loader:read_file/1` is the entry point
+        // `application_controller:prim_consult` calls. Its
         // gen_server contract is `{ok, Bin} | error` (no posix-tuple
         // shape); verify the bare-atom collapse holds end-to-end from
         // interpreted bytecode.
@@ -1730,7 +1714,7 @@ mod tests {
     }
 
     #[test]
-    fn phase1_erl_prim_loader_read_file_ok_path_returns_ok_binary() {
+    fn erl_prim_loader_read_file_ok_path_returns_ok_binary() {
         // Counterpart to the bare-`error` test: the happy path must reach
         // `{ok, Bin}` so the tuple-matching arm in
         // application_controller:prim_consult/1 fires (which is what
@@ -1755,7 +1739,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // A5 fix-pass: EtsBifTable wired at Vm level
+    // ETS dispatch through the VM
     //
     // Run ets_basic_test:run/0 via Vm::run_scheduled.  The fixture calls
     // ets:new/2, ets:insert/2, ets:lookup/2, ets:delete/1 from interpreted
@@ -1767,9 +1751,6 @@ mod tests {
 
     #[test]
     fn ets_basic_roundtrip_via_run_scheduled() {
-        // A5 fix-pass (Fix 1): EtsBifTable must be wired at the Vm level so
-        // interpreted bytecode can call ets:new, ets:insert, ets:lookup.
-        //
         // ets_basic_test:run/0 does:
         //   Tid = ets:new(test_table, [set])
         //   ets:insert(Tid, {key, 42})
@@ -1793,7 +1774,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // N5 (ADR 0013 section 3): magic-reference conformance
+    // Magic-reference conformance (ADR 0013, section 3)
     //
     // ets:new/2 (unnamed) must return a reference tid (is_reference(T) =:= true).
     // ets:match_spec_compile/1 must return a reference (is_reference(MS) =:= true)
@@ -1809,10 +1790,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn ets_magic_ref_n5_conformance() {
-        // N5 (ADR 0013 section 3): unnamed tid is a reference; compiled
-        // match-spec is a reference; both are operationally usable.
-        //
+    fn ets_magic_references_match_otp() {
         // The fixture `ets_magic_ref_test:run/0` asserts:
         //   true  = is_reference(Tid)          -- unnamed tid is a ref
         //   false = is_integer(Tid)             -- not an integer
@@ -1841,9 +1819,9 @@ mod tests {
     }
 
     #[test]
-    fn compiled_magic_ref_n5_conformance() {
-        // N5 (ADR 0013 section 3): the compiled objects from re:compile/1 and
-        // binary:compile_pattern/1 carry MAGIC references -- `is_reference/1`
+    fn compiled_magic_references_match_otp() {
+        // The compiled objects from re:compile/1 and
+        // binary:compile_pattern/1 carry magic references -- `is_reference/1`
         // true for the inner ref -- and still drive their consumer BIFs.
         //
         // The fixture `compiled_magic_ref_test:run/0` asserts (all probed
@@ -1859,8 +1837,6 @@ mod tests {
         //     true = is_reference(MS); ets:match_spec_run byte-matches OTP.
         // Returns `pass` on all assertions green; badmatch-crashes otherwise.
         //
-        // Before N5 these returned Resource terms (re/binary), so the inner
-        // is_reference assertions and the OTP tuple shape both diverged.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
             "compiled_magic_ref_test",
@@ -1880,7 +1856,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G1b: OTP behaviour end-to-end (gen_server start_link/call/cast/stop)
+    // OTP gen_server behavior end to end
     //
     // These tests run the full gen_server lifecycle via `Vm::run_scheduled`.
     // `g1b_driver:run/0` is a committed `.beam` fixture that calls:
@@ -1904,8 +1880,8 @@ mod tests {
 
     /// Load the full module set needed for gen_server end-to-end.
     ///
-    /// Returns a Vm with g1b_driver, g1_counter, gen_server, gen, and proc_lib
-    /// all loaded and cross-module-dispatch-registered.
+    /// Returns a VM with the counter fixtures and their OTP behavior stack
+    /// loaded for cross-module dispatch.
     fn build_gen_server_vm() -> Vm {
         let mut vm = Vm::new();
 
@@ -1928,7 +1904,7 @@ mod tests {
             .expect("otp/logger.beam must load");
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("logger_config").unwrap())
             .expect("otp/logger_config.beam must load");
-        // The logger dispatch chain (option-a): logger.beam -> logger_backend.beam
+        // The logger dispatch chain is logger.beam -> logger_backend.beam
         // -> logger_filters.beam (for filter funs). These are autoloaded from the
         // code path in production; pre-load them here since the test VM has no code
         // path configured. error_logger.beam provides the legacy SASL report path.
@@ -1959,8 +1935,6 @@ mod tests {
 
     #[test]
     fn g1b_driver_loads_and_lowers_to_ir() {
-        // Structural sanity: g1b_driver.beam must parse + lower to IR cleanly.
-        // If this fails the whole G1b suite is moot.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1b_driver"))
             .expect("g1b_driver.beam must load and lower to IR");
@@ -1968,8 +1942,8 @@ mod tests {
 
     /// Load the module set needed for the supervisor end-to-end test.
     ///
-    /// Extends the gen_server VM with `supervisor` and the G1d driver
-    /// + supervisor callback fixtures.
+    /// Extends the gen_server VM with `supervisor`, the driver, and its
+    /// callback fixtures.
     fn build_supervisor_vm() -> Vm {
         let mut vm = build_gen_server_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1d_sup_driver"))
@@ -1981,12 +1955,11 @@ mod tests {
         vm
     }
 
-    /// Load the module set for the ADR 0015 C12 convergence proof.
+    /// Load the modules for a supervised gen_server restart round trip.
     ///
-    /// Extends [`build_supervisor_vm`] with the C12 driver, which reuses the
-    /// already-loaded `g1_supervisor_drv` (one_for_one supervisor) +
-    /// `g1_counter` (child gen_server) callbacks. No new callback modules: the
-    /// C12 driver only adds the call-across-restart lifecycle.
+    /// The driver reuses the loaded `g1_supervisor_drv` one-for-one supervisor
+    /// and `g1_counter` child callbacks. It adds calls before and after the
+    /// restart without introducing another callback implementation.
     fn build_c12_supervisor_vm() -> Vm {
         let mut vm = build_supervisor_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
@@ -2053,11 +2026,8 @@ mod tests {
 
     #[test]
     fn g1d_gen_statem_loads_and_lowers_to_ir() {
-        // Priority 2 (gen_statem) structural sanity: callback module loads
-        // and lowers to IR alongside otp/gen_statem. Full state-transition
-        // end-to-end depends on the same proc_lib spawn + cross-module
-        // fun-from-BIF substrate as the supervisor smoke; that work is
-        // routed to G1e (see commit message).
+        // The callback module and OTP's gen_statem module must both lower to
+        // the IR used by the runtime.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g1d_statem"))
             .expect("g1d_statem.beam must load and lower to IR");
@@ -2067,9 +2037,8 @@ mod tests {
 
     #[test]
     fn g1d_application_loads_and_lowers_to_ir() {
-        // Priority 3 (application) structural sanity: the OTP application
-        // module loads and lowers to IR. The application boot path runs via
-        // the real OTP application_controller.beam in the interpreter (ADR 0012).
+        // DREAM runs OTP's application controller in the interpreter rather
+        // than replacing it with a second native controller (ADR 0012).
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("application").unwrap())
             .expect("otp/application.beam must load and lower to IR");
@@ -2077,7 +2046,6 @@ mod tests {
 
     #[test]
     fn g1d_supervisor_restart_end_to_end() {
-        // G1d DoD candidate:
         //   1. supervisor:start_link/2 -> {ok, SupPid}
         //   2. supervisor:which_children/1 -> [{counter, Pid1, worker, _}]
         //   3. exit(Pid1, kill)
@@ -2104,24 +2072,13 @@ mod tests {
 
     #[test]
     fn c12_supervisor_gen_server_convergence_end_to_end() {
-        // ADR 0015 C12 -- the convergence payoff, as a real-`.beam` differential
-        // proof against OTP 29.0.1.
+        // `supervisor` and `gen_server` run as ordinary OTP bytecode. Native
+        // node services do not replace either behavior. Exercise the complete
+        // start, call, kill, restart, and call sequence against real modules.
         //
-        // C12's scope determination (docs/design/node-substrate-over-process-table.md):
-        // `supervisor` and `gen_server` are pure-Erlang OTP *behaviours* that run
-        // as loaded `.beam` on DREAM's interpreter (via spawn_link / monitor /
-        // link / trap_exit BIFs), NOT erly `NodeSubstrate` service hosts. The
-        // `NodeSubstrate` seam serves the Rust-native SERVICE hosts (file / code /
-        // io / global / net_kernel / erpc); the convergence payoff is that DREAM
-        // runs the OTP behaviours faithfully. This test is the proof of that
-        // faithfulness for the deepest case: a supervisor supervising a child
-        // gen_server through a full start / call / kill / restart / call cycle.
-        //
-        // Distinct from g1d_supervisor_restart_end_to_end (restart via pid
-        // inequality only): this driver `gen_server:call`s the supervised child
-        // BOTH before the kill (increment x2 -> get_count 2) AND after the restart
-        // (get_count 0 = fresh init state -> increment -> get_count 1), proving the
-        // restarted child is a working gen_server, not just a new pid.
+        // Unlike the pid-replacement test, this driver calls the child before
+        // the kill and after the restart. The fresh child must answer with
+        // freshly initialized state, not merely have a different pid.
         //
         // Differential anchor (ADR 0008): the identical scenario run on real OTP
         // 29.0.1 `erl` returns `pass` (after emitting the expected
@@ -2135,12 +2092,12 @@ mod tests {
             let name = idx.atom().as_str();
             assert_eq!(
                 name, "pass",
-                "C12: supervisor + child gen_server call-across-restart must return \
+                "supervisor + child gen_server call-across-restart must return \
                  `pass` (matching OTP 29.0.1), got atom `{name}`"
             );
         } else {
             panic!(
-                "C12: c12_sup_gen_server_driver:run/0 must return the atom `pass`, \
+                "c12_sup_gen_server_driver:run/0 must return the atom `pass`, \
                  got: {result:?}"
             );
         }
@@ -2148,7 +2105,6 @@ mod tests {
 
     #[test]
     fn g1b_gen_server_full_lifecycle() {
-        // C1 end-to-end (G1b DoD):
         //   start_link -> {ok, Pid}
         //   get_count  -> 0
         //   increment  -> ok
@@ -2156,8 +2112,6 @@ mod tests {
         //   stop       -> ok (gen_server exits normally)
         //   driver returns `pass`
         //
-        // This test is the primary DoD gate for G1b. If it passes, the full
-        // gen_server start_link/call/cast/stop cycle works end-to-end on DREAM.
         let vm = build_gen_server_vm();
         let result = vm
             .run_scheduled("g1b_driver", "run", &[])
@@ -2179,7 +2133,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G3: hot reload polish -- code_change/3 callback wiring.
+    // gen_server code_change/3 callback wiring
     //
     // These tests verify the code_change/3 acceptance path:
     //   g3_code_change_test:run/0 exercises:
@@ -2211,8 +2165,6 @@ mod tests {
 
     #[test]
     fn g3_code_change_fixture_lowers_to_ir() {
-        // Structural sanity: g3_code_change_test.beam must parse + lower
-        // to DREAM IR without error. If this fails, the whole G3 suite is moot.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_code_change_test"))
             .expect("g3_code_change_test.beam must parse and lower to IR");
@@ -2220,9 +2172,7 @@ mod tests {
 
     #[test]
     fn g3_code_change_full_lifecycle() {
-        // G3 Item 2 DoD: code_change/3 callback chain works end-to-end.
-        //
-        // Loads the full OTP behaviour stack (same as G1b) plus
+        // Loads the full OTP behavior stack plus
         // g3_code_change_test, then calls g3_code_change_test:run/0 via
         // run_scheduled. The driver exercises:
         //   1. gen_server:start_link -> {ok, Pid} (state = 1)
@@ -2235,9 +2185,6 @@ mod tests {
         //   7. gen_server:stop -> ok
         //   returns: pass
         //
-        // If this test fails with a specific error, the error message will
-        // indicate which part of the chain is not yet implemented.
-        // Prerequisites: G1b passes (gen_server lifecycle ok).
         let mut vm = build_gen_server_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_code_change_test"))
             .expect("g3_code_change_test.beam must load");
@@ -2261,7 +2208,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // C.3: code_change/3 failure paths.
+    // code_change/3 failure paths
     //
     // OTP defines three distinct error paths through the code_change/3 chain.
     // In all three cases sys:change_code/4 returns {error, ...} and the
@@ -2313,8 +2260,7 @@ mod tests {
 
     #[test]
     fn c3_code_change_error_return() {
-        // C.3 path 1: code_change/3 returns {error, Reason}.
-        //
+        // code_change/3 returns {error, Reason}.
         // g3_cc_error_test:run/0 exercises:
         //   1. gen_server:start_link -> {ok, Pid}  (state = 10)
         //   2. gen_server:call(get) -> 10
@@ -2351,8 +2297,7 @@ mod tests {
 
     #[test]
     fn c3_code_change_exception() {
-        // C.3 path 2: code_change/3 raises error:badarg.
-        //
+        // code_change/3 raises error:badarg.
         // g3_cc_exception_test:run/0 exercises:
         //   1. gen_server:start_link -> {ok, Pid}  (state = 10)
         //   2. gen_server:call(get) -> 10
@@ -2360,7 +2305,6 @@ mod tests {
         //   4. sys:change_code(Pid, g3_cc_exception_test, undefined, crash)
         //      -> code_change/3 calls erlang:error(badarg)
         //      -> `catch` converts to {'EXIT', {badarg, Stack}}  (OTP shape)
-        //      -> DREAM currently returns {'EXIT', badarg} (missing inner tuple)
         //      -> sys:change_code returns {error, {'EXIT', {badarg, _Stack}}}
         //      -> fixture matches {error, {'EXIT', {badarg, _}}}
         //   5. sys:resume(Pid) -> ok
@@ -2391,15 +2335,13 @@ mod tests {
 
     #[test]
     fn c3_code_change_undef() {
-        // C.3 path 3: code_change/3 not exported (undef).
-        //
+        // code_change/3 is not exported (undef).
         // g3_cc_undef_test:run/0 exercises:
         //   1. gen_server:start_link -> {ok, Pid}  (state = 10)
         //   2. gen_server:call(get) -> 10
         //   3. sys:suspend(Pid) -> ok
         //   4. sys:change_code(Pid, g3_cc_undef_test, undefined, any_extra)
         //      -> code_change/3 not exported; `catch` returns {'EXIT', {undef, _}}
-        //      -> DREAM currently returns {'EXIT', undef} (missing inner tuple)
         //      -> sys:change_code returns {error, {'EXIT', {undef, _Stack}}}
         //      -> fixture matches {error, {'EXIT', {undef, _}}}
         //   5. sys:resume(Pid) -> ok
@@ -2411,7 +2353,7 @@ mod tests {
         // When not implemented, `catch Mod:code_change(...)` yields
         // {'EXIT', {undef, [{Mod, code_change, [OldVsn, State, Extra], []}|...]}}
         // which propagates as {error, {'EXIT', {undef, _}}} to the caller.
-        // The gen_server is NOT killed -- the error is returned, not raised.
+        // The gen_server stays alive because the error is returned, not raised.
         let mut vm = build_gen_server_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_cc_undef_test"))
             .expect("g3_cc_undef_test.beam must load");
@@ -2435,7 +2377,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G3b: gen_statem code_change/4 callback wiring.
+    // gen_statem code_change/4 callback wiring
     //
     // gen_statem uses arity 4 (not 3 like gen_server/gen_event):
     //   Module:code_change(OldVsn, OldState, OldData, Extra) -> {ok, NewState, NewData}
@@ -2456,7 +2398,7 @@ mod tests {
     /// Load the module set needed for gen_statem end-to-end tests.
     ///
     /// Extends the gen_server VM (gen, proc_lib, sys, logger, lists, maps)
-    /// with gen_statem.beam and the G3b fixture.
+    /// with gen_statem.beam and the code-change fixture.
     fn build_gen_statem_vm() -> Vm {
         let mut vm = build_gen_server_vm();
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("gen_statem").unwrap())
@@ -2468,8 +2410,6 @@ mod tests {
 
     #[test]
     fn g3b_statem_code_change_fixture_lowers_to_ir() {
-        // Structural sanity: g3_statem_cc_test.beam must parse + lower to IR.
-        // If this fails, the gen_statem code_change tests are moot.
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g3_statem_cc_test"))
             .expect("g3_statem_cc_test.beam must parse and lower to IR");
@@ -2477,8 +2417,6 @@ mod tests {
 
     #[test]
     fn g3b_statem_code_change_full_lifecycle() {
-        // G3b DoD: gen_statem code_change/4 callback chain works end-to-end.
-        //
         // g3_statem_cc_test:run/0 drives:
         //   1. gen_statem:start_link/3    -> {ok, Pid}  (state=off, data=0)
         //   2. sys:suspend(Pid)           -> ok
@@ -2513,7 +2451,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G6: gen_statem callback-mode + feature probes.
+    // gen_statem callback modes and actions
     //
     // Five probes cover the two callback modes and four advanced features:
     //
@@ -2538,11 +2476,11 @@ mod tests {
     //   timeout action shapes       -- gen_statem.erl:1180, 1188, 1196
     // -----------------------------------------------------------------------
 
-    /// Build the shared VM for G6 gen_statem probes.
+    /// Build the shared VM for gen_statem probes.
     ///
-    /// The G6 probes depend on the full OTP gen_statem behaviour stack (gen,
+    /// The probes depend on the full OTP gen_statem behavior stack (gen,
     /// proc_lib, sys, logger, lists, maps, gen_statem) but do not need any
-    /// G3b-specific fixture; each probe loads its own beam independently.
+    /// code-change fixture; each probe loads its own module independently.
     fn build_g6_statem_vm(probe_name: &str) -> Vm {
         let mut vm = build_gen_server_vm();
         vm.load_bytes(dreamvm_test_fixtures::otp_fixture_bytes("gen_statem").unwrap())
@@ -2578,8 +2516,6 @@ mod tests {
 
     #[test]
     fn g6_statem_hef_handle_event_function_mode() {
-        // G6: handle_event_function callback mode.
-        //
         // Verifies the handle_event_function mode where a single handle_event/4
         // dispatcher receives all events with state as the third argument.
         //
@@ -2611,8 +2547,6 @@ mod tests {
 
     #[test]
     fn g6_statem_state_enter_callbacks_fire_on_entry() {
-        // G6: state_enter callbacks.
-        //
         // Verifies that state enter calls fire when entering each state,
         // including the initial state from init.
         //
@@ -2639,8 +2573,6 @@ mod tests {
 
     #[test]
     fn g6_statem_postpone_retried_on_state_transition() {
-        // G6: postpone action.
-        //
         // Verifies that a postponed event is retried when the next state is
         // entered. The probe sends `process` in `collecting` (postponed), then
         // `done` (transitions to `ready`); gen_statem retries `process` in
@@ -2669,8 +2601,6 @@ mod tests {
 
     #[test]
     fn g6_statem_next_event_internal_event_injected() {
-        // G6: next_event action (synthetic internal events).
-        //
         // Verifies that a {next_event, internal, Content} action injects a
         // synthetic internal event processed before any queued external event.
         //
@@ -2700,8 +2630,6 @@ mod tests {
 
     #[test]
     fn g6_statem_timeouts_all_three_fire() {
-        // G6: event_timeout, state_timeout, generic_timeout.
-        //
         // Verifies that all three timeout action types fire correctly with
         // Time=0 (enqueued immediately, deterministic, no real timer wait).
         //
@@ -2720,11 +2648,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G6 advanced gen_statem semantics: differential sweep vs OTP 29.0.1.
+    // Advanced gen_statem semantics, checked against OTP 29.0.1
     //
     // gen_statem runs as real OTP stdlib bytecode on DREAM, so any divergence
     // in these probes routes into the underlying DREAM BIFs (timer start /
-    // cancel, message ordering, selective receive) -- NOT gen_statem.beam.
+    // cancel, message ordering, selective receive), not gen_statem.beam.
     // Each probe self-asserts the exact OTP-29 callback / timeout trace inside
     // its run/0 and returns `pass` only when the order matches; the trace is
     // pinned in each fixture's source header from an escript oracle.
@@ -2804,7 +2732,7 @@ mod tests {
     #[test]
     fn g6_statem_adv_enter_loop_anon_and_named() {
         // gen_statem:enter_loop/4,5 turns a proc_lib process into a live state
-        // machine with NO init/1 call -- anonymous (enter_loop/4) and
+        // machine without calling init/1 -- anonymous (enter_loop/4) and
         // {local, Name}-registered (enter_loop/5). Both answer
         // gen_statem:call(_, where) -> st_a. OTP-29: both legs return st_a.
         let vm = build_g6_statem_vm("g6_statem_adv_enter_loop");
@@ -2854,8 +2782,7 @@ mod tests {
         // zero-deadline timeouts in SET order t1, t2, t3 -- a same-slot ordering
         // a naive timer wheel could shuffle. Then `hib` arms a real-deadline
         // {timeout, late} (30ms) and returns `hibernate`; the process hibernates
-        // and the late timeout must still wake it and fire (the just-landed
-        // monitor/hibernate interaction on DREAM's timer path).
+        // and the late timeout must still wake it and fire.
         //
         // OTP-29: [armed, {internal,ne}, {tmo,t1,t1c}, {tmo,t2,t2c},
         //          {tmo,t3,t3c}, hibernating, {tmo,late,latec}].
@@ -2870,20 +2797,17 @@ mod tests {
         // `erlang:hibernate/0` (the OTP-28+ `i_hibernate` instruction, which
         // calls the very same `erts_hibernate`):
         //
-        //   1. THE SHRINK -- the full-sweep through
-        //      `erts_garbage_collect_hibernate` (`erl_gc.c:973`). DREAM's
-        //      `hibernate/0` did not do it AT ALL, so an idle process reclaimed
-        //      nothing. This is not a nicety: OTP 29's `gen_server:loop_hibernate`
-        //      (`gen_server.erl:2337`) calls `erlang:hibernate/0`, so EVERY idle
-        //      `{noreply, State, hibernate}` server -- every Phoenix channel,
-        //      every idle LiveView -- held its whole working set forever.
+        //   1. Shrink the heap through the equivalent of
+        //      `erts_garbage_collect_hibernate` (`erl_gc.c:973`). OTP 29's
+        //      `gen_server:loop_hibernate` (`gen_server.erl:2337`) uses
+        //      `erlang:hibernate/0`, so this affects every idle gen_server that
+        //      asks to hibernate.
         //
-        //   2. THE NON-EMPTY-MAILBOX GUARD -- OTP shrinks only
+        //   2. Keep a process runnable when its mailbox is non-empty. OTP
+        //      shrinks only
         //      `if (!erts_proc_sig_fetch(c_p))` and otherwise stays runnable.
-        //      DREAM parked unconditionally, and a park with a message ALREADY
-        //      in the mailbox is a permanent wedge (the send that would have
-        //      woken it has already happened). Both arities hung; both now
-        //      resume.
+        //      Parking after a message has already arrived would leave no later
+        //      send to wake the process. Exercise both hibernate arities.
         //
         // The fixture self-asserts against OTP 29.0.1 (verified green there) and
         // is deliberately OTP-module-free, so it runs on a bare VM.
@@ -2895,8 +2819,8 @@ mod tests {
             .expect("hibernate_reclaim:probe/0 must complete without error");
         assert!(
             matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-            "hibernate_reclaim:probe/0 must return `ok` (it returns `ok` only if the \
-             shrink AND the non-empty-mailbox guard hold for hibernate/0 AND /3); got {result:?}"
+            "hibernate_reclaim:probe/0 must return `ok` when heap shrinking and the \
+             non-empty-mailbox guard hold for hibernate/0 and hibernate/3; got {result:?}"
         );
     }
 
@@ -2906,7 +2830,7 @@ mod tests {
         //
         // A gen_statem:call(_, ping, 20) is issued while the server is parked in
         // a 100ms busy sleep; the 20ms caller timeout expires first, so the
-        // caller gets exit:{timeout,_} and the server's LATE reply is dropped
+        // caller gets exit:{timeout,_} and the server's late reply is dropped
         // via the deactivated alias-ref -- the caller mailbox must stay clean
         // (the monitor / alias / selective-receive path). Then send_request /
         // receive_response / check_response drive the async req-resp surface;
@@ -2922,12 +2846,12 @@ mod tests {
 
     #[test]
     fn statem_state_timeout_postpone_survives_and_reorders_across_repeat_state() {
-        // A state_timeout that fires WHILE events sit postponed, then those
+        // A state_timeout fires while events sit postponed, then those
         // events re-deliver across a repeat_state re-entry.
         //
         // On entering `waiting` a {state_timeout, 30, deadline} is armed; two
-        // `{ev,_}` casts are postponed (keep_state, NOT a state change), so the
-        // deadline SURVIVES the postpones and fires. The timeout drives
+        // `{ev,_}` casts are postponed (`keep_state`, not a state change), so the
+        // deadline remains armed and fires. The timeout drives
         // waiting -> active; the postponed `a` re-delivers and returns
         // repeat_state (re-firing enter), then `b` re-delivers after the
         // re-entry -- pinning the postpone-queue-across-repeat_state ordering.
@@ -2940,11 +2864,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // A.4: receive-after timeout fires through the idle scheduler.
+    // receive-after timeout through an idle scheduler
     //
     // `wait_timeout_test:block/0` enters `receive _Any -> got_message after 10
-    // -> timed_out` with NO message ever sent. The process parks; the scheduler
-    // run queue empties; the A4 idle-park loop sleeps until the receive-after
+    // -> timed_out` with no message ever sent. The process parks; the scheduler
+    // run queue empties; the idle loop sleeps until the receive-after
     // timer's deadline, then `expire_timers` resumes the process at the `after`
     // clause. The result must be `timed_out` -- if the timer never fired, the
     // scheduler would return `Drained` (a scheduler-invariant error from
@@ -2955,7 +2879,7 @@ mod tests {
     // `timeout` opcode (`erl_time_sup.c` / `time.c` `bump_timer`).
     // -----------------------------------------------------------------------
     #[test]
-    fn a4_receive_after_timeout_fires_on_idle_scheduler() {
+    fn receive_after_timeout_fires_on_idle_scheduler() {
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("wait_timeout_test"))
             .expect("wait_timeout_test.beam must load");
@@ -2974,14 +2898,13 @@ mod tests {
         }
     }
 
-    // A.4: the message-present arm of `wait_timeout` still fires immediately.
+    // The message-present arm of `wait_timeout` still fires immediately.
     //
     // `wait_timeout_test:poll/0` sends `hello` to self before the receive, so
     // `wait_timeout` finds a message and matches it without arming a timer. The
-    // result must be `got_hello` -- proving the new timer-arming path does not
-    // regress the message-already-present case.
+    // result must be `got_hello` without arming a timer.
     #[test]
-    fn a4_receive_after_message_present_takes_match_arm() {
+    fn receive_after_message_present_takes_match_arm() {
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("wait_timeout_test"))
             .expect("wait_timeout_test.beam must load");
@@ -3001,7 +2924,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // C.4: supervisor max_restarts exceeded.
+    // Supervisor restart intensity
     //
     // OTP supervisor.erl:add_restart/1: with intensity=MaxR, period=MaxT,
     // when more than MaxR restarts occur within MaxT seconds the supervisor
@@ -3030,7 +2953,7 @@ mod tests {
     //   OTP docs: supervisor(3) -- "Restart intensity"
     // -----------------------------------------------------------------------
 
-    /// Helper: extend the supervisor VM with the C.4 fixtures.
+    /// Extend the supervisor VM with the restart-intensity fixtures.
     fn build_max_restart_vm() -> Vm {
         let mut vm = build_supervisor_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g4_max_restart_sup"))
@@ -3043,26 +2966,22 @@ mod tests {
     }
 
     #[test]
-    fn c4_supervisor_max_restarts_fixtures_lower_to_ir() {
-        // Structural sanity: g4_max_restart_sup.beam and
-        // g4_max_restart_driver.beam must parse and lower to DREAM IR.
-        // If this fails the whole C4 suite is moot.
+    fn supervisor_max_restarts_fixtures_lower_to_ir() {
         let _vm = build_max_restart_vm();
     }
 
     #[test]
-    fn c4_supervisor_max_restarts_exceeded() {
-        // C.4 DoD: supervisor terminates with reason `shutdown` when restart
+    fn supervisor_max_restarts_exceeded() {
+        // A supervisor terminates with reason `shutdown` when restart
         // intensity is exceeded.
-        //
         // g4_max_restart_driver:run/0 drives 3 child kills against a supervisor
         // with intensity=2,period=5.  After the 3rd kill, supervisor:add_restart/1
         // returns {terminate, _} and the supervisor exits with reason `shutdown`.
         // The driver receives {'DOWN', Ref, process, SupPid, shutdown} and
         // returns `pass`.
         //
-        // Un-ignored at A4: the driver's `receive ... after 5000` now arms a
-        // real receive-after timer and the scheduler's idle-park loop advances
+        // The driver's `receive ... after 5000` arms a real receive-after
+        // timer and the scheduler's idle loop advances
         // wall-clock time to fire it. In practice the supervisor delivers the
         // DOWN well before 5000ms (the kills/restarts run as fast as the
         // scheduler drives them), so the `after` branch is the safety net, not
@@ -3088,22 +3007,22 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G6: supervisor max-restart-intensity via a SELF-crashing child.
+    // Restart intensity when a child crashes itself
     //
-    // C4 (above) kills the child with an EXTERNAL `exit(Pid, kill)`: a `kill`
+    // The test above kills the child with an external `exit(Pid, kill)`. A `kill`
     // is untrappable and bypasses proc_lib's crash-report builder entirely, so
-    // C4 never exercises `proc_lib:my_info_1/3` ->
+    // That path never exercises `proc_lib:my_info_1/3` ->
     // `process_info(self(), [registered_name, dictionary, ...])` /
-    // `process_info(self(), messages)` while the dying child runs its OWN
+    // `process_info(self(), messages)` while the dying child runs its own
     // termination code.
     //
-    // G6 makes the child crash ITSELF (`error(deliberate)` inside its
+    // This fixture makes the child crash itself (`error(deliberate)` inside its
     // gen_server callback). Each crash drives the proc_lib crash report, which
     // self-introspects during the child's termination. If that self-info
     // returns `undefined` (the supervisor-correctness bug -- a dying process
-    // marked not-alive to ITSELF too early), the crash report crashes, the
-    // restart is NOT counted toward intensity, and the supervisor never
-    // reaches `reached_max_restart_intensity`: it stays ALIVE and the driver
+    // marked not-alive to itself too early), the crash report crashes, the
+    // restart is not counted toward intensity, and the supervisor never
+    // reaches `reached_max_restart_intensity`: it stays alive and the driver
     // times out instead of seeing the `shutdown` DOWN.
     //
     // OTP 29.0.1 oracle (verified live, escript): the driver returns `pass`
@@ -3114,7 +3033,7 @@ mod tests {
     //   lib/stdlib/src/supervisor.erl add_restart/1, restart/2
     // -----------------------------------------------------------------------
 
-    /// Helper: extend the supervisor VM with the G6 self-crashing fixtures.
+    /// Extend the supervisor VM with the self-crashing-child fixtures.
     fn build_crash_intensity_vm() -> Vm {
         let mut vm = build_supervisor_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
@@ -3132,15 +3051,14 @@ mod tests {
 
     #[test]
     fn g6_self_crash_intensity_fixtures_lower_to_ir() {
-        // Structural sanity: the G6 fixtures must parse + lower to DREAM IR.
         let _vm = build_crash_intensity_vm();
     }
 
     #[test]
     fn g6_self_crash_supervisor_reaches_max_intensity() {
-        // A supervisor whose child crashes ITSELF (proc_lib crash-report path)
+        // A supervisor whose child crashes itself (the proc_lib crash-report path)
         // must reach max restart intensity and terminate with `shutdown` --
-        // exactly as it does for an externally-killed child (C4). This fails
+        // exactly as it does for an externally killed child. This fails
         // when a dying process reports `process_info(self(), _)` as `undefined`
         // too early, crashing the crash report and dropping the restart count.
         let vm = build_crash_intensity_vm();
@@ -3164,14 +3082,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G5: supervisor strategy probes.
-    //
-    // G1d covers one_for_one (single-child restart); G4 covers one_for_one
-    // max-intensity. The remaining three OTP strategies have no end-to-end
-    // test: one_for_all, rest_for_one, simple_one_for_one.
-    //
-    // G5 adds one fixture pair per missing strategy, each proving the
-    // correct restart semantics via an empirical crash -> observe pattern.
+    // Supervisor restart strategies
     //
     // OTP citations:
     //   supervisor.erl:restart/4  lib/stdlib/src/supervisor.erl
@@ -3222,16 +3133,12 @@ mod tests {
 
     #[test]
     fn g5_one_for_all_fixtures_lower_to_ir() {
-        // Structural sanity: g5_one_for_all_sup.beam and
-        // g5_one_for_all_driver.beam must parse and lower to DREAM IR.
-        // If this fails the whole G5 one_for_all suite is moot.
         let _vm = build_one_for_all_vm();
     }
 
     #[test]
     fn g5_one_for_all_restart_strategy() {
-        // G5 DoD: one_for_all -- when one child crashes, all children restart.
-        //
+        // With `one_for_all`, all children restart when one child crashes.
         // g5_one_for_all_driver:run/0 drives:
         //   1. g5_one_for_all_sup:start_link/0 -> {ok, SupPid}
         //      (two children: counter_a, counter_b, both permanent)
@@ -3268,14 +3175,12 @@ mod tests {
 
     #[test]
     fn g5_rest_for_one_fixtures_lower_to_ir() {
-        // Structural sanity: g5_rest_for_one_sup.beam and
-        // g5_rest_for_one_driver.beam must parse and lower to DREAM IR.
         let _vm = build_rest_for_one_vm();
     }
 
     #[test]
     fn g5_rest_for_one_restart_strategy() {
-        // G5 DoD: rest_for_one -- when the middle child crashes, it and all
+        // With `rest_for_one`, when the middle child crashes, it and all
         // successors restart; predecessors keep their pids.
         //
         // g5_rest_for_one_driver:run/0 drives:
@@ -3312,15 +3217,12 @@ mod tests {
 
     #[test]
     fn g5_simple_one_for_one_fixtures_lower_to_ir() {
-        // Structural sanity: g5_simple_one_for_one_sup.beam and
-        // g5_simple_one_for_one_driver.beam must parse and lower to DREAM IR.
         let _vm = build_simple_one_for_one_vm();
     }
 
     #[test]
     fn g5_simple_one_for_one_restart_strategy() {
-        // G5 DoD: simple_one_for_one -- dynamic worker pool.
-        //
+        // `simple_one_for_one` provides a dynamic worker pool.
         // g5_simple_one_for_one_driver:run/0 drives:
         //   1. g5_simple_one_for_one_sup:start_link/0 -> {ok, SupPid}
         //      (template only; no pre-started children)
@@ -3355,7 +3257,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // G7: supervisor ADVANCED semantics, differential against OTP 29.0.1.
+    // Advanced supervisor semantics, checked against OTP 29.0.1
     //
     // These probes drive the parts of supervisor.erl that depend most
     // heavily on DREAM's exit-signal classification, monitor, and
@@ -3373,7 +3275,7 @@ mod tests {
     //   supervisor.erl get_childspec/2, check_childspecs/1
     // -----------------------------------------------------------------------
 
-    /// Supervisor VM extended with the shared g7 exit-on-command worker.
+    /// Extend the supervisor VM with the shared exit-on-command worker.
     fn build_g7_vm() -> Vm {
         let mut vm = build_supervisor_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("g7_exit_worker"))
@@ -3507,15 +3409,14 @@ mod tests {
         // ever connects), DREAM must ABORT the blocking BIF so the child sees the
         // signal, runs `terminate/2`, and exits. With `shutdown => infinity` the
         // supervisor's `terminate_children` has no kill fallback, so a VM that
-        // does not interrupt the trap-parked child hangs FOREVER and this test
+        // does not interrupt the trap-parked child never completes this test
         // wedges (or times out).
         //
         // OTP 29.0.1 oracle (erl -eval): sup_infinity_accept_driver:run/0 -> pass
         // (verified directly; an exit signal aborts a process blocked in a BIF).
         //
-        // Pre-fix: the scheduler's `TrapWaiting` wakeup arms skipped trap-parked
-        // processes for ALL signals (the K1 contract), so the exit never woke the
-        // child -> deadlock. Fix: interrupt the trap on an OBSERVABLE exit signal.
+        // A trap-parked process must be interrupted by an observable exit
+        // signal so that it can run its termination path.
         let mut vm = build_supervisor_vm();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
             "sup_infinity_accept_child",
@@ -3533,10 +3434,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // configure_code_path: lazy cross-module resolution via D1b auto-load.
+    // Lazy cross-module resolution through a configured code path
     //
     // Verifies that `Vm::run_scheduled` with a configured code path resolves
-    // cross-module calls lazily from disk, WITHOUT requiring all modules to be
+    // cross-module calls lazily from disk without requiring all modules to be
     // pre-loaded with `Vm::load`.
     //
     // The canonical failing case was:
@@ -3551,9 +3452,7 @@ mod tests {
 
     #[test]
     fn configure_code_path_enables_lazy_cross_module_resolution() {
-        // This is the failing-test-first version of the persistent-runner fix.
-        //
-        // Load ONLY ping_pong_bench.beam (the entry module). Do NOT pre-load
+        // Load only ping_pong_bench.beam (the entry module). Do not pre-load
         // g1_counter, gen_server, gen, proc_lib, or any OTP stack module.
         // The run must succeed via lazy loading from the code path.
         //
@@ -3604,7 +3503,7 @@ mod tests {
                  cross-module modules must be lazily resolved from the code path",
             );
 
-        // FinalCount must equal N=5: one increment per round-trip.
+        // The final count equals the number of round trips.
         assert_eq!(
             result,
             Term::from(5i64),
