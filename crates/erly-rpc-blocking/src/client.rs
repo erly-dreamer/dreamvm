@@ -15,9 +15,9 @@ use crate::drive::{DriveError, drive};
 /// Error returned by the opt-in `run_rpc_*_observing_send` methods.
 ///
 /// The wrapped error is the same per-crate error value that [`run_rpc`]
-/// would return. `request_sent` tells lifecycle wrappers whether the
-/// initial RPC message reached the adapter before the failure surfaced,
-/// which is the decision point for best-effort cleanup.
+/// would return. `request_sent` tells the caller whether the initial
+/// RPC message reached the adapter before the failure surfaced, which is
+/// the decision point for any best-effort remote cleanup.
 ///
 /// [`run_rpc`]: BlockingClient::run_rpc
 #[derive(Debug)]
@@ -64,16 +64,17 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The blocking RPC client shared by the `-blocking` wrapper crates.
 ///
-/// Holds the dist-control-plane adapter, the [`Rpc`] correlation state machine,
-/// the validated peer identity, and the per-call timeout, and drives one
-/// request/reply round-trip per [`run_rpc`](BlockingClient::run_rpc) call. A
-/// wrapper crate composes this as `XClient<A>(BlockingClient<A, XClientError>)`,
-/// delegating the lifecycle methods and calling `run_rpc` from each typed
-/// query method.
+/// Holds the dist-control-plane adapter, the [`Rpc`] correlation state
+/// machine, the validated peer identity, and the per-call timeout, and
+/// drives one request/reply round-trip per [`run_rpc`](BlockingClient::run_rpc)
+/// call. A wrapper crate composes this as
+/// `XClient<A>(BlockingClient<A, XClientError>)`, delegating the lifecycle
+/// methods and calling `run_rpc` from each typed query method.
 ///
-/// Generic over the adapter `A` (so tests substitute a recording mock) and the
-/// wrapper's error type `E` (which implements [`BlockingError`] so this base can
-/// build the `Connect` / `Adapter` / `RpcTimeout` / `NodeDown` variants).
+/// Generic over the adapter `A` so tests can substitute a recording mock,
+/// and over the caller's error type `E` (which implements [`BlockingError`]
+/// so this base can build the `Connect` / `Adapter` / `RpcTimeout` /
+/// `NodeDown` variants).
 pub struct BlockingClient<A: Adapter, E: BlockingError> {
     adapter: A,
     rpc: Rpc,
@@ -125,8 +126,8 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     /// Build a `BlockingClient` from caller-supplied parts.
     ///
     /// The composition point for non-default adapters: a wrapper's
-    /// `with_adapter` (recording mock) and any Node-bound constructor build the
-    /// adapter + [`Rpc`] themselves, then hand them here.
+    /// `with_adapter` (recording mock) and any node-bound constructor
+    /// builds the adapter + [`Rpc`] themselves, then hands them here.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self {
             adapter,
@@ -159,10 +160,10 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     /// Set the default group leader the [`Rpc`] state machine attributes to
     /// calls (forwards to [`Rpc::set_default_gleader`]).
     ///
-    /// A wrapper whose remote calls produce IO -- the profilers
-    /// (`eprof` / `fprof`) bootstrap the peer-side `user` pid here after
-    /// connecting so profiler output is routed correctly -- sets this once
-    /// before issuing queries.
+    /// Callers whose remote calls produce IO (for example the profilers
+    /// `eprof` / `fprof`, which bootstrap the peer-side `user` pid here
+    /// after connecting so profiler output is routed correctly) set this
+    /// once before issuing queries.
     pub fn set_default_gleader(&mut self, gleader: Option<Pid>) {
         self.rpc.set_default_gleader(gleader);
     }
@@ -175,16 +176,16 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
 
     /// Drive one RPC round-trip with the client's configured
     /// [`rpc_timeout`](BlockingClient::rpc_timeout). Returns the raw reply
-    /// [`Term`]; the wrapper's query method decodes it.
+    /// [`Term`]; the caller decodes it into a typed value.
     pub fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, E> {
         self.run_rpc_observing_send(env)
             .map_err(RunRpcError::into_error)
     }
 
-    /// Drive one RPC round-trip with an explicit per-call `timeout`, overriding
-    /// the client default. For calls whose round-trip deadline is intrinsic to
-    /// the operation (a `timer:sleep` leg, a long `analyze`) rather than the
-    /// caller's general preference.
+    /// Drive one RPC round-trip with an explicit per-call `timeout`,
+    /// overriding the client default. For calls whose round-trip deadline
+    /// is intrinsic to the operation (a `timer:sleep` leg, a long
+    /// `analyze`) rather than the caller's general preference.
     pub fn run_rpc_with_timeout(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, E> {
         self.run_rpc_with_timeout_observing_send(env, timeout)
             .map_err(RunRpcError::into_error)
@@ -194,10 +195,12 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     /// [`rpc_timeout`](BlockingClient::rpc_timeout), returning an error
     /// wrapper that records whether the initial request was sent.
     ///
-    /// Most wrappers should use [`BlockingClient::run_rpc`]. Lifecycle
-    /// wrappers that may need to clean up remote state after a partially
-    /// completed setup use this method to distinguish local send failure
-    /// from failures that occurred after the request reached the adapter.
+    /// Most callers should use [`BlockingClient::run_rpc`]. Callers that
+    /// may need to clean up remote state after a partially completed
+    /// setup use this method to distinguish a local send failure (the
+    /// request never reached the adapter) from failures that occurred
+    /// after the request was sent (timeout, node-down, mid-call adapter
+    /// error).
     pub fn run_rpc_observing_send(&mut self, env: RpcEnvelope) -> Result<Term, RunRpcError<E>> {
         self.run_rpc_with_timeout_observing_send(env, self.rpc_timeout)
     }

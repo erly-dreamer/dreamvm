@@ -5,15 +5,16 @@ use std::error::Error as StdError;
 use erly_erldist_blocking::DistBlockingError;
 use erly_rpc::ZeroCreation;
 
-/// The five blocking-drive-loop failure modes a [`BlockingClient`](crate::BlockingClient)
-/// can produce, expressed as constructors so each wrapper crate keeps its own
-/// typed error enum.
+/// The blocking-drive-loop failure modes a
+/// [`BlockingClient`](crate::BlockingClient) can produce, expressed as
+/// constructors so each wrapper crate keeps its own typed error enum.
 ///
-/// Every `-blocking` wrapper error already carries `Connect` / `Adapter` /
-/// `RpcTimeout` / `NodeDown` variants (alongside its domain-specific decode
-/// errors); implementing this trait lets the shared `BlockingClient` build those
-/// variants without knowing the concrete type. The implementation is
-/// mechanical -- one constructor per variant:
+/// Every `-blocking` wrapper error carries the standard `Connect` /
+/// `Adapter` / `RpcTimeout` / `NodeDown` / `ZeroCreation` variants
+/// (alongside its domain-specific decode errors); implementing this trait
+/// lets the shared `BlockingClient` build those variants without knowing
+/// the concrete type. The implementation is mechanical, one constructor
+/// per variant:
 ///
 /// ```ignore
 /// impl BlockingError for MyClientError {
@@ -44,7 +45,7 @@ pub trait BlockingError: Sized {
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
     /// which is not valid for distribution-tier RPC (zero is the
-    /// pre-distribution / local-encoding marker per ADR 0012).
+    /// pre-distribution / local-encoding marker).
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     fn from_zero_creation(source: ZeroCreation) -> Self;
