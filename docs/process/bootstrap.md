@@ -55,8 +55,9 @@ session log in the plan.
 - Install `just` and `cargo-nextest`. The canonical checks are `just gate` for
   routine commits and `just preflight` for a full local CI pass.
 - `just preflight` is the strict release-validation path. It fails up front if
-  the pinned Erlang, Elixir, or Gleam install is missing, `cargo-nextest` is
-  unavailable, or Unix PTY support cannot run. Use
+  a pinned language install, the offline Hex fixture cache, `cargo-nextest`, or
+  Unix PTY support is missing. Seed the fixture cache once, while online, with
+  `mise exec -- bash scripts/seed-hex-fixtures.sh`. Use
   `cargo xtask check-preflight-prerequisites` to check only that environment.
 - Verify that Cargo's target directory is on disk rather than the RAM-backed
   `/tmp`; [AGENTS.md](../../AGENTS.md) documents worktree isolation.

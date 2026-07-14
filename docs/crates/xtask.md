@@ -155,8 +155,11 @@ Reporting + lifecycle:
   a prior `cargo build --release -p dreamvm-cli`.
 - `preflight` -- the full local CI sweep that `just preflight`
   delegates to. Before starting the workspace sweep, it verifies the pinned
-  Erlang, Elixir, and Gleam installations, `cargo-nextest`, and Unix PTY
-  support. It then runs
+  Erlang, Elixir, and Gleam installations, the Hex and rebar3 archives, every
+  package named by a committed CLI fixture lock, `cargo-nextest`, and Unix PTY
+  support. It only inspects the Hex cache; use
+  `mise exec -- bash scripts/seed-hex-fixtures.sh` for the one-time online
+  setup. It then runs
   `fmt --check`, `build`, `clippy -D warnings`, the nextest and doctest suites,
   the default/native-only/feature-unified external Rust consumers, the strict
   launcher differential, the JIT `unsafe-jit` stages, and the full `just gate`

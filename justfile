@@ -7,7 +7,8 @@
 #                     test regressions on the local-commit workflow
 #                     without the full preflight overhead (~10s).
 # `just preflight` -- full local CI sweep. Covers fmt, build, clippy,
-#                     strict pinned-tool + PTY prerequisites, nextest +
+#                     strict pinned-tool, offline Hex fixture, and PTY
+#                     prerequisites, nextest +
 #                     doctests, launcher compatibility differential, and
 #                     the full `just gate` integrity set (check-layers,
 #                     check-bif-duplicates, check-shim-callers,

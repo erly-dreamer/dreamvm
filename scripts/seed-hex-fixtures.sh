@@ -1,20 +1,11 @@
 #!/usr/bin/env bash
-# seed-hex-fixtures.sh -- one-time ONLINE seed of the local hex caches
-# (the ~/.hex package cache + the hex/rebar archives) so the hex-dep mix
-# fixture tests can provision OFFLINE (HEX_OFFLINE=1) on a fresh box or
-# CI runner. The committed mix.lock pins exact versions + checksums, so
-# the seed is deterministic.
+# Seed the local Hex package cache and the pinned Elixir installation's Hex and
+# rebar3 archives. Mix fixtures use this cache with HEX_OFFLINE=1 in the test
+# suite, so this script is the one setup step that needs network access.
 #
-# Seeded fixtures:
-#   - plug_bandit (dream_plug_bandit_diff; runs in the default suite)
-# The `#[ignore]`d telemock/fleet suites (parallel-load flake) carry no
-# mix.lock; their sole hex dep (`telemetry`) rides along with the
-# plug_bandit seed. If they ever gain a dep outside plug_bandit's lock,
-# commit a mix.lock for them and add them here.
-#
-# `local.rebar` matters: `telemetry` is a rebar3 package, and without a
-# seeded rebar3 the tests' offline `mix compile` would fetch one at
-# compile time (or fail on a truly offline box).
+# Every committed mix.lock below the CLI fixture directory is discovered
+# automatically. Preflight reads the same set of locks and reports all missing
+# packages before it starts compiling the workspace.
 #
 # Run from the repo root via mise so the pinned toolchain resolves
 # (mise reads its config from the CALLER's cwd, not the fixture copy):
@@ -30,7 +21,20 @@ mix local.rebar --force
 seed_dir="$(mktemp -d)"
 trap 'rm -rf "$seed_dir"' EXIT
 
-cp -R "$repo_root/crates/dreamvm-cli/tests/fixtures/plug_bandit" "$seed_dir/seed"
-(cd "$seed_dir/seed" && mix deps.get)
+fixture_root="$repo_root/crates/dreamvm-cli/tests/fixtures"
+seeded=0
+while IFS= read -r -d '' lock; do
+    project="$(dirname "$lock")"
+    copy="$seed_dir/fixture-$seeded"
+    cp -R "$project" "$copy"
+    rm -rf "$copy/deps" "$copy/_build"
+    (cd "$copy" && mix deps.get)
+    seeded=$((seeded + 1))
+done < <(
+    find "$fixture_root" \
+        -type d \( -name deps -o -name _build \) -prune -o \
+        -type f -name mix.lock -print0 \
+        | sort -z
+)
 
-echo "hex cache seeded from plug_bandit/mix.lock"
+echo "hex cache seeded from $seeded committed fixture lock(s)"

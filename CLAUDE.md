@@ -254,10 +254,13 @@ cargo xtask check-layers
 ```
 
 The prerequisite stage checks the `mise.toml`-pinned Erlang, Elixir, and Gleam
-installs, cargo-nextest, and Unix PTY support. Required release coverage fails
-when one is missing; it does not silently skip. The SDK stage covers the
-default, native-only, and feature-unified consumer modes. The launcher
-differential is Unix-only and reports that exclusion precisely elsewhere.
+installs, Hex and rebar3, all packages pinned by CLI fixture locks,
+cargo-nextest, and Unix PTY support. Seed the offline fixture cache once with
+`mise exec -- bash scripts/seed-hex-fixtures.sh`. Required release coverage
+fails when a prerequisite is missing; it does not silently skip. The SDK stage
+covers the default, native-only, and feature-unified consumer modes. The
+launcher differential is Unix-only and reports that exclusion precisely
+elsewhere.
 
 The test stage is `cargo-nextest`, not `cargo test`: nextest runs the
 workspace's many test binaries in parallel across cores and bounds hangs

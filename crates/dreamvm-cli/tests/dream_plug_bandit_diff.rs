@@ -212,8 +212,9 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
             assert!(
                 !run.timed_out && run.code == 0,
                 "offline `mix {}` failed (code {}, timed_out {}):\nstdout:\n{}\nstderr:\n{}\n\
-                 (the hex cache must contain the `mix.lock`-pinned deps; run `mix deps.get` \
-                 once with network to seed ~/.hex)",
+                 (the Hex cache must contain the `mix.lock`-pinned deps; run \
+                 `mise exec -- bash scripts/seed-hex-fixtures.sh` from the workspace root \
+                 while online)",
                 args.join(" "),
                 run.code,
                 run.timed_out,

@@ -145,10 +145,13 @@ path may not turn missing required tools into a smaller green suite.
 
 `just preflight` begins with `cargo xtask check-preflight-prerequisites`. It
 requires the `mise.toml`-pinned Erlang, Elixir, and Gleam installations,
-`cargo-nextest`, and working Unix PTY support. It also runs the strict launcher
-differential that the default test suite leaves ignored. Missing prerequisites
-fail with setup guidance. Platform-inapplicable coverage must say exactly what
-was excluded; it must not disappear behind a generic skip.
+the Hex and rebar3 archives, every package pinned by the committed CLI Mix
+fixture locks, `cargo-nextest`, and working Unix PTY support. The check is
+read-only; `scripts/seed-hex-fixtures.sh` is the explicit online setup command.
+Preflight also runs the strict launcher differential that the default test
+suite leaves ignored. Missing prerequisites fail with setup guidance.
+Platform-inapplicable coverage must say exactly what was excluded; it must not
+disappear behind a generic skip.
 
 ## Acceptance work runs against a DEBUG binary at least once
 

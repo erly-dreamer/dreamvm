@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -21,6 +23,15 @@ const REQUIRED_TOOLS: &[(&str, &[&str])] = &[
     ),
     ("gleam", &["gleam"]),
 ];
+
+const HEX_FIXTURE_ROOT: &str = "crates/dreamvm-cli/tests/fixtures";
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct HexPackage {
+    repository: String,
+    name: String,
+    version: String,
+}
 
 type ToolPin = (&'static str, String, &'static [&'static str]);
 
@@ -56,6 +67,8 @@ pub(crate) fn check_release_prerequisites() -> Result<(), String> {
         check_mise_tool(&root, tool, &version, executables, &mut errors);
     }
     check_pinned_rebar3(&root, &mut errors);
+    check_pinned_hex(&root, &mut errors);
+    check_hex_fixture_cache(&root, &mut errors);
 
     #[cfg(unix)]
     check_pty(&root, &mut errors);
@@ -70,18 +83,18 @@ pub(crate) fn check_release_prerequisites() -> Result<(), String> {
     if errors.is_empty() {
         #[cfg(unix)]
         eprintln!(
-            "preflight prerequisites: pinned Erlang, Elixir, Gleam, rebar3, cargo-nextest, and PTY support are available"
+            "preflight prerequisites: pinned Erlang, Elixir, Gleam, Hex, rebar3, lock-pinned Hex packages, cargo-nextest, and PTY support are available"
         );
         #[cfg(not(unix))]
         eprintln!(
-            "preflight prerequisites: pinned Erlang, Elixir, Gleam, rebar3, and cargo-nextest are available"
+            "preflight prerequisites: pinned Erlang, Elixir, Gleam, Hex, rebar3, lock-pinned Hex packages, and cargo-nextest are available"
         );
         Ok(())
     } else {
         Err(format!(
             "release prerequisites are not satisfied:\n- {}\n\
-             Run `mise install` from the workspace root after installing mise. \
-             Preflight does not skip release-required coverage.",
+             Install missing pinned tools with `mise install`; other checks name their \
+             setup command. Preflight does not skip release-required coverage.",
             errors.join("\n- ")
         ))
     }
@@ -205,6 +218,246 @@ fn check_pinned_rebar3(root: &Path, errors: &mut Vec<String>) {
     }
 }
 
+fn check_pinned_hex(root: &Path, errors: &mut Vec<String>) {
+    let elixir_root = match command_stdout(root, "mise", &["where", "elixir"]) {
+        Ok(path) => PathBuf::from(path),
+        Err(error) => {
+            errors.push(format!(
+                "mise cannot locate the pinned Elixir Hex archive: {error}"
+            ));
+            return;
+        }
+    };
+    if let Err(error) = find_pinned_hex(&elixir_root) {
+        errors.push(error);
+    }
+}
+
+fn find_pinned_hex(elixir_root: &Path) -> Result<PathBuf, String> {
+    let archive_dir = elixir_root.join(".mix/archives");
+    let entries = fs::read_dir(&archive_dir).map_err(|error| {
+        format!(
+            "pinned Elixir installation has no Mix archive directory at {}: {error}; run `mise exec -- bash scripts/seed-hex-fixtures.sh` while online",
+            archive_dir.display()
+        )
+    })?;
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "could not inspect pinned Elixir Mix archives in {}: {error}",
+                archive_dir.display()
+            )
+        })?;
+        let name = entry.file_name();
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && name.to_string_lossy().starts_with("hex-")
+            && path.join(&name).join("ebin/Elixir.Hex.beam").is_file()
+        {
+            candidates.push(path);
+        }
+    }
+    candidates.sort();
+    if candidates.is_empty() {
+        return Err(format!(
+            "pinned Elixir installation has no Hex archive at {}; run `mise exec -- bash scripts/seed-hex-fixtures.sh` while online",
+            archive_dir.display()
+        ));
+    }
+    Ok(candidates.pop().expect("a candidate was checked above"))
+}
+
+fn check_hex_fixture_cache(root: &Path, errors: &mut Vec<String>) {
+    let hex_home = match hex_home() {
+        Ok(hex_home) => hex_home,
+        Err(error) => {
+            errors.push(error);
+            return;
+        }
+    };
+    let missing = match missing_hex_packages(root, &hex_home) {
+        Ok(missing) => missing,
+        Err(error) => {
+            errors.push(error);
+            return;
+        }
+    };
+    if !missing.is_empty() {
+        let packages = missing
+            .iter()
+            .map(|package| format!("{} {}", package.name, package.version))
+            .collect::<Vec<_>>()
+            .join(", ");
+        errors.push(format!(
+            "the local Hex cache at {} is missing packages required by committed fixture locks: {packages}; run `mise exec -- bash scripts/seed-hex-fixtures.sh` from the workspace root while online",
+            hex_home.display()
+        ));
+    }
+}
+
+fn missing_hex_packages(root: &Path, hex_home: &Path) -> Result<Vec<HexPackage>, String> {
+    Ok(required_hex_packages(root)?
+        .into_iter()
+        .filter(|package| !hex_package_path(hex_home, package).is_file())
+        .collect())
+}
+
+fn hex_home() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("HEX_HOME") {
+        return Ok(PathBuf::from(path));
+    }
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".hex"))
+        .ok_or_else(|| {
+            "cannot locate the Hex cache because HOME and HEX_HOME are not set".to_owned()
+        })
+}
+
+fn required_hex_packages(root: &Path) -> Result<BTreeSet<HexPackage>, String> {
+    let fixture_root = root.join(HEX_FIXTURE_ROOT);
+    let mut locks = Vec::new();
+    collect_mix_locks(&fixture_root, &mut locks)?;
+    locks.sort();
+
+    let mut packages = BTreeSet::new();
+    for lock in locks {
+        let contents = fs::read_to_string(&lock)
+            .map_err(|error| format!("could not read {}: {error}", lock.display()))?;
+        for (line_index, line) in contents.lines().enumerate() {
+            match parse_hex_package(line) {
+                Ok(Some(package)) => {
+                    packages.insert(package);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "could not read Hex package entry in {}:{}: {error}",
+                        lock.display(),
+                        line_index + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(packages)
+}
+
+fn collect_mix_locks(directory: &Path, locks: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(directory).map_err(|error| {
+        format!(
+            "could not inspect Mix fixtures at {}: {error}",
+            directory.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "could not inspect Mix fixtures at {}: {error}",
+                directory.display()
+            )
+        })?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("could not inspect {}: {error}", entry.path().display()))?;
+        if file_type.is_dir() {
+            if entry.file_name() != OsStr::new("deps") && entry.file_name() != OsStr::new("_build")
+            {
+                collect_mix_locks(&entry.path(), locks)?;
+            }
+        } else if file_type.is_file() && entry.file_name() == OsStr::new("mix.lock") {
+            locks.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn parse_hex_package(line: &str) -> Result<Option<HexPackage>, String> {
+    let Some(marker) = line.find("{:hex,") else {
+        return Ok(None);
+    };
+    let mut rest = line[marker + "{:hex,".len()..].trim_start();
+    let (name, remaining) = parse_atom(rest)?;
+    rest = remaining
+        .trim_start()
+        .strip_prefix(',')
+        .ok_or_else(|| "expected a comma after the package name".to_owned())?
+        .trim_start();
+    let (version, _) = parse_quoted(rest)?;
+
+    let quoted = quoted_strings(line)?;
+    if quoted.len() < 3 {
+        return Err("expected repository and checksum fields".to_owned());
+    }
+    let repository = quoted[quoted.len() - 2].clone();
+    Ok(Some(HexPackage {
+        repository,
+        name,
+        version,
+    }))
+}
+
+fn parse_atom(input: &str) -> Result<(String, &str), String> {
+    let rest = input
+        .strip_prefix(':')
+        .ok_or_else(|| "expected a package atom after {:hex,".to_owned())?;
+    if rest.starts_with('"') {
+        return parse_quoted(rest);
+    }
+    let end = rest
+        .find(',')
+        .ok_or_else(|| "expected a comma after the package atom".to_owned())?;
+    let atom = rest[..end].trim();
+    if atom.is_empty()
+        || !atom
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'@')
+    {
+        return Err(format!("unsupported package atom `{atom}`"));
+    }
+    Ok((atom.to_owned(), &rest[end..]))
+}
+
+fn parse_quoted(input: &str) -> Result<(String, &str), String> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return Err("expected a quoted string".to_owned());
+    }
+    let mut value = String::new();
+    let mut escaped = false;
+    for (index, character) in input.char_indices().skip(1) {
+        if escaped {
+            value.push(character);
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            return Ok((value, &input[index + character.len_utf8()..]));
+        } else {
+            value.push(character);
+        }
+    }
+    Err("unterminated quoted string".to_owned())
+}
+
+fn quoted_strings(input: &str) -> Result<Vec<String>, String> {
+    let mut strings = Vec::new();
+    let mut rest = input;
+    while let Some(start) = rest.find('"') {
+        let (value, remaining) = parse_quoted(&rest[start..])?;
+        strings.push(value);
+        rest = remaining;
+    }
+    Ok(strings)
+}
+
+fn hex_package_path(hex_home: &Path, package: &HexPackage) -> PathBuf {
+    hex_home
+        .join("packages")
+        .join(&package.repository)
+        .join(format!("{}-{}.tar", package.name, package.version))
+}
+
 fn find_pinned_rebar3(elixir_root: &Path) -> Result<PathBuf, String> {
     let archive_dir = elixir_root.join(".mix/elixir");
     let entries = fs::read_dir(&archive_dir).map_err(|error| {
@@ -324,7 +577,10 @@ fn command_output(root: &Path, program: &str, args: &[&str]) -> Result<Output, S
 
 #[cfg(test)]
 mod tests {
-    use super::{find_pinned_rebar3, read_required_pins};
+    use super::{
+        HexPackage, find_pinned_hex, find_pinned_rebar3, hex_package_path, missing_hex_packages,
+        parse_hex_package, read_required_pins, required_hex_packages,
+    };
     use std::fs;
 
     #[cfg(unix)]
@@ -342,6 +598,108 @@ mod tests {
 
         let error = read_required_pins(&path).unwrap_err();
         assert!(error.contains("must pin `gleam`"), "{error}");
+    }
+
+    fn hex_package(name: &str, version: &str) -> HexPackage {
+        HexPackage {
+            repository: "hexpm".to_owned(),
+            name: name.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+
+    #[test]
+    fn mix_lock_hex_entries_supply_cache_coordinates() {
+        let line = r#"  "web-client": {:hex, :"web-client", "2.3.4", "outer", [:mix], [{:dep, "~> 1.0", [repo: "hexpm"]}], "private", "checksum"},"#;
+        let package = parse_hex_package(line).unwrap().unwrap();
+
+        assert_eq!(
+            package,
+            HexPackage {
+                repository: "private".to_owned(),
+                name: "web-client".to_owned(),
+                version: "2.3.4".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_hex_lock_entries_are_errors() {
+        let error = parse_hex_package(r#""telemetry": {:hex, telemetry, "1.4.1"}"#).unwrap_err();
+        assert!(error.contains("package atom"), "{error}");
+    }
+
+    #[test]
+    fn fixture_lock_discovery_is_recursive_and_ignores_build_outputs() {
+        let root = tempfile::tempdir().unwrap();
+        let fixtures = root.path().join("crates/dreamvm-cli/tests/fixtures");
+        fs::create_dir_all(fixtures.join("app/nested")).unwrap();
+        fs::create_dir_all(fixtures.join("app/deps/not_a_fixture")).unwrap();
+        fs::write(
+            fixtures.join("app/mix.lock"),
+            "%{\n  \"telemetry\": {:hex, :telemetry, \"1.4.1\", \"outer\", [:rebar3], [], \"hexpm\", \"checksum\"},\n}\n",
+        )
+        .unwrap();
+        fs::write(fixtures.join("app/nested/mix.lock"), "%{}\n").unwrap();
+        fs::write(
+            fixtures.join("app/deps/not_a_fixture/mix.lock"),
+            "%{\n  \"wrong\": {:hex, :wrong, \"9.9.9\", \"outer\", [], [], \"hexpm\", \"checksum\"},\n}\n",
+        )
+        .unwrap();
+
+        let packages = required_hex_packages(root.path()).unwrap();
+        assert_eq!(packages, [hex_package("telemetry", "1.4.1")].into());
+    }
+
+    #[test]
+    fn every_missing_lock_pinned_package_is_reported_together() {
+        let root = tempfile::tempdir().unwrap();
+        let fixtures = root
+            .path()
+            .join("crates/dreamvm-cli/tests/fixtures/example");
+        fs::create_dir_all(&fixtures).unwrap();
+        fs::write(
+            fixtures.join("mix.lock"),
+            "%{\n  \"plug\": {:hex, :plug, \"1.20.3\", \"outer\", [], [], \"hexpm\", \"checksum\"},\n  \"telemetry\": {:hex, :telemetry, \"1.4.1\", \"outer\", [], [], \"hexpm\", \"checksum\"},\n}\n",
+        )
+        .unwrap();
+        let hex_home = root.path().join("hex");
+        let cached = hex_package("plug", "1.20.3");
+        let cached_path = hex_package_path(&hex_home, &cached);
+        fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
+        fs::write(cached_path, []).unwrap();
+
+        assert_eq!(
+            missing_hex_packages(root.path(), &hex_home).unwrap(),
+            vec![hex_package("telemetry", "1.4.1")]
+        );
+    }
+
+    #[test]
+    fn pinned_elixir_must_contain_a_hex_archive() {
+        let directory = tempfile::tempdir().unwrap();
+        let archives = directory.path().join(".mix/archives");
+        fs::create_dir_all(archives.join("hex-2.5.1/hex-2.5.1/ebin")).unwrap();
+        fs::write(
+            archives.join("hex-2.5.1/hex-2.5.1/ebin/Elixir.Hex.beam"),
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            find_pinned_hex(directory.path()).unwrap(),
+            archives.join("hex-2.5.1")
+        );
+
+        fs::create_dir_all(archives.join("hex-older/hex-older/ebin")).unwrap();
+        fs::write(
+            archives.join("hex-older/hex-older/ebin/Elixir.Hex.beam"),
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            find_pinned_hex(directory.path()).unwrap(),
+            archives.join("hex-older")
+        );
     }
 
     #[cfg(unix)]
