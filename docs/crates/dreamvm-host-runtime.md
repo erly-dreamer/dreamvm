@@ -36,7 +36,7 @@ The crate has two additive feature levels:
 `beam` implies `native-processes`. Selecting neither feature is a compile
 error. Native-only `Dream::start` constructs `ProcessKernel` directly and does
 not expose BEAM operations that fail later at runtime. The dependency contract
-and remaining kernel-consolidation work are documented in the
+and shared ownership boundary are documented in the
 [native process capability boundary](../design/native-process-capability-boundary.md).
 
 ## Runtime model
@@ -51,8 +51,9 @@ timeouts, and submits work without sharing mutable scheduler state.
 Rust task or thread
     -> Node
     -> HostOp ingress, query channel, or child-spawn channel
-    -> ProcessKernel                 (native-processes only)
-       or BEAM Scheduler             (beam)
+    -> ProcessKernel
+       -> native-only drive loop
+       or BEAM Scheduler adapter
     -> process table, mailbox, or native host
     -> detached reply
 ```
@@ -363,9 +364,6 @@ runtime remains the embedder's responsibility.
 - Rust-authored supervisors do not expose OTP's retired `simple_one_for_one`
   strategy or BEAM `{M, F, A}` child starts. Use named dynamic children in
   Rust, or put BEAM children under an Erlang or Elixir supervisor.
-- The BEAM scheduler still duplicates common process ownership and driving
-  instead of delegating to `ProcessKernel`; the capability-boundary design
-  tracks this drift risk.
 - The global host is local-node only. The net-kernel host implements a bounded
   subset and returns `{error, not_supported}` for mutation and control calls it
   cannot honor.

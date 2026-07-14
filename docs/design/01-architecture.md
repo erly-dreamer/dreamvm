@@ -48,12 +48,11 @@ Rust process homes. It creates the scheduler thread, connects host tasks and
 bounded threads to scheduler-owned state through queued effects, and exposes
 the `Dream` and `Node` handles used by the SDK.
 
-`dreamvm-sched` is the runtime composition point. The BEAM build owns runnable
-bytecode processes, process tables, timers, native hosts, fibers, ports, and
-the channels through which asynchronous work returns. Its native-only
-`ProcessKernel` supplies the smaller Rust process runtime. These two paths use
-the same lower-level process vocabulary; consolidating their remaining
-parallel ownership is tracked in the
+`dreamvm-sched` is the runtime composition point. `ProcessKernel` owns common
+process tables, timers, native hosts, ingress, and VM-scoped reply identity.
+The native-only build drives it directly. The BEAM build contains the same
+kernel and adds runnable bytecode, interpreter state, ports, distribution, ETS,
+and code services. The exact boundary is described in the
 [native process capability design](native-process-capability-boundary.md).
 
 ## Native-only and BEAM-capable builds

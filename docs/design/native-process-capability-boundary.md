@@ -85,25 +85,26 @@ in one executable still share an OS process, allocator, native code, and
 process-wide host facilities. Hostile workloads require a separate process and
 an explicit OS sandbox policy.
 
-## Open consolidation debt
+## BEAM engine adapter
 
-The BEAM `Scheduler` and `ProcessKernel` use the same lower-level process types
-and protocols, but they still own parallel copies of common process machinery.
-The BEAM scheduler has its own process table, host ingress, native-host drive
-state, timer and wake handling, and shutdown path instead of containing and
-delegating those responsibilities to `ProcessKernel`.
+The BEAM `Scheduler` contains `ProcessKernel`. The kernel owns its process
+table, host ingress, process queries, child-spawn queue, native hosts, timers,
+reply scope, and pending off-VM replies. The BEAM run loop uses that state and
+adds its interpreter pool, ports, distribution, ETS, code loading, and OTP
+controllers.
 
-That duplication can let native lifecycle behavior drift between native-only
-and BEAM-capable builds. The intended end state is one process kernel with the
-BEAM pool, interpreter, environment, controllers, code loading, ports, ETS,
-distribution, and BEAM-specific run-loop work attached as optional engine
-state.
+Ingress batching, native signal folding, and native-host driving are shared by
+both feature modes. Applying an ingress operation remains engine-aware: the
+BEAM adapter can route across sibling schedulers or distribution and can spawn
+an interpreter process for `eval`, while the native-only adapter rejects those
+capabilities with typed errors.
 
-Consolidation must preserve the public feature graph and observable behavior.
-It should not introduce a second native scheduler abstraction, placeholder
-BEAM services in native-only builds, or finer-grained public Cargo features.
-The unfinished work is tracked in the
-[project backlog](../process/backlog.md#1-the-interop-buildout).
+Fiber execution and graceful shutdown also have engine adapters. A BEAM fiber
+is a process trap and must follow the interpreter's thread-pinning and wakeup
+rules. A native-only fiber is driven directly by the kernel. BEAM shutdown runs
+OTP application-controller hooks; native-only shutdown closes installed Rust
+hosts. Both forms operate on the kernel-owned process state, but merging their
+unlike control flows would obscure rather than strengthen the boundary.
 
 ## Enforcement
 

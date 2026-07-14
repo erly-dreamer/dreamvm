@@ -3,9 +3,8 @@
 //! The `native-processes` feature provides the process kernel: identities,
 //! mailboxes, links, monitors, native hosts, timers, and local routing. The
 //! additive `beam` feature provides bytecode execution and the BEAM runtime
-//! services. The existing BEAM scheduler and `ProcessKernel` currently share
-//! the lower-level process types but have not yet completed their common-owner
-//! extraction; the design backlog tracks that convergence.
+//! services. Both modes own their common process state through `ProcessKernel`;
+//! the BEAM scheduler adds interpreter, port, distribution, and code services.
 
 #![cfg_attr(
     not(any(feature = "unsafe-jit", feature = "unsafe-arena")),

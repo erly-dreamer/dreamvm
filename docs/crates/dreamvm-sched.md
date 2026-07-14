@@ -14,9 +14,9 @@ The crate has two build shapes:
   native process runtime without the interpreter, loader, code server, ETS,
   ports, distribution, or BIF crates.
 
-The BEAM `Scheduler` and native `ProcessKernel` share process-layer types and
-protocols, but do not yet share one common owner. Finishing that extraction is
-design work, not permission to let their semantics drift.
+The BEAM `Scheduler` contains `ProcessKernel` as the common owner of process
+tables, host ingress, native hosts, timers, and VM-scoped reply identity. It
+adds the interpreter pool and BEAM runtime services around that kernel.
 
 Application authors should normally enter through `dreamvm::Dream`. The types
 in this crate are useful to runtime maintainers, tests, and custom low-level
@@ -405,8 +405,10 @@ continue with corrupted lifecycle state.
 
 Known design constraints that should guide changes:
 
-- The BEAM scheduler and `ProcessKernel` still duplicate ownership and drive
-  logic that should eventually converge.
+- Host operations share ingress and process ownership, but their application is
+  engine-aware. Native-only mode must reject BEAM and remote capabilities with
+  typed errors; the BEAM adapter may use sibling schedulers, distribution, or
+  interpreter runners.
 - Fresh-child placement is not a general substitute for migration while an
   inherited resource can already be attached before first execution.
 - A scheduler may only move OS threads before any fiber is polled, using the

@@ -1,4 +1,4 @@
-//! The native-only process kernel.
+//! Process ownership shared by native-only and BEAM-capable runtimes.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -26,8 +26,13 @@ use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
 
-/// Maximum number of externally supplied operations applied in one drive pass.
-const EXTERNAL_INGRESS_BOUND: usize = 1024;
+/// Capacity and per-pass drain limit for untrusted host ingress.
+///
+/// Trusted runtime hosts use an unbounded channel because their operation rate
+/// is controlled by the scheduler. Application-facing handles use this bounded
+/// lane so a producer which outruns the VM waits instead of growing memory or
+/// extending one scheduler pass without limit.
+pub(crate) const EXTERNAL_INGRESS_BOUND: usize = 1024;
 
 /// Recommended stack size for a thread which drives the process kernel.
 pub const NATIVE_SCHEDULER_STACK_SIZE: usize = 2 * 1024 * 1024;
@@ -64,7 +69,7 @@ enum NativeFiberPark {
     },
 }
 
-/// Ownership point for native DREAM process identity and lifecycle semantics.
+/// Ownership point for DREAM process identity and lifecycle semantics.
 ///
 /// A native-only build drives it directly and therefore does not link the
 /// interpreter, loader, code server, ETS, ports, distribution, or BIF
@@ -111,6 +116,23 @@ fn assert_process_kernel_is_send() {
 }
 
 impl ProcessKernel {
+    /// Read whether the native-host set is empty without borrowing the process
+    /// table held by the same kernel.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to the live process kernel owned by the current
+    /// scheduler thread. The caller must not mutate `rust_hosts` concurrently.
+    #[cfg(feature = "unsafe-jit")]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn rust_hosts_empty_raw(this: *const Self) -> bool {
+        use std::ptr::addr_of;
+        // SAFETY: the caller provides a live, exclusively owned kernel. This
+        // projection reads only `rust_hosts`, disjoint from a slot's mutable
+        // borrow of `table`.
+        unsafe { (*addr_of!((*this).rust_hosts)).is_empty() }
+    }
+
     /// Construct a native process kernel on the non-distributed local node.
     #[must_use]
     pub fn new() -> Self {
@@ -129,6 +151,14 @@ impl ProcessKernel {
     }
 
     pub(crate) fn from_table(atom_table: Arc<AtomTable>, table: ProcessTable) -> Self {
+        Self::from_table_with_scope(atom_table, table, ReplyScope::new())
+    }
+
+    pub(crate) fn from_table_with_scope(
+        atom_table: Arc<AtomTable>,
+        table: ProcessTable,
+        reply_scope: ReplyScope,
+    ) -> Self {
         let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
         let (bounded_tx, bounded_rx) = tokio::sync::mpsc::channel(EXTERNAL_INGRESS_BOUND);
         let (query_tx, query_rx) = std::sync::mpsc::channel();
@@ -150,7 +180,7 @@ impl ProcessKernel {
             fibers: HashMap::new(),
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
-            reply_scope: ReplyScope::new(),
+            reply_scope,
         }
     }
 
@@ -213,6 +243,23 @@ impl ProcessKernel {
         self.spawn_child_tx.clone()
     }
 
+    /// Clone the VM identity carried by reply capabilities and fibers.
+    #[cfg(feature = "beam")]
+    pub(crate) fn reply_scope(&self) -> ReplyScope {
+        self.reply_scope.clone()
+    }
+
+    /// Clone the wake signal used by application-facing ingress.
+    #[cfg(feature = "beam")]
+    pub(crate) fn external_ingress_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.external_ingress_notify)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn external_ingress_is_active(&self) -> bool {
+        self.external_ingress_active.load(Ordering::Relaxed)
+    }
+
     /// Build the local off-VM handle used for sends and native gen calls.
     #[must_use]
     pub fn eval_handle(&self) -> EvalHandle {
@@ -246,6 +293,27 @@ impl ProcessKernel {
             .len()
     }
 
+    /// Remove the reply route deposited for an admitted eval or call.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_pending_eval(
+        &self,
+        alias: &ErlRef,
+    ) -> Option<dreamvm_process::CompletionSender> {
+        self.eval_pending
+            .lock()
+            .expect("eval pending poisoned")
+            .remove(alias)
+    }
+
+    /// Drop a reply route cancelled before scheduler admission.
+    #[cfg(feature = "beam")]
+    pub(crate) fn cancel_pending_eval(&self, alias: &ErlRef) {
+        self.eval_pending
+            .lock()
+            .expect("eval pending poisoned")
+            .remove(alias);
+    }
+
     /// Native process homes do not consume Tokio's blocking pool directly.
     pub fn configure_blocking_pool_size(&self, _pool_size: Option<usize>) {}
 
@@ -265,6 +333,26 @@ impl ProcessKernel {
             ));
         }
         self.rust_hosts.push(host);
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn rust_hosts_is_empty(&self) -> bool {
+        self.rust_hosts.is_empty()
+    }
+
+    pub(crate) fn rust_host_pids(&self) -> Vec<ErlPid> {
+        self.rust_hosts
+            .iter()
+            .map(|host| host.pid().clone())
+            .collect()
+    }
+
+    /// Notify a native host of process exit and release closed host drivers.
+    pub(crate) fn notify_rust_host_exit(&mut self, pid: &ErlPid, reason: Term) {
+        for host in self.rust_hosts.iter_mut().filter(|host| host.pid() == pid) {
+            host.exit(reason.clone());
+        }
+        self.rust_hosts.retain(|host| !host.is_closed());
     }
 
     #[cfg_attr(feature = "beam", allow(dead_code))]
@@ -334,44 +422,82 @@ impl ProcessKernel {
 
     /// Begin native shutdown by delivering a normal exit to every installed host.
     pub fn begin_shutdown_drain(&mut self) {
-        let pids: Vec<_> = self
-            .rust_hosts
-            .iter()
-            .map(|host| host.pid().clone())
-            .collect();
+        let pids = self.rust_host_pids();
+        let normal = Term::from(
+            self.atom_table
+                .intern("normal")
+                .expect("atom table capacity"),
+        );
         for pid in pids {
-            if let Some(host) = self.rust_hosts.iter_mut().find(|host| host.pid() == &pid) {
-                host.exit(Term::from(
-                    self.atom_table
-                        .intern("normal")
-                        .expect("atom table capacity"),
-                ));
-            }
+            self.notify_rust_host_exit(&pid, normal.clone());
             self.table.exit_process(&pid, ExitReason::Normal);
         }
-        self.rust_hosts.retain(|host| !host.is_closed());
+    }
+
+    /// Take one bounded host-ingress pass in scheduler order.
+    pub(crate) fn take_host_ops(&mut self) -> Vec<HostOp> {
+        let mut ops = Vec::new();
+        if !self.external_ingress_active.load(Ordering::Relaxed) {
+            ops.extend(self.host_op_rx.try_iter());
+            return ops;
+        }
+
+        let mut external_taken = 0usize;
+        loop {
+            let mut progressed = false;
+            if let Ok(op) = self.host_op_rx.try_recv() {
+                ops.push(op);
+                progressed = true;
+            }
+            if external_taken < EXTERNAL_INGRESS_BOUND
+                && let Ok(op) = self.bounded_rx.try_recv()
+            {
+                ops.push(op);
+                external_taken += 1;
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        ops
+    }
+
+    /// Acknowledge fences collected while applying the current ingress pass.
+    pub(crate) fn finish_host_op_pass(&mut self) {
+        for ack in std::mem::take(&mut self.pending_quiescence_acks) {
+            ack.acknowledge();
+        }
+    }
+
+    pub(crate) fn defer_quiescence_ack(&mut self, ack: dreamvm_node_substrate::QuiescenceAck) {
+        self.pending_quiescence_acks.push(ack);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_bounded_ingress_for_test(
+        &mut self,
+        capacity: usize,
+    ) -> tokio::sync::mpsc::Sender<HostOp> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(capacity);
+        self.bounded_tx = sender.clone();
+        self.bounded_rx = receiver;
+        self.external_ingress_active.store(true, Ordering::Relaxed);
+        sender
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bounded_ingress_len_for_test(&self) -> usize {
+        self.bounded_rx.len()
     }
 
     fn drain_host_ops(&mut self) -> bool {
-        let mut ops = Vec::new();
-        while let Ok(op) = self.host_op_rx.try_recv() {
-            ops.push(op);
-        }
-        if self.external_ingress_active.load(Ordering::Relaxed) {
-            for _ in 0..EXTERNAL_INGRESS_BOUND {
-                let Ok(op) = self.bounded_rx.try_recv() else {
-                    break;
-                };
-                ops.push(op);
-            }
-        }
+        let ops = self.take_host_ops();
         let progressed = !ops.is_empty();
         for op in ops {
             self.apply_host_op(op);
         }
-        for ack in std::mem::take(&mut self.pending_quiescence_acks) {
-            ack.acknowledge();
-        }
+        self.finish_host_op_pass();
         progressed
     }
 
@@ -547,7 +673,7 @@ impl ProcessKernel {
                     .remove(&alias);
                 let _ = self.table.take_channel_alias(&alias);
             }
-            HostOp::QuiescenceFence { ack } => self.pending_quiescence_acks.push(ack),
+            HostOp::QuiescenceFence { ack } => self.defer_quiescence_ack(ack),
             HostOp::Eval { alias, .. } => {
                 self.eval_pending
                     .lock()
@@ -576,10 +702,14 @@ impl ProcessKernel {
         let _ = self.table.deliver_send(&from, &target, &msg, true);
     }
 
+    pub(crate) fn take_queries(&mut self) -> Vec<SubstrateQuery> {
+        self.query_rx.try_iter().collect()
+    }
+
     fn drain_queries(&mut self) -> bool {
-        let mut progressed = false;
-        while let Ok(query) = self.query_rx.try_recv() {
-            progressed = true;
+        let queries = self.take_queries();
+        let progressed = !queries.is_empty();
+        for query in queries {
             match query {
                 SubstrateQuery::IsProcessAlive { pid, reply } => {
                     let _ = reply
@@ -622,9 +752,13 @@ impl ProcessKernel {
         progressed
     }
 
+    pub(crate) fn take_spawn_child_requests(&mut self) -> Vec<SpawnChildRequest> {
+        self.spawn_child_rx.try_iter().collect()
+    }
+
     #[cfg(not(feature = "beam"))]
     fn drain_spawn_requests(&mut self) -> bool {
-        let requests: Vec<_> = self.spawn_child_rx.try_iter().collect();
+        let requests = self.take_spawn_child_requests();
         let progressed = !requests.is_empty();
         let cleanup = self.spawn_child_tx.clone();
         for request in requests {
@@ -667,26 +801,39 @@ impl ProcessKernel {
 
     fn drain_native_signals(&mut self) -> bool {
         let pids: Vec<_> = self
-            .rust_hosts
-            .iter()
-            .map(|host| host.pid().clone())
+            .rust_host_pids()
+            .into_iter()
             .chain(self.fibers.keys().cloned())
             .collect();
         let mut progressed = false;
         for pid in pids {
-            loop {
-                let signal = self
-                    .table
-                    .get_mut(&pid)
-                    .and_then(|process| process.next_signal());
-                let Some(signal) = signal else { break };
-                progressed = true;
-                match signal {
-                    Signal::Down {
-                        ref_id,
-                        object,
-                        reason,
-                    } => {
+            progressed |= self.drain_native_process_signals(&pid);
+        }
+        progressed
+    }
+
+    /// Fold queued lifecycle signals into one native process mailbox.
+    pub(crate) fn drain_native_process_signals(&mut self, pid: &ErlPid) -> bool {
+        let mut progressed = false;
+        loop {
+            let signal = self
+                .table
+                .get_mut(pid)
+                .and_then(dreamvm_process::Process::next_signal);
+            let Some(signal) = signal else { break };
+            progressed = true;
+            match signal {
+                Signal::Down {
+                    ref_id,
+                    object,
+                    reason,
+                } => {
+                    let still_subscribed = self.table.get(pid).is_some_and(|process| {
+                        process
+                            .rare_opt()
+                            .is_some_and(|rare| rare.monitors_out.contains_key(&ref_id))
+                    });
+                    if still_subscribed {
                         let message = down_message_with_object(
                             &ref_id,
                             object.into_term(),
@@ -694,8 +841,8 @@ impl ProcessKernel {
                             &self.atom_table,
                         );
                         let mut deactivate_alias = false;
-                        if let Some(process) = self.table.get_mut(&pid) {
-                            process.push_with_token(message, None);
+                        if let Some(process) = self.table.get_mut(pid) {
+                            process.push_with_token(message.clone(), None);
                             let rare = process.rare_mut();
                             rare.monitors_out.remove(&ref_id);
                             rare.name_monitors_out.remove(&ref_id);
@@ -705,60 +852,92 @@ impl ProcessKernel {
                         if deactivate_alias {
                             self.table.remove_alias(&ref_id);
                         }
+                        self.table.trace_message_enqueued(pid, &message);
                     }
-                    Signal::Exit {
-                        from,
-                        reason,
-                        link_exit,
-                        normal_kills,
-                        ..
-                    } => {
-                        let exit_reason = if reason.is_normal() {
-                            ExitReason::Normal
-                        } else {
-                            ExitReason::Abnormal(reason.term_clone(&self.atom_table))
-                        };
-                        let died = self.table.get_mut(&pid).is_some_and(|process| {
-                            SignalDispatch::deliver_exit_signal(
-                                process,
-                                &from,
-                                reason,
-                                link_exit,
-                                normal_kills,
-                                &self.atom_table,
-                            )
-                        });
-                        if died {
-                            self.table.exit_process(&pid, exit_reason);
-                        }
-                    }
-                    Signal::Monitor { ref_id, by } => {
-                        if let Some(process) = self.table.get_mut(&pid) {
-                            process
-                                .rare_mut()
-                                .monitors_in
-                                .insert(ref_id, by.inner().clone());
-                        }
-                    }
-                    Signal::Link { from } => {
-                        if let Some(process) = self.table.get_mut(&pid) {
-                            process.rare_mut().links.insert(from.inner().clone());
-                        }
-                    }
-                    _ => {}
                 }
+                Signal::Exit {
+                    from,
+                    reason,
+                    link_exit,
+                    normal_kills,
+                    ..
+                } => {
+                    let cascade_reason = if reason.is_kill() && !link_exit {
+                        ExitReason::Abnormal(Term::from(
+                            self.atom_table.intern("killed").expect("atom capacity"),
+                        ))
+                    } else if reason.is_normal() {
+                        ExitReason::Normal
+                    } else if reason.is_kill() {
+                        ExitReason::Kill
+                    } else {
+                        ExitReason::Abnormal(reason.term_clone(&self.atom_table))
+                    };
+                    let died = {
+                        if link_exit
+                            && self
+                                .table
+                                .get_mut(pid)
+                                .map(|process| !process.rare_mut().links.remove(from.inner()))
+                                .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        let Some(process) = self.table.get_mut(pid) else {
+                            break;
+                        };
+                        SignalDispatch::deliver_exit_signal(
+                            process,
+                            &from,
+                            reason,
+                            link_exit,
+                            normal_kills,
+                            &self.atom_table,
+                        )
+                    };
+                    if died {
+                        let reason_term = cascade_reason.term_clone(&self.atom_table);
+                        self.notify_rust_host_exit(pid, reason_term);
+                        self.table.exit_process(pid, cascade_reason);
+                    }
+                }
+                Signal::Monitor { ref_id, by } => {
+                    if let Some(process) = self.table.get_mut(pid) {
+                        process
+                            .rare_mut()
+                            .monitors_in
+                            .insert(ref_id, by.inner().clone());
+                    }
+                }
+                Signal::Link { from } => {
+                    if let Some(process) = self.table.get_mut(pid) {
+                        process.rare_mut().links.insert(from.inner().clone());
+                    }
+                }
+                _ => {}
             }
         }
         progressed
     }
 
-    fn drive_hosts(&mut self) -> bool {
+    /// Drive installed Rust hosts and report each host's work to `observe`.
+    pub(crate) fn drive_rust_hosts_with(
+        &mut self,
+        mut observe: impl FnMut(&'static str, u32, Duration),
+    ) -> bool {
         let mut progressed = false;
         for host in &mut self.rust_hosts {
-            progressed |= host.drive(&mut self.table) > 0;
+            let started = Instant::now();
+            let messages = host.drive(&mut self.table);
+            progressed |= messages > 0;
+            observe(host.type_name(), messages, started.elapsed());
         }
         self.rust_hosts.retain(|host| !host.is_closed());
         progressed
+    }
+
+    fn drive_hosts(&mut self) -> bool {
+        self.drive_rust_hosts_with(|_, _, _| {})
     }
 
     fn drive_fibers(&mut self) -> bool {
@@ -1303,6 +1482,7 @@ impl Default for ProcessKernel {
 mod tests {
     use dreamvm_node_substrate::ProcessEffectAck;
     use dreamvm_process::SpawnOpts;
+    use dreamvm_process::signal_queue::MonitorObject;
 
     use super::*;
 
@@ -1334,6 +1514,42 @@ mod tests {
         .expect("kernel thread must not panic");
 
         assert!(kernel.table.get(&pid).is_some());
+    }
+
+    #[test]
+    fn demonitor_discards_a_down_signal_already_waiting_to_be_folded() {
+        let mut kernel = ProcessKernel::new();
+        let observer = kernel.table.spawn(SpawnOpts::default());
+        let target = kernel.table.spawn(SpawnOpts::default());
+        let monitor_ref = ErlRef::new(kernel.table.local_node().clone(), 0, &[1])
+            .expect("valid local monitor reference");
+        let monitor = kernel
+            .table
+            .monitor(&observer, &target, monitor_ref.clone())
+            .expect("both processes are alive");
+
+        assert!(kernel.table.demonitor(&observer, &target, &monitor, false));
+        kernel
+            .table
+            .get_mut(&observer)
+            .expect("observer is alive")
+            .push_signal(Signal::Down {
+                ref_id: monitor_ref,
+                object: MonitorObject::Pid(DreamPid::new(target)),
+                reason: Term::atom(erly_symbols::Atom::known("normal")),
+            });
+
+        assert!(kernel.drain_native_process_signals(&observer));
+        assert_eq!(
+            kernel
+                .table
+                .get(&observer)
+                .expect("observer remains alive")
+                .inbox
+                .message_len(),
+            0,
+            "a cancelled monitor must not deliver a stale DOWN"
+        );
     }
 
     #[test]

@@ -59,7 +59,7 @@ mod rig {
     use dreamvm_sched::{
         CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts,
     };
-    use dreamvm_term::{Pid as DreamPid, Term};
+    use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term};
     use erly_symbols::Pid as ErlPid;
 
     const VICTIM: usize = 0;
@@ -243,7 +243,7 @@ mod rig {
                                 .process_table()
                                 .try_route_cross_sched(CrossSchedSignal::Send {
                                     target: DreamPid::new(pid),
-                                    msg: Term::from(seq),
+                                    msg: OffHeapTerm::detach(&Term::from(seq)),
                                     token: dreamvm_sched::StagedToken::Preserve,
                                     priority: false,
                                 });

@@ -119,7 +119,7 @@ impl Scheduler {
     /// not misled into comparing them against C BEAM's allocator dump.
     fn render_break_system_info(&self) -> String {
         let atoms = self.env.atom_table.len() as u64;
-        let processes = self.table.iter_pids().count() as u64;
+        let processes = self.kernel.table.iter_pids().count() as u64;
         let modules = self.module_size_set();
         let module_count = modules.len() as u64;
         let code_words: u64 = modules.iter().map(|(_, c, _)| *c).sum::<u64>() / 8;
@@ -131,7 +131,7 @@ impl Scheduler {
             .ets_snapshot()
             .len() as u64;
         let proc_heap_words: u64 = self
-            .table
+            .kernel.table
             .process_snapshot()
             .iter()
             .map(|s| s.stack_heap_words)
@@ -157,7 +157,7 @@ impl Scheduler {
     /// as `fill_crashdump` does it.
     fn render_one_process(&self, out: &mut String, s: &dreamvm_process::ProcessSnapshot) {
         let current_function = self
-            .table
+            .kernel.table
             .iter_pids()
             .find(|pid| format!("{pid}") == s.pid)
             .and_then(|pid| self.pool.get_task(&pid))
@@ -199,7 +199,7 @@ impl Scheduler {
     /// and prints its `print_process_info` block.
     fn render_break_proc_info(&self) -> String {
         let mut out = String::new();
-        for s in self.table.process_snapshot() {
+        for s in self.kernel.table.process_snapshot() {
             self.render_one_process(&mut out, &s);
         }
         out
@@ -232,7 +232,7 @@ impl Scheduler {
     /// tracks only established peers, so the `=pending` / `=not_connected`
     /// transient dist-entry states OTP can show do not arise here.
     fn render_break_distribution(&self) -> String {
-        let node = self.table.local_node();
+        let node = self.kernel.table.local_node();
         let mut out = String::new();
         let _ = writeln!(out, "=node:{node}");
         if node.as_str() == "nonode@nohost" {
@@ -295,13 +295,13 @@ impl Scheduler {
     /// is the allocation counter).
     pub(crate) fn render_break_process_killer_entries(&self) -> Vec<ProcessKillEntry> {
         let mut entries: Vec<(erly_symbols::Pid, ProcessKillEntry)> = self
-            .table
+            .kernel.table
             .iter_pids()
             .map(|pid| {
                 let pid_text = format!("{pid}");
                 let mut info = String::new();
                 if let Some(s) = self
-                    .table
+                    .kernel.table
                     .process_snapshot()
                     .into_iter()
                     .find(|s| s.pid == pid_text)
@@ -340,10 +340,10 @@ impl Scheduler {
         use dreamvm_process::signal_queue::Signal;
         use dreamvm_term::Pid as DreamPid;
 
-        if pid.node() != self.table.local_node() || !self.table.is_alive(pid) {
+        if pid.node() != self.kernel.table.local_node() || !self.kernel.table.is_alive(pid) {
             return false;
         }
-        if let Some(proc) = self.table.get_mut(pid) {
+        if let Some(proc) = self.kernel.table.get_mut(pid) {
             proc.push_signal(Signal::Exit {
                 from: DreamPid::new(pid.clone()),
                 reason: ExitReason::Kill,
@@ -352,7 +352,7 @@ impl Scheduler {
                 trace_token: None,
                 priority: false,
             });
-            self.table.pending_wakeups.push(pid.clone());
+            self.kernel.table.pending_wakeups.push(pid.clone());
             return true;
         }
         false

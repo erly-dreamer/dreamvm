@@ -142,7 +142,7 @@ impl Scheduler {
         // with a flattened-string reason (`to_string/1`), so any non-atom or
         // non-`normal`/`shutdown` atom reason is abnormal.
         if self
-            .table
+            .kernel.table
             .registered_name(exited_pid)
             .is_some_and(|name| name.as_str() == "application_controller")
         {
@@ -173,7 +173,7 @@ impl Scheduler {
             .atom_table
             .intern("application_controller")
             .expect("atom table cap");
-        let controller = match self.table.whereis_name(&controller_name) {
+        let controller = match self.kernel.table.whereis_name(&controller_name) {
             Some(RegName::Pid(pid)) => pid,
             _ => self.runtime_helper_pid.clone(),
         };
@@ -194,7 +194,7 @@ impl Scheduler {
                 && let Ok(target_name) = std::env::var("DREAMVM_TRACE_EXIT_TO")
             {
                 let to_label = self
-                    .table
+                    .kernel.table
                     .registered_name(&master)
                     .map(|atom| atom.as_str().to_string());
                 if to_label.as_deref() == Some(target_name.as_str()) {
@@ -209,7 +209,7 @@ impl Scheduler {
                     );
                 }
             }
-            if let Some(master_proc) = self.table.get_mut(&master) {
+            if let Some(master_proc) = self.kernel.table.get_mut(&master) {
                 master_proc.push_signal(dreamvm_process::Signal::Exit {
                     from: from.clone(),
                     reason: ExitReason::Abnormal(shutdown.clone()),

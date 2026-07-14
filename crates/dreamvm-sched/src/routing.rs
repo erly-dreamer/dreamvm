@@ -60,7 +60,7 @@ pub use dreamvm_resources::cross_sched::{
 ///
 /// This is the pid-home routing function (multi-scheduler R1). A caller compares
 /// the result against its own [`Scheduler::scheduler_id`] to decide the fast
-/// path (self-owned -> direct `self.table.send`) vs the slow path
+/// path (self-owned -> direct `self.kernel.table.send`) vs the slow path
 /// (cross-scheduler -> enqueue a [`CrossSchedSignal`] onto the owner's inbox,
 /// wired in R2).
 ///

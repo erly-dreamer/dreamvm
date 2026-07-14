@@ -389,38 +389,20 @@ impl SlotContextCache {
 
 /// Top-level coordinator that drives a single `Pool<LatencyPolicy>`.
 ///
-/// At v0.2 this owns one concrete pool. The multi-pool enum pattern
-/// (per `docs/crates/dreamvm-sched.md`) is infrastructure-ready but
-/// only `LatencyPolicy` is populated.
-///
-/// After Phase 4 of the god-object decomposition the field set is:
-///   - `pool`, `table` -- run-loop state
-///   - `env: Environment` -- VM-wide shared state (atoms, BIF tables, ETS,
-///     module registry, code server, persistent terms, VM registries)
-///   - `runtime_helper_pid` -- task-less pid for runtime-owned operations
-///   - `port_table`, `pending_dist_replies`, `dist_inbox_*`, `pending_halt`
-///     -- I/O glue (will move to `SchedulerIo` in Phase 5)
-///
-/// See `docs/design/sched-decomposition.md` for the full decomposition plan.
+/// `ProcessKernel` owns common process state and native host ingress.
+/// `Environment` owns VM-wide services, while `SchedulerIo` and the remaining
+/// fields drive BEAM execution and per-scheduler I/O.
 pub struct Scheduler {
     /// The single concrete latency pool.
     pool: Pool<LatencyPolicy>,
-    /// The shared process table (lifecycle registry).
-    table: ProcessTable,
-    /// Opaque VM identity shared by every scheduler and host handle in this
-    /// runtime. It prevents a reply capability from one local VM being used in
-    /// another VM whose canonical pid/ref values happen to collide.
-    reply_scope: dreamvm_node_substrate::ReplyScope,
+    /// Common process ownership, native host ingress, and VM-local capability
+    /// identity shared with the native-only runtime.
+    kernel: ProcessKernel,
     /// VM environment: atoms, BIF tables, ETS registry, module registry,
     /// code server, code path, persistent terms, and VM-wide registries.
     ///
-    /// `Arc<Environment>` (decomposition chunk 8): the VM-wide shared state is
-    /// now a shareable handle. At N=1 (today) exactly one `Arc` exists and the
-    /// behaviour is byte-identical to the prior owned `Environment` -- an
-    /// uncontended `RwLock`/`Mutex` on a single thread changes nothing
-    /// observable. The multi-scheduler runtime (ADR 0014) clones this `Arc`
-    /// into N scheduler threads; that program is separate from this chunk.
-    /// See `docs/design/scheduler-environment-decomposition.md` Chunk 8.
+    /// Sibling schedulers share this state. Mutable process state remains in
+    /// each scheduler's process kernel.
     env: Arc<Environment>,
     /// Per-scheduler cache for slot-local context snapshots.
     ///
@@ -433,12 +415,8 @@ pub struct Scheduler {
     /// It is not registered and has no application-controller role. OTP's
     /// interpreted application controller owns application state.
     runtime_helper_pid: ErlPid,
-    /// Per-scheduler I/O glue (Phase 5 of the god-object decomposition).
-    ///
-    /// Bundles `port_table`, the dist inbox channel pair, the idle-wake
-    /// notify, pending noproc wire replies, and the pending halt code.
-    /// All are per-scheduler at v0.6. See `docs/design/sched-decomposition.md`
-    /// Phase 5 and `crates/dreamvm-sched/src/io.rs`.
+    /// Per-scheduler BEAM I/O state: ports, distribution ingress, wake signals,
+    /// pending wire replies, and halt state.
     io: SchedulerIo,
     /// Per-scheduler identity (`1..=N`); `SchedulerId::FIRST` (1) for the single
     /// scheduler the VM constructs today.
@@ -951,11 +929,11 @@ impl Scheduler {
         let slot_context_cache = SlotContextCache::new(&env);
         let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
         let environment = Arc::clone(&env.vm_registries.environment);
+        let kernel = ProcessKernel::from_table(Arc::clone(&atom_table), table);
 
         let mut sched = Self {
             pool: Pool::new(),
-            table,
-            reply_scope: dreamvm_node_substrate::ReplyScope::new(),
+            kernel,
             env: Arc::new(env),
             slot_context_cache,
             runtime_helper_pid,
@@ -1030,7 +1008,7 @@ impl Scheduler {
         let slot_context_cache = SlotContextCache::new(&env);
         let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
         let environment = Arc::clone(&env.vm_registries.environment);
-        let pid_gen = self.table.arc_pid_gen();
+        let pid_gen = self.kernel.table.arc_pid_gen();
         let atom_table = Arc::clone(&env.atom_table);
         let mut table = ProcessTable::with_arc_pid_gen_and_spawn_defaults(
             pid_gen,
@@ -1038,7 +1016,7 @@ impl Scheduler {
             Arc::clone(&env.vm_registries.spawn_defaults),
         );
         table.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
-        if let Some(lookup) = self.table.export_lookup() {
+        if let Some(lookup) = self.kernel.table.export_lookup() {
             table.set_export_lookup(Arc::clone(lookup));
         }
         table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
@@ -1048,7 +1026,7 @@ impl Scheduler {
         // `whereis` on any other. Without this, each sibling kept its own empty
         // registry -> a name registered on one scheduler read as `undefined` on
         // another, the kernel/mnesia startup-burst `{noproc}` race.
-        table.set_name_registry(self.table.name_registry_handle());
+        table.set_name_registry(self.kernel.table.name_registry_handle());
         // Join the primary's node-global ALIAS table (K-A chunk 5e). An alias
         // ref carries no home-scheduler encoding, so a send to an alias must
         // resolve against ONE shared table -- without this each sibling kept its
@@ -1056,21 +1034,25 @@ impl Scheduler {
         // `Task.async`/`Task.await` replies to the task's alias `ref`) running on
         // a different scheduler than the alias owner dropped the message,
         // crashing parallel protocol consolidation in `mix compile` at N>1.
-        table.set_alias_registry(self.table.alias_registry_handle());
+        table.set_alias_registry(self.kernel.table.alias_registry_handle());
         // Join the primary's node-global LIVE-PID set (K-A chunk 5f). A pid homed
         // on / stolen onto a sibling is absent from the caller's per-scheduler
         // process map, so a bare `is_process_alive` read reports a false `false`.
         // Sharing the set lets a cross-scheduler liveness query (OTP's logger
         // asserts `is_process_alive(OlpPid)` on every log event) see every live
         // node-local pid regardless of which scheduler owns it.
-        table.set_live_set(self.table.live_set_handle());
+        table.set_live_set(self.kernel.table.live_set_handle());
         // A task-less local pid for runtime-owned operations. Spawn from the
         // shared generator so it is unique across the scheduler set.
         let runtime_helper_pid = table.spawn(SpawnOpts::default());
+        let kernel = ProcessKernel::from_table_with_scope(
+            atom_table,
+            table,
+            self.kernel.reply_scope(),
+        );
         let sched = Self {
             pool: Pool::new(),
-            table,
-            reply_scope: self.reply_scope.clone(),
+            kernel,
             env,
             slot_context_cache,
             runtime_helper_pid,
@@ -1764,23 +1746,23 @@ impl Scheduler {
     pub fn render_process_snapshot(&self) -> String {
         use std::fmt::Write;
         let mut out = String::from("live processes:\n");
-        let mut pids: Vec<ErlPid> = self.table.iter_pids().collect();
+        let mut pids: Vec<ErlPid> = self.kernel.table.iter_pids().collect();
         // Deterministic order so a wedge reproduction reads the same way
         // across runs.
         pids.sort_by_key(|p| p.id());
         let runtime_helper_pid = self.runtime_helper_pid.clone();
         for pid in pids {
             let status_str = self
-                .table
+                .kernel.table
                 .get(&pid)
                 .map(|p| format!("{:?}", p.status))
                 .unwrap_or_else(|| "<gone>".to_string());
             let name = self
-                .table
+                .kernel.table
                 .name_of_pid(&pid)
                 .map(|n| n.atom().as_str().to_owned());
             let mailbox_len = self
-                .table
+                .kernel.table
                 .get(&pid)
                 .map(|p| p.inbox.message_len())
                 .unwrap_or(0);
@@ -1827,7 +1809,7 @@ impl Scheduler {
             // rendered term so a giant state record doesn't blow the
             // panic message length out.
             if mailbox_len > 0
-                && let Some(proc) = self.table.get(&pid)
+                && let Some(proc) = self.kernel.table.get(&pid)
             {
                 for (i, msg) in proc.inbox.peek_all().into_iter().enumerate() {
                     let rendered = format!("{msg}");
@@ -1862,8 +1844,8 @@ impl Scheduler {
     /// O(n_processes) but called once per idle drive loop iteration, not per
     /// process slot.
     pub fn has_pending_traps(&self) -> bool {
-        self.table.iter_pids().any(|pid| {
-            self.table
+        self.kernel.table.iter_pids().any(|pid| {
+            self.kernel.table
                 .get(&pid)
                 .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
                 .unwrap_or(false)
@@ -1880,7 +1862,7 @@ impl Scheduler {
     /// [`Self::has_pending_traps`] when the question is whether any trap exists,
     /// irrespective of current readiness.
     pub fn has_pollable_traps(&self) -> bool {
-        self.table.has_pending_trap_candidates()
+        self.kernel.table.has_pending_trap_candidates()
     }
 
     /// Borrow this scheduler's native-drive ledger (substrate delta R3):
@@ -1898,12 +1880,12 @@ impl Scheduler {
     /// through the scheduler during execution. At v0.2, BIF wiring passes
     /// the table reference through the call site.
     pub fn process_table(&self) -> &ProcessTable {
-        &self.table
+        &self.kernel.table
     }
 
     /// Mutable borrow of the `ProcessTable`.
     pub fn process_table_mut(&mut self) -> &mut ProcessTable {
-        &mut self.table
+        &mut self.kernel.table
     }
 
     /// Snapshot a resident task's interpreter resume frame for migration tests.
@@ -2037,14 +2019,7 @@ impl Scheduler {
     /// push also pokes the scheduler's idle wake, because a host callback may
     /// finish after the scheduler has parked.
     pub fn host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
-        self.io
-            .host_op_notify_active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        dreamvm_node_substrate::HostOpSender::new(
-            self.io.host_op_tx.clone(),
-            Arc::clone(&self.io.host_op_notify),
-            self.reply_scope.clone(),
-        )
+        self.kernel.host_op_sender()
     }
 
     /// Clone the runtime child-spawn request sender.
@@ -2055,7 +2030,7 @@ impl Scheduler {
     /// `&mut Scheduler` at a slot boundary. Unclaimed successful replies retain
     /// cleanup ownership and queue a reap request when dropped.
     pub fn spawn_child_sender(&self) -> std::sync::mpsc::Sender<SpawnChildRequest> {
-        self.io.spawn_child_tx.clone()
+        self.kernel.spawn_child_sender()
     }
 
     /// Clone the BOUNDED external-ingress `HostOp` sender (v0.8 A4 / substrate R2).
@@ -2067,7 +2042,7 @@ impl Scheduler {
     /// of growing VM memory, while the six compiled-in first-party hosts keep the
     /// unbounded [`Self::host_op_sender`] lane. Both lanes are drained by the same
     /// `drain_host_ops` pass under `&mut ProcessTable`, round-robined so neither
-    /// starves. The bound is `crate::io::EXTERNAL_INGRESS_BOUND`.
+    /// starves. The bound is owned by the process kernel.
     ///
     /// Calling this latches the external-ingress lane ON: until the first
     /// external sender is handed out the bounded lane is provably empty and the
@@ -2076,13 +2051,7 @@ impl Scheduler {
     pub fn host_op_bounded_sender(
         &self,
     ) -> tokio::sync::mpsc::Sender<dreamvm_node_substrate::HostOp> {
-        self.io
-            .external_ingress_active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.io
-            .host_op_notify_active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.io.host_op_bounded_tx.clone()
+        self.kernel.host_op_bounded_sender()
     }
 
     /// A [`NativeCallbackHandle`] for the native-callback-into-BEAM primitive: a
@@ -2114,25 +2083,11 @@ impl Scheduler {
     /// reply) this rides the BOUNDED external-ingress lane -- an off-VM producer
     /// is untrusted, so calling this latches that lane ON exactly as
     /// [`Self::host_op_bounded_sender`] does. The handle deposits its reply sender
-    /// in the shared [`SchedulerIo::eval_pending`] registry and the drain routes
-    /// the reply through the alias registry (the same reply substrate
+    /// in the process kernel and the drain routes the reply through the alias
+    /// registry (the same reply substrate
     /// `Node::call` uses). Clone it at wiring time and hand it to the `Node`.
     pub fn eval_handle(&self) -> dreamvm_node_substrate::EvalHandle {
-        self.io
-            .external_ingress_active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.io
-            .host_op_notify_active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        dreamvm_node_substrate::EvalHandle::new(
-            self.io.host_op_bounded_tx.clone(),
-            self.io.host_op_tx.clone(),
-            Arc::clone(&self.io.eval_pending),
-            self.table.local_node().clone(),
-            self.table.arc_pid_gen().next(),
-            Arc::clone(&self.io.host_op_notify),
-            self.reply_scope.clone(),
-        )
+        self.kernel.eval_handle()
     }
 
     /// Number of transient off-VM eval runners awaiting completion.
@@ -2152,11 +2107,7 @@ impl Scheduler {
     /// handoff leak from an already-registered channel alias.
     #[doc(hidden)]
     pub fn off_vm_eval_pending_count(&self) -> usize {
-        self.io
-            .eval_pending
-            .lock()
-            .expect("eval pending poisoned")
-            .len()
+        self.kernel.off_vm_eval_pending_count()
     }
 
     /// Install a supervised erly host so the scheduler drives its mailbox each
@@ -2188,16 +2139,7 @@ impl Scheduler {
         host: Box<dyn dreamvm_rust_process::DriveRustProcess>,
         native_type: &'static str,
     ) {
-        if let Some(proc) = self.table.get_mut(host.pid())
-            && proc.initial_call.is_none()
-        {
-            proc.initial_call = Some((
-                AtomIndex::pack(erly_symbols::Atom::known("dreamvm_native"), 0, 0),
-                AtomIndex::pack(erly_symbols::Atom::known(native_type), 0, 0),
-                0,
-            ));
-        }
-        self.io.rust_hosts.push(host);
+        self.kernel.install_rust_host(host, native_type);
     }
 
     /// Clone this scheduler's authoritative-read query sender (ADR 0015 C10).
@@ -2214,7 +2156,7 @@ impl Scheduler {
     pub fn substrate_query_sender(
         &self,
     ) -> std::sync::mpsc::Sender<dreamvm_node_substrate::SubstrateQuery> {
-        self.io.query_tx.clone()
+        self.kernel.substrate_query_sender()
     }
 
     /// Clone this scheduler's cross-scheduler inbox sender (multi-scheduler R2).
@@ -2272,7 +2214,7 @@ impl Scheduler {
         >,
         home_of: Box<dyn Fn(&erly_symbols::Pid) -> usize + Send + Sync>,
     ) {
-        self.table
+        self.kernel.table
             .install_cross_sched_outbox(home, senders, home_of);
     }
 
@@ -2810,7 +2752,7 @@ impl Scheduler {
         // `erl_crash_dump.c::print_process_info` via `erts_lookup_function_info`
         // which walks the code index to map a pc to `{Module, Function, Arity}`.
         dump.processes = self
-            .table
+            .kernel.table
             .process_snapshot()
             .into_iter()
             .map(|s| {
@@ -2821,7 +2763,7 @@ impl Scheduler {
                 // matches s.pid.  O(n) over process count; acceptable on the
                 // fault path.
                 let current_function = self
-                    .table
+                    .kernel.table
                     .iter_pids()
                     .find(|pid| format!("{pid}") == s.pid)
                     .and_then(|pid| self.pool.get_task(&pid))
@@ -3022,7 +2964,7 @@ impl Scheduler {
     /// instruction after `wait_timeout`) into `c_p->i` on expiry
     /// (`emu/msg_instrs.tab` `wait.src`/`wait.int`).
     pub(crate) fn resume_after_timeout(&mut self, pid: &ErlPid) {
-        if let Some(timeout_ip) = self.table.take_receive_timeout_resume_ip(pid)
+        if let Some(timeout_ip) = self.kernel.table.take_receive_timeout_resume_ip(pid)
             && let Some(task) = self.pool.get_task_mut(pid)
         {
             task.interp.ip = timeout_ip;
@@ -3030,7 +2972,7 @@ impl Scheduler {
     }
 
     pub(crate) fn sync_task_priority(&mut self, pid: &ErlPid) {
-        let flag_prio = self.table.get(pid).map(|p| p.flags.priority);
+        let flag_prio = self.kernel.table.get(pid).map(|p| p.flags.priority);
         if let (Some(prio), Some(task)) = (flag_prio, self.pool.get_task_mut(pid)) {
             task.priority = Priority::from_process_priority(prio);
         }
@@ -3044,7 +2986,7 @@ impl Scheduler {
     ///
     /// OTP: `erts_set_process_priority` (`erl_process.c:9456-9470`).
     pub fn set_process_priority(&mut self, pid: &ErlPid, prio: dreamvm_process::ProcessPriority) {
-        if let Some(proc) = self.table.get_mut(pid) {
+        if let Some(proc) = self.kernel.table.get_mut(pid) {
             proc.flags.priority = prio;
         }
         self.sync_task_priority(pid);
@@ -3072,12 +3014,12 @@ impl Scheduler {
     /// a non-message signal is enqueued in the outer queue.
     pub fn wake_for_signal(&mut self, pid: ErlPid) {
         if self
-            .table
+            .kernel.table
             .get(&pid)
             .map(|p| p.wake_eligible())
             .unwrap_or(false)
         {
-            if let Some(proc) = self.table.get_mut(&pid) {
+            if let Some(proc) = self.kernel.table.get_mut(&pid) {
                 proc.status = ProcessStatus::Runnable;
             }
             self.sync_task_priority(&pid);
@@ -3088,7 +3030,7 @@ impl Scheduler {
         // fatal exits and direct exit/2 interrupt. A trapped linked exit waits
         // for the I/O result, preserving OTP's signal ordering.
         let interrupt = self
-            .table
+            .kernel.table
             .get(&pid)
             .map(|p| {
                 matches!(p.status, ProcessStatus::TrapWaiting)
@@ -3320,7 +3262,7 @@ impl Scheduler {
     /// scheduler. For "no runnable work", use `process_count() == 0` or
     /// check for `RunResult::Drained` from `run_one()`.
     pub fn is_process_table_empty(&self) -> bool {
-        self.table.is_empty()
+        self.kernel.table.is_empty()
     }
 }
 
@@ -6738,9 +6680,7 @@ mod tests {
         }
     }
 
-    /// An empty `HostOp` channel is a no-op: `run_one` on a fresh scheduler
-    /// behaves exactly as before C2 (the N=1 byte-identical guarantee -- no
-    /// host drives the channel in any current test).
+    /// An empty `HostOp` channel does not change a fresh scheduler's result.
     #[test]
     fn host_op_drain_empty_channel_is_noop() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
@@ -6752,13 +6692,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // External-ingress lane tests (v0.8 A4 / substrate R2)
+    // Bounded external-ingress tests
     // -----------------------------------------------------------------------
 
-    /// An op pushed onto the BOUNDED external-ingress lane drains and executes
-    /// under `run_one`, exactly as a first-party op does -- the substrate half
-    /// of v0.8 A4. Handing out the bounded sender latches the lane active, so
-    /// the drain's round-robin arm inspects it.
+    /// Bounded external ingress executes through the ordinary scheduler pass.
     #[test]
     fn external_ingress_lane_drains_and_executes() {
         use dreamvm_node_substrate::{HostOp, SendDest};
@@ -6790,9 +6727,7 @@ mod tests {
 
     /// Both `HostOp` lanes drain in a single `run_one` once external ingress is
     /// active: a first-party (unbounded) op and an external (bounded) op both
-    /// land after one pass, so neither lane starves the other. This also guards
-    /// that the first-party lane stays fully served under the round-robin arm
-    /// (v0.8 A4 test (c)/(d)).
+    /// land after one pass, so neither lane starves the other.
     #[test]
     fn both_host_op_lanes_drain_in_one_pass() {
         use dreamvm_node_substrate::{HostOp, SendDest};
@@ -6842,7 +6777,7 @@ mod tests {
     /// independent of what running the target process does with its messages.
     #[test]
     fn bounded_lane_is_capped_per_drain_pass() {
-        use crate::io::EXTERNAL_INGRESS_BOUND;
+        use crate::process_kernel::EXTERNAL_INGRESS_BOUND;
         use dreamvm_node_substrate::{HostOp, SendDest};
         use dreamvm_term::Term as DreamTerm;
 
@@ -6850,16 +6785,11 @@ mod tests {
 
         // A test channel WIDER than the cap so the whole over-cap burst buffers
         // without any single send awaiting; the drain exercised is the real one.
-        let (tx, rx) = tokio::sync::mpsc::channel::<HostOp>(EXTERNAL_INGRESS_BOUND + 16);
-        sched.io.host_op_bounded_tx = tx;
-        sched.io.host_op_bounded_rx = rx;
-        sched
-            .io
-            .external_ingress_active
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let tx = sched
+            .kernel
+            .replace_bounded_ingress_for_test(EXTERNAL_INGRESS_BOUND + 16);
 
         let pid = spawn_waiting_pid(&mut sched);
-        let tx = sched.io.host_op_bounded_tx.clone();
 
         // Stuff cap + overflow ops onto the bounded lane.
         let overflow = 2usize;
@@ -6875,7 +6805,7 @@ mod tests {
         // One drain pass takes AT MOST the cap; the remainder is left buffered.
         let _ = sched.run_one();
         assert_eq!(
-            sched.io.host_op_bounded_rx.len(),
+            sched.kernel.bounded_ingress_len_for_test(),
             overflow,
             "a single drain pass must leave the over-cap remainder buffered"
         );
@@ -6883,7 +6813,7 @@ mod tests {
         // The next pass drains the leftover (a dead target is a benign no-op).
         let _ = sched.run_one();
         assert_eq!(
-            sched.io.host_op_bounded_rx.len(),
+            sched.kernel.bounded_ingress_len_for_test(),
             0,
             "the over-cap remainder must drain on the following pass"
         );
@@ -6901,25 +6831,14 @@ mod tests {
     async fn external_ingress_awaits_until_drained() {
         use dreamvm_node_substrate::{HostOp, SendDest};
         use dreamvm_term::Term as DreamTerm;
-        use std::sync::atomic::Ordering;
         use tokio::sync::mpsc::error::TrySendError;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
 
-        // Shrink the bounded lane to capacity 1 so a single extra op exceeds
-        // the bound, then latch the lane active. Overriding the `pub` channel
-        // fields is legitimate test setup -- the drain exercised is the real
-        // `drain_host_ops`.
-        let (tx, rx) = tokio::sync::mpsc::channel::<HostOp>(1);
-        sched.io.host_op_bounded_tx = tx;
-        sched.io.host_op_bounded_rx = rx;
-        sched
-            .io
-            .external_ingress_active
-            .store(true, Ordering::Relaxed);
+        // Shrink the lane so one extra operation exercises backpressure.
+        let tx = sched.kernel.replace_bounded_ingress_for_test(1);
 
         let pid = spawn_waiting_pid(&mut sched);
-        let tx = sched.io.host_op_bounded_tx.clone();
 
         let op = |n: i64| HostOp::Send {
             from: pid.clone(),

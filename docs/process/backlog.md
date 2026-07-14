@@ -189,15 +189,6 @@ Current quality-of-life candidates:
   destructor are not visible to the pass. Close that residual only with an
   allocation/ownership design that can count the physical box once without
   guessing through shared references.
-- **Finish the shared process-kernel extraction.** The coarse, additive
-  `native-processes` -> `beam` feature boundary, native-only example, forbidden
-  dependency checks, and feature-unification fixture are implemented. The
-  existing BEAM `Scheduler` must still contain and delegate common process
-  ownership, host ingress, native host/fiber driving, timers, and shutdown to
-  `ProcessKernel`. Until then the two drive paths can drift even though they use
-  the same lower-level process types. Keep the acceptance graph and public
-  surface unchanged while completing this behavior-neutral refactor. See
-  `docs/design/native-process-capability-boundary.md`.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`. Process-home lifecycle, node monitoring,
   timers, calls, replies, and fiber eval now stay behind scheduler-owned

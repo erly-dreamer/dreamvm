@@ -84,9 +84,8 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
 - the default `dreamvm-native` feature set links the BEAM engine. Rust-only
   applications may disable default features and enable `native-processes` to
   omit bytecode execution, BIF implementations, ETS, ports, distribution, and
-  code loading. The BEAM scheduler and native process kernel still have some
-  duplicated lifecycle-driving code; see the
-  [native-process compile boundary](design/native-process-capability-boundary.md);
+  code loading. The [native-process compile boundary](design/native-process-capability-boundary.md)
+  describes the exact dependency and runtime contract;
 - named embedded VMs can configure distribution and EPMD, and `LocalCluster`
   can establish an in-process full mesh. The facade does not provide sparse or
   dynamic membership, production discovery, or an automatic reconnect loop;
