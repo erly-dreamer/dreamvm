@@ -184,15 +184,15 @@ pub(crate) fn decode_type_table(raw: Option<&[u8]>) -> Result<Vec<BeamType>, Dis
 }
 
 /// The BEAM `Type` chunk's format version, or `None` when the module carries no
-/// `Type` chunk. Reads the chunk's 4-byte version header -- the same word
+/// `Type` chunk. Reads the chunk's 4-byte version header, the same word
 /// [`decode_type_table`] validates against `VERSION_26 | VERSION_27 |
 /// VERSION_29`.
 ///
 /// Surfaced (on [`crate::Disassembly`]) so a consumer can mirror OTP's trust
 /// posture without re-parsing the chunk: OTP structurally validates and trusts
-/// v3/v4 but discards v2 wholesale (`init_fallback_type_table`,
-/// `beam_file.c`). The decoder itself stays version-agnostic once the header
-/// passes its `matches!` gate, so the version is not otherwise observable.
+/// v3/v4 but discards v2 (`init_fallback_type_table`, `beam_file.c`). The
+/// decoder itself stays version-agnostic once the header passes its
+/// `matches!` gate, so the version is not otherwise observable.
 ///
 /// Only meaningful alongside a successful [`decode_type_table`]: it returns the
 /// raw header value without re-validating it, and `disassemble` reads it only
@@ -203,12 +203,12 @@ pub(crate) fn type_chunk_version(raw: Option<&[u8]>) -> Option<u32> {
 }
 
 /// Whether `table`'s first entry is the "any type" sentinel OTP's loader
-/// requires at index 0 for the versions it structurally validates -- OTP 27/28
+/// requires at index 0 for the versions it structurally validates: OTP 27/28
 /// (v3) and OTP 29 (v4). See `beam_file.c` `parse_type_chunk_data`:
 /// `LoadAssert(entries[0].type_union == BEAM_TYPE_ANY)` alongside the
 /// empty-range `LoadAssert(entries[0].min > entries[0].max)`. Older chunks are
-/// discarded wholesale by OTP (`init_fallback_type_table`) and never validated,
-/// so this returns `true` for them -- erly must not reject what OTP accepts.
+/// discarded by OTP (`init_fallback_type_table`) and never validated, so this
+/// returns `true` for them: erly must not reject what OTP accepts.
 ///
 /// The sentinel is the full primary-kind set for the version (see
 /// [`ANY_KIND_COUNT_V29`] / [`ANY_KIND_COUNT_V27`]) and carries no numeric
@@ -336,7 +336,7 @@ mod tests {
     }
 
     /// Wire bits of the OTP 29 any-type sentinel: all thirteen primary bits,
-    /// no metadata -- what the compiler emits at index 0 and the loader
+    /// no metadata. What the compiler emits at index 0 and the loader
     /// requires there.
     const ANY_SENTINEL_V29_BITS: u16 = (1 << ANY_KIND_COUNT_V29) - 1;
 

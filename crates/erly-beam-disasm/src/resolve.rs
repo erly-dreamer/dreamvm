@@ -4,9 +4,8 @@
 //! The table-only resolutions (atoms, literals, floats, fp-registers,
 //! alloc-lists, lists) already happened in the operand decoder. What
 //! remains needs to know *which operand position* of *which opcode*
-//! carries an import / string / lambda index. Those positions are
-//! verified against `beam_disasm.erl`'s `resolve_inst` clauses; the
-//! cited line numbers are for the OTP checkout under `~/github`.
+//! carries an import / string / lambda index. Those positions follow
+//! `beam_disasm.erl`'s `resolve_inst` clauses.
 
 use erly_beam_format::{Import, LineFile, LineTable, ParsedBeam};
 use erly_symbols::Atom;
@@ -233,7 +232,7 @@ fn upgrade_string(
 /// Size]`. Where `Type` is the atom `string`, `Val` is a StrT byte
 /// offset and `Size` the byte length; replace `Val` with the resolved
 /// bytes so the segment reads `[string, Seg, Unit, Flags, <bytes>,
-/// Size]` -- the same shape `beam_disasm` produces via `{string,Bin}`.
+/// Size]`, the same shape `beam_disasm` produces via `{string,Bin}`.
 /// Non-string segments and any malformed group shape are left untouched
 /// (no fabrication); a real divergence then surfaces in the oracle.
 fn upgrade_bs_create_bin(args: &mut [Operand], table: &FunctionTable) -> Result<(), DisasmError> {

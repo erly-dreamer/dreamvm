@@ -24,8 +24,8 @@ use crate::types::BeamType;
 /// One decoded BEAM operand.
 ///
 /// Variants map to the compact-term tags plus the resolve-pass
-/// upgrades. This is the faithful wire-order representation, not
-/// `beam_disasm`'s per-instruction tuple regrouping (see scope doc).
+/// upgrades. This is the wire-order representation, not
+/// `beam_disasm`'s per-instruction tuple regrouping.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
     /// `u` tag: untagged unsigned (counts, arities, flags, and raw
@@ -465,7 +465,7 @@ impl IntValue {
     /// (`build_arg` / `decode_negative`), so a value beyond `i64` is a
     /// legitimate operand, not corruption. Values inside `i64` stay
     /// [`Operand::Integer`]; the spill becomes [`Operand::BigInteger`]
-    /// carrying the canonical [`BigInt`] wire shape. Never errors -- the
+    /// carrying the canonical [`BigInt`] wire shape. Never errors: the
     /// value is always representable, in one variant or the other.
     fn into_integer_operand(self) -> Operand {
         match self {

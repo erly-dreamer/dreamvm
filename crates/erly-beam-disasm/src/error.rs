@@ -1,10 +1,9 @@
 //! Disassembler errors.
 //!
-//! Format-crate tier: every malformed or truncated `Code` byte
-//! surfaces as a typed variant here, never a panic and never a
-//! fabricated operand. Each variant carries enough context (byte
-//! offset, opcode number, out-of-range index) to locate the fault.
-//! See the scope doc's trust model.
+//! Every malformed or truncated `Code` byte surfaces as a typed
+//! variant here, never a panic and never a fabricated operand. Each
+//! variant carries enough context (byte offset, opcode number,
+//! out-of-range index) to locate the fault.
 
 use std::fmt;
 

@@ -60,7 +60,7 @@ pub struct Instruction {
     /// index resolves against a `Line` chunk. `beam_disasm` rewrites
     /// `{line,[{u,Index}]}` to `{line,[{location,File,Line}]}`; we
     /// keep the raw operand in `args` and surface the resolved
-    /// location here so the faithful operand list stays lossless.
+    /// location here so the operand list stays lossless.
     /// `None` when the module has no `Line` chunk or the index is the
     /// zero sentinel.
     pub location: Option<SourceLocation>,
@@ -87,6 +87,13 @@ pub(crate) struct RawInstruction {
 /// string / lambda / line tables. The whole module is required (not
 /// just the `Code` bytes) because resolution is the product: a bare
 /// operand index is not a disassembly.
+///
+/// # Errors
+///
+/// Returns [`DisasmError`] for any malformed byte in the `Code` chunk
+/// or a referenced sibling table: a truncated sub-header, an unknown
+/// opcode, a compact-term operand with an unsupported tag, or a table
+/// index that runs past the end of its chunk.
 pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
     let code = beam
         .chunk(b"Code")
@@ -169,7 +176,7 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
 }
 
 /// Extract the module's own source path from the `CInf` chunk's
-/// `source` compile-info key -- the same value `beam_disasm` uses to
+/// `source` compile-info key, the same value `beam_disasm` uses to
 /// name line locations in the module source. `CInf` is
 /// `term_to_binary([{version,_},{options,_} | CompileInfo])`, a proplist
 /// of `{atom, value}` tuples. Returns `None` when `CInf` is absent,
@@ -189,8 +196,8 @@ fn cinf_source(beam: &ParsedBeam) -> Option<String> {
     })
 }
 
-/// Convert an Erlang string term -- a proper list of character codes,
-/// or a binary -- to a Rust `String`. `None` for any other shape.
+/// Convert an Erlang string term (a proper list of character codes,
+/// or a binary) to a Rust `String`. `None` for any other shape.
 fn term_to_string(term: &Term) -> Option<String> {
     match term {
         Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
