@@ -1,28 +1,88 @@
-//! Read-only decoder for the structured term returned by OTP's
-//! `cprof:analyse/0,1,2`.
+//! Decode the structured term that OTP's `cprof:analyse/0,1,2` returns
+//! into typed per-module and per-function call-count data.
 //!
-//! `cprof` is OTP's call-count profiler. Unlike `eprof` (text file) and
-//! `fprof` (binary trace file), cprof returns its result in-process as
-//! an Erlang term. To consume it post-mortem, callers serialise the term
-//! via `term_to_binary/1` and persist the bytes; this crate decodes
-//! those bytes into typed [`CprofAnalysis`] values.
-//!
-//! Layer 3 composition crate. [`parse_bytes`] is sans-io; [`parse_term`]
-//! is pure. No tokio, no async-std, no salsa (ADR 0002 / 0003).
-//!
-//! See `docs/crates/erly-cprof.md` for the full scope, format details,
-//! and trust model.
+//! `cprof` is Erlang/OTP's call-count profiler. It counts how many
+//! times each function is called while the counters are active, without
+//! the timing overhead of `fprof` or `eprof`. The result comes back as
+//! an in-process Erlang term rather than a file: callers serialise it
+//! with `term_to_binary/1` to inspect it later or off-VM. This crate
+//! reads those bytes (or a pre-decoded [`erly_etf::Term`]) into a typed
+//! [`CprofAnalysis`].
 //!
 //! ## Quick start
 //!
-//! ```no_run
-//! # let etf_bytes: Vec<u8> = vec![];
-//! let analysis = erly_cprof::parse_bytes(&etf_bytes).unwrap();
-//! println!("total calls: {}", analysis.total_call_count());
-//! for module in analysis.modules() {
-//!     println!("  {}: {}", module.module.as_str(), module.mod_call_count);
-//! }
 //! ```
+//! // ETF bytes for `{0, []}`: a `cprof:analyse(0)` result with zero
+//! // total calls and an empty module list. Real recordings carry one
+//! // entry per module and per function; the shape is the same.
+//! let bytes: &[u8] = &[
+//!     131,            // ETF version magic
+//!     104, 2,         // SMALL_TUPLE_EXT, arity 2
+//!     97, 0,          // SMALL_INTEGER_EXT: AllCallCount = 0
+//!     106,            // NIL_EXT: empty module list
+//! ];
+//! let analysis = erly_cprof::parse_bytes(bytes).unwrap();
+//! assert_eq!(analysis.total_call_count(), 0);
+//! assert!(analysis.modules().is_empty());
+//! ```
+//!
+//! ## Background
+//!
+//! If you are coming from Rust and have not used cprof: it is the
+//! lightest of Erlang's three built-in profilers. `eprof` produces a
+//! text report, `fprof` writes a binary trace file, and `cprof` only
+//! bumps per-function counters, so it adds near-zero runtime overhead.
+//! The trade-off is that cprof gives call counts and nothing else: no
+//! timing, no call graph, no allocations. The return term of
+//! `cprof:analyse/0` has the shape
+//! `{AllCallCount, [{Module, ModCallCount, [{{Module, Function, Arity}, FuncCallCount}, ...]}, ...]}`,
+//! sorted by descending call count. [`parse_bytes`] and [`parse_term`]
+//! accept the aggregate 2-tuple shape (from `analyse/0` and
+//! `analyse(Limit)`) and the single-module 3-tuple shape (from
+//! `analyse(Module)` and `analyse(Module, Limit)`), lifting the latter
+//! to a one-element [`CprofAnalysis`].
+//!
+//! ## Main entry points
+//!
+//! - [`parse_bytes`] - decode ETF bytes (with the leading 131 version
+//!   byte) of a `cprof:analyse` return term.
+//! - [`parse_term`] - decode a pre-decoded [`erly_etf::Term`], for
+//!   callers that already drove `erly-etf` themselves.
+//! - [`probe`] - cheap byte-level check for whether a slice looks like
+//!   cprof output. Useful when routing bytes between several erly
+//!   format decoders.
+//! - [`CprofAnalysis`] - the typed result: total call count plus one
+//!   [`CprofModule`] per analysed module.
+//! - [`CprofError`] - typed errors for each failure mode (bad ETF, wrong
+//!   shape, malformed count, malformed MFA).
+//!
+//! ## Related crates
+//!
+//! - [`erly_etf`] - the external term format decoder these bytes come
+//!   from. [`parse_term`] takes its [`erly_etf::Term`] directly.
+//! - [`erly_symbols`] - the [`Atom`](erly_symbols::Atom) and
+//!   [`Mfa`](erly_symbols::Mfa) identity types embedded in the parsed
+//!   result.
+//! - `erly-cprof-blocking`, `erly-cprof-tokio` - runtime clients that
+//!   drive `cprof:start/*`, `stop/0`, `restart/0`, and `analyse/*`
+//!   over a dist connection and feed the reply through this parser.
+//! - `erly-eprof`, `erly-fprof` - sibling decoders for the other two
+//!   Erlang profilers' output formats.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io and pure: no sockets, no runtime, no threads, no logging.
+//! The public surface is std-only plus `erly-etf`, `erly-symbols`, and
+//! `thiserror`.
+//!
+//! The `serde` feature (off by default) adds `Serialize` and
+//! `Deserialize` derives on the public types; [`CprofError`] is not
+//! serde-derived, since errors are returned at the call site rather
+//! than persisted.
+//!
+//! Read-only: this crate decodes recorded cprof output. Starting,
+//! stopping, and driving cprof live is the job of the sibling client
+//! crates.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -57,9 +117,9 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<CprofAnalysis, CprofError> {
 
 /// Parse a pre-decoded [`erly_etf::Term`] into a [`CprofAnalysis`].
 ///
-/// Suitable for callers who already drove `erly-etf` themselves (e.g.
-/// inside a salsa query graph that decodes once and feeds the term to
-/// multiple consumers).
+/// Use this when you already decoded the bytes through `erly-etf` (for
+/// example, to feed the same term to several decoders). For the common
+/// case of parsing ETF bytes directly, [`parse_bytes`] is shorter.
 ///
 /// Accepts two top-level shapes:
 /// - 2-tuple `{AllCallCount, ModList}` from `analyse/0` or

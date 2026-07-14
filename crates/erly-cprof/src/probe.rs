@@ -1,40 +1,40 @@
 /// Returns `true` if `bytes` look like ETF-encoded `cprof:analyse/0`,
 /// `cprof:analyse/1`, or `cprof:analyse/2` output.
 ///
-/// # Structural check (per ADR 0018)
+/// # Structural check
 ///
 /// All checks are raw byte reads; no ETF decode is performed.
 ///
 /// OTP ETF tag constants (from `erts/emulator/beam/external.h`):
 /// - `VERSION_MAGIC`       = 131 (0x83)
 /// - `SMALL_TUPLE_EXT`     = 104 (`'h'`)
-/// - `LARGE_TUPLE_EXT`     = 105 (`'i'`) -- cprof never produces this, rejected
+/// - `LARGE_TUPLE_EXT`     = 105 (`'i'`); cprof never produces this, rejected
 /// - `SMALL_INTEGER_EXT`   =  97 (`'a'`)
 /// - `INTEGER_EXT`         =  98 (`'b'`)
 /// - `SMALL_BIG_EXT`       = 110 (`'n'`)
-/// - `ATOM_EXT`            = 100 (`'d'`) -- 2-byte len prefix
-/// - `SMALL_ATOM_EXT`      = 115 (`'s'`) -- 1-byte len prefix
-/// - `ATOM_UTF8_EXT`       = 118 (`'v'`) -- 2-byte len prefix
-/// - `SMALL_ATOM_UTF8_EXT` = 119 (`'w'`) -- 1-byte len prefix
+/// - `ATOM_EXT`            = 100 (`'d'`), 2-byte length prefix
+/// - `SMALL_ATOM_EXT`      = 115 (`'s'`), 1-byte length prefix
+/// - `ATOM_UTF8_EXT`       = 118 (`'v'`), 2-byte length prefix
+/// - `SMALL_ATOM_UTF8_EXT` = 119 (`'w'`), 1-byte length prefix
 ///
 /// ## Two-tuple aggregate form
 ///
 /// ```text
-/// bytes[0] = 0x83                        -- ETF version
-/// bytes[1] = 104                         -- SMALL_TUPLE_EXT
-/// bytes[2] = 2                           -- arity 2
-/// bytes[3] = one of {97, 98, 110}        -- integer tag (AllCallCount)
+/// bytes[0] = 0x83                        // ETF version
+/// bytes[1] = 104                         // SMALL_TUPLE_EXT
+/// bytes[2] = 2                           // arity 2
+/// bytes[3] = one of {97, 98, 110}        // integer tag (AllCallCount)
 /// ```
 ///
 /// ## Three-tuple single-module form
 ///
 /// ```text
-/// bytes[0] = 0x83                        -- ETF version
-/// bytes[1] = 104                         -- SMALL_TUPLE_EXT
-/// bytes[2] = 3                           -- arity 3
-/// bytes[3] = atom tag                    -- first element: module atom
-/// bytes[4..]= atom length + content      -- variable; skip to second element
-/// second_element_tag = one of {97,98,110} -- integer tag (ModCallCount)
+/// bytes[0] = 0x83                        // ETF version
+/// bytes[1] = 104                         // SMALL_TUPLE_EXT
+/// bytes[2] = 3                           // arity 3
+/// bytes[3] = atom tag                    // first element: module atom
+/// bytes[4..]= atom length + content      // variable; skip to second element
+/// second_element_tag = one of {97,98,110} // integer tag (ModCallCount)
 /// ```
 ///
 /// The three-tuple form is distinguished from `erly-boot-script` (which is

@@ -96,11 +96,10 @@ pub struct CprofFunction {
     pub call_count: u64,
 }
 
-/// MFA in arity form. Source-compatible alias for [`erly_symbols::Mfa`]
-/// per ADR 0019. cprof's term carries `{Module, FunctionName, Arity}` as
-/// a non-negative integer; the canonical type uses `u32` for parser
-/// permissiveness. `Display` formats as `module:function/arity` with
-/// Erlang-convention atom quoting. `to_mfa_string()` is no longer
-/// available; use `mfa.to_string()` instead.
-/// Consumers can migrate to `erly_symbols::Mfa` directly.
+/// MFA in arity form: `{Module, Function, Arity}`.
+///
+/// Re-export of [`erly_symbols::Mfa`] so consumers do not need a direct
+/// `erly-symbols` dependency. `Display` formats as `module:function/arity`
+/// with Erlang-convention atom quoting; use `mfa.to_string()` for the
+/// string form.
 pub use erly_symbols::Mfa as CprofMfa;
