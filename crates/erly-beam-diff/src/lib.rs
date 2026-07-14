@@ -1,23 +1,96 @@
 //! Structural diff over two compiled BEAM modules.
 //!
-//! Input is a pair of [`CompiledModule`] values (typically produced
-//! from a [`erly_beam_format::ParsedBeam`] via [`from_parsed_beam`]);
-//! output is a [`ModuleDiff`] enumerating what changed across exports,
-//! imports, attributes, behaviours, compile info, and the absform-
-//! derived surface (when `Dbgi` is present on both sides).
+//! Compare two [`CompiledModule`] values and get back a [`ModuleDiff`]
+//! enumerating what changed across exports, imports, attributes,
+//! behaviours, compile info, and (when `Dbgi` is present on both sides)
+//! the abstract-form surface: records, callbacks, and function
+//! presence.
 //!
-//! The crate decides nothing about whether a change is *safe* for hot
-//! code reload -- that is the HCR safety analyser's job at a higher tier;
-//! this crate only surfaces the *shape* of the change,
-//! deduplicated
-//! and normalised, so consumers do not redo per-chunk sifting work.
+//! The crate surfaces the *shape* of a change. It does not decide
+//! whether a change is safe for hot code reload; that classification is
+//! policy for a higher-layer consumer.
 //!
-//! See `docs/crates/erly-beam-diff.md` for scope, performance budget,
-//! test strategy, trust model, and the open questions whose
-//! resolution will affect the type bodies below.
+//! ## Quick start
 //!
-//! Layer 3 per ADR 0001 (depends on `erly-symbols`, `erly-beam-format`,
-//! `erly-erl-ast`, and `erly-etf`). Sans-io per ADR 0002.
+//! ```
+//! use std::collections::BTreeSet;
+//!
+//! use erly_beam_diff::{CompiledModule, diff_modules};
+//! use erly_etf::Term;
+//! use erly_symbols::{Atom, ModuleRef};
+//!
+//! fn module(name: &str) -> CompiledModule {
+//!     CompiledModule {
+//!         module: ModuleRef::Erlang(Atom::known(name)),
+//!         exports: Vec::new(),
+//!         imports: Vec::new(),
+//!         attributes: Vec::new(),
+//!         compile_info: Vec::new(),
+//!         behaviours: BTreeSet::new(),
+//!         compiler_version: None,
+//!         source: None,
+//!         abstract_form: None,
+//!     }
+//! }
+//!
+//! let left = module("m");
+//!
+//! let mut right = module("m");
+//! right.attributes.push((Atom::known("vsn"), Term::SmallInteger(2)));
+//!
+//! let diff = diff_modules(&left, &right);
+//!
+//! assert!(diff.attributes.added.contains_key(&Atom::known("vsn")));
+//! assert!(!diff.is_empty());
+//! ```
+//!
+//! ## Background
+//!
+//! A compiled `.beam` file is an IFF container of typed chunks: `ExpT`
+//! (exports), `ImpT` (imports), `Attr` (module attributes), `CInf`
+//! (compile info), and `Dbgi` (debug info, including the Erlang
+//! abstract forms). Comparing two `.beam` files byte-by-byte is noisy:
+//! recompiling the same source can shift line tables and reorder the
+//! literal pool. This crate lifts the chunks to typed values (via
+//! `erly-beam-format` and `erly-erl-ast`) and reports the structural
+//! delta, axis by axis.
+//!
+//! If you are coming from the BEAM side: this is the typed, decomposed
+//! counterpart of `beam_lib:cmp/2`. Where `beam_lib:cmp/2` returns
+//! `ok | {error, Reason}`, this crate hands back a [`ModuleDiff`] you
+//! can pattern-match on.
+//!
+//! ## Main entry points
+//!
+//! - [`from_parsed_beam`] decodes a single
+//!   [`erly_beam_format::ParsedBeam`] into a [`CompiledModule`]. This
+//!   is the side that can fail (chunk decode or absform parse errors).
+//! - [`diff_modules`] walks two `CompiledModule` values once and
+//!   produces a [`ModuleDiff`]. Total over both inputs; never fails.
+//! - [`CompiledModule`] and [`ModuleDiff`] are the input and output
+//!   types. Every axis of `ModuleDiff` exposes an `is_empty()` helper.
+//!
+//! ## Related crates
+//!
+//! - `erly-beam-format` parses `.beam` bytes into the `ParsedBeam` view
+//!   this crate consumes.
+//! - `erly-erl-ast` parses the abstract-form term from `Dbgi` into
+//!   typed `Form`s.
+//! - `erly-etf` carries the `Term` values used in attribute and
+//!   compile-info entries.
+//! - `erly-symbols` provides the identity types (`Atom`, `ModuleRef`,
+//!   `FunctionRef`) shared across the toolbox.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Pure data. No I/O, no async, no logging. Every public type is
+//! `Send + Sync + 'static`.
+//!
+//! The crate reports *presence* diffs (a record was added, an export
+//! was removed) rather than *body* diffs (how a function's clauses
+//! changed). Signature, spec, type, and function-body diff belong to
+//! higher-layer consumers. See the `absform` field on [`ModuleDiff`]
+//! for the boundary.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -42,23 +115,23 @@ use erly_beam_format::ParsedBeam;
 /// Pulls the relevant chunks (`ExpT`, `ImpT`, `Attr`, `CInf`, `Dbgi`)
 /// via the `ParsedBeam` accessors and decodes each. Stripped binaries
 /// (`Dbgi` absent or non-Erlang) flow into `abstract_form: None`; the
-/// downstream diff degrades gracefully to chunk-only comparison.
+/// downstream diff then degrades to chunk-only comparison.
 ///
-/// Errors:
-/// - [`BeamDiffError::BeamFormat`] if a chunk decode fails upstream.
-/// - [`BeamDiffError::ErlAst`] if absform parsing fails.
-/// - [`BeamDiffError::MissingModuleAtom`] if the input has no atom-table
-///   entry (rare; representable for hand-rolled inputs).
+/// # Errors
+///
+/// Returns [`BeamDiffError::BeamFormat`] if a chunk decode fails
+/// upstream, [`BeamDiffError::ErlAst`] if absform parsing fails, or
+/// [`BeamDiffError::MissingModuleAtom`] if the input has no atom-table
+/// entry (rare; representable for hand-rolled inputs).
 pub fn from_parsed_beam(parsed: &ParsedBeam<'_>) -> Result<CompiledModule, BeamDiffError> {
     build::from_parsed_beam(parsed)
 }
 
-/// Walk two [`CompiledModule`] values once and produce a
-/// [`ModuleDiff`].
+/// Walk two [`CompiledModule`] values once and produce a [`ModuleDiff`].
 ///
-/// Total over both inputs. By construction-time both inputs were
-/// valid enough to build, so the diff itself cannot fail. Each axis
-/// is computed independently.
+/// Total over both inputs. Because both inputs were already constructed
+/// successfully, the diff itself cannot fail. Each axis is computed
+/// independently.
 pub fn diff_modules(left: &CompiledModule, right: &CompiledModule) -> ModuleDiff {
     diff::diff_modules(left, right)
 }

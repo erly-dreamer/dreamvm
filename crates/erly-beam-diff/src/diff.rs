@@ -1,9 +1,9 @@
 //! Walk two [`CompiledModule`] values once and produce a [`ModuleDiff`].
 //!
-//! Total over both inputs. No errors: by construction-time both inputs
-//! were valid enough to build, so the diff itself cannot fail. Each
-//! axis is computed independently; the order below matches the field
-//! order in [`ModuleDiff`].
+//! Total over both inputs. No errors: because both inputs were
+//! constructed successfully, the diff itself cannot fail. Each axis is
+//! computed independently; the order below matches the field order in
+//! [`ModuleDiff`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -118,9 +118,8 @@ fn diff_imports(
 /// Group a proplist into a `BTreeMap<Atom, Vec<Term>>` so multiset
 /// comparison can run per-key.
 ///
-/// Order under each key preserves source order; the v0.1 diff
-/// compares value vectors as ordered sequences (open question 3 in
-/// the scope doc).
+/// Order under each key preserves source order; the diff compares
+/// value vectors as ordered sequences.
 fn group_proplist(entries: &[(Atom, Term)]) -> BTreeMap<Atom, Vec<Term>> {
     let mut out: BTreeMap<Atom, Vec<Term>> = BTreeMap::new();
     for (k, v) in entries {
@@ -326,7 +325,7 @@ fn diff_records(left: &[Form], right: &[Form]) -> RecordsDiff {
 /// Returns `None` when the lists are equal (no diff). Otherwise the
 /// `RecordFieldsDiff` carries the set difference plus the `reordered`
 /// flag: `reordered = true` iff the sets of fields are equal but the
-/// order differs (OTP records are positionally indexed -- a reorder
+/// order differs (OTP records are positionally indexed, so a reorder
 /// breaks every caller).
 fn compare_record_fields(left: &[Atom], right: &[Atom]) -> Option<RecordFieldsDiff> {
     if left == right {

@@ -1,9 +1,7 @@
 //! Public data types on the erly-beam-diff surface.
 //!
-//! Defined here so `lib.rs` stays thin and the field-level documentation
-//! sits next to the declaration. Identity types live once in
-//! `erly-symbols` per ADR 0004; this crate does not define a parallel
-//! `FunctionRef` or `ModuleRef`.
+//! Identity types (`Atom`, `ModuleRef`, `FunctionRef`) come from
+//! `erly-symbols`; this crate does not redefine them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +11,7 @@ use erly_symbols::{Atom, FunctionRef, ModuleRef};
 /// Owned, decoded view of a single compiled BEAM module.
 ///
 /// Constructed via [`crate::from_parsed_beam`] from a borrowed
-/// [`erly_beam_format::ParsedBeam`] -- ownership decoupling lets
+/// [`erly_beam_format::ParsedBeam`]. Ownership decoupling lets
 /// callers diff modules whose underlying byte buffers have different
 /// lifetimes without fighting the borrow checker.
 ///
@@ -138,7 +136,7 @@ pub enum ModuleNameDiff {
 ///
 /// Entries are keyed on [`FunctionRef`]; an arity-changed export
 /// (`f/1` -> `f/2`) appears as one entry in `removed` and one in
-/// `added` rather than a synthetic "arity_changed" variant -- `f/1`
+/// `added` rather than a synthetic "arity_changed" variant. `f/1`
 /// and `f/2` are distinct functions in OTP's model.
 ///
 /// Exports whose arity does not fit in `u8` (the [`FunctionRef`]
@@ -210,10 +208,10 @@ impl AttributesDiff {
 /// The value-list pair for a single key whose values differ between
 /// the two sides.
 ///
-/// The whole-value comparison is structural via `PartialEq` on
-/// [`Term`]. Per-element structural diff (`-vsn({1,2,3})` ->
-/// `-vsn({1,2,4})` decomposed to a tuple-element delta) is deferred
-/// to the future `erly-etf-diff` crate; v0.1 ships whole-value pairs.
+/// Comparison is structural via `PartialEq` on [`Term`]: the whole
+/// value list on the left vs. the whole value list on the right.
+/// Per-element structural diff (`-vsn({1,2,3})` decomposed to a
+/// tuple-element delta against `-vsn({1,2,4})`) is not modeled here.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AttributeValueDiff {
     /// The left-side value list under this key.
@@ -282,9 +280,8 @@ impl CompileInfoDiff {
 }
 
 /// Absform-derived presence diff. Surfaces what's *present* on each
-/// side, not what changed in the body -- body-level work belongs in
-/// a higher-layer spec-diff consumer (specs / types / callbacks) and a
-/// future `erly-funbody-diff` (function clauses).
+/// side, not what changed in the body. Body-level work (specs, types,
+/// function clauses) belongs in a higher-layer consumer.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AbsformDiff {
     /// Records added, removed, or whose field list changed.
@@ -327,7 +324,7 @@ impl RecordsDiff {
 /// `added` / `removed` are set-differences over field names; the
 /// `reordered` flag fires when the surviving overlap of fields
 /// appears in a different order between the two sides. OTP records
-/// are positionally indexed -- a reorder breaks every caller.
+/// are positionally indexed, so a reorder breaks every caller.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RecordFieldsDiff {
     /// Field names declared on the right but not on the left.
@@ -362,8 +359,8 @@ impl CallbacksPresenceDiff {
 /// Function-presence diff: which top-level function definitions exist
 /// on each side, by name + arity.
 ///
-/// Function-body changes are out of scope for this crate; see the
-/// scope doc for the boundary.
+/// Function-body changes (clauses, guards, expressions) are out of
+/// scope for this crate; only presence is reported.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FunctionsPresenceDiff {
     /// Functions defined on the right but not on the left.

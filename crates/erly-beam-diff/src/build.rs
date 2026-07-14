@@ -87,10 +87,8 @@ pub(crate) fn from_parsed_beam(parsed: &ParsedBeam<'_>) -> Result<CompiledModule
 /// shape.
 ///
 /// OTP's compiler emits behaviour attribute values as either a single
-/// `Term::Atom(M)` or a proper list `[M]` of atoms. Per
-/// `docs/stewardship/resilience.md`, decoders at a format boundary fail
-/// loud on unexpected shapes; the previous behaviour (silently dropping
-/// non-conforming values at diff time) hid wire-shape drift.
+/// `Term::Atom(M)` or a proper list `[M]` of atoms. Anything else is
+/// wire-shape drift and fails loud with a typed error.
 fn extract_behaviours(attributes: &[(Atom, Term)]) -> Result<BTreeSet<Atom>, BeamDiffError> {
     let mut out = BTreeSet::new();
     for (k, v) in attributes {
@@ -133,13 +131,12 @@ fn extract_behaviours(attributes: &[(Atom, Term)]) -> Result<BTreeSet<Atom>, Bea
 /// BEAMs legitimately do not carry these keys). When present, the
 /// value must be a charlist: `Term::Nil` or a proper `Term::List` of
 /// non-negative integer codepoints that round-trip through
-/// `char::from_u32`. Any other shape is a build-time error rather than
-/// silently routed into the `other` catch-all -- the two cases
-/// ("absent" vs. "present but malformed") were previously
-/// indistinguishable.
+/// `char::from_u32`. Any other shape is a build-time error, keeping
+/// "key absent" and "key present but malformed" distinguishable in the
+/// diff output.
 ///
-/// Duplicate entries under the same key (not currently emitted by OTP)
-/// are all validated; the first value's decoded form is returned.
+/// Duplicate entries under the same key are all validated; the first
+/// value's decoded form is returned.
 fn extract_compile_info_string(
     compile_info: &[(Atom, Term)],
     key: &'static str,
@@ -164,10 +161,10 @@ fn extract_compile_info_string(
 /// Decode an Erlang charlist `Term` into a `String`, or `None` when the
 /// term is not a charlist.
 ///
-/// `None` here is a *shape* check, not a tolerated absence -- callers
-/// turn it into a typed error. OTP encodes string-valued compile-info
-/// keys as charlists; binary-form strings (`<<"OTP-28">>`) are not the
-/// canonical shape and would, if they ever appear, want a typed
+/// `None` here is a shape check, not a tolerated absence; callers turn
+/// it into a typed error. OTP encodes string-valued compile-info keys
+/// as charlists; binary-form strings (`<<"OTP-28">>`) are not the
+/// canonical shape and would, if they ever appear, warrant a typed
 /// difference rather than a silent fallback.
 fn decode_charlist(t: &Term) -> Option<String> {
     let elements = match t {
@@ -196,11 +193,7 @@ fn decode_charlist(t: &Term) -> Option<String> {
 /// `lib/compiler/src/compile.erl` for how OTP itself emits these.
 ///
 /// Non-conforming inputs fail loud with [`BeamDiffError::MalformedProplist`]:
-/// per `docs/stewardship/resilience.md`, decoders at a format boundary do
-/// not coerce. The previous lenient behaviour (silent fallback for non-list
-/// containers, improper-list tail drop, non-2-tuple skip, non-atom-key
-/// skip) hid wire-shape drift -- consumers saw a partially-decoded
-/// proplist with no signal that anything was missing.
+/// decoders at a format boundary do not coerce unexpected shapes.
 pub(crate) fn decode_proplist(
     term: Term,
     chunk: &'static str,

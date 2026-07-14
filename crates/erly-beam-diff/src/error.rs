@@ -4,7 +4,7 @@
 //! `erly-beam-format` and `ParseError` from `erly-erl-ast` verbatim
 //! (no re-wrapping noise). `MissingModuleAtom` covers the rare case
 //! where the input has neither a populated atom table nor a `-module`
-//! form -- typed instead of panicked.
+//! form; typed instead of panicked.
 
 use std::fmt;
 
@@ -58,11 +58,8 @@ pub enum BeamDiffError {
     ///
     /// OTP's compiler emits behaviour attribute values as either a
     /// single `Term::Atom(M)` or a proper list `[M]` of atoms; anything
-    /// else is wire-shape drift. The previous lenient behaviour
-    /// (silently dropping non-conforming values at diff time) hid the
-    /// drift -- consumers saw a behaviour set with missing entries and
-    /// no signal that anything was filtered. `got` carries a
-    /// description of the offending term shape.
+    /// else is wire-shape drift. `got` carries a description of the
+    /// offending term shape.
     MalformedBehaviour {
         /// Description of the offending term shape.
         got: TermDescription,
@@ -70,12 +67,8 @@ pub enum BeamDiffError {
     /// A compile-info string entry (`version` or `source`) carries
     /// a value that is not a charlist of valid codepoints.
     ///
-    /// OTP encodes both keys as `string()` (a charlist). The previous
-    /// lenient behaviour (silently routing the entry into the `other`
-    /// catch-all when the helper returned `None`) collapsed two
-    /// distinct cases -- key absent vs. key present but malformed --
-    /// into one indistinguishable diff output. `key` is the proplist
-    /// atom whose value failed (`"version"` or `"source"`);
+    /// OTP encodes both keys as `string()` (a charlist). `key` is the
+    /// proplist atom whose value failed (`"version"` or `"source"`);
     /// `got` carries a description of the offending term shape.
     MalformedCompileInfoString {
         /// The compile-info key whose value is malformed.
