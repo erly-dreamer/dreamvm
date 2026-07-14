@@ -2557,13 +2557,14 @@ mod tests {
     //   erlang:system_info({allocator, ets_alloc})  -> [{instance,...},...] (when enabled)
     //   erlang:system_info({allocator, mtrace})     -> badarg
     //
-    // `erts_mmap` is the load-bearing case for the real `recon` ops library:
+    // `erts_mmap` matters to the real `recon` ops library:
     // `recon_alloc:allocators/0` wraps the `{allocator, erts_mmap}` probe in
     // `try ... catch error:badarg -> [] end`, so DREAM MUST raise `badarg`
     // (return `None`) for it. Returning `false` leaked a malformed
     // `{{erts_mmap, 0}, false}` entry into `recon_alloc:allocators/0` (the
-    // `false` is not a props list), which the end-to-end recon differential
-    // (`scripts/recon_probe.sh`) caught. This test pins the corrected contract.
+    // `false` is not a props list), which a package-level recon differential
+    // caught. This test pins the corrected contract without requiring recon in
+    // the ordinary workspace suite.
     #[test]
     fn allocator_tuple_false_names_unknown_and_erts_mmap_are_none() {
         // sys_alloc and mseg_alloc are the only names that still return `false`.

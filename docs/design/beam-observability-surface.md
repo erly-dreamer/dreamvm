@@ -481,12 +481,11 @@ work? Breakdown:
   return correct shapes today. `recon_trace`'s tracing half (the
   `erlang:trace(Pid, true, [call, {tracer, Receiver}])` + match-spec
   surface) is wired + oracle-pinned as of O5 -- the same delivery path
-  `dbg_trace_smoke_oracle.rs` exercises -- so `recon_probe.rs` /
-  `redbug` stay `#[ignore]`d only on the rebar3 + network package fetch,
-  not a VM gap. v0.6-IN; the introspection-poll half is gated on the
-  `process_info` completeness (section 4). The package-
-  availability constraint (needs a hex.pm fetch) is a test-harness
-  concern, not a VM gap.
+  `dbg_trace_smoke_oracle.rs` exercises. DREAM does not keep an ignored
+  placeholder test for `recon` or `redbug`: maintained package-level
+  acceptance still needs a fixture or an explicitly provisioned Hex cache.
+  The package-availability constraint is a test-harness concern, not a VM
+  protocol gap.
 
 - **`observer`** (the wx GUI) -- **not currently supported**: DREAM does not
   implement wxErlang bindings. The *node-side* surface it would query (the same

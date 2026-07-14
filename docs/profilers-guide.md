@@ -122,11 +122,11 @@ The `dbg` path is checked by `crates/dreamvm/tests/dbg_tracer_probe.rs` and the
 scheduler's trace differential tests.
 
 `recon` and `redbug` are community packages rather than OTP applications. Add
-them to the Mix or rebar3 project in the usual way. The standard Cargo test
-suite does not fetch packages from Hex, so its `recon` and `redbug` probes stay
-ignored; `scripts/recon_probe.sh` provides the manual package-level check. The
-VM-side process-tracer blocker described in older DREAM documentation has been
-fixed.
+them to the Mix or rebar3 project in the usual way. DREAM's standard test suite
+does not fetch packages from Hex, so it verifies the underlying process-tracer
+protocol rather than those package front ends. The VM-side process-tracer
+blocker described in older DREAM documentation has been fixed; maintained
+package-level acceptance coverage is still needed.
 
 One separate limitation remains in `recon_alloc`: DREAM does not expose OTP's
 `alloc_util` carrier accounting because Rust's allocator does not have the same
