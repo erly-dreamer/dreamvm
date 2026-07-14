@@ -44,14 +44,14 @@ impl MsaccClient<DistConnection> {
 impl<A: Adapter> MsaccClient<A> {
     /// Build a `MsaccClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`MsaccClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock::MockAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`MsaccClient::connect`] when the consumer already holds
+    /// an authenticated `(adapter, rpc, peer_info)` triple: chain
+    /// several client constructors on a single connection without
+    /// re-running EPMD lookup + dist handshake. Also the entry point
+    /// tests use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
@@ -175,9 +175,9 @@ impl<A: Adapter> MsaccClient<A> {
 
 /// Decode the reply from `msacc:stats/0`.
 ///
-/// Per Behavioural Guarantee 6: `stats/0` returns the list of msacc maps
-/// directly -- no `{ok, _}` envelope. Anything that is not a proper list
-/// (or `Nil` for an empty result) is `UnexpectedReply`. A list that fails
+/// `stats/0` returns the list of msacc maps directly, with no `{ok, _}`
+/// envelope. Anything that is not a proper list (or `Nil` for an empty
+/// result) is `UnexpectedReply`. A list that fails
 /// `erly_msacc::parse_term` maps to `Decode`.
 fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccClientError> {
     let call = "msacc:stats";
@@ -220,7 +220,7 @@ pub fn sample_start_timeout(duration: Duration) -> Duration {
 /// duration produces a non-zero ms value.
 ///
 /// `as_millis` truncates, which would silently turn a sub-millisecond
-/// window into a 0 ms `msacc:start(0)` call -- a useless measurement
+/// window into a 0 ms `msacc:start(0)` call, a useless measurement
 /// that bypasses the [`MsaccClientError::InvalidWindow`] guard. Ceiling
 /// rounding keeps `sample(any_nonzero_duration)` consistent with the
 /// guard's intent.

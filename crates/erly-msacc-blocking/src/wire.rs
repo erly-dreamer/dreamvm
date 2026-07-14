@@ -6,8 +6,9 @@
 //!
 //! Reference: `lib/runtime_tools/src/msacc.erl`
 //! - `available/0` (line 148): no arguments.
-//! - `start/1` (line 190): one argument -- `Tmo :: timeout()`.
-//!   We only support the integer case (not `infinity`) at v0.1.
+//! - `start/1` (line 190): one argument, `Tmo :: timeout()`.
+//!   Only the integer form is encoded; the `infinity` atom is not
+//!   supported.
 //! - `stats/0` (line 307): no arguments.
 
 use erly_etf::Term;
@@ -30,8 +31,8 @@ pub fn encode_available_call() -> RpcEnvelope {
 /// Encode an `msacc:start(Tmo)` RPC envelope.
 ///
 /// `Tmo` is the window duration in milliseconds. Values <= 255 are
-/// encoded as `SmallInteger`; larger values as `Integer`. We do not
-/// expose the `infinity` atom form per the v0.1 scope.
+/// encoded as `SmallInteger`; larger values as `Integer`. The
+/// `infinity` atom form is not encoded.
 pub fn encode_start_call(duration_ms: u64) -> RpcEnvelope {
     let tmo_term = if duration_ms <= 255 {
         Term::SmallInteger(duration_ms as u8)

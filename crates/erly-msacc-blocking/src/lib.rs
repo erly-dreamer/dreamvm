@@ -1,17 +1,9 @@
-//! Typed blocking wrapper over `msacc:available/0`, `msacc:start/1`
-//! (windowed sample), and `msacc:stats/0`.
+//! Blocking client for OTP microstate accounting (`msacc`) snapshots.
 //!
-//! A tool builder calls [`MsaccClient::sample`] to run a controlled
-//! measurement window and get back an [`MsaccData`] value -- the same
-//! shape `erly-msacc` produces from a saved-to-disk capture -- or
-//! [`MsaccClient::stats`] for an instantaneous read, without hand-assembling
-//! RPC envelopes or feeding raw bytes through the static parser.
-//!
-//! See `docs/crates/erly-msacc-blocking.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connect to a BEAM node over the Erlang distribution protocol and call
+//! `msacc:available/0`, `msacc:start/1`, and `msacc:stats/0` with typed
+//! results. Each method is a synchronous round-trip; the client owns the
+//! dist connection.
 //!
 //! ## Quick start
 //!
@@ -43,6 +35,59 @@
 //!
 //! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! Microstate accounting (msacc) is an OTP feature that records, per
+//! scheduler thread, how much time is spent in each low-level state
+//! (allocation, garbage collection, port I/O, scheduler sleep, and so
+//! on). `msacc:start(Tmo)` enables accounting, blocks the caller for
+//! `Tmo` milliseconds, then disables it; `msacc:stats/0` returns the
+//! counters accumulated so far as a list of per-thread maps. Useful for
+//! profiling a BEAM workload from outside the VM.
+//!
+//! This crate is the blocking sibling in the msacc family. The sans-io
+//! codec ([`erly_msacc`]) owns the term-to-typed-value parser; this crate
+//! owns the connection lifecycle and the request/reply round-trip. You
+//! call [`MsaccClient::connect`], invoke methods, and get typed
+//! [`MsaccData`] values back without hand-assembling RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, msacc, start, [100])` followed by
+//! `rpc:call(Node, msacc, stats, [])` from an Erlang shell, except the
+//! reply is typed ([`MsaccData`] rather than a raw list of maps).
+//!
+//! ## Main entry points
+//!
+//! - [`MsaccClient`] - the client handle. Construct via
+//!   [`MsaccClient::connect`] (standalone) or
+//!   [`MsaccClient::with_adapter`] (pre-existing transport).
+//! - `available` - probe whether the remote node has microstate
+//!   accounting available.
+//! - `sample(duration)` - run `msacc:start(duration)`, then read
+//!   `msacc:stats/0`, and return the typed snapshot.
+//! - `stats` - read the current counters without starting a window.
+//! - `close` - shut down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`MsaccData`], [`MsaccThread`], [`MsaccCounter`],
+//! etc.) are re-exported so you do not need a separate `erly-msacc`
+//! dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-msacc` - the sans-io codec that parses `msacc:stats/0` replies
+//!   into typed values. Use directly if you drive your own transport.
+//! - `erly-msacc-tokio` - async tokio sibling with the same API shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`MsaccClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! multiple callers need access. For `sample(duration)` the effective
+//! round-trip deadline is the configured timeout plus `duration`,
+//! because the remote BIF blocks for that long.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
