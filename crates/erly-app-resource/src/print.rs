@@ -1,6 +1,6 @@
 //! Pretty-printer for `.app` resource values.
 //!
-//! Emits source-level Erlang -- the same shape OTP's `file:consult/1` would
+//! Emits source-level Erlang, the same shape OTP's `file:consult/1` would
 //! parse back. The output is a single period-terminated Erlang term suitable
 //! for writing to a `.app` or `.app.src` file.
 //!
@@ -24,9 +24,9 @@ use crate::types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 /// for writing to a `.app` or `.app.src` file.
 ///
 /// Rendering is total: every valid `App` produces well-formed output.
-/// Atom quoting follows `erly_symbols::push_atom_name` (ADR 0004).
-/// Strings (description, vsn, runtime_dependencies) render as charlist
-/// string literals (`"text"`).
+/// Atom quoting follows `erly_symbols::push_atom_name`. Strings
+/// (description, vsn, runtime_dependencies) render as charlist string
+/// literals (`"text"`).
 pub fn render(app: &App) -> String {
     let mut out = String::new();
     out.push_str("{application, ");

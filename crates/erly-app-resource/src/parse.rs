@@ -17,7 +17,7 @@ use crate::types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 /// Parse a `erly_etf::Term` into a typed [`App`].
 ///
 /// The input must be the single term from an Erlang `.app` or `.app.src`
-/// file as produced by `file:consult/1` -- a 3-tuple
+/// file as produced by `file:consult/1`: a 3-tuple
 /// `{application, Name, Properties}`.
 ///
 /// All recognised property keys are decoded into typed fields on [`App`];
@@ -179,8 +179,7 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
 /// Parse the `vsn` property.
 ///
 /// Accepts the Mix-style charlist (e.g. `"%VSN%"`, `"1.0"`) and the
-/// rebar3 directive shapes documented in
-/// `~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`:
+/// rebar3 directive shapes documented in rebar3's `rebar_utils:vcs_vsn_cmd/3`:
 ///
 /// - bare VCS atom: `git`, `hg`, `semver`, ...
 /// - `{cmd, ShellCommand}`: command run at build time

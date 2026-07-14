@@ -15,7 +15,7 @@ use erly_symbols::Atom;
 /// Corresponds to the single `{application, Name, Properties}` 3-tuple
 /// every OTP application carries. Typed fields cover every property in the
 /// canonical OTP property catalogue; unrecognized properties flow into
-/// `other` so the source is faithfully preserved even for vendor-specific
+/// `other` so the source is preserved without loss even for vendor-specific
 /// keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct App {
@@ -26,15 +26,14 @@ pub struct App {
     /// but not required by the parser; missing entries surface as `None`.
     pub description: Option<String>,
 
-    /// The application `id` property. OTP defines this as a free-form charlist
-    /// (per `~/github/erlang/otp/lib/sasl/src/systools_make.erl` lines
-    /// 726-730).
+    /// The application `id` property. OTP defines this as a free-form
+    /// charlist.
     pub id: Option<String>,
 
     /// Application version. Mix-style `.app.src` files carry literal
     /// strings (often the `"%VSN%"` placeholder pre-substitution).
     /// rebar3 `.app.src` files may carry directive shapes that rebar3
-    /// resolves at compile time -- see [`Vsn`].
+    /// resolves at compile time; see [`Vsn`].
     pub vsn: Option<Vsn>,
 
     /// Modules the application owns. Order is preserved from the source.
@@ -50,8 +49,7 @@ pub struct App {
     pub applications: Vec<Atom>,
 
     /// Applications this application optionally depends on. Started if
-    /// available; no error if missing. OTP enforces an atom list per
-    /// `~/github/erlang/otp/lib/sasl/src/systools_make.erl` lines 741-745.
+    /// available; no error if missing.
     pub optional_applications: Vec<Atom>,
 
     /// Application environment as a key/value list. Values are arbitrary
@@ -81,12 +79,14 @@ pub struct App {
     /// Maximum time, in milliseconds, that the application is allowed to run.
     /// After the specified time the application terminates automatically.
     /// OTP spec: `pos_integer | infinity` (default `infinity`).
-    /// Ref: OTP `app(5)` -- `maxT` definition.
+    /// Distinct from `maxR` (restart intensity); this is the OTP `app(5)`
+    /// `maxT` definition.
     pub max_t: Option<MaxLimit>,
 
-    /// Minimum-version runtime dependency strings (OTP-26+ `runtime_dependencies`
-    /// property). Each entry is an `"AppName-X.Y"` string; v0.1 carries them
-    /// as raw `String` values without typed parsing.
+    /// Minimum-version runtime dependency strings (OTP-26+
+    /// `runtime_dependencies` property). Each entry is an `"AppName-X.Y"`
+    /// string, carried verbatim; typed parsing into `(application, version)`
+    /// pairs is not performed by this crate.
     pub runtime_dependencies: Vec<String>,
 
     /// All other properties not pulled into a typed field. Keys are atoms,
@@ -125,26 +125,22 @@ pub struct ModCallback {
 ///
 /// Mix-style `.app.src` files use [`Vsn::Literal`] (often the
 /// `"%VSN%"` placeholder pre-substitution). rebar3 ecosystem
-/// `.app.src` files use directive shapes per
-/// `~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`
-/// that rebar3 resolves at build time -- the parser preserves the
-/// directive verbatim so a build-tool consumer can interpret it
-/// without re-parsing the source.
+/// `.app.src` files use directive shapes that rebar3 resolves at build
+/// time; the parser preserves the directive verbatim so a build-tool
+/// consumer can interpret it without re-parsing the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Vsn {
     /// A literal version string (or Mix-style placeholder like
-    /// `"%VSN%"` -- the parser does not interpret placeholders).
+    /// `"%VSN%"`; the parser does not interpret placeholders).
     ///
-    /// Note: rebar3 also accepts a charlist like `"git"` in the
-    /// `vsn` slot and resolves it as the VCS directive atom `git`
-    /// via `list_to_existing_atom/1` (per
-    /// `~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`
-    /// lines 787-797). The parser cannot distinguish "literal
-    /// version string that happens to look like a VCS name" from
-    /// "VCS directive in charlist form" without the atom table; it
-    /// surfaces both as [`Vsn::Literal`]. Tool builders that need
-    /// VCS-directive awareness should treat short literals matching
-    /// known VCS names as ambiguous.
+    /// rebar3 also accepts a charlist like `"git"` in the `vsn` slot and
+    /// resolves it as the VCS directive atom `git` via
+    /// `list_to_existing_atom/1`. The parser cannot distinguish a literal
+    /// version string that happens to look like a VCS name from a VCS
+    /// directive in charlist form without the atom table, so it surfaces
+    /// both as [`Vsn::Literal`]. Tool builders that need VCS-directive
+    /// awareness should treat short literals matching known VCS names as
+    /// ambiguous.
     Literal(String),
     /// A bare VCS directive atom (`git`, `hg`, `semver`, ...).
     /// rebar3 resolves these by querying the VCS at build time.

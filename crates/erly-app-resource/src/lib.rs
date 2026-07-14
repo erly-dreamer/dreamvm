@@ -7,28 +7,73 @@
 //! field. Unrecognized vendor-specific properties flow into [`App::other`]
 //! so consumers receive the full source without lossy projection.
 //!
-//! # Entry points
+//! ## Quick start
 //!
-//! - [`from_term`]: parse a `&Term` into an `App`.
-//! - [`from_source_bytes`]: parse `.app` or `.app.src` source bytes directly.
-//! - [`render`]: pretty-print an `App` as source-level Erlang.
+//! ```
+//! use erly_app_resource::from_source_bytes;
+//! use erly_symbols::Atom;
 //!
-//! # Design notes
+//! let src = b"\
+//! {application, my_app,
+//!  [{description, \"my app\"},
+//!   {vsn, \"1.0.0\"},
+//!   {modules, [my_app_app, my_app_server]},
+//!   {registered, [my_app_server]},
+//!   {applications, [kernel, stdlib]},
+//!   {mod, {my_app_app, []}},
+//!   {env, [{port, 8080}]}]}.";
 //!
-//! Two input paths: callers with a parsed `Term` (e.g. from a release tarball
-//! already decoded by `erly-release`) use [`from_term`]; callers with raw
-//! source bytes use [`from_source_bytes`], which composes `erly-erl-term`'s
-//! source parser with `from_term`. Both paths produce the same `App` value
-//! for the same logical resource.
+//! let app = from_source_bytes(src).unwrap();
+//! assert_eq!(app.name, Atom::known("my_app"));
+//! assert_eq!(app.modules.len(), 2);
+//! assert!(app.mod_callback.is_some());
+//! ```
+//!
+//! ## Background
+//!
+//! Every OTP application ships a `.app` resource file declaring its name,
+//! version, modules, dependencies, and start callback. The VM and release
+//! tools read these files (via Erlang's `file:consult/1`) to build start
+//! orders and detect missing dependencies. If you are coming from Rust and
+//! have not worked with Erlang releases: a `.app` file plays the role a
+//! `package.json` or `Cargo.toml` manifest plays in other ecosystems, but
+//! the value is one Erlang term rather than a structured document.
+//!
+//! ## Main entry points
+//!
+//! - [`from_source_bytes`]: parse `.app` or `.app.src` source bytes
+//!   directly. This is the typical case, since `.app` files ship as text.
+//! - [`from_term`]: parse a `&Term` into an [`App`]. Use this when you
+//!   already have the term decoded (for example extracted from a release
+//!   archive by `erly-release`).
+//! - [`render`]: pretty-print an [`App`] back to source-level Erlang.
+//! - [`App`]: the typed value; each property is a named field.
 //!
 //! Library applications (no `mod` callback) surface `mod_callback: None`.
-//! The degenerate `{mod, []}` OTP convention also surfaces as `None`.
+//! The degenerate `{mod, []}` convention some OTP applications use also
+//! surfaces as `None`.
 //!
-//! Layer 3 per ADR 0001 (depends on `erly-symbols`, `erly-etf`,
-//! `erly-erl-term`). Sans-io per ADR 0002. No `unsafe`.
+//! ## Related crates
 //!
-//! See `docs/crates/erly-app-resource.md` for the full scope, performance
-//! budget, test strategy, and open questions.
+//! - [`erly_etf`] - the [`erly_etf::Term`] value type these views decode
+//!   from.
+//! - [`erly_symbols`] - identity types ([`erly_symbols::Atom`]) carried by
+//!   [`App`].
+//! - `erly-erl-term` - the source-text parser used by [`from_source_bytes`].
+//! - `erly-appup`, `erly-relup`, `erly-release` - sibling view crates over
+//!   other OTP release-shape files.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. Public types
+//! are `Send + Sync + 'static`; no value borrows from the input `Term`.
+//!
+//! The crate captures the *shape* of a resource file. It does not validate
+//! that declared `applications` dependencies are satisfiable, that listed
+//! `modules` exist on disk, or that a declared `mod` callback can actually
+//! start. `runtime_dependencies` entries are carried as raw strings
+//! (`"AppName-X.Y"`); typed parsing into `(application, version)` pairs is
+//! not performed.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -46,12 +91,12 @@ pub use types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 /// Parse a [`erly_etf::Term`] into a typed [`App`].
 ///
 /// The input must be the single term from an Erlang `.app` or `.app.src`
-/// file -- a 3-tuple `{application, Name, Properties}` as produced by
+/// file: a 3-tuple `{application, Name, Properties}` as produced by
 /// `file:consult/1` (or re-encoded as ETF for offline consumption). All
 /// recognised property keys are decoded into typed fields; unrecognised
 /// keys flow into [`App::other`] in source order.
 ///
-/// Errors carry no source positions -- `.app` terms have none.
+/// Errors carry no source positions; `.app` terms have none.
 pub fn from_term(term: &erly_etf::Term) -> Result<App, AppResourceError> {
     parse::from_term(term)
 }
