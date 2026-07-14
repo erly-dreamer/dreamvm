@@ -42,7 +42,7 @@ impl RecordName {
     }
 }
 
-/// A clause -- the universal shape used by functions, lambdas,
+/// The universal clause shape used by functions, lambdas,
 /// `case` / `if` / `receive` / `try`, and `maybe ... else` branches.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Clause {
@@ -95,7 +95,7 @@ pub enum Expr {
         /// Source position.
         anno: Anno,
     },
-    /// Character literal. Stored as a 32-bit codepoint -- the OTP
+    /// Character literal. Stored as a 32-bit codepoint; the OTP
     /// scanner accepts codepoints that Rust's `char` rejects
     /// (surrogates, values above `0x10FFFF`).
     Char {
@@ -591,7 +591,7 @@ pub enum Qualifier {
         /// Source position.
         anno: Anno,
     },
-    /// Filter expression -- any boolean expression that is not a
+    /// Filter expression: any boolean expression that is not a
     /// generator.
     Filter {
         /// Filter expression.

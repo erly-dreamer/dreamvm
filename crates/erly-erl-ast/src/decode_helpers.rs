@@ -60,7 +60,7 @@ pub(crate) fn expect_atom(term: Term) -> Result<Atom, ParseError> {
 /// Consume a term and return its integer value as `i64`, or
 /// `ParseError::ExpectedInteger`. `BigInt` values that exceed `i64`
 /// surface as `ParseError::BadIntegerWidth` rather than
-/// `ExpectedInteger` -- a big integer is still an integer; the
+/// `ExpectedInteger`; a big integer is still an integer, but the
 /// caller asked for a narrower width than it carries.
 pub(crate) fn expect_integer_i64(term: Term, context: &'static str) -> Result<i64, ParseError> {
     match term {
@@ -105,7 +105,7 @@ pub(crate) fn expect_u32_arity(term: Term, context: &'static str) -> Result<u32,
 /// Consume an untagged tuple of a known arity, returning its elements.
 ///
 /// Distinguishes "not a tuple" (`ExpectedTuple`) from "tuple of the
-/// wrong size" (`WrongArity { form, .. }`) -- both have happened in
+/// wrong size" (`WrongArity { form, .. }`); both have happened in
 /// review and conflating them gives confusing error messages.
 pub(crate) fn expect_tuple_arity(
     term: Term,
@@ -133,9 +133,9 @@ pub(crate) fn expect_tuple_arity(
 /// Consume a term and produce a UTF-8 `String`.
 ///
 /// Accepted shapes:
-/// - `Term::Binary` -- decoded as UTF-8 bytes.
+/// - `Term::Binary`: decoded as UTF-8 bytes.
 /// - `Term::List` (proper) of `SmallInteger` / `Integer(>=0)` codepoints.
-/// - `Term::Nil` -- empty string.
+/// - `Term::Nil`: empty string.
 ///
 /// Returns `ParseError::ExpectedString` on any shape or encoding mismatch.
 pub(crate) fn expect_string(term: Term) -> Result<String, ParseError> {

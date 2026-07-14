@@ -17,8 +17,8 @@ pub struct Module {
     pub forms: Vec<Form>,
 }
 
-/// A single top-level form. Mirrors `absform.md` "Module declarations
-/// and forms".
+/// A single top-level form: module attributes, exports, imports,
+/// records, type and spec declarations, and function definitions.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Form {
     /// `-module(Mod).`
@@ -69,7 +69,7 @@ pub enum Form {
         /// Source position.
         anno: Anno,
     },
-    /// `-behaviour(M).` / `-behavior(M).` -- both spellings are
+    /// `-behaviour(M).` / `-behavior(M).`. Both spellings are
     /// accepted by OTP and stored as separate attribute names; we
     /// preserve the spelling actually used in `attribute_atom`.
     Behaviour {
@@ -182,7 +182,7 @@ pub struct FunRef {
 /// `-nominal`.
 ///
 /// `-nominal` is OTP 28+ syntax. The abstract format is
-/// `{attribute, Anno, nominal, {Name, Body, [TypeVar, ...]}}` --
+/// `{attribute, Anno, nominal, {Name, Body, [TypeVar, ...]}}`,
 /// identical in shape to `-type` and `-opaque`, distinguished
 /// only by the attribute atom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -198,14 +198,14 @@ pub enum TypeKind {
 /// Whether a `-spec` is local, module-qualified, or a `-callback`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SpecTarget {
-    /// `-spec Name(...) -> ...` -- function in the same module.
+    /// `-spec Name(...) -> ...`: function in the same module.
     Local,
-    /// `-spec Module:Name(...) -> ...` -- explicit module qualifier.
+    /// `-spec Module:Name(...) -> ...`: explicit module qualifier.
     Remote {
         /// Module name from the spec's left-hand side.
         module: Atom,
     },
-    /// `-callback Name(...) -> ...` -- behaviour callback declaration.
+    /// `-callback Name(...) -> ...`: behaviour callback declaration.
     Callback,
 }
 

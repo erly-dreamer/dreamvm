@@ -107,8 +107,9 @@ pub enum ParseError {
         /// The offending codepoint value.
         value: u32,
     },
-    /// `-module/1` not present in the form list. v0.1 treats this
-    /// as fatal.
+    /// `-module/1` not present in the form list. Treated as fatal:
+    /// every Erlang module is required to carry exactly one
+    /// `-module/1` attribute.
     ModuleAttributeMissing,
     /// Two `-module` attributes. OTP's compiler rejects this; so do
     /// we.

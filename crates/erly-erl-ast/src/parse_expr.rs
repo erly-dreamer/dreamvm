@@ -5,14 +5,9 @@
 //! `{clause, ANNO, Patterns, Guards, Body}` shape used by functions,
 //! lambdas, case / if / receive / try / maybe blocks.
 //!
-//! Both are wired into the form parser (`parse.rs`) so the public
-//! `parse_forms` / `parse_form` entry points handle every form that
-//! contains expressions or clauses. The `pub` + `#[doc(hidden)]`
-//! re-export from `lib.rs` exists so the integration test files
-//! `tests/parse_expr_unit.rs` and `tests/parse_type_unit.rs` can
-//! reach these directly without wrapping every test case in a
-//! `{function, ...}` enclosing form. See the open-questions list
-//! in `docs/crates/erly-erl-ast.md` for the downgrade trigger.
+//! Both feed the form parser's [`parse_forms`](crate::parse_forms)
+//! entry point and are re-exported from the crate root so callers
+//! building their own form dispatch can reach them at the same path.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -33,8 +28,6 @@ use crate::expr::{
 // ---------------------------------------------------------------------------
 
 /// Parse a single absform expression / pattern term into an [`Expr`].
-///
-/// `pub` to support integration tests; not part of the stable API.
 #[doc(hidden)]
 pub fn parse_expr(term: Term) -> Result<Expr, ParseError> {
     // Dispatch on the tuple tag atom.  Every expression form is a tagged
@@ -100,8 +93,6 @@ pub fn parse_expr(term: Term) -> Result<Expr, ParseError> {
 }
 
 /// Parse a `{clause, ANNO, [Pattern,...], [GuardSeq,...], [BodyExpr,...]}` term.
-///
-/// `pub` to support integration tests; not part of the stable API.
 #[doc(hidden)]
 pub fn parse_clause(term: Term) -> Result<Clause, ParseError> {
     // {clause, ANNO, Patterns, Guards, Body} -- 5 elements

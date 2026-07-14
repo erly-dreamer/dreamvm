@@ -2,10 +2,11 @@
 //!
 //! Emits syntactically-valid Erlang source for forms and expressions.
 //! Round-trip is structural, not textual: re-parsing the printed
-//! source through OTP's `erl_parse` yields a form list equivalent
-//! to ours under the equivalence relation defined in
-//! `docs/crates/erly-erl-ast.md` (anno-erased AST with literal
-//! canonicalisation; parenthesisation differences ignored).
+//! source through OTP's `erl_parse` yields a form list that compares
+//! equal to the original after
+//! [`for_equivalence`](crate::for_equivalence) normalisation
+//! (anno-erased AST with literal canonicalisation; parenthesisation
+//! differences ignored).
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;

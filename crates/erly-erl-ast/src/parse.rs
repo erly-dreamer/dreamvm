@@ -3,7 +3,10 @@
 //! `parse_forms` handles the complete form list; `parse_form` dispatches a
 //! single form tuple.  All absform vocabulary recognised by OTP 23+ is
 //! decoded; no `Unimplemented` variant is reachable from well-formed input.
-//! Pretty-printing is handled by `print.rs`.
+//! Pretty-printing lives in [`print_module`] / [`print_form`].
+//!
+//! [`print_module`]: crate::print_module
+//! [`print_form`]: crate::print_form
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -37,6 +40,19 @@ use crate::parse_type::{parse_function_type, parse_type_expr};
 /// compatibility wrapper for callers asking for the legacy
 /// `abstract_code` chunk name; it never appears at this crate's
 /// input boundary.
+///
+/// # Errors
+///
+/// Returns [`ParseError::ModuleAttributeMissing`] when the form list
+/// has no `-module/1` attribute, and
+/// [`ParseError::DuplicateModuleAttribute`] when more than one is
+/// present. Any malformed form surfaces a typed [`ParseError`]
+/// variant; the parser never panics on user input.
+///
+/// [`Module`]: crate::Module
+/// [`ParseError::ModuleAttributeMissing`]: crate::ParseError::ModuleAttributeMissing
+/// [`ParseError::DuplicateModuleAttribute`]: crate::ParseError::DuplicateModuleAttribute
+/// [`ParseError`]: crate::ParseError
 pub fn parse_forms(forms: Term) -> Result<Module, ParseError> {
     let elems = expect_list_proper(forms)?;
 

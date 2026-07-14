@@ -167,9 +167,9 @@ pub enum TypeExpr {
 /// The shape of a list type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ListKind {
-    /// `[T]` -- proper list, possibly empty.
+    /// `[T]`: proper list, possibly empty.
     Proper,
-    /// `[T, ...]` -- proper list, non-empty.
+    /// `[T, ...]`: proper list, non-empty.
     Nonempty,
 }
 
@@ -177,14 +177,14 @@ pub enum ListKind {
 /// -> Result)`) or wildcarded (`fun()` / `fun((...) -> Result)`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum FunctionTypeShape {
-    /// `fun()` -- arity and result both wildcarded.
+    /// `fun()`: arity and result both wildcarded.
     Any,
-    /// `fun((...) -> Result)` -- arity wildcarded, result specified.
+    /// `fun((...) -> Result)`: arity wildcarded, result specified.
     AnyArity {
         /// Result type.
         result: Box<TypeExpr>,
     },
-    /// `fun((Arg1, Arg2, ...) -> Result)` -- both specified.
+    /// `fun((Arg1, Arg2, ...) -> Result)`: both specified.
     Fixed {
         /// Parameter types.
         args: Vec<TypeExpr>,
@@ -193,14 +193,13 @@ pub enum FunctionTypeShape {
     },
 }
 
-/// A `-spec` constraint (`when` clause). v0.1 surfaces both the
-/// classic `is_subtype(Var, Type)` shape and the OTP-26+ shorthand
-/// `Var :: Type` as the same variant; the wire shape is structurally
-/// equivalent.
+/// A `-spec` constraint (`when` clause). Both the classic
+/// `is_subtype(Var, Type)` shape and the OTP-26+ shorthand
+/// `Var :: Type` surface as the same variant; the wire shape is
+/// structurally equivalent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeConstraint {
-    /// Constraint name on the wire (`is_subtype` for both shapes per
-    /// absform.md).
+    /// Constraint name on the wire (`is_subtype` for both shapes).
     pub name: Atom,
     /// Constraint arguments. For `is_subtype` this is a `[Var, Type]`
     /// pair.

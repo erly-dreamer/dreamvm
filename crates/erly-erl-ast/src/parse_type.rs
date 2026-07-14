@@ -6,8 +6,9 @@
 //! `-callback` forms. `parse_type_constraint` decodes a single
 //! `is_subtype` constraint from the wire.
 //!
-//! All three are `pub(crate)`; they are re-exported from `lib.rs` via
-//! `#[doc(hidden)] pub use` so integration tests can reach them.
+//! All three feed the form parser's [`parse_forms`](crate::parse_forms)
+//! entry point and are re-exported from the crate root so callers
+//! building their own form dispatch can reach them at the same path.
 
 use erly_etf::{BigInt as EtfBig, Sign as EtfSign, Term};
 use erly_symbols::Atom;
@@ -28,8 +29,6 @@ use crate::type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr, Ty
 // ---------------------------------------------------------------------------
 
 /// Parse a single absform type-expression term into a [`TypeExpr`].
-///
-/// `pub` to support integration tests; not part of the stable API.
 #[doc(hidden)]
 pub fn parse_type_expr(term: Term) -> Result<TypeExpr, ParseError> {
     let tag = match tuple_tag(&term) {
@@ -63,10 +62,8 @@ pub fn parse_type_expr(term: Term) -> Result<TypeExpr, ParseError> {
 /// Parse a function type (bounded or unbounded) from an absform term.
 ///
 /// Accepts:
-/// - `{type,ANNO,bounded_fun,[Fun,Constraints]}` -- with `when` clause.
-/// - `{type,ANNO,'fun',[{type,_,product,[Args]},Result]}` -- plain.
-///
-/// `pub` to support integration tests; not part of the stable API.
+/// - `{type,ANNO,bounded_fun,[Fun,Constraints]}`: with `when` clause.
+/// - `{type,ANNO,'fun',[{type,_,product,[Args]},Result]}`: plain.
 #[doc(hidden)]
 pub fn parse_function_type(term: Term) -> Result<FunctionType, ParseError> {
     // Peek at the tag to decide which shape we have -- borrow &str to
@@ -119,8 +116,6 @@ pub fn parse_function_type(term: Term) -> Result<FunctionType, ParseError> {
 /// Parse a single `is_subtype` constraint from an absform term.
 ///
 /// Wire shape: `{type,ANNO,constraint,[{atom,ANNO,is_subtype},[Var,Type]]}`
-///
-/// `pub` to support integration tests; not part of the stable API.
 #[doc(hidden)]
 pub fn parse_type_constraint(term: Term) -> Result<TypeConstraint, ParseError> {
     // {type, ANNO, constraint, [{atom, _, is_subtype}, [Var, Type]]}
@@ -204,7 +199,7 @@ fn parse_type_char(term: Term) -> Result<TypeExpr, ParseError> {
     Ok(TypeExpr::Char { value, anno })
 }
 
-/// Handle `{op, ANNO, Op, ...}` -- operator expressions in type positions.
+/// Handle `{op, ANNO, Op, ...}`: operator expressions in type positions.
 ///
 /// Two arity shapes:
 ///

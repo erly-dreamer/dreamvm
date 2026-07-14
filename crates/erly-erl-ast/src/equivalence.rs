@@ -11,29 +11,27 @@ use crate::type_expr::{FunctionTypeShape, TypeConstraint, TypeExpr};
 
 /// Canonicalise a [`Module`] for structural-equivalence comparison.
 ///
-/// Per the round-trip contract in [`print_module`]'s doc comment:
-/// the printed source, recompiled through OTP, yields a form list
-/// equivalent to the original under the equivalence relation defined
-/// in `docs/crates/erly-erl-ast.md` (anno-erased AST with literal
-/// canonicalisation; parenthesisation differences ignored).
-///
-/// This function applies three normalisations so two [`Module`]
-/// values compared via [`PartialEq`] after both have been passed
-/// through `for_equivalence` are equivalent under that contract:
+/// The pretty-printer's round-trip contract is: print a [`Module`] to
+/// source, recompile it through OTP, re-parse the result, and the new
+/// module is equivalent to the original. This function applies the
+/// normalisations that make two [`Module`] values compare equal via
+/// [`PartialEq`] when one is the printed-then-reparsed sibling of the
+/// other:
 ///
 /// - **Anno erasure.** Every [`Anno`] is replaced with
-///   [`Anno::default()`].  The pretty-printer emits no line numbers
-///   and OTP assigns its own on recompile; line values differ but
-///   carry no semantic content.
+///   [`Anno::default()`]. The pretty-printer emits no line numbers
+///   and OTP assigns its own on recompile.
 /// - **Literal canonicalisation.** `Cons` chains of non-negative
 ///   `Integer` codepoints terminated by `Nil` are collapsed to
-///   [`Expr::String`].  The printer emits non-ASCII `Expr::String`
-///   as `[C1, C2, ...]` which OTP stores as a Cons chain; canonical
-///   form is `Expr::String` so both sides unify.
-/// - **File-form stripping.** [`Form::File`] entries are removed
-///   entirely.  They carry source-provenance metadata that
-///   legitimately diverges depending on compile context (tempfile
-///   vs installed source vs in-memory) and never affects semantics.
+///   [`Expr::String`], matching what the printer emits for non-ASCII
+///   strings.
+/// - **Char canonicalisation.** [`Expr::Char`] and [`TypeExpr::Char`]
+///   are collapsed to the integer form, matching how OTP re-parses
+///   the pretty-printer's integer output.
+/// - **File-form stripping.** [`Form::File`] entries are removed.
+///   They carry source-provenance metadata that diverges by compile
+///   context (tempfile, installed source, in-memory) and carries no
+///   semantic content.
 ///
 /// Returns the canonicalised `Module` by value.
 ///
