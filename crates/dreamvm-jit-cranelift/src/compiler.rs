@@ -374,8 +374,8 @@ pub type ExtView = HashMap<CacheKey, ExtTargetView>;
 /// diagnostic counter with no ordering obligations).
 static EXT_CALLER_LOWERINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Read [`EXT_CALLER_LOWERINGS`]: how many functions have native-lowered a
-/// cross-module `CallExt`/`CallExtOnly` this process.
+/// Return how many functions have native-lowered a cross-module
+/// `CallExt`/`CallExtOnly` in this process.
 pub fn ext_caller_lowerings() -> u64 {
     EXT_CALLER_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -387,7 +387,7 @@ pub fn ext_caller_lowerings() -> u64 {
 static STATIC_BIF_CALLEXT_LOWERINGS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Read [`STATIC_BIF_CALLEXT_LOWERINGS`].
+/// Return the number of static BIF `CallExt` sites lowered in this process.
 pub fn static_bif_callext_lowerings() -> u64 {
     STATIC_BIF_CALLEXT_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -399,8 +399,8 @@ pub fn static_bif_callext_lowerings() -> u64 {
 /// only, `Relaxed`.
 static RECURSIVE_SCC_LOWERINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Read [`RECURSIVE_SCC_LOWERINGS`]: how many recursion-SCC batch compiles
-/// (self / mutual / tail-cycle) this process has performed.
+/// Return the number of recursion-SCC batch compiles this process has
+/// performed, including self, mutual, and tail-call cycles.
 pub fn recursive_scc_lowerings() -> u64 {
     RECURSIVE_SCC_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -412,8 +412,8 @@ pub fn recursive_scc_lowerings() -> u64 {
 /// path. Diagnostic only, `Relaxed`.
 static LATTICE_ACTIVATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Read [`LATTICE_ACTIVATIONS`]: how many regions have activated the
-/// unboxed lattice this process.
+/// Return the number of regions that activated the unboxed lattice in this
+/// process.
 pub fn lattice_activations() -> u64 {
     LATTICE_ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }

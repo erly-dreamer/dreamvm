@@ -172,7 +172,7 @@ const ENTRY_OVERHEAD_WORDS: usize = 4;
 /// `PartialEq` impl on [`Term`] is exactly that exact-equality, so the
 /// same-vs-different decision is made by `==` here.
 #[derive(Debug, PartialEq, Eq)]
-pub enum PutNewOutcome {
+pub(crate) enum PutNewOutcome {
     /// Key was absent and the value was stored.
     Inserted,
     /// Key already held a value `=:=` the new one; nothing changed.
@@ -201,7 +201,7 @@ type OffHeap = OffHeapTerm;
 /// Each `Scheduler` owns one `PersistentTermTable` via `Arc`. All
 /// `persistent_term:*` BIF calls for that VM use this instance, so two VMs
 /// in the same process never share persistent-term state. Values are stored as
-/// [`OffHeap`], guaranteeing at compile time that no stored value shares a
+/// [`OffHeapTerm`], guaranteeing at compile time that no stored value shares a
 /// process-collectable arena cell.
 pub struct PersistentTermTable {
     inner: RwLock<HashMap<OffHeap, OffHeap>>,
@@ -255,7 +255,7 @@ impl PersistentTermTable {
     ///
     /// The read + compare + write happen under one write lock, so the
     /// insert-if-absent decision is race-free vs concurrent `put/2`/`erase/1`.
-    pub fn put_new(&self, key: Term, value: Term) -> PutNewOutcome {
+    pub(crate) fn put_new(&self, key: Term, value: Term) -> PutNewOutcome {
         use std::collections::hash_map::Entry;
         // Off-heap before storage (see `put` -- same table-owned discipline).
         // The `=:=` compare against the incoming `value` is value-based, so
@@ -306,9 +306,9 @@ impl PersistentTermTable {
     /// Return `(count, memory_bytes)`.
     ///
     /// `memory` is a DREAM-side estimate of the heap memory occupied by all
-    /// stored key-value pairs.  It walks each term via [`term_heap_words`]
+    /// stored key-value pairs. It walks each term via `term_heap_words`
     /// and sums word counts, then multiplies by the machine word size.  A
-    /// per-entry overhead of [`ENTRY_OVERHEAD_WORDS`] is added to mirror
+    /// per-entry overhead of `ENTRY_OVERHEAD_WORDS` is added to mirror
     /// OTP's `ErtsLiteralArea` bookkeeping overhead (`global.h:956`
     /// `ERTS_LITERAL_AREA_SIZE`).
     ///

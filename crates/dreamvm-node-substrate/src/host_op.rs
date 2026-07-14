@@ -607,7 +607,7 @@ pub enum HostOp {
     /// BEAM-visible transient process and route the outcome back through the
     /// off-VM channel alias `alias` (v0.8 C3, the R4 eval helper).
     ///
-    /// This is the off-VM `eval` primitive backing [`Node::eval`]. It closes the
+    /// This is the off-VM primitive behind the public SDK's `Node::eval`. It closes the
     /// three [`Self::ApplyMfa`] gaps the eval design names: the reply routes to a
     /// *channel alias* (not a device-mailbox token), the runner's crash is
     /// captured through the *same* reply route (the scheduler exit arm is the

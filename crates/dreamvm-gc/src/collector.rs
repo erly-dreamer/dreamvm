@@ -1,6 +1,7 @@
 //! Cheney evacuation and reclamation for the `unsafe-arena` collector.
 //!
-//! [`Region`], [`Slab`](dreamvm_term::arena_kernel::Slab), [`ConsPtr`], and
+//! [`Region`], [`Slab`](dreamvm_term::arena_kernel::Slab),
+//! [`ConsPtr`](dreamvm_term::arena_kernel::ConsPtr), and
 //! bump allocation live in `dreamvm_term::arena_kernel` so term construction
 //! remains below the GC layer. This module owns collection over those regions.
 //!
@@ -427,7 +428,7 @@ pub fn cheney_collect_with<'a, F: Fn(usize) -> bool>(
 /// `scan_start` -- the pre-existing extent of `to_space`, so a MINOR GC that
 /// promotes survivors into a NON-EMPTY old region does not re-scan the
 /// already-promoted cells (which would re-evacuate their children and corrupt
-/// the graph; see [`cheney_collect_regions`]).
+/// the graph; the region-aware collector uses the same starting-cursor rule).
 pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
     roots: impl IntoIterator<Item = &'a mut Term>,
     from: F,

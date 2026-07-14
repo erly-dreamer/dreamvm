@@ -1,36 +1,31 @@
-//! `rules` -- acceptance element 6, the INLINE rung: a typed BEAM import called
-//! from a native hot path, and the R6 fault contract it lives under
-//! (`docs/rust-interop/06-imports.md`, `09-acceptance.md`).
+//! Tokenboard's typed calls into its Elixir scoring policy.
 //!
 //! # The seam
 //!
 //! `#[beam_module]` / `#[import]` turn a body-less Rust signature into a typed
-//! call INTO Elixir. The Tokenboard's scoring rule -- how much a token is worth
-//! -- is POLICY, so it lives in Elixir (`DreamAcceptance.Rules`) where it can be
+//! call into Elixir. The scoring rule lives in Elixir
+//! (`DreamAcceptance.Rules`) where it can be
 //! reloaded on a running node; the tokenizer that applies it, thousands of times
-//! per document, is Rust. That split is the entire point of the element: the hot
-//! loop is native, the rule it consults is live BEAM code.
+//! per document, is Rust.
 //!
-//! [`score`] is the hot path. It runs the import on **Rung 1**
-//! ([`#[import(inline)]`]): the callee executes on the CALLER's process, the
+//! The `score` BIF uses `#[import(inline)]`: the callee executes on the caller's process, the
 //! caller's reductions, and the caller's fate -- no helper process, no message
 //! round trip. The host is [`EnvImportHost`], the in-scheduler import host, which
-//! is reachable precisely because [`score`] is a `#[bif(wants_env = true)]` body
+//! is reachable because `score` is a `#[bif(wants_env = true)]` body
 //! holding an `Env`.
 //!
-//! # The R6 fault contract, exercised rather than described
+//! # Suspended inline calls
 //!
 //! An inline callee runs on the caller's own stack, so it has nowhere to park:
 //! a `receive` (or any trap) inside it is a genuine, catchable user error --
-//! `error:{inline_apply_suspended, {M, F, A}}` (substrate delta R6). The
+//! `error:{inline_apply_suspended, {M, F, A}}`. The
 //! `EnvImportHost` recognises that reason structurally and hands the Rust caller
 //! [`ImportError::InlineSuspended`], whose message says what to do about it
 //! ("demote it off `inline`").
 //!
-//! [`score_suspending`] deliberately calls an Elixir function that DOES suspend
+//! `score_suspending` deliberately calls an Elixir function that suspends
 //! (`DreamAcceptance.Rules.suspending_weight/1` blocks in a `receive`), so the
-//! demo can show the fault firing rather than assert that it would. A contract
-//! nothing ever exercises is a comment.
+//! acceptance test exercises this error path.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::EnvOps;

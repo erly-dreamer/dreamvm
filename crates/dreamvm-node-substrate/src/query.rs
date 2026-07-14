@@ -157,7 +157,8 @@ pub struct ProcessKillEntry {
 ///
 /// Each variant carries a one-shot reply `Sender` the scheduler fills under its
 /// `&mut ProcessTable`. The host mints a fresh reply channel per query and
-/// blocks on the receiver; see [`crate::DreamSubstrateTx::is_process_alive`].
+/// blocks on the receiver. `DreamSubstrateTx` exposes the corresponding
+/// process-liveness operation through its substrate trait implementation.
 #[derive(Debug)]
 pub enum SubstrateQuery {
     /// Is `pid` alive in the authoritative `ProcessTable`?
@@ -165,8 +166,8 @@ pub enum SubstrateQuery {
     /// The scheduler answers `ProcessTable::is_alive(pid)` for a local pid, or
     /// `true` for a non-local pid (the owning node is authoritative for remote
     /// liveness -- the `global:where/1` contract). Mirrors
-    /// [`crate::DreamSubstrateTx::is_process_alive`]'s push-only fallback, but
-    /// reads the real table instead of the snapshot.
+    /// the substrate's push-only process-liveness fallback, but reads the real
+    /// table instead of the snapshot.
     IsProcessAlive {
         /// The pid whose liveness is asked.
         pid: Pid,

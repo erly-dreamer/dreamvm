@@ -155,7 +155,7 @@ impl LoadResult {
 
 /// Run the full concurrent load against the endpoint and aggregate the result.
 ///
-/// Spawns `cfg.clients` tasks, each running [`one_client`], then folds their
+/// Spawns `cfg.clients` tasks, each running `one_client`, then folds their
 /// per-round-trip latency samples into throughput + p50/p99.
 pub async fn run_load(cfg: LoadConfig) -> LoadResult {
     let tls = match build_client_config(&cfg.ca_pem, &cfg.client_cert, &cfg.client_key) {

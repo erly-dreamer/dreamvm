@@ -1,24 +1,24 @@
 //! `dreamvm-config`: DREAM's configuration surface.
 //!
-//! ## What this crate is (post-B1 reconciliation)
+//! ## What this crate provides
 //!
-//! Two concerns that share precedence machinery and CLI wiring:
+//! Two related configuration paths share precedence machinery and CLI wiring:
 //!
-//! 1. **VM configuration** ([`VmConfig`]): DREAM's own runtime knobs -- node
-//!    name, cookie, `[code] paths`, `[logging]`/`[crashdump]`,
-//!    scheduler/dist settings -- parsed from `dream.toml` and layered with CLI
-//!    flags and environment variables. `dream.toml` configures *the VM*.
-//! 2. **OTP application-env ingestion** ([`seed`]): turning parsed
-//!    `sys.config` / `.app` resources into `{{env, App, Key}, Val}` ETS
-//!    objects written into `ac_tab` before the OTP boot script starts. The
-//!    real OTP `application_controller.beam` finds pre-populated env on first
-//!    read. `sys.config` configures *the applications running on the VM*.
+//! - **VM configuration** ([`VmConfig`]): DREAM's own runtime knobs -- node
+//!   name, cookie, `[code] paths`, `[logging]`/`[crashdump]`,
+//!   scheduler/dist settings -- parsed from `dream.toml` and layered with CLI
+//!   flags and environment variables. `dream.toml` configures *the VM*.
+//! - **OTP application environment ingestion**: turning parsed
+//!   `sys.config` / `.app` resources into `{{env, App, Key}, Val}` ETS
+//!   objects written into `ac_tab` before the OTP boot script starts. The
+//!   real OTP `application_controller.beam` finds pre-populated env on first
+//!   read. `sys.config` configures *the applications running on the VM*.
 //!
 //! ### The env get/set surface
 //!
-//! With ADR 0012 (Rust-AC sunset), the OTP `application_controller.beam` runs
-//! directly in the interpreter and manages `ac_tab` itself. B2's job is
-//! *ingestion only*: pre-seed `ac_tab` via [`seed_sys_config`] /
+//! The OTP `application_controller.beam` runs directly in the interpreter and
+//! manages `ac_tab`. This crate handles ingestion only: it pre-seeds `ac_tab`
+//! via [`seed_sys_config`] /
 //! [`seed_app_env`] before the boot script starts, so the OTP controller
 //! finds the operator's env on first read. No env BIF is defined here.
 //!

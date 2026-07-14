@@ -453,7 +453,7 @@ pub struct PortInfo {
     /// `CONNECTED` state flag is set whenever this is present.
     pub connected_pid: Option<String>,
     /// The driver / program name the port controls (OTP
-    /// "Port controls <desc>: <name>"): the command for a spawn port, the
+    /// `Port controls <desc>: <name>`): the command for a spawn port, the
     /// linked-in driver name for an in-VM driver port.
     pub name: Option<String>,
     /// Whether the port delivers binary payloads (erly `BINARY_IO` state flag).

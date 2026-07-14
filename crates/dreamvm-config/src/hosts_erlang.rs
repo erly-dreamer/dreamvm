@@ -138,7 +138,7 @@ fn candidate_dirs() -> Vec<PathBuf> {
 /// A parse error on a *found* file is returned as `Err` (a malformed
 /// `.hosts.erlang` is louder than a missing one).
 ///
-/// The search path used is `[cwd, $HOME]` (see [`candidate_dirs`]).
+/// The search path is the current directory followed by `$HOME`.
 pub fn read_hosts_erlang() -> Result<Vec<String>, HostsErlangError> {
     for dir in candidate_dirs() {
         let path = dir.join(".hosts.erlang");

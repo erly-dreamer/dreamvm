@@ -995,7 +995,7 @@ impl EtsRegistry {
     /// Collect the structured metadata and objects needed to serialise a table
     /// via `ets:tab2file`, in a single read-locked pass.
     ///
-    /// The returned [`Tab2FileMeta`] carries the typed header fields (name,
+    /// The returned metadata carries the typed header fields (name,
     /// type, protection, named_table, keypos, size) plus the concurrency flags
     /// the on-disk header round-trips; `objects` is the table's contents in
     /// `tab2list` order. The shim turns this into an `erly_ets_snapshot`
@@ -1188,7 +1188,7 @@ impl EtsRegistry {
     /// `ets:select('$end_of_table')` returns `'$end_of_table'` rather than
     /// raising (probed live on OTP 29.0.1), which matters now that a short
     /// last page embeds `'$end_of_table'` directly in the continuation slot
-    /// (see [`batch_results`]).
+    /// (using the same batching helper as the initial selection).
     ///
     /// OTP source: `erl_db.c::ets_select_1` (the `select/1` continuation BIF).
     pub fn select_continue(&self, cont: &Term) -> Result<Term, EtsError> {
@@ -1889,7 +1889,8 @@ impl EtsRegistry {
     ///   OTP enforces this *statically* per clause via `db_match_keeps_key`
     ///   (`erl_db_util.c:1422`): the check runs at spec-compile time, so a
     ///   key-changing spec raises `badarg` even against an empty table. DREAM
-    ///   mirrors this with [`spec_keeps_key`] before any row is touched.
+    ///   mirrors this with a static key-preservation check before any row is
+    ///   touched.
     /// - The replacement need NOT have the same arity or shape -- only the key
     ///   element must be unchanged (`{1,a,b}` -> `{1,a}` is legal).
     /// - `bag` tables raise `badarg` (`erl_db.c::ets_select_replace_2` checks

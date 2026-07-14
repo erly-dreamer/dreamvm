@@ -26,28 +26,26 @@
 //! this client dispatch). This module remains the v0.4 *client* surface
 //! (read-only RPC to a remote C BEAM pg host).
 //!
-//! ## Async bridge (NativeOutcome::Trap via the shared trap seam)
+//! ## Async bridge
 //!
 //! Each pg BIF is a genuine async RPC -- the underlying `PgScope` methods
 //! drive a real network round-trip over the distribution connection.
 //! `PgBifDispatch::dispatch` returns `Result<NativeOutcome, Exception>`, and the
 //! RPC routes through the shared [`dreamvm_bif_inet::trap_future_with`] seam
-//! (the ONE home for the trap-completion slot + wake discipline, also used by
+//! (the trap-completion and wake path also used by
 //! the socket and file BIFs):
 //!
 //! - On the in-scheduler path (`owning_pid_attribution()` is set), the RPC runs
 //!   on a spawned tokio task that stores its result and fires the socket-delivery
 //!   completion wake, so an idle-parked scheduler resumes the process within one
 //!   loop trip. The pid/group list BUILD runs at resume, in-slot, on the
-//!   resuming process's `Region` (#53), so the list cons spine is
-//!   GC-reclaimable. A task that dies without a result surfaces `badarg` (see
-//!   [`pg_badarg_dead`]).
+//!   resuming process's `Region`, so the list cons spine is GC-reclaimable. A
+//!   task that dies without a result surfaces `badarg`.
 //! - On the off-slot path (unit tests, no scheduler slot), the future is driven
 //!   synchronously via `block_on` and `NativeOutcome::Return(result)` is returned --
 //!   the same observable shape as a synchronous BIF from the test's perspective.
 //!
-//! **Error path.** `PgClientError` now surfaces as a real BEAM exception
-//! (`Err(Exception)`) rather than a term-encoded workaround. The
+//! `PgClientError` surfaces as a BEAM exception (`Err(Exception)`). The
 //! `pg_bif_error_to_term` helper is deleted (substrate-cleanup-02 resolved).
 //!
 //! OTP references:

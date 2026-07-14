@@ -358,7 +358,8 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     // --- kernel-event subscriptions (C7) ---------------------------------
 
     /// Subscribe the executing process to node topology, delivered as
-    /// [`KernelMask::NODES`]-gated `Delivery::NodeUp` / `NodeDown` messages, and
+    /// [`KernelMask::NODES`](crate::KernelMask::NODES)-gated `Delivery::NodeUp`
+    /// / `NodeDown` messages, and
     /// return the current connected-node snapshot (`net_kernel:monitor_nodes/2`
     /// with the full-info options).
     ///

@@ -297,13 +297,12 @@ impl<P: SchedulingPolicy> Pool<P> {
         }
     }
 
-    /// Remove and return a task by value for cross-table migration
-    /// (multi-scheduler M1).
+    /// Remove and return a task by value for cross-table migration.
     ///
     /// The victim scheduler calls this under its `&mut` to lift the `Task<P>`
     /// (interp execution state) out of its pool so the records can be packed into
-    /// a [`MigratableProcess`](crate::MigratableProcess) handoff. Scrubs the pid
-    /// from the run queue and the membership set, exactly as [`remove_task`] does,
+    /// a migration handoff. Scrubs the pid from the run queue and the membership
+    /// set, exactly as [`remove_task`] does,
     /// but RETURNS the owned `Task` instead of dropping it.
     ///
     /// Returns `None` if the pid has no task here (already migrated, exited, or
@@ -324,16 +323,16 @@ impl<P: SchedulingPolicy> Pool<P> {
         Some(task)
     }
 
-    /// Install a migrated task into this pool (multi-scheduler M1 + M2).
+    /// Install a migrated task into this pool.
     ///
     /// The thief scheduler calls this under its `&mut` to seat a `Task<P>` it
-    /// received in a [`MigratableProcess`](crate::MigratableProcess) handoff. The
-    /// task is inserted into the task map; the pid is enqueued on the run queue
+    /// received in a migration handoff. The task is inserted into the task map;
+    /// the pid is enqueued on the run queue
     /// (at the task's stored priority) iff `runnable` -- a migrated runnable
     /// process resumes at the thief's next slot, a parked one waits to be woken.
     ///
     /// `now_slot` is the thief's current slot-clock value; it is stamped onto the
-    /// task's `migrated_at_slot` so the M2 steal-cooldown guard
+    /// task's `migrated_at_slot` so the steal-cooldown guard
     /// (`STEAL_COOLDOWN_SLOTS`) keeps this freshly-arrived process pinned-by-
     /// recency for a short window, breaking the steal-back ping-pong.
     pub fn install_migrated(

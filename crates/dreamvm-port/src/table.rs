@@ -179,7 +179,7 @@ pub struct PortSnapshot {
     /// The owning process pid, display form `<n.n.n>` (OTP "Connected").
     pub connected_pid: String,
     /// The driver / program name the port controls (OTP
-    /// "Port controls <desc>: <name>").
+    /// `Port controls <desc>: <name>`).
     pub name: String,
     /// Whether the port delivers binary payloads (erly `BINARY_IO`).
     pub binary_mode: bool,

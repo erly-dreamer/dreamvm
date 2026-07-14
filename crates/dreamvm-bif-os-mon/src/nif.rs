@@ -220,8 +220,8 @@ fn memory_total_alloc_bytes() -> Option<(i64, i64)> {
 
 /// Build the `memsup:get_memory_data/0` result `{Total, Allocated, Worst}` with
 /// a caller-supplied `Worst` element (`memsup.c::get_basic_mem` totals; the
-/// `Worst` scan lives outside this crate -- see [`bif_memsup_get_memory_data_0`]
-/// and the interp intercept). On a `/proc` read failure returns
+/// `Worst` scan lives outside this helper and is supplied by the interpreter's
+/// `memsup:get_memory_data/0` intercept). On a `/proc` read failure returns
 /// `{0, 0, undefined}` regardless of `worst`.
 ///
 /// OTP's `Worst` is `{WorstPid, Bytes}` -- the live process holding the most

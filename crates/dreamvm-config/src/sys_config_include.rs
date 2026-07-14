@@ -110,7 +110,7 @@ pub enum SysConfigIncludeError {
         /// The underlying I/O error.
         source: std::io::Error,
     },
-    /// The include chain exceeded [`MAX_INCLUDE_DEPTH`] levels.
+    /// The include chain exceeded the configured maximum depth.
     ///
     /// Returned before recursing into the next level so the stack is always
     /// bounded. This is a hard cap, not a cycle: the path itself may not have

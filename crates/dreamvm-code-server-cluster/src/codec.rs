@@ -25,7 +25,7 @@
 //! `prepared` reply and abort reuse the forward `hot_reload_prepared` /
 //! `hot_reload_abort` shapes.
 //!
-//! - `UpdateId` is a small integer ([`Repr::Int`]); the coordinator allocates it
+//! - `UpdateId` is a small integer; the coordinator allocates it
 //!   per update so participants can correlate prepare/commit/abort.
 //! - `Module` is an atom (the module name); `Bytecode` is a binary (the raw
 //!   `.beam` bytes); `MigrationFn` is the migration-function name as an atom, or

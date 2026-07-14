@@ -290,14 +290,13 @@ pub struct PortConfig {
     ///
     /// OTP: `erts/emulator/beam/erl_bif_port.c` lines 991-994, 1015 -- `in` sets
     /// `DO_READ`, `out` sets `DO_WRITE`, and the absence of any direction option
-    /// defaults to `DO_READ | DO_WRITE`. Defaults to [`Direction::ReadWrite`].
+    /// defaults to `DO_READ | DO_WRITE`. The Rust default is `ReadWrite`.
     pub direction: Direction,
 
     /// The port output-queue busy watermarks (`{busy_limits_port, _}` option).
     ///
-    /// Defaults to [`BusyLimits::default_band`] (OTP's `high = 8192`,
-    /// `low = 4096`). `{busy_limits_port, disabled}` sets [`BusyLimits::DISABLED`]
-    /// so the port never applies back-pressure.
+    /// The default band uses OTP's `high = 8192`, `low = 4096` values.
+    /// `{busy_limits_port, disabled}` disables port backpressure.
     ///
     /// OTP: `erts/emulator/beam/erl_bif_port.c:920-947` -- `am_busy_limits_port`
     /// fills `opts.{low,high}_watermark`, applied by `erts_open_driver`.

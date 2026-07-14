@@ -1377,7 +1377,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-/// Compile a match spec, memoized per scheduler thread (see [`SPEC_CACHE`]).
+/// Compile a match spec, memoized in a scheduler-thread-local cache.
 ///
 /// A drop-in, behaviour-identical optimization over [`compile_match_spec`] that
 /// returns a shared [`Rc<MatchSpec>`]: the parse is amortized across repeated

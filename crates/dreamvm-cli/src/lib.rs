@@ -5,7 +5,7 @@
 //! operator/runtime surface: the `daemon` node-runner (erl-style
 //! flag parsing, sys.config/vm.args ingestion, release-layout discovery,
 //! dist/TLS, signal handling), the `erl` interactive-shell alias, the
-//! `cluster` and `doctor` probes, `crashdump` inspection, and argv[0]-aware
+//! `cluster` and `doctor` probes, `crashdump` inspection, and `argv[0]`-aware
 //! OTP-shim dispatch (`erl`/`iex`/`elixir`/`mix` executable entries).
 //!
 //! See `docs/crates/dreamvm-cli.md` for scope and design rationale.
@@ -1353,7 +1353,7 @@ enum InspectWhat {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// The `dreamvm` entry point: composition-root wiring, argv[0]-aware OTP-compat
+/// The `dreamvm` entry point: composition-root wiring, `argv[0]`-aware OTP-compat
 /// dispatch, and clap subcommand routing.
 ///
 /// The `dreamvm` binary is a three-line shim over this function; a `dreamvm

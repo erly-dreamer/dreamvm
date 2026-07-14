@@ -11315,25 +11315,21 @@ fn with_leaf_jit_hook<R>(f: impl FnOnce(&dyn LeafJitHook) -> R) -> Option<R> {
 // FastResumeProbe -- the scheduler-worker-local half of the native-resume gate
 // ---------------------------------------------------------------------------
 
-/// The scheduler-only, ctx-UNreachable half of the native-resume world-quiet
-/// gate (#25). The JIT's native-resume batch loops
+/// The scheduler-facing half of the native-resume world-quiet gate. The JIT's
+/// native-resume batch loops
 /// (`try_call` self-tail, `resume_native_recursion`) consult this before every
 /// `fcalls` re-arm to decide whether to keep running native or unwind to the
 /// scheduler.
 ///
 /// # Why a type-erased probe
 ///
-/// The gate reads three disjoint fact classes (see
-/// `docs/perf/runs/native-resume-fair-2026-07-10.md`): (a) facts the running
-/// interpreter already holds through its `&mut ProcessBifCtx` (due timers,
-/// staged wakes, traps, port work, pending halt) -- read via
-/// [`ProcessBifCtx::fast_resume_ctx_quiet`]; (b) observability/reload globals --
-/// read via existing thread-locals + [`code_load_epoch`]; and (c) this worker's
-/// run queue + cross-scheduler inboxes + host-op routes, which live in
-/// `dreamvm-sched` (a crate this one sits BELOW and cannot name). Class (c) is
-/// inverted into the region through this probe: the scheduler installs a raw
-/// pointer to its own `Scheduler` plus a monomorphic reader function, and the
-/// JIT loop calls [`fast_resume_scheduler_quiet`].
+/// The gate reads state from the running interpreter, thread-local
+/// observability and code-reload state, and the worker's run queue,
+/// cross-scheduler inboxes, and host-operation routes. The first two are
+/// available in this crate. The scheduler state lives in `dreamvm-sched`, which
+/// is above the interpreter layer and cannot be named here. The scheduler
+/// therefore installs a raw pointer plus a monomorphic reader function, and
+/// the JIT loop calls [`fast_resume_scheduler_quiet`].
 ///
 /// # Safety contract
 ///

@@ -1052,7 +1052,8 @@ impl Ord for OrderedKey {
 ///   `info`; `give_away` / owner-exit transfer write.
 /// - `name` / `heir` / `tid_ref`: `RwLock`, written by the rare `rename` /
 ///   `setopts` / one-shot registry-mint paths.
-/// - `storage`: the [`TableBackend`], each variant carrying its own lock(s).
+/// - `storage`: the private table backend, with each variant carrying its own
+///   locks.
 ///
 /// OTP source: `erl_db.c` -- per-table `DbTable.rwlock` field used by
 /// `db_lock_take` and `db_lock_release`.

@@ -29,7 +29,7 @@
 //!   cipher suite discovery.
 //! - `ssl:getstat/1,2` -- real byte / packet counters.
 //! - `ssl:controlling_process/2` -- re-targets the controlling pid and the
-//!   active-mode delivery loop (mailbox-flush path in [`PROCESS_BIF_REGISTRY`]
+//!   active-mode delivery loop (mailbox-flush path in `PROCESS_BIF_REGISTRY`
 //!   awaits cross-crate interpreter wiring; see the scope doc).
 //! - `ssl:setopts/2`, `ssl:getopts/2` -- real kernel socket options
 //!   (`nodelay`, `keepalive`, `recbuf`, `sndbuf` via `setsockopt`/`getsockopt`)

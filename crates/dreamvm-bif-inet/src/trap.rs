@@ -197,7 +197,7 @@ where
 /// on a spawned tokio task. `build` maps `T` into the `{ok, _}` / `{error, _}`
 /// term (or, for `pg`, threads through a `Result<Term, Exception>`); it runs in
 /// the OUTER `poll_fn` at resume, with the process arena installed (see
-/// [`finish_slot_trap`]). `dead` supplies the resume value when the spawned task
+/// the internal slot-finishing path). `dead` supplies the resume value when the spawned task
 /// dies without filling the slot.
 ///
 /// Serves `gen_tcp`/`ssl`/`gen_udp` recv/send/accept/connect, `prim_file`

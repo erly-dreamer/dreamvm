@@ -900,7 +900,7 @@ impl SocketState {
     /// `connect`ing process), captured from the scheduler slot at BIF entry. It
     /// seeds the owner so the owner-EOL sweep can release the fd if that process
     /// exits before any `controlling_process/2` handoff. `controlling_process/2`
-    /// later re-targets it via [`set_owner`][Self::set_owner]. `None` for
+    /// later re-targets it through the internal owner update. `None` is used for
     /// off-slot construction (unit tests), which the sweep never runs against.
     pub fn new(
         stream: tokio::net::TcpStream,

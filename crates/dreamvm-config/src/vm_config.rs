@@ -572,7 +572,7 @@ pub struct SchedulerConfig {
 
     /// `+S <N>` -- scheduler thread count (total).
     ///
-    /// Distinct from [`schedulers`] which is the `dream.toml` file-rung knob;
+    /// Distinct from [`Self::schedulers`], which is the `dream.toml` file-rung knob;
     /// this field carries the `+S` flag value (the highest-precedence source).
     /// Multi-scheduler is a v0.6 target; the value is stored now so the config
     /// reflects what was supplied even before the pool honours it.
@@ -676,8 +676,8 @@ pub struct DistConfig {
     /// `net_kernel:epmd_module/0`). `None` = the default `erl_epmd` (contact an
     /// `epmd` daemon); `Some(mod)` names a custom module supplied via
     /// `-epmd_module Mod` or `-kernel epmd_module Mod` in `vm.args`. Resolved by
-    /// [`resolve_epmd_module`] with OTP's precedence and its both-specified
-    /// error. Read [`DistConfig::effective_epmd_module`] for the effective name.
+    /// with OTP's precedence and its both-specified error. Read
+    /// [`DistConfig::effective_epmd_module`] for the effective name.
     ///
     /// OTP source: `net_kernel:epmd_module/0`
     /// (`lib/kernel/src/net_kernel.erl:2509`) reads exactly these two sources --
@@ -2018,8 +2018,7 @@ impl EnvOverrides {
 ///
 /// Code paths are split out: `-pa`/`-pz` feed `dreamvm-code-server` directly
 /// (D1's resolver) and are NOT folded into [`VmConfig::code_paths`], which
-/// carries only the `dream.toml [code] paths` file-level rung. See
-/// [`crate::cli`].
+/// carries only the `dream.toml [code] paths` file-level rung.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliOverrides {
     /// `--name` / `--sname` -> node name.
@@ -2084,7 +2083,7 @@ fn pick<T: Clone>(sources: [&Option<T>; 3], default: T) -> T {
 /// `&VmFlags::default()` when no `vm.args` is present (all fields are
 /// `None`, which contributes nothing to the fold).
 ///
-/// Each field is resolved independently via [`pick`]; there is no
+/// Each field is resolved independently; there is no
 /// "all-or-nothing" coupling between fields.
 pub fn resolve(
     cli: &CliOverrides,

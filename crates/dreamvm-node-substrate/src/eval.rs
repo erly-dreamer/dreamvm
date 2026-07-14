@@ -92,7 +92,8 @@ impl std::error::Error for EvalDispatchError {}
 /// the VM and receive the outcome through a channel alias. Obtain one from
 /// `Scheduler::eval_handle` (`dreamvm-sched` re-export).
 ///
-/// The off-VM sibling of [`NativeCallbackHandle`]: it queues a [`HostOp::Eval`]
+/// The off-VM sibling of the on-slot native callback handle: it queues a
+/// [`HostOp::Eval`]
 /// on the scheduler's BOUNDED external-ingress lane and routes the reply through
 /// the alias registry, so a caller with no device mailbox and no on-slot Env
 /// receives the outcome.

@@ -1,16 +1,8 @@
-//! `pool_manager` -- the Tokenboard demo's native gen_server (v0.8 E5,
-//! acceptance element 2).
+//! Tokenboard's Rust pool manager.
 //!
-//! ## What this is
-//!
-//! A Rust service that runs as an ordinary process in the DREAM daemon,
-//! supervised from the **Elixir** supervision tree, and called from LiveView
-//! with a plain `GenServer.call`. The Elixir side never learns it is talking to
-//! Rust -- that is the whole point, and it is the design law
-//! (`docs/rust-interop/README.md`: "an Elixir `GenServer.call` cannot tell the
-//! target is Rust").
-//!
-//! The child spec is an ordinary MFA (`docs/rust-interop/05-lifecycle.md`):
+//! The service runs as an ordinary DREAM process. An Elixir supervisor starts
+//! it, and LiveView calls it through `GenServer.call`. The child spec is an
+//! ordinary MFA:
 //!
 //! ```elixir
 //! %{id: :pool_manager,
@@ -22,35 +14,21 @@
 //! the service, restarts it on crash, and counts it against its intensity limit
 //! exactly as it would a `GenServer` written in Elixir.
 //!
-//! ## Why it admits documents rather than just reporting numbers
+//! ## Admission and restart behavior
 //!
-//! A service the dashboard only *reads* is decorative: delete it and the demo
-//! still works, minus a panel. This one is an **admission gate**. The LiveView
-//! must get a [`PoolReply::Reserved`] before it starts a tokenization job, and
+//! LiveView must receive [`PoolReply::Reserved`] before it starts a tokenization job, and
 //! the manager answers [`PoolReply::AtCapacity`] once `capacity` slots are
-//! taken. So the Elixir side's control flow is decided by Rust: with the
-//! service absent or refusing, no job starts. That is what makes element 2
-//! load-bearing rather than a readout.
+//! taken. The capacity arrives as the init argument from the Elixir child spec.
 //!
-//! The capacity itself arrives as the **init argument from the Elixir child
-//! spec** (the `2` above), which is the second load-bearing thread: a value
-//! written in Elixir configuration reaches a Rust `init` through the same
-//! `start_link` contract OTP uses.
-//!
-//! ## The restart witness
-//!
-//! [`INCARNATIONS`] is a process-global counter bumped inside [`PoolManager::init`].
+//! A process-global incarnation counter is bumped during initialization.
 //! Every start of the service -- the first one, and every supervisor restart --
-//! increments it, and the value is reported in [`PoolReply::Stats`]. A restart
-//! is therefore provable from the outside without trusting pid identity alone:
-//! the incarnation going 1 -> 2 means `init` RAN AGAIN, i.e. the supervisor
-//! stood a genuinely fresh Rust service back up. A test that only compared pids
-//! could not tell a restart from a re-registration.
+//! increments it, and [`PoolReply::Stats`] reports the value. Acceptance tests
+//! can therefore distinguish a fresh service from simple name re-registration.
 //!
-//! ## Typed, not term-bashing (C2b)
+//! ## Message types
 //!
 //! The callbacks speak [`PoolCall`] / [`PoolReply`] through the codec, so there
-//! is no `erly_etf::Term` matching in the bodies. The derived wire shapes are
+//! is no raw term matching in the bodies. The derived wire shapes are
 //! the ones a hand-written Erlang clause would read: a unit variant is a bare
 //! atom (`:stats`), a tuple variant is a tagged tuple (`{:reserve, Bytes}`).
 
