@@ -10127,7 +10127,7 @@ mod phase4_iter_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests for bit_size/1, byte_size/1, and size/1 on BitBinary (chunk 4).
+// Unit tests for bit_size/1, byte_size/1, and size/1 on BitBinary.
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod bitstring_size_bif_tests {
@@ -10135,8 +10135,7 @@ mod bitstring_size_bif_tests {
 
     use dreamvm_term::Term;
 
-    // Helper: construct a sub-byte BitBinary directly (bypasses ETF; tests the
-    // BIF arm, not the fixture path).
+    // Construct a partial-byte value directly to isolate the BIF behavior.
     fn sub_byte(data: &[u8], bit_offset: u64, bit_len: u64) -> Term {
         Term::bitstring(Arc::from(data), bit_offset, bit_len)
     }
@@ -10235,12 +10234,11 @@ mod bitstring_size_bif_tests {
     }
 
     // ---------------------------------------------------------------------------
-    // split_binary/2 on a sub-byte bitstring (chunk 5 consumer audit).
+    // split_binary/2 on a sub-byte bitstring.
     //
     // OTP's split_binary/2 accepts any bitstring: `Pos` is a byte offset, valid
     // when `Pos <= bit_size div 8` (floor), and the SECOND half carries the
-    // remaining (possibly sub-byte) bits. Before chunk 5 DREAM badarg'd on any
-    // Repr::BitBinary input -- a silent divergence from OTP.
+    // remaining (possibly sub-byte) bits.
     // OTP source: `erts/emulator/beam/binary.c::split_binary_2` (line 488).
     // ---------------------------------------------------------------------------
 

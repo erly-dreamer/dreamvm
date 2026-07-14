@@ -1457,16 +1457,8 @@ expected_exception = "error"
 expected_reason = "function_clause"
 
 # ---------------------------------------------------------------------------
-# bin_match_bits fixture: bit-binary chunk 2 -- the MATCH side returns sub-byte
-# BitBinary tails.
-#
-# Each clause binds a genuinely non-byte-aligned sub-binary and re-matches it.
-# Before chunk 2 these hit BitExtractError::Unaligned -> UnsupportedInstruction
-# ("bitstring deferred"); after chunk 2 the tail is a real Repr::BitBinary that
-# a second bs_start_match seeds a context from. The functions return only
-# integers / tuples / byte-aligned binaries (no bit_size/byte_size on a
-# BitBinary -- those size BIFs over BitBinary are chunk 4), so the harness
-# parser can express every expected value.
+# bin_match_bits fixture: sub-byte tails, fixed-size bitstrings, re-matching,
+# and fields at non-byte-aligned offsets.
 #
 # Verified against OTP 29.0.1 (the pinned toolchain), running the committed
 # bin_match_bits.beam:
@@ -1479,6 +1471,7 @@ expected_reason = "function_clause"
 #   bin_match_bits:fixed_subbyte_binary(<<16#AB,16#CD,16#EF>>) = {10,377,1519}
 #   bin_match_bits:single_bit_flag(<<200>>)            = {1,72}
 #   bin_match_bits:byte_aligned_tail(<<1,2,3>>)        = {<<2,3>>,true}
+#   bin_match_bits:misaligned_byte_slice(<<222,173>>)  = {<<234>>,true,8}
 #
 # Opcodes driven directly: bs_match Binary command (sub-byte size, see
 # fixed_subbyte_binary's {binary,_,_,9,1,_}), bs_get_tail (sub-byte tail),
@@ -1550,6 +1543,13 @@ fixture = "bin_match_bits"
 function = "byte_aligned_tail"
 args = ["<<1,2,3>>"]
 expected_value = "{<<2,3>>,true}"
+
+[[entries]]
+name = "bin_match_bits_misaligned_byte_slice"
+fixture = "bin_match_bits"
+function = "misaligned_byte_slice"
+args = ["<<222,173>>"]
+expected_value = "{<<234>>,true,8}"
 
 # ---------------------------------------------------------------------------
 # bs_match_fail_restore fixture: P0 HTTP/2 -- a FAILED sub-byte `bs_match` must
@@ -1674,18 +1674,9 @@ args = ["<<255,255,255>>"]
 expected_value = "{rest,3}"
 
 # ---------------------------------------------------------------------------
-# bin_construct_bits fixture: bit-binary chunk 3 -- the CONSTRUCT side returns
-# sub-byte BitBinary results (the mirror of chunk 2).
-#
-# Each clause constructs a genuinely non-byte-aligned bitstring via
-# bs_create_bin. Before chunk 3 these hit BuildError::Unaligned ->
-# UnsupportedInstruction ("bitstring Repr deferred") at BinaryBuilder::finish;
-# after chunk 3 finish returns Term::bitstring(bytes, 0, bit_len), demoting a
-# byte-aligned result to Repr::Binary and keeping a sub-byte result as
-# Repr::BitBinary. BuildError::Unaligned is deleted. Every clause re-matches
-# the constructed value back into the integers it was built from (no
-# bit_size/byte_size on a BitBinary -- those size BIFs are chunk 4), so the
-# harness parser can express every expected value.
+# bin_construct_bits fixture: partial-byte construction, bitstring append, and
+# whole-byte canonicalization. Each function re-matches its result so the
+# oracle checks the exact bits without needing partial-byte literal syntax.
 #
 # Verified against OTP 29.0.1 (the pinned toolchain), running the committed
 # bin_construct_bits.beam:
@@ -1702,9 +1693,8 @@ expected_value = "{rest,3}"
 # source (concat -- OTP lowers the first segment to append/unit 1 over a
 # sub-byte accumulator, the second to a binary/unit 1 segment), appending a
 # sub-byte field to a whole binary (append_bit). pad_to_byte + pad_is_binary
-# are the canonical-demote control: a byte-multiple construction comes back as
-# Repr::Binary (is_binary true), proving byte-aligned construction is unchanged.
-# subbyte_into_binary_seg / subbyte_then_byte_into_binary are the NEGATIVE
+# are the whole-byte control: a byte-multiple construction is a binary.
+# subbyte_into_binary_seg / subbyte_then_byte_into_binary are the negative
 # control: a sub-byte source in a `/binary` (unit 8) segment must raise badarg
 # (the append-alignment contract), while subbyte_into_bitstring_seg proves the
 # matching `/bitstring` (unit 1) segment still accepts it.
@@ -2421,11 +2411,9 @@ expected_value = "[{b,2}]"
 scheduled = true
 
 # ---------------------------------------------------------------------------
-# bitstring_predicates fixture: bit-binary chunk 4 -- type-test and size BIFs
-# on sub-byte `BitBinary` values.
+# bitstring_predicates fixture: type and size BIFs on partial-byte values.
 #
-# Sub-byte tails are extracted from byte-aligned inputs via bs_match /
-# bs_get_tail (chunk 2 path). Each function passes the tail across a call
+# Sub-byte tails are extracted from binary inputs. Each function passes the tail across a call
 # boundary so the OTP 29 compiler cannot constant-fold the BIF calls.
 #
 # `is_bitstring` on the byte-aligned control input drives the {bif,
@@ -2523,19 +2511,18 @@ args = ["<<255>>"]
 expected_value = "true"
 
 # ---------------------------------------------------------------------------
-# bitstring_badarg fixture: bit-binary chunk 5 -- the Repr::Binary-consumer
-# audit, run through the real interpreter.
+# bitstring_badarg fixture: binary-only consumers and operations that accept
+# partial-byte bitstrings.
 #
-# Sub-byte tails are extracted from byte-aligned literal inputs via bs_match /
-# bs_get_tail (chunk 2). Whole-byte-only consumers (binary_to_list/1,
+# Sub-byte tails are extracted from binary literal inputs. Whole-byte-only consumers (binary_to_list/1,
 # binary_to_atom/2, binary_part/3) must `badarg`; the fixture catches the
 # exception and returns the atom `badarg` so the oracle pins it as a value.
 # split_binary/2 ACCEPTS a sub-byte bitstring (its second half may be sub-byte);
 # the fixture returns the tail's bit_size (term-notation cannot express a
 # sub-byte value directly). The nibble_pair_* functions exercise the
-# binary:decode_hex CONSTRUCT mechanism end-to-end: `<<Acc/binary-unit:4, N:4>>`
-# builds an intermediate sub-byte bitstring (chunk 3) and lands a byte-aligned
-# byte (the demote invariant) -- the headline proving encode_hex/decode_hex.
+# binary:decode_hex construction mechanism end-to-end:
+# `<<Acc/binary-unit:4, N:4>>` builds an intermediate partial-byte bitstring
+# and then a whole byte.
 #
 # Verified against OTP 29.0.1 (erl -noshell, mise exec):
 #   bitstring_badarg:binary_to_list_badarg(<<160>>)        = badarg

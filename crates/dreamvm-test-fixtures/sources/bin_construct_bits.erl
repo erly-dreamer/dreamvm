@@ -1,25 +1,8 @@
-%% Bit-level binary CONSTRUCT fixture (bit-binary chunk 3): the mirror of the
-%% chunk-2 match fixture. Each clause CONSTRUCTS a genuinely non-byte-aligned
-%% bitstring (a `BitBinary`) via `bs_create_bin`.
+%% Differential fixture for bit-level binary construction.
 %%
-%% Before chunk 3 every sub-byte construction here raised
-%% `InterpError::UnsupportedInstruction` ("bitstring Repr deferred") at
-%% `BinaryBuilder::finish`, because DREAM's byte-granular `Repr::Binary` could
-%% not carry a sub-byte result. Chunk 3 makes `finish` return
-%% `Term::bitstring(bytes, 0, bit_len)`, which demotes a byte-aligned result
-%% back to `Repr::Binary` and keeps a genuine sub-byte result as a
-%% `Repr::BitBinary`. `BuildError::Unaligned` is deleted -- a sub-byte result
-%% is now representable.
-%%
-%% Discipline (same as chunk 2): every exported function returns only
-%% oracle-comparable terms (integers, tuples, byte-aligned binaries). It does
-%% NOT return a raw sub-byte bitstring nor call `bit_size/1` / `byte_size/1` on
-%% one -- the size/type-test BIFs over `BitBinary` are bit-binary chunk 4. The
-%% sub-byte RESULT is proven by RE-MATCHING the constructed value back into the
-%% integers it was built from: a correct `BitBinary` re-feeds a `bs_start_match`
-%% (the chunk-2 BitBinary arm) and yields integers the oracle pins against
-%% C BEAM. Construction failing or producing wrong bits surfaces as a mismatched
-%% re-match result.
+%% Each function constructs a partial-byte value and re-matches it into
+%% ordinary integers or tuples. This lets the oracle compare exact bits without
+%% needing partial-byte literal support in its term parser.
 %%
 %% This drives, on the CONSTRUCT side only:
 %%   * `bs_create_bin` with sub-byte integer segments summing to a non-byte
@@ -29,8 +12,8 @@
 %%     to `append` (unit 1) over a sub-byte accumulator
 %%   * appending a sub-byte field to a byte-aligned binary
 %%     (append_bit: `<<Bin/binary, Flag:1>>`)
-%%   * the canonical-demote control: a construction whose bits sum to a byte
-%%     multiple must come back as `Repr::Binary` (pad_to_byte + is_binary).
+%%   * the whole-byte control: a construction whose length is divisible by
+%%     eight must satisfy is_binary/1 (pad_to_byte + pad_is_binary).
 %%
 %% OTP source for the builder bit semantics this fixture exercises:
 %%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:1019 (erts_bs_put_integer;
@@ -42,7 +25,7 @@
 %%     source in a `/binary` (unit 8) segment)
 %%   ~/github/erlang/otp/erts/emulator/beam/emu/bs_instrs.tab (bs_create_bin)
 %%
-%% Each `%% OTP 29.0.1:` comment records the live `erl` result the oracle pins.
+%% Each OTP comment records the result captured from the pinned toolchain.
 -module(bin_construct_bits).
 
 -export([

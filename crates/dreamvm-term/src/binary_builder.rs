@@ -391,8 +391,7 @@ impl BinaryBuilder {
     ) -> Result<(), BuildError> {
         // Source bits: (backing bytes, first significant bit, significant len).
         // A `Repr::Binary` is offset 0; a `Repr::BitBinary` carries its own
-        // bit offset (and is never byte-aligned, per the canonical-repr
-        // invariant). Anything else is a type error.
+        // bit offset and a partial final byte. Anything else is a type error.
         let (bytes, src_offset, avail_bits) = match value.view() {
             ReprView::Binary(b) => (b, 0usize, b.len() * 8),
             ReprView::BitBinary(bb) => (

@@ -1,20 +1,8 @@
-%% Bit-level binary match fixture (bit-binary chunk 2): clauses that bind a
-%% genuinely non-byte-aligned sub-binary (a `BitBinary`) and re-match it.
+%% Differential fixture for bit-level binary matching.
 %%
-%% Before chunk 2 every one of these clauses raised
-%% `InterpError::UnsupportedInstruction` ("bitstring deferred") the moment the
-%% match bound a sub-byte tail, because DREAM's byte-granular `Repr::Binary`
-%% could not carry the result. Chunk 2 makes the match path return a real
-%% `Repr::BitBinary` (via `Term::bitstring/3`), so the tail is representable and
-%% can be re-matched.
-%%
-%% Discipline: every exported function returns only oracle-comparable terms
-%% (integers, tuples, byte-aligned binaries). It deliberately does NOT return a
-%% raw sub-byte bitstring nor call `bit_size/1` / `byte_size/1` on one -- those
-%% (the type-test and size BIFs over `BitBinary`) are bit-binary chunk 4, not
-%% chunk 2. The sub-byte tail is instead proven by RE-MATCHING it: a tail that
-%% comes back as a correct `BitBinary` feeds a second `bs_start_match` (the new
-%% `BitBinary` arm) and yields integers the oracle can pin against C BEAM.
+%% The clauses cover sub-byte tails, fixed-size bitstrings, re-matching a
+%% bitstring view, and fields that start at a non-byte-aligned offset. Results
+%% use ordinary terms so the same calls can be compared directly with OTP.
 %%
 %% This drives, on the match/extract side only:
 %%   * `bs_match` Binary command + `bs_get_tail` returning a sub-byte tail
@@ -26,13 +14,13 @@
 %%
 %% OTP source for the match-buffer bit semantics this fixture exercises:
 %%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.h:60  (struct erl_sub_bits;
-%%     start/end bit offsets over a base -- DREAM's BitBinary)
+%%     start/end bit offsets over a base)
 %%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:81  (erts_bs_start_match_3)
 %%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:401 (erts_bs_get_binary_2;
 %%     builds a sub-bitstring referencing the same base)
 %%   ~/github/erlang/otp/erts/emulator/beam/emu/ops.tab:1102 (bs_match)
 %%
-%% Each `%% OTP 29.0.1:` comment records the live `erl` result the oracle pins.
+%% Each OTP comment records the result captured from the pinned toolchain.
 -module(bin_match_bits).
 
 -export([
@@ -44,7 +32,8 @@
     float16_then_tail/1,
     fixed_subbyte_binary/1,
     single_bit_flag/1,
-    byte_aligned_tail/1
+    byte_aligned_tail/1,
+    misaligned_byte_slice/1
 ]).
 
 %% A 3-bit tag, then a 21-bit sub-byte tail re-matched into seven 3-bit fields.
@@ -127,13 +116,18 @@ single_bit_flag(<<Flag:1, Rest/bitstring>>) ->
 single_bit_flag(_) ->
     nomatch.
 
-%% CONTROL: a byte-aligned head (8 bits) and a `/bitstring` tail that is in
-%% fact byte-aligned. The canonical-repr invariant (Term::bitstring demotes a
-%% byte-aligned view) must bring this back as a plain `Repr::Binary`, so
-%% `is_binary/1` is `true` -- unchanged from before chunk 2. Returns the pair
-%% so the oracle pins both the bytes and the predicate.
+%% A byte-length tail is a binary.
 %% OTP 29.0.1: byte_aligned_tail(<<1,2,3>>) = {<<2,3>>,true}
 byte_aligned_tail(<<_H:8, T/bitstring>>) ->
     {T, is_binary(T)};
 byte_aligned_tail(_) ->
+    nomatch.
+
+%% Binary-ness depends on the value's bit length, not its offset into the
+%% source. The extracted bits start halfway through the first input byte but
+%% still form an eight-bit binary.
+%% OTP 29.0.1: misaligned_byte_slice(<<222,173>>) = {<<234>>,true,8}
+misaligned_byte_slice(<<_:4, Middle:8/bitstring, _:4>>) ->
+    {Middle, is_binary(Middle), bit_size(Middle)};
+misaligned_byte_slice(_) ->
     nomatch.

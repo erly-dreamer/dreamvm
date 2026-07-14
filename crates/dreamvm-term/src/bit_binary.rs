@@ -4,26 +4,17 @@
 //! It carries the OTP roles of `ErlSubBits` (a `start`/`end` bit view) and
 //! `BinRef` (the shared, refcounted backing store) fused into one Rust value
 //! (`erts/emulator/beam/erl_bits.h:60` `struct erl_sub_bits`,
-//! `erl_bits.h:135` `struct bin_ref`). See
-//! `docs/design/bit-level-binary-representation.md` Section 3.
+//! `erl_bits.h:135` `struct bin_ref`). The maintained design is in
+//! `docs/design/bit-level-binary-representation.md`.
 //!
-//! ## Canonical-repr invariant (load-bearing)
+//! ## Canonical representation
 //!
-//! A byte-aligned, whole-byte value is **always** `Repr::Binary(Vec<u8>)`,
-//! never `BitBinary`. The single constructor [`crate::Term::bitstring`]
-//! enforces this by eagerly demoting any byte-aligned view back to the
-//! `Repr::Binary` fast path -- exactly the way `Term::bigint` demotes an
-//! in-range bignum to `Repr::Int`. This keeps `Eq` / `Ord` / `Hash` sound
-//! (one canonical `Repr` per value) and keeps every existing byte-aligned
-//! consumer (ETF, ETS keys, `Display`, send) byte-for-byte unchanged.
-//! See the design doc Section 3.2 (design risk #1).
-//!
-//! As of bit-binary chunk 1 nothing in the interpreter *constructs* a
-//! sub-byte `BitBinary` yet (the match/construct sites are chunks 2-3), so
-//! no genuinely sub-byte value can flow through the term layer. The
-//! comparison / hash / display logic below is nonetheless implemented
-//! bit-accurately so that when chunks 2-3 land, the term surface is already
-//! correct rather than pinned to a wrong byte-granular shape.
+//! A value whose bit length is divisible by eight is always `Repr::Binary`,
+//! regardless of its offset into the backing bytes. The single constructor
+//! [`crate::Term::bitstring`] enforces this, repacking an unaligned view when
+//! necessary. `BitBinary` is reserved for values with a partial final byte.
+//! This keeps predicates, equality, ordering, and hashing independent of the
+//! hidden backing layout.
 
 use std::sync::Arc;
 
@@ -43,11 +34,11 @@ use std::sync::Arc;
 ///
 /// ## Invariant
 ///
-/// A `BitBinary` reachable through [`crate::Term`] is **never** byte-aligned
-/// (`bit_offset % 8 == 0 && bit_len % 8 == 0`): the [`crate::Term::bitstring`]
-/// constructor demotes those to `Repr::Binary`. Comparison and hashing rely
-/// on this for the canonical-repr soundness argument, but they do not assume
-/// it for correctness -- the bit-level helpers are total over any offset.
+/// A `BitBinary` reachable through [`crate::Term`] always has a bit length
+/// that is not divisible by eight. [`crate::Term::bitstring`] converts
+/// whole-byte-length values to `Repr::Binary`, repacking them when their
+/// backing offset is unaligned. The bit-level helpers remain total over any
+/// offset and length.
 #[derive(Clone)]
 pub struct BitBinary {
     /// Shared backing bytes. Bits are MSB-first within each byte.
@@ -62,11 +53,9 @@ pub struct BitBinary {
 impl BitBinary {
     /// Construct a `BitBinary` from its raw fields.
     ///
-    /// This is the *uncanonicalised* constructor: it does **not** demote a
-    /// byte-aligned view. Callers in `dreamvm-term` go through
-    /// [`crate::Term::bitstring`], which enforces the canonical-repr
-    /// invariant. This raw form exists for the term layer's own use (the
-    /// constructor and its tests).
+    /// This is the uncanonicalized constructor. Callers expose the result
+    /// through [`crate::Term::bitstring`], which converts whole-byte-length
+    /// values to ordinary binaries.
     #[inline]
     pub(crate) fn new(data: Arc<[u8]>, bit_offset: u64, bit_len: u64) -> Self {
         BitBinary {
@@ -92,15 +81,6 @@ impl BitBinary {
     #[inline]
     pub fn bit_len(&self) -> u64 {
         self.bit_len
-    }
-
-    /// Whether this view is a whole number of bytes aligned to a byte
-    /// boundary. The canonical-repr invariant means this is `false` for any
-    /// `BitBinary` reachable through a `Term`; the accessor is total so
-    /// callers (e.g. `Term::as_binary`) can stay defensive.
-    #[inline]
-    pub fn is_byte_aligned(&self) -> bool {
-        self.bit_offset.is_multiple_of(8) && self.bit_len.is_multiple_of(8)
     }
 
     /// Read one bit at significant-bit index `idx` (0-based from the start of
@@ -200,9 +180,8 @@ impl std::hash::Hash for BitBinary {
     ///
     /// A `BitBinary` is hashed by its significant bits and bit length, NOT by
     /// its raw backing bytes (two views with different offsets but the same
-    /// significant bits must hash equal). The canonical-repr invariant means
-    /// a `BitBinary` is never byte-aligned, so it never needs to hash-collide
-    /// with a `Repr::Binary`; the bit length distinguishes them. The
+    /// significant bits must hash equal). A `BitBinary` never has a
+    /// whole-byte length, so it cannot equal a `Repr::Binary`. The
     /// discriminant byte is written by `Term`'s `Hash` impl (rank 10), not
     /// here.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {

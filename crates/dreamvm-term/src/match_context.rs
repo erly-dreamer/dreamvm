@@ -8,15 +8,12 @@
 //!
 //! # Representation note
 //!
-//! The match context tracks bit-level offsets internally (so the extraction
-//! math is exactly BEAM's). As of bit-binary chunk 2 the *terms it produces*
-//! are bit-granular too: a fixed-size `binary` extraction or a `get_tail` that
-//! lands on a non-byte boundary returns a sub-byte `Repr::BitBinary` via
-//! [`crate::Term::bitstring`], the exact analogue of OTP's
+//! The match context and the terms it produces are bit-granular. A fixed-size
+//! extraction or tail that has a partial final byte returns a
+//! `Repr::BitBinary` via [`crate::Term::bitstring`], the analogue of OTP's
 //! `erts_bs_get_binary_2` building an `ErlSubBits` that references the same
-//! base (`erl_bits.c:401`). A byte-aligned, whole-byte result is demoted by
-//! the `Term::bitstring` constructor back to the `Repr::Binary` fast path, so
-//! existing byte-aligned matches are byte-for-byte unchanged.
+//! base (`erl_bits.c:401`). A whole-byte-length result becomes a
+//! `Repr::Binary`, even when its source view begins at an unaligned offset.
 //!
 //! The base bytes are shared via `Arc<[u8]>` so a match context and any
 //! sub-binaries it spawns alias the original storage without copying -- no
@@ -1151,23 +1148,16 @@ mod tests {
     }
 
     #[test]
-    fn binary_extraction_unaligned_returns_bitstring() {
-        // Chunk 2: a non-byte-aligned slice no longer errors -- it returns a
-        // sub-byte BitBinary view over the shared base. Consume 4 bits, then
-        // ask for 8 bits: the slice starts at bit offset 4, so it cannot demote
-        // to Repr::Binary and stays a BitBinary.
+    fn byte_length_extraction_at_unaligned_offset_is_binary() {
+        // Binary-ness is a property of the value's bit length, not its hidden
+        // offset into shared backing storage. OTP materializes this as <<234>>.
         let mut c = ctx(&[0xDE, 0xAD]);
         c.skip(4).unwrap();
         let term = c.get_binary(8).unwrap();
-        let bb = term
-            .as_bit_binary()
-            .expect("offset-4 slice is a sub-byte BitBinary, not a byte-aligned binary");
-        assert_eq!(bb.bit_len(), 8);
         // Bits 4..12 of 0xDE,0xAD = low nibble of DE (0xE) then high nibble of
-        // AD (0xA) = 0xEA. Read the eight significant bits MSB-first.
-        let (bytes, tail_bits) = bb.to_canonical_bytes();
-        assert_eq!(bytes, vec![0xEA]);
-        assert_eq!(tail_bits, 0, "8 significant bits fill exactly one byte");
+        // AD (0xA) = 0xEA.
+        assert!(term.is_binary());
+        assert_eq!(term.as_binary(), Some(&[0xEA][..]));
         assert_eq!(c.bits_remaining(), 4);
     }
 
@@ -1189,7 +1179,7 @@ mod tests {
     #[test]
     fn from_bitstring_round_trips_a_subbyte_tail() {
         // Bind a sub-byte tail, then re-seed a context from it and read the
-        // bits back as an integer -- the re-match path chunk 2 enables.
+        // bits back as an integer.
         let mut c = ctx(&[0b001_10110]);
         c.skip(3).unwrap();
         let tail = c.get_tail().unwrap();

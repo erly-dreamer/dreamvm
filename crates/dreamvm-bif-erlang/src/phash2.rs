@@ -627,8 +627,8 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
                 h.hash = con;
             } else {
                 h.hash = block_hash(&bytes, con);
-                // DREAM binaries are byte-aligned with no tail bits at v0.4,
-                // so the HCONST_15 trailing-bits step never applies.
+                // Ordinary binaries have no trailing partial byte, so the
+                // HCONST_15 step does not apply.
                 let _ = HCONST_15;
             }
         }
@@ -641,12 +641,6 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
             // tail align with OTP's storage layout. The byte count is truncated
             // to 32 bits for compatibility with older OTP, matching the
             // `BYTE_SIZE(size) & 0xFFFFFFFF` in OTP.
-            //
-            // No sub-byte BitBinary exists as of bit-binary chunk 1 (canonical-
-            // repr invariant), so this arm is currently unreachable; it is
-            // implemented bit-accurately now so the value is correct the moment
-            // chunks 2-3 construct sub-byte bitstrings (avoiding a silent
-            // divergence window before the BIF-surface chunk).
             let (bytes, tail_bits) = bb.to_canonical_bytes();
             let full_len = (bb.bit_len() / 8) as usize & 0xFFFF_FFFF;
             let con = HCONST_13.wrapping_add(h.hash);

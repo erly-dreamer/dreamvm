@@ -1,8 +1,7 @@
-%% Bit-binary chunk 4 fixture: type-test and size BIFs on sub-byte bitstrings.
+%% Differential fixture for type and size BIFs on partial-byte bitstrings.
 %%
-%% Exercises `bit_size/1`, `byte_size/1`, and `is_binary/1` on `Repr::BitBinary`
-%% values produced by the chunk-2 match path. Before chunk 4 these BIFs had no
-%% `Repr::BitBinary` arm and either raised `badarg` or returned a wrong result.
+%% Exercises `bit_size/1`, `byte_size/1`, and `is_binary/1` on values produced
+%% by the binary-match path.
 %%
 %% Construction strategy: sub-byte tails are obtained by matching a byte-aligned
 %% binary (a safe literal the loader handles without `BIT_BINARY_EXT`), then
@@ -23,7 +22,7 @@
 %%   is_binary_1: erts/emulator/beam/erl_bif_op.c:195
 %%   is_bitstring_1: erts/emulator/beam/erl_bif_op.c:209
 %%
-%% Each `%% OTP 29.0.1:` comment records the live result the oracle pins.
+%% Each OTP comment records the result captured from the pinned toolchain.
 -module(bitstring_predicates).
 
 -export([
@@ -40,9 +39,8 @@
 ]).
 
 %% Helper: extract a 3-bit tail from a single-byte binary.
-%% The tail is a genuine Repr::BitBinary (sub-byte, non-zero bits outside the
-%% chunk-2 match context). The call boundary forces the compiler to treat it
-%% as an opaque bitstring for downstream BIF calls.
+%% The call boundary forces the compiler to treat the tail as an opaque
+%% bitstring for downstream BIF calls.
 -compile({inline, []}).
 
 make_tail3(<<_:5, Tail/bitstring>>) -> Tail.
@@ -79,7 +77,7 @@ tail_byte_size_7(Bin) -> erlang:byte_size(make_tail7(Bin)).
 %% OTP 29.0.1: tail_is_binary_7(<<200,255>>) = false
 tail_is_binary_7(Bin) -> erlang:is_binary(make_tail7(Bin)).
 
-%% --- CONTROL: byte-aligned binary (unchanged from pre-chunk-4) ---
+%% --- Whole-byte binary control ---
 
 %% bit_size of a byte-aligned binary: 8 * byte_size.
 %% OTP 29.0.1: whole_bit_size(<<255>>) = 8

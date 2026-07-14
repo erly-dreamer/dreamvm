@@ -799,13 +799,13 @@ impl Term {
         matches!(self.view(), ReprView::Atom(_))
     }
 
-    /// Returns `true` iff this term is a whole-byte binary.
+    /// Returns `true` iff this term's bit length is divisible by eight.
     ///
-    /// Matches BEAM's `is_binary/1` BIF: `true` only for a byte-aligned,
-    /// whole-byte value, `false` for a genuinely sub-byte bitstring.
+    /// Matches BEAM's `is_binary/1` BIF. The backing offset is not observable;
+    /// an eight-bit value extracted at an unaligned offset is still a binary.
     ///
-    /// [`Term::bitstring`] canonicalizes byte-aligned views to ordinary
-    /// binaries, so bit-binary values always have a sub-byte tail.
+    /// [`Term::bitstring`] canonicalizes whole-byte-length values to ordinary
+    /// binaries, so `BitBinary` values always have a partial final byte.
     ///
     /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_binary_1` (line 195).
     #[inline]
@@ -1190,41 +1190,38 @@ impl Term {
         Term::from_boxed(Boxed::Binary(bytes.into()))
     }
 
-    /// Construct a bitstring `Term` from a bit-granular view, demoting to the
-    /// byte-aligned `Repr::Binary` fast path when the view is a whole number
-    /// of bytes aligned to a byte boundary.
+    /// Construct a bitstring `Term` from a bit-granular view.
     ///
     /// `data` is the shared backing bytes; `bit_offset` is the first
     /// significant bit (MSB-first from `data[0]`); `bit_len` is the number of
     /// significant bits. Mirrors OTP's `ErlSubBits` (`erl_bits.h:60`):
     /// `bit_offset` is `start`, `bit_len` is `end - start`.
     ///
-    /// ## Canonical-repr invariant (load-bearing)
+    /// ## Canonical representation
     ///
-    /// When the view is byte-aligned and whole-byte, the result is
-    /// `Repr::Binary` -- the bytes are copied out of the shared `Arc`
-    /// (`data[start..end].to_vec()`). Only a genuinely sub-byte view produces
-    /// `Repr::BitBinary`. This eager demotion is the exact analogue of
-    /// [`Term::bigint`] demoting an in-range bignum to `Repr::Int`, and is
-    /// what keeps `Eq` / `Ord` / `Hash` sound (one canonical `Repr` per value)
-    /// and every byte-aligned consumer byte-for-byte unchanged. See
-    /// `docs/design/bit-level-binary-representation.md` Section 3.2
-    /// (design risk #1).
+    /// A value whose bit length is divisible by eight is a BEAM binary,
+    /// regardless of its offset into the backing storage. Aligned views can
+    /// reuse or slice the backing bytes directly; unaligned views are repacked
+    /// into an offset-zero binary. Only a value with a partial final byte uses
+    /// `Repr::BitBinary`.
     ///
-    /// Byte-aligned sub-binaries currently copy the selected slice instead of
-    /// sharing storage. This preserves the canonical representation invariant.
+    /// This keeps `Eq`, `Ord`, `Hash`, and `is_binary/1` independent of the
+    /// hidden storage layout. See
+    /// `docs/design/bit-level-binary-representation.md`.
     #[inline]
     pub fn bitstring(data: Arc<[u8]>, bit_offset: u64, bit_len: u64) -> Term {
-        if bit_offset.is_multiple_of(8) && bit_len.is_multiple_of(8) {
-            let start = (bit_offset / 8) as usize;
-            let end = start + (bit_len / 8) as usize;
-            // arc B (B-1): still one copy of the sub-slice for parity; when the
-            // slice is the WHOLE binary we can share `data` directly (zero copy).
-            // The general offset-sharing byte-aligned sub-binary is B-2.
-            let bytes: Arc<[u8]> = if start == 0 && end == data.len() {
-                data
+        if bit_len.is_multiple_of(8) {
+            let bytes: Arc<[u8]> = if bit_offset.is_multiple_of(8) {
+                let start = (bit_offset / 8) as usize;
+                let end = start + (bit_len / 8) as usize;
+                if start == 0 && end == data.len() {
+                    data
+                } else {
+                    Arc::from(&data[start..end])
+                }
             } else {
-                Arc::from(&data[start..end])
+                let view = BitBinary::new(data, bit_offset, bit_len);
+                Arc::from(view.to_canonical_bytes().0)
             };
             Term::from_boxed(Boxed::Binary(bytes))
         } else {
@@ -1291,46 +1288,30 @@ impl Term {
         self.as_match_context_mut()
     }
 
-    /// Borrow the inner binary bytes, if this term is a byte-aligned binary.
+    /// Borrow the inner bytes if this term is a binary.
     ///
-    /// Returns `Some` for `Repr::Binary` and for a byte-aligned `BitBinary`
-    /// (a whole number of bytes on byte boundaries). Returns `None` for any
-    /// genuinely sub-byte bitstring or non-binary term. Used by
-    /// `bs_start_match*` to build a match context and to type-test binaries.
-    ///
-    /// The `BitBinary` arm cannot fire under the canonical-repr invariant (a
-    /// byte-aligned view is always demoted to `Repr::Binary` by
-    /// [`Term::bitstring`]), but the accessor stays total so callers do not
-    /// have to know the invariant. A sub-byte `BitBinary` yields `None` here;
-    /// callers that accept sub-byte bitstrings must match `as_bit_binary`.
+    /// Returns `None` for a partial-byte bitstring or non-binary term. Callers
+    /// that accept all bitstrings must also handle [`Self::as_bit_binary`].
     #[inline]
     pub fn as_binary(&self) -> Option<&[u8]> {
         match self.view() {
             ReprView::Binary(b) => Some(b),
-            ReprView::BitBinary(bb) if bb.is_byte_aligned() => {
-                let start = (bb.bit_offset() / 8) as usize;
-                let end = start + (bb.bit_len() / 8) as usize;
-                Some(&bb.data()[start..end])
-            }
             _ => None,
         }
     }
 
-    /// arc B: SHARE this term's `Arc<[u8]>` byte backing (a refcount bump, no
-    /// byte copy) when it is a plain `Repr::Binary`. `None` for a sub-byte
-    /// bitstring or non-binary -- callers fall back to [`Term::as_binary`] + a
-    /// copy. Lets `bs_start_match` alias the subject instead of copying it on
-    /// every match start.
+    /// Clone this binary's shared byte backing without copying its contents.
+    ///
+    /// Returns `None` for a partial-byte bitstring or non-binary term. This is
+    /// used to seed a match context while retaining the source bytes.
     #[inline]
     pub fn as_binary_arc(&self) -> Option<Arc<[u8]>> {
         tagged::binary_arc(self.raw_word())
     }
 
-    /// Borrow the inner [`BitBinary`], if this term is a sub-byte bitstring.
+    /// Borrow the inner [`BitBinary`] if this term has a partial final byte.
     ///
-    /// Returns `None` for a `Repr::Binary` (byte-aligned) or any non-bitstring
-    /// term. Under the canonical-repr invariant a `BitBinary` is always
-    /// genuinely sub-byte.
+    /// Returns `None` for a binary or any non-bitstring term.
     #[inline]
     pub fn as_bit_binary(&self) -> Option<&BitBinary> {
         match self.view() {
@@ -2697,7 +2678,7 @@ mod display_tests {
     }
 
     // ------------------------------------------------------------------
-    // Map comparison: atom keys ordered by atom-table-index (#89)
+    // Map comparison: atom keys ordered by atom-table index
     //
     // OTP's flatmap `<`/`>` comparison uses atom-table-index order for
     // atom keys, not lexicographic string order. These tests verify that
@@ -2711,12 +2692,10 @@ mod display_tests {
     /// Build an atom Term and return it alongside its canonical registry index
     /// -- the value `otp_map_key_cmp` orders flatmap atom keys by.
     ///
-    /// Post the immediate-atom flip (task #40) the index is assigned by
-    /// process-global intern order and is NOT caller-controlled, so these tests
-    /// READ the actual index rather than packing a chosen one, and assert that
-    /// map key order follows that index (the OTP mechanism) -- not a specific,
-    /// non-portable string->direction mapping. Names are unique per assertion so
-    /// the RELATIVE index order of a test's own sequentially-interned atoms is
+    /// The index is assigned by process-global intern order and is not
+    /// caller-controlled, so these tests read the actual index rather than
+    /// packing a chosen one. Names are unique per assertion so the relative
+    /// index order of a test's own sequentially interned atoms is
     /// deterministic (the registry is monotonic) regardless of test runner or
     /// intern history.
     fn atom_and_index(s: &str) -> (Term, u32) {
@@ -3621,13 +3600,10 @@ impl PartialEq for Term {
             }
             (ReprView::Binary(a), ReprView::Binary(b)) => a == b,
             // Bitstring `=:=`: compare significant bits then bit length. A
-            // whole-byte binary and a sub-byte bitstring share rank 10 and
-            // compare against each other bit-for-bit (`utils.c`
-            // `compare_terms` BITSTRING case). Under the canonical-repr
-            // invariant a `Binary` is byte-aligned (offset 0) and a
-            // `BitBinary` is sub-byte, so the cross-variant arms can only be
-            // unequal by bit length today -- but the comparison is total over
-            // any offset, so chunks 2-3 need no change here.
+            // binary and a partial-byte bitstring share the same term-order
+            // rank and compare bit-for-bit (`utils.c` `compare_terms`). The
+            // cross-variant arms are total even though canonical values differ
+            // in bit length.
             (ReprView::BitBinary(a), ReprView::BitBinary(b)) => bit_binary::bits_eq(
                 a.data(),
                 a.bit_offset(),
@@ -4117,8 +4093,8 @@ impl Hash for Term {
                 bytes.hash(state);
             }
             // BitBinary shares rank 10 with Binary but can never be `Eq` to a
-            // Binary under the canonical-repr invariant: a Binary's bit length
-            // is a multiple of 8, a (sub-byte) BitBinary's is not, so they
+            // Binary: a Binary's bit length is a multiple of 8, while a
+            // BitBinary's is not, so they
             // differ in length and Hash need not align across the two. Hashing
             // by significant bits + bit length keeps Hash consistent with the
             // bit-level `Eq` between two BitBinaries. The `BitBinary` Hash impl
@@ -6250,7 +6226,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Part C: Term::atom(Atom) immediate-atom invariants (task #40 flip)
+    // Term::atom(Atom) immediate-atom invariants
     // -----------------------------------------------------------------------
 
     /// `Term::atom()` produces an IMMEDIATE atom carrying a canonical registry
@@ -6309,7 +6285,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Debug format: iterative Cons walk (F15)
+    // Debug format: iterative Cons walk
     // ------------------------------------------------------------------
 
     /// Proper list Debug must render as `[h1, h2, h3]`, not the old recursive
@@ -6365,9 +6341,8 @@ mod tests {
     /// and `From<AtomIndex>` all encode the SAME name to the SAME immediate word,
     /// regardless of the per-table index / generation the source `AtomIndex`
     /// carried. This canonicalization is what makes the immediate-atom `Eq` and
-    /// the JIT atom guard a sound bare-word compare (task #40 flip) -- it retires
-    /// the old `UNTABLED_GEN` sentinel that distinguished untabled from slot-0
-    /// atoms, because a name now maps to exactly one word process-wide.
+    /// the JIT atom guard a sound bare-word compare: a name maps to exactly one
+    /// word process-wide.
     #[test]
     fn canonicalizing_constructors_agree_on_the_immediate_word() {
         let a: erly_symbols::Atom = "foo".parse().expect("valid atom");
@@ -6384,12 +6359,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // BitBinary / Term::bitstring (bit-binary chunk 1)
+    // BitBinary / Term::bitstring
     //
-    // The load-bearing property: the constructor DEMOTES every byte-aligned
-    // view to Repr::Binary, so no byte-aligned value is ever a BitBinary. This
-    // is the canonical-repr invariant (design Section 3.2, risk #1). A
-    // genuinely sub-byte view stays a BitBinary and round-trips its offset/len.
+    // The constructor represents every whole-byte-length value as Binary,
+    // independent of its backing offset. Values with a partial final byte stay
+    // BitBinary and retain their offset and length.
     // -----------------------------------------------------------------------
 
     /// Borrow the discriminant of a Term's Repr for assertions.
@@ -6427,6 +6401,15 @@ mod tests {
     }
 
     #[test]
+    fn bitstring_repacks_whole_byte_length_at_unaligned_offset() {
+        let data: Arc<[u8]> = Arc::from([0xDE, 0xAD].as_slice());
+        let t = Term::bitstring(data, 4, 8);
+        assert!(is_repr_binary(&t));
+        assert_eq!(t.as_binary(), Some(&[0xEA][..]));
+        assert!(t.is_binary());
+    }
+
+    #[test]
     fn bitstring_empty_demotes_to_empty_binary() {
         let data: Arc<[u8]> = Arc::from([].as_slice());
         let t = Term::bitstring(data, 0, 0);
@@ -6436,9 +6419,8 @@ mod tests {
 
     #[test]
     fn bitstring_sub_byte_stays_bit_binary_and_round_trips() {
-        // A genuinely sub-byte view (len not a multiple of 8) stays a
-        // BitBinary and preserves bit_offset / bit_len. This is the ONLY way
-        // chunk 1 produces a BitBinary -- nothing in BEAM construction does yet.
+        // A view whose length is not a multiple of eight stays a BitBinary and
+        // preserves its offset and length.
         let data: Arc<[u8]> = Arc::from([0b1010_0000].as_slice());
         let t = Term::bitstring(data, 0, 3); // first 3 bits: 1,0,1
         assert!(
@@ -6448,7 +6430,7 @@ mod tests {
         let bb = t.as_bit_binary().expect("is a BitBinary");
         assert_eq!(bb.bit_offset(), 0);
         assert_eq!(bb.bit_len(), 3);
-        // as_binary() is None for a genuinely sub-byte bitstring.
+        // as_binary() is None for a partial-byte bitstring.
         assert_eq!(t.as_binary(), None);
     }
 
@@ -6464,11 +6446,7 @@ mod tests {
 
     #[test]
     fn is_binary_and_is_bitstring_agree_on_byte_aligned_inputs() {
-        // DESIGN RISK #3: do NOT assert they agree on sub-byte input -- that
-        // would pin the bug. Only byte-aligned values exist as far as BEAM
-        // construction is concerned in chunk 1, and on those they agree:
-        // is_binary == is_bitstring == true for a real binary; both false for
-        // a non-binary.
+        // Binaries satisfy both predicates; a non-bitstring satisfies neither.
         let bin = Term::binary(vec![1, 2, 3]);
         assert!(bin.is_binary());
         assert!(bin.is_bitstring());
@@ -6480,9 +6458,7 @@ mod tests {
 
     #[test]
     fn is_bitstring_true_for_synthetic_sub_byte_value() {
-        // A synthetic sub-byte BitBinary (internal-only; not BEAM-constructed)
-        // is a bitstring but NOT a binary. This pins the DIVERGENCE the design
-        // intends (risk #3) without asserting agreement.
+        // A partial-byte bitstring is a bitstring but not a binary.
         let data: Arc<[u8]> = Arc::from([0b1100_0000].as_slice());
         let t = Term::bitstring(data, 0, 2);
         assert!(t.is_bitstring(), "a sub-byte bitstring IS a bitstring");
@@ -6509,8 +6485,7 @@ mod tests {
     #[test]
     fn bit_binary_never_eq_byte_aligned_binary_of_different_length() {
         // A sub-byte bitstring (3 bits) and a 1-byte binary differ in bit
-        // length, so they are never equal -- the canonical-repr invariant's
-        // guarantee that Binary and BitBinary inhabit disjoint value sets.
+        // length, so they are never equal.
         let bits = Term::bitstring(Arc::from([0b1010_0000].as_slice()), 0, 3);
         let byte = Term::binary(vec![0b1010_0000]);
         assert_ne!(bits, byte);
@@ -6586,7 +6561,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // bit_size / byte_size helpers (chunk 4)
+    // bit_size / byte_size helpers
     // ---------------------------------------------------------------------------
 
     #[test]

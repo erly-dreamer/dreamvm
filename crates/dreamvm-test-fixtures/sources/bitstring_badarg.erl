@@ -1,14 +1,8 @@
-%% Bit-binary chunk 5 fixture: the Repr::Binary-consumer audit.
+%% Differential fixture for binary-only consumers and partial-byte bitstrings.
 %%
-%% Sweeps the BIFs that take a binary and must now handle a sub-byte
-%% Repr::BitBinary the way OTP does -- either raise `badarg` (whole-byte-only
-%% consumers) or accept it (split_binary, the bit-syntax construct path). Also
-%% proves the binary:decode_hex CONSTRUCT mechanism end-to-end through DREAM's
-%% interpreter: `<<Acc/binary-unit:4, N:4>>` builds an intermediate sub-byte
-%% bitstring (chunk 3) and lands a byte-aligned result (the demote invariant).
-%% That mechanism is exactly OTP stdlib `binary:decode_hex2/2`
-%% (lib/stdlib/src/binary.erl:1093), so a working construct path here is the
-%% headline: encode_hex/decode_hex are pure-Erlang over this path.
+%% Whole-byte-only consumers raise `badarg`; `split_binary/2` and bit-syntax
+%% construction accept a partial-byte value where OTP does. The nibble builder
+%% also covers the mechanism used by `binary:decode_hex2/2` in OTP stdlib.
 %%
 %% Sub-byte values are obtained by matching a byte-aligned literal binary (which
 %% the loader handles without BIT_BINARY_EXT) and extracting a bitstring tail.
@@ -25,7 +19,7 @@
 %%   split_binary/2 accepts a bitstring:  erts .../binary.c::split_binary_2:488
 %%   decode_hex2 construct mechanism:     lib/stdlib/src/binary.erl:1093
 %%
-%% Each `%% OTP 29.0.1:` comment records the live result the oracle pins.
+%% Each OTP comment records the result captured from the pinned toolchain.
 -module(bitstring_badarg).
 
 -export([
@@ -39,7 +33,7 @@
     nibble_pair_is_binary/2
 ]).
 
-%% Helper: a genuine 3-bit Repr::BitBinary tail from a single-byte binary.
+%% A three-bit tail from a single-byte binary.
 %% Skip 5 bits of <<160>> (0b1010_0000) -> the low 3 bits 0b000 = <<0:3>>.
 make_tail3(<<_:5, Tail/bitstring>>) -> Tail.
 
