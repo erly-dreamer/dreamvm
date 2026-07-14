@@ -6,7 +6,7 @@
 //! flag parsing, sys.config/vm.args ingestion, release-layout discovery,
 //! dist/TLS, signal handling), the `erl` interactive-shell alias, the
 //! `cluster` and `doctor` probes, `crashdump` inspection, and argv[0]-aware
-//! OTP-shim dispatch (`erl`/`iex`/`elixir`/`mix` symlinks).
+//! OTP-shim dispatch (`erl`/`iex`/`elixir`/`mix` executable entries).
 //!
 //! See `docs/crates/dreamvm-cli.md` for scope and design rationale.
 
@@ -79,7 +79,7 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 
 /// The set of binary names that trigger OTP-compat argument parsing.
 ///
-/// When `bin/erl` (or `bin/iex`) is a symlink to `dreamvm`, `argv[0]`
+/// When an entry such as `bin/erl` or `bin/iex` starts `dreamvm`, `argv[0]`
 /// contains `"erl"` or `"iex"` as the basename. These names bypass clap
 /// subcommand parsing and route to the bundle-aware OTP launcher, which feeds
 /// the entire argv into the existing OTP-flag parser the `daemon` subcommand
@@ -635,7 +635,7 @@ fn parse_elixir_launcher_args(user_args: Vec<String>) -> ElixirLauncherArgs {
             // One multi-call-executable adjustment is required. Upstream
             // `elixir -S mix ARGS` finds the installed `bin/mix` script and
             // requires its one-line `Mix.CLI.main()` body. DREAM's `mix` path
-            // is instead a symlink to this executable, so requiring it would
+            // is instead an entry for this executable, so requiring it would
             // parse the ELF as Elixir source. Replace only a leading `-S mix`
             // script tail; a `-S mix` after `--` or a positional script remains
             // ordinary user argv, exactly as upstream treats it.
@@ -838,9 +838,9 @@ fn discover_elixir_root() -> Option<PathBuf> {
     }
 
     // The real `elixir`/`iex`/`mix` on PATH lives at `<root>/bin/<name>`.
-    // Resolve symlinks (mise shims, asdf), then walk `bin/<name>` -> `bin` ->
-    // `<root>`. If DREAM's compat symlink is first on PATH, keep scanning so a
-    // drop-in PATH layout can still discover the backing Elixir install.
+    // Resolve links (mise shims, asdf), then walk `bin/<name>` -> `bin` ->
+    // `<root>`. If a DREAM compatibility entry is first on PATH, keep scanning
+    // so a drop-in PATH layout can still discover the backing Elixir install.
     for name in ["elixir", "iex", "mix"] {
         for bin in path_candidates(name) {
             let Ok(real) = bin.canonicalize() else {
@@ -1128,8 +1128,7 @@ fn is_peer_self_spawn(args: &[String]) -> bool {
 // The `crashdump` subcommand (v0.5 Z2). Self-contained so the Z1 CLI-growth
 // chunk can absorb it; see `crashdump_cmd` for the one-line wiring seam.
 mod crashdump_cmd;
-// The `link` subcommand (CB-4): create compat basename symlinks next to the
-// binary. Owns `COMPAT_BASENAMES` -- the single source of truth for every
+// The `link` subcommand creates compatibility command entries for each
 // argv[0] basename the dispatcher handles. See `link_cmd.rs`.
 pub(crate) mod link_cmd;
 // OTP release-directory auto-discovery (discovers sys.config + vm.args from a
@@ -1308,17 +1307,18 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Create Erlang and Elixir command symlinks for this executable.
+    /// Create Erlang and Elixir command entries for this executable.
     ///
-    /// Creates a relative symlink `<name> -> dreamvm` in DIR (by default, the
-    /// directory of the running binary) for erl, erlc, escript, ct_run,
-    /// dialyzer, typer, elixir, elixirc, iex, and mix.
+    /// Creates entries for erl, erlc, escript, ct_run, dialyzer, typer,
+    /// elixir, elixirc, iex, and mix in DIR. DIR defaults to the directory of
+    /// the running binary.
     ///
-    /// Relative links remain valid when the whole directory is moved or
-    /// copied.
+    /// Unix uses relative symbolic links. Other platforms use suffixed
+    /// executable entries, preferring hard links and falling back to copies.
     ///
-    /// Existing correct links are left untouched. A link to another target is
-    /// an error unless `--force` is given. Regular files are never replaced.
+    /// Existing correct entries are left untouched. `--force` replaces only
+    /// stale entries whose DREAM ownership can be verified. Unowned files are
+    /// never replaced.
     Link(link_cmd::LinkArgs),
     /// Build a self-contained DREAM executable from `dream.build.toml`.
     Build(build_cmd::BuildArgs),
@@ -2459,6 +2459,11 @@ mod unit_tests {
     #[test]
     fn argv0_basename_with_extension() {
         assert_eq!(argv0_basename("erl.exe"), "erl");
+    }
+
+    #[test]
+    fn argv0_basename_windows_path_with_extension() {
+        assert_eq!(argv0_basename(r"C:\Program Files\DREAM\mix.exe"), "mix");
     }
 
     #[test]

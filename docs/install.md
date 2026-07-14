@@ -62,10 +62,15 @@ dreamvm --version
 dreamvm link "$HOME/.local/bin"
 ```
 
-It creates relative symlinks for `erl`, `erlc`, `escript`, `ct_run`,
-`dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, and `mix`. Dispatch depends on
-the executable basename, so handwritten wrapper scripts are not equivalent.
-The command is idempotent and refuses to replace normal files.
+It creates entries for `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`,
+`elixir`, `elixirc`, `iex`, and `mix`. Unix uses relative symbolic links.
+Other platforms create suffixed executable entries such as `erl.exe`, using
+hard links when possible and copies otherwise. Dispatch depends on the
+executable basename, so handwritten wrapper scripts are not equivalent.
+
+The command is idempotent. `--force` replaces a stale entry only when DREAM can
+verify that it created the existing entry. It never replaces an unrelated
+file; remove such a collision manually.
 
 Verify a few entry points:
 

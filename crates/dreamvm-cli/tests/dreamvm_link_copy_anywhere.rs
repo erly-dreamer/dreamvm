@@ -398,11 +398,20 @@ fn dreamvm_link_force_replaces_stale_symlink() {
     }
     {
         let target = std::fs::read_link(&erl_link).expect("read_link after --force");
-        assert_eq!(
-            target.as_os_str(),
-            "dreamvm",
-            "after --force, `erl` must point at `dreamvm`; got `{}`",
+        assert!(
+            target.is_relative(),
+            "after --force, `erl` must use a relative target; got `{}`",
             target.display()
+        );
+        assert_eq!(
+            erl_link
+                .parent()
+                .unwrap()
+                .join(&target)
+                .canonicalize()
+                .unwrap(),
+            bin.canonicalize().unwrap(),
+            "after --force, `erl` must resolve to the current DREAM executable"
         );
     }
 }

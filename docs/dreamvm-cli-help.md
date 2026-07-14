@@ -168,18 +168,18 @@ $ dreamvm iex --name console@127.0.0.1 --cookie local-dev \
 
 ### Compatibility command names
 
-`dreamvm link` creates relative symlinks such as `erl -> dreamvm` and
-`mix -> dreamvm`. This is useful for scripts and build tools that expect the
-traditional command names.
+`dreamvm link` creates entries such as `erl` and `mix` for scripts and build
+tools that expect the traditional command names. Unix uses relative symbolic
+links to the DREAM executable. Other platforms create suffixed executable
+entries such as `erl.exe`, using hard links when possible and copies otherwise.
 
 ```console
 $ dreamvm link ./bin
 $ PATH="$PWD/bin:$PATH" erl -version
 ```
 
-Use `--list` to preview the links and `--force` to replace stale symlinks. A
-regular file is never overwritten. Because the links are relative, the whole
-directory can be moved or copied without breaking them.
+Use `--list` to preview the entries. `--force` replaces stale entries only when
+DREAM can verify that it created them; unrelated files are never overwritten.
 
 ## Assemble an executable
 

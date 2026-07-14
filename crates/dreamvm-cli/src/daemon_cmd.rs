@@ -4299,18 +4299,17 @@ pub(crate) fn augment_run_code_path_with_otp_libs(
 ///
 /// The PATH query handles every install method uniformly (system
 /// package, kerl, mise shims) without hardcoding version-manager
-/// layouts. Two guards against `erl` resolving back to DREAM itself
-/// (the OTP-shim symlink dispatch): scan past candidates whose canonical
-/// path is the current executable, and set the `DREAMVM_OTP_DISCOVERY`
-/// env marker so a shim-invoked dreamvm-cli exits immediately instead of
-/// booting a daemon (see `main.rs`).
+/// layouts. Two guards handle `erl` resolving back to DREAM itself: skip
+/// candidates whose canonical path is the current executable, and set the
+/// `DREAMVM_OTP_DISCOVERY` marker so a copied or hard-linked compatibility
+/// entry exits immediately instead of booting a daemon.
 fn discover_otp_root_auto() -> Option<PathBuf> {
     let me = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
     for erl in path_candidates("erl") {
         if let (Ok(resolved), Some(me)) = (erl.canonicalize(), me.as_ref())
             && resolved == *me
         {
-            // `erl` on PATH is this very binary (OTP-shim symlink). Keep
+            // `erl` on PATH is this very binary. Keep
             // scanning for the real OTP install behind the compat PATH entry.
             continue;
         }

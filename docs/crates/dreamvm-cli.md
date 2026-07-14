@@ -55,7 +55,7 @@ behavior change.
 | `doctor` | Check the selected runtime payload, build provenance, and local node prerequisites. |
 | `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` | Run the corresponding Erlang modules on DREAM. |
 | `elixir`, `elixirc`, `iex`, `mix` | Run the corresponding Elixir modules on DREAM. |
-| `link` | Create relative compatibility-name symlinks to the current executable. |
+| `link` | Create compatibility command entries for the current executable. |
 | `new --native` | Create a copyable Rust project using the native process runtime and public SDK. |
 | `build` | Assemble selected Rust and BEAM projects into an application-specific executable. |
 | `lint` | Scan native Rust source for DREAM-specific mistakes. |
@@ -203,7 +203,7 @@ described in [Resilience](../stewardship/resilience.md).
 
 ### Erlang and Elixir tool launchers
 
-The executable is a multi-call binary. `dreamvm link` creates relative links
+The executable is a multi-call binary. `dreamvm link` creates command entries
 for:
 
 - `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, and `typer`; and
@@ -220,12 +220,19 @@ honored or rejected clearly. They must not be silently accepted and discarded.
 Compatibility tests compare help, version output, exit status, and stream
 selection with the pinned tools where those are part of the upstream contract.
 
+On Unix, the public entries are relative symbolic links to the executable. On
+other platforms they use the platform executable suffix and contain the same
+multi-call program, using hard links where possible and copies otherwise.
+Regular entries created by DREAM carry content-based ownership records. This
+lets `--force` replace a stale DREAM entry while refusing an unrelated file.
+An entry with a missing or mismatched record must be removed manually.
+
 CLI-started VMs put these entry points on their BEAM-owned `PATH`. In inherited
-mode, an installed tree can reuse its adjacent symlinks. A standalone
-application binary uses a private temporary link directory for the VM lifetime.
-This lets `System.cmd("mix", ...)`, Mix subprocess tasks, and dependencies find
-the same embedded application binary without requiring a system BEAM
-installation.
+mode, an installed tree can reuse its adjacent entries. A standalone
+application binary uses a private temporary command directory for the VM
+lifetime. This lets `System.cmd("mix", ...)`, Mix subprocess tasks, and
+dependencies find the same embedded application binary without requiring a
+system BEAM installation.
 
 The generated-application acceptance test also covers `mix cmd` and a function
 alias using `Mix.shell().cmd({program, args})` with no host tools on `PATH`.
@@ -319,8 +326,10 @@ and helper descendants are stopped with it.
   not partial installations.
 - CLI, environment, file, and default precedence is defined in
   `dreamvm-config`; the CLI must not grow a second precedence implementation.
-- Compatibility symlinks are relative. `link` may replace a stale symlink only
-  with `--force` and never overwrites a regular file.
+- Compatibility entries preserve executable-basename dispatch. Unix links are
+  relative. On other platforms, `link --force` replaces only regular entries
+  whose DREAM ownership record still matches their contents. Unowned files are
+  never overwritten.
 - User input, configuration, bytecode, network failures, and build-tool
   failures produce diagnostics and nonzero exit status. Panics are reserved
   for internal invariants.
@@ -367,8 +376,9 @@ Tests are grouped by the boundary they protect:
 
 - unit tests cover parsers, launch-prefix assembly, basename dispatch, project
   generation, lints, release discovery, health probes, and lifecycle helpers;
-- CLI integration tests cover help, output streams, exit status, symlink
-  behavior, generated native projects, builds, and real `.beam` execution;
+- CLI integration tests cover help, output streams, exit status, compatibility
+  entry behavior, generated native projects, builds, and real `.beam`
+  execution;
 - differential tests compare language tools and runtime behavior with the
   pinned OTP and Elixir versions;
 - daemon and acceptance tests exercise PTYs, signals, EPMD, distribution,
