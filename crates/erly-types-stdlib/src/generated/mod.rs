@@ -123,7 +123,7 @@ pub fn build_signature(ctx: &TypeCtx, mfa: &Mfa) -> Option<Signature> {
 /// Register every transparent stdlib type body into `ctx`.
 ///
 /// **Call once** per ctx before resolving stdlib signatures.
-/// This is idempotent but O(corpus size) -- do not call per lookup.
+/// This is idempotent but O(corpus size); do not call per lookup.
 /// Signature builders assume the registry is present.
 pub fn register_stdlib_types(ctx: &TypeCtx) {
     types::register(ctx)

@@ -587,7 +587,7 @@ fn render_mod_file(otp: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "/// This is idempotent but O(corpus size) -- do not call per lookup."
+        "/// This is idempotent but O(corpus size); do not call per lookup."
     );
     let _ = writeln!(
         out,

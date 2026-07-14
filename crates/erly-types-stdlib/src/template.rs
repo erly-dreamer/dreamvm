@@ -1,7 +1,7 @@
 //! Per-thread stdlib-populated [`TypeCtx`] template + fork helpers.
 //!
 //! [`register_stdlib_types`](crate::register_stdlib_types) costs ~2ms
-//! per call (403 lattice constructions) -- meaningful on workloads
+//! per call (403 lattice constructions), which adds up on workloads
 //! that spin up many short-lived per-SCC or per-module ctxs.
 //!
 //! [`fresh_ctx`] amortises that cost: it builds the stdlib-registered
