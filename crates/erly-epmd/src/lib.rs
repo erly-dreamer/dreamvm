@@ -1,14 +1,80 @@
-//! Erlang Port Mapper Daemon (EPMD) sans-io client.
+//! Sans-io codec for the Erlang Port Mapper Daemon (EPMD) protocol.
 //!
-//! Encodes the four EPMD request types into byte buffers and decodes
+//! Encode the four EPMD request frames into byte buffers and decode
 //! EPMD replies into typed values. Owns no sockets, no timers, no
-//! runtime. The synchronous adapter (`erly-epmd-blocking`, phase 4)
-//! is what drives the wire.
+//! runtime; your code does the I/O and feeds bytes in.
 //!
-//! See `docs/crates/erly-epmd.md` for full scope, performance budget,
-//! test strategy, wire-format references, and open questions.
+//! ## Quick start
 //!
-//! Layer 3 per ADR 0001 / 0009; sans-io per ADR 0002.
+//! ```no_run
+//! use erly_epmd::{RegisterRequest, encode_register, decode_register_response};
+//!
+//! // Register this node with the local EPMD.
+//! let req = RegisterRequest::new("mynode", 12345);
+//! let bytes = encode_register(&req).unwrap();
+//!
+//! // Write `bytes` to your TCP connection to EPMD, read the reply
+//! // buffer, then decode it:
+//! //
+//! //   let resp = decode_register_response(&reply).unwrap();
+//! //   if resp.accepted() {
+//! //       println!("creation: {}", resp.creation);
+//! //   }
+//! ```
+//!
+//! ## Background
+//!
+//! EPMD is the Erlang Port Mapper Daemon, a small name service that
+//! every Erlang node registers with on startup. A node sends
+//! `ALIVE2_REQ` to publish its name and distribution port; peers look
+//! it up with `PORT_PLEASE2_REQ` to discover where to open the
+//! distribution connection. `NAMES_REQ` lists every node registered
+//! on the host; `KILL_REQ` asks the daemon to terminate (it refuses
+//! when any nodes are still registered).
+//!
+//! **Sans-io** means this crate does not own a socket or a runtime.
+//! You call an encoder to produce bytes, write them yourself, read
+//! the reply, then call the matching decoder. The benefit is runtime
+//! neutrality: the same codec works under blocking I/O, tokio, or any
+//! custom transport.
+//!
+//! If you do not need direct protocol control, use
+//! `erly-epmd-blocking` (blocking) or `erly-epmd-tokio` (async),
+//! which own the socket and drive the codec for you.
+//!
+//! ## Main entry points
+//!
+//! - [`encode_register`] / [`decode_register_response`] - register a
+//!   node with EPMD (`ALIVE2_REQ` against `ALIVE2_X_RESP` or the
+//!   legacy `ALIVE2_RESP`).
+//! - [`encode_port_please`] / [`decode_port_response`] - look up a
+//!   node by name (`PORT_PLEASE2_REQ` against `PORT2_RESP`).
+//! - [`encode_names`] / [`decode_names_response`] - list every
+//!   registered node on the host (`NAMES_REQ`).
+//! - [`encode_kill`] / [`decode_kill_response`] - ask the daemon to
+//!   terminate (`KILL_REQ`).
+//! - [`RegisterRequest`] - the input to [`encode_register`]; build it
+//!   with [`RegisterRequest::new`] for defaults or a struct literal
+//!   for hidden-node registration or non-default version fields.
+//! - [`best_version`] - compute the negotiated distribution protocol
+//!   version from the local and peer version ranges.
+//!
+//! ## Related crates
+//!
+//! - `erly-epmd-blocking` - blocking EPMD client over `std::net` TCP.
+//! - `erly-epmd-tokio` - async EPMD client over tokio TCP.
+//! - `erly-epmd-host-core` / `erly-epmd-host-blocking` /
+//!   `erly-epmd-host-tokio` - server-side EPMD daemon implementation.
+//! - `erly-erldist` - the distribution protocol codec that consumes
+//!   the port and creation values this crate returns.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. The
+//! decoders return [`EpmdError`] for malformed or unexpected reply
+//! bytes. [`encode_register`] and [`encode_port_please`] validate
+//! names and `extra` at encode time so a bad input never reaches the
+//! wire.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
