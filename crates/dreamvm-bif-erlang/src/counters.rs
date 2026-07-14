@@ -234,17 +234,12 @@ fn decr_arg(t: &Term) -> Result<i64, Exception> {
 /// The `ok` result atom, from the process-wide cached-atom set.
 ///
 /// `counters:add/3`, `sub/3`, and `put/3` all return `ok`, so on a
-/// `counters:add` storm this is the hot path (1.2M returns in the perf row,
-/// `docs/perf/runs/counters-perop-cost-2026-07-10.md`). The original helper
-/// allocated a whole throwaway `AtomTable` per call; task #35 collapsed that to
-/// a `OnceLock<Atom>` + a per-call boxed-atom alloc; this now hands out a clone
-/// of the shared `Term::cached_ok()` -- one atomic refcount bump, no allocation
-/// and no `Arc<str>` bump. See `dreamvm_term::cached_atom`.
+/// `counters:add` storm this is the hot path. Earlier implementations performed
+/// a registry lookup or built a boxed atom for every return. The cached
+/// immediate is a word copy with no lookup, allocation, or reference-count
+/// update. See `dreamvm_term::cached_atom`.
 fn ok() -> Term {
-    // The process-wide cached `ok` term (atomically boxed, shared across
-    // schedulers): one refcount bump per return, no allocation and no
-    // `Arc<str>` bump. Supersedes the earlier `OnceLock<Atom>` + per-call
-    // boxed-atom alloc (task #35). See `dreamvm_term::cached_atom`.
+    // Shared across schedulers as a canonical immediate registry index.
     Term::cached_ok()
 }
 
@@ -252,10 +247,9 @@ fn ok() -> Term {
 /// off the hot path (once per counter-array construction / info query), so this
 /// builds the atom directly rather than caching a `OnceLock` per name.
 ///
-/// `Term::atom` builds an untabled atom; equality, hashing, and display all
-/// delegate to the canonical `erly_symbols::Atom`, so a returned result atom
-/// (only ever pattern-matched, stored, or printed) is indistinguishable from a
-/// tabled one -- the same guarantee the sibling `atomics` BIFs rely on.
+/// `Term::atom` interns the static name in the process-wide canonical registry.
+/// Equality, hashing, and display therefore match atoms constructed through a
+/// VM atom table.
 fn atom(name: &str) -> Term {
     Term::atom(Atom::from_utf8(name.as_bytes()).expect("static atom"))
 }

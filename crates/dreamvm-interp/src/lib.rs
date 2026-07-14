@@ -2107,8 +2107,8 @@ pub enum InterpError {
 /// drop glue. That is load-bearing for the hot loop: a `DispatchStep` local
 /// going out of scope on the common `Continue` path compiles to nothing,
 /// where a `Term`/`Vec`-carrying variant forces a `drop_in_place` call on
-/// EVERY opcode (measured ~2-5% self on the interpreted rows -- see
-/// `docs/perf/runs/dispatch-per-opcode-overheads-2026-07-10.md`). Terminal
+/// every opcode. Profiling interpreted workloads measured that drop path at
+/// roughly 2-5% of execution time. Terminal
 /// payloads that are NOT `Copy` do not ride on this enum: the halt result is
 /// read back from `x_regs[0]`, and the hibernate/auto-load cases return
 /// `Err(InterpError::_)` directly (they carry a `Vec<Term>` / an `Arc`-backed

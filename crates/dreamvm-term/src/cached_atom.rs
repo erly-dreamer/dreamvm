@@ -2,13 +2,12 @@
 //!
 //! # Why this exists
 //!
-//! Atoms are IMMEDIATE words (task #40 flip: `(registry_index << 3) | TAG_ATOM`),
+//! Atoms are immediate words (`(registry_index << 3) | TAG_ATOM`),
 //! so constructing one via [`Term::atom`](crate::Term::atom) no longer allocates
 //! -- but it still does a process-global [`crate::atom_registry`] intern lookup
 //! (an `RwLock` read + hash probe) per call to recover the canonical index. On a
-//! return-`ok` storm (`counters:add`: 1.2M `ok` returns in the perf row,
-//! `docs/perf/runs/counters-perop-cost-2026-07-10.md`) that per-call lookup adds
-//! up.
+//! profiled `counters:add` loop, 1.2 million `ok` returns made that lookup
+//! measurable.
 //!
 //! These helpers cache the canonical registry index for the handful of atoms
 //! that dominate BIF returns and interpreter control flow, then encode a fresh
