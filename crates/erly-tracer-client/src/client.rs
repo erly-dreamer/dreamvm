@@ -13,9 +13,9 @@ use erly_trace_events::TraceEvent;
 const MAX_FRAME_BODY: usize = 64 * 1024 * 1024;
 
 /// Streaming reader that yields typed `TraceEvent` values from any `Read`
-/// source carrying the `dbg` Op/Size frame format. Sans-io at the type
-/// level: the source can be a `TcpStream`, a `Cursor<Vec<u8>>`, a
-/// `BufReader<File>`, or any other reader.
+/// source carrying the `dbg` Op/Size frame format. The source can be a
+/// `TcpStream`, a `Cursor<Vec<u8>>`, a `BufReader<File>`, or any other
+/// reader; `next_event` blocks on the source's `read` call.
 pub struct TracerClient<R: Read> {
     reader: R,
     body_buf: Vec<u8>,
@@ -26,7 +26,7 @@ impl<R: Read> TracerClient<R> {
     /// Construct a reader over the given source.
     ///
     /// For high-throughput TCP sources, wrap `reader` in
-    /// `std::io::BufReader::new` to coalesce syscalls -- the framing layer
+    /// `std::io::BufReader::new` to coalesce syscalls. The framing layer
     /// reads 5-byte headers in a tight loop and benefits from a larger
     /// underlying buffer.
     pub fn new(reader: R) -> Self {
