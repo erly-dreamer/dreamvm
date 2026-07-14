@@ -37,7 +37,7 @@ use std::time::Duration;
 
 mod harness;
 
-use harness::start_single_daemon_no_dist_with_acceptance_app;
+use harness::start_tokenboard_daemon;
 use harness::tls_client::{WsClient, ws_connect};
 
 /// Scrape `attr="value"` for the first match in the dead render.
@@ -146,7 +146,7 @@ fn scrape_str(reply: &str, key: &str) -> String {
 
 #[test]
 fn rust_fiber_supervised_from_elixir_answers_gen_server_calls_and_keeps_being_resumed() {
-    let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
+    let Some(single) = start_tokenboard_daemon() else {
         return;
     };
 

@@ -19,7 +19,7 @@ acceptance/
     lib/                       Application, endpoint, and UI modules
     mix.exs                    Mix project definition
     mix.lock                   Locked Hex dependencies
-  tokenboard.dream.build.toml  Runtime profile and linked Rust crate
+  tokenboard.dream.build.toml  Self-contained Tokenboard executable
 ```
 
 The Rust harness is in
@@ -38,9 +38,10 @@ just acceptance
 
 The first command installs the toolchain pinned by `mise.toml`, fetches the
 locked Mix dependencies, checks them for Hex security advisories, and creates
-the production `ebin` trees under `phoenix_app/_build/prod/lib`. The second
-builds DREAM and the Tokenboard executable, recompiles changed Elixir source,
-and runs the acceptance tests.
+the production `ebin` trees used by source-backed development. The second
+builds the Tokenboard executable with the complete Phoenix application and its
+dependencies embedded, then runs the acceptance tests from copied executables
+without source-tree code paths.
 
 `just acceptance` fails when a required prerequisite is unavailable or a test
 reports `SKIP`, `SKIPPED`, or `PENDING`. Bare Cargo test commands remain useful
@@ -52,6 +53,17 @@ For a shorter edit-test loop, select one integration-test binary:
 ```console
 just acceptance-test tokenboard_native_gen_server
 ```
+
+That command checks the assembled application. While editing Elixir source,
+use the explicit filesystem-backed loop instead:
+
+```console
+just acceptance-test-dev tokenboard_native_gen_server
+```
+
+The development recipe recompiles `phoenix_app` and places its ebins ahead of
+the unbundled development executable. Use the normal `acceptance-test` before
+committing assembly or deployment changes.
 
 The tests start their own daemon processes and temporary TLS endpoints. They do
 not provide an interactive browser session.
@@ -76,10 +88,21 @@ test slower and harder to diagnose.
 
 ## Assembly shape
 
-`tokenboard.dream.build.toml` links the Rust crate and embeds the Elixir runtime.
-The Phoenix application is currently loaded from the production `ebin` trees on
-the filesystem. This keeps source iteration quick, but the fixture is not yet a
-single-file application bundle. See
+`tokenboard.dream.build.toml` links the Rust crate, compiles the Mix project,
+and embeds the complete Phoenix application graph with the Elixir runtime. The
+release harness copies that executable into a generated runtime directory and
+starts it without `_build` or other source-tree code paths.
+
+The Phoenix producer uses the `mix` installed by `acceptance-fixtures`, which
+is pinned through `mise.toml`. Its small wrapper removes DREAM's recursive
+language-tool prefix before starting the compiler and bounds the host BEAM
+scheduler count. Smaller producer acceptance tests exercise the distribution
+executable's bundled Mix; keeping this large clean compilation on the host
+toolchain makes the whole-system scenario practical to run.
+
+`tokenboard-dev.dream.build.toml` keeps the faster source-backed workflow
+separate. It links the native crate but deliberately leaves the Phoenix graph
+on the filesystem. See
 [`docs/rust-interop/07-assembly.md`](../docs/rust-interop/07-assembly.md) for the
 supported bundle formats and current limitations.
 

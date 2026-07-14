@@ -17,7 +17,7 @@ use std::time::Duration;
 
 mod harness;
 
-use harness::start_single_daemon_no_dist_with_acceptance_app;
+use harness::start_tokenboard_daemon;
 use harness::tls_client::{WsClient, ws_connect};
 
 /// Scrape `attr="value"` for the first match in the dead render.
@@ -110,7 +110,7 @@ fn scrape_str(reply: &str, key: &str) -> String {
 
 #[test]
 fn the_observability_panel_reports_live_native_state() {
-    let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
+    let Some(single) = start_tokenboard_daemon() else {
         return;
     };
 

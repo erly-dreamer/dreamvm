@@ -1,6 +1,14 @@
 [runtime]
 profile = "elixir"
 
+[[beam_projects]]
+kind = "mix"
+project = "phoenix_app"
+# Phoenix's compiler workload is itself part of acceptance for the generated
+# artifact, not an interpreter benchmark. The fixture setup pins this host
+# toolchain through mise; smaller producer tests cover DREAM's self-hosted Mix.
+tool = "../scripts/acceptance-host-mix.sh"
+
 [native]
 crates = [
   { name = "dreamvm-tokenboard", path = "../crates/dreamvm-tokenboard" },

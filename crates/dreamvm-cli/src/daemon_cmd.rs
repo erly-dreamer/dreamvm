@@ -3820,10 +3820,19 @@ fn configure_code_path(
     // code-path entries resolve their bytes from the blob.
     let mut embedded_otp: Option<dreamvm_code_server::EmbeddedArchive> = None;
     let mut discovered_otp_lib_ebins: Option<Vec<PathBuf>> = None;
-    let needs_otp_libs = args.shell || args.boot.is_some() || !args.erl_flags.is_empty();
+    // An assembled application needs the selected OTP archive even when the
+    // daemon has no shell, explicit boot script, or forwarded Erlang flags.
+    // Its application metadata can name kernel/stdlib dependencies, and the
+    // synthetic application-controller boot reads `kernel.app` from this path.
+    // A minimal application bundle still carries no OTP paths.
+    let needs_otp_libs = args.shell
+        || args.boot.is_some()
+        || !args.erl_flags.is_empty()
+        || (bundle.has_otp() && !bundle.applications().is_empty());
     if needs_otp_libs && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
-        // Reached via the `needs_otp_libs` gate (shell, an explicit -boot, or
-        // any erl_flags). Resolve the OTP source per the `--otp-root` / env /
+        // Reached via the `needs_otp_libs` gate (shell, an explicit -boot,
+        // forwarded erl_flags, or assembled applications). Resolve the OTP
+        // source per the `--otp-root` / env /
         // embedded precedence; a hard error here (no embedded OTP and no root)
         // is correct -- such a run cannot find kernel/stdlib and would wedge.
         let ebins = match resolve_otp_source(args, bundle)? {

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 mod harness;
 
-use harness::start_single_daemon_no_dist_with_acceptance_app;
+use harness::start_tokenboard_daemon;
 use harness::tls_client::{WsClient, ws_connect};
 
 /// Scrape `attr="value"` for the first match in the dead render.
@@ -112,7 +112,7 @@ fn scrape_in_flight(reply: &str) -> i64 {
 
 #[test]
 fn tokenboard_ported_nif_package_and_dirty_offload_with_cancellation() {
-    let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
+    let Some(single) = start_tokenboard_daemon() else {
         return;
     };
 

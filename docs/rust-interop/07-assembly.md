@@ -6,9 +6,11 @@ native Rust crates, compile Mix, rebar3, and Gleam projects, and embed their
 without loose application files or an installed Erlang, Elixir, or Gleam
 runtime.
 
-The [supervised counter](../../examples/supervised-counter/) is a complete Mix
+The [supervised counter](../../examples/supervised-counter/) is a small Mix
 example. Its Elixir supervisor starts a Rust service linked into the assembled
-executable, and its test runs that executable from a clean directory.
+executable. The larger [Tokenboard acceptance
+application](../../acceptance/README.md) packages a Phoenix LiveView graph the
+same way. Both run from copied executables without loose application files.
 
 If the application needs only DREAM's Rust process model, start with
 `dreamvm new --native PATH` instead. That command creates a native-only Cargo

@@ -4,11 +4,12 @@ defmodule DreamAcceptance.MixProject do
   # A small Phoenix LiveView application used by DREAM's single-node and
   # clustered integration tests.
   #
-  # Compiled `_build/.../lib/*/ebin` trees are gitignored and produced by
-  # `just acceptance-fixtures`. The harness adds the pinned OTP and Elixir
-  # installations plus these application trees to DREAM's code path.
+  # Release acceptance compiles this project through `dreamvm build` and packs
+  # its complete application graph into Tokenboard. `just acceptance-fixtures`
+  # also produces gitignored `_build/.../lib/*/ebin` trees for the explicit
+  # source-backed development loop and older VM-focused tests.
   #
-  # Versions track `mise.toml` (OTP 29.0.1, Elixir 1.20.0-rc.6-otp-29). A
+  # Versions track `mise.toml` (OTP 29.0.1, Elixir 1.20.0-rc.6-otp-29).
   # Update `mix.lock` and rebuild the fixture when either toolchain changes.
 
   def project do

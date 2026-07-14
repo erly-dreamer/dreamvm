@@ -519,7 +519,7 @@ pub struct SingleDaemon {
     pub daemon: DaemonGuard,
     pub pki: ClusterPki,
     _dir: TempDir,
-    _epmd: EpmdGuard,
+    _epmd: Option<EpmdGuard>,
 }
 
 impl SingleDaemon {
@@ -632,7 +632,7 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
         },
         pki,
         _dir: dir,
-        _epmd: epmd,
+        _epmd: Some(epmd),
     })
 }
 
@@ -646,20 +646,89 @@ pub const SINGLE_NODE_NAME: &str = "single@127.0.0.1";
 /// runs.
 pub const NO_DIST_LABEL: &str = "no-dist";
 
-/// Spawn a SINGLE dist-LESS daemon serving the Phoenix acceptance app.
+/// Select where Tokenboard's BEAM application code comes from.
 ///
-/// Identical to [`start_single_daemon_with_acceptance_app`] except the
-/// daemon `dream.toml` carries NO node name (so no EPMD register, no
-/// TLS dist listener, no `net_kernel` / `net_sup` / `inet_dist_util_sup`
-/// supervised processes). The daemon's `run_node` path takes the
-/// no-node-name branch and uses the dist-less `drive_scheduler_until_
-/// signal` loop to drive the scheduler.
+/// Release acceptance sets `DREAM_ACCEPTANCE_APP_SOURCE=bundle`. A direct
+/// Cargo run defaults to the filesystem fixture so contributors can still run
+/// a source-backed test after `just acceptance-fixtures`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TokenboardAppSource {
+    Bundle,
+    Filesystem,
+}
+
+fn tokenboard_app_source() -> Option<(TokenboardAppSource, Vec<PathBuf>)> {
+    match std::env::var("DREAM_ACCEPTANCE_APP_SOURCE").as_deref() {
+        Ok("bundle") => Some((TokenboardAppSource::Bundle, Vec::new())),
+        Ok("filesystem") | Err(std::env::VarError::NotPresent) => {
+            let Some(ebins) = acceptance_ebins() else {
+                unavailable(
+                    "acceptance ebins are not built; run `just acceptance-fixtures` or select the assembled Tokenboard binary with DREAM_ACCEPTANCE_APP_SOURCE=bundle",
+                );
+                return None;
+            };
+            Some((TokenboardAppSource::Filesystem, ebins))
+        }
+        Ok(value) => {
+            panic!("DREAM_ACCEPTANCE_APP_SOURCE must be `bundle` or `filesystem`, got {value:?}")
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            panic!("DREAM_ACCEPTANCE_APP_SOURCE is not valid UTF-8")
+        }
+    }
+}
+
+fn tokenboard_executable(
+    source: TokenboardAppSource,
+    executable: PathBuf,
+    runtime_dir: &Path,
+) -> PathBuf {
+    if source == TokenboardAppSource::Filesystem {
+        return executable;
+    }
+
+    let name = executable
+        .file_name()
+        .expect("Tokenboard executable path has a file name");
+    let isolated = runtime_dir.join(name);
+    std::fs::copy(&executable, &isolated).unwrap_or_else(|error| {
+        panic!(
+            "copy assembled Tokenboard executable {} to source-isolated runtime {}: {error}",
+            executable.display(),
+            isolated.display()
+        )
+    });
+    isolated
+}
+
+/// Spawn a single dist-less daemon serving Tokenboard.
+///
+/// In release acceptance, the daemon runs a copied assembled executable from
+/// the generated runtime directory and receives no filesystem code paths. The
+/// explicit development recipe instead supplies the production Mix ebins.
 ///
 /// Compare this with the distribution-enabled single-daemon variant to
 /// distinguish endpoint failures from interference by distribution processes.
+pub fn start_tokenboard_daemon() -> Option<SingleDaemon> {
+    let (app_source, ebins) = tokenboard_app_source()?;
+    let source_bin = match dream_cli_bin() {
+        Some(b) => b,
+        None => {
+            unavailable("the Tokenboard executable was not found; run `just acceptance-test TEST`");
+            return None;
+        }
+    };
+
+    start_no_dist_acceptance_daemon(app_source, source_bin, ebins)
+}
+
+/// Spawn a source-backed dist-less daemon serving the Phoenix fixture.
+///
+/// VM-focused acceptance tests use this path for their short edit loop. The
+/// Tokenboard release scenarios use [`start_tokenboard_daemon`] instead.
 pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon> {
     let ebins = match acceptance_ebins() {
-        Some(e) => e,
+        Some(ebins) => ebins,
         None => {
             unavailable(
                 "acceptance ebins are not built; run `just acceptance-fixtures` to provision OTP, Elixir, and dream_acceptance",
@@ -668,7 +737,7 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
         }
     };
     let bin = match dream_cli_bin() {
-        Some(b) => b,
+        Some(bin) => bin,
         None => {
             unavailable(
                 "the dreamvm release binary was not found; run `cargo build --release -p dreamvm-cli`",
@@ -677,8 +746,17 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
         }
     };
 
+    start_no_dist_acceptance_daemon(TokenboardAppSource::Filesystem, bin, ebins)
+}
+
+fn start_no_dist_acceptance_daemon(
+    app_source: TokenboardAppSource,
+    source_bin: PathBuf,
+    ebins: Vec<PathBuf>,
+) -> Option<SingleDaemon> {
     let pki = ClusterPki::generate(NO_DIST_LABEL, 1);
     let dir = TempDir::new(NO_DIST_LABEL);
+    let bin = tokenboard_executable(app_source, source_bin, dir.path());
 
     let toml = write_no_dist_node_toml(dir.path(), &ebins, &["dream_acceptance"]);
     let https_port = free_port();
@@ -699,6 +777,7 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
         .arg("--sys-config")
         .arg(&sys_config)
         .arg("--check")
+        .current_dir(dir.path())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -718,18 +797,13 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
         .arg(&toml)
         .arg("--sys-config")
         .arg(&sys_config)
+        .current_dir(dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn();
     let child = require(child.ok(), "could not start the dist-less DREAM daemon")?;
 
-    // EpmdGuard:start() spawns a private epmd, but the no-dist daemon
-    // doesn't need it. Reuse the existing SingleDaemon shape; the
-    // `_epmd` field is `Option`-shaped via the same drop-on-scope
-    // pattern as the dist-enabled variant. To keep the struct
-    // signature aligned, start one EpmdGuard and let it idle.
-    let epmd = require(EpmdGuard::start(), "could not start a private EPMD")?;
     Some(SingleDaemon {
         daemon: DaemonGuard {
             node: NO_DIST_LABEL.to_string(),
@@ -739,7 +813,7 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
         },
         pki,
         _dir: dir,
-        _epmd: epmd,
+        _epmd: None,
     })
 }
 
@@ -867,7 +941,6 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
         .spawn();
     let child = require(child.ok(), "could not start the captured DREAM daemon")?;
 
-    let epmd = require(EpmdGuard::start(), "could not start a private EPMD")?;
     Some(CapturedDaemon {
         single: SingleDaemon {
             daemon: DaemonGuard {
@@ -878,7 +951,7 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
             },
             pki,
             _dir: dir,
-            _epmd: epmd,
+            _epmd: None,
         },
         log_path,
     })

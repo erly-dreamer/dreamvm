@@ -50,3 +50,29 @@ development loop remain open.
 
 Owner: mixed-language assembly and code loading in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
+
+### Interrupted producers can outlive `dreamvm build`
+
+Producer deadlines terminate the command's Unix process group, but interrupting
+the parent build does not run that cleanup. For example, start a clean Phoenix
+assembly with:
+
+```console
+dreamvm build --manifest acceptance/tokenboard.dream.build.toml --locked
+```
+
+Press Ctrl-C while `mix compile` is running, then inspect `ps`: the producer VM
+continues after `dreamvm build` exits. The build command must own its producer
+process group on cancellation and termination as well as on its configured
+deadline. A regression should interrupt the parent, prove that the compiler and
+any descendants exit, and verify that build scratch can be removed.
+
+The default self-hosted Mix path also has no practical large-Phoenix acceptance
+proof yet. In the first Tokenboard clean build it stopped producing application
+output after the first four dependencies while the VM remained alive. The
+Tokenboard release fixture uses an explicit pinned host-Mix wrapper so artifact
+assembly and runtime acceptance remain separate from that compiler workload.
+Do not treat the wrapper as proof that the default producer handles this graph;
+add a bounded self-hosted regression before making that claim.
+
+Owner: `dreamvm-cli` producer execution and mixed-language assembly.

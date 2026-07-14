@@ -38,7 +38,7 @@ use std::time::Duration;
 
 mod harness;
 
-use harness::start_single_daemon_no_dist_with_acceptance_app;
+use harness::start_tokenboard_daemon;
 use harness::tls_client::{WsClient, ws_connect};
 
 /// Scrape `attr="value"` for the first match in the dead render.
@@ -130,7 +130,7 @@ fn scrape_bool(reply: &str, key: &str) -> bool {
 
 #[test]
 fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answers_it() {
-    let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
+    let Some(single) = start_tokenboard_daemon() else {
         return;
     };
 
@@ -278,7 +278,7 @@ fn an_in_scheduler_native_parks_on_the_await_seam_and_an_elixir_gen_server_answe
 /// unrelated bytecode.
 #[test]
 fn a_timed_out_await_inside_a_gen_server_process_must_resolve_timeout_not_badarg() {
-    let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
+    let Some(single) = start_tokenboard_daemon() else {
         return;
     };
 

@@ -36,7 +36,7 @@ use std::time::Duration;
 
 mod harness;
 
-use harness::start_single_daemon_no_dist_with_acceptance_app;
+use harness::start_tokenboard_daemon;
 use harness::tls_client::{WsClient, ws_connect};
 
 /// Scrape `attr="value"` for the first match in the dead render.
@@ -138,7 +138,7 @@ fn scrape_bool(reply: &str, key: &str) -> bool {
 
 #[test]
 fn a_rust_armed_send_after_and_an_erly_core_receive_timeout_both_fire_on_one_wheel() {
-    let Some(single) = start_single_daemon_no_dist_with_acceptance_app() else {
+    let Some(single) = start_tokenboard_daemon() else {
         return;
     };
 
