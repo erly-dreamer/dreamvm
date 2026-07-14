@@ -207,6 +207,14 @@ foreign substrates interact with the outcome directly via
   (OTP `shutdown/1` escalation, `supervisor.erl:1635-1656`). The bridge
   owns the deadline clock; this op is the substrate-neutral escalation
   action. No-op unless a not-yet-escalated `Timeout` child is awaited.
+- `validate_for_restart(&Atom) -> Result<usize, _>` and
+  `register_restarted_child<S>(&mut S, &Atom, Pid) -> Result<(), _>` -- the
+  closure-out `restart_child/2` protocol. The retained spec must be stopped and
+  not already restarting. A bridge invokes its retained starter between these
+  calls; a starter failure leaves the spec stopped.
+- `delete_child<S>(&mut S, &Atom) -> Result<(), _>` -- remove a stopped child
+  spec. Running or restarting specs are rejected, matching
+  `supervisor:delete_child/2`.
 
 #### Deferred retry
 
@@ -288,10 +296,13 @@ stringified.
 | `Substrate(E)` | Substrate op failed (spawn / monitor / exit / register). |
 | `ChildAlreadyRegistered { id }` | Duplicate id on `start_child`. |
 | `ChildNotFound { id }` | Unknown id on `request_terminate_child`. |
+| `ChildRunning { id }` | `restart_child` or `delete_child` requires a stopped child. |
+| `ChildRestarting { id }` | `restart_child` or `delete_child` cannot interrupt an automatic restart. |
 | `ChildStartFailed { id, source: StartError }` | `start_fn` returned an error; the bridge preserves the boxed source and adds child-id context before feeding the result into the core. |
 | `MaxRestartIntensityExceeded { max_restarts, max_seconds }` | Restart flood. |
 | `SimpleOneForOneRequiresDynamic` | Named `start_child` on a `SimpleOneForOne` supervisor, or dynamic `start_child` on a non-`SimpleOneForOne`. |
 | `SimpleOneForOneTerminateByPid` | `terminate_child` by id on `SimpleOneForOne` (OTP `supervisor.erl:1098-1101`). |
+| `SimpleOneForOneUnsupported { operation }` | `restart_child` or `delete_child` by id on `SimpleOneForOne`. |
 | `InvalidChildSpec { reason }` | Rejected `significant` / `auto_shutdown` combination (`supervisor.erl:2080-2083`, `2207-2210`). |
 | `TerminationInProgress` | Mutating op called while a termination sequence is in flight. |
 | `AutoShutdownTriggered` | `auto_shutdown` policy fired. Consumer tears the tree down. |
@@ -301,7 +312,8 @@ stringified.
 #### Idle precondition on mutating ops
 
 `validate_for_start`, `validate_for_dynamic_start`,
-`request_terminate_child`, `drive_retries`, and `apply_start_result` require
+`request_terminate_child`, `validate_for_restart`, `delete_child`,
+`drive_retries`, and `apply_start_result` require
 the supervisor to be idle (`!has_pending_termination()`) and return
 `Err(TerminationInProgress)` otherwise. `handle_event`,
 `escalate_in_flight`, `pending_await`, and the read-only accessors are safe
@@ -454,6 +466,7 @@ by `rest_for_one_restarts_rest`.
   `ShutdownError`, `AutoShutdownTriggered`, `MaxRestartIntensityReached`).
 - Simple-one-for-one shared-spec semantics (`with_substrate_dynamic`,
   `start_dynamic_child`, id=`undefined` in `which_children`).
+- Named child start, terminate, explicit restart, and stopped-spec deletion.
 - `MailboxEvent::Killed`-vs-Exit intercept documented and handled in bridges.
 - Cross-substrate state-machine tests over `StubSubstrate` (no concrete
   Node, no mailbox, no clock).

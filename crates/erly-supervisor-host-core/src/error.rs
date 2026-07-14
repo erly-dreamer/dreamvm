@@ -36,6 +36,20 @@ pub enum SupervisorHostError<E> {
         id: Atom,
     },
 
+    /// A child exists and still has a live process.
+    #[error("child is running: {id}")]
+    ChildRunning {
+        /// The running child's id.
+        id: Atom,
+    },
+
+    /// A child exists but is already waiting for a restart attempt.
+    #[error("child is restarting: {id}")]
+    ChildRestarting {
+        /// The restarting child's id.
+        id: Atom,
+    },
+
     /// The child's `start_fn` returned an error on (re-)start. Surfaced by the
     /// bridge layer to the core via
     /// [`SupervisorHost::apply_start_result`](crate::SupervisorHost::apply_start_result);
@@ -75,6 +89,14 @@ pub enum SupervisorHostError<E> {
     /// pid, not by spec id.
     #[error("SimpleOneForOne supervisor: terminate_child requires a pid, not an id")]
     SimpleOneForOneTerminateByPid,
+
+    /// An id-based operation that OTP does not support for a
+    /// `SimpleOneForOne` supervisor.
+    #[error("SimpleOneForOne supervisor does not support {operation} by id")]
+    SimpleOneForOneUnsupported {
+        /// The rejected operation.
+        operation: &'static str,
+    },
 
     /// A child spec or supervisor-flag combination is invalid.
     ///

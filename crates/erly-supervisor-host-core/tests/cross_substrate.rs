@@ -274,6 +274,61 @@ fn terminate_child_escalation_over_foreign_substrate() {
 }
 
 #[test]
+fn retained_child_can_be_restarted_then_deleted_over_foreign_substrate() {
+    let mut stub = StubSubstrate::new("sup@stub");
+    let mut sup =
+        Sup::with_substrate(&mut stub, RestartStrategy::OneForOne, 10, 60).expect("supervisor");
+    let mut starters = Starters::new();
+    let id = Atom::known("worker");
+    let starts = Arc::new(Mutex::new(0u32));
+    let starter = counting_start_fn(Arc::clone(&starts));
+    let first = start_child(
+        &mut sup,
+        &mut starters,
+        &mut stub,
+        spec("worker", Shutdown::BrutalKill),
+        Arc::clone(&starter),
+    )
+    .expect("start worker");
+
+    assert!(matches!(
+        sup.validate_for_restart::<<StubSubstrate as NodeSubstrate>::Error>(&id),
+        Err(SupervisorHostError::ChildRunning { .. })
+    ));
+    assert!(matches!(
+        sup.delete_child(&mut stub, &id),
+        Err(SupervisorHostError::ChildRunning { .. })
+    ));
+
+    sup.request_terminate_child(&mut stub, &id)
+        .expect("terminate worker");
+    drain_pending_downs(&mut sup, &starters, &mut stub);
+    assert_eq!(sup.which_children()[0].status, ChildStatus::NotRunning);
+
+    let idx = sup
+        .validate_for_restart::<<StubSubstrate as NodeSubstrate>::Error>(&id)
+        .expect("retained worker can restart");
+    assert_eq!(sup.spec_at(idx).id, id);
+    let second = starter(&mut stub).expect("restart closure");
+    sup.register_restarted_child(&mut stub, &id, second.clone())
+        .expect("register restarted worker");
+    assert_ne!(first, second);
+    assert_eq!(sup.which_children()[0].status, ChildStatus::Running(second));
+    assert_eq!(*starts.lock().unwrap(), 2);
+
+    sup.request_terminate_child(&mut stub, &id)
+        .expect("terminate restarted worker");
+    drain_pending_downs(&mut sup, &starters, &mut stub);
+    sup.delete_child(&mut stub, &id)
+        .expect("delete stopped worker spec");
+    assert_eq!(sup.count_children().specs, 0);
+    assert!(matches!(
+        sup.delete_child(&mut stub, &id),
+        Err(SupervisorHostError::ChildNotFound { .. })
+    ));
+}
+
+#[test]
 fn buffered_sibling_down_does_not_strand_group_restart() {
     let mut stub = StubSubstrate::new("sup@stub");
     let mut sup =

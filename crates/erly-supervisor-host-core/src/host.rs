@@ -466,6 +466,92 @@ impl<M> SupervisorHost<M> {
         self.pump_next(substrate)
     }
 
+    /// Validate an explicit `restart_child` request and return the retained
+    /// child index whose start closure the bridge should invoke.
+    ///
+    /// The child specification must exist without a running or already
+    /// restarting process. The bridge invokes its retained starter and passes
+    /// a successful pid to [`register_restarted_child`](Self::register_restarted_child).
+    /// A starter failure leaves the retained specification unchanged.
+    pub fn validate_for_restart<E>(&self, id: &Atom) -> Result<usize, SupervisorHostError<E>> {
+        self.ensure_idle()?;
+        if self.strategy == RestartStrategy::SimpleOneForOne {
+            return Err(SupervisorHostError::SimpleOneForOneUnsupported {
+                operation: "restart_child",
+            });
+        }
+        let idx = self
+            .children
+            .iter()
+            .position(|entry| &entry.spec.id == id)
+            .ok_or_else(|| SupervisorHostError::ChildNotFound { id: id.clone() })?;
+        let entry = &self.children[idx];
+        if entry.restarting {
+            return Err(SupervisorHostError::ChildRestarting { id: id.clone() });
+        }
+        if entry.pid.is_some() {
+            return Err(SupervisorHostError::ChildRunning { id: id.clone() });
+        }
+        Ok(idx)
+    }
+
+    /// Install the pid produced by an explicit `restart_child` start closure.
+    ///
+    /// This is separate from [`apply_start_result`](Self::apply_start_result):
+    /// an explicit restart failure returns to the caller and does not enter the
+    /// automatic retry/intensity state machine.
+    pub fn register_restarted_child<S>(
+        &mut self,
+        substrate: &mut S,
+        id: &Atom,
+        pid: Pid,
+    ) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        let idx = self.validate_for_restart(id)?;
+        let ref_ = substrate
+            .monitor(self.self_pid.clone(), MonitorTarget::Pid(pid.clone()))
+            .map_err(SupervisorHostError::Substrate)?;
+        self.children[idx].pid = Some(pid.clone());
+        self.monitor_map.insert(ref_, idx);
+        self.events.push(SupervisorEvent::ChildStarted {
+            id: id.clone(),
+            pid,
+        });
+        Ok(())
+    }
+
+    /// Delete a stopped child specification.
+    ///
+    /// Running and restarting children must first settle through
+    /// [`request_terminate_child`](Self::request_terminate_child), matching
+    /// OTP `supervisor:delete_child/2`.
+    pub fn delete_child<S>(&mut self, substrate: &mut S, id: &Atom) -> Result<(), SubErr<S>>
+    where
+        S: NodeSubstrate<Mailbox = M>,
+    {
+        self.ensure_idle()?;
+        if self.strategy == RestartStrategy::SimpleOneForOne {
+            return Err(SupervisorHostError::SimpleOneForOneUnsupported {
+                operation: "delete_child",
+            });
+        }
+        let idx = self
+            .children
+            .iter()
+            .position(|entry| &entry.spec.id == id)
+            .ok_or_else(|| SupervisorHostError::ChildNotFound { id: id.clone() })?;
+        if self.children[idx].restarting {
+            return Err(SupervisorHostError::ChildRestarting { id: id.clone() });
+        }
+        if self.children[idx].pid.is_some() {
+            return Err(SupervisorHostError::ChildRunning { id: id.clone() });
+        }
+        self.remove_child_at(substrate, idx);
+        Ok(())
+    }
+
     // ---- Observability ----
 
     /// Return a snapshot of `which_children` information.
