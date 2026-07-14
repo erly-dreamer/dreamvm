@@ -5,7 +5,7 @@
 //! identifier matches one of the four recognised names, and dispatches on the
 //! argument node shape to produce an [`AttributeBody`].
 //!
-//! ## AST shapes (confirmed by probe against tree-sitter-elixir 0.3.5)
+//! ## AST shapes (tree-sitter-elixir 0.3.5)
 //!
 //! - `@doc "text"` -> `unary_operator > call > arguments > string > quoted_content`
 //! - `@doc false` -> `unary_operator > call > arguments > boolean` (kind `"boolean"`,
@@ -45,7 +45,6 @@ pub fn extract_docs(source: &str) -> DocAttributes {
 /// module-attribute call (`@doc`, `@moduledoc`, `@typedoc`, or `@spec`).
 ///
 /// Implemented as an early-return walk; does not allocate the full result.
-/// Per ADR 0018.
 pub fn probe(source: &str) -> bool {
     let parsed = parse(Language::Elixir, source);
     probe_node(parsed.tree.root_node(), source)

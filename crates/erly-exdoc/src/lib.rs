@@ -1,14 +1,14 @@
-//! Scanner for ExDoc module attributes in Elixir source.
+//! Extract ExDoc module-attribute calls from Elixir source.
 //!
-//! Parses Elixir source via `erly-source` (tree-sitter-elixir) and walks the
-//! resulting tree for the four documentation-bearing module attributes --
-//! `@doc`, `@moduledoc`, `@typedoc`, `@spec` -- producing a typed list of
-//! attribute records with their argument text and source span. The output gives
-//! doc-generators, LSP hover providers, and documentation-completeness linters
-//! structured access to ExDoc-bearing attributes without re-implementing the
-//! tree-sitter walk.
+//! Parses Elixir source via `erly-source` (tree-sitter-elixir) and walks
+//! the resulting tree for the four documentation-bearing module attributes
+//! (`@doc`, `@moduledoc`, `@typedoc`, `@spec`), returning a typed list of
+//! attribute records with their argument text and source span. Doc
+//! generators, LSP hover providers, and documentation-completeness linters
+//! can consume the structured output without re-implementing the tree-sitter
+//! walk.
 //!
-//! # Entry point
+//! ## Quick start
 //!
 //! ```
 //! # use erly_exdoc::{extract_docs, AttributeName, AttributeBody};
@@ -22,25 +22,62 @@
 //! }
 //! ```
 //!
-//! # What this crate does NOT do
+//! ## Background
 //!
-//! - Parse Markdown bodies (consumer choice; ExDoc bodies are Markdown).
-//! - Expand sigils (`~S"..."`, `~s"..."`) or interpolation (`#{...}`) --
-//!   the raw inner text is surfaced; sigils fall through to `Other`.
-//! - Process escape sequences (`\n`, `\"`, ...) inside string literals.
-//! - Re-parse `@spec` type signatures into typed shapes.
-//! - Correlate `@doc` / `@spec` attributes with their adjacent `def` form.
-//! - Recognise `@callback`, `@type`, `@behaviour`, or other non-doc attributes.
+//! ExDoc is the documentation generator used by the Elixir ecosystem; it
+//! produces the API references hosted on hexdocs.pm. Documentation is
+//! attached to modules, functions, and types through module attributes:
+//! `@moduledoc` documents a module, `@doc` documents the function or
+//! macro that follows it, `@typedoc` documents a type, and `@spec`
+//! declares a function's type signature. These attributes are the source
+//! of truth for generated reference docs, editor hover text, and
+//! doc-coverage checks.
 //!
-//! Layer 3 per ADR 0001. Sans-io per ADR 0002. Depends on `erly-source` for
-//! `Language::Elixir` and `ByteRange`. No `unsafe`. No differential oracle:
-//! running `Module.get_attribute/2` would conflate scanning with compile-time
-//! evaluation -- the compiler can rewrite `@doc` via `Module.put_attribute/3`
-//! and we surface only what is in source. Per-shape unit tests + real-fixture
-//! spot checks are sufficient.
+//! This crate reads those attributes straight from source text via
+//! tree-sitter-elixir. It surfaces what is literally written, without
+//! running the Elixir compiler: a `@doc` set dynamically through
+//! `Module.put_attribute/3` at compile time is not visible here, only the
+//! `@doc ...` forms present in the file.
 //!
-//! See `docs/crates/erly-exdoc.md` for the full scope, performance budget,
-//! test strategy, and open questions.
+//! ## Main entry points
+//!
+//! - [`extract_docs`] - parse Elixir source and return every recognised
+//!   attribute call, in source order.
+//! - [`probe`] - cheap check for whether the source contains at least one
+//!   recognised attribute, without allocating the full result.
+//! - [`DocAttributes`] / [`DocAttribute`] - the result collection and one
+//!   record per attribute call, carrying name, body, and source span.
+//! - [`AttributeName`] - the closed set `doc`, `moduledoc`, `typedoc`,
+//!   `spec`.
+//! - [`AttributeBody`] - the argument shape: [`AttributeBody::String`] for
+//!   string, charlist, and heredoc literals; [`AttributeBody::Hidden`] for
+//!   `@doc false`; and [`AttributeBody::Other`] for everything else
+//!   (keyword lists, `@spec` signatures, sigils, complex expressions).
+//!
+//! ## Related crates
+//!
+//! - `erly-source` - the tree-sitter parser this crate builds on. It
+//!   supplies `Language::Elixir` and the `ByteRange` span type carried by
+//!   [`DocAttribute`].
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads. The input is a `&str` and
+//! the output is owned typed data.
+//!
+//! What this crate does not do:
+//!
+//! - Parse Markdown bodies. ExDoc bodies are Markdown; rendering or
+//!   validating them is a consumer concern.
+//! - Expand sigils (`~S"..."`, `~s"..."`) or interpolation (`#{...}`).
+//!   Sigil arguments fall through to [`AttributeBody::Other`].
+//! - Process escape sequences (`\n`, `\"`, ...) inside string literals;
+//!   the raw inner text is surfaced verbatim.
+//! - Re-parse `@spec` type signatures into typed shapes. The signature is
+//!   returned as a raw source slice via [`AttributeBody::Other`].
+//! - Correlate `@doc` or `@spec` with the adjacent `def` form.
+//! - Recognise `@callback`, `@type`, `@behaviour`, or other non-doc
+//!   attributes.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

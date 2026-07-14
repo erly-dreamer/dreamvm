@@ -36,7 +36,7 @@ pub struct DocAttribute {
 
 /// One of the four recognised ExDoc module-attribute names.
 ///
-/// The closed set is fixed for v0.1. Other `@<name>` attributes are not surfaced.
+/// Only these names are surfaced; other `@<name>` attributes are skipped.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AttributeName {
     /// `@doc`
