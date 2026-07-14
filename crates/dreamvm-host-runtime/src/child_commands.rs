@@ -172,6 +172,16 @@ pub enum ChildCommandInstallError {
         #[source]
         source: std::io::Error,
     },
+    /// A local executable could not be staged beside the non-Unix command
+    /// entries.
+    #[error("DREAM could not stage its child-command executable at {path}: {source}")]
+    LocalExecutable {
+        /// The private executable path.
+        path: PathBuf,
+        /// The underlying operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
     /// A private home directory could not be created for the VM.
     #[error("DREAM could not create the private child-command home {path}: {source}")]
     PrivateHome {
@@ -245,9 +255,21 @@ pub fn install_child_commands(
     let directory = root.path().join("bin");
     std::fs::create_dir(&directory)
         .map_err(|source| ChildCommandInstallError::PrivateDirectory { source })?;
+    #[cfg(unix)]
+    let command_executable = executable.as_path();
+    #[cfg(not(unix))]
+    let local_executable = stage_local_executable(&executable, &directory).map_err(|source| {
+        ChildCommandInstallError::LocalExecutable {
+            path: local_executable_path(&directory),
+            source,
+        }
+    })?;
+    #[cfg(not(unix))]
+    let command_executable = local_executable.as_path();
+
     for name in policy.command_names() {
-        let path = directory.join(name);
-        create_command_entry(&executable, &path).map_err(|source| {
+        let path = command_entry_path(&directory, name);
+        create_command_entry(command_executable, &path).map_err(|source| {
             ChildCommandInstallError::CommandEntry {
                 name: name.to_owned(),
                 path,
@@ -301,11 +323,14 @@ fn command_directory_targets(
     policy: &ChildCommandPolicy,
 ) -> bool {
     policy.command_names().all(|name| {
-        directory
-            .join(name)
+        command_entry_path(directory, name)
             .canonicalize()
             .is_ok_and(|target| target == executable)
     })
+}
+
+fn command_entry_path(directory: &Path, name: &str) -> PathBuf {
+    directory.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 #[cfg(unix)]
@@ -315,7 +340,27 @@ fn create_command_entry(executable: &Path, path: &Path) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn create_command_entry(executable: &Path, path: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(executable, path)
+    hard_link_or_copy(executable, path)
+}
+
+#[cfg(not(unix))]
+fn local_executable_path(directory: &Path) -> PathBuf {
+    directory.join(format!(".dreamvm-child{}", std::env::consts::EXE_SUFFIX))
+}
+
+#[cfg(not(unix))]
+fn stage_local_executable(executable: &Path, directory: &Path) -> std::io::Result<PathBuf> {
+    let local = local_executable_path(directory);
+    hard_link_or_copy(executable, &local)?;
+    Ok(local)
+}
+
+#[cfg(not(unix))]
+fn hard_link_or_copy(source: &Path, destination: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => Ok(()),
+        Err(_) => std::fs::copy(source, destination).map(|_| ()),
+    }
 }
 
 #[cfg(test)]
@@ -362,11 +407,52 @@ mod tests {
             Some(guard.path().join("home").as_os_str())
         );
         for name in ["mix", "rebar3"] {
+            let entry = command_entry_path(&tool_path, name);
+            assert!(entry.is_file(), "missing child-command entry {entry:?}");
+            #[cfg(unix)]
             assert_eq!(
-                tool_path.join(name).canonicalize().unwrap(),
+                entry.canonicalize().unwrap(),
                 std::env::current_exe().unwrap().canonicalize().unwrap()
             );
+            #[cfg(not(unix))]
+            assert_eq!(
+                std::fs::metadata(&entry).unwrap().len(),
+                std::fs::metadata(std::env::current_exe().unwrap())
+                    .unwrap()
+                    .len()
+            );
         }
+    }
+
+    #[test]
+    fn command_entries_use_the_platform_executable_suffix() {
+        let directory = Path::new("commands");
+        assert_eq!(
+            command_entry_path(directory, "mix"),
+            directory.join(format!("mix{}", std::env::consts::EXE_SUFFIX))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_finds_and_executes_a_private_command_by_its_bare_name() {
+        // The installed entry points back to this libtest executable. `--list`
+        // proves Windows can discover and execute the suffixed bare command;
+        // CLI argv-zero dispatch is covered in dreamvm-cli.
+        let environment = EnvStore::from_pairs(std::iter::empty::<(&str, &str)>());
+        let policy = ChildCommandPolicy::new()
+            .with_current_executable("mix")
+            .unwrap();
+        let _guard = install_child_commands(&environment, &policy, false)
+            .unwrap()
+            .unwrap();
+
+        let output = std::process::Command::new("mix")
+            .arg("--list")
+            .env("PATH", environment.get("PATH").unwrap())
+            .output()
+            .expect("Windows must resolve mix.exe from the private PATH");
+        assert!(output.status.success());
     }
 
     #[test]

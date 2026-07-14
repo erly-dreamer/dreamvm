@@ -38,12 +38,21 @@ struct ResolvedMixTool {
 /// which is already performing assembly.
 struct ProducerToolEnvironment {
     _guard: dreamvm_host_runtime::ChildCommandGuard,
+    host_path: std::ffi::OsString,
     path: std::ffi::OsString,
 }
 
 impl ProducerToolEnvironment {
     fn install() -> Result<Self, BuildError> {
-        let environment = dreamvm_resources::env_store::EnvStore::from_host();
+        // Producer selection belongs to the host build environment. Preserve
+        // its PATH explicitly, including Windows' case-insensitive `Path`
+        // spelling, before the runtime child-command policy adds DREAM's
+        // recursive language-tool entries.
+        let host_path = std::env::var_os("PATH").unwrap_or_default();
+        let environment = dreamvm_resources::env_store::EnvStore::from_pairs([(
+            std::ffi::OsString::from("PATH"),
+            host_path.clone(),
+        )]);
         let guard = dreamvm_host_runtime::install_child_commands(
             &environment,
             &dreamvm_host_runtime::ChildCommandPolicy::current_executable(),
@@ -60,6 +69,7 @@ impl ProducerToolEnvironment {
             .expect("installing child commands always supplies PATH");
         Ok(Self {
             _guard: guard,
+            host_path,
             path,
         })
     }
@@ -327,6 +337,11 @@ pub(super) fn produce(
             .expect("non-empty producer list has a tool environment")
             .path
             .as_os_str();
+        let host_path = tool_environment
+            .as_ref()
+            .expect("non-empty producer list has a tool environment")
+            .host_path
+            .as_os_str();
         let staging = normalized_roots
             .as_ref()
             .expect("non-empty producer list has staging")
@@ -338,6 +353,7 @@ pub(super) fn produce(
                     producer,
                     manifest_dir,
                     &staging,
+                    host_path,
                     producer_path,
                 )?);
             }
@@ -346,6 +362,7 @@ pub(super) fn produce(
                     producer,
                     manifest_dir,
                     &staging,
+                    host_path,
                     producer_path,
                 )?);
             }
@@ -354,6 +371,7 @@ pub(super) fn produce(
                     producer,
                     manifest_dir,
                     &staging,
+                    host_path,
                     producer_path,
                 )?);
             }
@@ -369,10 +387,11 @@ fn run_rebar3_producer(
     producer: &Rebar3ProjectSection,
     manifest_dir: &Path,
     normalized_root: &Path,
+    host_path: &std::ffi::OsStr,
     producer_path: &std::ffi::OsStr,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "rebar3", "rebar.config")?;
-    let tool = resolve_tool(manifest_dir, &producer.tool);
+    let tool = resolve_tool(manifest_dir, &producer.tool, host_path, "rebar3")?;
     let lock_path = project.join("rebar.lock");
     let lock_before = read_lock(&lock_path, "rebar3")?;
     let command =
@@ -394,10 +413,11 @@ fn run_gleam_producer(
     producer: &GleamProjectSection,
     manifest_dir: &Path,
     normalized_root: &Path,
+    host_path: &std::ffi::OsStr,
     producer_path: &std::ffi::OsStr,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Gleam", "gleam.toml")?;
-    let tool = resolve_tool(manifest_dir, &producer.tool);
+    let tool = resolve_tool(manifest_dir, &producer.tool, host_path, "Gleam")?;
     let lock_path = project.join("manifest.toml");
     let lock_before = read_lock(&lock_path, "Gleam")?;
     if lock_before.is_none() {
@@ -425,10 +445,11 @@ fn run_mix_producer(
     producer: &MixProjectSection,
     manifest_dir: &Path,
     normalized_root: &Path,
+    host_path: &std::ffi::OsStr,
     producer_path: &std::ffi::OsStr,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Mix", "mix.exs")?;
-    let tool = resolve_mix_tool(manifest_dir, producer.tool.as_deref())?;
+    let tool = resolve_mix_tool(manifest_dir, producer.tool.as_deref(), host_path)?;
     let workspace = MixProducerWorkspace::create_beside(normalized_root)?;
     let lock_path = project.join("mix.lock");
     let lock_before = read_lock(&lock_path, "Mix")?;
@@ -473,21 +494,34 @@ fn resolve_manifest_path(manifest_dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn resolve_tool(manifest_dir: &Path, tool: &Path) -> PathBuf {
-    if tool.is_absolute() || tool.components().count() == 1 {
-        tool.to_path_buf()
-    } else {
-        manifest_dir.join(tool)
+fn resolve_tool(
+    manifest_dir: &Path,
+    tool: &Path,
+    host_path: &std::ffi::OsStr,
+    label: &str,
+) -> Result<PathBuf, BuildError> {
+    if tool.is_absolute() {
+        return Ok(tool.to_path_buf());
     }
+    if tool.components().count() > 1 {
+        return Ok(manifest_dir.join(tool));
+    }
+    resolve_bare_tool(tool, host_path).ok_or_else(|| {
+        BuildError::BadProducer(format!(
+            "cannot find configured {label} tool {:?} on the build-host PATH; install it or set `tool` to an executable path",
+            tool.as_os_str()
+        ))
+    })
 }
 
 fn resolve_mix_tool(
     manifest_dir: &Path,
     configured: Option<&Path>,
+    host_path: &std::ffi::OsStr,
 ) -> Result<ResolvedMixTool, BuildError> {
     match configured {
         Some(tool) => Ok(ResolvedMixTool {
-            program: resolve_tool(manifest_dir, tool),
+            program: resolve_tool(manifest_dir, tool, host_path, "Mix")?,
             prefix_args: Vec::new(),
         }),
         None => Ok(ResolvedMixTool {
@@ -499,6 +533,55 @@ fn resolve_mix_tool(
             prefix_args: vec![std::ffi::OsString::from("mix")],
         }),
     }
+}
+
+fn resolve_bare_tool(tool: &Path, host_path: &std::ffi::OsStr) -> Option<PathBuf> {
+    for directory in std::env::split_paths(host_path) {
+        for name in executable_names(tool) {
+            let candidate = directory.join(name);
+            if executable_file(&candidate) {
+                return std::path::absolute(candidate).ok();
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn executable_names(tool: &Path) -> Vec<std::ffi::OsString> {
+    vec![tool.as_os_str().to_owned()]
+}
+
+#[cfg(windows)]
+fn executable_names(tool: &Path) -> Vec<std::ffi::OsString> {
+    if tool.extension().is_some() {
+        return vec![tool.as_os_str().to_owned()];
+    }
+    let extensions = std::env::var_os("PATHEXT")
+        .unwrap_or_else(|| std::ffi::OsString::from(".COM;.EXE;.BAT;.CMD"));
+    extensions
+        .to_string_lossy()
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| {
+            let mut name = tool.as_os_str().to_owned();
+            name.push(extension);
+            name
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 fn resolve_project(
@@ -1330,7 +1413,12 @@ mod tests {
     fn omitted_mix_tool_routes_through_the_current_dream_executable() {
         let normalized = tempfile::tempdir().unwrap();
         let workspace = MixProducerWorkspace::create_beside(normalized.path()).unwrap();
-        let tool = resolve_mix_tool(Path::new("/unused"), None).unwrap();
+        let tool = resolve_mix_tool(
+            Path::new("/unused"),
+            None,
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )
+        .unwrap();
         let command =
             ProducerCommand::mix(&tool, Path::new("/srv/ledger"), &workspace, &["compile"]);
 
@@ -1343,6 +1431,7 @@ mod tests {
         let explicit = resolve_mix_tool(
             Path::new("/srv/ledger"),
             Some(Path::new("tools/pinned-mix")),
+            &std::env::var_os("PATH").unwrap_or_default(),
         )
         .unwrap();
         let command = ProducerCommand::mix(
@@ -1353,6 +1442,39 @@ mod tests {
         );
         assert_eq!(command.program, Path::new("/srv/ledger/tools/pinned-mix"));
         assert_eq!(command.args, ["compile"].map(std::ffi::OsString::from));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_bare_mix_tool_resolves_before_dream_prepends_its_private_path() {
+        let host = tempfile::tempdir().unwrap();
+        let mix = host.path().join("mix");
+        write_executable(&mix, "#!/bin/sh\nexit 0\n");
+        let host_path = std::env::join_paths([host.path()]).unwrap();
+
+        let resolved =
+            resolve_mix_tool(Path::new("/unused"), Some(Path::new("mix")), &host_path).unwrap();
+
+        assert_eq!(resolved.program, std::path::absolute(mix).unwrap());
+        assert!(resolved.prefix_args.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_producer_tool_must_be_executable() {
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("gleam"), b"not executable").unwrap();
+        let host_path = std::env::join_paths([host.path()]).unwrap();
+
+        let error = resolve_tool(
+            Path::new("/unused"),
+            Path::new("gleam"),
+            &host_path,
+            "Gleam",
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("build-host PATH"));
     }
 
     #[test]
@@ -1410,6 +1532,7 @@ mod tests {
             Path::new("/unused"),
             normalized.path(),
             &std::env::var_os("PATH").unwrap_or_default(),
+            &std::env::var_os("PATH").unwrap_or_default(),
         )
         .unwrap();
 
@@ -1456,6 +1579,7 @@ mod tests {
             },
             Path::new("/unused"),
             normalized.path(),
+            &std::env::var_os("PATH").unwrap_or_default(),
             &std::env::var_os("PATH").unwrap_or_default(),
         )
         .unwrap();
@@ -1568,6 +1692,7 @@ fi
             Path::new("/unused"),
             normalized.path(),
             &std::env::var_os("PATH").unwrap_or_default(),
+            &std::env::var_os("PATH").unwrap_or_default(),
         )
         .unwrap();
 
@@ -1621,6 +1746,7 @@ fi
             },
             Path::new("/unused"),
             normalized.path(),
+            &std::env::var_os("PATH").unwrap_or_default(),
             &std::env::var_os("PATH").unwrap_or_default(),
         )
         .unwrap();

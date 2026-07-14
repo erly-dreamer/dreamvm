@@ -281,6 +281,9 @@ private `PATH` prefix for this executable's standard Erlang and Elixir commands,
 so rebar3's escript interpreter and Gleam's compiler subprocesses do not require
 a second host OTP installation. The inherited build-host `PATH` follows that
 prefix for Git, native compilers, project scripts, and other external tools.
+Explicit bare producer tools are resolved against that original host path
+before the private prefix is added, so a requested host `mix` is not shadowed
+by DREAM's recursive `mix` entry.
 Each Mix producer receives
 private absolute `MIX_BUILD_PATH` and `MIX_DEPS_PATH` directories in the build
 workspace; project-local `_build` and `deps` trees are ignored. Package caches,

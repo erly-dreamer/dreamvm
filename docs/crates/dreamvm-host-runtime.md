@@ -134,6 +134,10 @@ does not already have one. The guard lives with `Dream`, so independent VMs do
 not share directories. The embedding application remains responsible for
 dispatching those argv-zero names; host-runtime does not depend on CLI policy
 or place command parsing in the VM core.
+Entries use the platform executable suffix. Unix uses symbolic links. Other
+platforms stage one local executable and prefer hard links for the command
+names, falling back to copies when the executable and temporary directory are
+on different filesystems or hard links are unavailable.
 
 `SchedulerRuntime` is the lower-level bridge used by `Dream` and
 `dreamvm-test`. It drives a compile-selected `Scheduler` on a dedicated OS

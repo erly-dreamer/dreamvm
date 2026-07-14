@@ -100,18 +100,34 @@ fn copy_tool(source: &Path, destination: &Path) {
     std::fs::set_permissions(destination, permissions).expect("preserve build tool permissions");
 }
 
-fn host_path_without_beam_tools() -> std::ffi::OsString {
-    // Cargo and native linkers remain on the build-host PATH. The manifest
-    // names external producers by absolute path, while their recursive Erlang
-    // and Elixir commands must return to DREAM.
+#[cfg(unix)]
+fn host_path_with_beam_tool_traps(workspace: &Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Keep the real host PATH intact for Cargo, linkers, Git, and project
+    // scripts. A trap directory ahead of it proves recursive language commands
+    // use DREAM: if the private producer directory is missing or ordered
+    // incorrectly, the build fails with the trap's status instead of silently
+    // borrowing a host BEAM.
     let language_tools = ["erl", "erlc", "escript", "elixir", "mix", "rebar3", "gleam"];
-    let directories = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|directory| {
-            !language_tools
-                .iter()
-                .any(|tool| directory.join(tool).is_file())
-        })
-        .collect::<Vec<_>>();
+    let traps = workspace.join("beam-tool-traps");
+    std::fs::create_dir(&traps).expect("create BEAM tool trap directory");
+    for tool in language_tools {
+        let path = traps.join(tool);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nprintf 'host {tool} trap reached\\n' >&2\nexit 97\n"),
+        )
+        .expect("write BEAM tool trap");
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).expect("make BEAM tool trap executable");
+    }
+
+    let mut directories = vec![traps];
+    directories.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
     assert!(
         directories
             .iter()
@@ -121,6 +137,7 @@ fn host_path_without_beam_tools() -> std::ffi::OsString {
     std::env::join_paths(directories).expect("build-only PATH must be representable")
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "builds one release executable with the pinned BEAM toolchains and Hex cache"]
 fn every_application_source_builds_one_executable_without_build_inputs() {
@@ -138,7 +155,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
     let mix = pinned_mix();
     copy_tool(&pinned_rebar3(), &rebar3);
     copy_tool(&pinned_gleam(), &gleam);
-    let build_host_path = host_path_without_beam_tools();
+    let build_host_path = host_path_with_beam_tool_traps(&workspace);
 
     let manifest = workspace.join("dream.build.toml");
     let output = workspace.join("dist/dreamvm");

@@ -183,8 +183,9 @@ tool = ".mise/shims/mix"
 ```
 
 Relative project paths and tool paths containing a directory separator are
-resolved from the build manifest. A bare tool name is resolved through
-`PATH`.
+resolved from the build manifest. A bare tool name is resolved through the
+original build-host `PATH` before DREAM adds its private language-tool prefix
+for producer subprocesses.
 
 Every command run by a Mix, rebar3, or Gleam producer has a 30-minute
 deadline. Set `timeout_seconds` on that `[[beam_projects]]` entry when a
