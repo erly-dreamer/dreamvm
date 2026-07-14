@@ -13,8 +13,8 @@
 //!
 //! `Release<'a>` borrows from the `&[u8]` passed to `from_tarball_bytes`.
 //! Callers must keep the decompressed byte slice alive for as long as they
-//! hold any [`Release`] or its inner slices.  The two-step construction
-//! pattern (see `lib.rs`) makes this lifetime explicit.
+//! hold any [`Release`] or its inner slices.  Call [`decompress_if_gzip`]
+//! first and keep its result alive alongside the [`Release`].
 //!
 //! # Path classification
 //!

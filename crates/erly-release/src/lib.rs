@@ -1,84 +1,113 @@
-//! Walker over OTP release artefacts.
+//! Walk OTP release tarballs, parse `.rel` files, and read or write the
+//! `$ROOT/releases/RELEASES` registry.
 //!
-//! Input is the raw bytes of a release tarball (a `.tar.gz` produced by
-//! `systools:make_tar/2,3`, by rebar3's release task, or by Mix release);
-//! output is a typed [`Release`] value enumerating the applications it
-//! contains, their per-application BEAM modules, and the parsed release
-//! resource (`.rel`) file, plus raw byte slices into the tarball for the
-//! boot-script (`.script` / `.boot`), upgrade script (`relup`), and
-//! runtime config (`sys.config`, `vm.args`).
+//! The headline entry takes the raw bytes of a release tarball (a `.tar.gz`
+//! produced by `systools:make_tar/2,3`, by rebar3's release task, or by Mix
+//! release) and returns a typed [`Release`] enumerating the applications it
+//! contains, their per-application BEAM modules, the parsed release resource
+//! (`.rel`) file, and raw byte slices into the tarball for the boot script
+//! (`.script` / `.boot`), the upgrade script (`relup`), and the runtime
+//! config (`sys.config`, `vm.args`).
 //!
-//! # Entry points
+//! ## Quick start
 //!
-//! - [`from_tarball_bytes`]: the primary entry. Takes
-//!   **already-decompressed** (or natively uncompressed) tar bytes, walks
-//!   the tar archive, and returns a typed [`Release`] borrowing the input
-//!   slice. It does NOT auto-decompress; still-gzipped input is rejected
-//!   with [`ReleaseError::GzipNotDecompressed`] (call
-//!   [`decompress_if_gzip`] first).
-//! - [`decompress_if_gzip`]: decompression helper. Auto-detects the gzip
-//!   magic header and returns a `Cow` (borrowed for raw input, owned for
-//!   gzip); the caller keeps the result alive and passes it to
-//!   [`from_tarball_bytes`].
-//! - [`from_rel_term`]: standalone `.rel` term-shape parser. Accepts a
-//!   [`erly_etf::Term`] and returns a typed [`RelSpec`], independently of
-//!   any tarball. Useful for tools that validate `.rel` files on their own.
-//! - [`from_rel_source_bytes`]: parse `.rel` source bytes directly,
-//!   composing `erly-erl-term`'s source parser with `from_rel_term`.
+//! Parse a `.rel` source term directly (no tarball needed):
 //!
-//! ## The `RELEASES` registry
+//! ```
+//! let src = br#"{release, {"myapp", "1.0"}, {erts, "14.0"},
+//!  [{kernel, "9.0"}, {stdlib, "5.0"}]}."#;
+//! let spec = erly_release::from_rel_source_bytes(src).unwrap();
+//! assert_eq!(spec.name, "myapp");
+//! assert_eq!(spec.erts_vsn, "14.0");
+//! assert_eq!(spec.applications.len(), 2);
+//! ```
 //!
-//! Separate from the tarball walker, this crate also reads and writes the
-//! `$ROOT/releases/RELEASES` registry file that `release_handler` maintains
-//! (a `file:consult/1`-readable list of `#release{}` records). The sans-io
-//! core ([`parse_releases`] / [`releases_to_term`] / [`print_releases`] over
-//! [`ReleaseEntry`]) is split from the thin `std::fs` edge ([`read_releases`]
-//! / [`write_releases`] / [`write_releases_atomic`] / [`ensure_releases`]),
-//! mirroring how `erly-disk-log` keeps decode logic sans-io. The atomic
-//! writer reproduces the local backup-and-rename steps of OTP's
-//! `release_handler:write_releases_m/3`. See `registry.rs` for the format
-//! authority (`release_handler.erl:285`, `:2596`).
-//!
-//! # Lifetime design
-//!
-//! `Release<'a>` borrows byte slices from the **decompressed** bytes; those
-//! bytes must remain alive for as long as the `Release` is in use.
-//! `from_tarball_bytes` accepts `&[u8]` (already-decompressed bytes) and
-//! returns a `Release<'_>` whose lifetime is tied to that slice.
-//!
-//! The idiomatic pattern when calling from the uncompressed tarball bytes:
+//! Walk a full tarball by decompressing first, then handing the
+//! already-decompressed bytes to the walker:
 //!
 //! ```ignore
-//! let decompressed = decompress_if_gzip(&raw_tarball_bytes)?;
-//! let release = from_tarball_bytes(&decompressed)?;
+//! let decompressed = erly_release::decompress_if_gzip(&raw_tarball_bytes)?;
+//! let release = erly_release::from_tarball_bytes(&decompressed)?;
 //! // `release` borrows from `decompressed`; keep both alive.
 //! ```
 //!
-//! An owned wrapper (`OwnedRelease`) that holds the decompressed bytes
-//! internally is deferred until consumers surface ergonomics complaints.
+//! ## Background
 //!
-//! # Design notes
+//! An OTP *release* bundles one ERTS version with a pinned set of
+//! applications, laid out on disk under a fixed structure
+//! (`lib/<App>-<Vsn>/`, `releases/<RelVsn>/`). `systools:make_tar/2,3`
+//! packs that tree into a tarball; the `release_handler` application
+//! unpacks and upgrades releases at runtime and tracks their state in a
+//! registry file at `$ROOT/releases/RELEASES`.
 //!
-//! This crate is concerned with the *shape* of the release, not its
-//! *consistency*. It does not verify that every application referenced in the
+//! If you are coming from Rust: the on-disk layout is documented under
+//! `lib/sasl/doc/references/rel.md`. `.rel` and `RELEASES` are
+//! `file:consult/1` source text (period-terminated Erlang terms), and
+//! `.boot` is an ETF blob. This crate walks that layout and exposes typed
+//! accessors so you do not have to parse the source text or classify tar
+//! entries yourself.
+//!
+//! ## Main entry points
+//!
+//! Tarball walker:
+//! - [`from_tarball_bytes`] - the primary entry. Takes
+//!   **already-decompressed** tar bytes, walks every entry, and returns a
+//!   typed [`Release`] borrowing the input slice. It does not
+//!   auto-decompress; still-gzipped input is rejected with
+//!   [`ReleaseError::GzipNotDecompressed`] (call [`decompress_if_gzip`]
+//!   first).
+//! - [`decompress_if_gzip`] - gzip auto-detect helper. Returns a
+//!   `std::borrow::Cow` (borrowed for raw input, owned for gzip); the
+//!   caller keeps the result alive and passes it to [`from_tarball_bytes`].
+//! - [`Release`] / [`ApplicationDir`] - the typed walk result. Raw byte
+//!   slices for `.boot`, `relup`, `sys.config`, and `vm.args` are exposed
+//!   directly; typed accessors ([`Release::boot`], [`Release::relup`],
+//!   [`ApplicationDir::app`]) parse them on demand.
+//!
+//! `.rel` parsing:
+//! - [`from_rel_source_bytes`] - parse `.rel` source text directly into a
+//!   typed [`RelSpec`].
+//! - [`from_rel_term`] - the same parser over a [`erly_etf::Term`], for
+//!   tools that already hold the decoded term.
+//!
+//! `RELEASES` registry:
+//! - [`parse_releases`] / [`from_releases_term`] / [`releases_to_term`] /
+//!   [`print_releases`] - sans-io core over [`ReleaseEntry`].
+//! - [`read_releases`] / [`write_releases`] / [`write_releases_atomic`] /
+//!   [`ensure_releases`] - thin `std::fs` wrappers. The atomic writer
+//!   reproduces the backup-and-rename steps of OTP's
+//!   `release_handler:write_releases_m/3`.
+//!
+//! ## Related crates
+//!
+//! - [`erly_etf`] - external term format; the [`erly_etf::Term`] that
+//!   [`from_rel_term`] and [`from_releases_term`] accept.
+//! - [`erly_beam_format`] - parse the raw `.beam` bytes exposed by
+//!   [`ApplicationDir::beams`] via `ParsedBeam::from_bytes`.
+//! - [`erly_boot_script`] - parse the `.boot` / `.script` bytes surfaced by
+//!   [`Release::boot`] / [`Release::script`].
+//! - [`erly_relup`] - parse the `relup` bytes surfaced by [`Release::relup`].
+//! - [`erly_app_resource`] - parse the `.app` bytes surfaced by
+//!   [`ApplicationDir::app`].
+//! - [`erly_appup`] - [`ApplicationStartType`], re-exported below.
+//! - [`erly_symbols`] - identity types ([`erly_symbols::Atom`]) used as map
+//!   keys.
+//!
+//! ## Runtime stance and limitations
+//!
+//! [`from_tarball_bytes`] and the `RELEASES` sans-io core are
+//! runtime-neutral: they take bytes in and give typed values out, owning no
+//! I/O. The four `RELEASES` filesystem functions are thin synchronous
+//! `std::fs` wrappers over that core. No async runtime, no threads, no
+//! logging. No `unsafe`, no panics on user input.
+//!
+//! [`Release<'a>`] borrows byte slices from the decompressed tarball bytes;
+//! those bytes must remain alive for as long as the `Release` (or any slice
+//! derived from it) is in use. The crate reports the *shape* of a release,
+//! not its *consistency*: it does not verify that every application in
 //! `.rel` has a matching `lib/<App>-<Vsn>/` directory, or that any two
-//! `.beam` files agree on module attributes. Consistency analysis belongs one
-//! level up in a higher-layer HCR safety analyser or a hypothetical `erly-release-validator`.
-//!
-//! Sans-io core per ADR 0002: `flate2` and `tar` are pure-data crates; the
-//! tarball walker and the `RELEASES` registry core take `&[u8]` in and give
-//! typed values out, owning no I/O. ADR 0002 bans *async runtimes*
-//! (tokio / async-std / mio) at this tier, not synchronous `std::fs`; the
-//! `RELEASES` registry therefore carries a thin synchronous `std::fs` edge
-//! ([`read_releases`] / [`write_releases`] / [`write_releases_atomic`] /
-//! [`ensure_releases`]) over the sans-io core, the same split `erly-cookie`
-//! and `erly-ets-snapshot` already use. No `unsafe`, no panics on user input.
-//!
-//! Layer 3 per ADR 0001/0009 (depends on `erly-symbols`, `erly-etf`,
-//! `erly-beam-format`, and `erly-appup`, all at layer 1--3).
-//!
-//! See `docs/crates/erly-release.md` for the full scope, trust model,
-//! performance budget, test strategy, and open questions.
+//! `.beam` files agree on module attributes. That analysis belongs to a
+//! higher-layer validator.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

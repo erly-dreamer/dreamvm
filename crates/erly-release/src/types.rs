@@ -24,14 +24,13 @@ use crate::error::ReleaseError;
 ///
 /// All `Option<&'a [u8]>` fields and `BTreeMap<_, &'a [u8]>` fields borrow
 /// from the decompressed bytes passed to [`crate::from_tarball_bytes`].
-/// See the module-level note in `lib.rs` about the two-step construction
-/// pattern and lifetime obligations.
+/// Those bytes must remain alive for as long as the `Release` (or any
+/// slice derived from it) is held; no payload bytes are cloned.
 ///
 /// The `Release` value is concerned with *shape*, not *consistency*. It does
 /// not verify that every application in `.rel` has a matching `lib/` directory,
 /// or that any two `.beam` files agree on module attributes. Consistency
-/// analysis belongs one level up in a higher-layer HCR safety analyser or a
-/// hypothetical `erly-release-validator`.
+/// analysis belongs to a higher-layer validator.
 #[derive(Debug)]
 pub struct Release<'a> {
     /// The release name from the `.rel` file.
@@ -190,7 +189,7 @@ impl ApplicationDir<'_> {
 /// Warnings produced by [`crate::from_rel_term`] that mirror OTP's
 /// `systools_make:mandatory_applications/4` return value.
 ///
-/// Foundation crates return data, not logs.  Callers decide how to surface
+/// Warnings are returned as data, not logged.  Callers decide how to surface
 /// these to users.  A relup-context consumer (one building a hot-code upgrade
 /// with `systools:make_relup/3,4`) should treat [`RelWarning::MissingSasl`]
 /// as a fatal error: `systools_relup` promotes the `missing_sasl` warning to

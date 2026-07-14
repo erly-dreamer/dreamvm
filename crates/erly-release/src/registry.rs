@@ -56,7 +56,7 @@ pub enum ReleaseStatus {
     /// (`write_releases/3` rewrites it to `unpacked` first, so a node restart
     /// is not confused by a permanent release running while state claims a
     /// non-running release is current). This variant therefore appears in the
-    /// in-memory model and round-trips through the writer, but a faithfully
+    /// in-memory model and round-trips through the writer, but an
     /// OTP-written `RELEASES` file never contains it. We do not silently
     /// rewrite it on write -- that policy belongs to `release_handler`, not to
     /// a host-side I/O primitive.
@@ -66,8 +66,8 @@ pub enum ReleaseStatus {
     /// The release is a superseded permanent release.
     Old,
     /// An internal transient status used by `release_handler` during an
-    /// emulator-restart upgrade. Parsed for fidelity; `transform_release/3`
-    /// rewrites it to `unpacked` at startup.
+    /// emulator-restart upgrade. Parsed for completeness;
+    /// `transform_release/3` rewrites it to `unpacked` at startup.
     TmpCurrent,
 }
 

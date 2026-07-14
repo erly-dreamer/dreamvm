@@ -2,13 +2,13 @@
 //!
 //! This is the filesystem half of the `RELEASES` registry support. The
 //! sans-io core ([`crate::registry`]) turns bytes into typed
-//! [`ReleaseEntry`](crate::ReleaseEntry) values and back; this module reads and
-//! writes the file at a path.
+//! [`ReleaseEntry`](crate::ReleaseEntry) values and back; this module reads
+//! and writes the file at a path.
 //!
-//! The edge is deliberately thin -- it does `std::fs::read` / `write` /
-//! `rename` / `remove_file` and defers all parsing and encoding to the core,
-//! mirroring how `erly-disk-log` keeps decode logic sans-io and lets the
-//! consumer own the byte source.
+//! The edge is deliberately thin: it does `std::fs::read` / `write` /
+//! `rename` / `remove_file` and defers all parsing and encoding to the
+//! core, so the consumer owns the byte source and the decode logic stays
+//! runtime-neutral.
 //!
 //! ## Atomic write
 //!
@@ -27,12 +27,12 @@
 //!   5. Remove "RELEASES.backup".
 //! ```
 //!
-//! OTP runs steps 1-5 across every master node via RPC; on this host the
-//! cross-node fan-out is `release_handler`'s job (it rides the DREAM substrate
-//! / `erly-rpc`). The reusable host-side primitive is the *local* atomic
-//! sequence for one node, which is what [`write_releases_atomic`] implements:
-//! the rename in step 4 is the atomic commit on POSIX, and the backup in step 1
-//! is the rollback source if any step before the rename fails.
+//! OTP runs steps 1-5 across every master node; the cross-node fan-out is
+//! `release_handler`'s responsibility. The reusable host-side primitive is
+//! the *local* atomic sequence for one node, which is what
+//! [`write_releases_atomic`] implements: the rename in step 4 is the atomic
+//! commit on POSIX, and the backup in step 1 is the rollback source if any
+//! step before the rename fails.
 
 use std::path::Path;
 
