@@ -40,10 +40,12 @@
 //! - `lib/kernel/src/erts_debug.erl:50` -- "Reroutes calls to the given MFA to
 //!   error_handler:breakpoint/3".
 //!
-//! ## Skipped (not failed) when `mise` OTP 29.0.1 is not installed
+//! ## Skipped (not failed) when OTP is unavailable
 //!
 //! Mirrors `dbg_tracer_probe.rs`: without the pinned OTP install we print a
 //! skip notice and exit clean.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,28 +62,16 @@ use erly_symbols::Atom;
 // OTP install helpers (shared pattern with dbg_tracer_probe / dialyzer probe)
 // ---------------------------------------------------------------------------
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
+    support::otp_executable(otp_root, "erlc")
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -171,8 +161,7 @@ fn new_scheduler_with_otp(ebins: &[PathBuf]) -> Scheduler {
 /// query.
 #[test]
 fn int_module_loads_and_starts() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping int_module_loads_and_starts: mise OTP 29.0.1 not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
@@ -218,8 +207,7 @@ fn int_module_loads_and_starts() {
 /// wildcard always matches a large number of functions.
 #[test]
 fn erts_debug_breakpoint_returns_positive_count() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping erts_debug_breakpoint_returns_positive_count: mise OTP not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
@@ -295,11 +283,7 @@ run() ->
 /// Any mismatch makes the harness crash, which surfaces as a non-`Ok` boot.
 #[test]
 fn int_i_interprets_module_and_call_evaluates_via_dbg_ieval() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skipping int_i_interprets_module_and_call_evaluates_via_dbg_ieval: \
-             mise OTP 29.0.1 not installed"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);

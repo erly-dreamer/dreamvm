@@ -6,8 +6,8 @@
 //! handler-chain check. The model is the same `boot -> observe next blocker ->
 //! implement -> repeat` loop (`docs/process/plan.md`). This integration test
 //! is the Phase 4 instrument: it drives the OTP-path `BootExecutor` against
-//! the real `mise`-pinned OTP 29.0.1 kernel *and* Elixir 1.20.0-rc.6 (built for
-//! OTP 28) so each iteration names its own next target.
+//! the selected OTP kernel and Elixir installation so each iteration names
+//! its own next target.
 //!
 //! Goal: `application:ensure_all_started(elixir)` returns `{ok, _}` and the
 //! controller marks `elixir` as `running`. The same probe will subsequently
@@ -24,10 +24,12 @@
 //! the regular gate; a regression that breaks the elixir / `:logger` boot
 //! lights up on `cargo test -p dreamvm`.
 //!
-//! ## Skipped when the pinned toolchain is not installed
+//! ## Skipped when the toolchain is unavailable
 //!
-//! `mise install provisions OTP 29.0.1 + Elixir 1.20.0-rc.6-otp-29; when either is
-//! absent the test prints a notice and returns cleanly.
+//! Discovery uses the configured roots or executables on `PATH`. When either
+//! toolchain is unavailable, the test prints a notice and returns cleanly.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 
@@ -38,30 +40,16 @@ use dreamvm_sched::{
 };
 use erly_symbols::Atom;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.is_dir().then_some(root)
+fn elixir_root() -> Option<PathBuf> {
+    support::elixir_root(file!())
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 /// Collect the per-app ebin dirs under Elixir's `lib/`. Elixir layouts
@@ -69,17 +57,7 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
 /// logger, mix}; the `.app` files live alongside the `.beam`s. We add them
 /// all so `application:load(elixir)` finds the `.app`.
 fn collect_elixir_ebin_dirs(elixir_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = elixir_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::elixir_ebin_dirs(elixir_root)
 }
 
 fn atom(s: &str) -> Atom {
@@ -105,14 +83,11 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// `erlang:load_nif/2`; DREAM returns `{error, notsup}` causing kernel boot
 /// failure. Re-enable once prim_tty NIF handling is addressed (backlog.md).
 #[test]
-
 fn phase4_application_ensure_all_started_elixir() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping phase4 probe: mise OTP 29.0.1 not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
-    let Some(elixir_root) = mise_elixir_root() else {
-        eprintln!("skipping phase4 probe: mise Elixir 1.20.0-rc.6-otp-29 not installed");
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 

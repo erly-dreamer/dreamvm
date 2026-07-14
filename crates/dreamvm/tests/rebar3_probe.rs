@@ -25,9 +25,8 @@
 //!
 //! ## Toolchain prerequisite
 //!
-//! `mise install` provisions the pinned OTP and Elixir releases. The probe uses
-//! the one rebar3 escript inside mise's selected Elixir installation; it never
-//! falls back to an unrelated executable on `PATH`.
+//! The probe uses the one rebar3 escript inside the selected Elixir
+//! installation; it never falls back to an unrelated executable on `PATH`.
 //!
 //! ## Does NOT boot the full kernel
 //!
@@ -41,6 +40,8 @@
 //!
 //! This keeps the probe focused on the escript/archive path, not the kernel
 //! boot path (covered by `file_io_server_probe`).
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,31 +57,19 @@ use dreamvm_term::{ReprView, Term};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
+    support::otp_executable(otp_root, "erlc")
 }
 
-fn pinned_rebar3() -> Result<Option<PathBuf>, String> {
-    let output = match Command::new("mise").args(["where", "elixir"]).output() {
-        Ok(output) => output,
-        Err(_) => return Ok(None),
-    };
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let stdout = String::from_utf8(output.stdout)
-        .map_err(|error| format!("`mise where elixir` returned non-UTF-8 output: {error}"))?;
-    let root = PathBuf::from(stdout.trim());
-    let archive_dir = root.join(".mix/elixir");
+fn selected_rebar3(elixir_root: &Path) -> Result<PathBuf, String> {
+    let archive_dir = elixir_root.join(".mix/elixir");
     let entries = std::fs::read_dir(&archive_dir).map_err(|error| {
         format!(
-            "could not inspect pinned Elixir rebar3 directory {}: {error}",
+            "could not inspect selected Elixir rebar3 directory {}: {error}",
             archive_dir.display()
         )
     })?;
@@ -88,7 +77,7 @@ fn pinned_rebar3() -> Result<Option<PathBuf>, String> {
     for entry in entries {
         let entry = entry.map_err(|error| {
             format!(
-                "could not inspect pinned Elixir rebar3 directory {}: {error}",
+                "could not inspect selected Elixir rebar3 directory {}: {error}",
                 archive_dir.display()
             )
         })?;
@@ -104,21 +93,11 @@ fn pinned_rebar3() -> Result<Option<PathBuf>, String> {
             archive_dir.display()
         ));
     }
-    Ok(candidates.pop())
+    Ok(candidates.pop().expect("candidate count checked above"))
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -266,7 +245,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 
 /// rebar3 live probe: exercises escript archive startup path on DREAM.
 ///
-/// Uses the sole rebar3 escript inside the mise-selected pinned Elixir
+/// Uses the sole rebar3 escript inside the selected Elixir
 /// installation. The probe runs in a minimal Scheduler (no kernel boot) using
 /// only BIFs that are Rust-intercepted:
 ///
@@ -284,26 +263,19 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 ///   cargo test -p dreamvm --test rebar3_probe -- --nocapture
 #[test]
 fn rebar3_escript_startup_probe() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "SKIP: mise OTP 29.0.1 not installed. Run `mise install` to provision the pinned toolchain."
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 
     let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found at {}", erlc.display());
-        return;
-    }
 
-    let rebar3_path = match pinned_rebar3() {
-        Ok(Some(path)) => path,
-        Ok(None) => {
-            eprintln!("SKIP: pinned rebar3 is unavailable. Run `mise install`.");
-            return;
-        }
-        Err(error) => panic!("invalid pinned rebar3 installation: {error}"),
+    let Some(elixir_root) = support::elixir_root(file!()) else {
+        return;
+    };
+
+    let rebar3_path = match selected_rebar3(&elixir_root) {
+        Ok(path) => path,
+        Err(error) => panic!("invalid selected rebar3 installation: {error}"),
     };
 
     eprintln!("rebar3_probe: rebar3 = {}", rebar3_path.display());

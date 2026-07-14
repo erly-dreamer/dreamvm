@@ -19,8 +19,10 @@
 //! `pread/3`, `pwrite/3`, `truncate/1`), `file_io_server.erl` (the io_request
 //! dispatch), `prim_file.erl` (the NIF wrappers the io-server calls).
 //!
-//! Like `file_io_server_probe.rs`, this needs OTP 29.0.1 (provisioned by
-//! `mise install`); without it the test prints a skip line and exits clean.
+//! Like `file_io_server_probe.rs`, this discovers OTP through
+//! `DREAM_OTP_ROOT` or `erl` on `PATH`.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,28 +44,16 @@ use erly_symbols::Atom;
 // Harness (mirrors file_io_server_probe.rs)
 // ---------------------------------------------------------------------------
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
+    support::otp_executable(otp_root, "erlc")
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn atom(s: &str) -> Atom {
@@ -278,15 +268,10 @@ fn file_streaming_surface_matches_otp() {
 }
 
 fn file_streaming_surface_matches_otp_inner() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found at {}", erlc.display());
-        return;
-    }
     let ebins = collect_otp_ebin_dirs(&otp_root);
     assert!(!ebins.is_empty(), "OTP ebin dirs must be present");
 

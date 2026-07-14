@@ -14,6 +14,8 @@
 
 #![allow(clippy::too_many_lines)]
 
+mod support;
+
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,16 +34,12 @@ use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.is_dir().then_some(root)
+fn elixir_root() -> Option<PathBuf> {
+    support::elixir_root(file!())
 }
 
 fn phoenix_build_root() -> Option<PathBuf> {
@@ -248,12 +246,10 @@ async fn http_get(port: u16, leaf_der: Vec<u8>) -> Result<Vec<u8>, String> {
 
 #[test]
 fn phase6_3_get_root_returns_liveview_html() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping phase6.3 probe: mise OTP 29.0.1 not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
-    let Some(elixir_root) = mise_elixir_root() else {
-        eprintln!("skipping phase6.3 probe: mise Elixir 1.19.4-otp-28 not installed");
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
     let Some(phoenix_root) = phoenix_build_root() else {

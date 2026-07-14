@@ -44,6 +44,7 @@
 //! `[io_lib:format("~2.16.0b",[B]) || <<B>> <= Bin]`.
 
 mod codec_diff_harness;
+mod support;
 use codec_diff_harness::{Probe, run_probe_hex};
 
 const DRIVER_SRC: &str = r#"-module(megaco_codec_probe).

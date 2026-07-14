@@ -40,10 +40,11 @@
 //! that registers `file_server_2` + serves the `{open, ...}` device is now in
 //! place (the same boot `file_io_server_probe` exercises), so the probe runs.
 //!
-//! ## Skips when the pinned toolchain is not installed
+//! ## Skips when OTP is unavailable
 //!
-//! `mise install` provisions OTP 29.0.1. CI provisions mise; locally a
-//! developer without `mise` sees a "skip" line and the test exits clean.
+//! OTP discovery uses `DREAM_OTP_ROOT` or `erl` on `PATH`.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,28 +77,16 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
+    support::otp_executable(otp_root, "erlc")
 }
 
 fn otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -188,20 +177,11 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 /// `lib/kernel/src/file.erl:2314::path_consult/2` -> `file_server_2`.
 #[test]
 fn net_adm_host_file_returns_host_list() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found at {}", erlc.display());
-        return;
-    }
     let ebins = otp_ebin_dirs(&otp_root);
-    if ebins.is_empty() {
-        eprintln!("SKIP: mise OTP 29.0.1 lib dir not found");
-        return;
-    }
 
     // Scratch dir: holds the compiled probe module + the fake .hosts.erlang.
     let dir = unique_tmpdir("net-adm-host-file");

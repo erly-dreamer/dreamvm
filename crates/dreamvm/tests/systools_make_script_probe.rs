@@ -35,7 +35,7 @@
 //! ## Differential oracle (ADR 0008)
 //!
 //! The oracle is generated AT TEST TIME, in the SAME tempdir, against the SAME
-//! mise OTP root, by running the identical `systools_make_script_driver:run/2`
+//! selected OTP root, by running the identical `systools_make_script_driver:run/2`
 //! on the pinned C BEAM via `erl`. Generating it in-process (rather than
 //! committing bytes) is the right call here BECAUSE `local` bakes absolute
 //! ebin paths into the script -- those paths are machine-specific, so a
@@ -47,10 +47,11 @@
 //! DREAM's `.boot` bytes equalling the C BEAM `.boot` bytes is the pass. Any
 //! divergence panics with a readable byte-level diff.
 //!
-//! ## Skips cleanly when OTP 29.0.1 is not installed
+//! ## Skips cleanly when OTP is unavailable
 //!
-//! `mise install` provisions the pinned toolchain; CI has it. A local agent
-//! without it gets a skip notice instead of a failure.
+//! OTP discovery uses `DREAM_OTP_ROOT` or `erl` on `PATH`.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -73,24 +74,12 @@ use erly_symbols::Atom;
 // Helpers (same shape as r3_install_release_probe.rs / beam_lib_chunks_probe.rs)
 // ---------------------------------------------------------------------------
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn atom(s: &str) -> Atom {
@@ -196,7 +185,7 @@ fn charlist_from_str(s: &str) -> Term {
 /// `.rel` we write lists the EXACT versions installed (a vsn mismatch makes
 /// `make_script` error). Returns e.g. "11.0.1" for kernel.
 fn app_vsn(otp_root: &Path, app: &str) -> String {
-    let out = Command::new(otp_root.join("bin/erl"))
+    let out = Command::new(support::otp_executable(otp_root, "erl"))
         .args([
             "-noshell",
             "-eval",
@@ -219,7 +208,7 @@ fn app_vsn(otp_root: &Path, app: &str) -> String {
 }
 
 fn erts_vsn(otp_root: &Path) -> String {
-    let out = Command::new(otp_root.join("bin/erl"))
+    let out = Command::new(support::otp_executable(otp_root, "erl"))
         .args([
             "-noshell",
             "-eval",
@@ -245,7 +234,7 @@ fn otp_boot_oracle(
     extra_path_dirs: &[PathBuf],
 ) -> Vec<u8> {
     // Compile the driver .erl into work/ with erlc.
-    let status = Command::new(otp_root.join("bin/erlc"))
+    let status = Command::new(support::otp_executable(otp_root, "erlc"))
         .arg("-o")
         .arg(work)
         .arg(driver_src)
@@ -261,7 +250,7 @@ fn otp_boot_oracle(
         .map(|p| format!("\"{}\"", p.display()))
         .collect::<Vec<_>>()
         .join(",");
-    let status = Command::new(otp_root.join("bin/erl"))
+    let status = Command::new(support::otp_executable(otp_root, "erl"))
         .arg("-noshell")
         .arg("-pa")
         .arg(work)
@@ -452,11 +441,7 @@ fn run_make_script_differential(
 /// for a minimal kernel+stdlib release.
 #[test]
 fn systools_make_script_boot_bytes_match_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skipping systools_make_script_probe: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let otp_ebins = collect_otp_ebin_dirs(&otp_root);
@@ -493,11 +478,7 @@ fn systools_make_script_boot_bytes_match_c_beam() {
 /// formatting than the kernel+stdlib base case.
 #[test]
 fn systools_make_script_boot_bytes_match_c_beam_with_start_phases_app() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skipping systools_make_script_probe (start_phases): mise OTP 29.0.1 \
-             not installed."
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let otp_ebins = collect_otp_ebin_dirs(&otp_root);

@@ -19,6 +19,8 @@
 //! `just acceptance-fixtures` builds the Phoenix app's `_build/` tree.
 //! When the tree is absent the test prints a notice and returns cleanly.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 
 use dreamvm_atom_table::AtomTable;
@@ -28,16 +30,12 @@ use dreamvm_sched::{
 };
 use erly_symbols::Atom;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.is_dir().then_some(root)
+fn elixir_root() -> Option<PathBuf> {
+    support::elixir_root(file!())
 }
 
 fn phoenix_build_root() -> Option<PathBuf> {
@@ -89,12 +87,10 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// so the real AC owns `ac_tab`. Skips cleanly when acceptance fixtures absent.
 #[test]
 fn phase5_application_ensure_all_started_phoenix() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping phase5 probe: mise OTP 29.0.1 not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
-    let Some(elixir_root) = mise_elixir_root() else {
-        eprintln!("skipping phase5 probe: mise Elixir 1.19.4-otp-28 not installed");
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
     let Some(phoenix_root) = phoenix_build_root() else {

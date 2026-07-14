@@ -46,6 +46,8 @@
 //! - `file.erl:read/2` (`lib/kernel/src/file.erl:1625`):
 //!   `#file_descriptor{module=Module}` -> `Module:read(Handle, Sz)` -> `prim_file:read/2`.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -60,28 +62,16 @@ use dreamvm_term::{ReprView, Term};
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
+    support::otp_executable(otp_root, "erlc")
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -333,18 +323,11 @@ step3_term_to_binary_compressed() ->
 /// Any partial result identifies the first blocking BIF by step label.
 #[test]
 fn rebar3_cliff4_post_compile() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "SKIP: mise OTP 29.0.1 not installed. Run `mise install` to provision the pinned toolchain."
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 
     let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found at {}", erlc.display());
-        return;
-    }
 
     let ebins = collect_otp_ebin_dirs(&otp_root);
     assert!(!ebins.is_empty(), "OTP ebin dirs must be present");

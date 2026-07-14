@@ -51,6 +51,8 @@
 //! When the tree is absent the test prints a notice and returns cleanly,
 //! matching the Phase 5 probe.
 
+mod support;
+
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -63,16 +65,12 @@ use dreamvm_sched::{
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.is_dir().then_some(root)
+fn elixir_root() -> Option<PathBuf> {
+    support::elixir_root(file!())
 }
 
 fn phoenix_build_root() -> Option<PathBuf> {
@@ -264,12 +262,10 @@ fn build_endpoint_override(http_port: u16) -> BootInstruction {
 #[test]
 
 fn phase6_endpoint_binds_on_per_node_port() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping phase6 probe: mise OTP 29.0.1 not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
-    let Some(elixir_root) = mise_elixir_root() else {
-        eprintln!("skipping phase6 probe: mise Elixir 1.19.4-otp-28 not installed");
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
     let Some(phoenix_root) = phoenix_build_root() else {

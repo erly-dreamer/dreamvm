@@ -28,12 +28,14 @@
 //!
 //! No mocks: a real OTP `httpd`, real `mod_cgi`, a real `/bin/sh` CGI script on
 //! disk, a real loopback socket, a real `open_port({spawn, ...})` exec. The C
-//! BEAM oracle is generated live from the IDENTICAL fixture via the mise-pinned
+//! BEAM oracle is generated live from the IDENTICAL fixture via the selected
 //! `erl`. The normalized response bytes (Date/Server folded to a token;
 //! everything else byte-exact -- status lines, Content-Type, the echoed CGI
 //! env, the stdin body) must match C BEAM exactly.
 //!
-//! Skips cleanly when OTP 29.0.1 is not installed (`mise install` provisions it).
+//! OTP discovery uses `DREAM_OTP_ROOT` or `erl` on `PATH`.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,24 +50,12 @@ use dreamvm_sched::{
 };
 use erly_symbols::Atom;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn atom(s: &str) -> Atom {
@@ -98,12 +88,12 @@ fn fresh_tempdir(tag: &str) -> PathBuf {
 }
 
 /// Generate the C BEAM oracle: run the IDENTICAL `httpd_cgi_probe:run/1`
-/// fixture on the mise-pinned OTP.
+/// fixture on the selected OTP.
 fn otp_oracle(otp_root: &Path, fixtures_dir: &Path) -> String {
     let root = fresh_tempdir("otp_root");
     let out_file = fresh_tempdir("otp_out").join("responses.txt");
 
-    let status = Command::new(otp_root.join("bin/erl"))
+    let status = Command::new(support::otp_executable(otp_root, "erl"))
         .arg("-noshell")
         // The shared fixture directory also contains reduced OTP-module
         // fixtures. Keep it behind the reference VM's own code path so those
@@ -231,11 +221,7 @@ fn string_term(s: &str) -> erly_etf::Term {
 
 #[test]
 fn httpd_mod_cgi_matches_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skipping httpd_cgi_diff: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 

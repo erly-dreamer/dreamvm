@@ -63,6 +63,8 @@
 //! arm in `keyfind/3`, `keysearch/3`, `keymember/3` is now `_ => {}` (skip).
 //! Badarg still fires for improper lists (via `term_to_vec` returning `None`).
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -82,31 +84,17 @@ use erly_symbols::Atom;
 // OTP install helpers
 // ---------------------------------------------------------------------------
 
-/// The `mise`-pinned OTP install root (29.0.1). Returns `None` when absent.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+/// The selected OTP installation root. Returns `None` when absent.
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
+fn erlc_path(otp_root: &Path) -> PathBuf {
+    support::otp_executable(otp_root, "erlc")
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn atom(s: &str) -> Atom {
@@ -175,18 +163,11 @@ fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Term {
 /// was fixed, the full compilation pipeline ran without hitting them.
 #[test]
 fn compile_forms_produces_loadable_beam_binary() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skipping compile_forms probe: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skipping compile_forms probe: erlc not found at mise OTP 29.0.1 path");
-        return;
-    };
+    let erlc = erlc_path(&otp_root);
 
     let ebins = collect_otp_ebin_dirs(&otp_root);
     assert!(
@@ -380,18 +361,11 @@ fn compile_forms_produces_loadable_beam_binary() {
 /// failure if any.
 #[test]
 fn compile_file_produces_beam_file() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skipping compile_file probe: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skipping compile_file probe: erlc not found at mise OTP 29.0.1 path");
-        return;
-    };
+    let erlc = erlc_path(&otp_root);
 
     let ebins = collect_otp_ebin_dirs(&otp_root);
     assert!(

@@ -12,8 +12,9 @@
 //! reverted to the task's entry module and the dispatcher then indexed
 //! the resume IP against the wrong instructions array. Surfaces at
 //! exactly 3 cross-module CallExts in a row because by then `fcalls`
-//! drops below 0 mid-callee. Skipped cleanly if mise OTP 28.3 is not
-//! installed.
+//! drops below 0 mid-callee. The probe skips cleanly when OTP is unavailable.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 
@@ -31,34 +32,18 @@ impl AtomLowerer for SchedAtomLowerer<'_> {
     }
 }
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 /// Compile a tiny `iter39_caller.erl` with `erlc` so we have a real `.beam`
 /// fixture whose `run/1` body calls `filename:join([Path])`.
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home)
-        .join(".local/share/mise/installs/erlang/29.0.1/bin/erlc")
-        .to_path_buf();
-    erlc.is_file().then_some(erlc)
+fn erlc_path(otp_root: &Path) -> PathBuf {
+    support::otp_executable(otp_root, "erlc")
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -109,14 +94,10 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Option<Ter
 
 #[test]
 fn filename_join_isolated_does_not_crash() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
-        return;
-    };
+    let erlc = erlc_path(&otp_root);
 
     let dir = unique_tmpdir("iter39");
     std::fs::create_dir_all(&dir).unwrap();
@@ -175,16 +156,16 @@ fn filename_join_isolated_does_not_crash() {
     let paths: Vec<&str> = if same_path {
         // All three slots are the SAME path -- proves the crash is
         // iteration-count dependent, not path-content dependent.
-        vec!["/home/devuser/.local/share/mise/installs/erlang/29.0.1/lib/asn1-5.5/ebin"]
+        vec!["/opt/otp/lib/asn1-5.5/ebin"]
             .into_iter()
             .cycle()
             .take(count)
             .collect()
     } else {
         vec![
-            "/home/devuser/.local/share/mise/installs/erlang/29.0.1/lib/asn1-5.5/ebin",
-            "/home/devuser/.local/share/mise/installs/erlang/29.0.1/lib/common_test-1.31/ebin",
-            "/home/devuser/.local/share/mise/installs/erlang/29.0.1/lib/compiler-10.0.1/ebin",
+            "/opt/otp/lib/asn1-5.5/ebin",
+            "/opt/otp/lib/common_test-1.31/ebin",
+            "/opt/otp/lib/compiler-10.0.1/ebin",
         ]
         .into_iter()
         .take(count)

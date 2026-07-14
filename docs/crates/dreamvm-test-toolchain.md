@@ -1,15 +1,20 @@
 # dreamvm-test-toolchain
 
-`dreamvm-test-toolchain` gives workspace tests one way to find and inspect an
-installed OTP toolchain. It exists separately from `dreamvm-test` so low-level
-crates such as `dreamvm` can use discovery without creating a dependency cycle
-through the public test facade.
+`dreamvm-test-toolchain` gives workspace tests one way to find and inspect
+installed OTP and Elixir toolchains. It exists separately from `dreamvm-test`
+so low-level crates such as `dreamvm` can use discovery without creating a
+dependency cycle through the public test facade.
 
 `OtpInstallation::discover` checks `DREAM_OTP_ROOT`, then asks the `erl` on
 `PATH` for `code:root_dir()`. From the resulting root, tests can resolve an
 executable, list application `ebin` directories, or find one named
 application. Failures retain the configured root or failed PATH query and tell
 the contributor how to provide the pinned toolchain.
+
+`ElixirInstallation::discover` follows the same shape: it checks
+`DREAM_ELIXIR_ROOT`, then asks the `elixir` on `PATH` for its application
+directory. Tests can list the installation's application `ebin` directories
+without assuming a mise layout or contributor home directory.
 
 The crate does not select an OTP version. `mise.toml` remains the reference
 version, fixture and oracle provenance record that version, and release

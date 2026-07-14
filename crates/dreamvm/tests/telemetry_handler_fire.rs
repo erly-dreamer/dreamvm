@@ -30,10 +30,12 @@
 //! - Acceptance fixtures must be built (`just acceptance-fixtures`). The test
 //!   loads `telemetry.beam` and siblings from the Phoenix app's `_build/prod`
 //!   tree. When absent the test prints a skip notice and returns cleanly.
-//! - OTP 28.3 must be installed via `mise`. `gen_server.beam`, `lists.beam`,
-//!   and friends are loaded from `~/.local/share/mise/installs/erlang/28.3`.
+//! - `gen_server.beam`, `lists.beam`, and friends are loaded from the selected
+//!   OTP installation.
 //!
-//! The probe skips cleanly when OTP 28.3 or the acceptance fixtures are absent.
+//! The probe skips cleanly when OTP or the acceptance fixtures are absent.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,10 +47,8 @@ use dreamvm_ir::{AtomLowerer, DreamModule};
 use dreamvm_sched::{BootExecutor, Scheduler};
 use erly_symbols::Atom;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn phoenix_telemetry_ebin() -> Option<PathBuf> {
@@ -62,17 +62,7 @@ fn phoenix_telemetry_ebin() -> Option<PathBuf> {
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn atom(s: &str) -> Atom {
@@ -103,14 +93,10 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 /// fire execute, and assert the handler fires via a mailbox receive.
 ///
 /// Now on the regular gate: `dreamvm-sched/fixtures/` BEAM files are wired up
-/// (Chain A, v0.6). Skips cleanly when OTP 28.3 or acceptance fixtures absent.
+/// (Chain A, v0.6). Skips cleanly when OTP or acceptance fixtures are absent.
 #[test]
 fn telemetry_handler_fires_via_native_dispatch() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skipping telemetry_handler_fire: mise OTP 28.3 not installed. \
-             Run `mise install` to provision the pinned toolchain."
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 

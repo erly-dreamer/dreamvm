@@ -21,11 +21,14 @@
 //!
 //! ## Preconditions
 //!
-//! - OTP 29.0.1 + Elixir 1.20.0-rc.6-otp-29 must be installed via `mise`.
+//! - OTP and Elixir must be discoverable through their configured roots or
+//!   executables on `PATH`.
 //! - The acceptance Phoenix app must be built (`just acceptance-fixtures`).
 //! - The test skips cleanly when either precondition is absent.
 
 #![allow(clippy::too_many_lines)]
+
+mod support;
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -45,16 +48,12 @@ use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.is_dir().then_some(root)
+fn elixir_root() -> Option<PathBuf> {
+    support::elixir_root(file!())
 }
 
 fn phoenix_build_root() -> Option<PathBuf> {
@@ -338,12 +337,10 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
 /// works end-to-end across two sequential requests in the same session.
 #[test]
 fn session_cookie_round_trip_returns_200() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping session-cookie probe: mise OTP 29.0.1 not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
-    let Some(elixir_root) = mise_elixir_root() else {
-        eprintln!("skipping session-cookie probe: mise Elixir 1.20.0-rc.6-otp-29 not installed");
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
     let Some(phoenix_root) = phoenix_build_root() else {

@@ -62,8 +62,8 @@
 // cost. Compare against the Class-4 <100ms daemon-no-app bar in
 // `docs/stewardship/performance-bar.md`.
 //
-// REQUIRES the `mise`-pinned OTP (29.0.1) installed -- the kernel boot loads
-// real OTP `.beam` files off the install's ebin dirs. Without it the bench
+// REQUIRES a selected OTP installation -- the kernel boot loads real OTP
+// `.beam` files from the installation's ebin dirs. Without it the bench
 // prints a skip notice and runs only the (OTP-free) `scheduler_init` phase, so
 // the rig still compiles and runs in a bare CI.
 //
@@ -74,6 +74,9 @@
 // not the node's boot.
 
 #![allow(missing_docs)]
+
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
@@ -89,31 +92,18 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
-// OTP install discovery (outside the timed region) -- mirrors the phase3
-// OTP-AC boot probe's `mise`-pinned root + ebin collection.
+// OTP install discovery outside the timed region.
 // ---------------------------------------------------------------------------
 
-/// The `mise`-pinned OTP install root. Returns `None` when not installed --
-/// the kernel-boot phase is then skipped (the rig still runs `scheduler_init`).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+/// The selected OTP install root. Returns `None` when unavailable; the
+/// kernel-boot benchmark is then omitted while `scheduler_init` still runs.
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 /// Collect every `lib/*/ebin` dir under the OTP root, sorted for determinism.
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn atom(s: &str) -> Atom {
@@ -200,7 +190,7 @@ fn bench_cold_start(c: &mut Criterion) {
     // Boot is expensive; keep this a few-boots-per-run rig, not a hot microbench.
     group.sample_size(10);
 
-    let otp_root = mise_otp_root();
+    let otp_root = otp_root();
     let ebins = otp_root
         .as_deref()
         .map(collect_otp_ebin_dirs)
@@ -218,10 +208,10 @@ fn bench_cold_start(c: &mut Criterion) {
 
     // Phase 2: full boot-to-ready. Each iteration builds a brand-new scheduler
     // (genuine cold start) in the untimed setup, then boots it in the timed
-    // body. Skipped with a notice when the pinned OTP is not installed.
+    // body. Omitted when no OTP installation is available.
     if ebins.is_empty() {
         eprintln!(
-            "cold_start: skipping kernel_boot_to_ready -- mise OTP 29.0.1 not installed \
+            "cold_start: skipping kernel_boot_to_ready -- OTP is unavailable \
              (the scheduler_init floor still ran)"
         );
     } else {

@@ -16,9 +16,11 @@
 //! (`stdlib.rs::time_int_arg`), per the same ADR-0013 pattern already used by
 //! `counters.rs::int_arg`.
 //!
-//! These probes compile real OTP-targeted `.beam` bytes via the mise-pinned
+//! These probes compile real OTP-targeted `.beam` bytes via the selected
 //! `erlc` and run them on a booted scheduler (ADR 0008). They skip cleanly when
 //! the pinned OTP toolchain is absent.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,24 +39,12 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -102,8 +92,8 @@ fn drive_entry(sched: &mut Scheduler, entry: &erly_symbols::Pid, max_slots: usiz
 /// Boot a bare scheduler (OTP code path, no AC), load `src` as `name`, run
 /// `name:run/0`, and return its terminal value as a printable string.
 fn run_probe(name: &str, src: &str) -> String {
-    let otp_root = mise_otp_root().expect("mise OTP 29.0.1");
-    let erlc = otp_root.join("bin/erlc");
+    let otp_root = otp_root().expect("selected OTP installation");
+    let erlc = support::otp_executable(&otp_root, "erlc");
     let ebins = collect_otp_ebin_dirs(&otp_root);
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
@@ -154,9 +144,9 @@ fn run_probe(name: &str, src: &str) -> String {
 /// returns the `badarg` atom; post-fix it returns `pass`.
 #[test]
 fn n3_convert_time_unit_accepts_large_native_time() {
-    if mise_otp_root().is_none() {
+    if otp_root().is_none() {
         eprintln!(
-            "SKIP n3_convert_time_unit_accepts_large_native_time: mise OTP 29.0.1 not installed"
+            "SKIP n3_convert_time_unit_accepts_large_native_time: OTP installation unavailable"
         );
         return;
     }
@@ -192,8 +182,8 @@ fn n3_convert_time_unit_accepts_large_native_time() {
 /// `all_pass`.
 #[test]
 fn n3_ssl_pem_cache_init_primitive_walk() {
-    if mise_otp_root().is_none() {
-        eprintln!("SKIP n3_ssl_pem_cache_init_primitive_walk: mise OTP 29.0.1 not installed");
+    if otp_root().is_none() {
+        eprintln!("SKIP n3_ssl_pem_cache_init_primitive_walk: OTP installation unavailable");
         return;
     }
 

@@ -62,6 +62,8 @@
 //!
 //! Skips clean when the pinned OTP toolchain / eldap app is absent.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -406,28 +408,16 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
+    support::otp_executable(otp_root, "erlc")
 }
 
 fn otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn eldap_ebin(otp_root: &Path) -> Option<PathBuf> {
@@ -557,20 +547,11 @@ fn hex(bytes: &[u8]) -> String {
 /// byte-identically to OTP 29.0.1 through the real `ELDAPv3` codec on DREAM.
 #[test]
 fn eldap_write_ops_and_filters_ber_encode_byte_identical_to_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found at {}", erlc.display());
-        return;
-    }
     let ebins = otp_ebin_dirs(&otp_root);
-    if ebins.is_empty() {
-        eprintln!("SKIP: mise OTP 29.0.1 lib dir not found");
-        return;
-    }
     let Some(eldap_ebin) = eldap_ebin(&otp_root) else {
         eprintln!("SKIP: eldap app ebin (with ELDAPv3.beam) not found");
         return;

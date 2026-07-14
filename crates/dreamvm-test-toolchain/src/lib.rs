@@ -1,4 +1,5 @@
-//! Locate the OTP installation used by DREAM's toolchain-backed tests.
+//! Locate the OTP and Elixir installations used by DREAM's toolchain-backed
+//! tests.
 //!
 //! [`OtpInstallation::discover`] follows the same rule as the public
 //! `dreamvm-test` facade: use `DREAM_OTP_ROOT` when it names a directory,
@@ -17,6 +18,78 @@ use std::process::Command;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OtpInstallation {
     root: PathBuf,
+}
+
+/// A discovered or explicitly selected Elixir installation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ElixirInstallation {
+    root: PathBuf,
+}
+
+impl ElixirInstallation {
+    /// Find an Elixir installation from `DREAM_ELIXIR_ROOT` or `elixir` on
+    /// `PATH`.
+    ///
+    /// The PATH probe asks Elixir for its own application directory, then
+    /// derives the installation root from that answer. An invalid environment
+    /// root does not hide a usable `elixir` executable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElixirToolchainError::Discovery`] when neither source
+    /// identifies an on-disk Elixir root.
+    pub fn discover() -> Result<Self, ElixirToolchainError> {
+        let environment_root = std::env::var_os("DREAM_ELIXIR_ROOT").map(PathBuf::from);
+        if let Some(root) = environment_root.as_deref()
+            && root.is_dir()
+        {
+            return Ok(Self {
+                root: root.to_path_buf(),
+            });
+        }
+
+        let elixir_result = query_elixir_root();
+        if let Ok(root) = elixir_result {
+            return Ok(Self { root });
+        }
+
+        Err(ElixirToolchainError::Discovery {
+            environment_root,
+            elixir_error: elixir_result.expect_err("the success case returned above"),
+        })
+    }
+
+    /// Select a known Elixir root without reading environment variables or
+    /// `PATH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElixirToolchainError::InvalidRoot`] when `root` is not a
+    /// directory.
+    pub fn from_root(root: impl Into<PathBuf>) -> Result<Self, ElixirToolchainError> {
+        let root = root.into();
+        if !root.is_dir() {
+            return Err(ElixirToolchainError::InvalidRoot(root));
+        }
+        Ok(Self { root })
+    }
+
+    /// Return the selected Elixir root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Return all installed Elixir application `ebin` directories in stable
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the installation's `lib` directory cannot be
+    /// read, or [`ElixirToolchainError::EmptyCodePath`] when it contains no
+    /// application code directories.
+    pub fn ebin_dirs(&self) -> Result<Vec<PathBuf>, ElixirToolchainError> {
+        collect_ebin_dirs(&self.root).map_err(ElixirToolchainError::from)
+    }
 }
 
 impl OtpInstallation {
@@ -96,19 +169,7 @@ impl OtpInstallation {
     /// read, or [`OtpToolchainError::EmptyCodePath`] when it contains no
     /// application code directories.
     pub fn ebin_dirs(&self) -> Result<Vec<PathBuf>, OtpToolchainError> {
-        let lib = self.root.join("lib");
-        let entries = std::fs::read_dir(&lib)
-            .map_err(|source| OtpToolchainError::ReadDir { path: lib, source })?;
-        let mut ebins: Vec<_> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path().join("ebin"))
-            .filter(|path| path.is_dir())
-            .collect();
-        ebins.sort();
-        if ebins.is_empty() {
-            return Err(OtpToolchainError::EmptyCodePath(self.root.clone()));
-        }
-        Ok(ebins)
+        collect_ebin_dirs(&self.root).map_err(OtpToolchainError::from)
     }
 
     /// Find one installed OTP application's `ebin` directory.
@@ -202,6 +263,71 @@ pub enum OtpToolchainError {
     },
 }
 
+/// Failure while selecting or inspecting an Elixir installation.
+#[derive(Debug, thiserror::Error)]
+pub enum ElixirToolchainError {
+    /// Neither configured discovery source identified a usable root.
+    #[error(
+        "no usable Elixir installation found ({environment_detail}; querying `elixir` on PATH \
+         failed: {elixir_error}); set DREAM_ELIXIR_ROOT=<path> or put the `mise.toml`-pinned \
+         `elixir` on PATH",
+        environment_detail = environment_root.as_ref().map_or_else(
+            || "DREAM_ELIXIR_ROOT is unset".to_owned(),
+            |root| format!("DREAM_ELIXIR_ROOT={} is not a directory", root.display()),
+        )
+    )]
+    Discovery {
+        /// The configured root, when the environment variable was set.
+        environment_root: Option<PathBuf>,
+        /// Why the fallback Elixir query failed.
+        elixir_error: String,
+    },
+
+    /// An explicit root is not a directory.
+    #[error("Elixir root {} is not a directory", .0.display())]
+    InvalidRoot(PathBuf),
+
+    /// The installation's library directory could not be inspected.
+    #[error("cannot read Elixir application directory {}: {source}", path.display())]
+    ReadDir {
+        /// Directory that could not be read.
+        path: PathBuf,
+        /// Filesystem failure.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// No Elixir applications exposed an `ebin` directory.
+    #[error("Elixir root {} has no lib/*/ebin directories", .0.display())]
+    EmptyCodePath(PathBuf),
+}
+
+enum CodePathError {
+    ReadDir {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Empty(PathBuf),
+}
+
+impl From<CodePathError> for ElixirToolchainError {
+    fn from(error: CodePathError) -> Self {
+        match error {
+            CodePathError::ReadDir { path, source } => Self::ReadDir { path, source },
+            CodePathError::Empty(root) => Self::EmptyCodePath(root),
+        }
+    }
+}
+
+impl From<CodePathError> for OtpToolchainError {
+    fn from(error: CodePathError) -> Self {
+        match error {
+            CodePathError::ReadDir { path, source } => Self::ReadDir { path, source },
+            CodePathError::Empty(root) => Self::EmptyCodePath(root),
+        }
+    }
+}
+
 fn query_erl_root() -> Result<PathBuf, String> {
     let output = Command::new("erl")
         .args([
@@ -226,6 +352,52 @@ fn query_erl_root() -> Result<PathBuf, String> {
         ));
     }
     Ok(root)
+}
+
+fn query_elixir_root() -> Result<PathBuf, String> {
+    let output = Command::new("elixir")
+        .args(["-e", "IO.write(:code.lib_dir(:elixir))"])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("exit status {}: {}", output.status, stderr.trim()));
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    let app_dir = PathBuf::from(stdout.trim());
+    let root = app_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            format!(
+                "reported application directory {} has no root",
+                app_dir.display()
+            )
+        })?
+        .to_path_buf();
+    if !root.is_dir() {
+        return Err(format!(
+            "reported root {} is not a directory",
+            root.display()
+        ));
+    }
+    Ok(root)
+}
+
+fn collect_ebin_dirs(root: &Path) -> Result<Vec<PathBuf>, CodePathError> {
+    let lib = root.join("lib");
+    let entries =
+        std::fs::read_dir(&lib).map_err(|source| CodePathError::ReadDir { path: lib, source })?;
+    let mut ebins: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("ebin"))
+        .filter(|path| path.is_dir())
+        .collect();
+    ebins.sort();
+    if ebins.is_empty() {
+        return Err(CodePathError::Empty(root.to_path_buf()));
+    }
+    Ok(ebins)
 }
 
 #[cfg(test)]
@@ -271,5 +443,35 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("mise.toml"), "{error}");
+    }
+
+    #[test]
+    fn resolves_elixir_code_paths_from_an_explicit_root() {
+        let temp = tempfile::tempdir().expect("temporary Elixir root");
+        std::fs::create_dir_all(temp.path().join("lib/elixir/ebin"))
+            .expect("Elixir code directory");
+        std::fs::create_dir_all(temp.path().join("lib/eex/ebin")).expect("EEx code directory");
+
+        let install = ElixirInstallation::from_root(temp.path()).expect("valid root");
+        assert_eq!(
+            install.ebin_dirs().unwrap(),
+            vec![
+                temp.path().join("lib/eex/ebin"),
+                temp.path().join("lib/elixir/ebin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn incomplete_elixir_root_is_reported() {
+        let temp = tempfile::tempdir().expect("temporary Elixir root");
+        std::fs::create_dir(temp.path().join("lib")).expect("empty Elixir lib directory");
+        let install = ElixirInstallation::from_root(temp.path()).expect("valid root");
+        let error = install.ebin_dirs().unwrap_err().to_string();
+        assert!(error.contains("Elixir root"), "{error}");
+        assert!(
+            error.contains(&temp.path().display().to_string()),
+            "{error}"
+        );
     }
 }

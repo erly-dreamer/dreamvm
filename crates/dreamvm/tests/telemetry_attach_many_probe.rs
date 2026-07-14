@@ -19,11 +19,10 @@
 //! - Acceptance fixtures must be built (`just acceptance-fixtures`). The test
 //!   loads `telemetry.beam` and siblings from the Phoenix app's `_build/prod`
 //!   tree. When absent the test prints a skip notice and returns cleanly.
-//! - OTP 28.3 must be installed via `mise`. `gen_server.beam`, `lists.beam`,
-//!   and friends are loaded from `~/.local/share/mise/installs/erlang/28.3`.
-//!   (Same version as `telemetry_handler_fires_via_native_dispatch`; OTP 28.3
-//!   is the proven version for DREAM's gen_server + persistent_term substrate
-//!   that backs `telemetry_handler_table`.)
+//! - `gen_server.beam`, `lists.beam`, and friends are loaded from the selected
+//!   OTP installation.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,14 +34,8 @@ use dreamvm_ir::{AtomLowerer, DreamModule};
 use dreamvm_sched::{BootExecutor, Scheduler};
 use erly_symbols::Atom;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    // Use the same OTP version as telemetry_handler_fire.rs: OTP 28.3 is the
-    // proven version for the gen_server + persistent_term substrate that backs
-    // telemetry_handler_table. OTP 29 changes in gen_server's handle_call path
-    // interact with DREAM's scheduler in ways that need separate validation.
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/28.3");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn phoenix_telemetry_ebin() -> Option<PathBuf> {
@@ -55,17 +48,7 @@ fn phoenix_telemetry_ebin() -> Option<PathBuf> {
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn atom(s: &str) -> Atom {
@@ -97,14 +80,10 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 /// now pumps receive-after timers on `Drained` (mirrors `Scheduler::run()`)
 /// so the probe completes cleanly instead of wedging.
 ///
-/// Skips cleanly when OTP 28.3 or the acceptance Phoenix build are absent.
+/// Skips cleanly when OTP or the acceptance Phoenix build are absent.
 #[test]
 fn telemetry_attach_many_and_detach_round_trip() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skipping telemetry_attach_many probe: mise OTP 28.3 not installed. \
-             Run `mise install` to provision the pinned toolchain."
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 

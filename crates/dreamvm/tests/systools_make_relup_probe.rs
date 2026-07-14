@@ -50,7 +50,9 @@
 //! oracle to the live OTP install. DREAM's `term_to_binary(Relup)` equalling C
 //! BEAM's is the pass.
 //!
-//! ## Skips cleanly when OTP 29.0.1 is not installed.
+//! ## Skips cleanly when OTP is unavailable.
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -73,24 +75,12 @@ use erly_symbols::Atom;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+fn otp_root() -> Option<PathBuf> {
+    support::otp_root(file!())
 }
 
 fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+    support::otp_ebin_dirs(otp_root)
 }
 
 fn atom(s: &str) -> Atom {
@@ -200,7 +190,7 @@ fn charlist_list(items: &[String]) -> Term {
 }
 
 fn app_vsn(otp_root: &Path, app: &str) -> String {
-    let out = Command::new(otp_root.join("bin/erl"))
+    let out = Command::new(support::otp_executable(otp_root, "erl"))
         .args([
             "-noshell",
             "-eval",
@@ -223,7 +213,7 @@ fn app_vsn(otp_root: &Path, app: &str) -> String {
 }
 
 fn erts_vsn(otp_root: &Path) -> String {
-    let out = Command::new(otp_root.join("bin/erl"))
+    let out = Command::new(support::otp_executable(otp_root, "erl"))
         .args([
             "-noshell",
             "-eval",
@@ -329,7 +319,7 @@ fn otp_relup_oracle(
     path_dirs: &[String],
     driver_src: &Path,
 ) -> Vec<u8> {
-    let status = Command::new(otp_root.join("bin/erlc"))
+    let status = Command::new(support::otp_executable(otp_root, "erlc"))
         .arg("-o")
         .arg(work)
         .arg(driver_src)
@@ -353,7 +343,7 @@ fn otp_relup_oracle(
         path_list,
         work.join("oracle_relup.bin").display(),
     );
-    let status = Command::new(otp_root.join("bin/erl"))
+    let status = Command::new(support::otp_executable(otp_root, "erl"))
         .arg("-noshell")
         .arg("-pa")
         .arg(work)
@@ -380,11 +370,7 @@ fn show(bytes: &[u8]) -> String {
 /// `systools:make_relup/4` on DREAM produces a relup term byte-identical to C BEAM.
 #[test]
 fn systools_make_relup_term_bytes_match_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skipping systools_make_relup_probe: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 
