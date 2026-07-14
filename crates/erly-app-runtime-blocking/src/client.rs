@@ -51,14 +51,14 @@ impl AppRuntimeClient<DistConnection> {
 impl<A: Adapter> AppRuntimeClient<A> {
     /// Build an `AppRuntimeClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`AppRuntimeClient::connect`] when the
-    /// consumer already holds an authenticated `(adapter, rpc,
-    /// peer_info)` triple -- chain several client constructors on a
-    /// single connection without re-running EPMD lookup + dist
-    /// handshake. Also the entry point tests use to drive the
-    /// lifecycle through a recording `erly_otp_harness::mock::MockAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`AppRuntimeClient::connect`] when the consumer
+    /// already holds an authenticated `(adapter, rpc, peer_info)`
+    /// triple: chain several client constructors on a single
+    /// connection without re-running EPMD lookup + dist handshake.
+    /// Also the entry point tests use to drive the lifecycle through a
+    /// recording `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
@@ -118,7 +118,7 @@ impl<A: Adapter> AppRuntimeClient<A> {
     /// Query `application:which_applications/1` with an explicit AC-internal timeout.
     ///
     /// The `timeout` is passed to the `application_controller` gen_server call as
-    /// its *internal* deadline, **not** to the underlying RPC wire layer.  The
+    /// its *internal* deadline, **not** to the underlying RPC wire layer. The
     /// arity-0 form (`which_applications`) uses the AC's hardcoded 5 000 ms default;
     /// use this form to extend the deadline (`AppTimeout::Millis(n)`) or remove it
     /// entirely (`AppTimeout::Infinity`).

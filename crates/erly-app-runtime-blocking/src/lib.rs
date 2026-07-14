@@ -1,17 +1,8 @@
-//! Blocking client for the OTP application BIF family.
+//! Blocking client for OTP application queries.
 //!
-//! Pairs with the sans-io codec in `erly-app-runtime` per ADR 0017:
-//! the codec owns the wire shapes and decoders; this crate owns the
-//! connection-driving client. A tool builder calls
-//! [`AppRuntimeClient::connect`] and gets typed values back without
-//! hand-assembling RPC envelopes or per-key term decoding.
-//!
-//! See `docs/crates/erly-app-runtime-blocking.md` for full scope,
-//! behavioural guarantees, performance budget, test strategy, and
-//! design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connects to a BEAM node over the Erlang distribution protocol and
+//! calls `application` BIFs with typed results. Owns the dist
+//! connection; each method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!
@@ -28,21 +19,74 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
 //! let mut client = AppRuntimeClient::connect(
-//!     &local, &peer, "cookie", &ConnectOptions::default()
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).unwrap();
 //!
 //! let apps = client.which_applications().unwrap();
 //! for app in &apps {
-//!     println!("{}: {}", app.name.as_str(), app.version);
+//!     eprintln!("{}: {}", app.name.as_str(), app.version);
 //! }
 //!
-//! let kernel = Atom::from_utf8(b"kernel").unwrap();
-//! let vsn = client.get_key(kernel, ApplicationKey::Vsn).unwrap();
-//! println!("kernel vsn: {vsn:?}");
+//! let vsn = client.get_key(Atom::known("kernel"), ApplicationKey::Vsn).unwrap();
+//! eprintln!("kernel vsn: {vsn:?}");
 //!
 //! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! This crate is the blocking sibling in the application family. The
+//! sans-io codec ([`erly_app_runtime`]) owns the wire shapes and reply
+//! parsers; this crate owns the connection lifecycle and the
+//! request/reply round-trip. You call [`AppRuntimeClient::connect`],
+//! invoke methods, and get typed values back without hand-assembling
+//! RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, application, which_applications, [])` from
+//! an Erlang shell, except the reply is typed (`Vec<ApplicationEntry>`
+//! rather than a raw proplist of `{Name, Desc, Vsn}` tuples whose
+//! strings arrive as charlists).
+//!
+//! If you need async rather than blocking, use
+//! `erly-app-runtime-tokio`. If you need full protocol control (custom
+//! transport, pooling, etc.), use the [`erly_app_runtime`] codec
+//! directly.
+//!
+//! ## Main entry points
+//!
+//! - [`AppRuntimeClient`] - the client handle. Construct via
+//!   [`AppRuntimeClient::connect`] (standalone) or
+//!   [`AppRuntimeClient::with_adapter`] (pre-existing transport).
+//! - **Running applications**: `which_applications`,
+//!   `which_applications_with_timeout`.
+//! - **Loaded applications**: `loaded_applications`.
+//! - **Environment and spec keys**: `get_all_env`, `get_all_key`,
+//!   `get_key`.
+//! - **Process / module lookup**: `get_application`.
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`erly_app_runtime::ApplicationEntry`],
+//! [`ApplicationKey`], [`ApplicationKeyValue`], etc.) are re-exported
+//! so you do not need a separate `erly-app-runtime` dependency for the
+//! common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-app-runtime` - the sans-io codec. Use directly if you drive
+//!   your own transport.
+//! - `erly-app-runtime-tokio` - async tokio sibling with the same API
+//!   shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`AppRuntimeClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! multiple callers need access.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
