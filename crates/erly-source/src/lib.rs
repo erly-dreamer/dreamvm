@@ -1,23 +1,68 @@
-//! Tree-sitter-backed source parsing for Erlang, Elixir, and Gleam.
+//! Parse Erlang, Elixir, and Gleam source into a lossless concrete syntax
+//! tree (CST), with byte-offset spans and line/column helpers.
 //!
-//! # Overview
+//! Pass source bytes in, get back a [`ParsedSource`] holding a rowan green
+//! tree (the lossless CST rust-analyzer uses), the live tree-sitter tree for
+//! incremental re-parses, and any recovery errors tree-sitter reported.
 //!
-//! This crate accepts source bytes (UTF-8) for any of the three BEAM-target
-//! languages and returns a [`ParsedSource`]: a rowan lossless concrete syntax
-//! tree paired with span helpers and a live tree-sitter tree for incremental
-//! re-parses.
+//! ## Quick start
 //!
-//! # Entry points
+//! ```
+//! use erly_source::Language;
 //!
-//! ```text
-//! let parsed = erly_source::parse(Language::Erlang, source_text);
+//! let src = "-module(foo).\n-export([bar/0]).\nbar() -> ok.\n";
+//! let parsed = erly_source::parse(Language::Erlang, src);
 //! assert!(parsed.errors.is_empty());
+//! assert_eq!(parsed.language, Language::Erlang);
 //! ```
 //!
-//! # Sans-io
+//! ## Background
 //!
-//! The crate does no file I/O, no logging, no async. It accepts `&str` and
-//! returns a value. File reading and project discovery belong to consumers.
+//! Tree-sitter is an incremental, error-tolerant parser: broken input still
+//! produces a tree, with `ERROR` and `MISSING` nodes marking the recovery
+//! sites. This crate surfaces those as [`ParseError`] values rather than
+//! failing the call. Rowan is the lossless green-tree representation
+//! rust-analyzer uses: every source byte (including whitespace and comments)
+//! has a place in the tree, so the original text round-trips exactly.
+//!
+//! If you are coming from the BEAM side: this crate gives you a typed,
+//! walkable view of source text from Rust. The BEAM `Dbgi` debug chunk does
+//! not preserve comments or whitespace; the source CST does.
+//!
+//! ## Main entry points
+//!
+//! - [`parse()`] / [`parse_with_options()`] - parse a source string into a
+//!   [`ParsedSource`]. Both are total: broken input yields a recovery tree
+//!   with [`ParseError`] entries, never a panic or `Err`.
+//! - [`ParsedSource`] - the parse result: the source text, the rowan green
+//!   tree, the live tree-sitter tree, the per-node kind strings, and the
+//!   recovered errors.
+//! - [`Language`] - selects the grammar, with [`Language::from_path`] and
+//!   [`Language::from_extension`] for detection.
+//! - [`SyntaxNode`] / [`SyntaxToken`] / [`SyntaxElement`] - typed rowan
+//!   cursors for walking the CST.
+//! - [`LineMap`] - O(log n) byte-offset to line/column conversion.
+//!
+//! ## Related crates
+//!
+//! - `erly-erl-ast` - lossy Erlang AST built on top of this CST.
+//! - `erly-beam-format` - reads compiled BEAM bytes, the analysis substrate
+//!   when source is unavailable.
+//! - `erly-project` - file I/O and project discovery; pairs this crate with a
+//!   file walker.
+//! - `erly-exdoc`, `erly-elixir-quoted` - downstream consumers that use
+//!   [`Language`] and the span types.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no file I/O, no runtime, no threads, no logging. The crate
+//! accepts `&str` and returns a value; reading files and managing edited
+//! buffers belong to the consumer.
+//!
+//! The crate parses source only. It does not type-check, lint, name-resolve,
+//! or interpret code. [`SyntaxKind`] is an opaque hash of the tree-sitter
+//! kind string (collisions are possible and intentional); use the
+//! `kind_strings` field on [`ParsedSource`] for grammar-level classification.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::panic)]
