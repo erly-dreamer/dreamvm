@@ -16,12 +16,8 @@ pub enum InstrumentClientError {
     Connect(#[source] DistBlockingError),
 
     /// Mid-call control-plane error from the underlying [`Adapter`].
-    /// For the default [`DistConnection`] adapter this wraps a
-    /// [`DistBlockingError`]; tests may surface their mock's own error
-    /// type through the same variant.
     ///
     /// [`Adapter`]: crate::Adapter
-    /// [`DistConnection`]: erly_erldist_blocking::DistConnection
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
@@ -37,7 +33,7 @@ pub enum InstrumentClientError {
         term: Box<Term>,
     },
 
-    /// Remote BIF returned `{{error, not_enabled}}` -- no allocator
+    /// Remote BIF returned `{{error, not_enabled}}`; no allocator
     /// instances responded with histograms for the requested types.
     /// Operationally expected; the caller toggles `+M<S>atags` (or
     /// equivalent) and retries.
@@ -59,10 +55,12 @@ pub enum InstrumentClientError {
         source: InstrumentError,
     },
 
-    /// The remote `rpc:call/4` returned a `{badrpc, Reason}` envelope
-    /// indicating remote-side failure (system_limit, nodedown, BIF crash,
-    /// etc.) per ~/github/erlang/otp/lib/kernel/src/rpc.erl::rpcify_exception/1
-    /// lines 540-563.
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
+    /// this shape (`lib/kernel/src/rpc.erl::rpcify_exception/1`).
+    /// Surfaces remote-side failures like `system_limit`, nodedown, or
+    /// a BIF crash.
     #[error("remote call returned {{badrpc, _}}: {call}: {reason:?}")]
     BadRpc {
         /// The remote function whose call returned `{badrpc, Reason}`.
@@ -74,7 +72,7 @@ pub enum InstrumentClientError {
     },
 
     /// Spawn was not negotiated for this connection but an erpc call
-    /// was attempted (ADR 0012).
+    /// was attempted.
     #[error("rpc encode failed: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
@@ -92,7 +90,7 @@ pub enum InstrumentClientError {
         call: &'static str,
     },
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]

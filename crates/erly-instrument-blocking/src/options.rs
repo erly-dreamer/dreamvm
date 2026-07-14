@@ -35,7 +35,7 @@ pub struct AllocationsOptions {
     /// (18 for `allocations`).
     pub histogram_width: Option<u32>,
     /// Per-process / per-port / per-mfa attribution flags. Default is
-    /// "no flags" -- atom-keyed origins only.
+    /// "no flags" (atom-keyed origins only).
     pub flags: AllocationFlags,
 }
 

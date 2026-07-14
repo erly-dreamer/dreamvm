@@ -1,18 +1,9 @@
-//! Typed live wrapper over `instrument:allocations/0,1` and
-//! `instrument:carriers/0,1`.
+//! Blocking client for OTP allocator instrumentation snapshots.
 //!
-//! A tool builder calls [`InstrumentClient::allocations`] or
-//! [`InstrumentClient::carriers`] and gets back an [`Allocations`] or
-//! [`Carriers`] value -- the same typed shapes `erly-instrument`
-//! produces from a saved ETF file -- without hand-assembling RPC
-//! envelopes or feeding raw bytes through the static parser.
-//!
-//! See `docs/crates/erly-instrument-blocking.md` for full scope,
-//! behavioural guarantees, performance budget, test strategy, and
-//! design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connect to a BEAM node over the Erlang distribution protocol and
+//! call `instrument:allocations/1` and `instrument:carriers/1` with
+//! typed results. The client owns the dist connection; each method is
+//! a synchronous round-trip.
 //!
 //! ## Quick start
 //!
@@ -30,18 +21,79 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = InstrumentClient::connect(
-//!     &local, &peer, "cookie", &ConnectOptions::default()
+//!
+//! let mut client = InstrumentClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).unwrap();
 //!
-//! let allocs = live.allocations(&AllocationsOptions::default()).unwrap();
-//! println!("origins: {}", allocs.origins().len());
+//! let allocs = client.allocations(&AllocationsOptions::default()).unwrap();
+//! eprintln!("origins: {}", allocs.origins().len());
 //!
-//! let carriers = live.carriers(&CarriersOptions::default()).unwrap();
-//! println!("carriers: {}", carriers.carriers().len());
+//! let carriers = client.carriers(&CarriersOptions::default()).unwrap();
+//! eprintln!("carriers: {}", carriers.carriers().len());
 //!
-//! live.close();
+//! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! OTP's `instrument` module (in the `runtime_tools` application)
+//! snapshots what each allocator is doing: per-origin allocation
+//! histograms from `instrument:allocations/1`, and per-carrier memory
+//! layout from `instrument:carriers/1`. Both BIFs require the VM to be
+//! started with `+M<S>atags true` (or equivalent); if instrumentation
+//! is not enabled, every call returns `{error, not_enabled}`, which
+//! this crate surfaces as [`InstrumentClientError::NotEnabled`].
+//!
+//! This crate is the blocking sibling in the instrument family. The
+//! sans-io codec ([`erly_instrument`]) owns the wire shapes and reply
+//! parsers; this crate owns the connection lifecycle and the
+//! request/reply round-trip. The typed output ([`Allocations`],
+//! [`Carriers`]) is the same shape `erly-instrument` produces from a
+//! saved ETF blob, so the same consumer code handles a live snapshot
+//! and an offline capture.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, instrument, allocations, [Opts])` from an
+//! Erlang shell, except the reply is typed ([`Allocations`] rather than
+//! a raw proplist-of-proplists).
+//!
+//! If you need async rather than blocking, use `erly-instrument-tokio`.
+//! If you need full protocol control (custom transport, pooling, etc.),
+//! use the [`erly_instrument`] codec directly.
+//!
+//! ## Main entry points
+//!
+//! - [`InstrumentClient`] - the client handle. Construct via
+//!   [`InstrumentClient::connect`] (standalone TCP) or
+//!   [`InstrumentClient::with_adapter`] (pre-existing transport).
+//! - [`InstrumentClient::allocations`] / [`InstrumentClient::carriers`]
+//!   - the two snapshot methods.
+//! - [`AllocationsOptions`] / [`CarriersOptions`] - per-call option
+//!   structs (scheduler subset, allocator subset, histogram bounds).
+//! - [`AllocationFlags`] - per-process / per-port / per-mfa attribution
+//!   toggles for `allocations`.
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec output types ([`Allocations`], [`Carriers`],
+//! [`AllocationOrigin`], [`CarrierEntry`], [`TypeHistogram`], etc.) are
+//! re-exported so you do not need a separate `erly-instrument`
+//! dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-instrument` - the sans-io codec and parser. Use directly if
+//!   you drive your own transport or parse saved ETF captures.
+//! - `erly-instrument-tokio` - async tokio sibling with the same API
+//!   shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`InstrumentClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! multiple callers need access.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
