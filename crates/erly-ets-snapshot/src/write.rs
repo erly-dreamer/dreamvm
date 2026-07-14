@@ -1,51 +1,50 @@
-//! ETS snapshot writer: the byte-faithful inverse of [`crate::parse`].
+//! ETS snapshot writer: the inverse of [`crate::parse`].
 //!
 //! Given an [`EtsHeader`] and an iterator of object [`Term`]s, this
 //! serialises the OTP `ets:tab2file/2,3` `.ets` snapshot: the header tuple,
-//! the object items, and -- when `extended_info` is non-empty -- the
+//! the object items, and (when `extended_info` is non-empty) the
 //! `['$end_of_table', [{count, N}, {md5, Digest}]]` trailer, all framed
 //! through the [`erly_disk_log`] halt-log writer.
 //!
-//! # Item layout (matches OTP's write path)
+//! # Item layout
 //!
-//! `ets:tab2file` writes, in order (`ets.erl:2900-2962`, OTP 29):
+//! `ets:tab2file` writes, in order:
 //!
 //! 1. The header item: `list_to_tuple(ets:info(Tab) ++ [{major_version,..},
-//!    {minor_version,..}, {extended_info,..}])` -- a tuple of `{Key, Value}`
+//!    {minor_version,..}, {extended_info,..}])`, a tuple of `{Key, Value}`
 //!    pairs.
 //! 2. One item per stored object (the raw object tuples).
 //! 3. When `extended_info /= []`, the trailer
 //!    `['$end_of_table', [{count, N}] ++ [{md5, Digest}]]`, with `{count,N}`
-//!    present iff `object_count` was requested and `{md5, Digest}` present
-//!    iff `md5sum` was requested (`ets.erl:2944-2960`).
+//!    present when `object_count` was requested and `{md5, Digest}` present
+//!    when `md5sum` was requested.
 //!
-//! Each item's on-disk payload is `term_to_binary(Item)` -- ETF with the
-//! `131` version byte -- framed by `erly_disk_log` exactly as the read side
+//! Each item's on-disk payload is `term_to_binary(Item)` (ETF with the
+//! `131` version byte), framed by `erly_disk_log` exactly as the read side
 //! decodes it.
 //!
 //! # The md5 trailer
 //!
 //! `md5sum` covers `md5(term_to_binary(Header) ++ term_to_binary(Obj_1) ++
-//! ... ++ term_to_binary(Obj_N))` -- the header plus every object's ETF
-//! bytes, in file order; the trailer item itself is excluded
-//! (`ets.erl:2911-2960`, the `md5terms/2` fold). This is the same byte range
-//! [`crate::EtsSnapshot::verify_md5`] recomputes on read.
+//! ... ++ term_to_binary(Obj_N))`: the header plus every object's ETF
+//! bytes, in file order. The trailer item itself is excluded. This is the
+//! same byte range [`crate::EtsSnapshot::verify_md5`] recomputes on read.
 //!
 //! # Header key order
 //!
-//! `ets:file2tab/1` reads the header with `lists:keyfind/3`
-//! (`ets.erl:3140-3340`), so it is order-independent: any tuple carrying the
-//! mandatory keys (`name`, `type`, `protection`, `named_table`, `keypos`,
-//! `size`) reads back. This writer emits the canonical typed keys in OTP's
-//! documented order followed by [`EtsHeader::extras`] verbatim, so a
-//! snapshot parsed by [`crate::parse`] and re-written here preserves every
+//! `ets:file2tab/1` reads the header with `lists:keyfind/3`, so it is
+//! order-independent: any tuple carrying the mandatory keys (`name`,
+//! `type`, `protection`, `named_table`, `keypos`, `size`) reads back. This
+//! writer emits the canonical typed keys in the order `ets:info/1`
+//! documents, followed by [`EtsHeader::extras`] verbatim, so a snapshot
+//! parsed by [`crate::parse`] and re-written here preserves every
 //! runtime key (`id`, `owner`, `node`, ...) that the parser captured.
 //!
 //! # Sans-io
 //!
 //! [`encode_snapshot`] is pure: header + objects in, bytes out.
-//! [`write_snapshot`] is the thin `std::fs` whole-file wrapper, mirroring the
-//! [`crate::parse`] (sans-io) / [`crate::open`] (`std::fs`) split.
+//! [`write_snapshot`] is the thin `std::fs` whole-file wrapper, mirroring
+//! the [`crate::parse`] (sans-io) / [`crate::open`] (`std::fs`) split.
 
 use std::io;
 use std::path::Path;
@@ -60,8 +59,7 @@ use crate::types::{EtsExtendedInfo, EtsHeader, EtsKind, EtsProtection};
 ///
 /// Emits the canonical typed keys in OTP's `ets:info/1` documented order,
 /// then `extras` verbatim. `major_version` / `minor_version` /
-/// `extended_info` are always emitted (OTP appends them unconditionally in
-/// `ets.erl:2903-2906`).
+/// `extended_info` are always emitted (OTP appends them unconditionally).
 fn header_term(header: &EtsHeader) -> Term {
     let mut pairs: Vec<Term> = Vec::new();
 
@@ -121,9 +119,9 @@ fn extended_info_list(info: &[EtsExtendedInfo]) -> Term {
 
 /// Build the trailer term `['$end_of_table', [{count,N}] ++ [{md5,Digest}]]`.
 ///
-/// `{count, N}` is present iff `object_count` was requested; `{md5, Digest}`
-/// iff `md5sum` was requested. The key order (count before md5) matches
-/// OTP's `EndInfo` construction (`ets.erl:2944-2956`).
+/// `{count, N}` is present when `object_count` was requested; `{md5, Digest}`
+/// when `md5sum` was requested. The key order (count before md5) matches
+/// OTP's `EndInfo` construction.
 fn trailer_term(header: &EtsHeader, object_count: u64, md5: [u8; 16]) -> Term {
     let mut info: Vec<Term> = Vec::new();
     if header.extended_info.contains(&EtsExtendedInfo::ObjectCount) {
@@ -151,13 +149,13 @@ fn trailer_term(header: &EtsHeader, object_count: u64, md5: [u8; 16]) -> Term {
 /// Encode a complete ETS snapshot to halt-log bytes (sans-io).
 ///
 /// `objects` yields the stored object terms in file order. The returned
-/// bytes round-trip exactly through [`crate::parse`].
+/// bytes round-trip through [`crate::parse`].
 ///
-/// The trailer is emitted iff `header.extended_info` is non-empty, matching
-/// OTP (`ets.erl:2957-2962`: an empty `EndInfo` writes no trailer). When
-/// `object_count` is in `extended_info`, the count recorded is the actual
-/// number of objects written; when `md5sum` is in `extended_info`, the
-/// digest covers the header plus every object's ETF bytes.
+/// The trailer is emitted when `header.extended_info` is non-empty, matching
+/// OTP (an empty `EndInfo` writes no trailer). When `object_count` is in
+/// `extended_info`, the count recorded is the actual number of objects
+/// written; when `md5sum` is in `extended_info`, the digest covers the
+/// header plus every object's ETF bytes.
 pub fn encode_snapshot<I>(header: &EtsHeader, objects: I) -> Vec<u8>
 where
     I: IntoIterator<Item = Term>,
@@ -196,7 +194,7 @@ where
 ///
 /// Thin I/O wrapper over [`encode_snapshot`]; the framing is identical. Any
 /// pre-existing file at `path` is truncated and replaced, matching the
-/// `{repair, truncate}` log `ets:tab2file` opens (`ets.erl:2894`).
+/// `{repair, truncate}` mode `ets:tab2file` opens its log with.
 pub fn write_snapshot<P, I>(path: P, header: &EtsHeader, objects: I) -> io::Result<()>
 where
     P: AsRef<Path>,

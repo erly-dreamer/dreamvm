@@ -8,13 +8,10 @@
 //!      `extended_info` is non-empty) is the `$end_of_table` trailer.
 //!   3. Decode the header from the tuple-of-2-tuples shape
 //!      `{ {k1, v1}, {k2, v2}, ... }` into typed fields. This shape comes
-//!      from `list_to_tuple(ets:info(Tab))` -- proplist of pairs, not a
+//!      from `list_to_tuple(ets:info(Tab))`: a proplist of pairs, not a
 //!      flat alternating sequence.
 //!   4. Classify each remaining entry as an object or the trailer based on
 //!      its decoded shape.
-//!
-//! Reference: `~/github/erlang/otp/lib/stdlib/src/ets.erl` lines 2870-2970
-//! (write path) and 3140-3340 (read/verify path).
 
 use erly_disk_log::parse_segment;
 use erly_etf::{Term, term_to_u64};
@@ -126,7 +123,7 @@ fn map_entry_error(e: erly_disk_log::DiskLogError, item_index: usize) -> EtsSnap
 
 /// Returns `true` if `term` is a `$end_of_table` trailer list.
 ///
-/// The trailer shape is `['$end_of_table', InfoList]` -- a 2-element
+/// The trailer shape is `['$end_of_table', InfoList]`, a 2-element
 /// proper list whose head is the atom `$end_of_table`.
 fn is_end_of_table(term: &Term) -> bool {
     match term {
@@ -146,11 +143,9 @@ fn is_end_of_table(term: &Term) -> bool {
 
 /// Decode the `$end_of_table` trailer term into an [`EtsTrailer`].
 ///
-/// Expected shape: `['$end_of_table', [{count, N}, {md5, <<16-byte>>}]]`
-/// -- a 2-element proper list whose second element is a proper list of
+/// Expected shape: `['$end_of_table', [{count, N}, {md5, <<16-byte>>}]]`,
+/// a 2-element proper list whose second element is a proper list of
 /// `{count, N}` and/or `{md5, Binary}` tuples.
-///
-/// Reference: ets.erl lines 2958-2963.
 fn decode_trailer(term: Term) -> Result<EtsTrailer, EtsSnapshotError> {
     let elements = match term {
         Term::List { elements, .. } => elements,
@@ -274,8 +269,6 @@ fn proplist_terms(term: Term) -> Result<Vec<(Atom, Term)>, EtsSnapshotError> {
 /// produced by `ets:tab2file` via `list_to_tuple(ets:info(Table) ++ ExtraKVs)`.
 /// `ets:info/1` returns a proplist `[{k,v}, ...]`, so `list_to_tuple` of
 /// that proplist yields a tuple of 2-tuples, not a flat alternating sequence.
-///
-/// Reference: ets.erl lines 2903-2907 (write path), OTP 28.
 fn decode_header(term: Term) -> Result<EtsHeader, EtsSnapshotError> {
     let elements = match term {
         Term::Tuple(v) => v,

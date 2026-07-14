@@ -49,8 +49,8 @@ pub enum EtsSnapshotError {
         key: &'static str,
     },
 
-    /// File-format major version is greater than 1 -- newer than this reader
-    /// supports. Replicates `ets.erl`'s `unsupported_file_version` throw.
+    /// File-format major version is greater than 1 (newer than this reader
+    /// supports). Matches OTP's `unsupported_file_version` error.
     #[error("unsupported file version: major={major}, minor={minor}")]
     UnsupportedVersion {
         /// Observed major version.

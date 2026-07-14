@@ -31,7 +31,7 @@ pub struct EtsSnapshot {
     /// (payload_offset, payload_size) for the header item followed by each
     /// object item, in file order. Used by `verify_md5` to reconstruct the
     /// byte ranges that OTP feeds to md5/1 when computing the trailer digest.
-    /// The trailer item itself is excluded, per ets.erl lines 2958-2963.
+    /// The trailer item itself is excluded.
     pub(crate) item_ranges: Vec<(u64, u32)>,
 }
 
@@ -74,8 +74,7 @@ impl EtsSnapshot {
     /// header item and each object item.
     ///
     /// OTP computes `md5(HeaderEtfBytes ++ Object1EtfBytes ++ ... ++ ObjectNEtfBytes)`.
-    /// The trailer item itself is excluded from the digest (ets.erl lines
-    /// 2958-2963).
+    /// The trailer item itself is excluded from the digest.
     ///
     /// Returns:
     /// - `Some(true)` if the trailer carries an md5 and the recomputed digest
@@ -137,13 +136,13 @@ pub struct EtsHeader {
 /// ETS table type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EtsKind {
-    /// `set` -- each key appears at most once.
+    /// `set`: each key appears at most once.
     Set,
-    /// `bag` -- a key may appear multiple times with distinct values.
+    /// `bag`: a key may appear multiple times with distinct values.
     Bag,
-    /// `duplicate_bag` -- a key may appear multiple times with identical values.
+    /// `duplicate_bag`: a key may appear multiple times with identical values.
     DuplicateBag,
-    /// `ordered_set` -- ordered by key comparison; each key appears at most once.
+    /// `ordered_set`: ordered by key comparison; each key appears at most once.
     OrderedSet,
 }
 
@@ -161,7 +160,7 @@ pub enum EtsProtection {
 /// Extended-info flag recorded in the header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EtsExtendedInfo {
-    /// The trailer records `{count, N}` -- object count at dump end.
+    /// The trailer records `{count, N}`, the object count at dump end.
     ObjectCount,
     /// The trailer records `{md5, <<16-byte-digest>>}`.
     Md5Sum,
