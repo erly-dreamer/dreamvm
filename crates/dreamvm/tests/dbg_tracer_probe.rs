@@ -22,29 +22,12 @@
 //!    `rpc:call(node(), trace, function, [Session, {lists,sort,1}, [], [local]])` ->
 //!    `erts_internal:trace_pattern/4`.
 //!
-//! ## Both former blockers are CLOSED (observability O5)
-//!
-//! Step 4 (`dbg:tpl/4`) used to be `#[ignore]`d on two gaps, both now fixed:
-//!
-//! 1. **`process_info(Pid, [{dictionary, Key}])`** -- `dbg:get_trace_session/1`
-//!    calls `erlang:process_info(ensure(), [{dictionary, Node}])`, the 2-tuple
-//!    item form (OTP `ERTS_PI_FLAG_KEY_TUPLE2`, `erl_bif_info.c`). DREAM now
-//!    accepts the `{dictionary, Key}` tuple-key in both the single and list
-//!    forms of `process_info/2`, returning `{{dictionary, Key}, undefined}` for
-//!    a cross-process target (the OTP-correct "key absent" sentinel).
-//!
-//! 2. **The session tracer** -- `dbg:tracer/0` calls
-//!    `trace:session_create(dbg, TracerPid, [])`, binding a *dedicated* tracer
-//!    process to the session. `dbg:p(all,[call])` then calls
-//!    `trace:process(Session, all, true, [call])` with NO `{tracer,_}` in the
-//!    flag list, relying on the session tracer to route events. DREAM's
-//!    `erts_internal:trace_session_create/3` previously dropped its `Tracer`
-//!    argument, so events fell through to the API caller (the `dbg` server)
-//!    and `dbg` reported "** dbg got garbage" for every (well-formed) trace
-//!    tuple. The session tracer is now stored at create time and resolved in
-//!    `apply_trace_spec`, so events reach the dedicated tracer process. See
-//!    `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` for the differential
-//!    that pins the delivered sequence against OTP 29.0.1.
+//! The full path depends on two details that are easy to regress:
+//! `process_info(Pid, [{dictionary, Key}])` must accept tuple keys, and a trace
+//! session must retain its dedicated tracer even when later calls omit an
+//! explicit `{tracer, Pid}` option. The second test below exercises both.
+//! `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` separately compares the
+//! delivered event sequence with OTP 29.0.1.
 //!
 //! ## OTP citation
 //!
@@ -112,16 +95,13 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 }
 
 // ---------------------------------------------------------------------------
-// Probe: partial path (steps 1-3 green; step 4 blocked)
+// Session startup and global call tracing
 // ---------------------------------------------------------------------------
 
-/// `:dbg` tracer partial probe -- steps 1+2+3 only.
+/// Start `:dbg`, enable call tracing, and keep the server alive.
 ///
 /// Verifies that `dbg:tracer/0` and `dbg:p(all, [call])` execute without
 /// crashing, and that the `dbg` server is registered after `dbg:tracer/0`.
-/// Step 4 (`dbg:tpl/4`) is blocked by the `{dictionary, Key}` process_info
-/// gap documented in the module-level comment; see `dbg_tracer_tpl_blocked`
-/// for the ignored companion test.
 ///
 /// ## Call chain exercised
 ///
@@ -238,7 +218,7 @@ fn dbg_tracer_and_p_work() {
 }
 
 // ---------------------------------------------------------------------------
-// Probe: full path (the complete dbg:tpl/4 + traced-call flow -- O5)
+// Trace pattern and traced call
 // ---------------------------------------------------------------------------
 
 /// `:dbg` standard tracer full end-to-end probe.
@@ -250,16 +230,6 @@ fn dbg_tracer_and_p_work() {
 /// `dbg:get_trace_session/1` reading the session out of the `dbg` server's
 /// process dictionary via `process_info(Pid, [{dictionary, Node}])`, the
 /// `trace:function/4` pattern install, and the `trace:process/4` flag set.
-///
-/// ## Formerly blocked (now green -- observability O5)
-///
-/// This test was `#[ignore]`d on two gaps, both fixed in the O5 chunk (see the
-/// module-level comment): the `process_info(Pid, [{dictionary, Key}])` 2-tuple
-/// item form, and the session tracer being dropped by
-/// `erts_internal:trace_session_create/3` (which made `dbg` report
-/// "** dbg got garbage" for every trace message it received on the server pid
-/// instead of the dedicated tracer process). With both closed, the full flow
-/// runs without raising and `dbg` stays registered + alive.
 ///
 /// The exact trace-message *sequence* delivered to a dedicated tracer is pinned
 /// against OTP 29.0.1 by `dreamvm-sched/tests/dbg_trace_smoke_oracle.rs` (a
@@ -331,13 +301,9 @@ fn dbg_tracer_tpl_and_traced_call() {
                 },
             ],
         }),
-        // dbg:tpl(lists, sort, 1, []) -- set trace pattern for lists:sort/1.
-        //
-        // BLOCKED: dbg:tpl/4 -> do_tp_on_nodes/4 -> get_trace_session(node())
-        // -> process_info(ensure(), [{dictionary, node()}])
-        // DREAM's process_info list form raises badarg on the 2-tuple item
-        // {dictionary, node()} (only atom keys are accepted).
-        //
+        // dbg:tpl(lists, sort, 1, []) -- set a trace pattern for lists:sort/1.
+        // This reads the session from dbg's process dictionary through
+        // process_info(Pid, [{dictionary, Node}]).
         // OTP source: lib/runtime_tools/src/dbg.erl:558,650,657-660
         BootInstruction::Apply(ApplyEntry {
             module: atom("dbg"),

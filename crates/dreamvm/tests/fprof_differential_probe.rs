@@ -1,16 +1,13 @@
-//! fprof differential probe: run the real OTP `fprof` profiler on DREAM and
-//! diff the per-MFA call counts (parsed from `fprof:analyse`'s call-graph
-//! report) against the C BEAM oracle.
+//! Run OTP's `fprof` tracer-process pipeline on DREAM and compare its per-MFA
+//! call counts with the reference VM.
 //!
 //! ## What fprof exercises
 //!
-//! `fprof` (lib/tools/src/fprof.erl, OTP 29.0.1) is the call-graph time
-//! profiler. Unlike eprof/cprof (which use `call_time`/`call_count`
-//! breakpoints), fprof traces with full call MESSAGES and reconstructs the call
-//! tree from them. Its trace setup (`fprof.erl::trace_on/3`) is:
+//! Unlike `eprof` and `cprof`, `fprof` reconstructs a call tree from trace
+//! messages. Its setup (`fprof.erl::trace_on/3`) includes:
 //!
 //!   - `erlang:trace_pattern({'_','_','_'}, MS, [local])` with
-//!     `MS = [{'_', [], [{message, {{cp, {caller}}}}]}]` -- a LOCAL call-trace
+//!     `MS = [{'_', [], [{message, {{cp, {caller}}}}]}]` -- a local call-trace
 //!     match-spec whose action sets the message's 5th element to
 //!     `{cp, CallerMFA}` (the continuation pointer = the caller's MFA, via the
 //!     `{caller}` match-spec function).
@@ -20,70 +17,46 @@
 //!     {cp, CP}, TS}` and `{trace_ts, Pid, return_to, {M,F,A}, TS}` event
 //!     stream (`fprof.erl::tracer_loop` -> `handler/2`).
 //!
-//! The two trace-layer features this exercises in DREAM:
-//!   1. the `{caller}` match-spec action (already supported -- `caller_mfa` in
-//!      dreamvm-interp) feeding the `{{cp,{caller}}}` message -> the `{cp, CP}`
-//!      call-event annotation rides DREAM's existing match-spec-result (5th
-//!      element) path, NOT a VM-native cp field.
-//!   2. `return_to` event delivery (emitted by `emit_return_to_event`
-//!      from the interpreter's `op_return` path, gated on TRACE_RETURN_TO).
-//!   3. trace-message delivery to a DESIGNATED TRACER PROCESS that is not the
-//!      caller -- `route_trace_event` -> `deliver_external` routes every emitted
-//!      event to the tracer pid recorded on the tracee's PCB, so fprof's tracer
-//!      client (which is NOT the process under trace) receives the stream.
+//! This exercises the `{caller}` match-spec action, `return_to` events, and
+//! delivery to a designated tracer process rather than the process under
+//! trace.
 //!
-//! ## Which fprof trace sink: the tracer-PROCESS path (no file driver)
+//! ## Trace sink
 //!
-//! fprof has two trace sinks (`fprof.erl::handle_req(#trace_start{type=...})`):
+//! This probe uses `type = tracer`. `fprof:profile([start])` creates an in-VM
+//! tracer client, `fprof:trace` routes live events to it, and `fprof:analyse`
+//! writes the report through ordinary file I/O.
 //!
-//!   - `type = file` (what `fprof:apply/3` forces, `{file, "fprof.trace"}`):
-//!     opens a `dbg:trace_port(file, Filename)` linked-in `trace_file_drv` PORT
-//!     that writes the raw binary trace to disk, later read back by
-//!     `fprof:profile({file, F})`. DREAM has the in-VM `trace_ip_drv` (the IP
-//!     tracer) and `ram_file_drv`, but NOT `trace_file_drv`; that native
-//!     file-trace-driver subsystem is scoped OUT of the trace layer (see the
-//!     scoped-remainder note on the test below).
-//!
-//!   - `type = tracer` (`{tracer, Pid}`): fprof "skips the file step and traces
-//!     to a tracer process that does the profiling in runtime"
-//!     (`fprof.erl` module doc). `fprof:profile([start])` spawns that in-VM
-//!     tracer client (`spawn_link_trace_client` + an ETS table) and returns
-//!     `{ok, ProfilerPid}`; `fprof:trace([start, {tracer, ProfilerPid}, ...])`
-//!     then routes the live trace stream to it. On `fprof:trace([stop])` the
-//!     client receives `end_of_trace` and finalises the profile itself.
-//!     `fprof:analyse([{dest, File}])` writes the call-graph report to a PLAIN
-//!     file (`file:open` + `io:format`, NOT the trace port).
+//! The separate `type = file` sink used by `fprof:apply/3` opens OTP's
+//! `trace_file_drv` linked-in driver. DREAM does not implement that driver yet;
+//! the gap is tracked in `docs/process/backlog.md`.
 //!
 //! The fixture (`sources/fprof_driver.erl`) drives the tracer-process path, so
-//! this probe needs only what DREAM already supports: live trace delivery to a
-//! designated tracer process + the `{{cp,{caller}}}` match-spec + `return_to`
-//! events + plain `file:open`/`file:consult` for the analysis read-back. No
-//! `trace_file_drv` is required.
+//! this probe needs live tracer delivery, the `{{cp,{caller}}}` match-spec,
+//! `return_to` events, and ordinary `file:open`/`file:consult` for the report.
 //!
-//! ## One headless-harness accommodation: the progress group leader
+//! ## Headless test harness
 //!
 //! fprof's tracer client + analyser emit progress chatter ("Reading trace
 //! data...", "End of trace!", per-1000-events dots -- `fprof.erl::info/4` /
-//! `info_dots/3`) to the GROUP LEADER captured at `fprof:profile([start])` time.
+//! `info_dots/3`) to the group leader captured at `fprof:profile([start])` time.
 //! Under the bare test scheduler the inherited `user` io-server has no terminal
 //! sink, so those `io:format(user, _, _)` requests never get an `{io_reply,_}`
 //! and the tracer client would wedge in `TrapWaiting` on the io round-trip. The
-//! fixture therefore points its own group leader at a plain FILE io device
+//! fixture therefore points its own group leader at a plain file I/O device
 //! (`file:open` -> `file_io_server`, which answers the io_server protocol)
-//! before profiling and restores it after. This is faithful OTP behaviour --
-//! `fprof:profile([start])` documents the group leader as the chatter sink --
-//! just with a file leader instead of a shell, which is correct for a headless
-//! VM. It is NOT a workaround for any DREAM bug: `io:format` to a real file
-//! device is the same path `file_io_server_probe.rs` exercises green.
+//! before profiling and restores it afterward. `fprof` documents the group
+//! leader as the progress sink, so this preserves the profiler's behavior
+//! without requiring an interactive shell.
 //!
-//! ## Why this is a real differential, not a mock
+//! ## Differential oracle
 //!
 //! The driver is the committed `fprof_driver.beam` fixture, compiled from
 //! `crates/dreamvm-test-fixtures/sources/fprof_driver.erl` against the
 //! `mise.toml`-pinned OTP 29.0.1. It loads the *real* OTP `fprof.beam` and runs
 //! the full `fprof:profile([start])` -> `fprof:trace` -> `fprof:analyse`
-//! pipeline on the DREAM interpreter, then parses the deterministic per-MFA CALL
-//! COUNTS (the CNT column) out of the call-graph report. Counts are asserted by
+//! pipeline on the DREAM interpreter, then parses deterministic per-MFA call
+//! counts from the call-graph report. Counts are asserted by
 //! value; the ACC/OWN time columns are wall-volatile and dropped by the driver.
 //!
 //! ## Oracle (C BEAM, OTP 29.0.1)
@@ -264,16 +237,12 @@ fn tuple_to_vec(t: &Term) -> Option<Vec<Term>> {
 /// delivery, and live trace-message delivery to a designated tracer process --
 /// the trace-layer features fprof's tracer-process path depends on.
 ///
-/// SCOPED REMAINDER (not exercised here): fprof's `type = file` trace sink, used
+/// Missing companion path: fprof's `type = file` trace sink, used
 /// by `fprof:apply/3`, opens a `dbg:trace_port(file, _)` linked-in
 /// `trace_file_drv` PORT to stream the raw binary trace to disk. DREAM has the
 /// in-VM `trace_ip_drv` and `ram_file_drv` linked-in drivers but not
-/// `trace_file_drv`; that native file-trace-driver subsystem is out of the
-/// trace layer's scope (`docs/crates/dreamvm-trace.md`). This probe drives the
-/// `type = tracer` sink instead -- fprof's documented "skip the file step, trace
-/// to a tracer process" path -- which needs no `trace_file_drv` and is the
-/// faithful in-VM-only fprof pipeline. The file sink is a separate
-/// port-subsystem build if a future consumer needs it.
+/// `trace_file_drv`. This probe drives the documented tracer-process path,
+/// while the file driver remains a port-subsystem compatibility gap.
 ///
 /// The scheduler runs inside a multi-thread Tokio runtime so the analysis-file
 /// `file:open`/`file:consult` `trap_io` path has a live reactor (mirrors
