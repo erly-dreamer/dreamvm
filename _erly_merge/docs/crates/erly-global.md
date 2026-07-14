@@ -157,21 +157,29 @@ deletes. Dropped before ship.
 - **Mutating `global` operations.** `register_name/2,3`,
   `unregister_name/1`, `re_register_name/2,3`,
   `register_name_external/2,3`, `unregister_name_external/1`
-  are mutating operations that change cluster-wide name
-  ownership. This is a *runtime-only-query* crate; mutating
-  registrations belongs to a `erly-global-control` sibling
-  earned by a consumer profile that does not yet exist.
-- **Distributed locking primitives.** `set_lock/1,2,3`,
-  `del_lock/1,2`, `trans/2,3,4` are cluster-coordination
-  primitives, not point queries. Belong to a future
-  `erly-global-locks` (or unified `erly-cluster-locks`) if a
-  consumer profile surfaces.
+  are not implemented. These are in-domain: same module, same
+  RPC codec shape as the query BIFs, and the `erly-supervisor`
+  precedent ships `start_child` / `terminate_child` /
+  `delete_child` in its codec. A tool builder using
+  `erly-global-blocking` to look up names on a remote peer
+  would expect to also register and unregister names via the
+  same client. **No engineering blocker; implementation gap.
+  The `Status: ready` claim is in tension with this gap.**
+- **`set_lock/1,2,3`, `del_lock/1,2`.** Lock acquisition and
+  release. Same codec shape as the query BIFs (encode args, send
+  RPC, parse boolean reply). In-domain; not implemented. **Known
+  gap; the `Status: ready` claim is in tension with this gap.**
+- **`trans/2,3,4`.** Transaction primitive that takes a `fun()`
+  argument. *Engineering reason:* serialising a Rust closure as
+  an Erlang fun across the dist channel is not supported (same
+  barrier as `erly-anchor`'s streaming-cleanup deferral). Deferred
+  with a concrete engineering blocker.
 - **`send/2`.** Sends a message to a globally-registered pid;
-  has side effects on the remote process. Belongs to a
-  `erly-global-send` (or generic message-injection) crate if a
-  consumer profile surfaces. Equivalent shape can be built by
-  combining `whereis_name` + low-level `dist` message
-  injection.
+  has side effects on the remote process. Message injection is
+  a different I/O model than the BIF-call envelopes this codec
+  wraps (fire-and-forget vs RPC reply). Out of domain; the
+  equivalent can be built by combining `whereis_name` +
+  low-level `dist` message injection.
 - **Cluster sync / disconnect.** `sync/0,1`, `disconnect/0`,
   `start/0`, `start_link/0`, `stop/0` are lifecycle / cluster-
   coordination operations, not queries.
@@ -182,8 +190,8 @@ deletes. Dropped before ship.
 - **`info/0`.** Marked `-doc false` in `global.erl` line 711.
   Internal API; out of domain for a toolbox crate.
 - **`global_group` and `global_search`.** Sibling modules
-  outside `global`'s own surface. Out of domain here; earn
-  their own crate when a consumer profile surfaces.
+  outside `global`'s own surface. Out of domain here; would
+  warrant their own crate if built.
 - **Salsa, async, logging.** ADRs 0002 / 0003 / foundation
   rule. Sans-io foundation tier; no runtime, no log calls.
 
@@ -195,9 +203,8 @@ deletes. Dropped before ship.
   time. *Engineering reason:* OTP exposes no batched
   `whereis_name` BIF; emulating one would compose at the
   blocking-client tier (multiple `whereis_name` calls overlapped
-  through a single adapter), not the codec tier. Lands at
-  `erly-global-blocking` if a consumer needs it; not earned at
-  v0.1.
+  through a single adapter), not the codec tier. Speculative
+  ergonomics for v0.1; the per-call path is available.
 
 ## Definition of done for v0.1
 
@@ -299,13 +306,10 @@ foundation-tier for the `global` codec.
    there is no public BIF exposing it. A reverse-lookup
    helper would require either a non-public ETS read or
    re-deriving from `registered_names + whereis_name`, both
-   of which are out of scope here. Open until a consumer
-   profile surfaces with a specific need.
+   of which are out of scope here.
 2. **Cluster delegation.** `erly-cluster` does not currently
    expose `global` verbs; the codec ships ready for that
-   delegation when cluster's surface widens. Trigger is a
-   `Session::registered_globally()` / `Session::whereis_global()`
-   consumer profile.
+   delegation when cluster's surface widens.
 
 ## Notes on design choices
 
@@ -313,7 +317,7 @@ foundation-tier for the `global` codec.
   definition `Name :: term()`. Closed-typing as `Atom` would
   reject the long tail (names keyed by tuples or integers);
   an open `Name` enum adds bookkeeping over plain `Term`
-  with no consumer that wants the discrimination yet.
+  with no discrimination benefit.
 - **No `erly-erldist` dep.** The sans-io codec needs only
   `erly-symbols`, `erly-etf`, and `erly-rpc`. Same-layer
   DAG over `erly-rpc` per ADR 0009. The live sibling pulls

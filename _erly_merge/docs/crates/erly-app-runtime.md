@@ -309,13 +309,18 @@ path cannot fail.
 - **Mutating application lifecycle.** `application:load/1,2`,
   `unload/1`, `start/1,2`, `stop/1`, `ensure_all_started/1,2,3`,
   `ensure_started/1,2`, `takeover/2`, `permit/2`,
-  `set_env/1,2,3,4`, `unset_env/2,3` are out of scope. This is
-  a *runtime-only-query* crate; mutating the application
-  lifecycle belongs to `erly-app-control`, a planned Wave 8
-  host crate (roadmap line 480). The split keeps the query codec
-  focused; mutation operations have different lifecycle and error
-  semantics (partial failures, restart semantics, supervisor
-  interaction) that warrant their own codec + host surface.
+  `set_env/1,2,3,4`, `unset_env/2,3` are not implemented. These
+  are in-domain: same module, same RPC codec shape (encode args,
+  send RPC, parse reply), and the `erly-supervisor` precedent
+  ships `start_child` / `terminate_child` / `delete_child` in its
+  codec. A tool builder using `erly-app-runtime-blocking` to
+  query applications on a remote peer would expect to also
+  `start` / `stop` them via the same client. The former scope-doc
+  language routed these to `erly-app-control`, but that crate is
+  a Layer 8 local-host (application controller on a
+  `NodeSubstrate`), not a remote-RPC codec; it does not cover
+  this use case. **No engineering blocker; implementation gap.
+  The `Status: ready` claim is in tension with this gap.**
 - **`get_supervisor/1`.** The supervisor-root pid lookup
   belongs next to `erly-cluster::app::supervision_tree` -- it
   walks into supervision-tree introspection, which is owned

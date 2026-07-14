@@ -204,23 +204,26 @@ so the encode path cannot fail.
   the four blocking-only error variants live in `erly-pg-blocking`.
   ADR 0017 split that surface out so the sans-io property is
   preserved by construction.
-- **Mutating `pg` operations.** `join/2,3`, `leave/2,3`,
-  `start/1`, `start_link/0,1` are mutating operations that
-  change cluster-wide group membership. This is a *runtime-
-  only-query* crate; mutating membership belongs to a
-  `erly-pg-control` sibling earned by a consumer profile
-  (deploy automation, controlled fan-out) that does not yet
-  exist.
+- **Mutating `pg` operations.** `join/2,3`, `leave/2,3` are
+  not implemented. These are in-domain: same module, same RPC
+  codec shape as the query BIFs, and the `erly-supervisor`
+  precedent ships mutation BIFs in its codec. A tool builder
+  using `erly-pg-blocking` to query group membership on a
+  remote peer would expect to join and leave groups via the
+  same client. `start/1` and `start_link/0,1` are server
+  lifecycle boot operations; on a standard OTP node `pg` is
+  started by kernel, so calling these via RPC is unusual but
+  not unreasonable. **No engineering blocker on any of these;
+  implementation gap. The `Status: ready` claim is in tension
+  with the join/leave gap.**
 - **Subscriptions (`monitor_scope`, `monitor`, `demonitor`).**
   These return a `reference()` and start sending
   `{Ref, join|leave, Group, Pids}` messages to the calling
   process. The wire shape is point-query plus an asynchronous
   message stream; supporting it requires a different I/O model
   than the BIF-call envelopes the rest of phase 9.5 follows.
-  Belongs in a future `erly-pg-monitor` (or a unified
-  `erly-monitors` if other monitor flavours surface), earned
-  by a consumer profile that wants live group-change
-  notifications without polling.
+  Out of domain for this codec; would belong in a dedicated
+  subscription-monitor crate if built.
 - **`which_local_groups/0,1`.** Marked `-doc false` /
   `@private` in `pg.erl` (lines 416-426). OTP treats this as
   an internal API; out of domain for a toolbox crate.
@@ -239,10 +242,10 @@ so the encode path cannot fail.
 - **`SortedMembers` typed shape.** `get_members` returns pids
   in arbitrary order; a typed wrapper that sorted on decode
   would help cluster diff workflows. *Engineering reason:*
-  sort key is consumer-specific (by node, by pid, by group
+  sort key is caller-specific (by node, by pid, by group
   membership); pre-sorting in the decoder would force every
-  consumer to re-sort. Lands when a consumer's preferred sort
-  order is the obvious default.
+  caller to re-sort. Speculative ergonomics; callers can sort
+  the returned `Vec<Pid>` at the call site.
 
 ## Definition of done for v0.1
 
@@ -339,15 +342,12 @@ foundation-tier for the `pg` codec.
 
 ## Open questions
 
-1. **Subscription surface.** See *Out of domain*. A
-   `erly-pg-monitor` (or unified `erly-monitors`) earns its
-   place when a consumer wants live group-change
-   notifications. Open until a consumer profile surfaces.
+1. **Subscription surface.** See *Out of domain*. Live
+   group-change notifications require a different I/O model
+   (async message stream) than the BIF-call codec wraps.
 2. **Cluster delegation.** `erly-cluster` does not currently
    expose `pg` verbs; the codec ships ready for that
-   delegation when cluster's surface widens. Trigger is a
-   `Session::process_groups()` / `Session::group_members()`
-   consumer profile.
+   delegation when cluster's surface widens.
 
 ## Notes on design choices
 
