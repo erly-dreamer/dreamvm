@@ -37,19 +37,19 @@ use crate::types::{
 ///
 /// Gleam writes a `requiredVersion` field into each `.cache` file equal to
 /// the minimum Gleam compiler version that can decode the cache. This crate
-/// was designed and tested against the Gleam 1.15.0 release (the
-/// `mise.toml`-pinned version). Caches compiled by Gleam versions up to and
-/// including 1.15.0 are accepted; caches that demand a higher version are
-/// rejected with `GleamCacheError::UnsupportedVersion`.
+/// was designed and tested against the Gleam 1.15.0 release. Caches compiled
+/// by Gleam versions up to and including 1.15.0 are accepted; caches that
+/// demand a higher version are rejected with
+/// [`GleamCacheError::UnsupportedVersion`].
 ///
-/// The rationale: Cap'n Proto's wire format is forward-compatible at the
-/// field level (new fields are zero-initialized for old readers). However,
-/// if a cache's `requiredVersion` exceeds this constant, the Gleam compiler
-/// may have added new schema features we haven't modelled yet. We surface the
-/// mismatch explicitly rather than silently returning incomplete data.
+/// Cap'n Proto's wire format is forward-compatible at the field level (new
+/// fields are zero-initialized for old readers). However, if a cache's
+/// `requiredVersion` exceeds this constant, the Gleam compiler may have
+/// added new schema features this crate does not yet model. The mismatch is
+/// surfaced explicitly rather than returning incomplete data.
 ///
-/// When `mise.toml` bumps the pinned Gleam version, this constant must be
-/// updated to match and the fixture corpus regenerated.
+/// When the vendored schema is refreshed for a newer Gleam release, this
+/// constant must be updated to match and the fixture corpus regenerated.
 pub const SCHEMA_FLOOR: Version = Version {
     major: 1,
     minor: 15,

@@ -1,7 +1,7 @@
 /// Returns `true` if `bytes` look like a Gleam `.cache` file (Cap'n Proto
 /// packed-encoded).
 ///
-/// # Structural check (per ADR 0018)
+/// # Structural check
 ///
 /// Gleam cache files are Cap'n Proto messages encoded with the packed
 /// serialisation format. The packed format encodes 8-byte groups: one tag
@@ -28,7 +28,7 @@
 ///
 /// No further decoding is performed. The check is fast and allocation-free.
 ///
-/// # Weakness caveat (from ADR 0018)
+/// # Weakness caveat
 ///
 /// This probe should be run after all other format probes. A segment-count
 /// word of 0-1 and a plausible size word can also appear by coincidence in

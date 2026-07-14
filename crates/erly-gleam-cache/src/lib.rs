@@ -1,39 +1,78 @@
-//! Reader for Gleam per-module type cache files.
+//! Decode Gleam per-module type cache (`.cache`) files into typed Rust
+//! values.
 //!
-//! Gleam writes a `.cache` file for each compiled module under
-//! `build/<target>/<package>/_gleam_artefacts/<mod>.cache`. The file is
-//! Cap'n Proto-encoded with packed framing; the schema is defined in the
-//! Gleam compiler at `compiler-core/schema.capnp` and ships unchanged with
-//! each Gleam release.
+//! Each Gleam module compiled with type information produces a `.cache`
+//! file under `build/<target>/<package>/_gleam_artefacts/<mod>.cache`.
+//! This crate reads those bytes into an owned [`ModuleInterface`] covering
+//! the module's type signatures, value constructors, record accessors,
+//! source spans, and cross-module references. Read-only: there is no
+//! encoder.
 //!
-//! # Entry point
+//! ## Quick start
 //!
-//! ```text
-//! pub fn parse(bytes: &[u8]) -> Result<ModuleInterface, GleamCacheError>;
+//! ```no_run
+//! use erly_gleam_cache::parse;
+//!
+//! let bytes = std::fs::read(
+//!     "build/dev/erlang/my_package/_gleam_artefacts/my_mod.cache",
+//! )
+//! .expect("read cache file");
+//!
+//! let module = parse(&bytes).expect("decode cache");
+//! println!("{} (package {})", module.name, module.package);
 //! ```
 //!
-//! `parse` accepts the raw bytes of a `.cache` file and returns a fully-owned
-//! `ModuleInterface` value with fourteen typed fields. Sans-io: no tokio, no
-//! async, no logging. All errors surface as `GleamCacheError`.
+//! ## Background
 //!
-//! # Schema version handling
+//! A `.cache` file holds the typed interface of a compiled Gleam module.
+//! The Gleam compiler writes it so downstream modules (and language-server
+//! queries) can reason about a dependency's types and values without
+//! re-parsing the source. The bytes are a Cap'n Proto message with packed
+//! framing (a compact word-oriented encoding), laid out by the schema in
+//! the Gleam compiler's `compiler-core/schema.capnp`.
 //!
-//! The schema is vendored from the Gleam compiler at version 1.15.0 (the
-//! `mise.toml`-pinned release). The schema floor is `1.15.0` (the
-//! `SCHEMA_FLOOR` constant). The crate rejects caches whose
-//! `requiredVersion` exceeds the floor -- those were written by a Gleam
-//! release whose schema this crate does not yet understand. Caches with a
-//! `requiredVersion` at or below the floor are accepted and decoded.
-//! Rejection surfaces as `GleamCacheError::UnsupportedVersion`.
+//! If you are coming from Rust and have not worked with Gleam before:
+//! `.cache` plays a role analogous to `.class` metadata or a generated
+//! `.pb.rs`, but for the Gleam type system. The fields on [`ModuleInterface`]
+//! mirror what the Gleam compiler itself decodes, so a tool that walks
+//! module dependencies, builds a callgraph, or powers an LSP can read the
+//! same data the compiler uses.
 //!
-//! # Layer
+//! ## Main entry points
 //!
-//! Layer 2 per ADR 0001 (no workspace dependencies; std + `capnp` +
-//! `thiserror` only). Sans-io per ADR 0002. No `unsafe`, no panics on user
-//! input.
+//! - [`parse`] - decode the raw bytes of a `.cache` file into an owned
+//!   [`ModuleInterface`]. The usual starting point.
+//! - [`probe`] - cheap byte-level check for the Cap'n Proto packed header.
+//!   Use it to route bytes to this parser when a tool handles several
+//!   compiler-artifact formats.
+//! - [`ModuleInterface`] - the decoded module: types, values, accessors,
+//!   references, and source-span mapping.
+//! - [`SCHEMA_FLOOR`] - the highest Gleam schema version this crate
+//!   understands. Caches demanding a newer version fail with
+//!   [`GleamCacheError::UnsupportedVersion`].
+//! - [`GleamCacheError`] - typed errors for framing failure, version
+//!   mismatch, non-UTF-8 text, and unrecognised union variants.
 //!
-//! See `docs/crates/erly-gleam-cache.md` for the full scope, performance
-//! budget, test strategy, and open questions.
+//! ## Related crates
+//!
+//! - `erly-beam-format` - reads the `.beam` container Gleam also emits;
+//!   use it for bytecode-level inspection where this crate covers the
+//!   type-level metadata.
+//! - `erly-etf` - decodes Erlang external term format payloads carried by
+//!   several `.beam` chunk types.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. The decoder
+//! depends only on `capnp` and `thiserror` (plus `std`); the decoded
+//! [`ModuleInterface`] is fully owned (`Send + Sync + 'static`) with no
+//! borrows into the input slice. No `unsafe`, no panics on user input.
+//!
+//! The schema is vendored from Gleam 1.15.0 and the decoder understands
+//! caches up to [`SCHEMA_FLOOR`]. Only decoding is supported; there is no
+//! encoder. Recursion depth is bounded by Cap'n Proto's
+//! `ReaderOptions::nesting_limit`; deeper nesting surfaces as
+//! [`GleamCacheError::Framing`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
