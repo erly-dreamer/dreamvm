@@ -156,10 +156,6 @@ core_affinity = { version = "0.8.3", optional = true }
 [dev-dependencies]
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
-# v0.8 D3: the fiber integration tests build raw coroutines (channel verbs +
-# yielder) and wrap them as FiberFuture, mirroring the fiber-integration spike
-# against the real Scheduler.
-corosensei = "0.3.4"
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

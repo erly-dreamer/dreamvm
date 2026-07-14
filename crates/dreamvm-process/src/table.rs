@@ -50,7 +50,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::inbox::StagedEntry;
+use crate::inbox::{StagedEntry, StagedSignal};
 use crate::inbox_directory::InboxDirectory;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_traits::{ExportLookup, NativeSpawner};
@@ -2807,28 +2807,23 @@ impl ProcessTable {
         // `try_route_cross_sched` re-checks residency + the home resolver and only
         // routes when the target is genuinely owned elsewhere; it returns `false`
         // at N=1 (no outbox) and for a self-owned target, so we fall through to the
-        // local delivery below. The transient must be heap-independent (it crosses
-        // a scheduler thread): the receiver re-copies it into the target's arena on
-        // delivery (the same C4 seam `route_send` / `op_send` use for Pid sends).
-        if !self.home_is_local(&target) {
-            #[cfg(feature = "unsafe-arena")]
-            let transient = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
-            #[cfg(not(feature = "unsafe-arena"))]
-            let transient = msg.clone();
-            if self.try_route_cross_sched(CrossSchedSignal::Send {
+        // local delivery below. The envelope owns one heap-independent copy for
+        // the scheduler hop; the producer consumes that detached value directly.
+        if !self.home_is_local(&target)
+            && self.try_route_cross_sched(CrossSchedSignal::Send {
                 target: Pid::new(target.clone()),
-                msg: dreamvm_term::OffHeapTerm::detach(&transient),
+                msg: dreamvm_term::OffHeapTerm::detach(msg),
                 // Carry the sender's three-state token across the scheduler seam
                 // in the layer-4 transport shape, so a tokenless USER send RESETS
                 // (and an active one INSTALLS) the sibling receiver exactly as the
                 // resident branch below does -- not the prior tokenless PRESERVE.
                 token: token.clone().into_staged(&Pid::new(target.clone())),
                 priority,
-            }) {
-                // The receiving scheduler wakes its own target on drain; nothing to
-                // push onto our `pending_wakeups` (the target is not in our table).
-                return Some(target);
-            }
+            })
+        {
+            // The receiving scheduler wakes its own target on drain; nothing to
+            // push onto our `pending_wakeups` (the target is not in our table).
+            return Some(target);
         }
         // `home_is_local` said "local" -- but it trusts the STATIC `home_of`
         // resolver (`pid.id() % N`), which does not track migration. A pid whose
@@ -3446,11 +3441,7 @@ impl ProcessTable {
                 // reset across the seam. EEP-76: a priority-alias send stages into
                 // the receiver's priority prefix (via the `priority` flag), not the
                 // tail; ordinary sends (`priority == false`) tail-append as before.
-                producer.stage_message_token(
-                    msg.into_term(),
-                    MsgToken::from_staged(token),
-                    priority,
-                )
+                producer.stage_detached_message_token(msg, MsgToken::from_staged(token), priority)
             }
             CrossSchedSignal::Exit {
                 from,
@@ -3458,14 +3449,9 @@ impl ProcessTable {
                 link_exit,
                 priority,
                 ..
-            } => producer.stage_signal(Signal::Exit {
-                from,
-                reason: ExitReason::from_exit_term(reason.into_term()),
-                link_exit,
-                normal_kills: false,
-                trace_token: None,
-                priority,
-            }),
+            } => producer.stage_detached_signal(StagedSignal::exit_detached(
+                from, reason, link_exit, priority,
+            )),
             CrossSchedSignal::Link { from, .. } => producer.stage_signal(Signal::Link { from }),
             CrossSchedSignal::Unlink { from, id, .. } => {
                 producer.stage_signal(Signal::Unlink { from, id })
@@ -3487,11 +3473,11 @@ impl ProcessTable {
                 watched,
                 reason,
                 ..
-            } => producer.stage_signal(Signal::Down {
-                ref_id: mref.into_inner(),
-                object: crate::MonitorObject::Pid(watched),
-                reason: reason.into_term(),
-            }),
+            } => producer.stage_detached_signal(StagedSignal::down_detached(
+                mref.into_inner(),
+                crate::MonitorObject::Pid(watched),
+                reason,
+            )),
             CrossSchedSignal::GroupLeader { group_leader, .. } => {
                 producer.stage_signal(Signal::SetGroupLeader {
                     new_leader: group_leader,

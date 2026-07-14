@@ -37,13 +37,12 @@ use std::sync::Arc;
 use crossbeam_deque::Steal;
 use erly_symbols::Pid as ErlPid;
 
-use dreamvm_interp::Process as InterpProcess;
 use dreamvm_process::Process as LifecycleProcess;
 use dreamvm_resources::cross_sched::MigrationPayload;
 use dreamvm_term::Pid;
 
 use crate::Task;
-use crate::queue::{Priority, StealHandles};
+use crate::queue::StealHandles;
 
 /// The two owned records that travel in a [`CrossSchedSignal::Migrate`] handoff
 /// (multi-scheduler M1).
@@ -58,31 +57,29 @@ use crate::queue::{Priority, StealHandles};
 /// The envelope deliberately cannot be cloned: duplicating it would duplicate
 /// one live process identity and its arena ownership.
 ///
-/// ```compile_fail
-/// use dreamvm_sched::MigratableProcess;
-/// fn requires_clone<T: Clone>() {}
-/// requires_clone::<MigratableProcess>();
-/// ```
+/// Construction and fields stay crate-private so safe callers cannot bypass
+/// the scheduler's migratability check or separate a process from the task and
+/// arena graph that make its transfer sound.
 ///
 /// [`CrossSchedSignal::Migrate`]: dreamvm_resources::cross_sched::CrossSchedSignal::Migrate
-pub struct MigratableProcess {
+pub(crate) struct MigratableProcess {
     /// The pid being migrated -- the routing key and the override-directory key.
-    pub pid: Pid,
+    pub(crate) pid: Pid,
     /// The lifecycle record (heap, mailbox, signal queue, links, monitors,
     /// flags, status). Boxed so the trait object stays a thin pointer and the
     /// `CrossSchedSignal` enum's other (pid-sized) variants are not bloated by a
     /// heavy inline `Process`.
-    pub process: Box<LifecycleProcess>,
+    pub(crate) process: Box<LifecycleProcess>,
     /// The execution record (interp state + module + entry atom + priority). At
     /// v0.6 only `Task<LatencyPolicy>` exists, so the handoff carries the
     /// concrete `LatencyPolicy` task. The module is an `Arc<DreamModule>` --
     /// shared immutable code, OTP's absolute-code-pointer analogue -- so the
     /// `Task` move clones the `Arc` (cheap), not the module bytes.
-    pub task: Box<Task<crate::LatencyPolicy>>,
+    pub(crate) task: Box<Task<crate::LatencyPolicy>>,
     /// Whether `P` was on `V`'s run queue (steal only ever migrates runnable
     /// processes; a parked / `Waiting` / `TrapWaiting` process is never a steal
     /// candidate). `T` enqueues `P` iff `runnable`.
-    pub runnable: bool,
+    pub(crate) runnable: bool,
 }
 
 // SAFETY: a migration handoff removes both records from the victim before the
@@ -103,7 +100,7 @@ const _: () = {
 
 impl MigratableProcess {
     /// Pack the two records (and the runnable flag) into the migratable envelope.
-    pub fn new(
+    pub(crate) fn new(
         pid: Pid,
         process: LifecycleProcess,
         task: Task<crate::LatencyPolicy>,
@@ -115,17 +112,6 @@ impl MigratableProcess {
             task: Box::new(task),
             runnable,
         }
-    }
-
-    /// The interp execution state, for installers that need to re-seat it.
-    pub fn interp(&self) -> &InterpProcess {
-        &self.task.interp
-    }
-
-    /// The priority the task was queued at (re-enqueued at the same priority on
-    /// the thief's run queue so migration does not perturb scheduling fairness).
-    pub fn priority(&self) -> Priority {
-        self.task.priority
     }
 }
 

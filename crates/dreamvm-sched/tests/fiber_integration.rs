@@ -29,10 +29,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use corosensei::Coroutine;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, channel};
+use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, TestCoroutine, channel};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{ExitReason, FiberPark, ProcessStatus, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
@@ -48,6 +47,10 @@ impl AtomLowerer for TableLowerer<'_> {
     fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
         self.0.intern(atom.as_str()).expect("atom table cap")
     }
+}
+
+fn test_fiber(coroutine: TestCoroutine, label: &str) -> FiberFuture {
+    FiberFuture::new(coroutine, label.to_owned())
 }
 
 /// A scheduler with the `fairness_balanced:spin/1` fixture loaded as the
@@ -148,14 +151,14 @@ fn fiber_sleeps_scheduler_moves_on_then_resumes_with_heap_term() {
     let sibling = spawn_sibling(&mut sched, &sibling_mod, 2_000_000);
 
     // compute -> sleep 5ms -> resume -> build {fiber_ok, 99} -> return.
-    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(|yielder, ()| -> FiberOutcome {
         assert!(matches!(channel::take_resume(), Resume::Start));
         channel::record_desire(Desire::SleepMs(5));
         yielder.suspend(());
         assert!(matches!(channel::take_resume(), Resume::TimerFired));
         Ok(fiber_ok_99())
     });
-    let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "sleeper".into()));
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "sleeper"));
 
     let mut parked = false;
     let mut sibling_slots_during_park = 0usize;
@@ -230,7 +233,7 @@ fn killing_a_parked_fiber_runs_stack_destructors() {
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
 
     // Park with a Drop-instrumented local live across the suspend.
-    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(|yielder, ()| -> FiberOutcome {
         GUARD_ENTERED.store(true, Ordering::SeqCst);
         let _guard = DropProbe;
         let _ = channel::take_resume();
@@ -238,7 +241,7 @@ fn killing_a_parked_fiber_runs_stack_destructors() {
         yielder.suspend(());
         unreachable!("the test kills the fiber while it is parked");
     });
-    let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "guarded".into()));
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "guarded"));
 
     // Drive until the body has actually run (its DropProbe is live on the parked
     // stack): merely installing the trap is not enough; the body first runs
@@ -294,14 +297,14 @@ fn fiber_body_panic_is_isolated_as_rust_panic_exit() {
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
 
     // compute -> sleep 1ms -> resume -> panic.
-    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(|yielder, ()| -> FiberOutcome {
         let _ = channel::take_resume();
         channel::record_desire(Desire::SleepMs(1));
         yielder.suspend(());
         let _ = channel::take_resume();
         panic!("smoke me a kipper");
     });
-    let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "panicky".into()));
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "panicky"));
 
     // The abnormal exit reason -- observed either as the process exiting Abnormal
     // (through the shared trap tail) or as the exception surfacing out of the
@@ -345,7 +348,7 @@ fn fiber_recv_any_resolves_on_message_arrival() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
 
-    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(|yielder, ()| -> FiberOutcome {
         let _ = channel::take_resume();
         channel::record_desire(Desire::MailboxAny { deadline_ms: None });
         yielder.suspend(());
@@ -354,7 +357,7 @@ fn fiber_recv_any_resolves_on_message_arrival() {
             other => panic!("expected a message, got {other:?}"),
         }
     });
-    let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "receiver".into()));
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "receiver"));
     let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
     {
         let proc = sched
@@ -441,7 +444,7 @@ fn in_slot_beam_send_resumes_the_fiber_instead_of_its_bytecode_tail() {
 
     // Stay alive across the first message. The production doc watcher has this
     // shape: receive, handle, and park on the next receive.
-    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(|yielder, ()| -> FiberOutcome {
         assert!(matches!(channel::take_resume(), Resume::Start));
         channel::record_desire(Desire::MailboxAny { deadline_ms: None });
         yielder.suspend(());
@@ -454,10 +457,7 @@ fn in_slot_beam_send_resumes_the_fiber_instead_of_its_bytecode_tail() {
             other => panic!("expected the second message, got {other:?}"),
         }
     });
-    let fiber_pid = spawn_fiber(
-        &mut sched,
-        FiberFuture::new(coroutine, "in_slot_receiver".into()),
-    );
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "in_slot_receiver"));
 
     for _ in 0..2_000 {
         let _ = sched.run_one();
@@ -544,7 +544,7 @@ fn fiber_recv_any_timeout_is_woken_by_the_timer_wheel() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
 
-    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(|yielder, ()| -> FiberOutcome {
         assert!(matches!(channel::take_resume(), Resume::Start));
         channel::record_desire(Desire::MailboxAny {
             deadline_ms: Some(2),
@@ -553,10 +553,7 @@ fn fiber_recv_any_timeout_is_woken_by_the_timer_wheel() {
         assert!(matches!(channel::take_resume(), Resume::TimedOut));
         Ok(atom(b"timed_out"))
     });
-    let fiber_pid = spawn_fiber(
-        &mut sched,
-        FiberFuture::new(coroutine, "timed_receiver".into()),
-    );
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "timed_receiver"));
 
     let mut result = None;
     for _ in 0..20_000 {
@@ -583,7 +580,7 @@ fn cleared_recv_any_timer_cannot_wake_a_later_park() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 4_000_000);
 
-    let coroutine = Coroutine::new(|yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(|yielder, ()| -> FiberOutcome {
         assert!(matches!(channel::take_resume(), Resume::Start));
         channel::record_desire(Desire::MailboxAny {
             deadline_ms: Some(60_000),
@@ -598,10 +595,7 @@ fn cleared_recv_any_timer_cannot_wake_a_later_park() {
             other => panic!("expected the second message, got {other:?}"),
         }
     });
-    let fiber_pid = spawn_fiber(
-        &mut sched,
-        FiberFuture::new(coroutine, "stale_timer_receiver".into()),
-    );
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "stale_timer_receiver"));
 
     for _ in 0..2_000 {
         let _ = sched.run_one();
@@ -687,7 +681,7 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
 
     let watched = ref_n(7);
     let watched_for_body = watched.clone();
-    let coroutine = Coroutine::new(move |yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(move |yielder, ()| -> FiberOutcome {
         let _ = channel::take_resume();
         channel::record_desire(Desire::MailboxRefs {
             refs: vec![dreamvm_term::Ref::new(watched_for_body.clone())],
@@ -700,10 +694,7 @@ fn fiber_recv_refs_resolves_on_watched_reply() {
             other => panic!("expected the watched reply, got {other:?}"),
         }
     });
-    let fiber_pid = spawn_fiber(
-        &mut sched,
-        FiberFuture::new(coroutine, "refs_receiver".into()),
-    );
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "refs_receiver"));
 
     // Drive until parked on recv-refs (its A5 mailbox_await state is installed).
     let mut parked = false;

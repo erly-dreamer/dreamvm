@@ -116,14 +116,18 @@ assertion is sound only while all of these invariants hold:
 - A fiber is permanently pinned to its scheduler after its first poll.
 - A scheduler that moves to its final drive thread defers fiber polling until
   after that move.
-- Every later poll and the final drop occur on the thread recorded by the first
-  poll.
+- Every later poll occurs on the thread recorded by the first poll. Normal
+  runtime teardown drops the fiber there as well.
 - Values held across suspension are owned; no process-heap borrow escapes a
   poll.
 
-Poll and drop paths enforce thread identity in release builds. The scheduler's
-migration exits also reject fiber processes. Do not weaken either check or move
-the unsafe implementation out of its current narrow module.
+Poll enforces thread identity in release builds. Because `FiberFuture: Send` is
+a safe public capability, a wrong-thread drop cannot assume the runtime kept
+its lifecycle promise: it deliberately leaks the suspended coroutine rather
+than run thread-affine destructors there. Normal same-thread teardown still
+force-unwinds the stack and runs destructors. The scheduler's migration exits
+also reject fiber processes. Keep this containment and the unsafe
+implementation in their current narrow module.
 
 The tier deliberately permits ordinary `!Send` locals inside a body. That is
 why a suspended fiber may never migrate even when a particular body happens to

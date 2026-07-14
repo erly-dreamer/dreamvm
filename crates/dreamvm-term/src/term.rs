@@ -1145,32 +1145,38 @@ impl Term {
         Term::from_boxed(Boxed::HamtMap(hamt_off_heap(hamt)))
     }
 
-    /// Construct a large-map `Term` from a HAMT whose entries are ALREADY in the
-    /// off-heap `Box`-RAII form, skipping the whole-map off-heap copy.
+    /// Apply persistent updates to an existing large map without re-copying
+    /// every surviving entry.
     ///
-    /// [`Self::hamt_map`] re-off-heaps every key/value because its callers may
-    /// hand it arena-resident interiors: a HAMT
-    /// is structurally shared, so a node pointing into a collectable young
-    /// `Region` would dangle after that process's next GC. That whole-map copy
-    /// is O(map size). The map-mutation opcodes (`put_map_assoc` /
-    /// `put_map_exact`) build their result from `existing.clone()` (a structural
-    /// share of an already-off-heap source) plus a handful of freshly-inserted
-    /// pairs; re-off-heaping the WHOLE map per update turns each O(log n) HAMT
-    /// insert into an O(n) deep copy -- quadratic, and an O(n)-per-update
-    /// allocation flood, on a map updated in a loop (e.g. an `erl_eval` bindings
-    /// map threaded through a long body). Those sites off-heap only the NEW
-    /// key/value (via `copy_into`) before the insert, so the resulting HAMT's
-    /// interiors are all off-heap by construction and this constructor wraps it
-    /// directly.
+    /// The source must be a HAMT term. Its entries are already detached by the
+    /// representation invariant, and every new key/value arrives as an
+    /// [`OffHeapTerm`](crate::OffHeapTerm), so the structurally shared result
+    /// cannot acquire a process-arena pointer. Returns `None` for another term
+    /// shape.
     ///
-    /// The existing HamtMap arena-residency tripwire in
-    /// `crate::arena_kernel::visit_boxed_interior_slots` (debug builds, run by
-    /// the GC's boxed-interior scan) still fires if any interior is mistakenly
-    /// arena-resident, so a caller that forgets to off-heap a newly-inserted
-    /// pair is caught loud rather than silently building a dangling shared node.
     #[inline]
-    pub fn hamt_map_offheap(hamt: imbl::HashMap<Term, Term>) -> Term {
-        Term::from_boxed(Boxed::HamtMap(hamt))
+    pub fn hamt_map_with_updates(
+        &self,
+        updates: impl IntoIterator<Item = (crate::OffHeapTerm, crate::OffHeapTerm)>,
+    ) -> Option<Term> {
+        let ReprView::HamtMap(source) = self.view() else {
+            return None;
+        };
+        let mut result = source.clone();
+        for (key, value) in updates {
+            result.insert(key.into_term(), value.into_term());
+        }
+        Some(Term::from_boxed(Boxed::HamtMap(result)))
+    }
+
+    /// Remove a key from an existing large map while preserving its detached
+    /// persistent representation. Returns `None` for another term shape.
+    #[inline]
+    pub fn hamt_map_without(&self, key: &Term) -> Option<Term> {
+        let ReprView::HamtMap(source) = self.view() else {
+            return None;
+        };
+        Some(Term::from_boxed(Boxed::HamtMap(source.without(key))))
     }
 
     /// Construct a binary `Term` from owned bytes.

@@ -103,8 +103,12 @@ pub enum ReprViewMut<'a> {
     Tuple(&'a mut smallvec::SmallVec<[Term; 4]>),
     /// A small (sorted-Vec) map, mutably borrowed.
     Map(&'a mut SortedMap),
-    /// A large (HAMT) map, mutably borrowed.
-    HamtMap(&'a mut imbl::HashMap<Term, Term>),
+    /// A large (HAMT) map, read-only even through the mutable projection.
+    ///
+    /// HAMT nodes are structurally shared and their term entries must remain
+    /// heap-independent. Exposing `&mut` would let safe callers insert a
+    /// process-arena term that the collector deliberately does not trace.
+    HamtMap(&'a imbl::HashMap<Term, Term>),
     /// The empty list.
     Nil,
     /// A cons cell: head (CAR) and tail (CDR) mutably borrowed.
@@ -185,6 +189,16 @@ impl Term {
     /// The tagged-word dereference remains internal to this crate.
     #[inline]
     pub fn view_mut(&mut self) -> ReprViewMut<'_> {
+        // Under the copying collector, `Term::clone` intentionally aliases
+        // boxed roots and cons cells. A unique borrow of one wrapper therefore
+        // does not prove unique ownership of the pointed-to payload. Copy the
+        // value into the current process arena (or the heap-independent fallback
+        // outside a slot) before exposing any mutable reference.
+        #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+        {
+            let unique = self.copy_into(&mut crate::Arena::current());
+            *self = unique;
+        }
         tagged::view_mut(self)
     }
 
@@ -217,7 +231,10 @@ impl Term {
             ReprOwned::Pid(p) => Term::from_boxed(Boxed::Pid(p)),
             ReprOwned::Tuple(elems) => Term::from_boxed(Boxed::Tuple(elems.into())),
             ReprOwned::Map(sm) => Term::from_boxed(Boxed::Map(sm)),
-            ReprOwned::HamtMap(hamt) => Term::from_boxed(Boxed::HamtMap(hamt)),
+            // `ReprOwned` is public and callers may construct this variant from
+            // process-local terms. Re-enter through the checked constructor so
+            // structurally shared HAMT nodes never retain arena pointers.
+            ReprOwned::HamtMap(hamt) => Term::hamt_map(hamt),
             ReprOwned::Nil => Term::nil(),
             ReprOwned::Cons(head, tail) => Term::cons(head, tail),
             ReprOwned::Binary(bytes) => Term::from_boxed(Boxed::Binary(bytes.into())),
@@ -402,6 +419,61 @@ mod tests {
             ReprView::Tuple(elems) => assert_eq!(elems.len(), 2),
             other => panic!("expected Tuple, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn view_mut_does_not_mutate_a_cloned_sibling() {
+        let original = Term::tuple(vec![Term::int(1)]);
+        let mut updated = original.clone();
+
+        match updated.view_mut() {
+            ReprViewMut::Tuple(elems) => elems.push(Term::int(2)),
+            other => panic!("expected Tuple, got {other:?}"),
+        }
+
+        match original.view() {
+            ReprView::Tuple(elems) => assert_eq!(elems, &[Term::int(1)]),
+            other => panic!("expected Tuple, got {other:?}"),
+        }
+        match updated.view() {
+            ReprView::Tuple(elems) => {
+                assert_eq!(elems, &[Term::int(1), Term::int(2)])
+            }
+            other => panic!("expected Tuple, got {other:?}"),
+        }
+    }
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn owned_hamt_reconstruction_detaches_publicly_supplied_entries() {
+        use crate::arena_kernel::Region;
+
+        let mut region = Box::new(Region::new());
+        crate::arena::set_current_arena((&raw mut *region) as *mut ());
+        let list = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
+        assert!(list.first_arena_resident().is_some());
+
+        let owned = ReprOwned::HamtMap([(atom("numbers"), list)].into_iter().collect());
+        crate::arena::clear_current_arena();
+
+        let rebuilt = Term::from_repr_owned(owned);
+        assert!(
+            rebuilt.first_arena_resident().is_none(),
+            "public HAMT reconstruction must detach arena-resident entries"
+        );
+
+        region.bulk_reclaim();
+        let ReprView::HamtMap(map) = rebuilt.view() else {
+            panic!("expected reconstructed HAMT")
+        };
+        assert_eq!(
+            map.get(&atom("numbers")).cloned(),
+            Some(Term::cons(
+                Term::int(1),
+                Term::cons(Term::int(2), Term::nil())
+            ))
+        );
     }
 
     #[test]

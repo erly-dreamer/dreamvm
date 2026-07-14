@@ -225,17 +225,15 @@ pub fn map_remove(mut pairs: Vec<(Term, Term)>, key: &Term) -> Vec<(Term, Term)>
 // next GC. The source's interiors are already off-heap (they came from a
 // previously-constructed map), and `imbl::HashMap::clone` / `without` only
 // share them, so the only NEW interiors are the inserted key/value -- those are
-// `copy_into`'d into the off-heap arena before the insert. `hamt_map_offheap`
-// then wraps the result WITHOUT re-off-heaping the whole map (which would
-// re-introduce the O(n) cost this fix removes). The HamtMap arena-residency
-// tripwire in `dreamvm_term::arena_kernel` still fires in debug builds if any
-// interior is mistakenly arena-resident.
+// wrapped as `OffHeapTerm` before the insert. `hamt_map_with_updates` accepts
+// only that detached shape and structurally shares the surviving entries,
+// avoiding the O(n) copy without making the invariant caller-enforced.
 
 /// Off-heap a freshly-built key/value so it is safe to store in a structurally-
 /// shared `HamtMap` interior. See the module note above.
 #[inline]
-fn off_heap(t: Term) -> Term {
-    t.copy_into(&mut dreamvm_term::Arena::off_heap())
+fn off_heap(t: Term) -> dreamvm_term::OffHeapTerm {
+    dreamvm_term::OffHeapTerm::detach(&t)
 }
 
 /// Persistent upsert: associate `key` with `value` in `map`, returning the new
@@ -252,11 +250,9 @@ pub fn map_put_persistent(map: &Term, key: Term, value: Term) -> Term {
             let merged = map_put(sm.as_slice().to_vec(), key, value);
             make_map_sorted(merged)
         }
-        ReprView::HamtMap(hamt) => {
-            let mut new_hamt = hamt.clone();
-            new_hamt.insert(off_heap(key), off_heap(value));
-            Term::hamt_map_offheap(new_hamt)
-        }
+        ReprView::HamtMap(_) => map
+            .hamt_map_with_updates([(off_heap(key), off_heap(value))])
+            .expect("matched HAMT map"),
         // Caller validated `map` is a map; reachable only on a logic bug.
         _ => unreachable!("map_put_persistent called on a non-map"),
     }
@@ -277,11 +273,9 @@ pub fn map_update_persistent(map: &Term, key: &Term, value: Term) -> Option<Term
             if !hamt.contains_key(key) {
                 return None;
             }
-            let mut new_hamt = hamt.clone();
-            // The key already exists in the map (off-heap by construction);
-            // only the new value needs off-heaping. `insert` overwrites it.
-            new_hamt.insert(off_heap(key.clone()), off_heap(value));
-            Some(Term::hamt_map_offheap(new_hamt))
+            // `insert` overwrites the existing key. Both inputs use the
+            // unforgeable detached update shape.
+            map.hamt_map_with_updates([(off_heap(key.clone()), off_heap(value))])
         }
         _ => unreachable!("map_update_persistent called on a non-map"),
     }
@@ -295,16 +289,16 @@ pub fn map_update_persistent(map: &Term, key: &Term, value: Term) -> Option<Term
 pub fn map_remove_persistent(map: &Term, key: &Term) -> Term {
     match map.view() {
         ReprView::Map(sm) => make_map_sorted(map_remove(sm.as_slice().to_vec(), key)),
-        ReprView::HamtMap(hamt) => {
+        ReprView::HamtMap(_) => {
             // `without` shares the surviving interiors (already off-heap); no new
-            // interior is introduced, so `hamt_map_offheap` is sound + O(1) wrap.
+            // interior is introduced.
             // A HamtMap that drops below the 33-entry floor on removal stays a
             // HamtMap rather than demoting to a sorted Vec. That is
             // BEAM-observably identical: DREAM's `Term::eq`/`Ord`/`Hash` compare a
             // HamtMap and a SortedMap with the same key/value pairs as equal
             // (`term.rs` map-eq arm), so the representation choice is invisible to
             // pure-BEAM code. It matches the existing `maps:take/2` HAMT arm.
-            Term::hamt_map_offheap(hamt.without(key))
+            map.hamt_map_without(key).expect("matched HAMT map")
         }
         _ => unreachable!("map_remove_persistent called on a non-map"),
     }

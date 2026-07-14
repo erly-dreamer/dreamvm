@@ -186,9 +186,8 @@ pub fn maps_remove(key: Term, map: Term) -> Result<Term, Exception> {
 /// - Not a map: `BIF_P->fvalue = BIF_ARG_2; BIF_ERROR(BIF_P, BADMAP)`.
 ///
 /// Uses `map_repr` for the key lookup -- O(log n) for both representations.
-/// The HamtMap removal path clones + removes via `imbl::HashMap::without`,
-/// O(log n), and wraps the result with `hamt_map_offheap` (no whole-map
-/// re-off-heap: `without` only shares the source's already-off-heap interiors).
+/// The HamtMap removal path uses `hamt_map_without`, O(log n), with no
+/// whole-map re-off-heap: removal only shares the source's detached interiors.
 #[dreamvm_bif_macro::bif(module = "maps", name = "take", arity = 2, cost = 2)]
 pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
     match map.view() {
@@ -208,8 +207,8 @@ pub fn maps_take(key: Term, map: Term) -> Result<Term, Exception> {
             // O(log n) get then O(log n) remove -- no sort needed.
             if let Some(value) = hamt.get(&key) {
                 let value = value.clone();
-                let new_hamt = hamt.without(&key);
-                Ok(Term::tuple(vec![value, Term::hamt_map_offheap(new_hamt)]))
+                let new_map = map.hamt_map_without(&key).expect("matched HAMT map");
+                Ok(Term::tuple(vec![value, new_map]))
             } else {
                 Ok(atom_term("error"))
             }

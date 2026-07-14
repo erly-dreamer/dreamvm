@@ -9,8 +9,9 @@
 //! retain a borrow into a movable process heap. Fibers are pinned to the
 //! scheduler thread that first polls them, which permits ordinary `!Send`
 //! locals inside the body. The narrow `unsafe impl Send` used to hand the
-//! wrapper to its scheduler is audited in [`future`] and protected by runtime
-//! poll and drop checks.
+//! wrapper to its scheduler is audited in [`future`]. Polling enforces the
+//! scheduler-thread pin, while a wrong-thread drop contains the violation
+//! without touching thread-affine stack state.
 //!
 //! Process bodies normally receive a [`Fiber`] through
 //! `dreamvm_native::process::ProcessSpec::fiber`. The handle can also be used
@@ -32,8 +33,9 @@
 //! `docs/rust-interop/03-env-and-suspend.md` for author guidance.
 
 // The only unsafe code is the pinning-justified `Send` implementation on the
-// fiber-future wrapper. `future.rs` documents the invariant and enforces thread
-// identity on poll and drop. Everything else denies unsafe code.
+// fiber-future wrapper. `future.rs` documents the invariant, enforces thread
+// identity on poll, and safely contains a wrong-thread drop. Everything else
+// denies unsafe code.
 #![deny(unsafe_code)]
 
 pub mod channel;
@@ -42,7 +44,7 @@ pub mod handle;
 pub mod registry;
 
 pub use channel::{Desire, Resume};
-pub use future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberOutcome};
+pub use future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberOutcome, TestCoroutine};
 pub use handle::{
     CallError, Deadline, Fiber, RecvTimeout, UnroutableDest, exit_outcome, normal_result_term,
 };

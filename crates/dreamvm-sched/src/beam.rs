@@ -10,7 +10,7 @@ pub mod drive_ledger;
 mod environment;
 pub mod fiber;
 mod io;
-pub mod migration;
+mod migration;
 mod module_registry;
 mod pool;
 pub mod queue;
@@ -42,7 +42,7 @@ pub use dreamvm_node_substrate::{
 };
 pub use environment::{BifDispatch, Environment};
 pub use io::SchedulerIo;
-pub use migration::MigratableProcess;
+pub(crate) use migration::MigratableProcess;
 pub use module_registry::ModuleRegistry;
 // The native-callback-into-BEAM handle was RELOCATED to `dreamvm-node-substrate`
 // (Blocker A: `dreamvm-bif-ssl` cannot edge up to `dreamvm-sched`, but can reach

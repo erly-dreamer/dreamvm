@@ -69,17 +69,27 @@ impl OffHeapTerm {
         self.0
     }
 
-    /// Replace tuple element `pos` (1-based) with `val`, DETACHING `val` first so
-    /// the stored value stays fully off-heap. The only in-place mutator (ETS
-    /// `update_element` / `update_counter`); the detach keeps the off-heap
-    /// guarantee intact, so there is no `&mut Term` escape. A no-op if the inner
-    /// term is not a tuple (matching the pre-validated ETS call site).
+    /// Replace tuple element `pos` (1-based) with `val`, detaching both the
+    /// tuple and the replacement first. The fresh root preserves value
+    /// semantics when another [`OffHeapTerm`] clone shares the old root.
+    ///
+    /// This is the only mutation used by ETS `update_element` and
+    /// `update_counter`. A no-op if the inner term is not a tuple, matching the
+    /// pre-validated ETS call site.
     #[inline]
     pub fn set_tuple_element(&mut self, pos: usize, val: &Term) {
-        let detached = val.copy_into(&mut Arena::off_heap());
-        detached.debug_assert_off_heap("OffHeapTerm::set_tuple_element");
-        if let crate::repr_view::ReprViewMut::Tuple(elems) = self.0.view_mut() {
-            elems[pos - 1] = detached;
+        // Under `unsafe-arena`, cloning an off-heap boxed term shares its
+        // atomic `Arc<Boxed>` root. An `&mut OffHeapTerm` is therefore not by
+        // itself proof that the pointed-to tuple is unique. Re-detaching makes
+        // a fresh root before `view_mut` creates a mutable payload reference.
+        let mut root = Self::detach(&self.0).into_term();
+        let replacement = Self::detach(val).into_term();
+        // `root` came from a fresh detach and has one atomic root owner. Use the
+        // crate-private projection directly so public `Term::view_mut`'s COW
+        // step does not turn this off-heap value back into process-local storage.
+        if let crate::repr_view::ReprViewMut::Tuple(elems) = crate::tagged::view_mut(&mut root) {
+            elems[pos - 1] = replacement;
+            self.0 = root;
         }
     }
 }
@@ -199,6 +209,19 @@ mod tests {
         let t = Term::tuple(vec![Term::int(7), Term::nil()]);
         let off = OffHeapTerm::detach(&t);
         assert_eq!(off.into_term(), t);
+    }
+
+    /// Updating one clone must not mutate a sibling that shares the same
+    /// atomic boxed root under `unsafe-arena`.
+    #[test]
+    fn tuple_update_preserves_clone_value_semantics() {
+        let original = OffHeapTerm::detach(&Term::tuple2(Term::int(1), Term::int(2)));
+        let mut updated = original.clone();
+
+        updated.set_tuple_element(2, &Term::int(99));
+
+        assert_eq!(original, Term::tuple2(Term::int(1), Term::int(2)));
+        assert_eq!(updated, Term::tuple2(Term::int(1), Term::int(99)));
     }
 
     /// `Deref` lets a `&OffHeapTerm` read as a `&Term` at any read site.

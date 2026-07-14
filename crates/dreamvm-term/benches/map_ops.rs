@@ -63,11 +63,12 @@ fn map_insert(map: &Term, key: Term, val: Term) -> Term {
             }
             Term::map_from_sorted_unchecked(merged)
         }
-        ReprView::HamtMap(hamt) => {
-            let mut next = hamt.clone();
-            next.insert(key, val);
-            Term::hamt_map_offheap(next)
-        }
+        ReprView::HamtMap(_) => map
+            .hamt_map_with_updates([(
+                dreamvm_term::OffHeapTerm::detach(&key),
+                dreamvm_term::OffHeapTerm::detach(&val),
+            )])
+            .expect("matched HAMT map"),
         _ => map.clone(),
     }
 }

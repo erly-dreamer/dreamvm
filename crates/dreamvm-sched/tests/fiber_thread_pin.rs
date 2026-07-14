@@ -29,10 +29,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use corosensei::Coroutine;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, channel};
+use dreamvm_fiber::{Desire, FiberFuture, FiberOutcome, Resume, TestCoroutine, channel};
 use dreamvm_process::ProcessStatus;
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{RunResult, Scheduler};
@@ -45,6 +44,10 @@ type ThreadLog = Arc<Mutex<Vec<ThreadId>>>;
 
 fn ok_atom() -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ascii atom"))
+}
+
+fn test_fiber(coroutine: TestCoroutine, label: &str) -> FiberFuture {
+    FiberFuture::new(coroutine, label.to_owned())
 }
 
 /// A bare scheduler. The fiber tier (bootstrap BIF + synthetic
@@ -86,7 +89,7 @@ fn a_deferred_boot_fiber_takes_its_first_poll_on_the_relocated_thread() {
     // Park once on a sleep, so the body is RESUMED as well as started -- a
     // single-poll body would not exercise the "every later poll" half of the
     // invariant.
-    let coroutine = Coroutine::new(move |yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(move |yielder, ()| -> FiberOutcome {
         body_log
             .lock()
             .expect("log")
@@ -101,7 +104,7 @@ fn a_deferred_boot_fiber_takes_its_first_poll_on_the_relocated_thread() {
         assert!(matches!(channel::take_resume(), Resume::TimerFired));
         Ok(ok_atom())
     });
-    let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "boot_fiber".into()));
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "boot_fiber"));
 
     // --- BOOT PHASE (this thread). The fiber process runs its synthetic entry
     // and parks TrapWaiting on its own body, exactly as it would under
@@ -171,7 +174,7 @@ fn an_undeferred_boot_fiber_hard_asserts_when_the_scheduler_relocates() {
     let started = Arc::new(AtomicBool::new(false));
     let body_started = Arc::clone(&started);
 
-    let coroutine = Coroutine::new(move |yielder, ()| -> FiberOutcome {
+    let coroutine = TestCoroutine::new(move |yielder, ()| -> FiberOutcome {
         body_log
             .lock()
             .expect("log")
@@ -189,7 +192,7 @@ fn an_undeferred_boot_fiber_hard_asserts_when_the_scheduler_relocates() {
             .push(std::thread::current().id());
         Ok(ok_atom())
     });
-    let fiber_pid = spawn_fiber(&mut sched, FiberFuture::new(coroutine, "boot_fiber".into()));
+    let fiber_pid = spawn_fiber(&mut sched, test_fiber(coroutine, "boot_fiber"));
 
     // --- BOOT PHASE: the body starts HERE and pins to this thread.
     for _ in 0..64 {

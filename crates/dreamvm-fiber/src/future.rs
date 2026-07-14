@@ -10,13 +10,18 @@
 //!   thread because a scheduler does not migrate a process carrying a fiber.
 //! - An embedding host that moves an unstarted scheduler defers fiber polling
 //!   until the scheduler reaches its final drive thread.
-//! - Process exit and VM teardown drop a started fiber on its owning scheduler
-//!   thread.
+//! - Process exit and VM teardown normally drop a started fiber on its owning
+//!   scheduler thread.
 //! - Values held across a suspension are owned; no process-heap borrow enters
 //!   the coroutine stack.
 //!
-//! Poll and drop perform release-build thread checks. An unpolled coroutine has
-//! no live user stack and records its thread when first polled or dropped.
+//! Poll performs a release-build thread check before touching a started
+//! coroutine. If safe external code nevertheless moves a started future and
+//! drops it on another thread, [`Drop`] deliberately leaks the coroutine stack
+//! instead of running thread-affine destructors there. This containment makes
+//! the `Send` implementation sound for all safe callers; the scheduler's normal
+//! same-thread teardown still runs those destructors. An unpolled coroutine has
+//! no live user stack and records its thread when first polled.
 //! Thread pinning is required because a stackful body may hold `!Send` values,
 //! such as `Rc`, across a suspension. ADR 0033 records the decision.
 #![allow(unsafe_code)]
@@ -53,12 +58,34 @@ pub type FiberOutcome = Result<Term, Exception>;
 /// unit -- the yield is just "I parked; the desire is in the channel".
 type FiberCoroutine = Coroutine<(), (), FiberOutcome>;
 
+/// A raw coroutine body for scheduler integration tests.
+///
+/// The private inner type keeps corosensei out of the public process facade,
+/// while the `Send` bound proves every pre-poll capture may follow an unstarted
+/// scheduler to its final thread. Application code should use `ProcessSpec`'s
+/// fiber constructor instead.
+#[doc(hidden)]
+pub struct TestCoroutine(FiberCoroutine);
+
+impl TestCoroutine {
+    /// Build a raw test coroutine whose pre-poll captures are thread-safe.
+    pub fn new<F>(body: F) -> Self
+    where
+        F: FnOnce(&corosensei::Yielder<(), ()>, ()) -> FiberOutcome + Send + 'static,
+    {
+        Self(Coroutine::new(body))
+    }
+}
+
 /// A fiber body adapted to the scheduler's trap-future interface.
 ///
 /// Runtime code installs this value as a process's pending trap. The scheduler
 /// polls it with the ambient resume channel installed.
 pub struct FiberFuture {
-    coroutine: FiberCoroutine,
+    /// `Option` lets `Drop` take and leak a suspended coroutine if a safe caller
+    /// violates the runtime's thread-home lifecycle. It is `Some` for every
+    /// live future and becomes `None` only during that containment path.
+    coroutine: Option<FiberCoroutine>,
     /// The owning thread, recorded on first poll. An unstarted coroutine has no
     /// live user stack and may move before this value is set.
     pinned_to: Option<ThreadId>,
@@ -85,17 +112,21 @@ pub struct FiberBuild {
     pub on_pre_ack_fault: Option<Box<dyn FnOnce(OwnedTerm) + Send>>,
 }
 
-// SAFETY: the module-level safety section states the poll and drop invariants;
-// `assert_pinned_thread` enforces them in release builds.
+// SAFETY: the module-level safety section states the lifecycle invariants.
+// `assert_pinned_thread` protects polling in release builds, and `Drop`
+// contains a wrong-thread teardown without touching the suspended stack.
 unsafe impl Send for FiberFuture {}
 
 impl FiberFuture {
-    /// Wrap an already-built coroutine as the trap future (the raw
-    /// scheduler-test path: no init handshake). `label` names the process in
-    /// assertion messages. Production spawns go through [`from_body`](Self::from_body).
-    pub fn new(coroutine: FiberCoroutine, label: String) -> Self {
+    /// Wrap an already-built coroutine as the trap future (the raw scheduler
+    /// test path, with no initialization handshake). `label` names the process
+    /// in assertion messages. Production spawns go through
+    /// [`from_body`](Self::from_body).
+    ///
+    #[doc(hidden)]
+    pub fn new(coroutine: TestCoroutine, label: String) -> Self {
         Self {
-            coroutine,
+            coroutine: Some(coroutine.0),
             pinned_to: None,
             label,
             on_pre_ack_fault: None,
@@ -135,7 +166,7 @@ impl FiberFuture {
             body(&mut fiber)
         });
         Ok(Self {
-            coroutine,
+            coroutine: Some(coroutine),
             pinned_to: None,
             label,
             on_pre_ack_fault,
@@ -177,7 +208,12 @@ impl Future for FiberFuture {
         // The body runs user code on the coroutine stack: a panic must cross
         // back as a caught outcome, not unwind into the scheduler slot
         // (`resume_completed_traps` carries no catch_unwind of its own).
-        let resumed = std::panic::catch_unwind(AssertUnwindSafe(|| this.coroutine.resume(())));
+        let resumed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            this.coroutine
+                .as_mut()
+                .expect("live fiber retains its coroutine")
+                .resume(())
+        }));
         match resumed {
             Ok(CoroutineResult::Yield(())) => Poll::Pending,
             Ok(CoroutineResult::Return(outcome)) => Poll::Ready(outcome),
@@ -206,11 +242,19 @@ impl Future for FiberFuture {
 
 impl Drop for FiberFuture {
     fn drop(&mut self) {
-        // Invariant (2): the drop runs on the pinned thread (the kill path
-        // drops pending_trap under the owning scheduler's &mut). Dropping
-        // the inner coroutine force-unwinds a suspended stack so its
-        // destructors run (spike-verified).
-        self.assert_pinned_thread("dropped");
+        // The runtime drops pending fibers on their owning scheduler thread,
+        // where dropping the coroutine force-unwinds the suspended stack and
+        // runs its destructors. `FiberFuture: Send` is also a public safe
+        // capability, though, so memory safety cannot depend solely on that
+        // lifecycle convention. A wrong-thread drop must not touch a stack
+        // containing arbitrary `!Send` locals; leak it instead. This is an
+        // invariant-break fallback, not the normal teardown path.
+        if let Some(pinned) = self.pinned_to
+            && pinned != std::thread::current().id()
+            && let Some(coroutine) = self.coroutine.take()
+        {
+            std::mem::forget(coroutine);
+        }
     }
 }
 
@@ -240,7 +284,7 @@ mod tests {
     /// term -- the yield/desire/resume round trip over the ambient channel.
     #[test]
     fn parks_with_a_desire_then_completes() {
-        let coroutine = FiberCoroutine::new(|yielder, ()| {
+        let coroutine = TestCoroutine::new(|yielder, ()| {
             let first = channel::take_resume();
             assert!(matches!(first, Resume::Start));
             channel::record_desire(Desire::SleepMs(1));
@@ -267,7 +311,7 @@ mod tests {
     /// {rust_panic, Msg} exception -- never an unwind into the caller.
     #[test]
     fn a_body_panic_is_caught_as_rust_panic() {
-        let coroutine = FiberCoroutine::new(|_yielder, ()| {
+        let coroutine = TestCoroutine::new(|_yielder, ()| {
             let _ = channel::take_resume();
             panic!("smoke me a kipper");
         });
@@ -328,7 +372,7 @@ mod tests {
             }
         }
 
-        let coroutine = FiberCoroutine::new(|yielder, ()| {
+        let coroutine = TestCoroutine::new(|yielder, ()| {
             let _probe = Probe;
             let _ = channel::take_resume();
             channel::record_desire(Desire::MailboxAny { deadline_ms: None });
@@ -344,6 +388,44 @@ mod tests {
             DROPS.load(Ordering::SeqCst),
             1,
             "the suspended stack's destructors must run on drop"
+        );
+    }
+
+    /// `FiberFuture: Send` is a safe public capability. If a caller moves a
+    /// suspended fiber anyway, its wrong-thread drop must contain the lifecycle
+    /// violation without touching thread-affine coroutine state.
+    #[test]
+    fn wrong_thread_drop_leaks_instead_of_unwinding_the_suspended_stack() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Probe(Arc<AtomicUsize>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let probe_drops = Arc::clone(&drops);
+        let coroutine = TestCoroutine::new(move |yielder, ()| {
+            let _probe = Probe(probe_drops);
+            let _ = channel::take_resume();
+            channel::record_desire(Desire::MailboxAny { deadline_ms: None });
+            yielder.suspend(());
+            unreachable!("the test drops the fiber from another thread");
+        });
+        let mut fut = FiberFuture::new(coroutine, "moved_after_poll".into());
+        let (polled, _) = poll_once(&mut fut, Resume::Start);
+        assert!(matches!(polled, Poll::Pending));
+
+        std::thread::spawn(move || drop(fut))
+            .join()
+            .expect("wrong-thread containment must not panic");
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "wrong-thread drop must not run destructors on the coroutine stack"
         );
     }
 }

@@ -100,7 +100,7 @@ mod tests {
 
     fn trivial_fiber() -> FiberFuture {
         // A body that completes immediately with `ok` on its first poll.
-        let coroutine = corosensei::Coroutine::new(|_yielder, ()| {
+        let coroutine = crate::TestCoroutine::new(|_yielder, ()| {
             let _ = channel::take_resume();
             Ok(Term::atom(
                 erly_symbols::Atom::from_utf8(b"ok").expect("ascii atom"),

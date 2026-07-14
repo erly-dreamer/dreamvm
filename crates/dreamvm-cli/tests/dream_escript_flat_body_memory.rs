@@ -19,7 +19,7 @@
 //! several GB of Rust-heap churn (invisible to `erlang:memory/0`, since the
 //! cons/HAMT interiors live in arena/off-heap pools the BEAM accounting does not
 //! total) and was reaped by the OOM killer. The fix off-heaps only the
-//! newly-inserted pair and wraps the result via `Term::hamt_map_offheap` (no
+//! newly-inserted pair and applies it via `Term::hamt_map_with_updates` (no
 //! whole-map copy), so the body runs near the runtime's constant baseline.
 //!
 //! ## Why poll RSS
@@ -144,6 +144,6 @@ fn dream_escript_flat_body_rss_bounded() {
         "dreamvm escript flat body peaked at {peak_kb} KiB RSS, over the \
          {RSS_CAP_KB} KiB bound -- the per-statement whole-map re-copy \
          regression (put_map_* via Term::hamt_map instead of \
-         Term::hamt_map_offheap) is back",
+         Term::hamt_map_with_updates) is back",
     );
 }

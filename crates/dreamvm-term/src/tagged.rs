@@ -1109,9 +1109,23 @@ fn deep_copy_boxed(b: &Boxed) -> Boxed {
             }
             Boxed::NativeRecord(r2)
         }
-        // HamtMap interiors are off-heap `Box`-RAII (C1.6, section 9.9.2); a
-        // clone shares them, which is sound across the boundary.
-        Boxed::HamtMap(hamt) => Boxed::HamtMap(hamt.clone()),
+        // HAMT nodes are structurally shared, so rebuild every entry in the
+        // heap-independent form rather than trusting the source's provenance.
+        // This keeps detachment sound even when an unsafe fast-path constructor
+        // received a bad map. The nested off-heap scopes also preserve the
+        // invariant when this outer copy targets a process Region.
+        Boxed::HamtMap(hamt) => {
+            let copied = hamt
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.copy_into(&mut crate::Arena::off_heap()),
+                        v.copy_into(&mut crate::Arena::off_heap()),
+                    )
+                })
+                .collect();
+            Boxed::HamtMap(copied)
+        }
         // No interior `Term`: an ordinary clone (Arc bump / value copy).
         _ => clone_boxed(b),
     }
@@ -1290,7 +1304,12 @@ pub(crate) fn contains_poison_word(t: &Term) -> bool {
                     Boxed::NativeRecord(rec) => {
                         work.extend(rec.fields.iter().map(|(_, v)| v.raw_word()))
                     }
-                    // HamtMap interiors are off-heap Box-RAII; never arena-resident.
+                    Boxed::HamtMap(hamt) => {
+                        for (k, v) in hamt.iter() {
+                            work.push(k.raw_word());
+                            work.push(v.raw_word());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1409,7 +1428,12 @@ pub(crate) fn first_arena_resident(t: &Term) -> Option<usize> {
                         }
                     }
                     Boxed::Fun(c) => work.extend(c.env.iter().map(Term::raw_word)),
-                    // HamtMap interiors are off-heap Box-RAII; never arena-resident.
+                    Boxed::HamtMap(hamt) => {
+                        for (k, v) in hamt.iter() {
+                            work.push(k.raw_word());
+                            work.push(v.raw_word());
+                        }
+                    }
                     _ => {}
                 }
             }

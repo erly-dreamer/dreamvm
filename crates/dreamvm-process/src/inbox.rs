@@ -250,6 +250,14 @@ impl StagedExitReason {
         }
     }
 
+    fn from_detached(reason: dreamvm_term::OffHeapTerm) -> Self {
+        match reason.as_term().view() {
+            ReprView::Atom(atom) if atom.atom().as_str() == "normal" => Self::Normal,
+            ReprView::Atom(atom) if atom.atom().as_str() == "kill" => Self::Kill,
+            _ => Self::Abnormal(reason),
+        }
+    }
+
     fn into_reason(self) -> ExitReason {
         match self {
             Self::Normal => ExitReason::Normal,
@@ -380,6 +388,34 @@ impl StagedSignal {
                 token: StagedMsgToken::detach(token),
                 priority,
             },
+        })
+    }
+
+    pub(crate) fn exit_detached(
+        from: dreamvm_term::Pid,
+        reason: dreamvm_term::OffHeapTerm,
+        link_exit: bool,
+        priority: bool,
+    ) -> Self {
+        Self(StagedSignalKind::Exit {
+            from,
+            reason: StagedExitReason::from_detached(reason),
+            link_exit,
+            normal_kills: false,
+            trace_token: None,
+            priority,
+        })
+    }
+
+    pub(crate) fn down_detached(
+        ref_id: erly_symbols::Ref,
+        object: MonitorObject,
+        reason: dreamvm_term::OffHeapTerm,
+    ) -> Self {
+        Self(StagedSignalKind::Down {
+            ref_id,
+            object,
+            reason,
         })
     }
 
@@ -537,9 +573,23 @@ impl InboxProducer {
     /// does. Arrival order among concurrent producers is the lock-acquisition
     /// order the `Mutex` serialises.
     pub fn stage_message_token(&self, term: Term, token: MsgToken, priority: bool) {
+        self.stage_detached_message_token(
+            dreamvm_term::OffHeapTerm::detach(&term),
+            token,
+            priority,
+        );
+    }
+
+    /// Stage a message already detached by a cross-thread transport envelope.
+    pub(crate) fn stage_detached_message_token(
+        &self,
+        term: dreamvm_term::OffHeapTerm,
+        token: MsgToken,
+        priority: bool,
+    ) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
         guard.push(StagedEntry::Message {
-            term: dreamvm_term::OffHeapTerm::detach(&term),
+            term,
             token: StagedMsgToken::detach(token),
             priority,
         });
@@ -553,8 +603,13 @@ impl InboxProducer {
     /// kill preempting) is applied by [`Inbox::ingest`] via [`Inbox::push_signal`]
     /// at fold time, so it is identical to a directly-pushed signal.
     pub fn stage_signal(&self, signal: Signal) {
+        self.stage_detached_signal(StagedSignal::detach(signal));
+    }
+
+    /// Stage a signal already converted to its detached transfer form.
+    pub(crate) fn stage_detached_signal(&self, signal: StagedSignal) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
-        guard.push(StagedEntry::Signal(Box::new(StagedSignal::detach(signal))));
+        guard.push(StagedEntry::Signal(Box::new(signal)));
         self.staged_len.store(guard.len(), Ordering::Release);
     }
 
