@@ -1,12 +1,10 @@
-# jiffy encode/decode memory-churn: borrow-encode + Term-native decode (task #51)
+# jiffy encode/decode memory churn
 
-Date: 2026-07-11. Lane JP. Target: the `jiffy_encdec` NIF-floor row
-(`docs/perf/runs/nif-perf-floor-2026-07-10.md` B7), baseline **3.04x ins /
-6.64x cyc** vs the real jiffy 2.0.1 C NIF -- over the 2.0x budget, with the
-cyc-ratio at ~2.2x the ins-ratio flagging a MEMORY-bound gap (allocation /
-copy churn, not instruction count). The meter: `scripts/perf-nif.sh` jiffy row
-(200-record ~23 KB JSON document x 2000 encode+decode iters), OTP running the
-real jiffy 2.0.1 beam + C NIF at `~/.cache/dream-nif-perf/jiffy_build`.
+Date: 2026-07-11. The `jiffy_encdec` row started at **3.04x instructions /
+6.64x cycles** against the real jiffy 2.0.1 C NIF. The much larger cycle gap
+pointed to allocation and copy churn rather than instruction count alone. The
+meter is the `scripts/perf-nif.sh` jiffy row: a roughly 23 KiB JSON document
+with 200 records, encoded and decoded 2,000 times.
 
 ## Result
 

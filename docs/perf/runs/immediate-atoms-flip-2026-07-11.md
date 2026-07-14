@@ -1,10 +1,8 @@
 # Immediate atoms (term-model) -- the flip, 2026-07-11
 
-Lane IA3 (task #40), wave-5 STRUCTURAL. Follow-on to
-`immediate-atoms-2026-07-10.md` (step-a: cached constant atoms) and
-`immediate-atoms-stepb-2026-07-11.md` (step-b: the atom registry + the three
-walls + the staged recipe). This doc carries the **Wall-3 oracle audit**
-(mandatory pre-flip gate) and the per-commit landing of the flip.
+This run follows two exploratory measurements: cached constant atoms, then the
+atom registry and its three compatibility constraints. It records the map-key
+ordering audit and the staged atom-representation change.
 
 ---
 

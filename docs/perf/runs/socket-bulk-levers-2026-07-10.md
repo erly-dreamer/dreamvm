@@ -1,10 +1,9 @@
 # Socket bulk levers -- honest baselines + list-mode consing, 2026-07-10
 
-Lane SOCK. The networking follow-through after the gen_tcp sustained-load fix
-(`gentcp-deadlock-fix-2026-07-10.md`): re-size the socket/TLS subsystem rows off
-the one-short-connection cap, take honest bulk baselines, then the list-mode
-consing lever (#37), the accepted-socket active-default parity check (#43), and
-the trap fast-path stretch (#44).
+This run followed the gen_tcp sustained-load fix. It resized the socket and TLS
+rows beyond a single short connection, established bulk baselines, then
+measured list-mode consing, accepted-socket active defaults, and the trap fast
+path.
 
 ## CRITICAL FINDING FIRST -- the gen_tcp fix is INCOMPLETE on the `erl -eval` path
 

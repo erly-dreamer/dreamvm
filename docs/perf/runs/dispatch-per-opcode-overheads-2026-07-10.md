@@ -1,17 +1,13 @@
-# Interpreter per-opcode dispatch overheads: DispatchStep drop glue, view over-classification, bs_start_match3 resume no-op, 2026-07-10
+# Interpreter per-opcode dispatch overheads
 
-Lane DISP. Target: the cross-cutting per-opcode interpreter overheads Lane P
-surfaced (task #39) in the LEADS section of
-`docs/perf/runs/binparse-unboxed-context-2026-07-10.md` -- fresh
-frame-pointer attribution that post-dates ADR 0018's dispatch-lever audit.
-These tax EVERY interpreted row (binparse, the compat-tree, erl_scan/erl_parse,
-mix compile), so the gauge is the binparse row (22.3x, dispatch-dominated,
-after Lane P's de-boxing) with the JIT-native rows fib/mutual as controls that
-must stay flat and sieve as a mixed control.
+Date: 2026-07-10. Frame-pointer profiles found costs paid by every interpreted
+opcode: `DispatchStep` drop glue, an over-classified term view, and a redundant
+`bs_start_match3` resume. The gauge is the dispatch-dominated binparse row,
+with the JIT-native fib and mutual-recursion rows as controls and sieve as a
+mixed control.
 
-Branch `agent-slot-4`, base main `02628de3` (Lane P's binparse work --
-int-fast path + in-place bs_match + stack-inline writes -- is already on main,
-so this is the post-Lane-P interpreter, and the LEADS' attributions reproduce).
+The baseline includes the integer fast path, in-place binary matching, and
+stack-inline writes that preceded this measurement.
 
 ## Result (boot-subtracted `instructions:u`, `+S1`, REPEAT=5)
 

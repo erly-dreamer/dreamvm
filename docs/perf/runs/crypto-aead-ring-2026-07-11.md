@@ -1,8 +1,7 @@
 # crypto AEAD: route mainline AES-GCM through ring::aead -- 2026-07-11
 
-Lane CA. Task #50: the `crypto_aead` NIF surface measured **~28x** OTP's
-instruction count on the perf floor (`nif-perf-floor-2026-07-10.md`), the single
-GROSSLY-OFF surface. The profile put 88% of the cost inside the RustCrypto
+The `crypto_aead` NIF surface measured roughly **28x** OTP's instruction count,
+the largest gap in the NIF comparison. The profile put 88% of the cost inside the RustCrypto
 `aes-gcm` primitives (one-block-at-a-time autodetect dispatch, separate CTR +
 GHASH passes) and only ~2.4% in DREAM glue -- a crypto-LIBRARY bulk-throughput
 gap, not a native-boundary gap. This lane routes the mainline AES-GCM shape

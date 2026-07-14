@@ -1,9 +1,9 @@
 # Trap-slot unification + file/pg completion wake + bounded spine close-out -- 2026-07-11
 
 Lane FP (tasks #52 + #53). Consolidates the trap-completion slot+wake
-discipline into ONE shared helper in `dreamvm-bif-inet`, routes the file / pg /
-sendfile / copy producers through it, and closes the remaining bounded off-slot
-list-spine rows from the `trap-result-leak-fix-2026-07-10.md` class table.
+discipline into one shared helper in `dreamvm-bif-inet`, routes the file, pg,
+sendfile, and copy producers through it, and closes the remaining bounded
+off-slot list-spine cases.
 
 ## Headline finding -- the premise was wrong; the fix is still worth landing
 
@@ -92,7 +92,7 @@ which is what led to the tokio probe and the premise correction above.)
 
 ## Class inventory -- rows closed by this lane
 
-Updates to `trap-result-leak-fix-2026-07-10.md`'s table. `FIXED` = closed here.
+The table below records the cases closed by this change.
 
 ### Trap-future results (S1 producer-side split)
 

@@ -24,8 +24,8 @@ min of 5. Profiles `perf record -F 3999 -e cycles:u` + `perf report --no-childre
 | ring 1e3x5e4|   609,957,506 |   610,099,964 |  +0.02%  |     ~0%        |   --          |
 | pingpong 1e5|    17,710,023 |    17,721,482 |  +0.06%  |     ~0%        |   --          |
 
-The unfair ceiling is lane SEAM's measured `DREAM_JIT_FAST_RESUME` flag
-(`seam-native-resume-2026-07-10.md`: callext -9.0%, fib -18.0%). The fair version
+The earlier `DREAM_JIT_FAST_RESUME` experiment measured an unfair ceiling of
+-9.0% for callext and -18.0% for fib. The fair version
 captures ~83% of the callext ceiling and ~95% of the fib ceiling; the residual is
 the honest cost of consulting the world-quiet gate per refill instead of looping
 blind. `mutual` (recursion, no ceiling was flagged) posts a clean -14.0%.
@@ -158,8 +158,8 @@ predecessor of this lane -- two blind batch loops that never re-checked the worl
 The fair default-on version supersedes them entirely, so per the stewardship
 pre-1.0 "dead variants get deleted" rule the env flag + `fast_resume_limit()` are
 REMOVED. No test rig still needs the blind flag: the ceiling it measured is
-recorded in `seam-native-resume-2026-07-10.md`, and the fair-vs-base A/B above is
-the only measurement this lane needs.
+recorded by the unfair-ceiling values above. The fair-versus-base A/B is the
+measurement retained here.
 
 ## Validation
 

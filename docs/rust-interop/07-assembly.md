@@ -341,9 +341,10 @@ It also refuses `panic = "abort"` in `RUSTFLAGS` or
 `CARGO_BUILD_RUSTFLAGS`, because DREAM's native panic boundary requires
 unwinding. See [Failures, exits, and cancellation](05-lifecycle.md).
 
-Native application code should depend on the public `dreamvm-native` facade.
-The current exception for authoring environment-aware BIFs is recorded in
-[Known issues](known-issues.md#bif-authoring-bypasses-the-one-dependency-sdk).
+Native application code, including environment-aware BIFs, should depend on
+the public `dreamvm-native` facade. The
+[native call-context guide](03-env-and-suspend.md) shows the one-dependency BIF
+surface and its scheduler rules.
 
 ## Start bundled applications
 

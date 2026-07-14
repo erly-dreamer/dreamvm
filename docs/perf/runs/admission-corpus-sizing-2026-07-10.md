@@ -1,7 +1,6 @@
 # Admission-generalization corpus sizing (task #31, measure-only)
 
-Static model of DREAM's JIT **native-recursion admission** (post lane-S
-widening, `sieve-native-recursion-2026-07-10.md`) applied to real OTP-29.0.1
+Static model of DREAM's widened JIT **native-recursion admission** applied to real OTP-29.0.1
 `.beam` code. Answers: what fraction of recursive OTP code does recursion mode
 accept today, and which reject reason, if lifted next, unlocks the most. No VM
 code changed; no DREAM execution -- the corpus is read with OTP's own

@@ -9,13 +9,10 @@ allocator-side retention of exactly the regions the collector kept discarding,
 which in-collector retention was meant to capture allocator-agnostically and
 stack with.
 
-**Headline (breakthrough-watch, evidence-first): the lever is GONE.** The
-92,109-fault sieve pressure was a PRE-#30 artifact -- the interpreter-path list
-churn from the filter-shim deopt+demote cascade. #30 (filter cap raise, landed
-`seam-native-resume-2026-07-10.md`) made sieve filter native-complete and
-collapsed the whole workload from 4.09B -> 852M instructions AND, unmeasured
-until now, its page faults from 92,109 -> ~5,000 and its peak RSS from 377 MiB
--> 38 MiB. On CURRENT main, the entire sieve 16000 *compute* adds only ~684
+The pressure disappeared after the filter-cap change made sieve native-complete.
+The workload fell from 4.09B to 852M instructions, its page faults fell from
+92,109 to roughly 5,000, and peak RSS fell from 377 MiB to 38 MiB. On the
+measured main revision, the entire sieve 16000 compute phase adds only about 684
 page faults over the ~4,524 boot floor, and slab alloc/free is ~0.9% of
 self-time (glibc `malloc`+`cfree`, or `mi_*` under mimalloc). glibc already
 recycles the 64 KiB slabs without re-faulting. **In-collector region retention
@@ -217,8 +214,7 @@ The dominant sieve self-time (`Region::bump` 14-17%, `tagged::view` 10%,
 `Term::drop`/`clone` ~10%) is CONS/REGION-path territory (the Region::len
 cache + reclaim_dead leads in this doc), NOT atoms: lane IA verified
 sieve's hot loop carries zero atoms and its cached-atom step moved the
-row 0.0% (`immediate-atoms-2026-07-10.md` corrects this line's original
-#40 attribution).
+row 0.0%, correcting the original attribution to atom handling.
 
 ## Correctness / validation
 
