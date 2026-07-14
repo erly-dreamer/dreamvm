@@ -268,6 +268,10 @@ Non-ejected builds use a self-cleaning workspace under
 silently place the generated Cargo target in the system temporary directory.
 `--scratch-dir` overrides `DREAM_BUILD_SCRATCH_DIR`, which overrides that
 default. Scratch placement is build-host policy and is not a manifest field.
+Ejected workspaces are synchronized in place: byte-identical Cargo inputs keep
+their metadata, changed generated files are updated, and stale bundled source
+or application files are removed. This is what lets Cargo reuse an ejected
+workspace's release artifacts across assembly runs.
 
 The chosen Rust target and any explicitly selected external producer tools are
 build-host requirements. Omitted Mix tools route through the current DREAM

@@ -392,6 +392,13 @@ created it and rebuilt without an OTP or Elixir installation. If the manifest
 uses local native paths, copy the surrounding application tree as well so those
 relative paths still resolve.
 
+Running the same ejected build again updates the project in place. Generated
+files whose bytes have not changed keep their filesystem metadata, so Cargo can
+reuse the release graph. Changed source and payload files are replaced, and
+files no longer present in the source or application bundle are removed. Treat
+the ejected files as generated output; make application changes in the source
+manifest and projects, then run `dreamvm build` again.
+
 For an OTP or Elixir profile, the assembled executable exposes its provenance
 through `dreamvm:build_info/0`:
 

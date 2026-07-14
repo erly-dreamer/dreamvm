@@ -1176,27 +1176,106 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
     let dreamvm =
         std::path::PathBuf::from(metadata.target_directory.as_str()).join("debug/dreamvm");
     let output = format!("build/bin/gleam-interop{}", std::env::consts::EXE_SUFFIX);
-    let assembly = Command::new("mise")
-        .current_dir(&example)
-        .arg("exec")
-        .arg("--")
-        .arg(&dreamvm)
-        .args([
-            "build",
-            "--manifest",
-            "dream.build.toml",
-            "--eject",
-            "build/assembled",
-            "--output",
-            output.as_str(),
-        ])
-        .status()
-        .map_err(|error| format!("failed to assemble Gleam interop example: {error}"))?;
+    let assemble = || {
+        Command::new("mise")
+            .current_dir(&example)
+            .arg("exec")
+            .arg("--")
+            .arg(&dreamvm)
+            .args([
+                "build",
+                "--manifest",
+                "dream.build.toml",
+                "--eject",
+                "build/assembled",
+                "--output",
+                output.as_str(),
+            ])
+            .status()
+            .map_err(|error| format!("failed to assemble Gleam interop example: {error}"))
+    };
+    let assembly = assemble()?;
     if !assembly.success() {
         return Err(format!(
             "Gleam interop assembly failed (exit {})",
             assembly.code().unwrap_or(-1)
         ));
+    }
+
+    // A repeated ejection is the normal edit/build loop. Protect representative
+    // Cargo inputs against writes, then invalidate only the source-bundle
+    // marker. The second assembly must rescan the bundle without replacing
+    // byte-identical sources or generated files.
+    let assembled = example.join("build/assembled");
+    let mut unchanged_inputs = vec![
+        assembled.join("Cargo.toml"),
+        assembled.join("Cargo.lock"),
+        assembled.join("src/main.rs"),
+        assembled.join(".cargo/config.toml"),
+        assembled.join(".dreamvm/runtime/otp.zip"),
+        assembled.join(".dreamvm/source/dreamvm/crates/dreamvm-cli/src/lib.rs"),
+    ];
+    let applications = assembled.join(".dreamvm/applications");
+    for entry in std::fs::read_dir(&applications)
+        .map_err(|error| format!("cannot inspect generated Gleam applications: {error}"))?
+    {
+        let entry = entry
+            .map_err(|error| format!("cannot inspect generated Gleam application: {error}"))?;
+        if entry
+            .file_type()
+            .map_err(|error| format!("cannot inspect {}: {error}", entry.path().display()))?
+            .is_file()
+        {
+            unchanged_inputs.push(entry.path());
+        }
+    }
+    unchanged_inputs.sort();
+    let mut original_permissions = Vec::with_capacity(unchanged_inputs.len());
+    for path in &unchanged_inputs {
+        let metadata = std::fs::metadata(path).map_err(|error| {
+            format!("cannot inspect generated input {}: {error}", path.display())
+        })?;
+        let permissions = metadata.permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(path, read_only).map_err(|error| {
+            format!("cannot protect generated input {}: {error}", path.display())
+        })?;
+        original_permissions.push((path.clone(), permissions));
+    }
+    std::fs::write(
+        assembled.join(".dreamvm/source/.bundle-sha256"),
+        "rescan-without-recopying\n",
+    )
+    .map_err(|error| format!("cannot invalidate the generated source marker: {error}"))?;
+
+    let second_assembly = assemble();
+    let metadata_preserved = unchanged_inputs.iter().all(|path| {
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly())
+    });
+    let mut restore_error = None;
+    for (path, permissions) in original_permissions {
+        if let Err(error) = std::fs::set_permissions(&path, permissions) {
+            restore_error = Some(format!(
+                "cannot restore generated input permissions for {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    if let Some(error) = restore_error {
+        return Err(error);
+    }
+    let second_assembly = second_assembly?;
+    if !second_assembly.success() {
+        return Err(format!(
+            "warm Gleam interop assembly failed (exit {})",
+            second_assembly.code().unwrap_or(-1)
+        ));
+    }
+    if !metadata_preserved {
+        return Err(
+            "warm Gleam interop assembly replaced an unchanged generated Cargo input".to_owned(),
+        );
     }
 
     let clean = tempfile::tempdir()

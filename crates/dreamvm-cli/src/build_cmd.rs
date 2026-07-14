@@ -639,16 +639,19 @@ fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Re
     let source_dir = crate_dir.join(".dreamvm/source");
     let archive_hash = sha256_hex(archive_bytes);
     let hash_marker = source_dir.join(".bundle-sha256");
-    if std::fs::read_to_string(&hash_marker).is_ok_and(|existing| existing.trim() == archive_hash) {
-        return Ok(());
-    }
-    if source_dir.exists() {
-        std::fs::remove_dir_all(&source_dir).map_err(|error| {
+    if std::fs::symlink_metadata(&source_dir).is_ok_and(|metadata| !metadata.file_type().is_dir()) {
+        std::fs::remove_file(&source_dir).map_err(|error| {
             format!(
-                "cannot replace bundled source directory {}: {error}",
+                "cannot replace bundled source path {}: {error}",
                 source_dir.display()
             )
         })?;
+    }
+    if std::fs::symlink_metadata(&hash_marker).is_ok_and(|metadata| metadata.file_type().is_file())
+        && std::fs::read_to_string(&hash_marker)
+            .is_ok_and(|existing| existing.trim() == archive_hash)
+    {
+        return Ok(());
     }
     std::fs::create_dir_all(&source_dir).map_err(|error| {
         format!(
@@ -660,30 +663,115 @@ fn materialize_runtime_source_from(crate_dir: &Path, archive_bytes: &[u8]) -> Re
     let cursor = std::io::Cursor::new(archive_bytes);
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|error| format!("invalid embedded source archive: {error}"))?;
+    let mut files = std::collections::BTreeMap::new();
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("cannot read embedded source entry {index}: {error}"))?;
         let relative = entry
             .enclosed_name()
-            .ok_or_else(|| format!("unsafe path in embedded source archive: {}", entry.name()))?;
-        let output = source_dir.join(relative);
+            .ok_or_else(|| format!("unsafe path in embedded source archive: {}", entry.name()))?
+            .to_path_buf();
         if entry.is_dir() {
-            std::fs::create_dir_all(&output)
-                .map_err(|error| format!("cannot create {}: {error}", output.display()))?;
             continue;
+        }
+        if relative == Path::new(".bundle-sha256") {
+            return Err(
+                "embedded source archive contains reserved path .bundle-sha256".to_string(),
+            );
+        }
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(|error| {
+            format!(
+                "cannot read embedded source entry {}: {error}",
+                relative.display()
+            )
+        })?;
+        if files.insert(relative.clone(), bytes).is_some() {
+            return Err(format!(
+                "embedded source archive contains duplicate path {}",
+                relative.display()
+            ));
+        }
+    }
+
+    let expected: std::collections::BTreeSet<_> = files.keys().cloned().collect();
+    prune_generated_source_tree(&source_dir, &source_dir, &expected)?;
+    for (relative, bytes) in files {
+        let output = source_dir.join(relative);
+        if std::fs::symlink_metadata(&output).is_ok_and(|metadata| metadata.is_dir()) {
+            std::fs::remove_dir_all(&output)
+                .map_err(|error| format!("cannot replace {}: {error}", output.display()))?;
+        } else if std::fs::symlink_metadata(&output)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            std::fs::remove_file(&output)
+                .map_err(|error| format!("cannot replace {}: {error}", output.display()))?;
         }
         if let Some(parent) = output.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
-        let mut file = std::fs::File::create(&output)
-            .map_err(|error| format!("cannot create {}: {error}", output.display()))?;
-        std::io::copy(&mut entry, &mut file)
+        write_bytes_if_changed(&output, &bytes)
             .map_err(|error| format!("cannot extract {}: {error}", output.display()))?;
     }
-    std::fs::write(&hash_marker, format!("{archive_hash}\n"))
+    if std::fs::symlink_metadata(&hash_marker).is_ok_and(|metadata| metadata.is_dir()) {
+        std::fs::remove_dir_all(&hash_marker)
+            .map_err(|error| format!("cannot replace {}: {error}", hash_marker.display()))?;
+    } else if std::fs::symlink_metadata(&hash_marker)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        std::fs::remove_file(&hash_marker)
+            .map_err(|error| format!("cannot replace {}: {error}", hash_marker.display()))?;
+    }
+    write_bytes_if_changed(&hash_marker, format!("{archive_hash}\n").as_bytes())
         .map_err(|error| format!("cannot write {}: {error}", hash_marker.display()))?;
+    Ok(())
+}
+
+fn prune_generated_source_tree(
+    source_dir: &Path,
+    directory: &Path,
+    expected: &std::collections::BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(directory).map_err(|error| {
+        format!(
+            "cannot inspect bundled source directory {}: {error}",
+            directory.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "cannot inspect bundled source directory {}: {error}",
+                directory.display()
+            )
+        })?;
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(source_dir)
+            .expect("bundled source entry is below its root");
+        if relative == Path::new(".bundle-sha256") {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+        if file_type.is_dir() {
+            prune_generated_source_tree(source_dir, &path, expected)?;
+            if std::fs::read_dir(&path)
+                .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
+                .next()
+                .is_none()
+            {
+                std::fs::remove_dir(&path)
+                    .map_err(|error| format!("cannot remove stale {}: {error}", path.display()))?;
+            }
+        } else if !expected.contains(relative) {
+            std::fs::remove_file(&path)
+                .map_err(|error| format!("cannot remove stale {}: {error}", path.display()))?;
+        }
+    }
     Ok(())
 }
 
@@ -764,7 +852,7 @@ fn materialize_runtime_archives_from(
             "DREAM_EMBED_ELIXIR_ARCHIVE = { value = \".dreamvm/runtime/elixir.zip\", relative = true, force = true }\n",
         );
     }
-    std::fs::write(cargo_dir.join("config.toml"), config).map_err(|error| {
+    write_bytes_if_changed(&cargo_dir.join("config.toml"), config.as_bytes()).map_err(|error| {
         format!(
             "cannot write generated Cargo runtime configuration {}: {error}",
             cargo_dir.join("config.toml").display()
@@ -790,7 +878,7 @@ fn write_carried_archive(
             "the selected runtime needs {runtime_name}, but this distribution executable was built without `{feature}`; use a DREAM distribution that carries the selected runtime"
         )
     })?;
-    std::fs::write(path, bytes).map_err(|error| {
+    write_bytes_if_changed(path, bytes).map_err(|error| {
         format!(
             "cannot write carried runtime archive {}: {error}",
             path.display()
@@ -1205,7 +1293,10 @@ fn generate_and_build(
         &application_bundle.applications,
         application_bundle.bundle_sha256.as_deref(),
     );
-    write_file(&src_dir.join("main.rs"), placeholder.as_bytes())?;
+    let main_rs = src_dir.join("main.rs");
+    if !main_rs.is_file() {
+        write_file(&main_rs, placeholder.as_bytes())?;
+    }
 
     let committed_lock = manifest_path.with_file_name("dream.build.lock");
     let bundled_lock = crate_dir.path().join(".dreamvm/source/dreamvm/Cargo.lock");
@@ -1241,7 +1332,7 @@ fn generate_and_build(
         &application_bundle.applications,
         application_bundle.bundle_sha256.as_deref(),
     );
-    write_file(&src_dir.join("main.rs"), stamped.as_bytes())?;
+    write_file(&main_rs, stamped.as_bytes())?;
 
     // Pin the generated crate's target directory so a caller-level
     // CARGO_TARGET_DIR cannot move the artifact away from the path below.
@@ -1375,6 +1466,7 @@ fn materialize_application_bundle(
     crate_dir: &Path,
 ) -> Result<MaterializedApplicationBundle, BuildError> {
     if manifest.applications.is_empty() {
+        remove_generated_directory(&crate_dir.join(".dreamvm/applications"))?;
         return Ok(MaterializedApplicationBundle::default());
     }
     let destination_dir = crate_dir.join(".dreamvm/applications");
@@ -1394,6 +1486,7 @@ fn materialize_application_bundle(
     let mut archive_bytes = 0_u64;
     let mut uncompressed_bytes = 0_u64;
     let mut archive_entries = 0_usize;
+    let mut expected_archives = std::collections::BTreeSet::new();
     for application in &manifest.applications {
         let root = if application.path.is_absolute() {
             application.path.clone()
@@ -1480,15 +1573,34 @@ fn materialize_application_bundle(
         )?;
         let destination =
             destination_dir.join(format!("{}-{}.zip", application.name, application.version));
-        std::fs::write(&destination, bytes).map_err(|error| {
+        if std::fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_dir()) {
+            std::fs::remove_dir_all(&destination).map_err(|error| {
+                BuildError::BadApplication(format!(
+                    "cannot replace {}: {error}",
+                    destination.display()
+                ))
+            })?;
+        } else if std::fs::symlink_metadata(&destination)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            std::fs::remove_file(&destination).map_err(|error| {
+                BuildError::BadApplication(format!(
+                    "cannot replace {}: {error}",
+                    destination.display()
+                ))
+            })?;
+        }
+        write_bytes_if_changed(&destination, &bytes).map_err(|error| {
             BuildError::BadApplication(format!("cannot write {}: {error}", destination.display()))
         })?;
+        expected_archives.insert(destination);
         applications.push(dreamvm_resources::ApplicationBuildInfo {
             name: application.name.clone(),
             version: application.version.clone(),
             sha256: digest,
         });
     }
+    remove_stale_generated_entries(&destination_dir, &expected_archives)?;
     let mut identity = String::from("DREAM_APPLICATION_BUNDLE_PROVENANCE_V1\n");
     for application in &applications {
         identity.push_str(&format!(
@@ -1500,6 +1612,56 @@ fn materialize_application_bundle(
         bundle_sha256: Some(sha256_hex(identity.as_bytes())),
         applications,
     })
+}
+
+fn remove_generated_directory(path: &Path) -> Result<(), BuildError> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(BuildError::BadApplication(format!(
+            "cannot remove stale generated directory {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn remove_stale_generated_entries(
+    directory: &Path,
+    expected: &std::collections::BTreeSet<PathBuf>,
+) -> Result<(), BuildError> {
+    let entries = std::fs::read_dir(directory).map_err(|error| {
+        BuildError::BadApplication(format!(
+            "cannot inspect generated application directory {}: {error}",
+            directory.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            BuildError::BadApplication(format!(
+                "cannot inspect generated application directory {}: {error}",
+                directory.display()
+            ))
+        })?;
+        let path = entry.path();
+        if expected.contains(&path) {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|error| {
+            BuildError::BadApplication(format!("cannot inspect {}: {error}", path.display()))
+        })?;
+        let result = if file_type.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        result.map_err(|error| {
+            BuildError::BadApplication(format!(
+                "cannot remove stale generated application {}: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn producer_error_as_application_error(error: BuildError) -> BuildError {
@@ -1993,10 +2155,17 @@ fn resolve_crate_dir(eject: Option<&Path>, scratch: Option<&Path>) -> Result<Cra
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), u8> {
-    std::fs::write(path, bytes).map_err(|e| {
+    write_bytes_if_changed(path, bytes).map_err(|e| {
         eprintln!("dreamvm build: cannot write {}: {e}", path.display());
         EXIT_BUILD_FAILED
     })
+}
+
+fn write_bytes_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    std::fs::write(path, bytes)
 }
 
 /// Shell out to cargo in `dir`. The generator never links cargo -- it drives
@@ -2702,6 +2871,79 @@ mod tests {
         assert!(error.contains("install a distribution build"));
     }
 
+    fn source_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut archive = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+            let options = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (path, contents) in files {
+                archive.start_file(*path, options).unwrap();
+                std::io::Write::write_all(&mut archive, contents).unwrap();
+            }
+            archive.finish().unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn changed_source_bundle_updates_only_changed_files_and_prunes_stale_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let first = source_archive(&[
+            ("dreamvm/Cargo.toml", b"unchanged"),
+            ("dreamvm/crates/example/src/lib.rs", b"old"),
+            ("erly/stale.rs", b"remove me"),
+        ]);
+        materialize_runtime_source_from(temp.path(), &first).unwrap();
+
+        let unchanged = temp.path().join(".dreamvm/source/dreamvm/Cargo.toml");
+        let mut permissions = std::fs::metadata(&unchanged).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&unchanged, permissions).unwrap();
+        #[cfg(unix)]
+        let unchanged_inode = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(&unchanged).unwrap().ino()
+        };
+
+        let second = source_archive(&[
+            ("dreamvm/Cargo.toml", b"unchanged"),
+            ("dreamvm/crates/example/src/lib.rs", b"new"),
+            ("erly/added.rs", b"add me"),
+        ]);
+        materialize_runtime_source_from(temp.path(), &second).unwrap();
+
+        let metadata = std::fs::metadata(&unchanged).unwrap();
+        assert!(
+            metadata.permissions().readonly(),
+            "byte-identical source files must retain their metadata"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(metadata.ino(), unchanged_inode);
+        }
+        assert_eq!(
+            std::fs::read(
+                temp.path()
+                    .join(".dreamvm/source/dreamvm/crates/example/src/lib.rs")
+            )
+            .unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join(".dreamvm/source/erly/added.rs")).unwrap(),
+            b"add me"
+        );
+        assert!(!temp.path().join(".dreamvm/source/erly/stale.rs").exists());
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join(".dreamvm/source/.bundle-sha256"))
+                .unwrap()
+                .trim(),
+            sha256_hex(&second)
+        );
+    }
+
     #[test]
     fn selected_runtime_archives_are_carried_byte_for_byte() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2975,6 +3217,67 @@ mod tests {
         );
         assert!(main.contains(&format!("sha256: {changed_sha:?}.to_string()")));
         assert!(main.contains("application_bundle_sha256: Some(\"bundle-sha\".to_string())"));
+    }
+
+    #[test]
+    fn application_bundle_preserves_unchanged_archives_and_removes_stale_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("probe");
+        std::fs::create_dir_all(root.join("ebin")).unwrap();
+        std::fs::write(
+            root.join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}, {modules, [probe]}]}.",
+        )
+        .unwrap();
+        std::fs::write(root.join("ebin/probe.beam"), b"FOR1fake").unwrap();
+        let generated = dir.path().join("generated");
+        let manifest = |version: &str| BuildManifest {
+            runtime: RuntimeSection {
+                profile: ManifestRuntimeProfile::Minimal,
+            },
+            applications: vec![ApplicationSection {
+                name: "probe".to_string(),
+                version: version.to_string(),
+                path: root.clone(),
+            }],
+            beam_projects: Vec::new(),
+            native: NativeSection::default(),
+        };
+
+        materialize_application_bundle(&manifest("1.0.0"), dir.path(), &generated).unwrap();
+        let first = generated.join(".dreamvm/applications/probe-1.0.0.zip");
+        let mut permissions = std::fs::metadata(&first).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&first, permissions).unwrap();
+        materialize_application_bundle(&manifest("1.0.0"), dir.path(), &generated).unwrap();
+        assert!(
+            std::fs::metadata(&first).unwrap().permissions().readonly(),
+            "byte-identical application archives must retain their metadata"
+        );
+
+        std::fs::write(
+            root.join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"2.0.0\"}, {modules, [probe]}]}.",
+        )
+        .unwrap();
+        materialize_application_bundle(&manifest("2.0.0"), dir.path(), &generated).unwrap();
+        assert!(!first.exists(), "old application archive must be removed");
+        assert!(
+            generated
+                .join(".dreamvm/applications/probe-2.0.0.zip")
+                .is_file()
+        );
+
+        let empty = BuildManifest {
+            runtime: RuntimeSection {
+                profile: ManifestRuntimeProfile::Minimal,
+            },
+            applications: Vec::new(),
+            beam_projects: Vec::new(),
+            native: NativeSection::default(),
+        };
+        materialize_application_bundle(&empty, dir.path(), &generated).unwrap();
+        assert!(!generated.join(".dreamvm/applications").exists());
     }
 
     #[test]
