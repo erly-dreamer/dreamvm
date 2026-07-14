@@ -435,6 +435,7 @@ fn should_skip_path(path: &Path) -> bool {
             || s == "xtask"
             || s == "dreamvm-test-harness"
             || s == "dreamvm-test-fixtures"
+            || s == "dreamvm-test-toolchain"
             || s == "dreamvm-acceptance"
     })
 }

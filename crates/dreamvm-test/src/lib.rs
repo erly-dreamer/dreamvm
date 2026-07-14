@@ -687,13 +687,9 @@ pub fn replay(
 /// OTP installation.
 ///
 pub fn otp_root() -> Result<PathBuf, TestVmError> {
-    if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
-        let path = PathBuf::from(root);
-        if path.is_dir() {
-            return Ok(path);
-        }
-    }
-    discover_otp_root_from_erl().ok_or(TestVmError::NoOtpRoot)
+    dreamvm_test_toolchain::OtpInstallation::discover()
+        .map(|installation| installation.root().to_path_buf())
+        .map_err(|_| TestVmError::NoOtpRoot)
 }
 
 /// Find an OTP application's `ebin` directory.
@@ -709,23 +705,14 @@ pub fn otp_root() -> Result<PathBuf, TestVmError> {
 ///
 pub fn otp_app_ebin(app: &str) -> Result<PathBuf, TestVmError> {
     let root = otp_root()?;
-    let lib = root.join("lib");
-    let ebin = std::fs::read_dir(&lib).ok().and_then(|entries| {
-        entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name == app || name.starts_with(&format!("{app}-")))
-                    && path.join("ebin").is_dir()
-            })
-            .map(|path| path.join("ebin"))
-    });
-    ebin.ok_or_else(|| TestVmError::NoOtpApplication {
-        app: app.to_owned(),
-        root,
-    })
+    let installation = dreamvm_test_toolchain::OtpInstallation::from_root(&root)
+        .map_err(|_| TestVmError::NoOtpRoot)?;
+    installation
+        .app_ebin(app)
+        .map_err(|_| TestVmError::NoOtpApplication {
+            app: app.to_owned(),
+            root,
+        })
 }
 
 /// Resolve the Elixir installation root: `DREAM_ELIXIR_ROOT` first, else the
@@ -748,26 +735,4 @@ fn resolve_elixir_root() -> Option<PathBuf> {
     let app_dir = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
     let root = app_dir.parent()?.parent()?.to_path_buf();
     root.join("lib/elixir/ebin").is_dir().then_some(root)
-}
-
-/// Ask the `erl` on `PATH` for `code:root_dir()`.
-///
-/// One subprocess against the first `erl` that answers. `-boot no_dot_erlang`
-/// keeps startup minimal (no `~/.erlang` evaluation).
-fn discover_otp_root_from_erl() -> Option<PathBuf> {
-    let out = std::process::Command::new("erl")
-        .args([
-            "-noshell",
-            "-boot",
-            "no_dot_erlang",
-            "-eval",
-            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let root = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
-    root.is_dir().then_some(root)
 }

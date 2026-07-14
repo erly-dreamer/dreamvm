@@ -1,29 +1,28 @@
-//! Differential probe: BEAM-compat gaps in the code-loading / `code:*`
-//! surface, closed against OTP 29.0.1.
+//! Compatibility coverage for the code-loading and `code:*` surface.
 //!
-//! Each test asserts the OTP-faithful return shape for a previously diverging
-//! surface, driving the BIF intercept through real interpreted Erlang and a
-//! real `.beam` fixture compiled against the mise-pinned OTP 29.0.1.
+//! Each test asserts the OTP return shape through real interpreted Erlang and
+//! a `.beam` fixture compiled against the `mise.toml`-pinned OTP.
 //!
-//! Surfaces covered (all verified against OTP 29.0.1 before writing):
+//! Surfaces covered:
 //!
-//!   1. `code:add_path/1` with a non-existent directory
-//!      -> `{error, bad_directory}` (was: `true`)
+//! - `code:add_path/1` with a non-existent directory returns
+//!   `{error, bad_directory}`.
 //!
-//!   2. `code:load_binary/3` with a non-atom Module arg
-//!      -> `function_clause` (was: `{error, badarg}`)
+//! - `code:load_binary/3` with a non-atom module argument raises
+//!   `function_clause`.
 //!
-//!   3. `code:load_binary/3` with a non-binary Bin arg
-//!      -> `function_clause` (was: `{error, badarg}`)
+//! - `code:load_binary/3` with a non-binary byte argument raises
+//!   `function_clause`.
 //!
-//!   4. `code:load_file/1` forces a reload of an already-loaded module
-//!      -> `{module, M}` with new code installed (was: `ensure_loaded`
-//!      semantics = short-circuit, no reload)
+//! - `code:load_file/1` reloads an already-loaded module and returns
+//!   `{module, M}`.
 //!
-//!   5. `code:all_available/0` -- the 3-tuple list shape
-//!      -> proper list of `{NameStr, FilenameOrPreloaded, IsLoaded}` tuples
+//! - `code:all_available/0` returns a proper list of
+//!   `{Name, FilenameOrPreloaded, IsLoaded}` tuples.
 //!
-//! Skips gracefully when the mise OTP 29.0.1 toolchain is not installed.
+//! The installation is selected through `DREAM_OTP_ROOT` or the `erl` on
+//! `PATH`. Release preflight requires the pinned version; ordinary local runs
+//! report and skip an unavailable external toolchain.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +32,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -41,26 +41,20 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
-}
-
-fn stdlib_ebin() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let lib = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/lib");
-    std::fs::read_dir(&lib)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("stdlib-"))
-                .unwrap_or(false)
-        })
-        .map(|p| p.join("ebin"))
+fn code_loading_tools(test: &str) -> Option<(PathBuf, PathBuf)> {
+    let result = OtpInstallation::discover().and_then(|installation| {
+        Ok((
+            installation.executable("erlc")?,
+            installation.app_ebin("stdlib")?,
+        ))
+    });
+    match result {
+        Ok(tools) => Some(tools),
+        Err(error) => {
+            eprintln!("SKIP {test}: {error}");
+            None
+        }
+    }
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -152,12 +146,7 @@ fn as_atom(term: &Term) -> Option<String> {
 
 #[test]
 fn add_path_nonexistent_dir_returns_error_bad_directory() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
-        return;
-    };
-    let Some(stdlib) = stdlib_ebin() else {
-        eprintln!("SKIP: stdlib ebin not found");
+    let Some((erlc, stdlib)) = code_loading_tools("add_path_nonexistent_dir") else {
         return;
     };
 
@@ -199,12 +188,7 @@ fn add_path_nonexistent_dir_returns_error_bad_directory() {
 
 #[test]
 fn load_binary_nonatomic_module_raises_function_clause() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
-        return;
-    };
-    let Some(stdlib) = stdlib_ebin() else {
-        eprintln!("SKIP: stdlib ebin not found");
+    let Some((erlc, stdlib)) = code_loading_tools("load_binary_nonatomic_module") else {
         return;
     };
 
@@ -244,12 +228,7 @@ fn load_binary_nonatomic_module_raises_function_clause() {
 
 #[test]
 fn load_binary_nonbinary_bytes_raises_function_clause() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
-        return;
-    };
-    let Some(stdlib) = stdlib_ebin() else {
-        eprintln!("SKIP: stdlib ebin not found");
+    let Some((erlc, stdlib)) = code_loading_tools("load_binary_nonbinary_bytes") else {
         return;
     };
 
@@ -287,12 +266,7 @@ fn load_binary_nonbinary_bytes_raises_function_clause() {
 
 #[test]
 fn load_file_forces_reload_of_already_loaded_module() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
-        return;
-    };
-    let Some(stdlib) = stdlib_ebin() else {
-        eprintln!("SKIP: stdlib ebin not found");
+    let Some((erlc, stdlib)) = code_loading_tools("load_file_forces_reload") else {
         return;
     };
 
@@ -405,12 +379,7 @@ fn load_file_forces_reload_of_already_loaded_module() {
 
 #[test]
 fn all_available_returns_proper_3tuple_list() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
-        return;
-    };
-    let Some(stdlib) = stdlib_ebin() else {
-        eprintln!("SKIP: stdlib ebin not found");
+    let Some((erlc, stdlib)) = code_loading_tools("all_available_returns_three_tuples") else {
         return;
     };
 

@@ -8,8 +8,8 @@
 //! executing its STALE compiled body across a reload -- a silent wrong-answer,
 //! exactly the class of divergence BEAM-compat forbids.
 //!
-//! The scenario is a real `.beam` reload (ADR 0008 fixture discipline, compiled
-//! against the mise-pinned OTP 29.0.1):
+//! The scenario uses real `.beam` modules compiled against the
+//! `mise.toml`-pinned OTP:
 //!
 //!   1. `hot_reload_target:val/0` returns 1; a driver warms it past the JIT
 //!      hotness threshold so the leaf is compiled + cached.
@@ -17,13 +17,9 @@
 //!      returns 2.
 //!   3. The next `hot_reload_target:val/0` MUST return 2 (the new code).
 //!
-//! Runs in two configurations:
-//!   * default (interpreter only): proves the harness/scenario is sound -- the
-//!     interpreter always resolves the freshly-spliced `module_table`, so the
-//!     reload is observed. Green before and after the fix.
-//!   * `--features unsafe-jit`: registers the real Cranelift leaf-JIT hook. This
-//!     is the configuration that RED-lined on main (the stale JIT body returned
-//!     1) and is GREEN once the cache is invalidated on the code-load epoch bump.
+//! The default configuration proves the interpreter observes the reload.
+//! `--features unsafe-jit` registers the Cranelift leaf-JIT hook and proves its
+//! cache is invalidated when the code-load epoch changes.
 //!
 //! Skips gracefully when the pinned OTP toolchain is absent.
 
@@ -35,18 +31,13 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
     fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
         self.0.intern(atom.as_str()).expect("atom table cap")
     }
-}
-
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -139,9 +130,14 @@ fn as_int(term: &Term) -> Option<i64> {
 
 #[test]
 fn jit_leaf_cache_is_invalidated_on_hot_reload() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
-        return;
+    let erlc = match OtpInstallation::discover()
+        .and_then(|installation| installation.executable("erlc"))
+    {
+        Ok(erlc) => erlc,
+        Err(error) => {
+            eprintln!("SKIP jit_leaf_cache_is_invalidated_on_hot_reload: {error}");
+            return;
+        }
     };
 
     let v1_dir = unique_tmpdir("jit-reload-v1");

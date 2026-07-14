@@ -163,6 +163,7 @@ do not replace bytecode fixtures when observable BEAM behavior is under test.
 The main test-support crates are:
 
 - `dreamvm-test-fixtures` for source, compiled fixtures, and provenance;
+- `dreamvm-test-toolchain` for shared OTP installation discovery;
 - `dreamvm-test-harness` for internal runtime test helpers;
 - `dreamvm-test` for the public external-project testing facade;
 - `dreamvm-test-epmd` for isolated distribution tests; and

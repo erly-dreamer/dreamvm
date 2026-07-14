@@ -72,6 +72,11 @@ crate.
 `elixir` on `PATH`. `otp_root` and `otp_app_ebin` expose the same OTP discovery
 rule to tests that need an installed application resource.
 
+OTP discovery itself lives in the dependency-free `dreamvm-test-toolchain`
+crate. Low-level workspace tests use that leaf directly when depending on this
+facade would create a cycle; external tests normally use the facade functions
+above.
+
 Use `with_otp_root` when the build system already knows the OTP installation.
 Use `with_elixir_roots(otp_root, elixir_root)` when it knows both. The explicit
 constructors do not read environment variables, search `PATH`, or start a

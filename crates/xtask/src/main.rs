@@ -1600,7 +1600,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
 /// Crates exempt from layer enforcement (build-time / test-only / proc-macro).
 ///
 /// `xtask` is the build-time runner; `dreamvm-test-harness`,
-/// `dreamvm-test-fixtures`, `dreamvm-test-epmd`, and `dreamvm-test` (the public
+/// `dreamvm-test-fixtures`, `dreamvm-test-toolchain`, `dreamvm-test-epmd`, and
+/// `dreamvm-test` (the public
 /// out-of-tree embedded-VM facade) are test infrastructure consumed only as
 /// [dev-dependencies] of the runtime crates (or, for the facade, out-of-tree);
 /// `dreamvm-bif-macro` / `dreamvm-test-macro` are proc-macro crates
@@ -1615,6 +1616,7 @@ fn layer_excluded_crates() -> HashSet<&'static str> {
         "xtask",
         "dreamvm-test-harness",
         "dreamvm-test-fixtures",
+        "dreamvm-test-toolchain",
         "dreamvm-test-epmd",
         "dreamvm-test",
         "dreamvm-test-macro",

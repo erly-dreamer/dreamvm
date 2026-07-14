@@ -1,14 +1,11 @@
-//! Hot-swap correctness for cross-module `CallExt` native lowering (P1/P2).
+//! Hot-swap correctness for cross-module native calls.
 //!
 //! BEAM-compat (`docs/stewardship/beam-compatibility.md`): OTP hot code loading
 //! guarantees the NEXT call to a module after `code:load_binary/3` runs the NEW
-//! code. The v0.7 JIT now lowers a cross-module `CallExt`/`CallExtOnly` to a
-//! native JIT->JIT call that BAKES the callee's compiled entry into the caller's
-//! machine code (P2). A native caller that ignored a reload of its callee would
-//! keep calling the STALE entry -- the exact class of miscompile the leaf-cache
-//! invalidation (#98) closed, one level worse. The epoch guard (P1) + the
-//! whole-cache `sync_epoch` clear (P0) together guarantee the next call after a
-//! reload re-resolves the CURRENT callee.
+//! code. The JIT can lower a cross-module `CallExt` or `CallExtOnly` to a native
+//! call whose machine code contains the callee's compiled entry. The epoch
+//! guard and `sync_epoch` cache clear ensure that the next call after a reload
+//! resolves the current callee rather than retaining that old entry.
 //!
 //! The scenario (real `.beam`, ADR 0008 fixture discipline, OTP 29.0.1):
 //!
@@ -39,18 +36,13 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
     fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
         self.0.intern(atom.as_str()).expect("atom table cap")
     }
-}
-
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -149,9 +141,14 @@ fn as_triple(term: &Term) -> (i64, i64, i64) {
 
 #[test]
 fn jit_cross_module_callext_reloads_to_new_callee() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
-        return;
+    let erlc = match OtpInstallation::discover()
+        .and_then(|installation| installation.executable("erlc"))
+    {
+        Ok(erlc) => erlc,
+        Err(error) => {
+            eprintln!("SKIP jit_cross_module_callext_reloads_to_new_callee: {error}");
+            return;
+        }
     };
 
     let a_dir = unique_tmpdir("jit-callext-a");
@@ -175,8 +172,8 @@ fn jit_cross_module_callext_reloads_to_new_callee() {
     let new_b_bin = std::fs::read(b_v2_dir.join("b_target.beam")).expect("read v2 .beam");
 
     // The cross-module caller: a tail call (`CallExtOnly`) and a non-tail call
-    // (`CallExt`, whose result feeds `+ 0`) into `b_target:val/0`, PLUS a MIXED
-    // head (#110): `mixed/0` combines a cross-module `CallExt` (`b_target:val()`)
+    // (`CallExt`, whose result feeds `+ 0`) into `b_target:val/0`, plus a mixed
+    // head: `mixed/0` combines a cross-module `CallExt` (`b_target:val()`)
     // with a LOCAL same-module tail call (`local_inc/1`) in ONE body. The mixed
     // head native-lowers BOTH legs and stays hot-swap-correct: after the reload it
     // must return `local_inc(2) = 3`, not the stale `local_inc(1) = 2`.
@@ -196,7 +193,7 @@ fn jit_cross_module_callext_reloads_to_new_callee() {
     // warm both callers (so they compile as native cross-module callers of it via
     // the ExtCallerDeferred retry -- the caller stays eligible until the callee is
     // cached), snapshot Before, hot-reload `b_target` from the v2 bytes, snapshot
-    // After. The two reads straddling the reload are the load-bearing assertions.
+    // After. The reads straddling the reload assert the cache contract.
     let driver_src = "-module(reload_driver).\n\
         -export([run/1]).\n\
         run(NewBin) ->\n\

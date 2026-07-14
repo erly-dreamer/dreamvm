@@ -1909,6 +1909,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-harness",
  "dreamvm-test-macro",
+ "dreamvm-test-toolchain",
  "erly-symbols",
  "thiserror",
 ]
@@ -1942,6 +1943,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "dreamvm-test-toolchain"
+version = "0.8.0-dev"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

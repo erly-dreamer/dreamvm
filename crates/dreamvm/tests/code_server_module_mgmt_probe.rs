@@ -19,8 +19,9 @@
 //!   code:compiler_dir()      => a charlist (is_list/1 => true)
 //!   code:objfile_extension() => ".beam"
 //!
-//! Compiled against the mise-pinned OTP 29.0.1 so we exercise the real BIF
-//! dispatch, not a stub. Skips gracefully when the toolchain is absent.
+//! Fixtures are compiled against the `mise.toml`-pinned OTP so the test
+//! exercises real BIF dispatch, not a stub. The installation is selected
+//! through `DREAM_OTP_ROOT` or the `erl` on `PATH`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,48 +31,13 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
     fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
         self.0.intern(atom.as_str()).expect("atom table cap")
     }
-}
-
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
-}
-
-fn stdlib_ebin() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let lib = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/lib");
-    let read = std::fs::read_dir(&lib).ok()?;
-    read.filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("stdlib-"))
-                .unwrap_or(false)
-        })
-        .map(|p| p.join("ebin"))
-}
-
-fn compiler_ebin() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let lib = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/lib");
-    let read = std::fs::read_dir(&lib).ok()?;
-    read.filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("compiler-"))
-                .unwrap_or(false)
-        })
-        .map(|p| p.join("ebin"))
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -162,13 +128,22 @@ fn is_proper_list(term: &Term) -> bool {
 
 #[test]
 fn code_module_management_ops_match_otp_contracts() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
-        return;
+    let installation = match OtpInstallation::discover() {
+        Ok(installation) => installation,
+        Err(error) => {
+            eprintln!("SKIP code_module_management_ops: {error}");
+            return;
+        }
     };
-    let Some(stdlib) = stdlib_ebin() else {
-        eprintln!("SKIP: stdlib ebin not found");
-        return;
+    let tools = installation
+        .executable("erlc")
+        .and_then(|erlc| Ok((erlc, installation.app_ebin("stdlib")?)));
+    let (erlc, stdlib) = match tools {
+        Ok(tools) => tools,
+        Err(error) => {
+            eprintln!("SKIP code_module_management_ops: {error}");
+            return;
+        }
     };
 
     let dir = unique_tmpdir("cs-mgmt");
@@ -272,7 +247,7 @@ fn code_module_management_ops_match_otp_contracts() {
     // list when it is not (OTP's `""`). Either way `is_list/1` is true. Put the
     // compiler ebin on the path so the non-empty branch is exercised.
     let mut with_compiler = stdlib_ebins.clone();
-    if let Some(comp) = compiler_ebin() {
+    if let Ok(comp) = installation.app_ebin("compiler") {
         with_compiler.push(comp);
     }
     assert_eq!(

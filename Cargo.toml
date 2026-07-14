@@ -16,6 +16,7 @@ members = [
     "crates/dreamvm-cli",
     "crates/dreamvm-test-harness",
     "crates/dreamvm-test-fixtures",
+    "crates/dreamvm-test-toolchain",
     # Public embedded-VM test facade (out-of-tree native/NIF test story;
     # test-infra, excluded from the layer map).
     "crates/dreamvm-test",

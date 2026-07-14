@@ -59,6 +59,9 @@ tokio = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+# Shared OTP root, executable, and application discovery for integration tests.
+# This leaf avoids a cycle through the full dreamvm-test facade.
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # #79 relup restart-instruction probe (crates/dreamvm/tests/release_restart_intercept_probe.rs):
 # stage a RELEASES registry entry via `dreamvm-config`'s `Releases::write` (the
 # same reader/writer `release_handler` itself would use) to exercise the

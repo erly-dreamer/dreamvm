@@ -1169,6 +1169,7 @@ dependencies = [
  "dreamvm-sched",
  "dreamvm-term",
  "dreamvm-test-fixtures",
+ "dreamvm-test-toolchain",
  "dreamvm-tokenboard",
  "erly-etf",
  "erly-file-host-core",
@@ -2287,6 +2288,7 @@ dependencies = [
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "dreamvm-test-macro",
+ "dreamvm-test-toolchain",
  "erly-symbols",
  "thiserror",
  "tokio",
@@ -2332,6 +2334,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "dreamvm-test-toolchain"
+version = "0.8.0-dev"
+dependencies = [
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

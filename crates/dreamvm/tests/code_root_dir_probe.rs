@@ -2,15 +2,17 @@
 //!
 //! Drives `code:root_dir/0` and `code:lib_dir/0` through the full
 //! `dispatch_code_bif` intercept path in `dreamvm-interp`.  Compiled
-//! against the mise-pinned OTP 29.0.1 so we exercise the real BIF
-//! dispatch, not a stub.
+//! against the `mise.toml`-pinned OTP so the test exercises real BIF dispatch,
+//! not a stub.
 //!
 //! Acceptance criteria:
 //! - `code:root_dir/0` -> a non-empty proper list (charlist).
 //! - `code:lib_dir/0`  -> the same charlist with "/lib" appended.
 //! - No `{error, _}` tuple or atom `error` in either return value.
 //!
-//! Skips gracefully when the mise OTP 29.0.1 toolchain is not installed.
+//! The installation is selected through `DREAM_OTP_ROOT` or the `erl` on
+//! `PATH`. Release preflight requires the pinned version; an ordinary local
+//! test reports and skips an unavailable external toolchain.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,6 +22,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 
 // ---------------------------------------------------------------------------
 // Helpers shared with other probe tests in this suite
@@ -31,30 +34,6 @@ impl AtomLowerer for TableLowerer<'_> {
     fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
         self.0.intern(atom.as_str()).expect("atom table cap")
     }
-}
-
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
-}
-
-fn otp_ebin_dirs() -> Vec<PathBuf> {
-    let home = match std::env::var_os("HOME") {
-        Some(h) => h,
-        None => return Vec::new(),
-    };
-    let lib_dir = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -129,20 +108,31 @@ fn charlist_to_string(term: &Term) -> Option<String> {
 /// `code:lib_dir/0`.
 ///
 /// Drives both BIFs through the full interp dispatch path over a scheduler
-/// that has the mise OTP 29.0.1 code path set, so `derive_otp_root_from_code_path`
+/// that has the pinned OTP code path set, so `derive_otp_root_from_code_path`
 /// can identify the root from an OTP-layout `<root>/lib/<app>/ebin` entry.
 #[test]
 fn code_root_dir_returns_non_empty_charlist() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.1 erlc not installed");
-        return;
+    let installation = match OtpInstallation::discover() {
+        Ok(installation) => installation,
+        Err(error) => {
+            eprintln!("SKIP code_root_dir_returns_non_empty_charlist: {error}");
+            return;
+        }
     };
-
-    let ebins = otp_ebin_dirs();
-    if ebins.is_empty() {
-        eprintln!("SKIP: mise OTP 29.0.1 lib dir not found");
-        return;
-    }
+    let erlc = match installation.executable("erlc") {
+        Ok(erlc) => erlc,
+        Err(error) => {
+            eprintln!("SKIP code_root_dir_returns_non_empty_charlist: {error}");
+            return;
+        }
+    };
+    let ebins = match installation.ebin_dirs() {
+        Ok(ebins) => ebins,
+        Err(error) => {
+            eprintln!("SKIP code_root_dir_returns_non_empty_charlist: {error}");
+            return;
+        }
+    };
 
     let dir = unique_tmpdir("code-root-dir");
 

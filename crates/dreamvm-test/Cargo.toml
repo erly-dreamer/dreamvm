@@ -18,6 +18,9 @@ dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-test-macro = { path = "../dreamvm-test-macro" }
 # Owns the committed-oracle format, term parser, and assertion behavior.
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+# Shared OTP discovery is a leaf so low-level crates can use the same rule
+# without depending back on this facade.
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # The persistent test facade uses the runtime driver, a native message sink,
 # and the scheduler's host-operation channel. Test-support crates are excluded
 # from the production layer graph.

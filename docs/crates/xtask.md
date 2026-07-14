@@ -14,15 +14,10 @@ BIF-registry integrity checks, the full preflight sweep, worktree
 pruning, and the OTP-compatible install-tree builder. It is the home
 of every check `just gate` and `just preflight` delegate to.
 
-xtask is binary-only: it has no `[lib]` target and no library
-consumers. It is therefore exempt from layer enforcement (ADR 0001
-names it in the excluded set alongside `dreamvm-test-harness`,
-`dreamvm-test-fixtures`, `dreamvm-test-epmd`, `dreamvm-bif-macro`, and
-`dreamvm-acceptance`). The ADR 0005 "scope doc required before
-non-test dependents" trigger does not strictly fire for a crate with
-no dependents, but xtask is the sole layer-excluded crate that was
-missing a scope doc, and it is infrastructure-critical, so this doc
-exists for parity and clarity.
+xtask is binary-only: it has no `[lib]` target and no library consumers. It is
+therefore exempt from layer enforcement alongside the workspace's test
+infrastructure, proc macros, and acceptance driver. The exact excluded set
+lives beside the layer map in `main.rs`.
 
 It links the BIF crates as direct dependencies so the registry
 integrity checks (`check-bif-duplicates`, `check-shim-callers`,

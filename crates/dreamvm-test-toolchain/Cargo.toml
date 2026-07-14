@@ -1,0 +1,16 @@
+[package]
+name = "dreamvm-test-toolchain"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Shared OTP installation discovery for DREAM tests"
+
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
