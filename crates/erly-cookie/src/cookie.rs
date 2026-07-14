@@ -15,10 +15,11 @@ use crate::error::{CookieError, FileKind};
 /// for the dist-protocol crate that needs to send it on the wire.
 ///
 /// Cookies are only constructed by reading them through
-/// [`read_default`] or [`read_from_path`] -- there is no public
-/// `from_str`-shaped constructor in v0.1. See the scope-doc
-/// open questions for the rationale and the future
-/// `trusted_from_str` shape.
+/// [`read_default`] or [`read_from_path`]: there is no public
+/// `from_str`-shaped constructor. Every constructor goes through a
+/// file so the OTP permission and content checks cannot be bypassed.
+/// Callers with a cookie from a flag or environment variable should
+/// pass it directly to the distribution layer as an [`Atom`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Cookie(Atom);
 
@@ -46,8 +47,8 @@ impl std::fmt::Display for Cookie {
 /// Read the Erlang cookie using OTP's two-tier path search
 /// (`auth.erl:432-477`).
 ///
-/// Resolution order (Linux; macOS and Windows are out of scope --
-/// see the scope doc's Deferred section):
+/// Resolution order (Linux only; macOS and Windows callers should
+/// compute the platform path and use [`read_from_path`]):
 ///
 /// 1. If `$HOME` is set: try `$HOME/.erlang.cookie`. On `enoent`
 ///    only, fall through to (2). On any other filesystem error,
@@ -126,9 +127,8 @@ pub fn read_default_ignore_perms() -> Result<Cookie, CookieError> {
 /// Identical to [`read_from_path`] except the `mode & 0o077` guard is
 /// not enforced. Useful for callers that have already detected a
 /// bad-permission condition and want to retrieve the cookie value for
-/// a warn-and-continue policy (e.g. DREAM's `auto_mint` / `warn_if_missing`
-/// cookie modes). All other validations (regular-file, non-empty, printable
-/// ASCII body) still apply.
+/// a warn-and-continue policy. All other validations (regular-file,
+/// non-empty, printable ASCII body) still apply.
 ///
 /// On Windows permission bits have no meaning; this function and
 /// [`read_from_path`] behave identically.
@@ -156,9 +156,9 @@ pub fn read_from_path_ignore_perms(path: &Path) -> Result<Cookie, CookieError> {
 
 /// Read the cookie from an explicit filesystem path.
 ///
-/// Same validation as [`read_default`], but from the supplied
-/// path. Used by tests and by callers that already have the path
-/// (release deployments, container setups, override flags).
+/// Same validation as [`read_default`], but from the supplied path.
+/// Use this for release deployments, container setups, or override
+/// flags that materialise the cookie to a known file.
 pub fn read_from_path(path: &Path) -> Result<Cookie, CookieError> {
     // 1. Stat the path, following symlinks. OTP uses
     //    `file:raw_read_file_info` (stat, not lstat) so symlinks are
@@ -278,7 +278,7 @@ pub fn ensure_default() -> Result<Cookie, CookieError> {
 /// but with a cryptographically strong RNG instead of OTP's LCG.
 ///
 /// Errors on any filesystem failure. Does not check whether `path`
-/// already exists -- callers that want read-or-create semantics should
+/// already exists; callers that want read-or-create semantics should
 /// use [`ensure_default`].
 pub fn create_at_path(path: &Path) -> Result<Cookie, CookieError> {
     let cookie_str = gen_cookie_string();

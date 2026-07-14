@@ -17,7 +17,7 @@ pub enum CookieError {
     },
     /// File exists but the resolved target is not a regular file
     /// (directory, FIFO, etc.). Symlinks are followed before this
-    /// check -- a symlink pointing at a regular file with owner-only
+    /// check, so a symlink pointing at a regular file with owner-only
     /// permissions is accepted. Mirrors OTP's `check_attributes`
     /// regular-file guard, which operates on the stat-resolved type.
     NotRegularFile {
@@ -52,16 +52,13 @@ pub enum CookieError {
     /// Neither `$HOME` nor `$XDG_CONFIG_HOME` is set, so no cookie
     /// path can be derived.
     ///
-    /// This is `erly-cookie`'s resilience choice for an input OTP
-    /// does not survive: OTP's `auth:read_cookie/0` computes the
-    /// XDG path *first* via `filename:basedir(user_config,
-    /// "erlang")`, and with both env vars unset that call exits in
-    /// `filename:basedir_join_home/1` (a failing
-    /// `{ok,[[Home]]} = init:get_argument(home)` match at
-    /// `filename.erl:1475`) before `auth.erl` ever reaches its
-    /// later `"No home for cookie file"` branch (`auth.erl:475`).
-    /// We surface a typed error instead of crashing. Distinct from
-    /// `NotFound`, which means the file is absent at a known path.
+    /// Distinct from [`NotFound`](CookieError::NotFound), which means
+    /// a path was derived but the file is missing there. OTP's
+    /// `auth:read_cookie/0` exits the VM in this situation; this
+    /// crate surfaces a typed error instead. Set `$HOME` or
+    /// `$XDG_CONFIG_HOME`, or call
+    /// [`read_from_path`](crate::read_from_path) with an explicit
+    /// path.
     NoHomeAndNoXdg,
 }
 
