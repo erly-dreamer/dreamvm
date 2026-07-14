@@ -69,6 +69,17 @@ optional second argument filters the Rust test names:
 just acceptance-test tokenboard_native_gen_call timeout
 ```
 
+The Phoenix development-reload scenario has its own focused recipe:
+
+```console
+just acceptance-phoenix-reload
+```
+
+It starts `mix phx.server` through the assembled development executable,
+changes an Elixir module and resource on disk, and checks that the next request
+serves the new revision. The server's `PATH` is empty; the pinned Mix home is
+provided for the installed Hex archive used by the fixture.
+
 Useful Tokenboard test binaries are:
 
 | Test binary | What it exercises |
@@ -119,9 +130,11 @@ executables from clean directories. The supervised-counter check also compiles
 changed Elixir source and `priv` content over its bundled baseline through the
 assembled executable. The Erlang and Gleam examples cover the equivalent
 two-revision loose-output workflows using their external producer tools and the
-assembled executable's BEAM commands. Phoenix-specific watch and reload
-behavior remains tracked in the [interop issue register](known-issues.md) and
-[backlog](../process/backlog.md#1-the-interop-buildout).
+assembled executable's BEAM commands. The Phoenix reload scenario starts the
+framework through the assembled executable and verifies request-driven Mix
+recompilation after both source and resource changes. Its initial temporary
+build still uses the pinned host toolchain; the server itself has no host BEAM
+executable on `PATH`.
 
 For a smaller example whose Mix application is embedded and run from a clean
 directory, see the

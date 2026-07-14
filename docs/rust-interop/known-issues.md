@@ -46,8 +46,10 @@ checked Erlang workflow likewise runs an external rebar3 archive through the
 assembled OTP runtime and loads two changed source and `priv` revisions ahead
 of the bundle without host `erl` or `erlc`. The checked Gleam workflow invokes
 the external compiler with only DREAM's BEAM commands on `PATH`, then loads two
-changed source and `priv` revisions ahead of the bundle. DREAM does not provide
-its own watcher; Phoenix-specific reload acceptance remains open.
+changed source and `priv` revisions ahead of the bundle. Phoenix's
+request-driven reload is checked through an assembled executable after both an
+Elixir module and resource change. DREAM does not provide its own watcher;
+frameworks and applications retain their normal reload policy.
 
 Owner: mixed-language assembly and code loading in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).

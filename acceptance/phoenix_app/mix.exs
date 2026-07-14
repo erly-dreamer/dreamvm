@@ -17,10 +17,18 @@ defmodule DreamAcceptance.MixProject do
       app: :dream_acceptance,
       version: "0.1.0",
       elixir: "~> 1.19",
-      elixirc_paths: ["lib"],
+      elixirc_paths: elixirc_paths(),
       start_permanent: false,
+      listeners: [Phoenix.CodeReloader],
       deps: deps()
     ]
+  end
+
+  defp elixirc_paths do
+    case System.get_env("DREAM_ACCEPTANCE_RELOAD_SOURCE") do
+      nil -> ["lib"]
+      path -> ["lib", path]
+    end
   end
 
   # The application callback module + the OTP apps DREAM must start.

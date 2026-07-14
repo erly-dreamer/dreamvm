@@ -50,8 +50,8 @@ workflow does the same while running the compiler through the assembled OTP
 runtime. The checked Gleam workflow uses its external compiler with only the
 assembled executable's BEAM tool entries available, then loads two loose
 shipments ahead of the bundle. Rust and BEAM toolchain acquisition, offline
-package-cache seeding, Phoenix development coverage, and measured minimal-build
-capability boundaries remain active assembly work.
+package-cache seeding, self-hosted large-project compiler throughput, and
+measured minimal-build capability boundaries remain active assembly work.
 
 Embedded distribution can reuse `EpmdLease` and the scheduler-facing
 `DreamNode::drive_scheduler_once` cycle. `DistributionRuntime` owns the inbound

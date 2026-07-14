@@ -5227,13 +5227,16 @@ fn dispatch_file_consult<P: SchedulingPolicy>(
     Ok(Term::tuple(vec![atom("ok"), list]))
 }
 
-/// Read an Erlang string/charlist OR atom argument into a Rust `String`.
-/// `code:add_path/1` accepts a directory string; `code:which/1`,
-/// `code:lib_dir/1`, `code:priv_dir/1` accept atoms (module/app names).
+/// Read a filename binary, string-shaped charlist, or atom into a Rust string.
+///
+/// OTP file names accept binaries as well as charlists. This matters for
+/// Elixir's `File` module, which normally passes UTF-8 binaries to `:file`.
+/// Invalid UTF-8 cannot name one of DREAM's normalized virtual archive paths,
+/// so it is left to the ordinary filesystem path instead.
 fn term_to_path_string(term: &Term) -> Option<String> {
     match term.view() {
         ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
-        ReprView::Nil | ReprView::Cons(_, _) => term_to_string(term),
+        ReprView::Binary(_) | ReprView::Nil | ReprView::Cons(_, _) => term_to_string(term),
         _ => None,
     }
 }
@@ -29641,6 +29644,17 @@ mod tests {
 
     fn off(term: Term) -> dreamvm_term::OffHeapTerm {
         dreamvm_term::OffHeapTerm::detach(&term)
+    }
+
+    #[test]
+    fn filename_parser_accepts_utf8_binaries() {
+        let path = "/__dream_embedded_otp__/lib/sasl-4.4/ebin/sasl.app";
+
+        assert_eq!(
+            term_to_path_string(&Term::binary(path.as_bytes().to_vec())).as_deref(),
+            Some(path)
+        );
+        assert!(term_to_path_string(&Term::binary(vec![0xff])).is_none());
     }
 
     // -----------------------------------------------------------------------

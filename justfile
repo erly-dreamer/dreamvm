@@ -228,10 +228,16 @@ acceptance-test test filter="": _acceptance-runtime
 acceptance-test-dev test filter="": _acceptance-dev-runtime
     target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=filesystem DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
 
-acceptance: _acceptance-runtime
+acceptance: _acceptance-runtime _acceptance-dev-runtime
     DREAM_ACCEPTANCE_STRICT=1 bash scripts/strict-test.sh just _acceptance-suite
 
+# Prove that Phoenix.CodeReloader recompiles changed Elixir through the
+# assembled application's Mix command before serving the next request.
+acceptance-phoenix-reload: _acceptance-dev-runtime
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test phoenix_code_reload -- --test-threads=1 --nocapture
+
 _acceptance-suite:
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard-dev" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_code_reload -- --show-output --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster -- --show-output --test-threads=1
     cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor -- --show-output --test-threads=1
     RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test channels -- --show-output --test-threads=1

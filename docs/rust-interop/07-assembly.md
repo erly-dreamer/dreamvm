@@ -481,11 +481,21 @@ directly:
 ```
 
 Mix compiles current source and `priv` resources into `_build`; later commands
-recompile changed files. Phoenix's own code reloader keeps its usual role of
-watching the project and asking Mix to compile. DREAM does not add a second
-watcher or replace the framework's reload policy. The supervised-counter
-preflight check exercises this overlay twice, including a changed resource,
-with no host Erlang, Elixir, or Mix executable available.
+recompile changed files. Phoenix's own code reloader keeps its usual role: its
+request hook asks Mix to compile stale modules before dispatch. DREAM does not
+add another watcher or replace the framework's reload policy. The
+supervised-counter preflight check exercises the basic overlay twice, including
+a changed resource, with no host Erlang, Elixir, or Mix executable available.
+
+`just acceptance-phoenix-reload` covers the framework path. It prepares a
+temporary Phoenix development build with the pinned host toolchain, starts
+`mix phx.server` through an assembled DREAM executable, changes an Elixir
+module and resource, and verifies both changes on the next request. The server
+runs with an empty `PATH`, so it cannot borrow a host `erl`, `elixir`, or `mix`
+executable. It does receive the pinned `MIX_HOME`, which contains the Hex
+archive installed by the fixture setup. Initial compilation still uses the
+host toolchain while the known large-compiler-form performance gap in DREAM's
+self-hosted Mix path is being addressed.
 
 An Erlang project can run an external rebar3 archive through the assembled
 runtime, then add rebar3's loose `ebin` directory ahead of the bundle:
@@ -586,9 +596,9 @@ instead.
 - Loose Mix, rebar3, and Gleam build output takes precedence over the bundled
   application and is checked across source and `priv` changes. rebar3 runs
   through the assembled OTP runtime; Gleam uses its external compiler with
-  only the assembled executable's BEAM commands on `PATH`. The build manifest
-  does not yet describe named overlays, and Phoenix-specific reload does not
-  have acceptance coverage.
+  only the assembled executable's BEAM commands on `PATH`. Phoenix's
+  request-driven reload is also checked through an assembled executable. The
+  build manifest does not yet describe named overlays.
 - Native libraries and executable ports inside BEAM application payloads are
   rejected rather than copied into an archive where the operating system could
   not execute them.

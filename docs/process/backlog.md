@@ -216,7 +216,9 @@ Current quality-of-life candidates:
   carry the distribution's exact OTP and
   Elixir archives, and the default Mix producer runs through that distribution.
   The checked Mix, rebar3, and Gleam loops recompile loose source and `priv`
-  content over the bundled baseline; add Phoenix-specific reload coverage.
+  content over the bundled baseline. Phoenix's request-driven Mix recompilation
+  is checked through an assembled development executable after source and
+  resource changes.
   Ordinary application assembly still needs acquisition
   and offline policy for the Rust toolchain, Hex and package caches, and
   explicit producer overrides. Omitted rebar3 and Gleam tools import a matching

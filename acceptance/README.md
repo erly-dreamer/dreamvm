@@ -65,6 +65,19 @@ The development recipe recompiles `phoenix_app` and places its ebins ahead of
 the unbundled development executable. Use the normal `acceptance-test` before
 committing assembly or deployment changes.
 
+To check the Phoenix development loop itself, run:
+
+```console
+just acceptance-phoenix-reload
+```
+
+This prepares a temporary development build with the pinned host toolchain,
+starts `mix phx.server` through the assembled Tokenboard executable, edits an
+Elixir module and resource, and verifies that the next HTTP request serves both
+changes. The server has no host BEAM tools on `PATH`; `Phoenix.CodeReloader`
+runs the Mix bundled with DREAM. The pinned Mix home remains available for the
+project's installed Hex archive.
+
 The tests start their own daemon processes and temporary TLS endpoints. They do
 not provide an interactive browser session.
 
@@ -102,7 +115,8 @@ toolchain makes the whole-system scenario practical to run.
 
 `tokenboard-dev.dream.build.toml` keeps the faster source-backed workflow
 separate. It links the native crate but deliberately leaves the Phoenix graph
-on the filesystem. See
+on the filesystem. The `acceptance-phoenix-reload` recipe uses this executable
+to exercise Phoenix's request-driven development reload. See
 [`docs/rust-interop/07-assembly.md`](../docs/rust-interop/07-assembly.md) for the
 supported bundle formats and current limitations.
 
