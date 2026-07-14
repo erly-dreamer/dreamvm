@@ -52,9 +52,10 @@ use dreamvm_sched::{
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{GenServer, GenServerError};
+use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
 use erly_symbols::{Atom, Pid, Ref};
 
-use crate::gen_supervisor_host::StartedSupervisor;
+use crate::gen_supervisor_host::{StartedSupervisor, SupervisorControl};
 use crate::hibernate::HibernateAfter;
 use crate::home;
 use crate::process_tier::{
@@ -62,6 +63,7 @@ use crate::process_tier::{
     thread_spawn_factory,
 };
 use crate::spawn_gen_server;
+use crate::supervisor_spec::{Child, SupervisorOperationError};
 use crate::supervisor_spec::{SpecError, SupervisorSpec, SupervisorStartError};
 use crate::typed_gen_server::{TypedGenServer, TypedHibernate};
 
@@ -181,6 +183,231 @@ pub struct Node {
 pub struct ProcessHandle {
     node: Node,
     pid: Pid,
+}
+
+/// A running Rust-authored supervisor and its dynamic child controls.
+///
+/// The handle dereferences to [`ProcessHandle`], so calls, sends,
+/// introspection, and pid access remain available. Child operations are
+/// serialized by the supervisor's own drive task and retain the VM scope of
+/// every returned process handle.
+///
+/// A state-changing operation is not rolled back when its future is dropped
+/// after the supervisor accepts the command. Query the child snapshot when a
+/// cancelled caller needs to learn the resulting state.
+#[derive(Clone)]
+pub struct SupervisorHandle {
+    process: ProcessHandle,
+    control: SupervisorControl,
+}
+
+/// The running state of one child in a [`SupervisorHandle::children`] snapshot.
+#[derive(Debug, Clone)]
+pub enum SupervisorChildStatus {
+    /// The child is running under this VM-scoped handle.
+    Running(ProcessHandle),
+    /// An automatic restart is pending after a failed start.
+    Restarting,
+    /// The child specification is retained without a running process.
+    Stopped,
+}
+
+/// One child returned by [`SupervisorHandle::children`].
+#[derive(Debug, Clone)]
+pub struct SupervisorChild {
+    /// The child id from its specification.
+    pub id: Atom,
+    /// The child's current running state.
+    pub status: SupervisorChildStatus,
+    /// Whether the child is a worker or a nested supervisor.
+    pub child_type: ChildType,
+    /// The modules recorded in the child specification.
+    pub modules: Modules,
+}
+
+/// Counts returned by [`SupervisorHandle::child_counts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SupervisorChildCounts {
+    /// Total retained child specifications.
+    pub specs: usize,
+    /// Retained worker specifications.
+    pub workers: usize,
+    /// Retained nested-supervisor specifications.
+    pub supervisors: usize,
+    /// Children that currently have a running process.
+    pub active: usize,
+}
+
+impl SupervisorHandle {
+    /// Borrow the underlying VM-scoped process handle.
+    pub fn process(&self) -> &ProcessHandle {
+        &self.process
+    }
+
+    /// Consume the supervisor handle and return its process handle.
+    pub fn into_process(self) -> ProcessHandle {
+        self.process
+    }
+
+    /// Add and start a child under this running supervisor.
+    pub async fn start_child(
+        &self,
+        child: Child,
+    ) -> Result<ProcessHandle, SupervisorOperationError> {
+        let pid = self.control.start_child(child).await?;
+        Ok(self.process.node.bind_pid(pid))
+    }
+
+    /// Blocking twin of [`Self::start_child`] for ordinary OS threads.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context. Use
+    /// [`Self::start_child`] there.
+    pub fn start_child_blocking(
+        &self,
+        child: Child,
+    ) -> Result<ProcessHandle, SupervisorOperationError> {
+        let pid = self.control.start_child_blocking(child)?;
+        Ok(self.process.node.bind_pid(pid))
+    }
+
+    /// Stop a child and wait until its shutdown policy has settled.
+    ///
+    /// Non-temporary child specifications remain registered and can be passed
+    /// to [`Self::restart_child`] or [`Self::delete_child`].
+    pub async fn terminate_child(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        self.control.terminate_child(id).await
+    }
+
+    /// Blocking twin of [`Self::terminate_child`] for ordinary OS threads.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context.
+    pub fn terminate_child_blocking(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        self.control.terminate_child_blocking(id)
+    }
+
+    /// Start a retained, stopped child specification again.
+    pub async fn restart_child(&self, id: Atom) -> Result<ProcessHandle, SupervisorOperationError> {
+        let pid = self.control.restart_child(id).await?;
+        Ok(self.process.node.bind_pid(pid))
+    }
+
+    /// Blocking twin of [`Self::restart_child`] for ordinary OS threads.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context.
+    pub fn restart_child_blocking(
+        &self,
+        id: Atom,
+    ) -> Result<ProcessHandle, SupervisorOperationError> {
+        let pid = self.control.restart_child_blocking(id)?;
+        Ok(self.process.node.bind_pid(pid))
+    }
+
+    /// Delete a stopped child specification.
+    ///
+    /// Use [`Self::terminate_child`] first when the child is still running.
+    pub async fn delete_child(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        self.control.delete_child(id).await
+    }
+
+    /// Blocking twin of [`Self::delete_child`] for ordinary OS threads.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context.
+    pub fn delete_child_blocking(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        self.control.delete_child_blocking(id)
+    }
+
+    /// Read a consistent snapshot of the supervisor's children.
+    pub async fn children(&self) -> Result<Vec<SupervisorChild>, SupervisorOperationError> {
+        let children = self.control.children().await?;
+        Ok(self.bind_children(children))
+    }
+
+    /// Blocking twin of [`Self::children`] for ordinary OS threads.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context.
+    pub fn children_blocking(&self) -> Result<Vec<SupervisorChild>, SupervisorOperationError> {
+        let children = self.control.children_blocking()?;
+        Ok(self.bind_children(children))
+    }
+
+    /// Count retained specifications and currently running children.
+    pub async fn child_counts(&self) -> Result<SupervisorChildCounts, SupervisorOperationError> {
+        let counts = self.control.child_counts().await?;
+        Ok(SupervisorChildCounts {
+            specs: counts.specs,
+            workers: counts.workers,
+            supervisors: counts.supervisors,
+            active: counts.active,
+        })
+    }
+
+    /// Blocking twin of [`Self::child_counts`] for ordinary OS threads.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context.
+    pub fn child_counts_blocking(&self) -> Result<SupervisorChildCounts, SupervisorOperationError> {
+        let counts = self.control.child_counts_blocking()?;
+        Ok(SupervisorChildCounts {
+            specs: counts.specs,
+            workers: counts.workers,
+            supervisors: counts.supervisors,
+            active: counts.active,
+        })
+    }
+
+    fn bind_children(
+        &self,
+        children: Vec<erly_supervisor_host_core::WhichChild>,
+    ) -> Vec<SupervisorChild> {
+        children
+            .into_iter()
+            .map(|child| SupervisorChild {
+                id: child.id,
+                status: match child.status {
+                    ChildStatus::Running(pid) => {
+                        SupervisorChildStatus::Running(self.process.node.bind_pid(pid))
+                    }
+                    ChildStatus::Restarting => SupervisorChildStatus::Restarting,
+                    ChildStatus::NotRunning => SupervisorChildStatus::Stopped,
+                },
+                child_type: child.child_type,
+                modules: child.modules,
+            })
+            .collect()
+    }
+}
+
+impl std::ops::Deref for SupervisorHandle {
+    type Target = ProcessHandle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.process
+    }
+}
+
+impl std::fmt::Debug for SupervisorHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SupervisorHandle")
+            .field(&self.process.pid)
+            .finish()
+    }
+}
+
+impl Encode for SupervisorHandle {
+    fn encode(&self, builder: &mut TermBuilder) {
+        self.process.encode(builder);
+    }
 }
 
 /// Why an application-facing runtime-state read could not be completed.
@@ -321,6 +548,18 @@ impl IntoNodeDest for ProcessHandle {
 impl IntoNodeDest for &ProcessHandle {
     fn into_node_dest(self) -> NodeDest {
         NodeDest::Process(self.clone())
+    }
+}
+
+impl IntoNodeDest for SupervisorHandle {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::Process(self.process)
+    }
+}
+
+impl IntoNodeDest for &SupervisorHandle {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::Process(self.process.clone())
     }
 }
 
@@ -1343,7 +1582,9 @@ impl Node {
     /// The supervisor and every child receive ordinary BEAM pids. A
     /// [`Child::process`](crate::Child::process) factory creates a fresh
     /// [`ProcessSpec`] for the initial start and each restart, while thread
-    /// children share this node's configured thread ceiling.
+    /// children share this node's configured thread ceiling. The returned
+    /// [`SupervisorHandle`] adds dynamic child operations and child snapshots
+    /// while retaining the ordinary process-handle API.
     ///
     /// # Errors
     ///
@@ -1357,7 +1598,10 @@ impl Node {
     /// Cancelling the future before the initial tree is ready reaps the
     /// unclaimed supervisor. Its normal teardown owns any children already
     /// started beneath it.
-    pub async fn spawn_supervisor(&self, spec: SupervisorSpec) -> Result<ProcessHandle, SpecError> {
+    pub async fn spawn_supervisor(
+        &self,
+        spec: SupervisorSpec,
+    ) -> Result<SupervisorHandle, SpecError> {
         spec.validate()?;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<StartedSupervisor>();
         let thread_pool = Arc::clone(&self.thread_pool);
@@ -1386,27 +1630,33 @@ impl Node {
         let started = started_rx.await.map_err(|_| SpecError::StartFailed {
             source: SupervisorStartError::AcknowledgementLost,
         })?;
-        let pid = started
+        let (pid, control) = started
             .wait_async()
             .await
             .map_err(|source| SpecError::StartFailed { source })?;
         debug_assert_eq!(&pid, lease.pid());
-        Ok(self.bind_pid(lease.claim()))
+        Ok(SupervisorHandle {
+            process: self.bind_pid(lease.claim()),
+            control: control.expect("SupervisorSpec starts install dynamic child control"),
+        })
     }
 
     /// Blocking twin of [`Self::spawn_supervisor`] for ordinary OS threads.
     pub fn spawn_supervisor_blocking(
         &self,
         spec: SupervisorSpec,
-    ) -> Result<ProcessHandle, SpecError> {
+    ) -> Result<SupervisorHandle, SpecError> {
         self.spawn_supervisor_leased_blocking(spec)
-            .map(|lease| self.bind_pid(lease.claim()))
+            .map(|(lease, control)| SupervisorHandle {
+                process: self.bind_pid(lease.claim()),
+                control,
+            })
     }
 
     fn spawn_supervisor_leased_blocking(
         &self,
         spec: SupervisorSpec,
-    ) -> Result<SpawnChildLease, SpecError> {
+    ) -> Result<(SpawnChildLease, SupervisorControl), SpecError> {
         spec.validate()?;
         let (started_tx, started_rx) = std::sync::mpsc::channel::<StartedSupervisor>();
         let thread_pool = Arc::clone(&self.thread_pool);
@@ -1433,11 +1683,14 @@ impl Node {
         let started = started_rx.recv().map_err(|_| SpecError::StartFailed {
             source: SupervisorStartError::AcknowledgementLost,
         })?;
-        let pid = started
+        let (pid, control) = started
             .wait()
             .map_err(|source| SpecError::StartFailed { source })?;
         debug_assert_eq!(&pid, lease.pid());
-        Ok(lease)
+        Ok((
+            lease,
+            control.expect("SupervisorSpec starts install dynamic child control"),
+        ))
     }
 
     /// Spawn a typed native process spec in its selected home.

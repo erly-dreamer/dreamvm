@@ -175,8 +175,8 @@ pub use gen_supervisor_host::{
 // Rust supervision builders plus the shared OTP child-spec vocabulary.
 pub use erly_supervisor_host_core::{AutoShutdown, ChildType, Modules, RestartType, Shutdown};
 pub use supervisor_spec::{
-    Child, SpecError, SupervisorChildStartError, SupervisorSpec, SupervisorStartError,
-    SupervisorStrategy,
+    Child, SpecError, SupervisorChildStartError, SupervisorOperationError, SupervisorSpec,
+    SupervisorStartError, SupervisorStrategy,
 };
 // The local global_name_server registry host.
 #[cfg(feature = "beam")]
@@ -204,7 +204,8 @@ pub use embed::{BootError, Dream, DreamConfig};
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{
     CallError, IntoNodeDest, IntrospectionError, Node, NodeDest, NodeDestError, ProcessHandle,
-    ProcessHome, ResolveError, SendError, SpawnError, SpawnProcessError,
+    ProcessHome, ResolveError, SendError, SpawnError, SpawnProcessError, SupervisorChild,
+    SupervisorChildCounts, SupervisorChildStatus, SupervisorHandle,
 };
 #[cfg(feature = "beam")]
 pub use node::{CompileError, EvalError};

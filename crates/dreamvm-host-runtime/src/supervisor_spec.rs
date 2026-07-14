@@ -42,7 +42,7 @@ use tokio::runtime::Handle;
 
 use crate::gen_server_host::spawn_gen_server;
 use crate::gen_supervisor_host::{
-    ChildFactory, StartedChild, StartedSupervisor, SupervisedChildSpec,
+    ChildFactory, DynamicChildLowerer, StartedChild, StartedSupervisor, SupervisedChildSpec,
     spawn_supervisor_initializing,
 };
 use crate::process_tier::{
@@ -63,9 +63,9 @@ const DEFAULT_WORKER_SHUTDOWN_MS: u64 = 5000;
 
 /// How a Rust-authored supervisor restarts children after one child fails.
 ///
-/// These are the fixed-tree strategies DREAM drives end to end. Dynamic
-/// children and OTP's retired `simple_one_for_one` strategy are intentionally
-/// separate from this surface.
+/// These are the named-child strategies DREAM drives end to end. Their trees
+/// may add and remove children through the running supervisor handle. OTP's
+/// retired `simple_one_for_one` strategy is intentionally absent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SupervisorStrategy {
     /// Restart only the failed child.
@@ -186,6 +186,64 @@ pub enum SupervisorChildStartError {
         /// The nested tree's typed startup failure.
         #[source]
         source: Box<SupervisorStartError>,
+    },
+}
+
+/// Why an operation on a running Rust supervisor did not complete.
+#[derive(Debug, Error)]
+pub enum SupervisorOperationError {
+    /// The supervisor stopped before it accepted or answered the operation.
+    #[error("the supervisor stopped")]
+    Stopped,
+    /// The requested child id is already present in the supervisor.
+    #[error("child `{}` is already present", id.as_str())]
+    AlreadyPresent {
+        /// The conflicting child id.
+        id: Atom,
+    },
+    /// The requested child id is not present in the supervisor.
+    #[error("child `{}` was not found", id.as_str())]
+    NotFound {
+        /// The missing child id.
+        id: Atom,
+    },
+    /// The child must be stopped before this operation can run.
+    #[error("child `{}` is still running", id.as_str())]
+    Running {
+        /// The running child id.
+        id: Atom,
+    },
+    /// The child is already in the automatic restart state machine.
+    #[error("child `{}` is already restarting", id.as_str())]
+    Restarting {
+        /// The restarting child id.
+        id: Atom,
+    },
+    /// A child termination is still in progress.
+    #[error("another child termination is still in progress")]
+    TerminationInProgress,
+    /// A nested child specification was invalid.
+    #[error("the child specification is invalid")]
+    InvalidChildSpec {
+        /// The validation failure from the nested tree.
+        #[source]
+        source: Box<SpecError>,
+    },
+    /// The child's factory or initialization failed.
+    #[error("child `{}` failed to start", id.as_str())]
+    StartFailed {
+        /// The child id whose factory failed.
+        id: Atom,
+        /// The typed startup failure.
+        #[source]
+        source: SupervisorChildStartError,
+    },
+    /// The supervisor core or VM substrate rejected the operation.
+    #[error("supervisor operation failed")]
+    Runtime {
+        /// The retained lower-level error.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
 }
 
@@ -332,6 +390,23 @@ impl Child {
     pub fn spec(&self) -> &ChildSpec {
         &self.spec
     }
+
+    fn lower_dynamic(
+        self,
+        runtime: &Handle,
+        thread_pool: Arc<ThreadTierPool>,
+    ) -> Result<SupervisedChildSpec, SupervisorOperationError> {
+        if let ChildSource::Nested(spec) = &self.source {
+            spec.validate()
+                .map_err(|source| SupervisorOperationError::InvalidChildSpec {
+                    source: Box::new(source),
+                })?;
+        }
+        Ok(SupervisedChildSpec {
+            spec: self.spec,
+            factory: self.source.lower(runtime, thread_pool),
+        })
+    }
 }
 
 /// A Rust-side OTP supervision tree, built fluently and started through
@@ -418,7 +493,7 @@ impl SupervisorSpec {
         (self.max_restarts, self.max_seconds)
     }
 
-    /// The configured fixed-tree restart strategy.
+    /// The configured named-child restart strategy.
     pub fn restart_strategy(&self) -> SupervisorStrategy {
         self.strategy
     }
@@ -491,7 +566,12 @@ impl SupervisorSpec {
         thread_pool: Arc<ThreadTierPool>,
     ) -> Result<StartedSupervisor, SpecError> {
         self.validate()?;
-        let children = self.lower_children(runtime, thread_pool);
+        let children = self.lower_children(runtime, Arc::clone(&thread_pool));
+        let dynamic_runtime = runtime.clone();
+        let dynamic_thread_pool = Arc::clone(&thread_pool);
+        let dynamic_lowerer: DynamicChildLowerer = Arc::new(move |child| {
+            child.lower_dynamic(&dynamic_runtime, Arc::clone(&dynamic_thread_pool))
+        });
         spawn_supervisor_initializing(
             sched,
             self.name.clone(),
@@ -501,6 +581,7 @@ impl SupervisorSpec {
             self.auto_shutdown,
             children,
             runtime,
+            Some(dynamic_lowerer),
         )
         .map_err(|e| SpecError::StartFailed {
             source: SupervisorStartError::Process {

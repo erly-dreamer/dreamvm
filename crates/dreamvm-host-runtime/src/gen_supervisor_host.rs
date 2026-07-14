@@ -2,7 +2,7 @@
 //!
 //! This module connects `erly-supervisor-host-core`'s substrate-generic
 //! [`SupervisorHost`] to DREAM's [`DreamSubstrateTx`]. The bridge supports the
-//! fixed-tree `one_for_one`, `one_for_all`, and `rest_for_one` strategies,
+//! named-child `one_for_one`, `one_for_all`, and `rest_for_one` strategies,
 //! restart types, shutdown escalation, `auto_shutdown`, and restart intensity.
 //!
 //! # The runtime child-spawn seam
@@ -21,10 +21,10 @@
 //! - The [`SupervisedSupervisor`] [`RustProcess`] forwards each inbound mailbox
 //!   exit signal to the drive task.
 //! - The drive task owns the substrate and supervisor state, starts the initial
-//!   children, and applies subsequent exits and restarts through the same spawn
-//!   seam.
+//!   children, applies subsequent exits and restarts through the same spawn
+//!   seam, and serializes dynamic child commands.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender as StdSender;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -42,15 +42,191 @@ use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServerError;
 use erly_node_substrate::{NodeSubstrate, SubstrateEvent, try_from_down_object};
 use erly_supervisor_host_core::{
-    AutoShutdown, ChildSpec, ChildStatus, RestartStrategy, Shutdown, SupervisorHost,
-    SupervisorHostError,
+    AutoShutdown, ChildCounts, ChildSpec, ChildStatus, RestartStrategy, Shutdown, SupervisorHost,
+    SupervisorHostError, WhichChild,
 };
 use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::process_tier::InitAck;
-use crate::supervisor_spec::{SupervisorChildStartError, SupervisorStartError};
+use crate::supervisor_spec::{
+    Child, SupervisorChildStartError, SupervisorOperationError, SupervisorStartError,
+};
+
+pub(crate) type DynamicChildLowerer =
+    Arc<dyn Fn(Child) -> Result<SupervisedChildSpec, SupervisorOperationError> + Send + Sync>;
+
+const SUPERVISOR_COMMAND_CAPACITY: usize = 32;
+
+enum SupervisorCommand {
+    Start {
+        child: SupervisedChildSpec,
+        reply: tokio::sync::oneshot::Sender<Result<ErlPid, SupervisorOperationError>>,
+    },
+    Terminate {
+        id: Atom,
+        reply: tokio::sync::oneshot::Sender<Result<(), SupervisorOperationError>>,
+    },
+    Restart {
+        id: Atom,
+        reply: tokio::sync::oneshot::Sender<Result<ErlPid, SupervisorOperationError>>,
+    },
+    Delete {
+        id: Atom,
+        reply: tokio::sync::oneshot::Sender<Result<(), SupervisorOperationError>>,
+    },
+    Children {
+        reply: tokio::sync::oneshot::Sender<Vec<WhichChild>>,
+    },
+    ChildCounts {
+        reply: tokio::sync::oneshot::Sender<ChildCounts>,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct SupervisorControl {
+    tx: tokio::sync::mpsc::Sender<SupervisorCommand>,
+    lower_child: DynamicChildLowerer,
+}
+
+impl SupervisorControl {
+    pub(crate) async fn start_child(
+        &self,
+        child: Child,
+    ) -> Result<ErlPid, SupervisorOperationError> {
+        let child = (self.lower_child)(child)?;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SupervisorCommand::Start { child, reply })
+            .await
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result
+            .await
+            .map_err(|_| SupervisorOperationError::Stopped)?
+    }
+
+    pub(crate) fn start_child_blocking(
+        &self,
+        child: Child,
+    ) -> Result<ErlPid, SupervisorOperationError> {
+        let child = (self.lower_child)(child)?;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .blocking_send(SupervisorCommand::Start { child, reply })
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result
+            .blocking_recv()
+            .map_err(|_| SupervisorOperationError::Stopped)?
+    }
+
+    pub(crate) async fn terminate_child(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SupervisorCommand::Terminate { id, reply })
+            .await
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result
+            .await
+            .map_err(|_| SupervisorOperationError::Stopped)?
+    }
+
+    pub(crate) fn terminate_child_blocking(
+        &self,
+        id: Atom,
+    ) -> Result<(), SupervisorOperationError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .blocking_send(SupervisorCommand::Terminate { id, reply })
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result
+            .blocking_recv()
+            .map_err(|_| SupervisorOperationError::Stopped)?
+    }
+
+    pub(crate) async fn restart_child(&self, id: Atom) -> Result<ErlPid, SupervisorOperationError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SupervisorCommand::Restart { id, reply })
+            .await
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result
+            .await
+            .map_err(|_| SupervisorOperationError::Stopped)?
+    }
+
+    pub(crate) fn restart_child_blocking(
+        &self,
+        id: Atom,
+    ) -> Result<ErlPid, SupervisorOperationError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .blocking_send(SupervisorCommand::Restart { id, reply })
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result
+            .blocking_recv()
+            .map_err(|_| SupervisorOperationError::Stopped)?
+    }
+
+    pub(crate) async fn delete_child(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SupervisorCommand::Delete { id, reply })
+            .await
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result
+            .await
+            .map_err(|_| SupervisorOperationError::Stopped)?
+    }
+
+    pub(crate) fn delete_child_blocking(&self, id: Atom) -> Result<(), SupervisorOperationError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .blocking_send(SupervisorCommand::Delete { id, reply })
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result
+            .blocking_recv()
+            .map_err(|_| SupervisorOperationError::Stopped)?
+    }
+
+    pub(crate) async fn children(&self) -> Result<Vec<WhichChild>, SupervisorOperationError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SupervisorCommand::Children { reply })
+            .await
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result.await.map_err(|_| SupervisorOperationError::Stopped)
+    }
+
+    pub(crate) fn children_blocking(&self) -> Result<Vec<WhichChild>, SupervisorOperationError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .blocking_send(SupervisorCommand::Children { reply })
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result
+            .blocking_recv()
+            .map_err(|_| SupervisorOperationError::Stopped)
+    }
+
+    pub(crate) async fn child_counts(&self) -> Result<ChildCounts, SupervisorOperationError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SupervisorCommand::ChildCounts { reply })
+            .await
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result.await.map_err(|_| SupervisorOperationError::Stopped)
+    }
+
+    pub(crate) fn child_counts_blocking(&self) -> Result<ChildCounts, SupervisorOperationError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .blocking_send(SupervisorCommand::ChildCounts { reply })
+            .map_err(|_| SupervisorOperationError::Stopped)?;
+        result
+            .blocking_recv()
+            .map_err(|_| SupervisorOperationError::Stopped)
+    }
+}
 
 /// One child instance created by a [`ChildFactory`].
 ///
@@ -114,6 +290,7 @@ pub(crate) struct StartedSupervisor {
     init: tokio::sync::oneshot::Receiver<Result<(), SupervisorStartError>>,
     parent: Arc<OnceLock<ErlPid>>,
     nested_exit: Arc<dyn HostExitControl>,
+    control: Option<SupervisorControl>,
 }
 
 impl StartedSupervisor {
@@ -134,17 +311,19 @@ impl StartedSupervisor {
         }
     }
 
-    pub(crate) fn wait(self) -> Result<ErlPid, SupervisorStartError> {
+    pub(crate) fn wait(self) -> Result<(ErlPid, Option<SupervisorControl>), SupervisorStartError> {
         match self.init.blocking_recv() {
-            Ok(Ok(())) => Ok(self.pid),
+            Ok(Ok(())) => Ok((self.pid, self.control)),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(SupervisorStartError::AcknowledgementLost),
         }
     }
 
-    pub(crate) async fn wait_async(self) -> Result<ErlPid, SupervisorStartError> {
+    pub(crate) async fn wait_async(
+        self,
+    ) -> Result<(ErlPid, Option<SupervisorControl>), SupervisorStartError> {
         match self.init.await {
-            Ok(Ok(())) => Ok(self.pid),
+            Ok(Ok(())) => Ok((self.pid, self.control)),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(SupervisorStartError::AcknowledgementLost),
         }
@@ -280,6 +459,7 @@ pub fn spawn_supervisor(
         auto_shutdown,
         children,
         runtime,
+        None,
     )
     .map(StartedSupervisor::into_pid)
 }
@@ -299,11 +479,18 @@ pub(crate) fn spawn_supervisor_initializing(
     auto_shutdown: AutoShutdown,
     children: Vec<SupervisedChildSpec>,
     runtime: &Handle,
+    dynamic_lowerer: Option<DynamicChildLowerer>,
 ) -> Result<StartedSupervisor, GenServerError<SubstrateError>> {
     let (supervised, inbound) = SupervisedSupervisor::new();
     let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
     let parent = Arc::new(OnceLock::new());
     let (nested_exit_tx, nested_exit_rx) = unbounded_channel();
+    let (command_tx, command_rx) =
+        tokio::sync::mpsc::channel::<SupervisorCommand>(SUPERVISOR_COMMAND_CAPACITY);
+    let control = dynamic_lowerer.map(|lower_child| SupervisorControl {
+        tx: command_tx.clone(),
+        lower_child,
+    });
     let nested_exit: Arc<dyn HostExitControl> = Arc::new(NestedExitSender(nested_exit_tx.clone()));
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
@@ -364,6 +551,8 @@ pub(crate) fn spawn_supervisor_initializing(
             Arc::clone(&parent),
             nested_exit_rx,
             nested_exit_tx,
+            command_rx,
+            command_tx,
             strategy,
             max_restarts,
             max_seconds,
@@ -378,6 +567,7 @@ pub(crate) fn spawn_supervisor_initializing(
         init: startup_rx,
         parent,
         nested_exit,
+        control,
     })
 }
 
@@ -636,7 +826,7 @@ async fn start_initial_child(
     spec: ChildSpec,
     factory: ChildFactory,
     cancel_rx: &tokio::sync::watch::Receiver<()>,
-) -> Result<(), SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
+) -> Result<ErlPid, SupervisorHostError<dreamvm_node_substrate::SubstrateError>> {
     sup.validate_for_start(&spec)?;
     let spawned =
         spawn_child_via_scheduler(spawn_child_tx, &factory, supervisor_pid, cancel_rx.clone())
@@ -654,7 +844,83 @@ async fn start_initial_child(
         return Err(error);
     }
     drain_pending_starts(sup, tx, spawn_child_tx, supervisor_pid, starters, cancel_rx).await;
-    Ok(())
+    Ok(pid)
+}
+
+fn operation_error(
+    error: SupervisorHostError<dreamvm_node_substrate::SubstrateError>,
+) -> SupervisorOperationError {
+    match error {
+        SupervisorHostError::ChildAlreadyRegistered { id } => {
+            SupervisorOperationError::AlreadyPresent { id }
+        }
+        SupervisorHostError::ChildNotFound { id } => SupervisorOperationError::NotFound { id },
+        SupervisorHostError::ChildRunning { id } => SupervisorOperationError::Running { id },
+        SupervisorHostError::ChildRestarting { id } => SupervisorOperationError::Restarting { id },
+        SupervisorHostError::TerminationInProgress => {
+            SupervisorOperationError::TerminationInProgress
+        }
+        SupervisorHostError::ChildStartFailed { id, source } => {
+            let source = match source.downcast::<SupervisorChildStartError>() {
+                Ok(source) => *source,
+                Err(source) => SupervisorChildStartError::Spawn { source },
+            };
+            SupervisorOperationError::StartFailed { id, source }
+        }
+        other => SupervisorOperationError::Runtime {
+            source: Box::new(other),
+        },
+    }
+}
+
+fn discard_removed_starters(
+    sup: &SupervisorHost<HostMailbox>,
+    starters: &mut HashMap<Atom, ChildFactory>,
+) {
+    if starters.len() == sup.count_children().specs {
+        return;
+    }
+    let retained: HashSet<_> = sup
+        .which_children()
+        .into_iter()
+        .map(|child| child.id)
+        .collect();
+    starters.retain(|id, _| retained.contains(id));
+}
+
+async fn restart_stopped_child(
+    sup: &mut SupervisorHost<HostMailbox>,
+    tx: &mut DreamSubstrateTx,
+    spawn_child_tx: &StdSender<SpawnChildRequest>,
+    supervisor_pid: &ErlPid,
+    starters: &HashMap<Atom, ChildFactory>,
+    id: &Atom,
+    cancel_rx: &tokio::sync::watch::Receiver<()>,
+) -> Result<ErlPid, SupervisorOperationError> {
+    let idx = sup.validate_for_restart(id).map_err(operation_error)?;
+    debug_assert_eq!(&sup.spec_at(idx).id, id);
+    let factory = starters
+        .get(id)
+        .ok_or_else(|| SupervisorOperationError::Runtime {
+            source: "supervisor lost the retained child factory".into(),
+        })?;
+    let spawned =
+        spawn_child_via_scheduler(spawn_child_tx, factory, supervisor_pid, cancel_rx.clone())
+            .await
+            .map_err(|source| SupervisorOperationError::StartFailed {
+                id: id.clone(),
+                source,
+            })?;
+    let pid = spawned.pid;
+    if let Some(control) = spawned.nested_exit {
+        tx.register_controlled_exit(pid.clone(), control);
+    }
+    if let Err(error) = sup.register_restarted_child(tx, id, pid.clone()) {
+        tx.unregister_controlled_exit(&pid);
+        let _ = terminate_child_via_scheduler(spawn_child_tx, pid).await;
+        return Err(operation_error(error));
+    }
+    Ok(pid)
 }
 
 /// Drive retries of children whose start failed until they
@@ -919,6 +1185,8 @@ async fn drive(
     parent: Arc<OnceLock<ErlPid>>,
     mut nested_exit_rx: UnboundedReceiver<EtfTerm>,
     _nested_exit_keepalive: UnboundedSender<EtfTerm>,
+    mut command_rx: tokio::sync::mpsc::Receiver<SupervisorCommand>,
+    _command_keepalive: tokio::sync::mpsc::Sender<SupervisorCommand>,
     strategy: RestartStrategy,
     max_restarts: u32,
     max_seconds: u64,
@@ -945,7 +1213,7 @@ async fn drive(
         max_restarts,
         max_seconds,
     );
-    // Every fixed-tree strategy accepts auto_shutdown. Keep the error path
+    // Every named-child strategy accepts auto_shutdown. Keep the error path
     // because the lower core owns validation and may add another constraint
     // later.
     if let Err(error) =
@@ -994,10 +1262,14 @@ async fn drive(
     let _ = startup_tx.send(Ok(()));
 
     let mut shutdown_deadline = None;
+    let mut termination_reply: Option<
+        tokio::sync::oneshot::Sender<Result<(), SupervisorOperationError>>,
+    > = None;
     loop {
         enum DriveInput {
             Mailbox(Option<dreamvm_term::OffHeapTerm>),
             NestedExit(EtfTerm),
+            Command(SupervisorCommand),
             Timeout,
         }
         let input = match sup.pending_await() {
@@ -1031,6 +1303,11 @@ async fn drive(
                     request = nested_exit_rx.recv() => DriveInput::NestedExit(
                         request.expect("supervisor keeps its nested-exit sender alive")
                     ),
+                    command = command_rx.recv(), if !sup.has_pending_termination() => {
+                        DriveInput::Command(
+                            command.expect("supervisor keeps its command sender alive")
+                        )
+                    },
                 }
             }
         };
@@ -1053,6 +1330,66 @@ async fn drive(
                 .await;
                 stop_supervisor(&stop_host_op_tx, &sup_pid_for_stop, mode);
                 return;
+            }
+            DriveInput::Command(command) => {
+                match command {
+                    SupervisorCommand::Start { child, reply } => {
+                        let result = start_initial_child(
+                            &mut sup,
+                            &mut tx,
+                            &spawn_child_tx,
+                            &sup_pid_for_stop,
+                            &mut starters,
+                            child.spec,
+                            child.factory,
+                            &cancel_rx,
+                        )
+                        .await
+                        .map_err(operation_error);
+                        let _ = reply.send(result);
+                    }
+                    SupervisorCommand::Terminate { id, reply } => {
+                        match sup
+                            .request_terminate_child(&mut tx, &id)
+                            .map_err(operation_error)
+                        {
+                            Ok(()) if sup.has_pending_termination() => {
+                                termination_reply = Some(reply);
+                            }
+                            result => {
+                                discard_removed_starters(&sup, &mut starters);
+                                let _ = reply.send(result);
+                            }
+                        }
+                    }
+                    SupervisorCommand::Restart { id, reply } => {
+                        let result = restart_stopped_child(
+                            &mut sup,
+                            &mut tx,
+                            &spawn_child_tx,
+                            &sup_pid_for_stop,
+                            &starters,
+                            &id,
+                            &cancel_rx,
+                        )
+                        .await;
+                        let _ = reply.send(result);
+                    }
+                    SupervisorCommand::Delete { id, reply } => {
+                        let result = sup.delete_child(&mut tx, &id).map_err(operation_error);
+                        if result.is_ok() {
+                            starters.remove(&id);
+                        }
+                        let _ = reply.send(result);
+                    }
+                    SupervisorCommand::Children { reply } => {
+                        let _ = reply.send(sup.which_children());
+                    }
+                    SupervisorCommand::ChildCounts { reply } => {
+                        let _ = reply.send(sup.count_children());
+                    }
+                }
+                continue;
             }
             DriveInput::Mailbox(Some(term)) => term,
             DriveInput::Mailbox(None) => return,
@@ -1087,7 +1424,7 @@ async fn drive(
         // restart intensity, stops the supervisor. `handle_event` reports an
         // immediate intensity or auto_shutdown stop; the retry drive reports a
         // deferred start-failure stop.
-        let stop = apply_event_until_blocked(
+        let result = apply_event_until_blocked(
             &mut sup,
             &mut tx,
             &spawn_child_tx,
@@ -1096,9 +1433,23 @@ async fn drive(
             event,
             &cancel_rx,
         )
-        .await
-        .is_err();
+        .await;
         let _ = sup.take_events();
+        discard_removed_starters(&sup, &mut starters);
+        let stop = match result {
+            Ok(()) => false,
+            Err(error) => {
+                if let Some(reply) = termination_reply.take() {
+                    let _ = reply.send(Err(operation_error(error)));
+                }
+                true
+            }
+        };
+        if !sup.has_pending_termination()
+            && let Some(reply) = termination_reply.take()
+        {
+            let _ = reply.send(Ok(()));
+        }
         if stop {
             tracing::warn!("supervisor: stopping (restart intensity / auto_shutdown)");
             let mode = terminate_surviving_children(

@@ -1,4 +1,4 @@
-//! Public-facade regressions for fixed-tree group restart strategies.
+//! Public-facade regressions for named-child group restart strategies.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{

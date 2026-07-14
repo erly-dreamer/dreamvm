@@ -128,7 +128,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
     })
     .restart(RestartType::Transient);
 
-    let _supervisor: ProcessHandle = node
+    let _supervisor: SupervisorHandle = node
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .named(atom("doubler_sup"))

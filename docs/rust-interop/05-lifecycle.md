@@ -195,7 +195,7 @@ when a transient child should be restarted.
 
 Rust-authored trees use `Child::process` and `Node::spawn_supervisor`. The child
 factory must return a fresh `ProcessSpec` because every restart needs a fresh
-`FnOnce` body. `SupervisorStrategy` offers the fixed-tree `OneForOne`,
+`FnOnce` body. `SupervisorStrategy` offers the named-child `OneForOne`,
 `OneForAll`, and `RestForOne` strategies. Group strategies stop affected
 siblings in reverse order, wait for each to terminate according to its
 `Shutdown` policy, and restart non-temporary children in forward order. Nested
@@ -212,6 +212,13 @@ already started, and removes the failed supervisor. Match
 `SpecError::StartFailed` to inspect the child id and its typed
 `SupervisorChildStartError`; nested trees retain that source chain rather than
 flattening it into text.
+
+The returned `SupervisorHandle` supports the complete named-child lifecycle.
+`start_child` adds a new specification, `terminate_child` waits for its
+shutdown policy, `restart_child` starts a retained stopped specification, and
+`delete_child` removes one that is stopped. `children` and `child_counts`
+provide snapshots without losing the VM scope of running pids. These operations
+also have blocking twins for ordinary threads.
 
 Keep ownership aligned with the tree's author. Rust-authored trees supervise
 Rust services, process homes, and nested Rust supervisors. Put BEAM `{M, F, A}`

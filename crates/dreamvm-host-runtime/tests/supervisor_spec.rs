@@ -3,6 +3,7 @@
 //! Runtime tests use a real scheduler and Tokio runtime. Builder tests cover
 //! OTP defaults and validation without starting a tree.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "beam")]
@@ -10,8 +11,9 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    AutoShutdown, Child, ChildType, Modules, RestartType, SchedulerRuntime, Shutdown, SpecError,
-    SupervisorChildStartError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
+    AutoShutdown, Child, ChildType, Modules, ProcessSpec, RestartType, SchedulerRuntime, Shutdown,
+    SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+    SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
 };
 use dreamvm_node_substrate::SubstrateError;
 use dreamvm_process::{ExitReason, RegName};
@@ -225,6 +227,126 @@ fn nested_initial_failure_reaches_the_top_level_start_call() {
                 .child(Child::supervisor(atom("nested"), replacement_nested)),
         )
         .expect("failed nested startup releases every registered name");
+
+    drop(vm);
+}
+
+#[test]
+fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
+    let vm = SchedulerRuntime::spawn(scheduler());
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(SupervisorSpec::new().named(atom("dynamic_supervisor")))
+        .expect("empty supervisor starts");
+    let id = atom("dynamic_worker");
+
+    let first = supervisor
+        .start_child_blocking(Child::gen_server::<Worker>(id.clone(), EtfTerm::Nil))
+        .expect("dynamic child starts");
+    assert!(first.summary().expect("summary query").is_some());
+    assert_eq!(
+        supervisor.child_counts_blocking().expect("count children"),
+        SupervisorChildCounts {
+            specs: 1,
+            workers: 1,
+            supervisors: 0,
+            active: 1,
+        }
+    );
+    let children = supervisor.children_blocking().expect("list children");
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, id);
+    assert!(matches!(
+        &children[0].status,
+        SupervisorChildStatus::Running(handle) if handle.pid() == first.pid()
+    ));
+
+    let duplicate = supervisor
+        .start_child_blocking(Child::gen_server::<Worker>(id.clone(), EtfTerm::Nil))
+        .expect_err("a running child keeps its id reserved");
+    assert!(matches!(
+        duplicate,
+        SupervisorOperationError::AlreadyPresent { id: ref found } if found == &id
+    ));
+
+    let running = supervisor
+        .delete_child_blocking(id.clone())
+        .expect_err("a running child cannot be deleted");
+    assert!(matches!(
+        running,
+        SupervisorOperationError::Running { id: ref found } if found == &id
+    ));
+
+    supervisor
+        .terminate_child_blocking(id.clone())
+        .expect("termination waits for the child to stop");
+    assert!(first.summary().expect("summary query").is_none());
+    let children = supervisor.children_blocking().expect("list stopped child");
+    assert!(matches!(children[0].status, SupervisorChildStatus::Stopped));
+
+    let second = supervisor
+        .restart_child_blocking(id.clone())
+        .expect("the retained specification restarts");
+    assert_ne!(first.pid(), second.pid());
+    assert!(second.summary().expect("summary query").is_some());
+
+    supervisor
+        .terminate_child_blocking(id.clone())
+        .expect("restarted child stops");
+    supervisor
+        .delete_child_blocking(id.clone())
+        .expect("stopped child specification is deleted");
+
+    let missing = supervisor
+        .restart_child_blocking(id.clone())
+        .expect_err("a deleted child cannot restart");
+    assert!(matches!(
+        missing,
+        SupervisorOperationError::NotFound { id: ref found } if found == &id
+    ));
+
+    let replacement = supervisor
+        .start_child_blocking(Child::gen_server::<Worker>(id.clone(), EtfTerm::Nil))
+        .expect("deleting the specification releases its id");
+    assert_ne!(second.pid(), replacement.pid());
+    supervisor
+        .terminate_child_blocking(id.clone())
+        .expect("replacement stops");
+    supervisor
+        .delete_child_blocking(id)
+        .expect("replacement specification is deleted");
+
+    let marker = Arc::new(());
+    let retained = Arc::downgrade(&marker);
+    let factory_marker = Arc::clone(&marker);
+    let temporary_id = atom("temporary_worker");
+    let temporary_name = temporary_id.clone();
+    let temporary = Child::process(temporary_id.clone(), move || {
+        let _factory_owns_application_state = &factory_marker;
+        ProcessSpec::async_task(temporary_name.clone(), |mut ctx| async move {
+            ctx.ready();
+            std::future::pending::<Result<(), ExitReason>>().await
+        })
+    })
+    .restart(RestartType::Temporary)
+    .shutdown(Shutdown::BrutalKill);
+    drop(marker);
+    supervisor
+        .start_child_blocking(temporary)
+        .expect("temporary child starts");
+    assert!(retained.upgrade().is_some());
+
+    supervisor
+        .terminate_child_blocking(temporary_id)
+        .expect("temporary child stops and removes its specification");
+    assert!(
+        retained.upgrade().is_none(),
+        "removing a temporary specification drops its Rust factory"
+    );
+    assert_eq!(
+        supervisor.child_counts_blocking().expect("count children"),
+        SupervisorChildCounts::default()
+    );
 
     drop(vm);
 }

@@ -176,8 +176,9 @@ in with `TypedHibernate` and
 
 `SupervisorSpec` and `Child` provide Rust authoring over
 `erly-supervisor-host-core`. They apply OTP defaults, validate the tree, and
-support fixed `one_for_one`, `one_for_all`, and `rest_for_one` trees containing
-native services, process-home factories, and nested Rust supervisors.
+support named-child `one_for_one`, `one_for_all`, and `rest_for_one` trees
+containing native services, process-home factories, and nested Rust
+supervisors.
 `Child::process` invokes its factory for the initial child and every restart so
 each instance receives a fresh `ProcessSpec` and `FnOnce` body.
 
@@ -198,6 +199,15 @@ initial child fails, later children are not started, already-started children
 are stopped in reverse order, and the supervisor is removed before the error
 returns. `SpecError::StartFailed` retains the child id and typed spawn, init,
 timeout, or nested-supervisor cause.
+
+The returned `SupervisorHandle` dereferences to its ordinary `ProcessHandle`
+and serializes runtime child operations through the supervisor drive task.
+`start_child`, `terminate_child`, `restart_child`, and `delete_child` follow the
+OTP named-child lifecycle: termination retains a non-temporary specification,
+restart starts that retained specification, and deletion requires a stopped
+child. `children` and `child_counts` return consistent snapshots. Running pids
+in those snapshots are bound back to the same `Node` rather than exposing raw
+cross-VM addresses. Blocking twins are available for OS-thread applications.
 
 Rust-authored trees accept Rust children only. BEAM `{M, F, A}` child starts
 belong in an Erlang or Elixir supervisor, which owns the OTP `start_link`
@@ -342,8 +352,9 @@ runtime remains the embedder's responsibility.
 - A foreign typed call whose `handle_foreign` callback returns `Continue`
   remains unanswered. Use a reply or stop action when that caller needs a
   terminal result.
-- Rust-authored supervisors use fixed trees. Dynamic child operations,
-  `simple_one_for_one`, and `{M, F, A}` child starts remain BEAM-side.
+- Rust-authored supervisors do not expose OTP's retired `simple_one_for_one`
+  strategy or BEAM `{M, F, A}` child starts. Use named dynamic children in
+  Rust, or put BEAM children under an Erlang or Elixir supervisor.
 - The BEAM scheduler still duplicates common process ownership and driving
   instead of delegating to `ProcessKernel`; the capability-boundary design
   tracks this drift risk.

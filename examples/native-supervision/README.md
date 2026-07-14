@@ -1,9 +1,10 @@
 # Native supervision
 
 This example runs a supervised Rust worker in an embedded DREAM VM. The first
-worker handles one request and exits with a failure reason. Its Rust-authored
-supervisor starts a replacement, and the next call reaches that replacement
-through the same registered name.
+worker is added to a running Rust-authored supervisor, handles one request, and
+exits with a failure reason. The supervisor starts a replacement, and the next
+call reaches it through the same registered name. The example then terminates
+the replacement and deletes its retained child specification.
 
 Run it from the DREAM repository root:
 
@@ -30,9 +31,10 @@ cargo test --manifest-path examples/native-supervision/Cargo.toml
 Tokio runs the worker's async Rust code. A plain Tokio task is enough when the
 application only needs to await that task or inspect its `JoinHandle`. DREAM is
 useful here because the worker also needs process policy: a stable address,
-typed mailbox protocol, failure reason, restart strategy, restart intensity,
-and bounded shutdown. Those rules use the same process model when an Erlang,
-Elixir, or Gleam process joins the application later.
+typed mailbox protocol, failure reason, dynamic child lifecycle, restart
+strategy, restart intensity, and bounded shutdown. Those rules use the same
+process model when an Erlang, Elixir, or Gleam process joins the application
+later.
 
 The example uses the SDK's Rust-only process capability:
 

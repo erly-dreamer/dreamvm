@@ -77,12 +77,12 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     })
     .restart(RestartType::Transient);
 
-    let _supervisor = node.spawn_supervisor_blocking(
+    let supervisor = node.spawn_supervisor_blocking(
         SupervisorSpec::new()
             .named(atom("job_supervisor"))
-            .intensity(3, 60)
-            .child(worker),
+            .intensity(3, 60),
     )?;
+    let first_worker = supervisor.start_child_blocking(worker)?;
 
     assert_eq!(started_rx.recv_timeout(Duration::from_secs(1))?, 1);
     let first = node.call_blocking(atom("job_worker"), Run { value: 21 })?;
@@ -91,6 +91,14 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     // need to learn its new pid or rebuild their channels after the failure.
     assert_eq!(started_rx.recv_timeout(Duration::from_secs(1))?, 2);
     let after_restart = node.call_blocking(atom("job_worker"), Run { value: 11 })?;
+    let children = supervisor.children_blocking()?;
+    assert!(matches!(
+        &children[0].status,
+        SupervisorChildStatus::Running(handle) if handle.pid() != first_worker.pid()
+    ));
+
+    supervisor.terminate_child_blocking(atom("job_worker"))?;
+    supervisor.delete_child_blocking(atom("job_worker"))?;
 
     let shutdown = dream.stop_blocking();
     Ok(RunReport {

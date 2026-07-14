@@ -148,6 +148,39 @@ shows a complete restart and registered-name handoff. The
 [process homes example](../../examples/process-homes/) combines supervision,
 links, thread admission, and all three homes in a Rust-only runtime.
 
+## Add and remove supervised children at runtime
+
+`spawn_supervisor` returns a `SupervisorHandle`. It behaves like the
+supervisor's process handle and also owns the named-child controls:
+
+```rust,ignore
+let worker_id = Atom::known("report_worker");
+let worker = supervisor
+    .start_child(Child::process(worker_id.clone(), || report_worker()))
+    .await?;
+
+// The snapshot contains a VM-scoped ProcessHandle for every running child.
+let children = supervisor.children().await?;
+
+supervisor.terminate_child(worker_id.clone()).await?;
+let replacement = supervisor.restart_child(worker_id.clone()).await?;
+assert_ne!(worker.pid(), replacement.pid());
+
+supervisor.terminate_child(worker_id.clone()).await?;
+supervisor.delete_child(worker_id).await?;
+```
+
+Termination waits for the shutdown policy to settle. A non-temporary child
+keeps its specification in the stopped state, so it can be restarted or
+deleted. A temporary child removes itself when terminated. Delete rejects a
+running child; this makes an accidental loss of supervision state visible.
+
+The blocking methods have the same names with a `_blocking` suffix. Use them
+from ordinary threads, not from a Tokio task. Once the supervisor has accepted
+a state-changing async command, dropping that future does not undo the
+operation. Read `children()` when cancelled application work needs to reconcile
+its view.
+
 ## Continue from here
 
 - [Messaging](04-messaging.md) lists every `Delivery` variant and destination

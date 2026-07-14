@@ -204,11 +204,6 @@ Current quality-of-life candidates:
   exposing scheduler-owned state to host tasks. The daemon now boots on the
   scheduler's final thread, and internal `AwaitMailbox` specialists can resume
   one short continuation before bytecode continues.
-- **Rust supervision dynamic children.** Keep the application facade on
-  `Node::spawn_supervisor`, without exposing scheduler-level factories or raw
-  start machinery. Add explicit dynamic-child operations before considering a
-  `simple_one_for_one` compatibility surface; do not expose the lower core's
-  enum merely because it contains that variant.
 - **Reusable distribution composition.** `dreamvm-node::EpmdLease` owns the
   embedded-or-external EPMD choice independently of the CLI, and a live test
   registers and connects two local nodes through one private lease.

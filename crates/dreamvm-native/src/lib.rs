@@ -353,7 +353,9 @@ pub mod process {
     //! ## Supervision
     //!
     //! Build a [`SupervisorSpec`] and start it with
-    //! [`Node::spawn_supervisor`]. [`Child::process`] accepts a factory that
+    //! [`Node::spawn_supervisor`]. The returned [`SupervisorHandle`] can add,
+    //! stop, restart, and delete children while the tree is running.
+    //! [`Child::process`] accepts a factory that
     //! returns a fresh `ProcessSpec` for every restart; this is required because
     //! each spec owns an `FnOnce` body. [`SupervisorStrategy`] selects
     //! `one_for_one`, `one_for_all`, or `rest_for_one`; restart type, shutdown
@@ -439,9 +441,10 @@ pub mod process {
         ExitReasonExt, HandleCall, IntoNodeDest, Modules, NoMessage, Node, NodeDest, NodeDestError,
         ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout, ResolveError,
         RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError,
-        SupervisorChildStartError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
-        ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
-        TypedHibernate, calls,
+        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
+        SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction, TypedCallReply,
+        TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{CompileError, EvalError, NativeFiber, register_native_fiber};
@@ -611,9 +614,10 @@ pub mod prelude {
         HandleCall, HibernateAfter, InfoReply, IntoNodeDest, Modules, NoMessage, Node, NodeDest,
         NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
         ResolveError, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError,
-        SupervisorChildStartError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
-        SysReply, SystemMessage, ThreadCtx, Timeout, TryRecvError, TypedAction, TypedCallReply,
-        TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
+        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
+        SupervisorStrategy, SysReply, SystemMessage, ThreadCtx, Timeout, TryRecvError, TypedAction,
+        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use crate::process::{
