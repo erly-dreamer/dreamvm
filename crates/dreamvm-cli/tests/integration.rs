@@ -1439,9 +1439,10 @@ fn compatibility_launchers_match_the_pinned_tools() {
     assert!(dream_build_words.contains(
         "Explicit Mix tools, rebar3, and Gleam must be installed while assembling the executable"
     ));
-    assert!(dream_build_words.contains(
-        "resulting executable contains the produced OTP applications and does not need those build tools at runtime"
-    ));
+    assert!(
+        dream_build_words.contains("resulting executable contains the produced OTP applications")
+    );
+    assert!(dream_build_words.contains("not the producer tools"));
 
     // The namespaced guide is deliberately shorter than OTP's prose, but its
     // option inventory must remain a subset of the pinned parser's public
