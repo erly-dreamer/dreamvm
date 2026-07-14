@@ -10,7 +10,9 @@
 //!
 //! ## Surface
 //!
-//! [`BIF_REGISTRY`] is the canonical list. The registered surface includes:
+//! [`BIF_REGISTRY`] carries the stateless entries. Process-aware entries such
+//! as `prim_file:list_dir/1` register through the shared Env-BIF inventory. The
+//! combined surface includes:
 //!
 //! - Read side: `prim_file:read_file/1`, `read_file_info/{1,2}`,
 //!   `read_link_info/{1,2}`, `read_link/1`, `read_link_all/1`,
@@ -70,7 +72,7 @@ pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use encoding::{
     FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode, set_native_name_encoding,
 };
-pub use ops::virtual_read_file_info;
+pub use ops::{list_dir_detached, virtual_read_file_info};
 pub use reply::{VirtualFileInfo, VirtualFileType};
 
 /// Extract a signed file offset (i64) from a `Location`/`Offset` argument,

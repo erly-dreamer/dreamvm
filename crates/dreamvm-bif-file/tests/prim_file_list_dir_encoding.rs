@@ -3,7 +3,9 @@
 //! `+fna`), driven through the real `BIF_REGISTRY` surface.
 //!
 //! Ground truth is OTP 29.0.1, differentially probed over a directory holding a
-//! name with a `0xFF` byte (invalid UTF-8):
+//! name with a `0xFF` byte (invalid UTF-8). `list_dir/1` is process-aware so it
+//! can emit the `+fnuw` logger event; these return-shape tests use its detached
+//! adapter, while runtime coverage checks the event itself.
 //!
 //! ```text
 //! +fnu  list_dir     -> {ok, ["valid_utf8_é"]}                  (bad name SKIPPED)
@@ -27,8 +29,8 @@
 use std::os::unix::ffi::OsStrExt;
 
 use dreamvm_bif_file::{
-    BIF_REGISTRY, BifEntry, FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode,
-    set_native_name_encoding,
+    BIF_REGISTRY, BifEntry, FilenameWarningMode, NativeNameEncoding, list_dir_detached,
+    set_filename_warning_mode, set_native_name_encoding,
 };
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
@@ -60,7 +62,11 @@ enum Entry {
 /// `Vec<Entry>`.
 fn list_entries(verb: &str, dir: &TempDir) -> Vec<Entry> {
     let arg = Term::binary(dir.path().as_os_str().as_bytes().to_vec());
-    let reply = expect_term((lookup("prim_file", verb, 1).func)(&[arg]));
+    let reply = if verb == "list_dir" {
+        list_dir_detached(arg).expect("detached list_dir returns a value")
+    } else {
+        expect_term((lookup("prim_file", verb, 1).func)(&[arg]))
+    };
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("{verb}: expected a tuple, got {reply:?}");
@@ -111,7 +117,7 @@ fn chars(s: &str) -> Entry {
 /// `{error, {no_translation, RawName}}`; return `RawName`'s raw bytes.
 fn list_dir_no_translation(dir: &TempDir) -> Vec<u8> {
     let arg = Term::binary(dir.path().as_os_str().as_bytes().to_vec());
-    let reply = expect_term((lookup("prim_file", "list_dir", 1).func)(&[arg]));
+    let reply = list_dir_detached(arg).expect("detached list_dir returns a value");
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("list_dir: expected a 2-tuple, got {reply:?}");

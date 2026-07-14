@@ -152,6 +152,13 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.should_yield()
     }
 
+    /// The executing process's group leader, with the BEAM self fallback for
+    /// a process that has not been assigned one explicitly.
+    #[inline]
+    pub fn group_leader(&mut self) -> Pid {
+        self.proc.group_leader(&mut *self.ctx)
+    }
+
     /// Apply a user fun handle with `args`, re-entering the dispatch loop, and
     /// return its result (`03-env-and-suspend.md` "the `apply` contract").
     ///

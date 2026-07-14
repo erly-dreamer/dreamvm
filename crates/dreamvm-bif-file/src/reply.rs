@@ -93,10 +93,11 @@ pub(crate) fn ok_atom() -> Term {
 /// through `prim_file:list_dir_convert/3` (`prim_file.erl`).
 #[derive(Clone, Copy)]
 pub(crate) enum InvalidName {
-    /// `list_dir` (`SkipInvalid=true`) under `+fnuw`/`+fnui` (or no flag): drop
-    /// the entry. Mirrors the default `+fnuw` (warning-log then skip) and
-    /// `+fnui` (silent skip) behaviour.
+    /// `list_dir` (`SkipInvalid=true`) under `+fnui`: drop the entry silently.
     Skip,
+    /// `list_dir` (`SkipInvalid=true`) under `+fnuw` (or no flag): send the OTP
+    /// warning event to `logger`, then drop the entry.
+    Warning,
     /// `list_dir` (`SkipInvalid=true`) under `+fnue`: fail the whole call with
     /// `{error, {no_translation, RawName}}` (RawName = the raw bytes as a
     /// `binary()`) on the first undecodable entry, matching the `{error, _}`
@@ -111,14 +112,15 @@ pub(crate) enum InvalidName {
 /// Select the `list_dir` (`SkipInvalid=true`) undecodable-entry treatment from
 /// the boot-installed `+fn{u,a}{w,i,e}` warning mode.
 ///
-/// `+fnue` -> [`InvalidName::Error`] (fail the call); `+fnuw`/`+fnui`/default
-/// -> [`InvalidName::Skip`]. `list_dir_all` never calls this -- it always keeps
-/// the raw binary regardless of the mode.
+/// `+fnue` -> [`InvalidName::Error`] (fail the call); `+fnuw`/default ->
+/// [`InvalidName::Warning`] (warn then skip); `+fnui` ->
+/// [`InvalidName::Skip`] (silent skip). `list_dir_all` never calls this -- it
+/// always keeps the raw binary regardless of the mode.
 pub(crate) fn list_dir_invalid_name() -> InvalidName {
     match crate::encoding::resolve_filename_warning_mode() {
         crate::encoding::FilenameWarningMode::Error => InvalidName::Error,
-        crate::encoding::FilenameWarningMode::Warning
-        | crate::encoding::FilenameWarningMode::Ignore => InvalidName::Skip,
+        crate::encoding::FilenameWarningMode::Warning => InvalidName::Warning,
+        crate::encoding::FilenameWarningMode::Ignore => InvalidName::Skip,
     }
 }
 
@@ -143,12 +145,25 @@ pub(crate) fn list_dir_invalid_name() -> InvalidName {
 ///
 /// Warning mode: under `+fnue` ([`InvalidName::Error`]) the first undecodable
 /// entry aborts the whole listing with `{error, {no_translation, RawName}}`
-/// (the `{error, _}` catch-all of `list_dir_convert/3`); `+fnuw`/`+fnui`/no-flag
-/// ([`InvalidName::Skip`]) skip. `list_dir_all` ([`InvalidName::KeepAsBinary`])
-/// keeps the raw binary regardless of the mode. The boot path selects the
+/// (the `{error, _}` catch-all of `list_dir_convert/3`); `+fnuw`/no-flag
+/// ([`InvalidName::Warning`]) warn then skip; `+fnui` ([`InvalidName::Skip`])
+/// skips silently. `list_dir_all` ([`InvalidName::KeepAsBinary`]) keeps the raw
+/// binary regardless of the mode. The boot path selects the
 /// `list_dir` variant via [`list_dir_invalid_name`] from
 /// `VmFlags::filename_warning_mode` installed by `dreamvm-cli`.
 pub(crate) fn ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> Term {
+    ok_dir_names_with_warning(names, invalid, |_| {})
+}
+
+/// Render directory names and report each undecodable entry selected by the
+/// `+fnuw` policy before skipping it. Keeping the callback here lets the
+/// term-and-filesystem adapter remain independent of process ownership while
+/// the process-aware BIF body sends OTP's warning event.
+pub(crate) fn ok_dir_names_with_warning(
+    names: Vec<Vec<u8>>,
+    invalid: InvalidName,
+    mut warn: impl FnMut(&[u8]),
+) -> Term {
     let encoding = crate::encoding::resolve_native_name_encoding();
     let mut items: Vec<Term> = Vec::with_capacity(names.len());
     for name in names {
@@ -156,6 +171,7 @@ pub(crate) fn ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> Term {
             Some(charlist) => items.push(charlist),
             None => match invalid {
                 InvalidName::Skip => {}
+                InvalidName::Warning => warn(&name),
                 InvalidName::KeepAsBinary => items.push(Term::binary(name)),
                 // `+fnue`: fail the whole call on the first undecodable name.
                 InvalidName::Error => return error_no_translation(name),

@@ -1,9 +1,12 @@
 //! The static BIF registry consumed by `dreamvm::build_bif_table`.
 //!
-//! Same registration shape as `dreamvm-bif-crypto` / `dreamvm-bif-lists`:
+//! Same registration shape as `dreamvm-bif-crypto` / `dreamvm-bif-lists` for
+//! stateless entries:
 //! the `#[bif]` macro (ADR 0003) generates `{orig_name}_shim` for each BIF
 //! body in `ops`; the registry exposes a `BifEntry` slice the canonical
-//! builder merges in.
+//! builder merges in. `prim_file:list_dir/1` is process-aware so it can send
+//! OTP's filename warning; its macro-generated Env registration lives in the
+//! shared process-BIF inventory instead.
 
 /// Local BIF function pointer alias. Re-exported from `dreamvm_error` -- the
 /// canonical builder in `dreamvm` casts entries to that pointer at merge
@@ -15,20 +18,20 @@ use crate::ops::{
     bif_prim_file_advise_4_shim, bif_prim_file_allocate_3_shim, bif_prim_file_altname_1_shim,
     bif_prim_file_close_1_shim, bif_prim_file_copy_3_shim, bif_prim_file_datasync_1_shim,
     bif_prim_file_del_dir_1_shim, bif_prim_file_delete_1_shim, bif_prim_file_get_cwd_0_shim,
-    bif_prim_file_ipread_s32bu_p32bu_3_shim, bif_prim_file_list_dir_1_shim,
-    bif_prim_file_list_dir_all_1_shim, bif_prim_file_make_dir_1_shim,
-    bif_prim_file_make_link_2_shim, bif_prim_file_make_symlink_2_shim, bif_prim_file_open_2_shim,
-    bif_prim_file_position_2_shim, bif_prim_file_pread_2_shim, bif_prim_file_pread_3_shim,
-    bif_prim_file_pwrite_2_shim, bif_prim_file_pwrite_3_shim, bif_prim_file_read_2_shim,
-    bif_prim_file_read_file_1_shim, bif_prim_file_read_file_info_1_shim,
-    bif_prim_file_read_file_info_2_shim, bif_prim_file_read_handle_info_1_shim,
-    bif_prim_file_read_handle_info_2_shim, bif_prim_file_read_line_1_shim,
-    bif_prim_file_read_link_1_shim, bif_prim_file_read_link_all_1_shim,
-    bif_prim_file_read_link_info_1_shim, bif_prim_file_read_link_info_2_shim,
-    bif_prim_file_rename_2_shim, bif_prim_file_sendfile_8_shim, bif_prim_file_set_cwd_1_shim,
-    bif_prim_file_sync_1_shim, bif_prim_file_truncate_1_shim, bif_prim_file_write_2_shim,
-    bif_prim_file_write_file_2_shim, bif_prim_file_write_file_3_shim,
-    bif_prim_file_write_file_info_2_shim, bif_prim_file_write_file_info_3_shim,
+    bif_prim_file_ipread_s32bu_p32bu_3_shim, bif_prim_file_list_dir_all_1_shim,
+    bif_prim_file_make_dir_1_shim, bif_prim_file_make_link_2_shim,
+    bif_prim_file_make_symlink_2_shim, bif_prim_file_open_2_shim, bif_prim_file_position_2_shim,
+    bif_prim_file_pread_2_shim, bif_prim_file_pread_3_shim, bif_prim_file_pwrite_2_shim,
+    bif_prim_file_pwrite_3_shim, bif_prim_file_read_2_shim, bif_prim_file_read_file_1_shim,
+    bif_prim_file_read_file_info_1_shim, bif_prim_file_read_file_info_2_shim,
+    bif_prim_file_read_handle_info_1_shim, bif_prim_file_read_handle_info_2_shim,
+    bif_prim_file_read_line_1_shim, bif_prim_file_read_link_1_shim,
+    bif_prim_file_read_link_all_1_shim, bif_prim_file_read_link_info_1_shim,
+    bif_prim_file_read_link_info_2_shim, bif_prim_file_rename_2_shim,
+    bif_prim_file_sendfile_8_shim, bif_prim_file_set_cwd_1_shim, bif_prim_file_sync_1_shim,
+    bif_prim_file_truncate_1_shim, bif_prim_file_write_2_shim, bif_prim_file_write_file_2_shim,
+    bif_prim_file_write_file_3_shim, bif_prim_file_write_file_info_2_shim,
+    bif_prim_file_write_file_info_3_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -96,13 +99,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: 5,
         func: bif_prim_file_read_link_info_2_shim,
-    },
-    BifEntry {
-        module: "prim_file",
-        function: "list_dir",
-        arity: 1,
-        cost: 5,
-        func: bif_prim_file_list_dir_1_shim,
     },
     BifEntry {
         module: "prim_file",

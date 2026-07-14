@@ -47,6 +47,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::TimeZone as _;
+use dreamvm_bif_traits::EnvOps;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_file::{FileTimeFormat, PosixError};
@@ -57,8 +58,8 @@ use crate::iolist::flatten_iolist;
 use crate::path::extract_path;
 use crate::reply::{
     InvalidName, VirtualFileInfo, error_atom, error_named_reason, error_posix,
-    list_dir_invalid_name, ok_atom, ok_binary, ok_charlist, ok_dir_names, ok_file_info,
-    ok_virtual_file_info,
+    list_dir_invalid_name, ok_atom, ok_binary, ok_charlist, ok_dir_names,
+    ok_dir_names_with_warning, ok_file_info, ok_virtual_file_info,
 };
 
 // Reduction costs are inlined into the #[bif(..., cost = N)] attributes and
@@ -301,20 +302,83 @@ pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
 /// entry; [`ok_dir_names`] renders each through the boot-installed filename
 /// encoding (`file:native_name_encoding/0`): under `+fnu` a valid-UTF-8 name is
 /// a code-point charlist and an undecodable name is handled per the
-/// `+fn{u,a}{w,i,e}` warning mode -- dropped under `+fnuw`/`+fnui`/default
-/// ([`InvalidName::Skip`]) or the whole call failed with
+/// `+fn{u,a}{w,i,e}` warning mode -- warned then dropped under
+/// `+fnuw`/default ([`InvalidName::Warning`]), silently dropped under `+fnui`
+/// ([`InvalidName::Skip`]), or the whole call failed with
 /// `{error, {no_translation, RawName}}` under `+fnue`
 /// ([`list_dir_invalid_name`] -> [`InvalidName::Error`]); under `+fnl` every
 /// name is a per-byte latin-1 charlist. Differential-verified against OTP 29.0.1.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir", arity = 1, cost = 5)]
-pub fn bif_prim_file_list_dir_1(dirname: Term) -> Result<Term, Exception> {
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "list_dir",
+    arity = 1,
+    cost = 5,
+    wants_env = true
+)]
+pub fn bif_prim_file_list_dir_1(env: &mut dyn EnvOps, dirname: Term) -> Result<Term, Exception> {
+    list_dir_with_warning(dirname, |raw_name| send_filename_warning(env, raw_name))
+}
+
+fn list_dir_with_warning(dirname: Term, mut warn: impl FnMut(&[u8])) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&dirname) else {
         return Ok(error_named_reason("badarg"));
     };
     match fs_ops::list_dir(&path) {
-        Ok(names) => Ok(ok_dir_names(names, list_dir_invalid_name())),
+        Ok(names) => Ok(ok_dir_names_with_warning(
+            names,
+            list_dir_invalid_name(),
+            |raw_name| warn(raw_name),
+        )),
         Err(p) => Ok(error_posix(p)),
     }
+}
+
+/// Process-free adapter used by direct filesystem tests. It preserves every
+/// return shape and filename policy; only the best-effort `+fnuw` logger send
+/// is omitted because there is no executing BEAM process.
+#[doc(hidden)]
+pub fn list_dir_detached(dirname: Term) -> Result<Term, Exception> {
+    list_dir_with_warning(dirname, |_| {})
+}
+
+/// Send the warning event emitted by OTP's `prim_file:list_dir_convert/3` for
+/// an undecodable name under `+fnuw`. The send is deliberately best-effort:
+/// OTP wraps it in `catch` because `logger` may not exist during early boot.
+fn send_filename_warning(env: &mut dyn EnvOps, raw_name: &[u8]) {
+    let atom = |name: &str| {
+        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static atom"))
+    };
+    let charlist = |text: &str| {
+        text.chars().rev().fold(Term::nil(), |tail, ch| {
+            Term::cons(Term::int(ch as i64), tail)
+        })
+    };
+    let time_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_micros().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    let error_logger = Term::map_from_pairs(vec![(atom("tag"), atom("warning_msg"))]);
+    let metadata = Term::map_from_pairs(vec![
+        (
+            atom("pid"),
+            Term::from(dreamvm_term::Pid::new(env.self_pid())),
+        ),
+        (
+            atom("gl"),
+            Term::from(dreamvm_term::Pid::new(env.group_leader())),
+        ),
+        (atom("time"), Term::int(time_us)),
+        (atom("error_logger"), error_logger),
+    ]);
+    let raw_names = Term::cons(Term::binary(raw_name.to_vec()), Term::nil());
+    let event = Term::tuple(vec![
+        atom("log"),
+        atom("warning"),
+        charlist("Non-unicode filename ~p ignored\n"),
+        raw_names,
+        metadata,
+    ]);
+    let _ = env.send(&atom("logger"), event);
 }
 
 // ---------------------------------------------------------------------------

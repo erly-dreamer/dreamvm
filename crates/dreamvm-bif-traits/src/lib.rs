@@ -198,6 +198,13 @@ pub trait BifProcess {
         unimplemented!("BifProcess::self_pid has no identity on a stub process")
     }
 
+    /// The executing process's group leader. A process without an explicitly
+    /// assigned leader uses its own pid, matching `erlang:group_leader/0`.
+    /// Stub processes inherit that fallback through [`Self::self_pid`].
+    fn group_leader(&mut self, _ctx: &mut Self::Ctx<'_>) -> Pid {
+        self.self_pid()
+    }
+
     /// Whether the process has exhausted its reduction budget and should yield
     /// after this BIF. `ProcessImpl<P>` answers from its scheduling policy over
     /// the live `fcalls` counter; stubs never yield.

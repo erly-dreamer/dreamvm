@@ -4272,21 +4272,30 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
         acc
     };
 
-    let collapse_file_result = |term: Term| match term.view() {
-        ReprView::Tuple(fields)
-            if matches!(
-                fields.first().map(Term::view),
-                Some(ReprView::Atom(value)) if value.atom().as_str() == "ok"
-            ) =>
-        {
-            term
-        }
-        _ => atom("error"),
-    };
-
     // Invoke a prim_file BIF, then collapse {error, _} -> atom error. OTP's
     // erl_prim_loader contract differs from prim_file's on the error shape.
-    let mut delegate_to_prim_file = |fn_name: &str, args: &[Term]| -> Option<Term> {
+    fn collapse_file_result(term: Term) -> Term {
+        let ok = matches!(
+            term.view(),
+            ReprView::Tuple(fields)
+                if matches!(
+                    fields.first().map(Term::view),
+                    Some(ReprView::Atom(value)) if value.atom().as_str() == "ok"
+                )
+        );
+        if ok {
+            term
+        } else {
+            Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"))
+        }
+    }
+
+    fn delegate_to_prim_file<P: SchedulingPolicy>(
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        process: &mut ProcessImpl<P>,
+        fn_name: &str,
+        args: &[Term],
+    ) -> Option<Term> {
         let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
         match process.dispatch_bif(bif_table, bif_ref, args) {
             NativeOutcome::Return(term) => Some(collapse_file_result(term)),
@@ -4303,9 +4312,37 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
                     "prim_file BIF returned ApplyFunCall -- prim_file BIFs are not HO BIFs"
                 )
             }
-            NativeOutcome::Except(_) => Some(atom("error")),
+            NativeOutcome::Except(_) => Some(Term::atom(
+                erly_symbols::Atom::from_utf8(b"error").expect("static atom"),
+            )),
         }
-    };
+    }
+
+    fn delegate_to_process_prim_file<P: SchedulingPolicy>(
+        ctx: &mut ProcessBifCtx<'_>,
+        process: &mut ProcessImpl<P>,
+        fn_name: &str,
+        args: &[Term],
+    ) -> Option<Term> {
+        let idx = ctx
+            .process_bif_table
+            .lookup("prim_file", fn_name, args.len() as u32)?;
+        match dispatch_process_bif_with_args(idx, process, ctx, args) {
+            NativeOutcome::Return(term) => Some(collapse_file_result(term)),
+            NativeOutcome::Except(_) => Some(Term::atom(
+                erly_symbols::Atom::from_utf8(b"error").expect("static atom"),
+            )),
+            NativeOutcome::Trap(_) => {
+                unreachable!("prim_file process BIFs do not trap")
+            }
+            NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("prim_file process BIFs do not await")
+            }
+            NativeOutcome::ApplyFunCall { .. } => {
+                unreachable!("prim_file process BIFs are not higher-order")
+            }
+        }
+    }
 
     match (func_name, arity) {
         ("get_path", 0) => {
@@ -4355,7 +4392,7 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
                 });
             }
             drop(cp_guard);
-            delegate_to_prim_file("read_file_info", &[args[0].clone()])
+            delegate_to_prim_file(bif_table, process, "read_file_info", &[args[0].clone()])
         }
         // erl_prim_loader:get_cwd() -> {ok, Cwd} | error
         //
@@ -4369,7 +4406,7 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
         // when `code_server:init/3` (`create_namedb -> insert_dir -> absname`)
         // resolves a relative code-path dir to an absolute one
         // (`code_server.erl:1168`). Same delegation pattern as read_file_info.
-        ("get_cwd", 0) => delegate_to_prim_file("get_cwd", &[]),
+        ("get_cwd", 0) => delegate_to_prim_file(bif_table, process, "get_cwd", &[]),
         // erl_prim_loader:list_dir(Dir) -> {ok, [Filename]} | error
         //
         // For a virtual embedded path (`<EMBEDDED_OTP_ROOT>/lib`, ...) the
@@ -4394,7 +4431,7 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
                 }
                 None => {
                     drop(cp_guard);
-                    delegate_to_prim_file("list_dir", &[args[0].clone()])
+                    delegate_to_process_prim_file(ctx, process, "list_dir", &[args[0].clone()])
                 }
             }
         }
@@ -4465,18 +4502,21 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
                     full_name,
                 ])),
                 // On-disk absolute path: read directly (the efile-loader path).
-                None => match delegate_to_prim_file("read_file", &[args[0].clone()]) {
-                    Some(t) => match t.view() {
-                        ReprView::Tuple(es) if es.len() == 2 => match es[0].view() {
-                            ReprView::Atom(a) if a.atom().as_str() == "ok" => {
-                                Some(Term::tuple(vec![atom("ok"), es[1].clone(), full_name]))
-                            }
+                None => {
+                    match delegate_to_prim_file(bif_table, process, "read_file", &[args[0].clone()])
+                    {
+                        Some(t) => match t.view() {
+                            ReprView::Tuple(es) if es.len() == 2 => match es[0].view() {
+                                ReprView::Atom(a) if a.atom().as_str() == "ok" => {
+                                    Some(Term::tuple(vec![atom("ok"), es[1].clone(), full_name]))
+                                }
+                                _ => Some(atom("error")),
+                            },
                             _ => Some(atom("error")),
                         },
-                        _ => Some(atom("error")),
-                    },
-                    None => Some(atom("error")),
-                },
+                        None => Some(atom("error")),
+                    }
+                }
             }
         }
 
@@ -4731,11 +4771,10 @@ where
         ("read_link_info", 1) => delegate(bif_table, "read_link_info", args, dispatch),
         // file:read_link_info(Path, Opts) -> {ok, #file_info{}} | {error, Posix}
         ("read_link_info", 2) => delegate(bif_table, "read_link_info", args, dispatch),
-        // file:list_dir(Dir) -> {ok, [Filename]} | {error, Posix}
-        ("list_dir", 1) => delegate(bif_table, "list_dir", args, dispatch),
-        // file:list_dir_all(Dir) -- equivalent to list_dir at DREAM's level
-        // (prim_file BIF does not skip invalid names).
-        ("list_dir_all", 1) => delegate(bif_table, "list_dir", args, dispatch),
+        // `file:list_dir/1` is process-aware because +fnuw emits a logger
+        // event; `try_intercept_file` routes it through the Env BIF directly.
+        // `list_dir_all/1` never warns and remains a regular BIF.
+        ("list_dir_all", 1) => delegate(bif_table, "list_dir_all", args, dispatch),
         // file:get_cwd() -> {ok, Dir} | {error, Posix}
         ("get_cwd", 0) => delegate(bif_table, "get_cwd", args, dispatch),
         // file:set_cwd(Dir) -> ok | {error, Posix}
@@ -8679,6 +8718,13 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
 
     fn self_pid(&self) -> erly_symbols::Pid {
         self.pid.inner().clone()
+    }
+
+    fn group_leader(&mut self, ctx: &mut ProcessBifCtx<'_>) -> erly_symbols::Pid {
+        ctx.table
+            .get(self.pid.inner())
+            .and_then(|process| process.group_leader.clone())
+            .unwrap_or_else(|| self.pid.inner().clone())
     }
 
     fn should_yield(&self) -> bool {
@@ -16808,6 +16854,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(match file_result {
                 Ok(v) => self.finish_intercept_value(v, is_tail),
                 Err(exc) => Err(InterpError::Exception(exc)),
+            });
+        }
+
+        // `prim_file:list_dir/1` is an Env BIF: under +fnuw it sends the exact
+        // OTP warning event to the registered `logger` process before skipping
+        // an undecodable entry. Route the `file:*` convenience intercept
+        // through the process table so it does not bypass that side effect.
+        if func_name == "list_dir" && arity == 1 {
+            let ctx = self.proc_ctx.as_mut()?;
+            let idx = ctx.process_bif_table.lookup("prim_file", "list_dir", 1)?;
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            let outcome = dispatch_process_bif_with_args(idx, self.process, ctx, &args);
+            return Some(match outcome {
+                NativeOutcome::Return(value) => self.finish_intercept_value(value, is_tail),
+                NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
+                NativeOutcome::Trap(_) => {
+                    unreachable!("prim_file:list_dir/1 does not trap")
+                }
+                NativeOutcome::AwaitMailbox(_) => {
+                    unreachable!("prim_file:list_dir/1 does not await")
+                }
+                NativeOutcome::ApplyFunCall { .. } => {
+                    unreachable!("prim_file:list_dir/1 is not higher-order")
+                }
             });
         }
 
@@ -30749,6 +30819,134 @@ mod tests {
         );
     }
 
+    /// OTP's `+fnuw` policy does more than drop an undecodable directory
+    /// entry: `prim_file:list_dir_convert/3` sends a structured warning to the
+    /// registered `logger` process. Exercise the real Env registration and
+    /// mailbox delivery so the side effect cannot regress into a silent skip.
+    #[cfg(unix)]
+    #[test]
+    fn prim_file_list_dir_warning_reaches_logger_with_caller_metadata() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        use std::sync::Arc;
+
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use dreamvm_resources::cacerts_cache::CaCertsCache;
+        use dreamvm_resources::io_accounting::IoAccounting;
+        use dreamvm_resources::os_monitor::OsMonitorState;
+        use dreamvm_resources::vm_services::VmServices;
+        use dreamvm_resources::vm_settings::{FilenameWarningMode, NativeNameEncoding, VmSettings};
+
+        struct ClearCurrentVm;
+        impl Drop for ClearCurrentVm {
+            fn drop(&mut self) {
+                dreamvm_resources::vm_settings::clear_current();
+            }
+        }
+
+        fn map_value<'a>(map_term: &'a Term, key: &str) -> &'a Term {
+            let ReprView::Map(map) = map_term.view() else {
+                panic!("expected map metadata, got {map_term:?}");
+            };
+            map.iter()
+                .find_map(|(candidate, value)| match candidate.view() {
+                    ReprView::Atom(atom) if atom.atom().as_str() == key => Some(value),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing metadata key {key}"))
+        }
+
+        let settings = Arc::new(VmSettings::new());
+        settings.set_native_name_encoding(Some(NativeNameEncoding::Utf8));
+        settings.set_filename_warning_mode(Some(FilenameWarningMode::Warning));
+        dreamvm_resources::vm_settings::set_current(
+            settings,
+            Arc::new(VmServices::new()),
+            Arc::new(CaCertsCache::default()),
+            Arc::new(OsMonitorState::default()),
+            Arc::new(IoAccounting::new()),
+        );
+        let _clear_current_vm = ClearCurrentVm;
+
+        let dir = tempfile::TempDir::new().expect("temporary directory");
+        let raw_name = b"bad_\xff_name".to_vec();
+        std::fs::write(
+            dir.path()
+                .join(std::ffi::OsString::from_vec(raw_name.clone())),
+            b"fixture",
+        )
+        .expect("write undecodable filename fixture");
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let group_leader = process_table.spawn(SpawnOpts::default());
+        let logger = process_table.spawn(SpawnOpts::default());
+        process_table
+            .get_mut(&caller)
+            .expect("caller alive")
+            .group_leader = Some(group_leader.clone());
+        let logger_name = atom_table.intern("logger").expect("intern logger");
+        process_table
+            .register_name(logger_name, logger.clone())
+            .expect("register logger");
+
+        let process_bif_table = ProcessBifTable::new();
+        let idx = process_bif_table
+            .lookup("prim_file", "list_dir", 1)
+            .expect("prim_file:list_dir/1 Env registration");
+        assert_eq!(process_bif_table.kind(idx), Some(ProcessBifKind::Env));
+        let mut process = Process::new(Pid::new(caller.clone()));
+        let path = Term::binary(dir.path().as_os_str().as_bytes().to_vec());
+        let outcome = {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            dispatch_process_bif_with_args(idx, &mut process, &mut ctx, &[path])
+        };
+        let NativeOutcome::Return(reply) = outcome else {
+            panic!("list_dir must return normally, got {outcome:?}");
+        };
+        assert!(
+            matches!(reply.view(), ReprView::Tuple(fields)
+                if matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok")),
+            "list_dir keeps its ordinary reply while warning"
+        );
+
+        let messages = process_table
+            .get(&logger)
+            .expect("logger alive")
+            .inbox
+            .peek_all();
+        assert_eq!(messages.len(), 1, "one invalid entry emits one warning");
+        let ReprView::Tuple(event) = messages[0].view() else {
+            panic!("logger event must be a tuple, got {:?}", messages[0]);
+        };
+        assert_eq!(event.len(), 5);
+        for (field, expected) in [(&event[0], "log"), (&event[1], "warning")] {
+            assert!(
+                matches!(field.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected),
+                "logger event tag must be {expected}"
+            );
+        }
+        let ReprView::Cons(raw, tail) = event[3].view() else {
+            panic!("logger args must be [RawName]");
+        };
+        assert!(matches!(tail.view(), ReprView::Nil));
+        assert!(matches!(raw.view(), ReprView::Binary(bytes) if bytes == raw_name));
+
+        assert!(
+            matches!(map_value(&event[4], "pid").view(), ReprView::Pid(pid) if pid.inner() == &caller)
+        );
+        assert!(
+            matches!(map_value(&event[4], "gl").view(), ReprView::Pid(pid) if pid.inner() == &group_leader)
+        );
+        assert!(matches!(map_value(&event[4], "time").view(), ReprView::Int(n) if n > 0));
+        let legacy = map_value(&event[4], "error_logger");
+        assert!(
+            matches!(map_value(legacy, "tag").view(), ReprView::Atom(atom)
+                if atom.atom().as_str() == "warning_msg")
+        );
+    }
+
     #[test]
     fn wants_process_bif_charges_its_dynamic_cost() {
         use dreamvm_process::{ProcessTable, SpawnOpts};
@@ -43537,7 +43735,6 @@ mod tests {
         assert_err("read_file", 1, &[bp(&d.join("nope"))], "enoent");
         assert_err("read_file", 1, &[bp(&d)], "eisdir");
         assert_err("read_file_info", 1, &[bp(&d.join("nope"))], "enoent");
-        assert_err("list_dir", 1, &[bp(&file)], "enotdir");
         assert_err("make_dir", 1, &[bp(&d)], "eexist");
         assert_err("make_dir", 1, &[bp(&d.join("x/y/z"))], "enoent");
         assert_err("del_dir", 1, &[bp(&d)], "eexist");

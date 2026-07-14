@@ -41,8 +41,10 @@ remain in the runtime layer.
 
 ## Native surface
 
-`BIF_REGISTRY` in `src/dispatch.rs` is the canonical list. The current surface
-includes:
+`BIF_REGISTRY` in `src/dispatch.rs` carries the stateless entries.
+`prim_file:list_dir/1` joins the same runtime surface through the Env-BIF
+inventory because its `+fnuw` behavior needs the caller's pid, group leader,
+and access to the registered `logger` process. Together they include:
 
 - whole-file and path operations: read, write, delete, rename, directory
   listing, directory creation and removal, links, current directory, and file
@@ -78,8 +80,8 @@ behavior is:
 - `+fnl` uses Latin-1;
 - `+fnu` uses UTF-8;
 - `+fna`, or no explicit flag, resolves from the locale; and
-- the `w`, `i`, and `e` suffix controls whether an undecodable name is skipped
-  with a warning policy, skipped silently, or returned as
+- the `w`, `i`, and `e` suffix controls whether an undecodable name sends the
+  OTP logger warning and is skipped, is skipped silently, or is returned as
   `{error, {no_translation, RawName}}`.
 
 `list_dir_all/1` keeps undecodable names as binaries, independent of the warning
@@ -125,11 +127,10 @@ filesystem.
 is a Linux-specific implementation detail. A portable implementation belongs
 in `erly-file-host-core` as an operation over an open `File`.
 
-Under `+fnuw`, DREAM skips an undecodable directory entry but does not yet send
-the warning event that OTP's `prim_file:list_dir_convert/3` sends to the
-`logger` process. `+fnui`, `+fnue`, and `list_dir_all/1` have their expected
-result behavior. The missing warning is a confirmed parity bug in the current
-v0.8 backlog.
+Under `+fnuw`, the process-aware `prim_file:list_dir/1` sends the same
+five-element warning event as OTP's `prim_file:list_dir_convert/3`, including
+the caller pid, group leader, microsecond timestamp, and legacy error-logger
+tag. The send is best-effort because `logger` may not exist during early boot.
 
 Linux `sendfile/8` uses the kernel's zero-copy `sendfile(2)` path. Other Unix
 targets use a functionally equivalent chunked `pread` and `write` fallback.

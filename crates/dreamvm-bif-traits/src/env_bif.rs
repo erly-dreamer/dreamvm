@@ -44,6 +44,8 @@ pub trait EnvOps {
     fn set_exception(&mut self, exc: Exception);
     /// See [`Env::should_yield`].
     fn should_yield(&self) -> bool;
+    /// See [`Env::group_leader`].
+    fn group_leader(&mut self) -> Pid;
     /// See [`Env::apply`].
     fn apply(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception>;
 
@@ -139,6 +141,10 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
     #[inline]
     fn should_yield(&self) -> bool {
         Env::should_yield(self)
+    }
+    #[inline]
+    fn group_leader(&mut self) -> Pid {
+        Env::group_leader(self)
     }
     #[inline]
     fn apply(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception> {

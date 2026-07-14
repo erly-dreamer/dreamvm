@@ -13,7 +13,7 @@
 use std::fs;
 use std::io::Write;
 
-use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
+use dreamvm_bif_file::{BIF_REGISTRY, BifEntry, list_dir_detached};
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
@@ -47,6 +47,10 @@ fn lookup(module: &str, function: &str, arity: u32) -> &'static BifEntry {
         .iter()
         .find(|e| e.module == module && e.function == function && e.arity == arity)
         .unwrap_or_else(|| panic!("BIF {module}:{function}/{arity} not registered"))
+}
+
+fn call_list_dir(arg: Term) -> Term {
+    list_dir_detached(arg).expect("detached list_dir returns a value")
 }
 
 fn binary_term(bytes: &[u8]) -> Term {
@@ -225,9 +229,8 @@ fn prim_file_list_dir_on_regular_file_is_enotdir() {
     let dir = TempDir::new().unwrap();
     let file_path = write_fixture(&dir, "not_a_dir.txt", b"x");
 
-    let bif = lookup("prim_file", "list_dir", 1);
     let arg = binary_term(file_path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
+    let reply = call_list_dir(arg);
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enotdir")]));
 }
@@ -480,9 +483,8 @@ fn prim_file_list_dir_returns_charlist_names() {
     write_fixture(&dir, "a.txt", b"a");
     write_fixture(&dir, "b.txt", b"b");
 
-    let bif = lookup("prim_file", "list_dir", 1);
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
+    let reply = call_list_dir(arg);
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected tuple, got {reply:?}");
@@ -506,9 +508,8 @@ fn prim_file_list_dir_missing_is_enoent() {
     let dir = TempDir::new().unwrap();
     let missing = dir.path().join("no_such_dir");
 
-    let bif = lookup("prim_file", "list_dir", 1);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
+    let reply = call_list_dir(arg);
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -557,9 +558,7 @@ fn prim_file_list_dir_all_matches_list_dir_on_utf8_names() {
     write_fixture(&dir, "two.txt", b"2");
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
 
-    let ld = expect_term((lookup("prim_file", "list_dir", 1).func)(
-        std::slice::from_ref(&arg),
-    ));
+    let ld = call_list_dir(arg.clone());
     let lda = expect_term((lookup("prim_file", "list_dir_all", 1).func)(&[arg]));
 
     let sorted_names = |t: &Term| {
@@ -709,8 +708,9 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
     };
     let want = tuple([atom_term("error"), atom_term("badarg")]);
 
+    assert_eq!(call_list_dir(bad()), want);
+
     for (module, function, arity, args) in [
-        ("prim_file", "list_dir", 1u32, vec![bad()]),
         ("prim_file", "delete", 1, vec![bad()]),
         ("prim_file", "make_dir", 1, vec![bad()]),
         ("prim_file", "del_dir", 1, vec![bad()]),
