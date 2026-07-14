@@ -943,7 +943,7 @@ fn namespaced_dialyzer_help_covers_the_otp_29_option_model() {
 }
 
 #[test]
-fn gleam_is_documented_as_a_build_time_producer_not_a_runtime_command() {
+fn beam_project_tools_are_documented_as_build_time_dependencies() {
     let output = dreamvm_cli()
         .args(["build", "--help"])
         .output()
@@ -958,9 +958,8 @@ fn gleam_is_documented_as_a_build_time_producer_not_a_runtime_command() {
     assert!(help_words.contains(
         "Explicit Mix tools, rebar3, and Gleam must be installed while assembling the executable"
     ));
-    assert!(help_words.contains(
-        "resulting executable contains the produced OTP applications and does not need those build tools at runtime"
-    ));
+    assert!(help_words.contains("resulting executable contains the produced OTP applications"));
+    assert!(help_words.contains("not the producer tools"));
 
     dreamvm_cli()
         .arg("gleam")
