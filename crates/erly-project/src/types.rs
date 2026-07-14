@@ -52,12 +52,12 @@ pub struct Dep {
     pub source: DepSource,
     /// Resolved location on disk, if the dep has been fetched/built.
     ///
-    /// This crate does not resolve declared deps against the filesystem, so
-    /// `root` is always `None` here. The field is retained because consumers
-    /// that *do* resolve (driving a build, reading `deps/` or
-    /// `_build/.../lib/`) populate it on the values they hand onward, and a
-    /// uniform `Dep` shape across declared and resolved use avoids a parallel
-    /// type. A future resolved-deps pass may populate it directly.
+    /// This crate reports declared shape, not resolved shape, so `root` is
+    /// always `None` on values returned by [`crate::detect`]. The field is
+    /// retained because consumers that resolve (driving a build, reading
+    /// `deps/` or `_build/.../lib/`) populate it on the values they hand
+    /// onward, and a uniform `Dep` shape across declared and resolved use
+    /// avoids a parallel type.
     pub root: Option<PathBuf>,
 }
 
@@ -65,10 +65,10 @@ pub struct Dep {
 ///
 /// Mirrors the source-kind vocabulary used by the sibling
 /// `erly-project-probe` (`SourceTag`) and `erly-project-lock`
-/// (`PackageSource`), narrowed to what a static scan of the manifest can
-/// determine without resolving. `Unknown` is the forward-compat catch-all:
-/// a source kind a build tool adds later surfaces here rather than causing a
-/// detection error.
+/// (`PackageSource`) crates, narrowed to what a static scan of the manifest
+/// can determine without resolving. The `Unknown` variant catches source
+/// kinds this crate does not model in detail, so a source a build tool adds
+/// in a future release surfaces here rather than causing a detection error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepSource {
     /// A registry package: Hex (Mix / rebar3) or the Gleam package index.
@@ -85,7 +85,7 @@ pub enum DepSource {
     Git {
         /// Clone URL. For the Mix `github: "owner/repo"` shorthand this is
         /// the `owner/repo` slug verbatim, not an expanded `https://...`
-        /// URL -- we report the declared form, we do not rewrite it.
+        /// URL: the declared form is reported verbatim, not rewritten.
         url: String,
         reference: Option<String>,
     },
@@ -99,8 +99,8 @@ pub enum DepSource {
     /// Gleam `foo = { path = "../foo" }`).
     Path(PathBuf),
     /// A source kind whose declaration shape is recognised but not modelled
-    /// in detail (forward-compat). The string is the source-kind tag as it
-    /// appeared in the manifest (e.g. an unrecognised Mix dep option key).
+    /// in detail. The string is the source-kind tag as it appeared in the
+    /// manifest (e.g. an unrecognised Mix dep option key).
     Unknown(String),
 }
 
@@ -154,9 +154,11 @@ pub struct Project {
     pub build_tool: BuildTool,
     /// Apps within the project.
     pub apps: Vec<App>,
-    /// Direct dependencies declared in the build config. v0.1 does not
-    /// parse dependency declarations from Mix/rebar3/Gleam configs; this
-    /// field is empty at v0.1 and reserved for a future release.
+    /// Direct dependencies declared in the build config. Extracted from
+    /// the `deps/0` function in `mix.exs`, the `{deps, [...]}` term in
+    /// `rebar.config`, and the `[dependencies]` / `[dev-dependencies]`
+    /// tables in `gleam.toml`. Empty when the project declares no
+    /// dependencies.
     pub deps: Vec<Dep>,
     /// Directories containing source files.
     pub source_roots: Vec<SourceRoot>,

@@ -43,11 +43,10 @@
 //!   `{dep, ".*", {git, ...}}` regex-constrained form are recognised; the
 //!   leading version-regex is ignored (rebar3 ignores it for resolution too).
 //!
-//! Deps are read from the root `rebar.config` only. Per-app
-//! `apps/<app>/rebar.config` deps in umbrella projects are an
-//! engineering-bounded deferral (see the scope doc): rebar3 merges them per
-//! app at build time, and the merge precedence is non-obvious to model
-//! statically. The root deps are the common single-config case.
+//! Deps are read from the root `rebar.config` only. rebar3 merges per-app
+//! `apps/<app>/rebar.config` deps with root deps at build time, and the
+//! merge precedence is non-obvious to model statically; the root deps are
+//! the common single-config case.
 
 use std::path::{Path, PathBuf};
 
@@ -102,7 +101,7 @@ fn sniff_multi_app(root: &Path, content: &str) -> bool {
 ///
 /// Returns `None` when:
 /// - `src_dir` does not exist (normal for a project without a `src/` dir yet).
-/// - `src_dir` is not readable (I/O error -- graceful degradation; the caller
+/// - `src_dir` is not readable (I/O error, graceful degradation; the caller
 ///   falls back to the directory name, which is the correct rebar3 fallback
 ///   for the vast majority of projects).
 /// - No `.app.src` file is found or none contains an `{application, ...}` tuple.
@@ -335,7 +334,7 @@ fn load_multi_app(root: &Path, config_content: &str) -> Result<Project, ProjectE
 /// the whole file, parse the top-level terms, locate the `{deps, List}` tuple,
 /// and interpret each list element. Numbers, binaries, maps, and other shapes
 /// the deps list does not use are parsed as `Other` and ignored rather than
-/// causing a failure -- a `rebar.config` with an exotic but valid term must
+/// causing a failure; a `rebar.config` with an exotic but valid term must
 /// not break dependency extraction.
 #[derive(Debug, Clone, PartialEq)]
 enum Term {

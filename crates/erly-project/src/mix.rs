@@ -91,8 +91,8 @@ fn sniff_umbrella(root: &Path, content: &str) -> bool {
 /// Scans each line for the substring `app: :`. After the colon we accept:
 ///
 /// - The contiguous alphanumeric/underscore token (`app: :my_app,`,
-///   `app: :my_app]`) -- the conventional shape.
-/// - A double-quoted atom (`app: :"my-app",`) -- the non-standard but
+///   `app: :my_app]`), the conventional shape.
+/// - A double-quoted atom (`app: :"my-app",`), the non-standard but
 ///   syntactically valid hyphenated form.
 ///
 /// Two structural guards are applied to reduce common false matches:
@@ -100,12 +100,12 @@ fn sniff_umbrella(root: &Path, content: &str) -> bool {
 /// 1. **Line-comment stripping.** Each line is truncated at the first `#`
 ///    character.  Elixir treats `#` as a comment delimiter outside strings;
 ///    this removes `app: :old` from inline comment tails.  Residual gap:
-///    `"string with # app: :x"` -- string boundaries are not tracked; this is
+///    `"string with # app: :x"`. String boundaries are not tracked; this is
 ///    an acceptable heuristic limit for a substring scanner.
 ///
 /// 2. **Curly-brace depth.** A running count of `{` / `}` depth is maintained
 ///    as we scan the line.  An `app: :` found inside curly braces (depth > 0)
-///    is nested in a tuple -- the shape a dependency option takes, e.g.
+///    is nested in a tuple, the shape a dependency option takes, e.g.
 ///    `{:dep, "~> 1.0", app: :other}`.  The project-level `app:` key is part
 ///    of the keyword list returned by `project/0`, which uses `[...]` not
 ///    `{...}`, so it appears at curly-brace depth 0.
@@ -358,7 +358,7 @@ fn load_umbrella(root: &Path) -> Result<Project, ProjectError> {
 ///
 /// Returns an empty vec when no `deps` function is found, when its list is
 /// empty, or when an entry cannot be interpreted (individual malformed entries
-/// are skipped, not fatal -- detection never errors on odd `mix.exs` content).
+/// are skipped, not fatal; detection never errors on odd `mix.exs` content).
 ///
 /// This is a structural string scan, not full Elixir evaluation. A `deps`
 /// list built dynamically (comprehensions, conditionals, `++`) is the

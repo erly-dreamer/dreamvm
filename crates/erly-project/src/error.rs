@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 /// Errors returned by project detection.
 ///
-/// `ProjectError` implements `std::error::Error` (via `thiserror`) and
-/// `Display`. Callers never need to downcast; every variant carries enough
-/// context for a useful error message.
+/// `ProjectError` implements `std::error::Error` and `Display`. Callers
+/// never need to downcast; every variant carries enough context for a
+/// useful error message.
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
     /// I/O error reading a project file or directory.
@@ -29,8 +29,9 @@ pub enum ProjectError {
     #[error("could not determine Mix app name at `{root}`")]
     MixAppNameUnknown { root: PathBuf },
 
-    /// `rebar.config` heuristic scan could not find an `app_name` AND no
-    /// `.app.src` was readable AND the directory name was non-UTF-8.
+    /// No `.app.src` file was readable AND the directory name was
+    /// non-UTF-8 (so neither the config nor the directory-name fallback can
+    /// supply a name).
     #[error("could not determine rebar3 app name at `{root}`")]
     Rebar3AppNameUnknown { root: PathBuf },
 

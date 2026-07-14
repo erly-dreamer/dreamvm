@@ -119,7 +119,7 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError> {
 ///
 /// Returns sorted names so output is deterministic across runs.
 /// Returns `Err(ProjectError::Io)` if the `build/` directory exists but
-/// cannot be read (permission denied, etc.) -- callers can distinguish
+/// cannot be read (permission denied, etc.); callers can distinguish
 /// "no build yet" (`build/` absent) from an I/O failure.
 fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Result<Vec<String>, ProjectError> {
     if !build_dir.is_dir() {
@@ -165,10 +165,8 @@ fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Result<Vec<String>, 
 /// - A git inline-table: `foo = { git = "url", ref = "v1.0" }`.
 ///
 /// Dev-dependencies are included: a tool builder enumerating "what this
-/// project declares" wants both. (`gleam.toml` keeps them in a separate table,
-/// but the `Dep` shape does not currently distinguish dev from runtime -- a
-/// `dev: bool` field is a candidate refinement if a consumer needs the split;
-/// see the scope doc.)
+/// project declares" wants both. The `Dep` shape does not carry a dev /
+/// runtime flag; both kinds are returned in the same list.
 ///
 /// Entries are returned sorted by name for deterministic output (TOML tables
 /// have no inherent order).
