@@ -40,8 +40,21 @@ build info and independently checked by `dreamvm doctor`. Nested Erlang and
 Elixir tools route back through the assembled executable. A VM with an empty
 host environment gets a private self-tool `PATH` and writable `HOME`, so a
 bundled Mix task can start a child Mix VM without borrowing host tools or user
-caches. Toolchain acquisition, offline reuse, development overlays, and
-measured minimal-build capability boundaries remain active assembly work.
+caches. Cargo build scripts can package a Rust-owned OTP application through
+`dreamvm-build` and embed it in a minimal runtime. Omitted rebar3 and Gleam
+tools use the repository pins and a digest-verified cache after a matching host
+executable seeds it. Remote toolchain acquisition, package-object caches,
+development overlays, and measured minimal-build capability boundaries remain
+active assembly work.
+
+Embedded distribution can reuse `EpmdLease` and the scheduler-facing
+`DreamNode::drive_scheduler_once` cycle. Node identity, listener tasks,
+reconnect timing, and distributed shutdown still need one SDK-facing lifecycle
+before embedded applications can configure named nodes or local clusters.
+
+`just gate` now applies strict rustdoc warnings to every workspace library and
+proc macro. Shared OTP test discovery lives in `dreamvm-test-toolchain`; the
+remaining hardcoded test paths are being migrated in coherent groups.
 
 Use `just gate` before routine commits and `just preflight` at integration and
 release checkpoints. The durable milestone queue remains in
