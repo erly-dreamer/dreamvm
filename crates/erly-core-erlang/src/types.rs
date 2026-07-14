@@ -1,25 +1,22 @@
 //! Core Erlang typed tree nodes.
 //!
-//! Every type here is derived directly from the record definitions in
-//! `~/github/erlang/otp/lib/compiler/src/core_parse.hrl`. Field names and
-//! field order match the HRL exactly; the cerl.erl semantic dictionary was
-//! consulted for any fields whose meaning was not self-evident from the name.
+//! Every type here is derived from the record definitions in OTP's
+//! `core_parse.hrl`. Field names and field order match the HRL exactly.
 //!
 //! # Annotation
 //!
-//! Every cerl node carries an `Anno` (annotation list). In OTP these are
+//! Every cerl node carries an [`Anno`] (annotation list). In OTP these are
 //! arbitrary Erlang terms used for line numbers, type info, and compiler
-//! metadata. v0.1 carries them as `Vec<erly_etf::Term>`; typed projections
-//! (e.g. location extraction) are deferred -- see Open question 1 in the
-//! scope doc.
+//! metadata. This crate carries them as `Vec<erly_etf::Term>`; typed
+//! projections (e.g. location extraction) are left to the consumer.
 //!
 //! # VarName polymorphism
 //!
-//! `c_var.name` is typed as `var_name()` in cerl.erl: either an atom
-//! (regular variable), a `{Atom, Integer}` tuple (function reference /
-//! fname), or an integer (compiler-generated name). We model all three
-//! via `VarName`. OTP's type is `integer()`, not `non_negative_integer()`;
-//! compilers use non-negative values in practice but the spec is open.
+//! `c_var.name` is typed as `var_name()` in OTP: either an atom (regular
+//! variable), a `{Atom, Integer}` tuple (function reference / fname), or an
+//! integer (compiler-generated name). The [`VarName`] enum models all three.
+//! OTP's type is `integer()`, not `non_negative_integer()`; compilers use
+//! non-negative values in practice but the spec is open.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -30,9 +27,9 @@ use erly_symbols::Atom;
 
 /// Annotation list attached to every cerl node.
 ///
-/// v0.1 carries annotations as opaque `Term` values. Consumers that want
-/// typed projections (line numbers, type info) build their own helpers over
-/// this list.
+/// Annotations are carried as opaque `erly_etf::Term` values. Consumers
+/// that want typed projections (line numbers, type info) build their own
+/// helpers over this list.
 pub type Anno = Vec<Term>;
 
 // ---------------------------------------------------------------------------
@@ -84,13 +81,13 @@ pub struct FunctionName {
 // VarName
 // ---------------------------------------------------------------------------
 
-/// The polymorphic `var_name()` type from cerl.erl.
+/// The polymorphic `var_name()` type from OTP's `cerl` module.
 ///
 /// ```text
 /// -type var_name() :: integer() | atom() | {atom(), integer()}.
 /// ```
 ///
-/// `cerl.erl` line 187. Erlang's `integer()` is unbounded; the `BigInt`
+/// Erlang's `integer()` is unbounded; the [`BigInt`](VarName::BigInt)
 /// variant covers compiler-generated ids that exceed the `i64` range.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum VarName {
@@ -115,14 +112,14 @@ pub enum VarName {
 
 /// A Core Erlang syntax tree node.
 ///
-/// cerl treats expressions, patterns, and guards as one syntactic category;
-/// context is determined by position (a node under `c_clause.pats[i]` is a
-/// pattern, under `c_clause.body` is an expression). We mirror cerl: one
-/// enum, context by position.
+/// OTP's `cerl` module treats expressions, patterns, and guards as one
+/// syntactic category; context is determined by position (a node under
+/// `c_clause.pats[i]` is a pattern, under `c_clause.body` is an
+/// expression). This crate mirrors that: one enum, context by position.
 ///
-/// 25 variants -- one per cerl record plus the `c_module` shape we expose
-/// via [`Module`] at the top level. The variant list matches cerl.erl's
-/// `-type cerl()` union exactly.
+/// The variant set matches the `cerl()` type union defined in OTP's
+/// `cerl.erl`, one variant per cerl record. The module-level `c_module`
+/// shape is exposed separately via [`Module`].
 ///
 /// Records (`c_record`, `c_record_pair`) are the Erlang compiler's native
 /// record IR and can appear in Core Erlang output for record expressions
@@ -256,7 +253,6 @@ pub struct CBinary {
 /// `#c_bitstr{anno, val, size, unit, type, flags}` -- a single binary segment.
 ///
 /// Field `type` is renamed `type_` to avoid the Rust keyword.
-/// `core_parse.hrl` line 42-46.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CBitstr {
     /// Annotation list.
@@ -308,8 +304,6 @@ pub struct CCatch {
 }
 
 /// `#c_clause{anno, pats, guard, body}` -- a case or receive clause.
-///
-/// `core_parse.hrl` line 57-59.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CClause {
     /// Annotation list.
@@ -360,8 +354,6 @@ pub struct CLet {
 }
 
 /// `#c_letrec{anno, defs, body}` -- recursive local bindings.
-///
-/// `core_parse.hrl` line 71-73.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CLetrec {
     /// Annotation list.
@@ -387,8 +379,6 @@ pub struct CLiteral {
 }
 
 /// `#c_map{anno, arg, es, is_pat}` -- map constructor or update.
-///
-/// `core_parse.hrl` line 77-80.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CMap {
     /// Annotation list.
@@ -405,8 +395,8 @@ pub struct CMap {
 
 /// `#c_map_pair{anno, op, key, val}` -- a single map pair.
 ///
-/// `core_parse.hrl` line 82-85. The `op` field is one of the atoms
-/// `assoc` (for `=>`) or `exact` (for `:=`), wrapped in a `c_literal`.
+/// The `op` field is one of the atoms `assoc` (for `=>`) or `exact`
+/// (for `:=`), wrapped in a `c_literal`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CMapPair {
     /// Annotation list.
@@ -422,8 +412,8 @@ pub struct CMapPair {
 /// `#c_opaque{anno, val}` -- opaque compiler annotation payload.
 ///
 /// The value is an arbitrary Erlang term. Dialyzer-format type annotations
-/// can appear here. v0.1 carries the raw value; typed projection is out of
-/// domain (see scope doc Out of scope).
+/// can appear here; this crate carries the raw value without typed
+/// projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct COpaque {
     /// Annotation list.
@@ -447,8 +437,6 @@ pub struct CPrimop {
 }
 
 /// `#c_receive{anno, clauses, timeout, action}` -- receive expression.
-///
-/// `core_parse.hrl` line 106-108.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CReceive {
     /// Annotation list.
@@ -464,9 +452,9 @@ pub struct CReceive {
 
 /// `#c_record{anno, arg, id, es}` -- native Erlang record expression/pattern.
 ///
-/// `core_parse.hrl` line 87-90. The `arg` field is `ok` (literal atom) for
-/// patterns and `empty` for new-record expressions; for record update it is
-/// the expression being updated.
+/// The `arg` field is `ok` (literal atom) for patterns and `empty` for
+/// new-record expressions; for record update it is the expression being
+/// updated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CRecord {
     /// Annotation list.
@@ -482,8 +470,6 @@ pub struct CRecord {
 }
 
 /// `#c_record_pair{anno, key, val}` -- a key=value pair inside a c_record.
-///
-/// `core_parse.hrl` line 92-94.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CRecordPair {
     /// Annotation list.
@@ -495,8 +481,6 @@ pub struct CRecordPair {
 }
 
 /// `#c_seq{anno, arg, body}` -- sequencing (`do`).
-///
-/// `core_parse.hrl` line 110-111.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CSeq {
     /// Annotation list.
@@ -509,7 +493,7 @@ pub struct CSeq {
 
 /// `#c_try{anno, arg, vars, body, evars, handler}` -- try/catch.
 ///
-/// `core_parse.hrl` line 113-117. Six fields:
+/// Six fields:
 /// - `arg`: the expression to try.
 /// - `vars`: variables bound on success (like let-vars).
 /// - `body`: success continuation.
@@ -553,8 +537,8 @@ pub struct CValues {
 
 /// `#c_var{anno, name}` -- variable reference.
 ///
-/// `core_parse.hrl` line 123. The `name` field is `var_name()` which covers
-/// atoms, integer ids, and fname tuples -- see [`VarName`].
+/// The `name` field is `var_name()` which covers atoms, integer ids, and
+/// fname tuples -- see [`VarName`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CVar {
     /// Annotation list.

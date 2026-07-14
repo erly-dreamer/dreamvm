@@ -4,9 +4,6 @@
 //! atom and whose remaining elements are the record fields in definition order
 //! (per the ETF encoding of Erlang records -- `{Tag, Field1, Field2, ...}`).
 //! This matches `core_parse.hrl` field order exactly.
-//!
-//! Authority: `~/github/erlang/otp/lib/compiler/src/core_parse.hrl`
-//! and `~/github/erlang/otp/lib/compiler/src/cerl.erl`.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -476,9 +473,9 @@ fn decode_c_receive(tuple: &[Term]) -> Result<Cerl> {
 
 /// `#c_record{anno, arg, id, es}` -> 5-tuple {c_record, Anno, Arg, Id, Es}
 ///
-/// Per `core_parse.hrl:88-89`, `c_record.id :: cerl:c_literal()`. We
-/// validate that the decoded node is `Cerl::Literal`; any other variant
-/// surfaces a `BadShape` error rather than silently accepting the wrong type.
+/// `c_record.id` is typed `c_literal()` in OTP. We validate that the
+/// decoded node is [`Cerl::Literal`]; any other variant surfaces a
+/// `BadShape` error rather than silently accepting the wrong type.
 fn decode_c_record(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_record", 5)?;
     let arg = decode_cerl(&tuple[2]).map(Box::new)?;
@@ -496,9 +493,9 @@ fn decode_c_record(tuple: &[Term]) -> Result<Cerl> {
 
 /// `#c_record_pair{anno, key, val}` -> 4-tuple {c_record_pair, Anno, Key, Val}
 ///
-/// Per `core_parse.hrl:92-94`, `c_record_pair.key :: cerl:c_literal()`. We
-/// validate that the decoded node is `Cerl::Literal`; any other variant
-/// surfaces a `BadShape` error rather than silently accepting the wrong type.
+/// `c_record_pair.key` is typed `c_literal()` in OTP. We validate that the
+/// decoded node is [`Cerl::Literal`]; any other variant surfaces a
+/// `BadShape` error rather than silently accepting the wrong type.
 fn decode_c_record_pair(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_record_pair", 4)?;
     let key = decode_cerl(&tuple[2]).map(Box::new)?;

@@ -7,9 +7,7 @@ use thiserror::Error;
 
 /// Errors returned by [`crate::from_term`].
 ///
-/// Four variants correspond to the four distinct failure modes the crate can
-/// encounter at v0.1 (ETF-only ingestion). Each variant is reachable via
-/// tests in `tests/unit.rs`.
+/// One variant per distinct failure mode the decoder can encounter.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CoreErlangError {
     /// The top-level term is not the canonical `c_module` 6-tuple
@@ -33,9 +31,9 @@ pub enum CoreErlangError {
     #[error("expected a literal atom in this position")]
     NotLiteralAtom,
 
-    /// The `is_pat` field on `c_map` carries a non-boolean value. This is a
-    /// structural invariant in cerl; surfacing it explicitly is load-bearing
-    /// for downstream pattern-vs-expression analysis.
+    /// A boolean field (e.g. `c_map.is_pat`) carried a non-boolean value.
+    /// Surfacing this explicitly preserves whether a `c_map` is a pattern
+    /// (`:=`) or an expression (`=>`), which downstream analysis depends on.
     #[error("expected boolean in field {field} but found a non-boolean value")]
     NotBoolean {
         /// The field name that carried the non-boolean value (e.g. `"is_pat"`).

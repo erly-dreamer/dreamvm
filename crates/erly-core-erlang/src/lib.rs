@@ -1,32 +1,75 @@
-//! Typed view over Erlang's Core Erlang intermediate representation.
+//! Decode Erlang's Core Erlang intermediate representation into typed
+//! Rust values, and render those values back to Core Erlang source text.
 //!
-//! Core Erlang is the simplified syntactic form the OTP compiler emits between
-//! the abstract format and Kernel Erlang. It is closer to lambda calculus than
-//! to Erlang source: explicit binding, no implicit guards, expressions and
-//! patterns share one syntactic category, and all functions take a fixed arity.
+//! ## Quick start
 //!
-//! # v0.1 scope: ETF-only ingestion
+//! ```
+//! use erly_core_erlang::from_term;
+//! use erly_etf::Term;
+//! use erly_symbols::Atom;
 //!
-//! v0.1 ships one entry point:
+//! // A minimal c_module term as produced by
+//! // compile:forms(Forms, [to_core, binary]) then term_to_binary/1:
+//! //   {c_module, Anno, Name, Exports, Attrs, Defs}
+//! let name = Term::Tuple(vec![
+//!     Term::Atom(Atom::known("c_literal")),
+//!     Term::Nil,
+//!     Term::Atom(Atom::known("my_mod")),
+//! ]);
+//! let module_term = Term::Tuple(vec![
+//!     Term::Atom(Atom::known("c_module")),
+//!     Term::Nil, // anno
+//!     name,
+//!     Term::Nil, // exports
+//!     Term::Nil, // attrs
+//!     Term::Nil, // defs
+//! ]);
 //!
-//! - [`from_term`]: decode a `&erly_etf::Term` (the natural input from
-//!   `compile:forms(_, [to_core, binary])` and then `term_to_binary/1`).
-//! - [`render`]: pretty-print a [`Module`] as Core Erlang source text matching
-//!   `core_pp.erl`'s output (best-effort; for human inspection).
+//! let module = from_term(&module_term).unwrap();
+//! assert_eq!(module.name.as_str(), "my_mod");
+//! ```
 //!
-//! The text parser (`from_source_bytes`) is deferred to a follow-on release.
-//! See `docs/crates/erly-core-erlang.md` for the engineering reason and the
-//! full scope doc.
+//! ## Background
 //!
-//! # Design notes
+//! Core Erlang is the simplified syntactic form the OTP compiler emits
+//! between the Erlang abstract format and Kernel Erlang. It is closer
+//! to lambda calculus than to Erlang source: explicit binding, no
+//! implicit guards, expressions and patterns share one syntactic
+//! category, and all functions take a fixed arity.
 //!
-//! The crate mirrors cerl's single-category design: one [`Cerl`] enum covers
-//! expressions, patterns, and guards; context is determined by position. See
-//! `docs/crates/erly-core-erlang.md` for the full scope doc, performance
-//! budget, and out-of-scope items.
+//! If you are coming from Rust and have not worked with the BEAM:
+//! think of Core Erlang as a de-sugared IR the compiler uses for
+//! transformations, similar in role to LLVM IR for Clang. The shape
+//! decoded here is exactly what OTP's `core_pp.erl` pretty-prints when
+//! you pass `[to_core]` to `compile:forms/2`.
 //!
-//! Layer 3 per ADR 0001 (depends on `erly-symbols` and `erly-etf`).
-//! Sans-io per ADR 0002. No `unsafe`. No panics on user input.
+//! ## Main entry points
+//!
+//! - [`from_term`] - decode a `&erly_etf::Term` into a typed [`Module`].
+//! - [`render`] - pretty-print a [`Module`] as Core Erlang source text.
+//! - [`Module`], [`Cerl`], and the `C*` structs in [`types`] - the
+//!   typed tree. Every node mirrors a record in OTP's
+//!   `core_parse.hrl`.
+//! - [`CoreErlangError`] - typed errors for malformed input.
+//!
+//! ## Related crates
+//!
+//! - `erly-etf` - decodes the `term_to_binary/1` bytes into the
+//!   `erly_etf::Term` values this crate consumes.
+//! - `erly-symbols` - identity types (`erly_symbols::Atom`) carried by
+//!   the tree.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no `unsafe`, no panics
+//! on user input. Every malformed input surfaces as a typed
+//! [`CoreErlangError`].
+//!
+//! The crate decodes the ETF representation of Core Erlang; it does
+//! not parse Core Erlang source text. [`render`] produces output for
+//! human inspection and matches `core_pp.erl`'s clean-mode formatting
+//! best-effort; byte-for-byte identity across OTP versions is not
+//! guaranteed.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -45,27 +88,24 @@ pub use types::{
     CTry, CTuple, CValues, CVar, Cerl, FunctionName, Module, VarName,
 };
 
-/// Decode a [`erly_etf::Term`] into a typed [`Module`].
+/// Decode a `erly_etf::Term` into a typed [`Module`].
 ///
-/// The input must be a `c_module` 6-tuple `{c_module, Anno, Name, Exports,
-/// Attrs, Defs}` as produced by `compile:forms(Forms, [to_core, binary])`
-/// and serialised via `term_to_binary/1`.
+/// The input must be a `c_module` 6-tuple
+/// `{c_module, Anno, Name, Exports, Attrs, Defs}` as produced by
+/// `compile:forms(Forms, [to_core, binary])` and serialised via
+/// `term_to_binary/1`. See the crate-root documentation for a worked
+/// example.
 ///
-/// Returns [`CoreErlangError::NotCoreModule`] if the top-level term is not a
-/// valid `c_module` tuple. All other structural errors surface as
-/// [`CoreErlangError::BadShape`] or [`CoreErlangError::NotBoolean`].
+/// # Errors
 ///
-/// # Examples
-///
-/// ```no_run
-/// # use erly_core_erlang::{from_term, CoreErlangError};
-/// # use erly_etf::Term;
-/// let term: Term = erly_etf::decode_with_prefix(&[] /* your ETF bytes here */).unwrap();
-/// match from_term(&term) {
-///     Ok(module) => println!("module: {}", module.name.as_str()),
-///     Err(e) => eprintln!("not a Core Erlang module: {e}"),
-/// }
-/// ```
+/// - [`CoreErlangError::NotCoreModule`]: the top-level term is not a
+///   valid `c_module` 6-tuple.
+/// - [`CoreErlangError::BadShape`]: a cerl node has the wrong tag,
+///   arity, or field shape.
+/// - [`CoreErlangError::NotLiteralAtom`]: a slot that must carry a
+///   literal atom (e.g. the module name) carried a different term.
+/// - [`CoreErlangError::NotBoolean`]: a boolean field carried a
+///   non-boolean value.
 pub fn from_term(term: &erly_etf::Term) -> Result<Module, CoreErlangError> {
     parse_term::from_term(term)
 }

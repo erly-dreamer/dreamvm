@@ -1,13 +1,10 @@
 //! Pretty-printer for Core Erlang.
 //!
-//! The output matches `core_pp.erl`'s `format/1` (clean mode, which strips
-//! most line-number annotations from the output) best-effort, for human
-//! inspection. At v0.1 there is no text parser to round-trip through;
-//! `render` is a diagnostic aid, not a machine-readable serialiser.
-//! Textual byte-for-byte identity with core_pp output is not guaranteed
-//! across OTP versions.
-//!
-//! Authority: `~/github/erlang/otp/lib/compiler/src/core_pp.erl`.
+//! The output matches OTP's `core_pp.erl` `format/1` in clean mode (which
+//! strips most line-number annotations from the output) best-effort, for
+//! human inspection. `render` is a diagnostic aid, not a machine-readable
+//! serialiser; textual byte-for-byte identity with `core_pp` output is
+//! not guaranteed across OTP versions.
 
 use erly_etf::Term;
 
@@ -58,10 +55,10 @@ fn nl_indent(out: &mut String, ctxt: Ctxt) {
 
 /// Render a [`Module`] as Core Erlang source text for human inspection.
 ///
-/// The output matches `core_pp.erl`'s clean-mode formatting best-effort.
-/// At v0.1 there is no text parser; `render` is a diagnostic aid.
-/// Textual round-trip (`from_source_bytes(&render(&m)) == Ok(m)`) is a
-/// property of a future release once the text parser lands.
+/// The output matches OTP's `core_pp.erl` clean-mode formatting
+/// best-effort. `render` is a diagnostic aid, not a machine-readable
+/// serialiser; byte-for-byte identity with `core_pp` output is not
+/// guaranteed across OTP versions.
 pub fn render(module: &Module) -> String {
     let mut out = String::new();
     let ctxt = Ctxt::new();
@@ -166,11 +163,11 @@ fn format_defs(defs: &[(FunctionName, Cerl)], out: &mut String, ctxt: Ctxt) {
 // Node formatter (dispatches on Cerl variant)
 // ---------------------------------------------------------------------------
 
-/// Strip line-only entries from an annotation list, matching
-/// `core_pp.erl:strip_line/1` (used in clean mode before deciding whether
-/// to wrap a node in the `(node -| Anno)` form).
+/// Strip line-only entries from an annotation list, matching OTP's
+/// `core_pp:strip_line/1` (used in clean mode before deciding whether to
+/// wrap a node in the `(node -| Anno)` form).
 ///
-/// Per `core_pp.erl:116-125`, the entries stripped are:
+/// The entries stripped are:
 /// - Integer scalars (line numbers): `Term::SmallInteger` / `Term::Integer`.
 /// - `{Line, Col}` two-element tuples where both elements are integers.
 /// - `{file, _}` two-element tuples whose first element is the atom `file`.
