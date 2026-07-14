@@ -20,6 +20,11 @@ fn raw_echo(value: Term) -> Term {
     value
 }
 
+#[bif(module = "typed_sync_test", name = "raw_borrow", arity = 1, cost = 1)]
+fn raw_borrow(value: &Term) -> Term {
+    value.clone()
+}
+
 #[bif(
     module = "typed_sync_test",
     name = "with_env",
@@ -127,4 +132,8 @@ fn fast_wrapper_preserves_costs_and_records_decode_errors() {
 fn raw_terms_remain_an_escape_hatch() {
     let value = Term::tuple(vec![Term::int(1), Term::int(2)]);
     assert_eq!(returned(raw_echo_shim(std::slice::from_ref(&value))), value);
+    assert_eq!(
+        returned(raw_borrow_shim(std::slice::from_ref(&value))),
+        value
+    );
 }

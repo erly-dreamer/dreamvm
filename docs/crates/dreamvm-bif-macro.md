@@ -34,7 +34,8 @@ paths.
 
 - **Typed synchronous signatures** -- a normal or environment-aware BIF may
   accept any owned `Decode` value or an immutable `DecodeRef` borrow such as
-  `&str` and `&[u8]`. It may return an owned `Encode` value, either directly or
+  `&str` and `&[u8]`. A raw `&Term` borrows the incoming value without cloning.
+  It may return an owned `Encode` value, either directly or
   as `Result<T, Exception>`. Decode failures become `error:badarg` before the
   body runs. A parameter or return type ending in `Term` bypasses the codec and
   preserves the raw-term authoring form. Dirty BIFs retain their distinct
