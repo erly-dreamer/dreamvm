@@ -532,6 +532,21 @@ impl AsyncCtx {
         let raw = self.inbound.recv().await?;
         Some(classify::<T>(raw))
     }
+
+    /// Take the next queued message without waiting for a new one.
+    ///
+    /// The first call acknowledges successful initialization, even when the
+    /// mailbox is empty. [`TryRecvError::Empty`] means no message is queued
+    /// now; [`TryRecvError::Closed`] means the VM-side process was torn down
+    /// and the body should return promptly.
+    pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
+        self.ack.fire(InitAck::Ready);
+        match self.inbound.try_recv() {
+            Ok(raw) => Ok(classify::<T>(raw)),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Err(TryRecvError::Empty),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +573,29 @@ impl std::fmt::Display for RecvTimeout {
 }
 
 impl std::error::Error for RecvTimeout {}
+
+/// Why a nonblocking mailbox receive returned no message.
+///
+/// This follows the same shape as Rust's channel `try_recv` errors while
+/// keeping the channel implementation private to the process home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TryRecvError {
+    /// No message is queued now. A later send may make one available.
+    Empty,
+    /// The VM-side process was torn down. The body should return promptly.
+    Closed,
+}
+
+impl std::fmt::Display for TryRecvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("process mailbox is empty"),
+            Self::Closed => f.write_str("process mailbox closed"),
+        }
+    }
+}
+
+impl std::error::Error for TryRecvError {}
 
 /// The pid, mailbox, messaging, and lifecycle effects available to a thread
 /// process body.
@@ -797,6 +835,21 @@ impl ThreadCtx {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().ok()?;
         Some(classify::<T>(raw))
+    }
+
+    /// Take the next queued message without waiting for a new one.
+    ///
+    /// The first call acknowledges successful initialization, even when the
+    /// mailbox is empty. [`TryRecvError::Empty`] means no message is queued
+    /// now; [`TryRecvError::Closed`] means the VM-side process was torn down
+    /// and the body should return promptly.
+    pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
+        self.ack.fire(InitAck::Ready);
+        match self.inbound.try_recv() {
+            Ok(raw) => Ok(classify::<T>(raw)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Err(TryRecvError::Empty),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
+        }
     }
 
     /// Block for at most `timeout` for the next message (the thread-tier

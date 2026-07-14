@@ -219,6 +219,9 @@ the shared `link_to_parent`, `trap_exit`, and `init_timeout` options. Async and
 thread bodies acknowledge initialization with `ready()` or their first
 receive; fibers use the corresponding receive handshake. A failed or timed-out
 initialization fails the spawn rather than leaving an unowned process behind.
+Async and thread contexts provide `try_recv` for nonblocking drains and report
+empty and closed mailboxes separately. Fibers provide `try_recv` with no closed
+state because their mailbox is owned directly by the VM process.
 
 `AsyncCtx`, `ThreadCtx`, and `Fiber` expose the same typed `send` operation for
 pids and registered names, plus the same local-pid lifecycle operations:

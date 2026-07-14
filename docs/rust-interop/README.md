@@ -75,6 +75,8 @@ therefore remains additive if another dependency requests the full VM.
 - [Terms and codecs](02-terms-and-codec.md), [messaging](04-messaging.md), and
   [failures and cancellation](05-lifecycle.md) describe the main protocol
   contracts.
+- [Rust process recipes](cookbook.md) collects mailbox stashing, queued-message
+  drains, detached replies, and supervision patterns.
 - [Calling BEAM from Rust](06-imports.md) covers typed imports.
 - [Testing](../../examples/interop-testing/) uses `dreamvm-test` for a live
   Rust-and-Erlang protocol test, then shows the committed fixture and OTP oracle

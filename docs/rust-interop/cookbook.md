@@ -1,0 +1,158 @@
+# Rust process recipes
+
+These small patterns cover mailbox work that appears in many native services.
+They assume `use dreamvm_native::prelude::*;` and a running `Dream`. Start with
+[Coming from Rust](11-coming-from-rust.md) if the process homes or typed message
+codec are new to you.
+
+## Keep a message for the next protocol phase
+
+Async and thread receives take the head of the mailbox. If a service has a
+short, explicit phase change, it can retain raw messages that belong to the
+next phase and classify them later:
+
+```rust,ignore
+use std::collections::VecDeque;
+
+let mut later = VecDeque::<OffHeapTerm>::new();
+
+while let Some(delivery) = ctx.recv::<Handshake>().await {
+    match delivery {
+        Delivery::Info(Handshake::Ready) => break,
+        Delivery::Foreign(term) => later.push_back(term),
+        Delivery::Call { from, .. } => {
+            let _ = ctx.reply(from, HandshakeReply::NotReady);
+        }
+        _ => {}
+    }
+}
+
+while let Some(term) = later.pop_front() {
+    handle_running_message(classify::<Command>(term));
+}
+```
+
+`Delivery` owns its data, and `Foreign` keeps the original term intact, so the
+queue does not borrow from the process mailbox. Keep this pattern for bounded
+phase transitions. An ever-growing stash is an unbounded mailbox under another
+name.
+
+Do not silently stash a decoded `Call`. It owns the caller's `ReplyTo`, and the
+caller may time out while the request waits. Reply with a useful protocol
+result, process the call now, or make delayed service explicit.
+
+Fibers can avoid a manual stash when waiting for one of several known reply,
+monitor, or timer references:
+
+```rust,ignore
+let delivery = fiber.recv_refs::<Command>(&pending_refs, Deadline::ms(500))?;
+```
+
+Other mailbox entries remain in place. Prefer `Fiber::call` for one request;
+it owns the reply reference, monitor, deadline, and cleanup.
+
+## Drain messages that are already queued
+
+`AsyncCtx::try_recv` and `ThreadCtx::try_recv` return immediately. This is
+useful after an explicit stop command when the service promises to finish work
+that has already reached its mailbox:
+
+```rust,ignore
+loop {
+    match ctx.try_recv::<Command>() {
+        Ok(delivery) => finish_queued(delivery),
+        Err(TryRecvError::Empty) => break,
+        Err(TryRecvError::Closed) => return Ok(()),
+    }
+}
+```
+
+An empty result is only a snapshot. A sender can enqueue another message after
+the drain finishes. Define the cutoff in the protocol, for example by stopping
+new producers before sending the stop command. Do not poll `try_recv` in a busy
+loop while waiting for future work; return to `recv` instead.
+
+Fibers expose the same nonblocking idea without a closed state:
+
+```rust,ignore
+while let Some(delivery) = fiber.try_recv::<Command>() {
+    finish_queued(delivery);
+}
+```
+
+## Reply after work leaves the process
+
+Reply through the process context when possible. It preserves the process as
+the sender for tracing and sequential-trace propagation:
+
+```rust,ignore
+let _ = ctx.reply(from, answer);
+```
+
+If work must continue in a detached task, move the single-use `ReplyTo` into
+that task and reply through a cloned `Node`:
+
+```rust,ignore
+let reply_node = node.clone();
+
+if let Some(Delivery::Call { msg, from }) = ctx.recv::<Lookup>().await {
+    let reply_node = reply_node.clone();
+    tokio::spawn(async move {
+        let answer = fetch(msg).await;
+        let _ = from.reply_via(&reply_node, answer);
+    });
+}
+```
+
+A caller that has timed out has already cancelled its alias, so the late reply
+is dropped instead of becoming mailbox garbage. The detached task is outside
+the process's failure boundary: if it panics or is cancelled, no reply is sent.
+For a `TypedGenServer`, prefer `TypedCallReply::defer`; DREAM then owns this
+pattern and keeps the service responsive while the future runs.
+
+## Supervise a restartable process home
+
+A supervisor child is a factory, not one `ProcessSpec`. Each restart needs a
+fresh process body because the body closure is consumed when it starts:
+
+```rust,ignore
+let worker = Child::process(Atom::known("worker"), || {
+    ProcessSpec::async_task(Atom::known("worker"), |mut ctx| async move {
+        while let Some(delivery) = ctx.recv::<Command>().await {
+            handle(delivery, &ctx)?;
+        }
+        Ok(())
+    })
+    .init_timeout(Duration::from_secs(1))
+})
+.restart(RestartType::Transient);
+
+let supervisor = node
+    .spawn_supervisor(
+        SupervisorSpec::new()
+            .named(Atom::known("worker_supervisor"))
+            .intensity(3, 60)
+            .child(worker),
+    )
+    .await?;
+```
+
+`Transient` restarts after an abnormal exit, but not after `normal`, `shutdown`,
+or `{shutdown, Reason}`. Use `Permanent` when every exit should restart and
+`Temporary` when no exit should. Keep blocking libraries in a thread child and
+use a fiber child for short scheduler-coupled receive loops; the supervision
+shape stays the same.
+
+The checked [native supervision example](../../examples/native-supervision/)
+shows a complete restart and registered-name handoff. The
+[process homes example](../../examples/process-homes/) combines supervision,
+links, thread admission, and all three homes in a Rust-only runtime.
+
+## Continue from here
+
+- [Messaging](04-messaging.md) lists every `Delivery` variant and destination
+  form.
+- [Failures and cancellation](05-lifecycle.md) covers exit reasons, init
+  acknowledgement, restart policy, and cleanup.
+- [Choosing a process home](01-tiers.md) compares async tasks, bounded threads,
+  fibers, and typed services.

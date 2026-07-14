@@ -287,6 +287,15 @@ already expose several refs and need to wait for whichever completes first.
 Async code composes `tokio::time::timeout` with `AsyncCtx::recv`. Thread code
 uses `ThreadCtx::recv_timeout`.
 
+Async and thread contexts also provide `try_recv` for a nonblocking mailbox
+poll. It returns `TryRecvError::Empty` when nothing is queued and
+`TryRecvError::Closed` when the VM-side process has been torn down. Fibers use
+`Fiber::try_recv`, which returns `None` for an empty mailbox and cannot observe
+a separate channel-close state. Use these methods to drain work that is already
+queued, not to busy-poll for future messages. The [process
+recipes](cookbook.md#drain-messages-that-are-already-queued) show the complete
+shutdown pattern.
+
 ## Links and monitors
 
 Native process homes have ordinary BEAM pids. BEAM code can link to, monitor,

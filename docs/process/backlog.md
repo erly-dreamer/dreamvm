@@ -268,9 +268,6 @@ Current quality-of-life candidates:
   the host, or rejected clearly. A no-process platform needs an explicit
   in-process provider rather than an accidental claim that PATH shims supply
   process semantics on a unikernel.
-- A `docs/rust-interop/cookbook.md`: the receive idioms (stash,
-  drain-at-shutdown), reply_via patterns, supervision-tree recipes
-  that today live scattered in 04/05 prose.
 - **Test helper ergonomics.** Add the remaining helpers only where a checked
   external workflow demonstrates their value:
 

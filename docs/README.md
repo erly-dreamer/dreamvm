@@ -16,6 +16,7 @@ example.
 - [Rust and BEAM interoperability](rust-interop/README.md)
 - [Coming from Rust](rust-interop/11-coming-from-rust.md)
 - [Coming from Erlang or Elixir](rust-interop/12-coming-from-erlang.md)
+- [Rust process recipes](rust-interop/cookbook.md)
 - [Embedding DREAM](rust-interop/14-embedding.md)
 - [Rust SDK surface](rust-interop/16-surface-inventory.md)
 

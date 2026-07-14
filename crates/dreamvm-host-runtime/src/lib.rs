@@ -211,7 +211,7 @@ pub use node::{CompileError, EvalError};
 // Async and bounded-thread process homes.
 pub use process_tier::{
     AsyncCtx, DEFAULT_THREAD_CEILING, ExitReasonExt, ProcessSpec, RecvTimeout,
-    SupervisedProcessHome, ThreadCtx, ThreadTierPool,
+    SupervisedProcessHome, ThreadCtx, ThreadTierPool, TryRecvError,
 };
 // Re-export the process `ExitReason` a tier body returns (`Result<(), ExitReason>`),
 // so authors reach it (and `ExitReasonExt`'s ergonomic constructors) from here.

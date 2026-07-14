@@ -334,7 +334,8 @@ pub mod process {
     //! links, monitors, and supervision behavior.
     //!
     //! Async and thread bodies receive [`Delivery`](crate::messaging::Delivery)
-    //! values through [`AsyncCtx`] or [`ThreadCtx`]. The thread context also
+    //! values through [`AsyncCtx`] or [`ThreadCtx`]. Both provide `try_recv`
+    //! for draining queued work without waiting; the thread context also
     //! provides [`recv_timeout`](ThreadCtx::recv_timeout) and [`RecvTimeout`].
     //! A fiber body receives a [`Fiber`] with straight-line `recv`,
     //! [`recv_for`](Fiber::recv_for), `recv_refs`, and `sleep` operations. Use
@@ -439,8 +440,8 @@ pub mod process {
         ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout, ResolveError,
         RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError,
         SupervisorChildStartError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
-        ThreadCtx, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate,
-        calls,
+        ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
+        TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{CompileError, EvalError, NativeFiber, register_native_fiber};
@@ -611,7 +612,7 @@ pub mod prelude {
         NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
         ResolveError, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError,
         SupervisorChildStartError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
-        SysReply, SystemMessage, ThreadCtx, Timeout, TypedAction, TypedCallReply,
+        SysReply, SystemMessage, ThreadCtx, Timeout, TryRecvError, TypedAction, TypedCallReply,
         TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]

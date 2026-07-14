@@ -12,7 +12,7 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnProcessError,
+    ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnProcessError, TryRecvError,
 };
 use dreamvm_messaging::{Delivery, ProcessEffectError, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
@@ -125,6 +125,47 @@ fn async_context_sends_a_typed_message() {
             .recv_timeout(Duration::from_secs(5))
             .expect("target receives message"),
         42
+    );
+    drop(vm);
+}
+
+#[test]
+fn async_context_try_recv_distinguishes_empty_and_queued_messages() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+
+    let process = node
+        .spawn_process_blocking(ProcessSpec::async_task(
+            atom("async_try_recv"),
+            move |mut ctx| async move {
+                assert!(matches!(ctx.try_recv::<u64>(), Err(TryRecvError::Empty)));
+                seen_tx.send("empty").expect("report empty mailbox");
+                release_rx.await.expect("release receive poll");
+                let delivery = loop {
+                    match ctx.try_recv::<u64>() {
+                        Err(TryRecvError::Empty) => tokio::task::yield_now().await,
+                        result => break result,
+                    }
+                };
+                assert!(matches!(delivery, Ok(Delivery::Info(42))));
+                assert!(matches!(ctx.try_recv::<u64>(), Err(TryRecvError::Empty)));
+                seen_tx.send("drained").expect("report drained mailbox");
+                Ok(())
+            },
+        ))
+        .expect("spawn async mailbox poller");
+
+    assert_eq!(
+        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "empty"
+    );
+    process.send_blocking(42_u64).expect("queue message");
+    release_tx.send(()).expect("release mailbox poller");
+    assert_eq!(
+        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "drained"
     );
     drop(vm);
 }

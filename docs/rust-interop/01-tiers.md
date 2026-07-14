@@ -123,6 +123,8 @@ let worker = node.spawn_process_blocking(spec)?;
 Call `ctx.ready()` after initialization when the body does work before its
 first receive. Otherwise, the first receive acknowledges that initialization
 completed. Compose receive timeouts with `tokio::time::timeout`.
+`AsyncCtx::try_recv` inspects queued work without waiting and distinguishes an
+empty mailbox from a closed one.
 
 DREAM uses Tokio rather than replacing it. By default, each `Dream` owns a
 Tokio runtime. An async application can lend its runtime with
@@ -147,6 +149,8 @@ let worker = node.spawn_process_blocking(spec)?;
 `ThreadCtx::recv` blocks that process's thread. `recv_timeout` provides a
 bounded wait. Blocking `Node` call, send, and eval methods also belong on an
 ordinary OS thread.
+`ThreadCtx::try_recv` provides the same nonblocking mailbox poll as the async
+home.
 
 Each live thread process consumes one permit from
 `DreamConfig::thread_ceiling`. A spawn past the ceiling returns
@@ -177,6 +181,8 @@ the coroutine and let the scheduler run another process. A blocking system
 call, `std::thread::sleep`, or blocking FFI call does not cooperate and blocks
 the scheduler. Put that work on a thread process; use an async process for an
 async library.
+`Fiber::try_recv` yields once so the scheduler can inspect the mailbox, but it
+never waits for a message that was not already queued.
 
 Every application-facing process context also provides typed `send` for pids
 and registered names, plus local-pid `link`, `unlink`, `monitor`, and
