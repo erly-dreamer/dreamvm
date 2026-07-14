@@ -22,15 +22,26 @@ Assembly currently requires:
 - a DREAM distribution executable built with the default `embedded-source`
   feature;
 - the Rust toolchain used by the bundled DREAM source; and
-- external rebar3 and Gleam tools when those producers are selected.
+- the pinned rebar3 or Gleam executable on `PATH` the first time an omitted
+  producer tool is used.
 
 The distribution executable supplies the exact OTP and Elixir archives selected
 by the runtime profile. Rebuilding an ejected project does not need OTP or
 Elixir installed. A Mix producer uses the distribution executable's own `mix`
-command unless `tool` overrides it. rebar3 and Gleam remain external
-producers, but their standard Erlang and Elixir subprocesses resolve through
-the distribution executable first. Selecting either producer therefore does
-not add a separate host OTP installation to the assembly requirements.
+command unless `tool` overrides it. For omitted rebar3 and Gleam tools, DREAM
+checks the version from `mise.toml`, imports the matching executable into its
+persistent build-tool cache, and verifies the cached object digest before every
+reuse. Their standard Erlang and Elixir subprocesses resolve through the
+distribution executable first. Selecting either producer therefore does not
+add a separate host OTP installation to the assembly requirements.
+
+The producer-tool cache is separate from self-cleaning build scratch. It uses
+`$XDG_CACHE_HOME/dreamvm/tools` or `$HOME/.cache/dreamvm/tools`; set
+`DREAM_BUILD_TOOL_CACHE` to choose another location. After one successful
+import, the original rebar3 or Gleam installation may be absent. A missing or
+damaged cache entry reports the pinned version, cache location, and the command
+needed to seed it again. Setting `tool` opts out of pinning and caching for that
+project entry.
 
 Each Mix producer gets private build and dependency directories inside the
 generated workspace. Existing `_build` and `deps` directories in the source
@@ -45,8 +56,8 @@ its captured output.
 
 This is the application-assembly path. Building a DREAM distribution with a
 different OTP or Elixir version still needs those inputs on the build host.
-Automatic pinned acquisition and finer-grained runtime-content selection are
-not implemented yet.
+Remote tool downloads and finer-grained runtime-content selection are not
+implemented yet.
 
 DREAM's crates are not published yet. A normal source build of `dreamvm-cli`
 contains the DREAM and erly sources used by assembly. A generated application
@@ -245,9 +256,10 @@ profile = "prod"
 
 The default profile runs `rebar3 compile` and reads `_build/default/lib`. Any
 other simple profile name runs `rebar3 as PROFILE compile` and reads
-`_build/PROFILE/lib`. `tool` defaults to `rebar3`. A project may begin without
-`rebar.lock`, but the build fails if rebar3 creates or changes that file; review
-the new lock and run assembly again. The checked
+`_build/PROFILE/lib`. With no `tool`, DREAM uses its pinned producer-tool
+cache. A project may begin without `rebar.lock`, but the build fails if rebar3
+creates or changes that file; review the new lock and run assembly again. The
+checked
 [Erlang interop example](../../examples/erlang-interop/) uses this producer to
 bundle an Erlang caller and typed Rust `gen_server` in one executable.
 
@@ -265,11 +277,12 @@ project = "services/rules"
 The producer runs `gleam export erlang-shipment` and consumes
 `build/erlang-shipment`. The project must target Erlang and already contain
 `manifest.toml`; the build fails if that file changes. `tool` defaults to
-`gleam`. The checked [Gleam interop example](../../examples/gleam-interop/)
+the pinned cached Gleam compiler. The checked
+[Gleam interop example](../../examples/gleam-interop/)
 uses this producer to bundle a Gleam caller and a typed Rust `gen_server` in
 one executable. Gleam's compiler subprocesses use DREAM's `escript` and `erlc`
-commands during assembly; the Gleam executable itself remains a build-host
-input.
+commands during assembly. The cached compiler remains a build input and is not
+copied into the assembled executable.
 
 Each producer must yield complete OTP application directories with one
 `ebin/*.app` resource and at least one `.beam` file. DREAM embeds the whole
@@ -433,11 +446,12 @@ instead.
 
 - DREAM's crates and release binaries are not published yet, so assembly starts
   from a source-built distribution executable carrying the compilation bundle.
-- DREAM has no toolchain downloader, isolated package-object cache, or locked
-  offline mode. Mix build and dependency trees are private to each producer,
-  while Cargo, Mix/Hex homes, external tools, and network policy still come
-  from the build host. Distribution builds also rely on host-supplied OTP and
-  Elixir inputs.
+- DREAM has no remote toolchain downloader, isolated package-object cache, or
+  locked offline mode. Pinned rebar3 and Gleam executables can be reused from
+  the local content-addressed cache, but Cargo, Mix/Hex homes, producer package
+  objects, explicit tool overrides, other external tools, and network policy
+  still come from the build host. Distribution builds also rely on
+  host-supplied OTP and Elixir inputs.
 - Filesystem development overlays and reload invalidation are not part of the
   build manifest yet.
 - Native libraries and executable ports inside BEAM application payloads are

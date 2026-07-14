@@ -101,7 +101,7 @@ fn copy_tool(source: &Path, destination: &Path) {
 }
 
 #[cfg(unix)]
-fn host_path_with_beam_tool_traps(workspace: &Path) -> std::ffi::OsString {
+fn host_path_with_beam_tool_traps(workspace: &Path, producer_tools: &Path) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt as _;
 
     // Keep the real host PATH intact for Cargo, linkers, Git, and project
@@ -124,7 +124,7 @@ fn host_path_with_beam_tool_traps(workspace: &Path) -> std::ffi::OsString {
         std::fs::set_permissions(path, permissions).expect("make BEAM tool trap executable");
     }
 
-    let mut directories = vec![traps];
+    let mut directories = vec![producer_tools.to_path_buf(), traps];
     directories.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
@@ -155,16 +155,15 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
     let mix = pinned_mix();
     copy_tool(&pinned_rebar3(), &rebar3);
     copy_tool(&pinned_gleam(), &gleam);
-    let build_host_path = host_path_with_beam_tool_traps(&workspace);
+    let build_host_path = host_path_with_beam_tool_traps(&workspace, &tools);
+    let tool_cache = workspace.join("producer-tool-cache");
 
     let manifest = workspace.join("dream.build.toml");
     let output = workspace.join("dist/dreamvm");
     std::fs::write(
         &manifest,
         format!(
-            "[runtime]\nprofile = \"elixir\"\n\n[[applications]]\nname = \"dependency_probe\"\nversion = \"2.0.0\"\npath = \"source/applications/dependency_probe-2.0.0\"\n\n[[applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = \"source/applications/bundle_probe-1.0.0\"\n\n[[beam_projects]]\nkind = \"rebar3\"\nproject = \"source/build-projects/rebar3\"\ntool = {:?}\n\n[[beam_projects]]\nkind = \"gleam\"\nproject = \"source/build-projects/gleam/app\"\ntool = {:?}\n\n[[beam_projects]]\nkind = \"mix\"\nproject = \"source/mix\"\ntool = {:?}\n\n[native]\ncrates = [{{ name = \"supervised-counter-native\", path = \"source/native\" }}]\n",
-            rebar3.display().to_string(),
-            gleam.display().to_string(),
+            "[runtime]\nprofile = \"elixir\"\n\n[[applications]]\nname = \"dependency_probe\"\nversion = \"2.0.0\"\npath = \"source/applications/dependency_probe-2.0.0\"\n\n[[applications]]\nname = \"bundle_probe\"\nversion = \"1.0.0\"\npath = \"source/applications/bundle_probe-1.0.0\"\n\n[[beam_projects]]\nkind = \"rebar3\"\nproject = \"source/build-projects/rebar3\"\n\n[[beam_projects]]\nkind = \"gleam\"\nproject = \"source/build-projects/gleam/app\"\n\n[[beam_projects]]\nkind = \"mix\"\nproject = \"source/mix\"\ntool = {:?}\n\n[native]\ncrates = [{{ name = \"supervised-counter-native\", path = \"source/native\" }}]\n",
             mix.display().to_string(),
         ),
     )
@@ -177,6 +176,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
         .args(["--output"])
         .arg(&output)
         .env("PATH", build_host_path)
+        .env("DREAM_BUILD_TOOL_CACHE", &tool_cache)
         .timeout(Duration::from_secs(1800));
     let built = build.output().expect("assemble release executable");
     assert!(
@@ -184,6 +184,14 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
         "BEAM project assembly failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&built.stdout),
         String::from_utf8_lossy(&built.stderr)
+    );
+    assert!(
+        tool_cache.join("tools/rebar3/3.25.1").is_dir(),
+        "the omitted rebar3 tool should be pinned in the persistent cache"
+    );
+    assert!(
+        tool_cache.join("tools/gleam/1.15.0").is_dir(),
+        "the omitted Gleam tool should be pinned in the persistent cache"
     );
 
     let clean = tempdir("beam-projects-runtime");

@@ -103,9 +103,11 @@ pub struct Rebar3ProjectSection {
     /// manifest. Defaults to the manifest directory.
     #[serde(default = "default_beam_project")]
     pub project: PathBuf,
-    /// rebar3 executable to invoke. Defaults to `rebar3`.
-    #[serde(default = "default_rebar3_tool")]
-    pub tool: PathBuf,
+    /// Optional rebar3 executable override. When omitted, DREAM acquires the
+    /// repository-pinned version from PATH into its persistent producer-tool
+    /// cache and reuses the verified object on later builds.
+    #[serde(default)]
+    pub tool: Option<PathBuf>,
     /// rebar3 profile to compile. The default profile invokes `rebar3 compile`
     /// without an `as` clause.
     #[serde(default = "default_rebar3_profile")]
@@ -113,10 +115,6 @@ pub struct Rebar3ProjectSection {
     /// Deadline for each rebar3 command run by this producer.
     #[serde(default = "default_producer_timeout_seconds")]
     pub timeout_seconds: u64,
-}
-
-fn default_rebar3_tool() -> PathBuf {
-    PathBuf::from("rebar3")
 }
 
 fn default_rebar3_profile() -> String {
@@ -131,9 +129,11 @@ pub struct GleamProjectSection {
     /// manifest. Defaults to the manifest directory.
     #[serde(default = "default_beam_project")]
     pub project: PathBuf,
-    /// Gleam executable to invoke. Defaults to `gleam`.
-    #[serde(default = "default_gleam_tool")]
-    pub tool: PathBuf,
+    /// Optional Gleam executable override. When omitted, DREAM acquires the
+    /// repository-pinned version from PATH into its persistent producer-tool
+    /// cache and reuses the verified object on later builds.
+    #[serde(default)]
+    pub tool: Option<PathBuf>,
     /// Deadline for each Gleam command run by this producer.
     #[serde(default = "default_producer_timeout_seconds")]
     pub timeout_seconds: u64,
@@ -141,10 +141,6 @@ pub struct GleamProjectSection {
 
 fn default_beam_project() -> PathBuf {
     PathBuf::from(".")
-}
-
-fn default_gleam_tool() -> PathBuf {
-    PathBuf::from("gleam")
 }
 
 /// Runtime selection for an assembled executable.
@@ -391,7 +387,9 @@ impl BuildManifest {
                 }
                 BeamProjectSection::Rebar3(producer) => {
                     validate_beam_project_project("rebar3", &producer.project)?;
-                    validate_beam_project_tool("rebar3", &producer.tool)?;
+                    if let Some(tool) = &producer.tool {
+                        validate_beam_project_tool("rebar3", tool)?;
+                    }
                     if !valid_application_identity(&producer.profile) {
                         return Err(BuildError::BadProducer(format!(
                             "invalid rebar3 profile {:?}; use a simple profile name such as `default` or `prod`",
@@ -402,7 +400,9 @@ impl BuildManifest {
                 }
                 BeamProjectSection::Gleam(producer) => {
                     validate_beam_project_project("Gleam", &producer.project)?;
-                    validate_beam_project_tool("Gleam", &producer.tool)?;
+                    if let Some(tool) = &producer.tool {
+                        validate_beam_project_tool("Gleam", tool)?;
+                    }
                     validate_producer_timeout("Gleam", producer.timeout_seconds)?;
                 }
             }
@@ -1051,12 +1051,14 @@ fn option_string(value: Option<&str>) -> String {
   `[[beam_projects]] kind = "rebar3"` compiles a rebar3 project.
   `[[beam_projects]] kind = "gleam"` runs `gleam export erlang-shipment`.
 
-An omitted Mix tool uses this executable's `mix` command. Explicit Mix tools,
-rebar3, and Gleam must be installed while assembling the executable. The
-distribution executable supplies standard Erlang and Elixir commands used by
-those producers. Other programs started by project tasks must be on the build
-host PATH. The resulting executable contains the produced OTP applications,
-not the producer tools."#)]
+An omitted Mix tool uses this executable's `mix` command. Omitted rebar3 and
+Gleam tools use the versions pinned by DREAM: the first build imports a matching
+host executable into a persistent content-addressed cache, and later builds can
+reuse it without the host installation. An explicit `tool` remains a build-host
+override. The distribution executable supplies standard Erlang and Elixir
+commands used by those producers. Other programs started by project tasks must
+be on the build-host PATH. The resulting executable contains the produced OTP
+applications, not the producer tools."#)]
 pub struct BuildArgs {
     /// The build manifest. Default: `dream.build.toml` in the current
     /// directory.
@@ -2715,13 +2717,13 @@ mod tests {
             vec![
                 BeamProjectSection::Rebar3(Rebar3ProjectSection {
                     project: PathBuf::from("."),
-                    tool: PathBuf::from("rebar3"),
+                    tool: None,
                     profile: "default".to_string(),
                     timeout_seconds: DEFAULT_PRODUCER_TIMEOUT_SECONDS,
                 }),
                 BeamProjectSection::Gleam(GleamProjectSection {
                     project: PathBuf::from("rules"),
-                    tool: PathBuf::from("gleam"),
+                    tool: None,
                     timeout_seconds: DEFAULT_PRODUCER_TIMEOUT_SECONDS,
                 }),
             ]

@@ -212,15 +212,18 @@ Current quality-of-life candidates:
   identity and listener setup, distribution polling and queue drains,
   reconnects, and shutdown behind a runtime driver before adding named
   distributed `DreamConfig` or an in-process local-cluster facade.
-- **Mixed-language assembly completion.** Add pinned toolchain acquisition,
-  isolated online/offline object reuse, and filesystem development overlays
-  with defined precedence and reload invalidation. Generated crates already
-  carry the distribution's exact OTP and Elixir archives, and the default Mix
-  producer runs through that distribution. Ordinary application assembly still
-  needs acquisition and offline policy for the Rust toolchain, Hex and package
-  caches, rebar3, Gleam, and explicit producer overrides. Creating or
-  customizing a DREAM distribution also needs pinned OTP and Elixir source or
-  archive acquisition plus a deliberate runtime-content manifest. A compiled
+- **Mixed-language assembly completion.** Add remote pinned toolchain
+  acquisition, isolated package-object reuse, and filesystem development
+  overlays with defined precedence and reload invalidation. Generated crates
+  already carry the distribution's exact OTP and Elixir archives, and the
+  default Mix producer runs through that distribution. Ordinary application
+  assembly still needs acquisition and offline policy for the Rust toolchain,
+  Hex and package caches, and explicit producer overrides. Omitted rebar3 and
+  Gleam tools now import the repository-pinned host executable into a
+  content-addressed cache and verify its digest for offline reuse; downloading
+  those pins without a seed installation remains open. Creating or customizing
+  a DREAM distribution also needs pinned OTP and Elixir source or archive
+  acquisition plus a deliberate runtime-content manifest. A compiled
   Gleam application and `gleam_stdlib` remain ordinary application bundles of
   BEAM modules; they do not need a separate runtime archive. The remaining
   virtual-resource compatibility work is narrower: `read_link_info` and the

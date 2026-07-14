@@ -284,9 +284,15 @@ their metadata, changed generated files are updated, and stale bundled source
 or application files are removed. This is what lets Cargo reuse an ejected
 workspace's release artifacts across assembly runs.
 
-The chosen Rust target and any explicitly selected external producer tools are
+The chosen Rust target and any explicitly selected producer-tool overrides are
 build-host requirements. Omitted Mix tools route through the current DREAM
-executable; rebar3 and Gleam remain external today. None of those tools are
+executable. Omitted rebar3 and Gleam tools use the versions pinned in
+`mise.toml`. On first use, DREAM verifies a matching executable from the
+build-host `PATH`, imports its bytes into a persistent content-addressed cache,
+and records the digest under the pinned version and host platform. Later builds
+verify and reuse that object even if the original installation is unavailable.
+`DREAM_BUILD_TOOL_CACHE` selects a non-default cache; otherwise DREAM uses the
+user's XDG or HOME cache directory. These producer tools are build inputs, not
 runtime requirements of the resulting executable. External producers receive a
 private `PATH` prefix for this executable's standard Erlang and Elixir commands,
 so rebar3's escript interpreter and Gleam's compiler subprocesses do not require
@@ -340,8 +346,8 @@ and helper descendants are stopped with it.
 - BEAM producer commands have a finite deadline and bounded diagnostic capture.
   Timeout cleanup completes before the producer error is returned.
 - Mix producer application graphs come only from DREAM-owned build and
-  dependency paths. Package-manager homes and external programs remain
-  build-host inputs until assembly has an offline object store.
+  dependency paths. The pinned rebar3 and Gleam executable cache does not
+  capture package-manager homes, external programs, or network inputs.
 - Generated native binaries require unwinding. Assembly rejects
   `panic = "abort"` because synchronous native panic isolation depends on
   `catch_unwind`.

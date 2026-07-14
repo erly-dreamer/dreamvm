@@ -8,7 +8,10 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use super::{
     ApplicationSection, BeamProjectSection, BuildError, GleamProjectSection, MixProjectSection,
@@ -391,7 +394,13 @@ fn run_rebar3_producer(
     producer_path: &std::ffi::OsStr,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "rebar3", "rebar.config")?;
-    let tool = resolve_tool(manifest_dir, &producer.tool, host_path, "rebar3")?;
+    let tool = resolve_external_tool(
+        manifest_dir,
+        producer.tool.as_deref(),
+        host_path,
+        producer_path,
+        &REBAR3_TOOL,
+    )?;
     let lock_path = project.join("rebar.lock");
     let lock_before = read_lock(&lock_path, "rebar3")?;
     let command =
@@ -417,7 +426,13 @@ fn run_gleam_producer(
     producer_path: &std::ffi::OsStr,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Gleam", "gleam.toml")?;
-    let tool = resolve_tool(manifest_dir, &producer.tool, host_path, "Gleam")?;
+    let tool = resolve_external_tool(
+        manifest_dir,
+        producer.tool.as_deref(),
+        host_path,
+        producer_path,
+        &GLEAM_TOOL,
+    )?;
     let lock_path = project.join("manifest.toml");
     let lock_before = read_lock(&lock_path, "Gleam")?;
     if lock_before.is_none() {
@@ -512,6 +527,334 @@ fn resolve_tool(
             tool.as_os_str()
         ))
     })
+}
+
+const PRODUCER_TOOL_CACHE_ENV: &str = "DREAM_BUILD_TOOL_CACHE";
+static CACHE_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy)]
+struct PinnedTool {
+    name: &'static str,
+    label: &'static str,
+    pin_key: &'static str,
+    version_args: &'static [&'static str],
+    version_prefix: &'static str,
+}
+
+const REBAR3_TOOL: PinnedTool = PinnedTool {
+    name: "rebar3",
+    label: "rebar3",
+    pin_key: "rebar",
+    version_args: &["version"],
+    version_prefix: "rebar ",
+};
+
+const GLEAM_TOOL: PinnedTool = PinnedTool {
+    name: "gleam",
+    label: "Gleam",
+    pin_key: "gleam",
+    version_args: &["--version"],
+    version_prefix: "gleam ",
+};
+
+fn resolve_external_tool(
+    manifest_dir: &Path,
+    configured: Option<&Path>,
+    host_path: &std::ffi::OsStr,
+    producer_path: &std::ffi::OsStr,
+    tool: &PinnedTool,
+) -> Result<PathBuf, BuildError> {
+    if let Some(configured) = configured {
+        return resolve_tool(manifest_dir, configured, host_path, tool.label);
+    }
+
+    let cache_root = configured_producer_tool_cache()?;
+    let candidate = resolve_bare_tool(Path::new(tool.name), host_path);
+    resolve_pinned_tool_from(tool, &cache_root, candidate.as_deref(), producer_path)
+}
+
+fn configured_producer_tool_cache() -> Result<PathBuf, BuildError> {
+    select_producer_tool_cache(
+        std::env::var_os(PRODUCER_TOOL_CACHE_ENV).as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .map_err(BuildError::BadProducer)
+}
+
+fn select_producer_tool_cache(
+    configured: Option<&std::ffi::OsStr>,
+    xdg_cache_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    if let Some(root) = configured {
+        if root.is_empty() {
+            return Err(format!("{PRODUCER_TOOL_CACHE_ENV} must not be empty"));
+        }
+        return Ok(PathBuf::from(root));
+    }
+    if let Some(root) = xdg_cache_home.filter(|root| !root.is_empty()) {
+        let root = PathBuf::from(root);
+        if !root.is_absolute() {
+            return Err(format!(
+                "XDG_CACHE_HOME must be absolute to store pinned producer tools, got {}; set {PRODUCER_TOOL_CACHE_ENV}=DIR",
+                root.display()
+            ));
+        }
+        return Ok(root.join("dreamvm/tools"));
+    }
+    if let Some(root) = home.filter(|root| !root.is_empty()) {
+        let root = PathBuf::from(root);
+        if !root.is_absolute() {
+            return Err(format!(
+                "HOME must be absolute to store pinned producer tools, got {}; set {PRODUCER_TOOL_CACHE_ENV}=DIR",
+                root.display()
+            ));
+        }
+        return Ok(root.join(".cache/dreamvm/tools"));
+    }
+    Err(format!(
+        "cannot choose a persistent producer-tool cache because XDG_CACHE_HOME and HOME are unset; set {PRODUCER_TOOL_CACHE_ENV}=DIR"
+    ))
+}
+
+fn resolve_pinned_tool_from(
+    tool: &PinnedTool,
+    cache_root: &Path,
+    candidate: Option<&Path>,
+    producer_path: &std::ffi::OsStr,
+) -> Result<PathBuf, BuildError> {
+    let version = pinned_tool_version(tool.pin_key).ok_or_else(|| {
+        BuildError::BadProducer(format!(
+            "the DREAM distribution has no {} pin for {}; rebuild it from a complete source bundle",
+            tool.pin_key, tool.label
+        ))
+    })?;
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let reference = cache_root
+        .join("tools")
+        .join(tool.name)
+        .join(&version)
+        .join(format!("{platform}.sha256"));
+
+    let cache_problem = match cached_tool(cache_root, tool, &reference) {
+        Ok(Some(path)) => return Ok(path),
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+
+    let Some(candidate) = candidate else {
+        let cache_detail = cache_problem
+            .map(|problem| format!(" The cached entry is unusable: {problem}."))
+            .unwrap_or_default();
+        return Err(BuildError::BadProducer(format!(
+            "the pinned {} {version} is not available in {} and `{}` was not found on the build-host PATH.{cache_detail} Run `mise install` and rebuild once to seed the cache, set {PRODUCER_TOOL_CACHE_ENV}=DIR to use another cache, or set this [[beam_projects]] entry's `tool` explicitly",
+            tool.label,
+            cache_root.display(),
+            tool.name,
+        )));
+    };
+
+    verify_tool_version(tool, &version, candidate, producer_path)?;
+    import_tool(cache_root, tool, &version, candidate, &reference)
+}
+
+fn cached_tool(
+    cache_root: &Path,
+    tool: &PinnedTool,
+    reference: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let reference_type = match std::fs::symlink_metadata(reference) {
+        Ok(metadata) => metadata.file_type(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", reference.display())),
+    };
+    if !reference_type.is_file() || reference_type.is_symlink() {
+        return Err(format!(
+            "{} is not a regular provenance reference",
+            reference.display()
+        ));
+    }
+    let digest = std::fs::read_to_string(reference)
+        .map_err(|error| format!("cannot read {}: {error}", reference.display()))?
+        .trim()
+        .to_string();
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{} does not contain a SHA-256 digest",
+            reference.display()
+        ));
+    }
+    let object = tool_object_path(cache_root, tool.name, &digest);
+    let object_type = std::fs::symlink_metadata(&object)
+        .map_err(|error| format!("cannot inspect {}: {error}", object.display()))?
+        .file_type();
+    if !object_type.is_file() || object_type.is_symlink() {
+        return Err(format!(
+            "{} is not a regular cached object",
+            object.display()
+        ));
+    }
+    let bytes = std::fs::read(&object)
+        .map_err(|error| format!("cannot read {}: {error}", object.display()))?;
+    let actual = sha256_hex(&bytes);
+    if actual != digest {
+        return Err(format!(
+            "{} has SHA-256 {actual}, expected {digest}",
+            object.display()
+        ));
+    }
+    if !executable_file(&object) {
+        return Err(format!("{} is not executable", object.display()));
+    }
+    Ok(Some(object))
+}
+
+fn verify_tool_version(
+    tool: &PinnedTool,
+    version: &str,
+    candidate: &Path,
+    producer_path: &std::ffi::OsStr,
+) -> Result<(), BuildError> {
+    let output = std::process::Command::new(candidate)
+        .args(tool.version_args)
+        .env("PATH", producer_path)
+        .output()
+        .map_err(|error| {
+            BuildError::BadProducer(format!(
+                "cannot inspect {} candidate {}: {error}; set `tool` explicitly to bypass pinned acquisition",
+                tool.label,
+                candidate.display()
+            ))
+        })?;
+    let rendered = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = format!("{}{version}", tool.version_prefix);
+    let reports_expected_version = rendered.lines().any(|line| {
+        line == expected
+            || line
+                .strip_prefix(&expected)
+                .and_then(|tail| tail.chars().next())
+                .is_some_and(char::is_whitespace)
+    });
+    if !output.status.success() || !reports_expected_version {
+        return Err(BuildError::BadProducer(format!(
+            "{} candidate {} does not report the pinned version {version}; got {:?}. Run `mise install`, fix PATH, or set this [[beam_projects]] entry's `tool` explicitly",
+            tool.label,
+            candidate.display(),
+            rendered.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn import_tool(
+    cache_root: &Path,
+    tool: &PinnedTool,
+    version: &str,
+    candidate: &Path,
+    reference: &Path,
+) -> Result<PathBuf, BuildError> {
+    let bytes = std::fs::read(candidate).map_err(|error| {
+        BuildError::BadProducer(format!(
+            "cannot read {} candidate {}: {error}",
+            tool.label,
+            candidate.display()
+        ))
+    })?;
+    let digest = sha256_hex(&bytes);
+    let object = tool_object_path(cache_root, tool.name, &digest);
+    write_cached_executable(&object, &bytes, candidate).map_err(|error| {
+        BuildError::BadProducer(format!(
+            "cannot cache pinned {} {version} at {}: {error}",
+            tool.label,
+            object.display()
+        ))
+    })?;
+    write_atomic(reference, format!("{digest}\n").as_bytes()).map_err(|error| {
+        BuildError::BadProducer(format!(
+            "cannot record pinned {} {version} provenance at {}: {error}",
+            tool.label,
+            reference.display()
+        ))
+    })?;
+    Ok(object)
+}
+
+fn tool_object_path(cache_root: &Path, name: &str, digest: &str) -> PathBuf {
+    let mut executable = std::ffi::OsString::from(name);
+    executable.push(std::env::consts::EXE_SUFFIX);
+    cache_root
+        .join("objects/sha256")
+        .join(digest)
+        .join(executable)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        output.push_str(&format!("{byte:02x}"));
+    }
+    output
+}
+
+fn write_cached_executable(path: &Path, bytes: &[u8], source: &Path) -> std::io::Result<()> {
+    write_atomic(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let source_mode = std::fs::metadata(source)?.permissions().mode();
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(source_mode | 0o500);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().expect("cache entry has a parent");
+    std::fs::create_dir_all(parent)?;
+    let sequence = CACHE_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".dreamvm-write-{}-{sequence}", std::process::id()));
+    std::fs::write(&temporary, bytes)?;
+    match std::fs::rename(&temporary, path) {
+        Ok(()) => Ok(()),
+        Err(_error) if path.is_file() => {
+            if std::fs::read(path)? == bytes {
+                let _ = std::fs::remove_file(&temporary);
+                Ok(())
+            } else {
+                std::fs::remove_file(path)?;
+                std::fs::rename(&temporary, path)
+            }
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
+}
+
+fn pinned_tool_version(key: &str) -> Option<String> {
+    let text = include_str!("../../../../mise.toml");
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix(key) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        if let Some(version) = rest.split('"').nth(1)
+            && !version.is_empty()
+        {
+            return Some(version.to_string());
+        }
+    }
+    None
 }
 
 fn resolve_mix_tool(
@@ -1478,6 +1821,91 @@ mod tests {
     }
 
     #[test]
+    fn producer_tool_cache_uses_xdg_then_home() {
+        assert_eq!(
+            select_producer_tool_cache(
+                None,
+                Some(std::ffi::OsStr::new("/var/cache/alice")),
+                Some(std::ffi::OsStr::new("/home/alice")),
+            )
+            .unwrap(),
+            Path::new("/var/cache/alice/dreamvm/tools")
+        );
+        assert_eq!(
+            select_producer_tool_cache(None, None, Some(std::ffi::OsStr::new("/home/alice")),)
+                .unwrap(),
+            Path::new("/home/alice/.cache/dreamvm/tools")
+        );
+        let error = select_producer_tool_cache(None, None, None).unwrap_err();
+        assert!(error.contains(PRODUCER_TOOL_CACHE_ENV));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn omitted_tool_is_pinned_cached_and_reused_without_the_host_install() {
+        let host = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let gleam = host.path().join("gleam");
+        write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.15.0'\n");
+        let path = std::env::join_paths([host.path()]).unwrap();
+
+        let acquired =
+            resolve_pinned_tool_from(&GLEAM_TOOL, cache.path(), Some(&gleam), &path).unwrap();
+        assert!(acquired.starts_with(cache.path().join("objects/sha256")));
+        assert_eq!(
+            std::fs::read(&acquired).unwrap(),
+            std::fs::read(&gleam).unwrap()
+        );
+
+        std::fs::remove_file(&gleam).unwrap();
+        let reused = resolve_pinned_tool_from(&GLEAM_TOOL, cache.path(), None, &path).unwrap();
+        assert_eq!(reused, acquired);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupted_cached_tool_fails_with_an_offline_recovery_hint() {
+        let host = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let gleam = host.path().join("gleam");
+        write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.15.0'\n");
+        let path = std::env::join_paths([host.path()]).unwrap();
+        let acquired =
+            resolve_pinned_tool_from(&GLEAM_TOOL, cache.path(), Some(&gleam), &path).unwrap();
+        std::fs::write(&acquired, b"damaged").unwrap();
+
+        let error = resolve_pinned_tool_from(&GLEAM_TOOL, cache.path(), None, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cached entry is unusable"), "{error}");
+        assert!(error.contains("SHA-256"), "{error}");
+        assert!(error.contains("mise install"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquisition_rejects_a_host_tool_that_does_not_match_the_pin() {
+        let host = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let gleam = host.path().join("gleam");
+        write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.14.0'\n");
+        let path = std::env::join_paths([host.path()]).unwrap();
+
+        let error = resolve_pinned_tool_from(&GLEAM_TOOL, cache.path(), Some(&gleam), &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pinned version 1.15.0"), "{error}");
+        assert!(error.contains("gleam 1.14.0"), "{error}");
+        assert!(std::fs::read_dir(cache.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn producer_tool_versions_come_from_the_repository_pins() {
+        assert_eq!(pinned_tool_version("rebar").as_deref(), Some("3.25.1"));
+        assert_eq!(pinned_tool_version("gleam").as_deref(), Some("1.15.0"));
+    }
+
+    #[test]
     fn rebar3_and_gleam_command_plans_are_structured() {
         let rebar = ProducerCommand::rebar3(
             PathBuf::from("/opt/rebar3"),
@@ -1525,7 +1953,7 @@ mod tests {
         let applications = run_rebar3_producer(
             &Rebar3ProjectSection {
                 project: project.path().to_path_buf(),
-                tool,
+                tool: Some(tool),
                 profile: "default".to_string(),
                 timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
             },
@@ -1574,7 +2002,7 @@ mod tests {
         let applications = run_gleam_producer(
             &GleamProjectSection {
                 project: project.clone(),
-                tool,
+                tool: Some(tool),
                 timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
             },
             Path::new("/unused"),

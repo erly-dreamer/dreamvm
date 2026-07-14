@@ -28,15 +28,18 @@ Runtime inspection is self-contained: `dreamvm doctor` validates the selected
 embedded profile and assembled provenance without requiring the build checkout
 or external BEAM tools. The remaining issue is on the production side:
 
-`dreamvm build` drives host-installed Cargo and any selected external rebar3,
-Gleam, or Mix override. Its default Mix producer uses the current DREAM
-executable, and external producers use that executable for standard Erlang and
+`dreamvm build` drives host-installed Cargo and any explicit producer-tool
+override. Its default Mix producer uses the current DREAM executable. Omitted
+rebar3 and Gleam tools are version-checked against `mise.toml`, imported into a
+content-addressed cache, and reusable after the original installation is
+removed. External producers use the DREAM executable for standard Erlang and
 Elixir subprocesses. Mix build and dependency trees are isolated per producer,
-but package-manager homes, downloaded objects, other external tools, and
-network policy still come from the build host. DREAM does not acquire pinned
-external tools, replay those inputs, or offer a locked offline mode. It can
-select an explicit Rust target, but `dream.build.lock` still records only the
-generated Cargo graph; each BEAM producer keeps its own native lock.
+but package-manager homes, downloaded package objects, other external tools,
+and network policy still come from the build host. DREAM does not download
+toolchains remotely, replay those broader inputs, or offer a locked offline
+mode. It can select an explicit Rust target, but `dream.build.lock` still
+records only the generated Cargo graph; each BEAM producer keeps its own native
+lock.
 
 The carried runtime archives solve reconstruction of an ordinary assembled
 application. Creating a distribution with a different OTP or Elixir version
