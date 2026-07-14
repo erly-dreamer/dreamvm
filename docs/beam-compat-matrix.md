@@ -56,7 +56,7 @@ Status key:
 | ------ | ------ | ----- |
 | `application` | auto-loaded | Real OTP `application.beam` auto-loaded. The underlying `application_controller` gen_server runs as the real OTP process (Rust AC retired by ADR 0012), making `application:ensure_all_started/1`, `start/1`, `stop/1`, `get_env/2,3`, `set_env/3,4`, `which_applications/0`, and `loaded_applications/0` work via standard OTP delegation. The acceptance suite boots a full Phoenix application tree through this path. |
 | `application_controller` | partial | Real OTP `application_controller.beam` auto-loaded for most paths. DREAM intercepts `get_env/2,3` to return safe defaults (`undefined` / `Default`) when `ac_tab` does not exist (probes that call CT or OTP modules without a full AC boot). All other `application_controller:*` calls delegate through the standard OTP gen_server process started at boot. The Rust AC was retired by ADR 0012. |
-| `gen_server` | auto-loaded | DREAM auto-loads the real OTP `gen_server.beam`. Works for typical gen_server usage. Limitation: closures inside gen_server callbacks cannot park on receive (apply_fun trap+resume not yet implemented). |
+| `gen_server` | auto-loaded | DREAM auto-loads the real OTP `gen_server.beam`. Standard callbacks and higher-order closures that park on receive have end-to-end coverage. |
 | `supervisor` | auto-loaded | Real OTP `supervisor.beam` auto-loaded. Accepts standard child specs; restarts work. Limitation: same apply_fun restriction for supervisors using `check_startspec` with funs. |
 | `gen_statem` | auto-loaded | Real OTP `gen_statem.beam`. Works for standard state-machine usage; apply_fun limitation applies to closure-bearing callback maps. |
 | `gen_event` | auto-loaded | Real OTP `gen_event.beam`. |

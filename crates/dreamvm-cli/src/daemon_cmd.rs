@@ -8119,8 +8119,7 @@ async fn drive_scheduler_until_signal(
 
     // `run_node_on_scheduler_thread` gives this loop a 32 MiB stack. Debug-build
     // interpreter recursion through apply_fun (Phoenix.Logger /
-    // Inspect.Algebra) can exhaust a default thread stack; apply_fun
-    // trap+resume remains the proper fix.
+    // Inspect.Algebra) can exhaust a default thread stack.
     let net_kernel_start_queue = scheduler.net_kernel_start_queue();
     let drive_scheduler = move || {
         let _guard = handle.enter();

@@ -338,11 +338,9 @@ fn phase6_3_get_root_returns_liveview_html() {
 
     // Run the BootExecutor on a scoped thread with a 32 MiB stack. The
     // debug-build interpreter's Inspect.Algebra recursion through
-    // apply_fun on the Rust stack exhausts the default 8 MiB during
-    // logger formatter setup. Matches the workaround already used by
-    // `phase6_endpoint_bind{,_https}.rs`. Future Phase 6.x in-process
-    // tests will need the same shape until apply_fun trap+resume lands
-    // (see backlog *BEAM-compat bugs (substantial substrate)*).
+    // apply_fun on the Rust stack can exhaust the default 8 MiB during
+    // logger formatter setup. This matches the scheduler-thread stack used by
+    // the daemon and by `phase6_endpoint_bind{,_https}.rs`.
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("phase6_3-bootexec".into())
