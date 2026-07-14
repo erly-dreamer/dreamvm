@@ -11,8 +11,9 @@
 //!   native SDK lints).
 //! - `check-sdk-consumer` -- compile the standalone projects that exercise
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
-//! - `check-erlang-interop` -- assemble the checked Erlang-and-Rust example and
-//!   run the resulting executable without source files or language tools.
+//! - `check-erlang-interop` -- assemble the checked Erlang-and-Rust example,
+//!   run the resulting executable without source files or language tools, and
+//!   compile two development revisions through its embedded runtime.
 //! - `check-native-extension` -- assemble the checked BIF/resource/config
 //!   example and run the resulting executable without source files or tools.
 //! - `check-gleam-interop` -- assemble the checked Gleam-and-Rust example and
@@ -1320,18 +1321,157 @@ fn cmd_check_erlang_interop() -> Result<(), String> {
         );
     }
 
-    let eval = "{40,42}=erlang_interop:run(), io:format(\"ERLANG_RUST={40,42}~nREBAR3=~p~n\", [os:find_executable(\"rebar3\")]), halt(0).";
+    let eval = "Result=erlang_interop:run(), {40,42}=Result, Snapshot=erlang_interop:development_snapshot(), {source_baseline,<<\"resource-baseline\\n\">>}=Snapshot, io:format(\"ERLANG_RUST=~p~nDREAM_REBAR_BASELINE=~p~nREBAR3=~p~n\", [Result,Snapshot,os:find_executable(\"rebar3\")]), halt(0).";
     check_source_free_erl_eval(
         &example,
         &output,
         "erlang-interop",
         eval,
-        "ERLANG_RUST={40,42}\nREBAR3=false",
+        "ERLANG_RUST={40,42}\nDREAM_REBAR_BASELINE={source_baseline,<<\"resource-baseline\\n\">>}\nREBAR3=false",
         "Erlang",
     )?;
 
+    check_erlang_interop_development_overlay(&example, &output, &rebar3)?;
+
     eprintln!("check-erlang-interop: ok");
     Ok(())
+}
+
+fn write_erlang_interop_overlay(project: &std::path::Path, generation: &str) -> Result<(), String> {
+    let source = project.join("src/erlang_interop.erl");
+    let resource = project.join("priv/overlay-marker.txt");
+    std::fs::create_dir_all(source.parent().expect("source file has a parent"))
+        .map_err(|error| format!("cannot create Erlang overlay source directory: {error}"))?;
+    std::fs::create_dir_all(resource.parent().expect("resource file has a parent"))
+        .map_err(|error| format!("cannot create Erlang overlay priv directory: {error}"))?;
+    std::fs::write(
+        source,
+        format!(
+            "-module(erlang_interop).\n\n-export([run/0, development_snapshot/0]).\n\n-spec run() -> {{integer(), integer()}}.\nrun() ->\n    {{ok, Counter}} = dreamvm:spawn_native(erlang_counter, [], counter),\n    {{count, First}} = gen_server:call(Counter, {{increment, 40}}),\n    {{count, Second}} = gen_server:call(Counter, {{increment, 2}}),\n    {{First, Second}}.\n\n-spec development_snapshot() -> {{atom(), binary()}}.\ndevelopment_snapshot() ->\n    Priv = code:priv_dir(erlang_interop),\n    {{ok, Resource}} = file:read_file(filename:join(Priv, \"overlay-marker.txt\")),\n    {{source_{generation}, Resource}}.\n"
+        ),
+    )
+    .map_err(|error| format!("cannot write Erlang overlay source: {error}"))?;
+    std::fs::write(resource, format!("resource-{generation}\n"))
+        .map_err(|error| format!("cannot write Erlang overlay resource: {error}"))
+}
+
+fn compile_erlang_interop_overlay(
+    binary: &std::path::Path,
+    rebar3: &std::path::Path,
+    project: &std::path::Path,
+) -> Result<(), String> {
+    let home = project.join("home");
+    let cache = project.join("cache");
+    let empty_path = project.join("empty-path");
+    for directory in [&home, &cache, &empty_path] {
+        std::fs::create_dir_all(directory).map_err(|error| {
+            format!(
+                "cannot create Erlang development directory {}: {error}",
+                directory.display()
+            )
+        })?;
+    }
+
+    // Invoke the external rebar3 archive explicitly through the assembled
+    // executable's escript command. The empty host PATH makes a system
+    // erl/erlc impossible to use accidentally; DREAM adds only its own
+    // compatibility commands while the embedded VM is running.
+    let output = Command::new(binary)
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", &empty_path)
+        .env("REBAR_CACHE_DIR", &cache)
+        .arg("escript")
+        .arg(rebar3)
+        .arg("compile")
+        .output()
+        .map_err(|error| format!("failed to compile Erlang development overlay: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Erlang development overlay compilation failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn run_erlang_interop_overlay(
+    binary: &std::path::Path,
+    project: &std::path::Path,
+    generation: &str,
+) -> Result<(), String> {
+    let ebin = project.join("_build/default/lib/erlang_interop/ebin");
+    let output = Command::new(binary)
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", project.join("home"))
+        .env("PATH", project.join("empty-path"))
+        .arg("erl")
+        .arg("-pa")
+        .arg(&ebin)
+        .args([
+            "-noshell",
+            "-eval",
+            "io:format(\"DREAM_REBAR_RUST=~p~nDREAM_REBAR_OVERLAY=~p~n\", [erlang_interop:run(),erlang_interop:development_snapshot()]), halt(0).",
+        ])
+        .output()
+        .map_err(|error| format!("failed to run Erlang development overlay: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Erlang development overlay failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected_rust = "DREAM_REBAR_RUST={40,42}";
+    let expected_overlay =
+        format!("DREAM_REBAR_OVERLAY={{source_{generation},<<\"resource-{generation}\\n\">>}}");
+    if !stdout.lines().any(|line| line == expected_rust)
+        || !stdout.lines().any(|line| line == expected_overlay)
+    {
+        return Err(format!(
+            "Erlang development overlay did not load {expected_rust:?} and {expected_overlay:?}:\n{stdout}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_erlang_interop_development_overlay(
+    example: &std::path::Path,
+    output: &str,
+    rebar3: &std::path::Path,
+) -> Result<(), String> {
+    let project = tempfile::tempdir()
+        .map_err(|error| format!("cannot create Erlang development project: {error}"))?;
+    for file in ["rebar.config", "rebar.lock"] {
+        std::fs::copy(example.join(file), project.path().join(file)).map_err(|error| {
+            format!("cannot copy Erlang development project file {file}: {error}")
+        })?;
+    }
+    std::fs::create_dir_all(project.path().join("src"))
+        .map_err(|error| format!("cannot create Erlang development src directory: {error}"))?;
+    std::fs::copy(
+        example.join("src/erlang_interop.app.src"),
+        project.path().join("src/erlang_interop.app.src"),
+    )
+    .map_err(|error| format!("cannot copy Erlang application resource: {error}"))?;
+
+    let binary = example.join(output);
+    write_erlang_interop_overlay(project.path(), "one")?;
+    compile_erlang_interop_overlay(&binary, rebar3, project.path())?;
+    run_erlang_interop_overlay(&binary, project.path(), "one")?;
+
+    // Cross a complete timestamp tick so filesystems with one-second source
+    // mtimes cannot mistake the second revision for the first.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    write_erlang_interop_overlay(project.path(), "two")?;
+    compile_erlang_interop_overlay(&binary, rebar3, project.path())?;
+    run_erlang_interop_overlay(&binary, project.path(), "two")
 }
 
 fn cmd_check_native_extension() -> Result<(), String> {

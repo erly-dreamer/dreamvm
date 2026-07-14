@@ -45,9 +45,11 @@ caches. Cargo build scripts can package a Rust-owned OTP application through
 tools use the repository pins and a digest-verified cache. DREAM imports a
 matching host executable or downloads a checked official release, then reuses
 the cached tool offline. A checked Mix development workflow replaces bundled
-source and `priv` content on successive invocations. Rust and BEAM toolchain
-acquisition, package-object caches, other language development loops, and
-measured minimal-build capability boundaries remain active assembly work.
+source and `priv` content on successive invocations. The checked rebar3
+workflow does the same while running the compiler through the assembled OTP
+runtime. Rust and BEAM toolchain acquisition, offline package-cache seeding,
+Phoenix and Gleam development loops, and measured minimal-build capability
+boundaries remain active assembly work.
 
 Embedded distribution can reuse `EpmdLease` and the scheduler-facing
 `DreamNode::drive_scheduler_once` cycle. `DistributionRuntime` owns the inbound

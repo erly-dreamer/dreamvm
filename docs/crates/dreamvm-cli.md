@@ -340,7 +340,11 @@ enumeration, and stat queries through the ordinary `file` and `prim_file`
 interfaces. Stat results carry exact archive size, type, and mode without
 inventing host timestamps or identity. Loose `ebin` paths remain ahead of
 bundle paths for development and release layouts where filesystem-based code
-loading and reload workflows are preferable.
+loading and reload workflows are preferable. A checked rebar3 workflow invokes
+the external rebar3 archive through the assembled executable's `escript`, then
+places the resulting loose `ebin` ahead of the bundle. Its compiler and runtime
+proof runs with an empty host `PATH`; plugins and hooks that call unrelated
+programs remain host-tool requirements.
 
 Each producer command has a 30-minute default deadline. A `beam_projects`
 entry can set `timeout_seconds` for slower or deliberately shorter builds.

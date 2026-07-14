@@ -1,6 +1,6 @@
 -module(erlang_interop).
 
--export([run/0]).
+-export([run/0, development_snapshot/0]).
 
 -spec run() -> {integer(), integer()}.
 run() ->
@@ -11,3 +11,9 @@ run() ->
     {count, First} = gen_server:call(Counter, {increment, 40}),
     {count, Second} = gen_server:call(Counter, {increment, 2}),
     {First, Second}.
+
+-spec development_snapshot() -> {atom(), binary()}.
+development_snapshot() ->
+    Priv = code:priv_dir(erlang_interop),
+    {ok, Resource} = file:read_file(filename:join(Priv, "overlay-marker.txt")),
+    {source_baseline, Resource}.

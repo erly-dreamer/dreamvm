@@ -118,7 +118,7 @@ rebar3, and Gleam producer acceptance tests cover self-contained mixed-language
 executables from clean directories. The supervised-counter check also compiles
 changed Elixir source and `priv` content over its bundled baseline through the
 assembled executable. Phoenix-specific watch and reload behavior, plus
-equivalent rebar3 and Gleam development loops, remain tracked in the
+an equivalent Gleam development loop, remain tracked in the
 [interop issue register](known-issues.md) and
 [backlog](../process/backlog.md#1-the-interop-buildout).
 

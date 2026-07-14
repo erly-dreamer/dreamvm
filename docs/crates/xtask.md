@@ -67,7 +67,9 @@ External example gates (wired into preflight and exposed as `just` recipes):
   mixed-language examples with the pinned producer tools. The Erlang, native
   extension, and Gleam checks copy only the resulting executable to a clean
   directory and exercise the BEAM-to-Rust boundary with no language tool or
-  source tree available.
+  source tree available. The Erlang check also runs its pinned rebar3 archive
+  through the assembled executable twice, changing source and `priv` data
+  between runs while the host `PATH` is empty.
 
 Oracle generation + verification (ADR 0008):
 

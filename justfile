@@ -107,7 +107,8 @@ check-sdk-consumer: _guard-cargo-target
 supervised-counter: _guard-cargo-target
     cargo xtask check-supervised-counter
 
-# Assemble and test the source-free Erlang and Rust example (slow; preflight only).
+# Assemble the Erlang and Rust example, then check source-free execution and
+# two development recompiles through the assembled runtime (slow; preflight only).
 erlang-interop: _guard-cargo-target
     cargo xtask check-erlang-interop
 

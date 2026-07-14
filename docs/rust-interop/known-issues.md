@@ -10,11 +10,12 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
-### Assembly is not hermetic or development-aware
+### Assembly is not hermetic; development coverage is incomplete
 
 Runtime inspection is self-contained: `dreamvm doctor` validates the selected
 embedded profile and assembled provenance without requiring the build checkout
-or external BEAM tools. The remaining issue is on the production side:
+or external BEAM tools. Build inputs are not yet fully hermetic, and the
+development workflows do not cover every supported BEAM language and framework.
 
 `dreamvm build` drives host-installed Cargo and any explicit producer-tool
 override. Its default Mix producer uses the current DREAM executable. Omitted
@@ -40,9 +41,12 @@ fine-grained content manifest remain open.
 The application bundle is an immutable production baseline. Loose `-pa`,
 `-pz`, `ERL_LIBS`, configured code paths, and Mix `_build` output take
 precedence over it. The checked supervised-counter workflow recompiles changed
-Elixir source and `priv` resources through the assembled executable. DREAM does
-not provide its own watcher; Phoenix-specific reload acceptance and equivalent
-checked rebar3 and Gleam development loops remain open.
+Elixir source and `priv` resources through the assembled executable. The
+checked Erlang workflow likewise runs an external rebar3 archive through the
+assembled OTP runtime and loads two changed source and `priv` revisions ahead
+of the bundle without host `erl` or `erlc`. DREAM does not provide its own
+watcher; Phoenix-specific reload acceptance and an equivalent checked Gleam
+development loop remain open.
 
 Owner: mixed-language assembly and code loading in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).

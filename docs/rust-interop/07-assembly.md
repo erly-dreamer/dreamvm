@@ -300,7 +300,9 @@ cache. A project may begin without `rebar.lock`, but the build fails if rebar3
 creates or changes that file; review the new lock and run assembly again. The
 checked
 [Erlang interop example](../../examples/erlang-interop/) uses this producer to
-bundle an Erlang caller and typed Rust `gen_server` in one executable.
+bundle an Erlang caller and typed Rust `gen_server` in one executable. Its
+development workflow also runs rebar3 through that assembled executable and
+loads changed source and `priv` content ahead of the bundle.
 
 For Gleam:
 
@@ -483,6 +485,24 @@ watcher or replace the framework's reload policy. The supervised-counter
 preflight check exercises this overlay twice, including a changed resource,
 with no host Erlang, Elixir, or Mix executable available.
 
+An Erlang project can run an external rebar3 archive through the assembled
+runtime, then add rebar3's loose `ebin` directory ahead of the bundle:
+
+```console
+./build/bin/my_app escript /path/to/rebar3 compile
+./build/bin/my_app erl \
+  -pa "$PWD/_build/default/lib/my_app/ebin" \
+  -noshell -eval 'my_app:run(), halt(0).'
+```
+
+The rebar3 archive remains a development input; it is not embedded in the
+application merely because the rebar3 producer built it. Its BEAM and standard
+compiler subprocesses use the assembled executable's OTP runtime. Project
+plugins, hooks, ports, Git dependencies, and native compilation may still need
+their own host tools. The Erlang interop preflight check compiles and runs two
+source and `priv` revisions with an empty host `PATH`, proving the ordinary
+compiler path does not borrow host `erl` or `erlc`.
+
 ## Inspect or keep the generated Cargo project
 
 Pass `--eject` to retain the generated crate:
@@ -533,12 +553,14 @@ instead.
 - Pinned rebar3 and Gleam releases have checked acquisition and offline cache
   reuse. Rust, OTP, Elixir, Cargo packages, Mix/Hex packages, explicit tool
   overrides, other external tools, and network policy still come from the
-  build host. There is no isolated package-object cache or complete offline
-  mode for the whole build.
+  build host. The explicit package-object cache does not seed itself or make
+  arbitrary producer work offline, and there is no complete offline mode for
+  the whole build.
 - Loose Mix build output takes precedence over the bundled application and is
-  checked across source and `priv` changes. The build manifest does not yet
-  describe named overlays, and Phoenix-specific reload plus equivalent rebar3
-  and Gleam development loops do not have acceptance coverage.
+  checked across source and `priv` changes. The checked rebar3 loop does the
+  same through the assembled OTP runtime. The build manifest does not yet
+  describe named overlays, and Phoenix-specific reload plus an equivalent
+  Gleam development loop do not have acceptance coverage.
 - Native libraries and executable ports inside BEAM application payloads are
   rejected rather than copied into an archive where the operating system could
   not execute them.
