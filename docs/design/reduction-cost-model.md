@@ -149,18 +149,14 @@ wired, not the wiring mechanism.
   family (`dreamvm-interp/src/lib.rs:10938-10963`). This is the
   *precedent*: DREAM already does charge-proportional-to-work for one
   BIF family. (Note: it charges after the fact, no trap -- see 2.4.)
-- **HO-BIF user-fun calls** -- the just-landed trap+resume work
-  (`docs/design/ho-bif-yieldable.md`,
-  `feat(bif): yieldable native HO lists/maps BIFs`) makes each
+- **Higher-order BIF user-fun calls** -- the trap-and-resume path makes each
   user-fun call in `lists:sort/2`, `maps:merge_with/3`, etc. a normal
   reduction-counted dispatch step. Each `setup_closure_entry` charges 1
   (`dreamvm-ets/src/registry.rs:2072` for the EtsFold template) *and*
   the fun body dispatches under the normal per-instruction charge. This
-  is strictly *more* OTP-faithful than the old synchronous loop and is
-  the correct model -- the recursion is the yield point, exactly as OTP
-  (the ho-bif doc section "Reduction accounting parity", 6.7). **No gap
-  here; flagged so a perf comparison does not misread the higher counts
-  as a regression.**
+  follows OTP's recursive yield behavior. The real-BEAM preemption and
+  callback-park coverage lives in `crates/dreamvm/tests/ho_bif_preempt.rs`;
+  the differential corpus lives in `ho_bif_oracle.rs`.
 
 ### 2.2 Gap A (RESOLVED -- Chunk 1 below): GC charges zero reductions
 

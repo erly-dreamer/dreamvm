@@ -29,10 +29,9 @@ this ADR:
   X-register file is `1024 * 56 = 57,344` bytes, the 233-slot young heap
   floor is `233 * 56 = 13,048` bytes, plus mailbox, pdict, literals.
 
-`docs/design/substrate-optimization-roadmap.md` synthesises all three
-and names this change **C1** -- the deepest TIER-C item, the one that
-"compounds across dispatch + GC + memory at once," requiring "its own
-ADR plus a full ADR-0008 differential pass." This is that ADR.
+Together, the three measurements made the representation change a foundation
+decision rather than a local optimization. This ADR owns that decision and its
+required ADR-0008 differential validation.
 
 ### The single convergent fact
 

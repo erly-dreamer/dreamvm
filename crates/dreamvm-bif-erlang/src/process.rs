@@ -97,13 +97,12 @@
 //!   the four-level priority run queue (`dreamvm-sched::queue::PriorityQueue`)
 //!   via `Task.priority`, synced from `flags.priority` at each re-enqueue, so a
 //!   `high` process is picked before a `normal` one under contention.
-//!   `message_queue_data => off_heap` is honored for its two OTP-observable
-//!   effects (`process_info(message_queue_data)` reports the mode; an off_heap
-//!   mailbox is uncounted by `max_heap_size`); the remaining fragment-storage
-//!   leg (skip GC scan of a big mailbox) is coded behind the `unsafe-arena` C4
-//!   flip and rides the copying-collector live-wiring (v0.7 perf). See
-//!   `docs/design/process-flag-priority-and-offheap.md`. `sensitive` /
-//!   `async_dist` are stored for honest read-back with no functional effect yet.
+//!   `message_queue_data => off_heap` is also honored: read-back reports the
+//!   mode, off-heap mailbox storage is excluded from `max_heap_size`, and the
+//!   moving collector does not scan entries marked as detached fragments.
+//!   The residency marker belongs to each message, so changing the process
+//!   flag cannot reclassify messages that are already queued. `sensitive` and
+//!   `async_dist` are stored for read-back but have no functional effect yet.
 
 #![allow(clippy::too_many_arguments)]
 
