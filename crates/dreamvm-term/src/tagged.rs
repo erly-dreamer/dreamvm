@@ -1089,23 +1089,13 @@ fn deep_copy_boxed(b: &Boxed) -> Boxed {
             }
             Boxed::NativeRecord(r2)
         }
-        // HAMT nodes are structurally shared, so rebuild every entry in the
-        // heap-independent form rather than trusting the source's provenance.
-        // This keeps detachment sound even when an unsafe fast-path constructor
-        // received a bad map. The nested off-heap scopes also preserve the
-        // invariant when this outer copy targets a process Region.
-        Boxed::HamtMap(hamt) => {
-            let copied = hamt
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.copy_into(&mut crate::Arena::off_heap()),
-                        v.copy_into(&mut crate::Arena::off_heap()),
-                    )
-                })
-                .collect();
-            Boxed::HamtMap(copied)
-        }
+        // Every HAMT construction path detaches its entries before they enter
+        // the structurally shared representation, and the public mutable view
+        // deliberately keeps HAMTs read-only. Cloning the root is therefore the
+        // ownership-preserving copy: the destination gets a fresh outer box,
+        // while immutable, heap-independent nodes remain shared. Rebuilding all
+        // entries here would turn every message copy into O(map size) work.
+        Boxed::HamtMap(hamt) => Boxed::HamtMap(hamt.clone()),
         // No interior `Term`: an ordinary clone (Arc bump / value copy).
         _ => clone_boxed(b),
     }
@@ -1724,6 +1714,69 @@ mod tests {
                 "shared inner bytes survive the source's drop (len={len})"
             );
         }
+    }
+
+    /// Large-map entries are detached when the HAMT is constructed, so a
+    /// cross-boundary copy can retain the immutable HAMT nodes while giving the
+    /// destination its own outer term box.
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn deep_copy_hamt_shares_detached_nodes_in_a_fresh_outer_box() {
+        use crate::arena_kernel::Region;
+
+        // Build one value in a process arena. Promotion to a HAMT must detach it
+        // before the source region can be reclaimed.
+        let mut source_region = Box::new(Region::new());
+        crate::arena::set_current_arena((&raw mut *source_region) as *mut ());
+        let resident = Term::cons(Term::int(17), Term::nil());
+        assert!(resident.first_arena_resident().is_some());
+        let source = Term::map_from_pairs(
+            (0..64)
+                .map(|i| {
+                    let value = if i == 17 {
+                        resident.clone()
+                    } else {
+                        Term::int(i * 10)
+                    };
+                    (Term::int(i), value)
+                })
+                .collect(),
+        );
+        crate::arena::clear_current_arena();
+        std::mem::forget(resident);
+        source_region.bulk_reclaim();
+        source.debug_assert_off_heap("promoted HAMT source");
+
+        let source_word = source.raw_word();
+        let copy = source.copy_into(&mut crate::Arena::off_heap());
+        assert_eq!(copy, source);
+        assert_ne!(
+            copy.raw_word(),
+            source_word,
+            "the destination must own a fresh outer map box"
+        );
+        let (ReprView::HamtMap(source_hamt), ReprView::HamtMap(copy_hamt)) =
+            (source.view(), copy.view())
+        else {
+            panic!("64 entries must use the HAMT representation")
+        };
+        assert!(
+            source_hamt.ptr_eq(copy_hamt),
+            "copy_into should structurally share detached HAMT nodes"
+        );
+
+        // Releasing the source outer box and its HAMT handle must leave the
+        // shared destination graph live and independent.
+        drop(source);
+        copy.debug_assert_off_heap("copied HAMT");
+        let ReprView::HamtMap(copy_hamt) = copy.view() else {
+            panic!("copy changed representation")
+        };
+        let value = copy_hamt.get(&Term::int(17)).expect("copied key 17");
+        let (head, tail) = value.as_cons().expect("copied list value");
+        assert_eq!(head.as_int(), Some(17));
+        assert!(tail.is_nil());
     }
 
     /// GAP-9 regression: the boxed-`Arc` over-release in the spawn-arg copy path.

@@ -25,7 +25,8 @@
 //                     OTP refc-shares these on send, never byte-copies.
 //   flatmap_N      -- a small (sorted-Vec) map of N pairs (gen_server state,
 //                     LiveView assigns, Phoenix socket structs).
-//   hamtmap_N      -- a large (HAMT) map of N pairs (> 32 entries).
+//   hamtmap_N      -- large maps from the 33-entry promotion edge through 1024
+//                     entries; copies retain their detached persistent nodes.
 //   nested_map     -- a map whose values are maps (nested assigns).
 
 #![allow(missing_docs)]
@@ -104,7 +105,6 @@ fn bench_copy(c: &mut Criterion) {
         // Map shapes: small flatmap, large HAMT, nested.
         ("flatmap8", flatmap(8)),
         ("flatmap32", flatmap(32)),
-        ("hamtmap64", hamtmap(64)),
         ("nested_map", nested_map()),
     ];
 
@@ -123,6 +123,16 @@ fn bench_copy(c: &mut Criterion) {
             b.iter(|| {
                 let mut dest = Arena::current();
                 black_box(black_box(list).copy_into(&mut dest))
+            });
+        });
+    }
+
+    for &n in &[33usize, 64, 256, 1024] {
+        let map = hamtmap(n);
+        group.bench_with_input(BenchmarkId::new("hamtmap", n), &map, |b, map| {
+            b.iter(|| {
+                let mut dest = Arena::current();
+                black_box(black_box(map).copy_into(&mut dest))
             });
         });
     }

@@ -54,28 +54,23 @@ frameworks and applications retain their normal reload policy.
 Owner: mixed-language assembly and code loading in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
 
-### Interrupted producers can outlive `dreamvm build`
+### Self-hosted Elixir compilation is too slow for a large Phoenix build
 
-Producer deadlines terminate the command's Unix process group, but interrupting
-the parent build does not run that cleanup. For example, start a clean Phoenix
-assembly with:
+The default self-hosted Mix path has no practical large-Phoenix acceptance
+proof yet. The producer is making progress rather than waiting on child-command
+or Mix orchestration: an isolated `Plug.Debugger` compile completes on DREAM,
+but takes about 25 seconds where the pinned host Elixir completes in about one
+second. A synthetic EEx-backed module also remains superlinear: 25, 50, 100,
+and 200 expressions take roughly 0.4, 1.0, 2.8, and 11.3 seconds.
 
-```console
-dreamvm build --manifest acceptance/tokenboard.dream.build.toml --locked
-```
-
-Press Ctrl-C while `mix compile` is running, then inspect `ps`: the producer VM
-continues after `dreamvm build` exits. The build command must own its producer
-process group on cancellation and termination as well as on its configured
-deadline. A regression should interrupt the parent, prove that the compiler and
-any descendants exit, and verify that build scratch can be removed.
-
-The default self-hosted Mix path also has no practical large-Phoenix acceptance
-proof yet. In the first Tokenboard clean build it stopped producing application
-output after the first four dependencies while the VM remained alive. The
-Tokenboard release fixture uses an explicit pinned host-Mix wrapper so artifact
-assembly and runtime acceptance remain separate from that compiler workload.
-Do not treat the wrapper as proof that the default producer handles this graph;
-add a bounded self-hosted regression before making that claim.
+Large-map message copies no longer rebuild every detached HAMT entry; that
+removed one major cost and more than halved the 100-expression result. It did
+not remove the compiler-form throughput cliff. The Tokenboard release fixture
+therefore continues to use an explicit pinned host-Mix wrapper so artifact
+assembly and runtime acceptance remain separate from this workload. Do not
+treat that wrapper as proof that the default producer handles the graph. Keep a
+bounded `Plug.Debugger` compile and synthetic EEx curve while investigating the
+remaining compiler-form copying, hashing, and allocation costs, then add a
+bounded clean self-hosted Tokenboard build before closing this issue.
 
 Owner: `dreamvm-cli` producer execution and mixed-language assembly.
