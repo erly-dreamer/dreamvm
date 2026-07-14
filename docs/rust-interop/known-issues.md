@@ -44,19 +44,3 @@ checked rebar3 and Gleam development loops remain open.
 
 Owner: mixed-language assembly and code loading in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).
-
-### Fibers cannot evaluate arbitrary BEAM functions yet
-
-All three process homes provide typed sends, pid `link`, `unlink`, `monitor`,
-`demonitor`, and one-shot timer effects. Remote pid lifecycle operations use
-Erlang distribution when the VM runs as a named node. A runtime without
-distribution returns `ProcessEffectError::RemoteUnsupported`. Each home can
-subscribe to typed node-up and node-down deliveries with a
-subscribe-then-snapshot `monitor_nodes` operation. Async and thread bodies can
-capture a `Node` for eval and calls, and their contexts can reply. Fibers also
-provide sleep, call, multi-call, PG monitoring, and BEAM-resolved `global` and
-`via` destinations, but do not yet expose eval.
-
-Evidence: `dreamvm-fiber::handle`, `AsyncCtx`, `ThreadCtx`, and `Node` enumerate
-the current effect surfaces. Owner: native process homes in the
-[interop backlog](../process/backlog.md#1-the-interop-buildout).

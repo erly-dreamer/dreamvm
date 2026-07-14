@@ -69,6 +69,7 @@ Fiber processes also use off-heap message queues for the same ownership reason.
   `{Name, Node}`, `global`, and `via` destinations;
 - typed local `multi_call`;
 - `monitor_nodes`, with typed node-up and node-down deliveries;
+- crash-isolated `eval` and `eval_terms` with a finite deadline;
 - `pg_monitor`, including typed membership updates through `Delivery`.
 
 `send` uses the process table's normal routing. Remote pids become distributed
@@ -87,6 +88,13 @@ continues the ordinary send or monitored gen_call path against the returned
 pid. A native-only runtime reports those destinations as unroutable because it
 has no BEAM engine.
 
+`eval` runs the MFA in a transient BEAM process and parks the fiber until it
+returns, raises, or reaches its deadline. Raised exceptions retain their class,
+reason, and stacktrace. Timeout or fiber exit kills the runner, so abandoned
+work does not survive its owner. `eval_terms` accepts heterogeneous
+`OwnedTerm` arguments and returns an owned term. A native-only runtime returns
+`FiberEvalError::Unavailable`.
+
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
 sender-side `erlang:trace/3` event before delivery.
 
@@ -98,9 +106,9 @@ use Erlang distribution on a named BEAM runtime, including `noconnection`
 delivery when the peer is unreachable. A native-only runtime returns
 `ProcessEffectError::RemoteUnsupported`. `demonitor` reports whether its
 monitor was still active. `monitor_nodes` arms typed topology deliveries and
-returns the connected-node snapshot taken after subscription. Eval remains
-missing. A fiber answers a received call with `Fiber::reply`, preserving the
-fiber pid as the sender for tracing and sequential-trace propagation.
+returns the connected-node snapshot taken after subscription. A fiber answers
+a received call with `Fiber::reply`, preserving the fiber pid as the sender for
+tracing and sequential-trace propagation.
 `ReplyTo::reply_via` remains available after a reply capability moves into
 detached work.
 

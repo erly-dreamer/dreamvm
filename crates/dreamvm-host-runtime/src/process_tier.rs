@@ -1083,9 +1083,10 @@ impl ProcessSpec<crate::home::Fiber> {
     /// [`link_to_parent`](Self::link_to_parent), [`trap_exit`](Self::trap_exit),
     /// [`init_timeout`](Self::init_timeout).
     ///
-    /// The [`Fiber`] handle also provides pid, send, call, link, unlink,
-    /// monitor, demonitor, reply, and one-shot timer operations. Eval and node
-    /// monitoring are not available from a fiber.
+    /// The [`Fiber`] handle also provides pid, send, call, eval, link, unlink,
+    /// monitor, demonitor, node monitoring, reply, and one-shot timer
+    /// operations. Eval returns `dreamvm_fiber::EvalError::Unavailable` when
+    /// the runtime was built without a BEAM engine.
     pub fn fiber<F>(name: Atom, body: F) -> Self
     where
         F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send + 'static,

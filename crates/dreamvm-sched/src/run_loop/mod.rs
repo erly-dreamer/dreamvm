@@ -812,6 +812,12 @@ impl Scheduler {
             };
 
             if !continuation_slot {
+                // A fiber may exit while a transient resolver or eval runner is
+                // still active. ProcessTable records that ownership before it
+                // drops the fiber; reclaim the runner and its result route at
+                // the next slot boundary.
+                self.drain_fiber_apply_cancels();
+
                 // R5: poll the VM-global halt cell. If a sibling scheduler (at N>1)
                 // published a halt and this scheduler has no local halt activity of its
                 // own yet, arm a drain from the shared code so this scheduler also winds

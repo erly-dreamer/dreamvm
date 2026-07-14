@@ -818,6 +818,11 @@ impl ProcessKernel {
                             fiber.resume = Resume::NodeSnapshot(Vec::new());
                             NativeFiberPark::Ready
                         }
+                        Desire::Eval { .. } => {
+                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
+                            fiber.resume = Resume::EvalUnavailable;
+                            NativeFiberPark::Ready
+                        }
                         Desire::Send { dest, msg } => {
                             let _ = self.table.deliver_send(&pid, &dest, &msg, true);
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");

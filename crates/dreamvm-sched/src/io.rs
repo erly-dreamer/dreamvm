@@ -410,6 +410,11 @@ pub enum ApplyResultRoute {
     /// runs the registry's `whereis_name/1`; this payload retains the original
     /// operation until its pid result is available.
     FiberResolver(Box<FiberResolverPayload>),
+    /// Crash-isolated MFA evaluation requested by a scheduler fiber.
+    FiberEval {
+        /// The fiber whose parked coroutine receives the outcome.
+        fiber: ErlPid,
+    },
     /// Custom `erl_tracer` module `enabled/3` stage: this route is the outcome
     /// of a `Module:enabled(Tag, State, Tracee)` transient applier. When it
     /// returns the atom `trace`, the scheduler spawns the follow-on

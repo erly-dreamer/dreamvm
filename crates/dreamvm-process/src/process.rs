@@ -254,7 +254,17 @@ pub enum FiberPark {
     /// A transient BEAM process is running `whereis_name/1` for this fiber.
     /// The apply-result route owns the pending send or call continuation and
     /// publishes the fiber trap when the callback exits.
-    ResolverPending,
+    ResolverPending {
+        /// The transient runner, once the target has been resolved and spawned.
+        runner: Option<ErlPid>,
+    },
+    /// A transient BEAM process is evaluating an MFA for this fiber.
+    EvalPending {
+        /// The transient runner, once the target has been resolved and spawned.
+        runner: Option<ErlPid>,
+        /// Absolute monotonic-ms deadline.
+        deadline_ms: u64,
+    },
     /// An effect that resolved scheduler-side while the fiber parked one slot:
     /// resume on the next poll with the carried outcome (`self_pid`, a
     /// completed `send`, or a `call` that could not even monitor its server).
@@ -301,6 +311,19 @@ pub enum FiberDeliver {
     TimerAccess(Option<u64>),
     /// Node monitoring was armed, with the subscribe-then-snapshot view.
     NodeSnapshot(Vec<erly_symbols::NodeName>),
+    /// A crash-isolated eval returned normally.
+    EvalReturn(dreamvm_term::OffHeapTerm),
+    /// A crash-isolated eval raised with its exception parts preserved.
+    EvalRaised {
+        /// Whether the runner raised an `error`, `exit`, or `throw`.
+        class: dreamvm_error::Class,
+        /// The detached exception reason.
+        reason: dreamvm_term::OffHeapTerm,
+        /// The detached captured stacktrace.
+        stacktrace: dreamvm_term::OffHeapTerm,
+    },
+    /// The eval deadline elapsed and its runner was cancelled.
+    EvalTimedOut,
     /// A `self_pid` query resolved to this pid (`Resume::SelfPid`).
     SelfPid(ErlPid),
     /// A `call`'s server was not a monitorable local process

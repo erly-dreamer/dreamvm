@@ -19,9 +19,8 @@
 //! [`start_timer`](Fiber::start_timer), [`send_after`](Fiber::send_after),
 //! [`read_timer`](Fiber::read_timer), [`cancel_timer`](Fiber::cancel_timer),
 //! [`call`](Fiber::call), [`multi_call`](Fiber::multi_call),
-//! [`monitor_nodes`](Fiber::monitor_nodes), and [`pg_monitor`](Fiber::pg_monitor).
-//! Eval is not implemented yet; `docs/rust-interop/known-issues.md` tracks that
-//! gap.
+//! [`monitor_nodes`](Fiber::monitor_nodes), [`eval`](Fiber::eval), and
+//! [`pg_monitor`](Fiber::pg_monitor).
 //!
 //! Receive methods classify with this fiber's kernel-event mask. Once
 //! [`pg_monitor`](Fiber::pg_monitor) arms
@@ -40,7 +39,9 @@ use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
     classify_with_kernel,
 };
-use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term};
+use dreamvm_nif::{
+    BeamException, Decode, Encode, OwnedTerm, TermRef, encode_owned_to_term, encode_to_term,
+};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{NodeName, Pid, Ref};
 use std::time::Duration;
@@ -143,6 +144,41 @@ impl std::error::Error for CallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Unroutable(error) => Some(error),
+            Self::Decode(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Why a crash-isolated [`Fiber::eval`] did not produce a decoded value.
+#[derive(Debug)]
+pub enum EvalError {
+    /// This runtime was built without a BEAM engine.
+    Unavailable,
+    /// The caller-supplied deadline elapsed and the runner was cancelled.
+    Timeout,
+    /// The MFA raised. Class, reason, and stacktrace are preserved as detached
+    /// BEAM values.
+    Raised(BeamException),
+    /// The return value did not decode into the requested Rust type.
+    Decode(dreamvm_nif::ConvError),
+}
+
+impl std::fmt::Display for EvalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("eval requires a BEAM-enabled runtime"),
+            Self::Timeout => f.write_str("eval timed out (runner cancelled)"),
+            Self::Raised(exception) => write!(f, "eval raised {exception}"),
+            Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for EvalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Raised(exception) => Some(exception),
             Self::Decode(error) => Some(error),
             _ => None,
         }
@@ -688,6 +724,85 @@ impl<'y> Fiber<'y> {
                 nodes
             }
             other => unreachable!("monitor_nodes resumed with {other:?}"),
+        }
+    }
+
+    /// Run `module:function(args)` in a fresh crash-isolated BEAM process and
+    /// decode its return value as `T`.
+    ///
+    /// The fiber parks while the scheduler owns the transient runner. One
+    /// deadline covers execution and reply delivery. A timeout cancels the
+    /// runner; a raised BEAM exception is returned without taking down the
+    /// calling fiber. Native-only runtimes return [`EvalError::Unavailable`].
+    pub fn eval<T: Decode, A: Encode>(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<T, EvalError> {
+        let outcome = self.eval_raw(
+            module,
+            function,
+            args.iter()
+                .map(|arg| OffHeapTerm::detach(&encode_to_term(arg)))
+                .collect(),
+            timeout,
+        )?;
+        TermRef::new(&outcome)
+            .decode::<T>()
+            .map_err(EvalError::Decode)
+    }
+
+    /// Evaluate an MFA with heterogeneous owned term arguments.
+    ///
+    /// This is the open-term twin of [`Self::eval`]. It consumes the detached
+    /// arguments and returns a detached result with the same timeout,
+    /// exception, and cancellation behavior.
+    pub fn eval_terms(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        let args = args
+            .into_iter()
+            .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
+            .collect();
+        self.eval_raw(module, function, args, timeout)
+            .map(|term| OwnedTerm::from_raw(&term))
+    }
+
+    fn eval_raw(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: Vec<OffHeapTerm>,
+        timeout: Duration,
+    ) -> Result<Term, EvalError> {
+        let deadline_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+        channel::record_desire(Desire::Eval {
+            module: module.parse().expect("valid MFA module atom"),
+            function: function.parse().expect("valid MFA function atom"),
+            args,
+            deadline_ms,
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EvalReturn(term) => Ok(term),
+            Resume::EvalRaised {
+                class,
+                reason,
+                stacktrace,
+            } => Err(EvalError::Raised(BeamException {
+                class,
+                reason: OwnedTerm::from_raw(&reason),
+                stacktrace: OwnedTerm::from_raw(&stacktrace),
+            })),
+            Resume::EvalTimedOut => Err(EvalError::Timeout),
+            Resume::EvalUnavailable => Err(EvalError::Unavailable),
+            other => unreachable!("eval resumed with {other:?}"),
         }
     }
 

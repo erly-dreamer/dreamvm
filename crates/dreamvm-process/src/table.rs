@@ -1345,6 +1345,13 @@ pub struct ProcessTable {
     /// the scheduler can call `pool.wake(pid)` at the end of the time-slot.
     pub pending_wakeups: Vec<ErlPid>,
 
+    /// Transient BEAM runners abandoned when their owning fiber exits.
+    ///
+    /// The process table discovers ownership while it still has the fiber's
+    /// park state, but only the scheduler owns apply-result routes and can kill
+    /// the runner. The scheduler drains this queue at the next slot boundary.
+    pending_fiber_apply_cancels: Vec<ErlPid>,
+
     /// VM-owned OS-signal subscriptions and queue. Every scheduler shard in one
     /// VM shares this handle; independent VMs receive distinct handles.
     os_signal_inbox: Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox>,
@@ -1788,6 +1795,7 @@ impl ProcessTable {
             atom_table,
             spawn_defaults,
             pending_wakeups: Vec::new(),
+            pending_fiber_apply_cancels: Vec::new(),
             os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
             pending_work: PendingWorkIndex::default(),
             dist_port_suspends: HashMap::new(),
@@ -1874,6 +1882,7 @@ impl ProcessTable {
             atom_table,
             spawn_defaults,
             pending_wakeups: Vec::new(),
+            pending_fiber_apply_cancels: Vec::new(),
             os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
             pending_work: PendingWorkIndex::default(),
             dist_port_suspends: HashMap::new(),
@@ -1956,6 +1965,11 @@ impl ProcessTable {
     /// shim-produced wakeups into `ProcessBifCtx::signal_wakeups`.
     pub fn take_pending_wakeups(&mut self) -> Vec<ErlPid> {
         std::mem::take(&mut self.pending_wakeups)
+    }
+
+    /// Drain transient apply runners abandoned by fibers that exited.
+    pub fn take_pending_fiber_apply_cancels(&mut self) -> Vec<ErlPid> {
+        std::mem::take(&mut self.pending_fiber_apply_cancels)
     }
 
     /// Install the VM-owned OS-signal state used by this table shard.
@@ -5723,6 +5737,7 @@ impl ProcessTable {
     /// OTP citation: `erl_process.c::erts_continue_exit_process` -- the exit
     /// sequence walks the link set and monitor table in order.
     pub fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
+        self.queue_fiber_apply_cancel(pid);
         // A fiber can be dropped while its remote gen_call is parked but before
         // the daemon drains the monitor/request queues. Cancel those unsent
         // halves together. Once the queues have drained, DreamNode's ordinary
@@ -6380,6 +6395,7 @@ impl ProcessTable {
     /// Called by the scheduler's `HaltCalled` arm (the halt-path equivalent of
     /// the `Ok(return_value)` arm that calls `exit_process` for normal exits).
     pub fn remove_process_halted(&mut self, pid: &ErlPid) {
+        self.queue_fiber_apply_cancel(pid);
         let (monitors_out, monitors_in, suspended_by) = {
             let proc = match self.processes.get_mut(pid) {
                 Some(p) => p,
@@ -6471,6 +6487,20 @@ impl ProcessTable {
         // at +S 1, and for a never-published pid.
         if let Some(dir) = &self.inbox_directory {
             dir.remove(pid);
+        }
+    }
+
+    fn queue_fiber_apply_cancel(&mut self, pid: &ErlPid) {
+        let runner =
+            self.processes
+                .get(pid)
+                .and_then(|process| match process.fiber_park()? {
+                    FiberPark::ResolverPending { runner }
+                    | FiberPark::EvalPending { runner, .. } => runner.clone(),
+                    _ => None,
+                });
+        if let Some(runner) = runner {
+            self.pending_fiber_apply_cancels.push(runner);
         }
     }
 

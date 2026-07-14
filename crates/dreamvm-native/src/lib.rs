@@ -452,8 +452,8 @@ pub mod process {
     // context's channel-backed timeout also carries `Closed`, while a fiber
     // mailbox does not close.
     pub use dreamvm_fiber::{
-        CallError as FiberCallError, Deadline, Fiber, RecvTimeout as FiberRecvTimeout,
-        UnroutableDest as FiberUnroutableDest,
+        CallError as FiberCallError, Deadline, EvalError as FiberEvalError, Fiber,
+        RecvTimeout as FiberRecvTimeout, UnroutableDest as FiberUnroutableDest,
     };
     pub use erly_etf::Term as EtfTerm;
     pub use erly_genserver_core::{
@@ -610,9 +610,9 @@ pub mod prelude {
     pub use crate::process::{
         AsyncCtx, Atom, AutoShutdown, CallError, CallReply, CastReply, Child, ChildType,
         ContinueReply, Deadline, EtfTerm, EvalDispatchError, ExitReason, ExitReasonExt, Fiber,
-        FiberCallError, FiberRecvTimeout, FiberUnroutableDest, GenCallEnvelope, GenServer,
-        HandleCall, HibernateAfter, InfoReply, IntoNodeDest, Modules, NoMessage, Node, NodeDest,
-        NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
+        FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, GenCallEnvelope,
+        GenServer, HandleCall, HibernateAfter, InfoReply, IntoNodeDest, Modules, NoMessage, Node,
+        NodeDest, NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
         ResolveError, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError,
         SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
         SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStartError,

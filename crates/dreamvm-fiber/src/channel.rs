@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 
+use dreamvm_nif::ExceptionClass;
 use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
@@ -45,6 +46,21 @@ pub enum Resume {
     TimerAccess(Option<u64>),
     /// Node monitoring was armed, with the subscribe-then-snapshot view.
     NodeSnapshot(Vec<NodeName>),
+    /// A crash-isolated BEAM eval returned normally.
+    EvalReturn(Term),
+    /// A crash-isolated BEAM eval raised, preserving its exception parts.
+    EvalRaised {
+        /// Whether the runner raised an `error`, `exit`, or `throw`.
+        class: ExceptionClass,
+        /// The unmodified exception reason.
+        reason: Term,
+        /// The captured stacktrace, or `[]` when none was available.
+        stacktrace: Term,
+    },
+    /// The eval deadline elapsed and the transient runner was cancelled.
+    EvalTimedOut,
+    /// This runtime has no BEAM engine in which to run the requested MFA.
+    EvalUnavailable,
     /// A `self_pid` query resolved: the fiber's own pid, which the poller knows
     /// (it polls by pid). Cached on the `Fiber` after the first query.
     SelfPid(Pid),
@@ -116,6 +132,17 @@ pub enum Desire {
     /// Subscribe this process to node-up and node-down deliveries and return
     /// the connected-node snapshot observed after subscription.
     MonitorNodes,
+    /// Run an MFA in a crash-isolated transient BEAM process.
+    Eval {
+        /// Target module.
+        module: Atom,
+        /// Target function.
+        function: Atom,
+        /// Detached arguments retained across the suspension.
+        args: Vec<OffHeapTerm>,
+        /// Relative deadline in monotonic milliseconds.
+        deadline_ms: u64,
+    },
     /// `send`: hand a fire-and-forget message out. The poller routes `dest` (a
     /// pid, process alias, local registered-name atom, or `{Name, Node}` term) through the
     /// process table and delivers `msg` under its `&mut Scheduler`, then resumes

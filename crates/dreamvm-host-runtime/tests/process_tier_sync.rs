@@ -15,6 +15,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::Deadline;
+#[cfg(not(feature = "beam"))]
+use dreamvm_fiber::EvalError as FiberEvalError;
 use dreamvm_host_runtime::{
     ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnProcessError,
 };
@@ -99,6 +101,27 @@ struct RustPanic {
 // ===========================================================================
 // A fiber gen-loop serving Delivery::Call through its process context.
 // ===========================================================================
+#[cfg(not(feature = "beam"))]
+#[test]
+fn native_only_fiber_eval_reports_that_beam_is_unavailable() {
+    let vm = booted_vm();
+    let (tx, rx) = channel();
+    vm.node()
+        .spawn_process_blocking(ProcessSpec::fiber(atom("eval_unavailable"), move |fiber| {
+            let outcome: Result<i64, FiberEvalError> =
+                fiber.eval("erlang", "abs", &[-1_i64], Duration::from_secs(1));
+            tx.send(matches!(outcome, Err(FiberEvalError::Unavailable)))
+                .expect("test receiver remains alive");
+            Ok(())
+        }))
+        .expect("spawn native-only fiber");
+
+    assert!(
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("fiber reports eval outcome")
+    );
+}
+
 #[test]
 fn sync_tier_serves_a_call_through_its_context() {
     let vm = booted_vm();

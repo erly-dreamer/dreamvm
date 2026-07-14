@@ -199,11 +199,12 @@ Current quality-of-life candidates:
   surface unchanged while completing this behavior-neutral refactor. See
   `docs/design/native-process-capability-boundary.md`.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
-  `docs/rust-interop/known-issues.md`; this queue owns the implementation work:
-  complete the remaining process-home eval and lifecycle effects without
-  exposing scheduler-owned state to host tasks. The daemon now boots on the
-  scheduler's final thread, and internal `AwaitMailbox` specialists can resume
-  one short continuation before bytecode continues.
+  `docs/rust-interop/known-issues.md`. Process-home lifecycle, node monitoring,
+  timers, calls, replies, and fiber eval now stay behind scheduler-owned
+  effects. Continue auditing new surface area for scheduler state leaking into
+  host tasks. The daemon boots on the scheduler's final thread, and internal
+  `AwaitMailbox` specialists can resume one short continuation before bytecode
+  continues.
 - **Reusable distribution composition.** `dreamvm-node::EpmdLease` owns the
   embedded-or-external EPMD choice independently of the CLI, and a live test
   registers and connects two local nodes through one private lease.

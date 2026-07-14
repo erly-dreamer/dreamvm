@@ -246,6 +246,14 @@ impl Scheduler {
         self.table.restore_wakeups_buffer(pending);
     }
 
+    /// Reclaim transient BEAM apply runners whose owning fiber has exited.
+    pub(super) fn drain_fiber_apply_cancels(&mut self) {
+        for runner in self.table.take_pending_fiber_apply_cancels() {
+            self.io.apply_result_routes.remove(&runner);
+            self.table.exit_process(&runner, ExitReason::Kill);
+        }
+    }
+
     /// Un-park a just-parked process iff inbox work remains to be examined.
     ///
     /// Called from the `WaitingForMessage` / `WaitingForTimeout` arms right
@@ -3090,6 +3098,14 @@ impl Scheduler {
                 crate::io::ApplyResultRoute::EvalAlias { alias } => {
                     self.deliver_eval_raise(alias, ExceptionClass::Error, reason, stacktrace);
                 }
+                crate::io::ApplyResultRoute::FiberEval { fiber } => {
+                    self.deliver_fiber_eval_raise(
+                        fiber,
+                        ExceptionClass::Error,
+                        reason,
+                        stacktrace,
+                    );
+                }
                 route => {
                     let reason = Term::tuple(vec![reason, stacktrace]);
                     let caught = Term::tuple(vec![self.intern_atom("EXIT"), reason]);
@@ -3272,6 +3288,9 @@ impl Scheduler {
             crate::io::ApplyResultRoute::FiberResolver(payload) => {
                 self.continue_fiber_after_resolver(*payload, result);
             }
+            crate::io::ApplyResultRoute::FiberEval { fiber } => {
+                self.deliver_fiber_eval_return(fiber, result);
+            }
             crate::io::ApplyResultRoute::ModuleTraceEnabled(payload) => {
                 self.handle_module_trace_enabled(*payload, result);
             }
@@ -3293,7 +3312,7 @@ impl Scheduler {
         let crate::io::FiberResolverPayload { fiber, operation } = payload;
         if !matches!(
             self.table.get(&fiber).and_then(|process| process.fiber_park()),
-            Some(FiberPark::ResolverPending)
+            Some(FiberPark::ResolverPending { .. })
         ) {
             return;
         }
@@ -3356,10 +3375,64 @@ impl Scheduler {
             crate::io::ApplyResultRoute::EvalAlias { alias } => {
                 self.deliver_eval_raise(alias, class, reason, stacktrace);
             }
+            crate::io::ApplyResultRoute::FiberEval { fiber } => {
+                self.deliver_fiber_eval_raise(fiber, class, reason, stacktrace);
+            }
             route => {
                 let caught = Term::tuple(vec![self.intern_atom("EXIT"), caught_reason]);
                 self.deliver_apply_outcome(route, caught);
             }
+        }
+    }
+
+    fn deliver_fiber_eval_return(&mut self, fiber: ErlPid, result: Term) {
+        let Some(deadline_ms) = self.fiber_eval_deadline(&fiber) else {
+            return;
+        };
+        self.table.clear_fiber_wake(&fiber);
+        if let Some(process) = self.table.get_mut(&fiber) {
+            let outcome = if dreamvm_timer::now_ms() >= deadline_ms {
+                FiberPark::Deliver(FiberDeliver::EvalTimedOut)
+            } else {
+                FiberPark::Deliver(FiberDeliver::EvalReturn(
+                    dreamvm_term::OffHeapTerm::detach(&result),
+                ))
+            };
+            process.set_fiber_park(outcome);
+        }
+        self.table.publish_pending_trap(&fiber);
+    }
+
+    fn deliver_fiber_eval_raise(
+        &mut self,
+        fiber: ErlPid,
+        class: ExceptionClass,
+        reason: Term,
+        stacktrace: Term,
+    ) {
+        let Some(deadline_ms) = self.fiber_eval_deadline(&fiber) else {
+            return;
+        };
+        self.table.clear_fiber_wake(&fiber);
+        if let Some(process) = self.table.get_mut(&fiber) {
+            let outcome = if dreamvm_timer::now_ms() >= deadline_ms {
+                FiberPark::Deliver(FiberDeliver::EvalTimedOut)
+            } else {
+                FiberPark::Deliver(FiberDeliver::EvalRaised {
+                    class,
+                    reason: dreamvm_term::OffHeapTerm::detach(&reason),
+                    stacktrace: dreamvm_term::OffHeapTerm::detach(&stacktrace),
+                })
+            };
+            process.set_fiber_park(outcome);
+        }
+        self.table.publish_pending_trap(&fiber);
+    }
+
+    fn fiber_eval_deadline(&self, fiber: &ErlPid) -> Option<u64> {
+        match self.table.get(fiber)?.fiber_park()? {
+            FiberPark::EvalPending { deadline_ms, .. } => Some(*deadline_ms),
+            _ => None,
         }
     }
 
@@ -5197,10 +5270,31 @@ impl Scheduler {
                     }
                 }
             }
-            FiberPark::ResolverPending => {
+            FiberPark::ResolverPending { runner } => {
                 self.table
                     .get_mut(pid)?
-                    .set_fiber_park(FiberPark::ResolverPending);
+                    .set_fiber_park(FiberPark::ResolverPending { runner });
+                None
+            }
+            FiberPark::EvalPending {
+                runner,
+                deadline_ms,
+            } if now >= deadline_ms => {
+                self.table.clear_fiber_wake(pid);
+                if let Some(runner) = runner {
+                    self.io.apply_result_routes.remove(&runner);
+                    self.table.exit_process(&runner, ExitReason::Kill);
+                }
+                Some(Resume::EvalTimedOut)
+            }
+            FiberPark::EvalPending {
+                runner,
+                deadline_ms,
+            } => {
+                self.table.get_mut(pid)?.set_fiber_park(FiberPark::EvalPending {
+                    runner,
+                    deadline_ms,
+                });
                 None
             }
             FiberPark::Deliver(deliver) => Some(match deliver {
@@ -5213,6 +5307,17 @@ impl Scheduler {
                 FiberDeliver::Demonitored(active) => Resume::Demonitored(active),
                 FiberDeliver::TimerAccess(remaining) => Resume::TimerAccess(remaining),
                 FiberDeliver::NodeSnapshot(nodes) => Resume::NodeSnapshot(nodes),
+                FiberDeliver::EvalReturn(term) => Resume::EvalReturn(term.into_term()),
+                FiberDeliver::EvalRaised {
+                    class,
+                    reason,
+                    stacktrace,
+                } => Resume::EvalRaised {
+                    class,
+                    reason: reason.into_term(),
+                    stacktrace: stacktrace.into_term(),
+                },
+                FiberDeliver::EvalTimedOut => Resume::EvalTimedOut,
                 FiberDeliver::SelfPid(pid) => Resume::SelfPid(DreamPid::new(pid)),
                 FiberDeliver::CallNoProc => Resume::CallFailed(Term::atom(
                     erly_symbols::Atom::from_utf8(b"noproc").expect("static ascii atom"),
@@ -5384,6 +5489,38 @@ impl Scheduler {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::NodeSnapshot(nodes)));
                 }
             }
+            Desire::Eval {
+                module,
+                function,
+                args,
+                deadline_ms,
+            } => {
+                let deadline_ms = now.saturating_add(deadline_ms);
+                let _ = self.table.arm_fiber_wake(pid, deadline_ms);
+                if let Some(process) = self.table.get_mut(pid) {
+                    process.set_fiber_park(FiberPark::EvalPending {
+                        runner: None,
+                        deadline_ms,
+                    });
+                } else {
+                    return;
+                }
+                let runner = self.spawn_apply_trampoline(
+                    module,
+                    function,
+                    args.into_iter().map(|arg| arg.into_term()).collect(),
+                    crate::io::ApplyResultRoute::FiberEval { fiber: pid.clone() },
+                );
+                if let Some(runner) = runner
+                    && let Some(process) = self.table.get_mut(pid)
+                    && matches!(process.fiber_park(), Some(FiberPark::EvalPending { .. }))
+                {
+                    process.set_fiber_park(FiberPark::EvalPending {
+                        runner: Some(runner),
+                        deadline_ms,
+                    });
+                }
+            }
             Desire::Send { dest, msg } => {
                 // Use the ordinary process send primitive so local routing,
                 // remote distribution, wakeups, and seq-trace token handling
@@ -5502,12 +5639,12 @@ impl Scheduler {
         operation: crate::io::FiberResolvedOperation,
     ) {
         if let Some(process) = self.table.get_mut(fiber) {
-            process.set_fiber_park(FiberPark::ResolverPending);
+            process.set_fiber_park(FiberPark::ResolverPending { runner: None });
         } else {
             return;
         }
         let argument = name.as_term().clone();
-        self.spawn_apply_trampoline(
+        let runner = self.spawn_apply_trampoline(
             module,
             erly_symbols::Atom::known("whereis_name"),
             vec![argument],
@@ -5518,6 +5655,17 @@ impl Scheduler {
                 },
             )),
         );
+        if let Some(runner) = runner
+            && let Some(process) = self.table.get_mut(fiber)
+            && matches!(
+                process.fiber_park(),
+                Some(FiberPark::ResolverPending { .. })
+            )
+        {
+            process.set_fiber_park(FiberPark::ResolverPending {
+                runner: Some(runner),
+            });
+        }
     }
 
     /// Emit the ordinary sender-side `erlang:trace/3` event for a send that

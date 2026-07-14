@@ -139,8 +139,25 @@ let reply = node
 `eval`. Its blocking counterpart is `eval_blocking_terms`.
 
 An async process home can capture its `Node` and await `Node::eval`. A thread
-home can use `eval_blocking`. Fibers do not yet expose eval; see
-[Known issues](known-issues.md#fibers-cannot-evaluate-arbitrary-beam-functions-yet).
+home can use `eval_blocking`. A fiber calls the same kind of isolated MFA
+through its own handle:
+
+```rust
+fn absolute(fiber: &mut Fiber<'_>) -> Result<i64, FiberEvalError> {
+    fiber.eval(
+        "erlang",
+        "abs",
+        &[-42_i64],
+        std::time::Duration::from_secs(2),
+    )
+}
+```
+
+`Fiber::eval` parks the coroutine rather than blocking the scheduler. It uses
+the same finite-timeout, runner-cancellation, detached exception, and decoded
+return contract as `Node::eval`. `Fiber::eval_terms` is its heterogeneous
+owned-term form. A native-only runtime returns
+`FiberEvalError::Unavailable` because no BEAM engine is present.
 
 ### Await a typed import from async application code
 

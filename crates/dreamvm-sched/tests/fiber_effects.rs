@@ -10,12 +10,12 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::{
-    CallError, DEFAULT_STACK_BYTES, Deadline, Fiber, FiberBuild, FiberFuture, FiberOutcome,
-    normal_result_term,
+    CallError, DEFAULT_STACK_BYTES, Deadline, EvalError as FiberEvalError, Fiber, FiberBuild,
+    FiberFuture, FiberOutcome, normal_result_term,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::{Delivery, ProcessEffectError, Request, classify};
-use dreamvm_nif::{Decode, Encode};
+use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{DistSendTarget, ExitReason, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
@@ -61,8 +61,14 @@ fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, DreamModule) {
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let sibling: DreamModule =
         lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower fairness_balanced");
+    let eval_repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("node_eval_probe"))
+            .expect("parse node_eval_probe");
+    let eval_probe: DreamModule =
+        lower(&eval_repr, &TableLowerer(&atom_table), &bif_table).expect("lower node_eval_probe");
     let mut sched = Scheduler::with_node(atom_table, bif_table, node);
     sched.register_module(Arc::new(sibling.clone()));
+    sched.register_module(Arc::new(eval_probe));
     (sched, sibling)
 }
 
@@ -123,6 +129,157 @@ fn drive_until_exit(
 }
 
 // --- the proofs -------------------------------------------------------------
+
+#[test]
+fn fiber_eval_runs_a_real_mfa_and_decodes_its_return() {
+    let (mut sched, _sibling) = build_fiber_sched();
+    let body = |fiber: &mut Fiber| -> FiberOutcome {
+        let sum: i64 = fiber
+            .eval(
+                "node_eval_probe",
+                "add",
+                &[19_i64, 23],
+                Duration::from_secs(5),
+            )
+            .expect("fiber eval add/2");
+        assert_eq!(sum, 42);
+        let pair = fiber
+            .eval_terms(
+                "node_eval_probe",
+                "pair",
+                vec![
+                    OwnedTerm::encode(&42_i64),
+                    OwnedTerm::encode(&vec!["red".to_owned(), "dwarf".to_owned()]),
+                ],
+                Duration::from_secs(5),
+            )
+            .expect("fiber eval pair/2");
+        let pair: (i64, Vec<String>) = pair.decode().expect("decode owned eval return");
+        assert_eq!(pair, (42, vec!["red".to_owned(), "dwarf".to_owned()]));
+        Ok(normal_result_term())
+    };
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("eval-return"), body).expect("stack alloc"),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber completes");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_eval_preserves_a_raised_beam_exception() {
+    let (mut sched, _sibling) = build_fiber_sched();
+    let body = |fiber: &mut Fiber| -> FiberOutcome {
+        let outcome: Result<i64, FiberEvalError> = fiber.eval(
+            "node_eval_probe",
+            "boom",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        );
+        match outcome {
+            Err(FiberEvalError::Raised(exception)) => {
+                assert_eq!(exception.class, dreamvm_nif::ExceptionClass::Error);
+                let reason: erly_symbols::Atom = exception.reason.decode().expect("atom reason");
+                assert_eq!(reason.as_str(), "byebye");
+                assert!(matches!(
+                    exception.stacktrace.borrow().raw().view(),
+                    ReprView::Cons(..)
+                ));
+            }
+            other => panic!("expected raised eval, got {other:?}"),
+        }
+        Ok(normal_result_term())
+    };
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("eval-raise"), body).expect("stack alloc"),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber completes");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_eval_timeout_cancels_a_stuck_runner() {
+    let (mut sched, _sibling) = build_fiber_sched();
+    let body = |fiber: &mut Fiber| -> FiberOutcome {
+        let outcome: Result<i64, FiberEvalError> = fiber.eval(
+            "node_eval_probe",
+            "stuck",
+            &[] as &[i64],
+            Duration::from_millis(10),
+        );
+        assert!(matches!(outcome, Err(FiberEvalError::Timeout)));
+        Ok(normal_result_term())
+    };
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("eval-timeout"), body).expect("stack alloc"),
+    );
+
+    let runner = loop {
+        let _ = sched.run_one();
+        if let Some(dreamvm_process::FiberPark::EvalPending {
+            runner: Some(runner),
+            ..
+        }) = sched
+            .process_table()
+            .get(&fiber)
+            .and_then(|process| process.fiber_park())
+        {
+            break runner.clone();
+        }
+    };
+
+    let (reason, _) = drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber completes");
+    assert_eq!(reason, ExitReason::Normal);
+    assert!(
+        sched.process_table().get(&runner).is_none(),
+        "the timed-out eval runner must not remain alive"
+    );
+}
+
+#[test]
+fn exiting_a_fiber_cancels_its_in_flight_eval_runner() {
+    let (mut sched, _sibling) = build_fiber_sched();
+    let body = |fiber: &mut Fiber| -> FiberOutcome {
+        let _: Result<i64, FiberEvalError> = fiber.eval(
+            "node_eval_probe",
+            "stuck",
+            &[] as &[i64],
+            Duration::from_secs(30),
+        );
+        Ok(normal_result_term())
+    };
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("eval-owner-exit"), body).expect("stack alloc"),
+    );
+    let runner = loop {
+        let _ = sched.run_one();
+        if let Some(dreamvm_process::FiberPark::EvalPending {
+            runner: Some(runner),
+            ..
+        }) = sched
+            .process_table()
+            .get(&fiber)
+            .and_then(|process| process.fiber_park())
+        {
+            break runner.clone();
+        }
+    };
+
+    sched
+        .process_table_mut()
+        .exit_process(&fiber, ExitReason::Kill);
+    let _ = sched.run_one();
+
+    assert!(
+        sched.process_table().get(&runner).is_none(),
+        "a runner must not outlive the fiber that owns it"
+    );
+}
 
 #[test]
 fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
