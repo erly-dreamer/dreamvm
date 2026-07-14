@@ -16,7 +16,7 @@ pub struct NodeConfig {
     pub mode: NodeMode,
     /// Address to bind the dist TCP listener on. Port 0 = OS-assigned.
     pub bind: SocketAddr,
-    /// Node creation counter. Must not be zero (ADR 0012).
+    /// Node creation counter. Must not be zero.
     pub creation: u32,
     /// EPMD socket address for outbound connect EPMD lookups.
     ///
@@ -31,8 +31,8 @@ pub struct NodeConfig {
 
 impl NodeConfig {
     /// Validate the configuration. Returns `Err` if any field violates an
-    /// invariant. In particular, `creation == 0` is rejected (ADR 0012), and
-    /// the distribution cookie must be supplied explicitly.
+    /// invariant. In particular, `creation == 0` is rejected, and the
+    /// distribution cookie must be supplied explicitly.
     pub fn validate(&self) -> Result<(), NodeError> {
         if self.creation == 0 {
             return Err(NodeError::InvalidConfig {

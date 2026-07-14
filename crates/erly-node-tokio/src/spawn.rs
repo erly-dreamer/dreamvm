@@ -1,4 +1,4 @@
-//! Inbound spawn-request handling (ADR 0034/0035 event model).
+//! Inbound spawn-request handling.
 //!
 //! The value types (`SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse`)
 //! live in `erly-node-substrate` so the seam can model the inbound
@@ -8,13 +8,12 @@
 //! The node surfaces every inbound `SPAWN_REQUEST` as a
 //! [`NodeEvent::SpawnRequest`](crate::NodeEvent::SpawnRequest) (bridged to
 //! `SubstrateEvent::SpawnRequest`), stashing a [`SpawnRequestHandle`] keyed by
-//! the request ref. The consumer replies -- accept or refuse -- via
-//! [`crate::Node::reply_spawn_request`] (from the drive loop). The node owns
-//! the stashed reply context; there is no synchronous `SpawnHandler` callback
-//! and no `Send + Sync` reply handle (the ADR-0023 `NodeReplyHandle` mechanism
-//! was superseded by the event model -- a host has `&mut` via the substrate
-//! guard in its drive loop, and a worker thread that computes a reply hands it
-//! back to the owning thread rather than replying through a node handle).
+//! the request ref. The consumer replies (accept or refuse) via
+//! [`crate::Node::reply_spawn_request`] from the drive loop. The node owns the
+//! stashed reply context; there is no synchronous `SpawnHandler` callback and
+//! no `Send + Sync` reply handle. A host has `&mut` via the substrate guard in
+//! its drive loop, and a worker thread that computes a reply hands it back to
+//! the owning thread rather than replying through a node handle.
 
 use erly_symbols::{NodeName, Pid, Ref};
 

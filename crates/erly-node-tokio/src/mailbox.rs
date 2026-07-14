@@ -17,12 +17,10 @@ use erly_symbols::Pid;
 
 /// What to do when a mailbox fills up.
 ///
-/// Currently only `Unbounded` is wired. Bounded drop semantics require a
-/// different channel type (`mpsc::Receiver` instead of
-/// `mpsc::UnboundedReceiver`) throughout `AsyncMailbox` and `MailboxSlot`,
-/// plus a per-task flow-control signal back to the drive loop. The variant
-/// is deferred until a consumer with a real backpressure workload anchors
-/// the design. See the *Deferred* section of the scope doc.
+/// Only `Unbounded` is implemented. Bounded drop semantics require a different
+/// channel type (`mpsc::Receiver` instead of `mpsc::UnboundedReceiver`)
+/// throughout `AsyncMailbox` and `MailboxSlot`, plus a per-task flow-control
+/// signal back to the drive loop.
 #[derive(Clone, Default)]
 pub enum MailboxOverflowPolicy {
     /// Unbounded mailbox. Matches OTP semantics: no bounds check on enqueue.
@@ -71,8 +69,7 @@ pub enum MailboxEvent {
     /// A monitor fired: the monitored process or name went down.
     ///
     /// Delivered when a monitored local pid's mailbox subscription is removed
-    /// (via `Node::exit`) or when a remote monitor fires. At v0.1 (Mode A)
-    /// only local-pid monitors produce `MonitorDown` events.
+    /// (via `Node::exit`) or when a remote monitor fires.
     ///
     /// `target` is the monitored `Object` as it appears in the canonical OTP
     /// `{'DOWN', Ref, Type, Object, Reason}` message per
@@ -224,8 +221,8 @@ impl MailboxManager {
     ///
     /// Returns the `AsyncMailbox` consumer handle. The corresponding
     /// `MailboxSlot` sender is stored internally. The `options.policy` field
-    /// is accepted but currently only `Unbounded` is wired; bounded-drop
-    /// semantics are deferred (see the scope doc *Deferred* section).
+    /// is accepted but only `Unbounded` is implemented; bounded-drop
+    /// semantics are not wired.
     pub(crate) fn subscribe(&mut self, pid: Pid, options: MailboxOptions) -> AsyncMailbox {
         let (tx, rx) = mpsc::unbounded_channel();
         self.slots.insert(

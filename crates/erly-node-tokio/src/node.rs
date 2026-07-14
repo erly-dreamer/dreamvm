@@ -1,4 +1,4 @@
-//! [`Node`] -- the tokio async BEAM distribution node.
+//! The tokio async BEAM distribution node (`Node`).
 //!
 //! The node can run initiator-only (Mode A), accept inbound connections
 //! without EPMD (Mode B), or register with EPMD and accept inbound peers
@@ -45,8 +45,6 @@ use erly_node_substrate::{LinkTarget, SendTarget};
 /// Drive loop: each peer runs in its own tokio task (spawned by
 /// [`Node::connect_to`] or [`Node::connect_to_addr`]). The core mutex is held
 /// briefly for routing and registration; it is NOT held while awaiting I/O.
-///
-/// See `docs/crates/erly-node-tokio.md` for full scope and design notes.
 #[derive(Clone)]
 pub struct Node {
     /// Cached node name; authoritative copy lives in `NodeCore`.
@@ -145,9 +143,9 @@ impl Node {
 
     /// Allocate a fresh local pid.
     ///
-    /// The pid is **unsubscribed** -- no mailbox slot is created. Use
+    /// The pid is **unsubscribed**: no mailbox slot is created. Use
     /// [`subscribe`] to attach a mailbox before exercising APIs that
-    /// require liveness (e.g. [`register_name`], which now rejects a
+    /// require liveness (e.g. [`register_name`], which rejects a
     /// dead/unsubscribed pid per OTP `register/2`). For the common
     /// "spawn a process with a mailbox" use case, prefer [`spawn_local`]
     /// or [`spawn_local_named`], which atomically allocate the pid and
@@ -175,7 +173,7 @@ impl Node {
     /// Both the node atom AND the creation counter must match. A pid carrying
     /// this node's name but a different `creation` (a previous incarnation, or
     /// a different node instance that happens to share the same name@host) is
-    /// NOT local -- it must route via distribution. Matches OTP's
+    /// NOT local; it must route via distribution. Matches OTP's
     /// `dec_is_this_node` check (`external.c:3107-3113`, used at
     /// `external.c:3159` in `dec_pid`).
     ///
@@ -251,9 +249,9 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// - `NodeError::PidNotLocal` -- `pid` does not belong to this node
+    /// - `NodeError::PidNotLocal`: `pid` does not belong to this node
     ///   (different node atom or stale incarnation; see [`is_local_pid`]).
-    /// - `NodeError::AlreadySubscribed` -- `pid` already has a live mailbox
+    /// - `NodeError::AlreadySubscribed`: `pid` already has a live mailbox
     ///   slot. OTP fidelity: a process's mailbox lives once, from spawn to
     ///   death. Re-subscribing would orphan the prior `AsyncMailbox` handle.
     ///
@@ -266,8 +264,8 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// - `NodeError::PidNotLocal` -- `pid` does not belong to this node.
-    /// - `NodeError::AlreadySubscribed` -- `pid` already has a live mailbox slot.
+    /// - `NodeError::PidNotLocal`: `pid` does not belong to this node.
+    /// - `NodeError::AlreadySubscribed`: `pid` already has a live mailbox slot.
     pub async fn subscribe_with_options(
         &self,
         pid: Pid,
@@ -375,7 +373,7 @@ impl Node {
     /// fires `MonitorDown` to all watchers of that pid.
     ///
     /// For a remote pid: sends `DistMessage::Exit2` if the peer is connected.
-    /// At v0.1 (Mode A) remote exits are silently dropped if no peer is live.
+    /// Remote exits are silently dropped if no peer is live.
     pub async fn exit(&self, to: Pid, reason: Term) -> Result<(), NodeError> {
         self.core.lock().await.exit(to, reason)
     }
@@ -390,7 +388,7 @@ impl Node {
     /// ignored for non-trapping receivers" semantics.
     ///
     /// A trapping `self_pid` still receives `{'EXIT', Self, Reason}` as a
-    /// mailbox message and stays alive -- the per-signal NORMAL_KILLS flag
+    /// mailbox message and stays alive; the per-signal NORMAL_KILLS flag
     /// only applies on the non-trapping arm (`erl_proc_sig_queue.c:4758-4763`).
     ///
     /// `self_pid` must be a local pid. Returns [`NodeError::PidNotLocal`]
@@ -432,7 +430,7 @@ impl Node {
     ///
     /// For a remote target, generates an unlink-id and sends
     /// `DistMessage::UnlinkId` to the peer if connected, then removes the
-    /// entry immediately (v0.1: no ack-wait).
+    /// entry immediately (no ack-wait).
     pub async fn unlink(&self, from: Pid, to: LinkTarget) -> Result<(), NodeError> {
         self.core.lock().await.unlink(from, to)
     }
@@ -526,7 +524,7 @@ impl Node {
     /// Return a `Notified` future that resolves the next time a `NodeEvent` is
     /// enqueued.
     ///
-    /// **Canonical wakeup-window pattern** -- arm `notified()` *before*
+    /// **Canonical wakeup-window pattern**: arm `notified()` *before*
     /// draining, so a push that arrives between the drain and the re-arm is
     /// never missed:
     ///
@@ -540,7 +538,7 @@ impl Node {
     ///         process(ev);
     ///     }
     ///
-    ///     // select! wakes on a new event OR a mailbox message -- no polling.
+    ///     // select! wakes on a new event OR a mailbox message, no polling.
     ///     tokio::select! {
     ///         _ = notified => {}           // new NodeEvent ready
     ///         ev = mailbox.recv() => { ... }

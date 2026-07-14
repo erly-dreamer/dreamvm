@@ -1,10 +1,10 @@
-//! `impl NodeSubstrate` for the tokio node, via a lock guard (ADR 0034/0035).
+//! `impl NodeSubstrate` for the tokio node, via a lock guard.
 //!
 //! The trait is synchronous; the tokio node's state is behind an async mutex.
 //! The consumer's drive loop awaits the lock (via [`crate::Node::substrate`])
-//! and then calls the sync trait ops on this guard -- the `await` lives in the
+//! and then calls the sync trait ops on this guard. The `await` lives in the
 //! driver, never behind a trait method, so one sync trait serves blocking,
-//! tokio, and BYO runtimes (ADR 0034).
+//! tokio, and bring-your-own runtimes.
 
 use erly_etf::Term;
 use erly_node_substrate::{
@@ -21,9 +21,9 @@ use crate::mailbox::{AsyncMailbox, MailboxOptions, MailboxOverflowPolicy};
 ///
 /// The trait is synchronous; the tokio node's state is behind an async mutex.
 /// The consumer's drive loop awaits the lock (via [`crate::Node::substrate`])
-/// and then calls the sync trait ops on this guard -- the `await` lives in the
+/// and then calls the sync trait ops on this guard. The `await` lives in the
 /// driver, never behind a trait method, so one sync trait serves blocking,
-/// tokio, and BYO runtimes (ADR 0034).
+/// tokio, and bring-your-own runtimes.
 pub struct NodeSubstrateGuard<'a> {
     core: MutexGuard<'a, NodeCore>,
 }

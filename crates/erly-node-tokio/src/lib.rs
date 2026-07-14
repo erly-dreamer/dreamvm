@@ -1,16 +1,85 @@
-//! Tokio async BEAM distribution node.
+//! Async tokio BEAM distribution node.
 //!
-//! `erly-node-tokio` is the async counterpart to `erly-node-blocking`. Per
-//! ADR 0028 it is a rewrite, not a port: ownership is `Arc<tokio::sync::Mutex<
-//! NodeCore>>` (not `Rc<RefCell<NodeCore>>`), making `Node` `Send + Sync`.
-//! Per-peer state machines run in task-per-peer drive loops interleaved via
-//! `tokio::select!`.
+//! Drive a Rust-side participant in an Erlang or Elixir cluster: allocate
+//! pids and references, register names, exchange messages over the
+//! distribution protocol, and model links, monitors, and exit signals. Each
+//! peer runs in its own tokio task; per-pid async mailboxes deliver inbound
+//! messages as typed [`MailboxEvent`] values.
 //!
-//! The node supports Mode A (initiator-only), Mode B (inbound acceptor
-//! without EPMD), and Mode C (EPMD-registered visible or hidden cluster
-//! member). See `docs/crates/erly-node-tokio.md`.
+//! ## Quick start
 //!
-//! Layer 7 per `crates/xtask/src/main.rs::layer_map`.
+//! ```no_run
+//! use erly_node_tokio::{Node, NodeConfig, NodeMode};
+//! use erly_symbols::NodeName;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let node = Node::new(NodeConfig {
+//!     name: NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     cookie: "secret".to_string(),
+//!     mode: NodeMode::Hidden,
+//!     ..NodeConfig::default()
+//! })?;
+//!
+//! // Allocate a local pid with an async mailbox.
+//! let (pid, mut mailbox) = node.spawn_local(Default::default()).await;
+//!
+//! // Connect to a peer over the distribution protocol.
+//! let _peer = node
+//!     .connect_to(NodeName::parse("target@127.0.0.1").unwrap())
+//!     .await?;
+//!
+//! // Receive typed events: messages, EXIT signals, monitor DOWN, gen_call.
+//! while let Ok(event) = mailbox.recv().await {
+//!     // handle event
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! A BEAM node is a named participant in the distribution protocol: it owns a
+//! node name (`name@host`), a creation counter, a cookie for authentication,
+//! and a pool of local processes identified by pids. OTP's `net_kernel` runs
+//! this inside the VM; this crate runs it as a library so a Rust application
+//! can appear as a peer node without hosting a BEAM instance.
+//!
+//! If you are coming from the BEAM side: `Node` is the rough analog of
+//! `net_kernel`, but you drive it explicitly. You allocate pids, subscribe
+//! mailboxes, and handle each inbound signal in your own task. There is no
+//! scheduler, no process dictionary, and no code loading.
+//!
+//! ## Main entry points
+//!
+//! - [`Node`] - the node handle. `Clone`; every clone shares the same core.
+//!   Build with [`Node::new`] (initiator-only, no listener) or [`Node::start`]
+//!   (EPMD-registered, accepts inbound peers).
+//! - [`AsyncMailbox`] - per-pid async message queue, obtained via
+//!   [`Node::spawn_local`] or [`Node::subscribe`].
+//! - [`NodeEvent`] - peer lifecycle events (connect, disconnect, inbound
+//!   spawn requests). Drain with [`Node::take_pending_events`] or await
+//!   [`Node::pending_events_notified`].
+//! - [`NodeConfig`] / [`NodeMode`] - node configuration and visibility.
+//!
+//! ## Related crates
+//!
+//! - `erly-node-blocking` - the blocking sibling (single-threaded, `!Send`).
+//! - `erly-erldist-tokio` - the tokio dist adapter and handshake this node
+//!   drives.
+//! - `erly-node-substrate` - the substrate-neutral trait and shared value
+//!   types a generic host (gen_server, pg) builds on.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. `Node` is `Send + Sync`: shared state lives behind
+//! `Arc<tokio::sync::Mutex<NodeCore>>`, held briefly for routing and released
+//! across every `.await`. Each peer connection runs in its own tokio task.
+//!
+//! Limitations: the node models the distribution signal surface (send, link,
+//! monitor, exit, spawn_request) but does not run BEAM bytecode, so an
+//! inbound `request_apply` returns [`NodeError::ApplyUnsupported`]. Inbound
+//! alias-addressed messages are dropped (no alias registry). Only the
+//! `Unbounded` mailbox overflow policy is wired.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

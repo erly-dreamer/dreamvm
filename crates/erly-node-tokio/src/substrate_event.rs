@@ -22,9 +22,9 @@
 //! `MailboxEvent::Killed` is a tokio-side variant with no blocking counterpart.
 //! OTP's kill signal always takes the `{'EXIT', From, Reason}` 3-tuple shape
 //! (`erl_proc_sig_queue.c` `TUPLE3(.., am_EXIT, xsigd->from, msg)`), identical
-//! to a regular exit signal. `SubstrateEvent::Exit` is therefore the faithful
-//! mapping; a host that needs to distinguish a killed mailbox from a trapped exit
-//! signal consumes `MailboxEvent` directly rather than through this bridge.
+//! to a regular exit signal. `SubstrateEvent::Exit` is therefore the matching
+//! mapping; a host that needs to distinguish a killed mailbox from a trapped
+//! exit signal consumes `MailboxEvent` directly rather than through this bridge.
 //!
 //! ## No `NodeUp` / `NodeDown` arms
 //!

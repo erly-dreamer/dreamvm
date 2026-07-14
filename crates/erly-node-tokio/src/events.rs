@@ -35,12 +35,10 @@ pub enum NodeEvent {
     /// An inbound `SPAWN_REQUEST` arrived from a peer (e.g. an `erpc:call`).
     ///
     /// The node stashed a reply slot keyed by `request.ref_`; the consumer MUST
-    /// reply -- accept or refuse -- via
+    /// reply (accept or refuse) via
     /// [`crate::Node::reply_spawn_request`] (from the drive loop), or the
-    /// requesting peer's spawn monitor stays pending. Bridges to
-    /// `SubstrateEvent::SpawnRequest` for substrate-generic hosts (ADR 0034/0035):
-    /// every inbound request surfaces here; there is no synchronous
-    /// spawn-handler callback.
+    /// requesting peer's spawn monitor stays pending. Every inbound request
+    /// surfaces here; there is no synchronous spawn-handler callback.
     SpawnRequest {
         /// The fully-decoded request; reply by `request.ref_`. Boxed to keep
         /// `NodeEvent` small (the request carries the full arg-list term).

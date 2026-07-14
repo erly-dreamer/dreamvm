@@ -2,8 +2,8 @@
 //!
 //! `NodeCore` is held behind `Arc<tokio::sync::Mutex<NodeCore>>` so multiple
 //! tokio tasks (the per-peer drive tasks, the public API methods) can share it
-//! safely. Per ADR 0028, `tokio::sync::Mutex` is used because lock holds span
-//! `.await` points in the drive loop.
+//! safely. `tokio::sync::Mutex` is used because lock holds span `.await`
+//! points in the drive loop.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -134,9 +134,9 @@ pub(crate) struct NodeCore {
     named_target_node: HashMap<Ref, NodeName>,
     /// Reverse index for name-targeted monitors: resolved_pid -> Vec<Ref>.
     ///
-    /// A `MONITOR_P` with a `Name` target -- whether *inbound* from a peer
+    /// A `MONITOR_P` with a `Name` target (whether *inbound* from a peer
     /// or *outbound-local* via `Node::monitor(from,
-    /// MonitorTarget::Name(...))` -- is recorded in `monitor_registry` as
+    /// MonitorTarget::Name(...))`) is recorded in `monitor_registry` as
     /// `MonitorTarget::Name(name)` (so the DOWN object carries `{Name,
     /// Node}` per OTP), but `fire_monitor_down_for_pid` filters by
     /// `MonitorTarget::Pid`. This side-map lets `fire_monitor_down_for_pid`
@@ -403,7 +403,7 @@ impl NodeCore {
     ///
     /// `from` is the remote watcher pid, `target` is what is being watched
     /// (`MonitorTarget::Pid(local_pid)` or `MonitorTarget::Name(name)` when the
-    /// name resolved). Unresolvable names are NOT recorded -- mirroring OTP
+    /// name resolved). Unresolvable names are NOT recorded, mirroring OTP
     /// (`dist.c:2405-2408`), which replies `noproc` immediately and records
     /// nothing; an unresolvable-name entry would be inert (no DOWN can fire)
     /// and just leaks one HashMap slot per noproc-monitor request.
@@ -448,8 +448,8 @@ impl NodeCore {
     /// `conn.rs::route_pid_message` for wire-decoded events) and returns
     /// whether `pid` had a live mailbox subscription. Tests use this to
     /// inject `MailboxEvent::GenCall { envelope }` and
-    /// `MailboxEvent::SysCall { .. }` -- the variants produced only by the
-    /// wire-decode path -- without standing up a live peer.
+    /// `MailboxEvent::SysCall { .. }` (the variants produced only by the
+    /// wire-decode path) without standing up a live peer.
     pub(crate) fn test_inject_mailbox_event(&self, pid: &Pid, event: MailboxEvent) -> bool {
         self.mailbox_manager.enqueue(pid, event)
     }
@@ -457,10 +457,10 @@ impl NodeCore {
     /// Record a name-targeted monitor with a resolved local pid.
     ///
     /// Two call sites:
-    /// 1. **Inbound** `DOP_MONITOR_P` with an atom target -- `from` is a
+    /// 1. **Inbound** `DOP_MONITOR_P` with an atom target: `from` is a
     ///    remote pid (the peer's watcher).
-    /// 2. **Outbound-local** `NodeCore::monitor` with `MonitorTarget::Name`
-    ///    -- `from` is a local pid monitoring a local registered name.
+    /// 2. **Outbound-local** `NodeCore::monitor` with `MonitorTarget::Name`:
+    ///    `from` is a local pid monitoring a local registered name.
     ///
     /// `name` is the registered atom (kept so the DOWN object is `{Name,
     /// Node}`); `resolved` is the local pid the name currently points to
@@ -538,7 +538,7 @@ impl NodeCore {
     ///    `am_noconnection`, `dist.c` `monitor_connection_down`).
     /// 3. Inbound named (`MonitorTarget::Name`, `from.node == peer`): the peer's
     ///    pid was watching one of our local names. Clean up silently on
-    ///    disconnect -- the peer is gone, no DOWN is owed (matches OTP's
+    ///    disconnect; the peer is gone, no DOWN is owed (matches OTP's
     ///    target-side `erts_proc_sig_send_demonitor`, `dist.c:318`).
     fn on_peer_disconnect(&mut self, peer: &NodeName) {
         let noconnection = Term::Atom(Atom::known("noconnection"));
@@ -876,7 +876,7 @@ impl NodeCore {
         (pid, mailbox)
     }
 
-    /// Allocate a pid, subscribe a mailbox, and register it under `name` -- all
+    /// Allocate a pid, subscribe a mailbox, and register it under `name`, all
     /// in one locked call, matching `erly-node-blocking`'s `spawn_local_named`.
     ///
     /// Fails with `NodeError::InvalidName` if `name` is `undefined` (OTP's "no
@@ -884,7 +884,7 @@ impl NodeCore {
     /// or with `NodeError::NameAlreadyRegistered` if the name is taken. Both
     /// checks happen *before* allocation so a rejected call does not leak a
     /// pid + mailbox slot. The locality and liveness rules `register_name`
-    /// enforces are vacuous here -- a freshly allocated local pid satisfies
+    /// enforces are vacuous here; a freshly allocated local pid satisfies
     /// them by construction.
     pub(crate) fn spawn_local_named(
         &mut self,
@@ -971,7 +971,7 @@ impl NodeCore {
     ///
     /// Allocates a fresh local reference. For a remote pid target, sends
     /// `DistMessage::MonitorP` to the peer if connected, then records in the
-    /// monitor registry. For a local pid target, records only -- no dist
+    /// monitor registry. For a local pid target, records only; no dist
     /// message needed (`fire_monitor_down_for_pid` fires DOWN on local exit).
     ///
     /// For `MonitorTarget::Name`: the name is always a LOCAL registered name
@@ -979,7 +979,7 @@ impl NodeCore {
     /// OTP `bif.c` (the `monitor/2` BIF): resolve the name at monitor-creation
     /// time; if unregistered, fire an immediate noproc DOWN to the caller and
     /// record nothing. If registered, index the monitor by the resolved pid so
-    /// a subsequent exit on that pid fires DOWN -- the DOWN object carries
+    /// a subsequent exit on that pid fires DOWN; the DOWN object carries
     /// `{Name, node()}`, built by `fire_local_monitor_down` from the stored
     /// `MonitorTarget::Name` (the same shape inbound named monitors take).
     ///
@@ -1128,7 +1128,7 @@ impl NodeCore {
     ///   receive `{'EXIT', From, Reason}` as a mailbox message.
     ///
     /// For a local pid WITHOUT a mailbox slot (e.g. an erpc-accepted spawn
-    /// allocated via `local_pid()` but never subscribed -- the OTP caller
+    /// allocated via `local_pid()` but never subscribed; the OTP caller
     /// monitors the pid and reads its result from the exit reason): the slot
     /// operations are skipped, but `fire_monitor_down_for_pid` and
     /// `propagate_links_on_death` still run. This matches OTP: such a pid is
@@ -1173,7 +1173,7 @@ impl NodeCore {
     /// itself calls this out as "very old and *very strange* behaviour".
     ///
     /// A trapping pid still receives `{'EXIT', Self, Reason}` as a mailbox
-    /// message and stays alive -- the flag only applies on the non-trapping
+    /// message and stays alive; the flag only applies on the non-trapping
     /// arm (`erl_proc_sig_queue.c:4758-4763` ignores `normal` ONLY when the
     /// flag is unset). For exit signals from one process to another, use
     /// [`NodeCore::exit`].
@@ -1223,7 +1223,7 @@ impl NodeCore {
     /// Deliver an inbound exit signal (from a peer) to a local pid.
     ///
     /// Unlike [`NodeCore::exit`], which synthesises the local node pid as the
-    /// sender, this carries the wire `from` -- the remote process that sent
+    /// sender, this carries the wire `from` (the remote process that sent
     /// the exit. Used by the inbound `AltactSigSend`/`Exit2` routing path.
     ///
     /// Mirrors OTP's signal-queue exit handling

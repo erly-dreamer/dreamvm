@@ -7,7 +7,7 @@
 //! A Mode-A node binds no listener and registers no peer connections: every
 //! `Node::send` to a `SendTarget::RemotePid` / `RemoteName` reaches
 //! `NodeCore::send_to_peer_tx`, finds no peer sender, and is dropped (the
-//! peer-not-connected path is correct for Mode A -- there is nothing to send
+//! peer-not-connected path is correct for Mode A: there is nothing to send
 //! over).
 //!
 //! Some consumers run their *own* distribution transport underneath a Mode-A
@@ -35,8 +35,8 @@ use erly_symbols::{Atom, Pid};
 ///
 /// `peer` is the destination node name the send was addressed to (the
 /// `SendTarget::RemotePid` pid's node, or the `SendTarget::RemoteName` node).
-/// `message` carries the wire-faithful payload and addressing so the consumer
-/// can re-emit it over its own transport.
+/// `message` carries the payload and addressing as encoded on the wire, so the
+/// consumer can re-emit it over its own transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedSend {
     /// The destination node name the original `Node::send` targeted.
@@ -50,7 +50,7 @@ pub struct CapturedSend {
 /// to a registered name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapturedMessage {
-    /// A `Node::send(SendTarget::RemotePid(to), payload)` -- a directed send to
+    /// A `Node::send(SendTarget::RemotePid(to), payload)`: a directed send to
     /// a remote pid (`DOP_SEND` on the wire).
     ToPid {
         /// The destination pid.
@@ -58,7 +58,7 @@ pub enum CapturedMessage {
         /// The message payload (an already-encoded ETF term).
         payload: Term,
     },
-    /// A `Node::send(SendTarget::RemoteName { name, .. }, payload)` -- a send to
+    /// A `Node::send(SendTarget::RemoteName { name, .. }, payload)`: a send to
     /// a registered name (`DOP_REG_SEND` on the wire).
     ToName {
         /// The sender pid recorded in the `DOP_REG_SEND` envelope.
