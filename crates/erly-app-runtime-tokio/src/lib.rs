@@ -1,16 +1,9 @@
-//! Async tokio client for the OTP application BIF family.
+//! Async tokio client for OTP application queries.
 //!
-//! Pairs with the sans-io codec in `erly-app-runtime` per ADR 0017:
-//! the codec owns the wire shapes and decoders; this crate owns the async
-//! connection-driving client. A tool builder calls
-//! [`AppRuntimeClient::connect`] and gets typed values back without
-//! hand-assembling RPC envelopes or per-key term decoding.
-//!
-//! See `docs/crates/erly-app-runtime-tokio.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! Wraps the sans-io codec ([`erly_app_runtime`]) and exposes its typed
+//! API as async methods, each driven over a tokio dist adapter. A tool
+//! builder calls [`AppRuntimeClient::connect`] and gets typed values back
+//! without hand-assembling RPC envelopes or per-key term decoding.
 //!
 //! ## Quick start
 //!
@@ -18,10 +11,9 @@
 //! use erly_app_runtime_tokio::{
 //!     AppRuntimeClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
 //! };
-//! use erly_symbols::{Atom, NodeName};
+//! use erly_symbols::NodeName;
 //!
-//! # #[tokio::main]
-//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
 //!     1,
@@ -42,6 +34,44 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Background
+//!
+//! This crate mirrors `erly-app-runtime-blocking` method-for-method.
+//! The difference is runtime: the blocking client owns a thread and
+//! blocks on each call; this client drives the same codec over a tokio
+//! task and awaits each call. Use this when your application is already
+//! tokio-based and you want non-blocking application introspection.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call/4` from inside a GenServer, where the caller's process is
+//! free to handle other messages while the RPC is in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`AppRuntimeClient`] - the async client handle. Construct via
+//!   [`AppRuntimeClient::connect`] (standalone) or
+//!   [`AppRuntimeClient::with_adapter`] (pre-existing transport).
+//! - **Query methods** (all `async`): `which_applications`,
+//!   `which_applications_with_timeout`, `loaded_applications`,
+//!   `get_all_env`, `get_all_key`, `get_application`, `get_key`.
+//! - `close` - async shutdown.
+//!
+//! The codec types are re-exported from [`erly_app_runtime`] so you do
+//! not need a separate dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-app-runtime-blocking` - blocking sibling with the same API.
+//! - `erly-app-runtime` - the sans-io codec shared by both clients.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public
+//! async methods are cancellation-safe: dropping the future leaves the
+//! client state consistent, though a cancellation mid-call may leave
+//! the peer-side application controller with an in-flight request that
+//! will eventually time out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
