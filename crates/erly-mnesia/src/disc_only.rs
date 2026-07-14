@@ -10,6 +10,11 @@ use crate::error::MnesiaError;
 /// Parse a `<tab>.DAT` byte slice (a `disc_only_copies` table:
 /// raw DETS v9). Returns every object as a decoded
 /// `(key, term)` pair.
+///
+/// # Errors
+///
+/// Returns [`MnesiaError::DiscOnly`] when the bytes are not a valid
+/// DETS v9 file or an object fails to decode.
 pub fn parse_disc_only(bytes: &[u8]) -> Result<Vec<DetsObject>, MnesiaError> {
     parse_disc_only_for(bytes, &table_unknown())
 }

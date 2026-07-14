@@ -1,16 +1,80 @@
 //! Read-only reader for an offline mnesia data directory.
 //!
-//! Composes [`erly_dets`] (DETS v9: `schema.DAT`,
-//! `<tab>.DAT` disc-only tables) and [`erly_disk_log`]
-//! (disk_log halt-logs: `<tab>.DCD` snapshots, `<tab>.DCL`
-//! redo logs).
+//! Decode a mnesia directory on disk into typed values: the schema
+//! (`schema.DAT`), `disc_copies` snapshots (`.DCD`), transaction redo
+//! logs (`.DCL`), and `disc_only_copies` tables (`.DAT`). No running
+//! BEAM is needed; the crate reads the files directly.
 //!
-//! Layer 3 composition crate. Per-file parsers ([`parse_schema`],
-//! [`parse_dcd`], [`parse_dcl`], [`parse_disc_only`]) are sans-io.
-//! The directory walker ([`open`]) uses `std::fs` synchronously.
+//! ## Quick start
 //!
-//! See `docs/crates/erly-mnesia.md` for the full scope, format
-//! details, and trust model.
+//! ```no_run
+//! use erly_mnesia::open;
+//!
+//! let dir = open("/var/lib/mnesia/nonode@nohost")?;
+//! let schema = dir.schema();
+//! for table in &schema.tables {
+//!     let _view = dir.read_table(&table.name)?;
+//! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## Background
+//!
+//! Mnesia is Erlang/OTP's distributed, transactional database. Its
+//! on-disk layout mixes two storage formats. Schema metadata and
+//! `disc_only_copies` tables are stored as DETS v9 files (`schema.DAT`,
+//! `<tab>.DAT`); `disc_copies` tables are stored as `disk_log`
+//! halt-logs: a `<tab>.DCD` snapshot plus a `<tab>.DCL` redo log that
+//! is replayed on top. This crate composes [`erly_dets`] and
+//! [`erly_disk_log`] to read a whole directory, and also exposes the
+//! per-file parsers for callers that already hold the bytes.
+//!
+//! If you are coming from Rust and have not worked with mnesia before:
+//! the directory this crate reads is the one OTP creates under
+//! `mnesia_dir` (typically `Mnesia.<node>/`). A snapshot of that
+//! directory from a stopped node is enough to recover every on-disk
+//! table and the schema that describes them.
+//!
+//! ## Main entry points
+//!
+//! - [`open`] - read a whole mnesia directory from disk, parse its
+//!   schema, and return an [`MnesiaDirectory`] for per-table access.
+//! - [`MnesiaDirectory::read_table`] - read one table's contents,
+//!   shape-determined by its storage type ([`TableView`]).
+//! - [`Schema`] / [`Cstruct`] - typed schema metadata for every
+//!   table, including storage layout, keypos, attributes, and
+//!   indexes. Use [`Cstruct::storage_for_node`] for heterogeneous
+//!   clusters.
+//! - [`parse_schema`] / [`parse_dcd`] / [`parse_dcl`] /
+//!   [`parse_disc_only`] - sans-io parsers for the individual files,
+//!   taking a byte slice and returning typed values.
+//! - [`DclOp`] - the typed op stream from a `.DCL` redo log.
+//! - [`MnesiaError`] - typed errors for each failure mode.
+//!
+//! ## Related crates
+//!
+//! - [`erly_dets`] - DETS v9 parser, used for `schema.DAT` and
+//!   `disc_only_copies` `.DAT` files.
+//! - [`erly_disk_log`] - `disk_log` parser, used for `.DCD` snapshots
+//!   and `.DCL` redo logs.
+//! - [`erly_etf`] - decodes the Erlang external term payloads inside
+//!   every mnesia file.
+//! - [`erly_symbols`] - the [`erly_symbols::Atom`] type used for table
+//!   and node names.
+//!
+//! ## Runtime stance and limitations
+//!
+//! The per-file parsers ([`parse_schema`], [`parse_dcd`], [`parse_dcl`],
+//! [`parse_disc_only`]) are sans-io: they take a byte slice and return
+//! typed values, with no socket, no runtime, and no threads. The [`open`]
+//! directory walker uses `std::fs` synchronously to list the directory
+//! and read files on demand.
+//!
+//! Read-only. The crate never writes, locks, or modifies a mnesia
+//! directory; it is safe to point at a snapshot from a stopped node.
+//! Tables whose storage class is `ram_copies` or an external backend
+//! have no on-disk file; [`TableView::RamCopies`] and
+//! [`TableView::External`] surface those without fabricating data.
 
 #![forbid(unsafe_code)]
 

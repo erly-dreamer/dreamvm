@@ -9,6 +9,14 @@ use crate::cstruct::{Cstruct, Schema, cstruct_from_proplist};
 use crate::error::MnesiaError;
 
 /// Parse a `schema.DAT` byte slice. Returns the typed schema.
+///
+/// # Errors
+///
+/// Returns [`MnesiaError::Schema`] when the bytes are not a valid
+/// DETS v9 file, [`MnesiaError::SchemaRowShape`] when a row is not a
+/// `{schema, Name, CreateList}` tuple, and
+/// [`MnesiaError::CstructFieldShape`] / [`MnesiaError::CstructNoStorage`]
+/// when a create-list field or storage declaration is malformed.
 pub fn parse_schema(bytes: &[u8]) -> Result<Schema, MnesiaError> {
     let dets = erly_dets::parse(bytes).map_err(|source| MnesiaError::Schema { source })?;
     let mut tables: Vec<Cstruct> = Vec::new();

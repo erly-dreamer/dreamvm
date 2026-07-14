@@ -13,6 +13,13 @@ pub(crate) const DCD_LOG_VERSION: &str = "1.0";
 
 /// Parse a `<tab>.DCD` byte slice. Returns the records in
 /// on-disk order, with the leading log-header term consumed.
+///
+/// # Errors
+///
+/// Returns [`MnesiaError::Dcd`] when the bytes are not a valid
+/// `disk_log` segment, and [`MnesiaError::DcdBadHeader`] when the
+/// leading `#log_header{}` term is missing or does not declare
+/// `log_kind = dcd_log` and `log_version = "1.0"`.
 pub fn parse_dcd(bytes: &[u8]) -> Result<Vec<Term>, MnesiaError> {
     parse_dcd_for(bytes, &table_unknown())
 }

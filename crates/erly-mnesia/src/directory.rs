@@ -39,6 +39,18 @@ impl MnesiaDirectory {
 
     /// Read the contents of one table by name. Reads the
     /// underlying file(s) on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MnesiaError::UnknownTable`] when `name` is not in
+    /// the schema. For `disc_copies` and `disc_only_copies` tables,
+    /// propagates the file-read and parse errors of the relevant
+    /// per-file parser (see [`parse_dcd`], [`parse_dcl`],
+    /// [`parse_disc_only`]).
+    ///
+    /// [`parse_dcd`]: crate::parse_dcd
+    /// [`parse_dcl`]: crate::parse_dcl
+    /// [`parse_disc_only`]: crate::parse_disc_only
     pub fn read_table(&self, name: &Atom) -> Result<TableView, MnesiaError> {
         let cstruct = self
             .schema
@@ -152,6 +164,14 @@ pub enum TableView {
 }
 
 /// Open a mnesia data directory and parse its schema.
+///
+/// # Errors
+///
+/// Returns [`MnesiaError::SchemaMissing`] when the directory has no
+/// `schema.DAT`, [`MnesiaError::Io`] for filesystem failures while
+/// reading the schema or listing the directory, and
+/// [`MnesiaError::Schema`] / [`MnesiaError::SchemaRowShape`] (and
+/// related cstruct errors) when the schema bytes fail to parse.
 pub fn open(path: impl AsRef<Path>) -> Result<MnesiaDirectory, MnesiaError> {
     let root = path.as_ref().to_path_buf();
     let schema_path = root.join("schema.DAT");

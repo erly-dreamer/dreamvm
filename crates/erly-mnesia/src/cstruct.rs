@@ -21,8 +21,8 @@ impl Schema {
 }
 
 /// One table's structural definition. Mirrors mnesia's `#cstruct{}`
-/// record (`mnesia.hrl:85-103`) with load-bearing fields surfaced
-/// as typed values; forward-compat keys preserved in `extras`.
+/// record (`mnesia.hrl:85-103`), surfacing the well-known fields as
+/// typed values; unrecognised keys are preserved in `extras`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cstruct {
     pub name: Atom,
@@ -173,7 +173,7 @@ pub enum Storage {
 /// `disc_copies=[b@h]`). [`Cstruct::storage`] reports a single
 /// table-level *dominant* class for the common homogeneous case;
 /// this layout retains every list so [`Cstruct::storage_for_node`]
-/// can answer the per-node question faithfully.
+/// can answer the per-node question without loss.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StorageLayout {
     pub ram_copies: Vec<Atom>,
@@ -576,11 +576,11 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
 /// via `search_key/2` at `:377-380`): `disc_copies` ->
 /// `ram_copies` -> `disc_only_copies` -> `external_copies`.
 /// Lower-priority non-empty lists, and external backends past the
-/// first, are discarded -- this is the lossy table-level
-/// convenience, sufficient for single-node and homogeneous-cluster
-/// schemas. [`Cstruct::storage_for_node`] is the faithful per-node
-/// accessor; it reads the full [`StorageLayout`] and so models both
-/// heterogeneous clusters and multiple external backends.
+/// first, are discarded; this is the lossy table-level convenience,
+/// sufficient for single-node and homogeneous-cluster schemas.
+/// [`Cstruct::storage_for_node`] is the per-node accessor; it reads
+/// the full [`StorageLayout`] and so models both heterogeneous
+/// clusters and multiple external backends.
 fn dominant_storage(name: &Atom, layout: &StorageLayout) -> Result<Storage, MnesiaError> {
     if !layout.disc_copies.is_empty() {
         return Ok(Storage::DiscCopies {

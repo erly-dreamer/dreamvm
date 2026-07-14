@@ -52,6 +52,15 @@ pub enum DclOp {
 
 /// Parse a `<tab>.DCL` byte slice. Returns the typed op stream
 /// in on-disk order.
+///
+/// # Errors
+///
+/// Returns [`MnesiaError::Dcl`] when the bytes are not a valid
+/// `disk_log` segment, [`MnesiaError::DclBadHeader`] when the
+/// leading `#log_header{}` term is missing or does not declare
+/// `log_kind = dcl_log` and `log_version = "1.0"`, and
+/// [`MnesiaError::DclOpShape`] when an entry is not a recognised
+/// op tuple (`{{Tab, Key}, Value, write | delete | ...}`).
 pub fn parse_dcl(bytes: &[u8]) -> Result<Vec<DclOp>, MnesiaError> {
     parse_dcl_for(bytes, &table_unknown())
 }
