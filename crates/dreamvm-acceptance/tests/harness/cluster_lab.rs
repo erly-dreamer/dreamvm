@@ -1,44 +1,25 @@
-//! ClusterLab: a reusable 2-(or-N-)live-DREAM-daemon harness with a control
-//! plane.
+//! Local cluster harness for distribution acceptance tests.
 //!
-//! # Why this exists
-//!
-//! The dist-only e2e tests (`r5b_dist_app_placement`, `global_converge`,
-//! `r6_dist_app_failover`) each re-roll the IDENTICAL 2-daemon boot scaffolding:
-//! discover the mise OTP root, collect the OTP ebin dirs, locate the
-//! `dreamvm-cli` binary, grab free ports, write a per-node `dream.toml` pointing
-//! every node at one shared embedded EPMD (`epmd_mode = "auto"`: the first
-//! daemon binds the ephemeral EPMD port, the rest register against it -- no
-//! external `epmd`), spawn the daemons, and shell out to the fixed
-//! `dreamvm-cli cluster <verb>` probes to drive them over the real dist wire.
-//!
-//! ClusterLab lifts that scaffolding into one reusable place. The control plane
-//! is the generic `dreamvm-cli cluster rpc <node> <Mod> <Fun> [--arg ...]` verb:
-//! a transient hidden node dials a daemon and issues a single `rpc:call` over
-//! the real dist connection (no local scheduler), exactly the machinery the
-//! fixed verbs (`status` / `app-status` / `global-converge`) are
-//! specialisations of.
+//! Nodes share one embedded EPMD on an ephemeral port and can be driven through
+//! `dreamvm cluster rpc` over real distribution sockets.
 //!
 //! # Node kinds
 //!
-//! - [`NodeKind::Dream`]: a real `dreamvm-cli daemon` OS process (the default;
+//! - [`NodeKind::Dream`]: a real `dreamvm daemon` OS process (the default;
 //!   two or more form the DREAM-DREAM mesh).
-//! - [`NodeKind::CBeam`]: a real `erl -name` C BEAM node (the pinned mise OTP
-//!   29.0.1 `erl`) booted alongside the DREAM daemons and registered against the
-//!   SAME shared embedded EPMD. This is the ADR-0008 differential-oracle peer: a
+//! - [`NodeKind::CBeam`]: a real `erl -name` C BEAM node from the selected OTP,
+//!   booted alongside the DREAM daemons and registered against the same shared
+//!   embedded EPMD. This is the ADR-0008 differential-oracle peer: a
 //!   test drives the same RPC against a DREAM daemon and a genuine C BEAM node
 //!   and asserts they agree (see `cross_node_alias_demonitor_diff.rs`). A
 //!   `CBeam` spec must follow at least one `Dream` spec (the EPMD owner).
 //!
-//! The r5b/r6/global_converge consolidation onto ClusterLab is a LATER
-//! increment; those tests stay untouched for now.
-//!
 //! # Self-skip convention
 //!
 //! [`ClusterLab::boot`] returns `None` (the caller self-skips green, printing
-//! why) when the mise OTP 29.0.1 toolchain or the `dreamvm-cli` binary is
-//! absent -- a headless box without the toolchain must not fail the suite. Same
-//! pattern as `r5b_dist_app_placement`.
+//! why) during an ordinary workspace run when OTP or the `dreamvm` binary is
+//! unavailable. Missing OTP follows the acceptance prerequisite policy, so a
+//! strict run fails instead of skipping.
 
 #![allow(dead_code)]
 
@@ -47,39 +28,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use super::{otp_executable, require_otp};
+
 /// The shared cluster cookie every ClusterLab daemon + the probes use.
 pub const COOKIE: &str = "clusterlabcookie";
 
 // ---------------------------------------------------------------------------
-// Toolchain + binary discovery (self-skip)  -- dist-only shape, lifted from
-// r5b_dist_app_placement.rs (these are NOT in harness/mod.rs, which targets the
-// 3-node TLS Phoenix cluster against an external epmd).
+// Toolchain and binary discovery
 // ---------------------------------------------------------------------------
 
-/// The mise OTP 29.0.1 install root, or `None` (skip) when absent.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// Compile an `.erl` source fixture with the pinned mise `erlc` into `out_ebin`,
+/// Compile an `.erl` source fixture with the selected OTP's `erlc` into `out_ebin`,
 /// returning the ebin dir on success or `None` (the caller self-skips) when the
-/// toolchain is absent or the compile fails. Lets a ClusterLab test materialise
+/// toolchain is absent or the compile fails. Lets a test materialise
 /// a driver module onto the nodes' code path from committed `.erl` source rather
 /// than committed `.beam` bytes -- the pinned `erlc` is required to run the test
-/// anyway (`mise_otp_root` is the same self-skip gate the boot uses), and `.erl`
-/// source reads far better in review than an opaque base64 blob.
+/// anyway, and `.erl` source reads better in review than an opaque binary.
 pub fn compile_fixture(src: &Path, out_ebin: &Path) -> Option<PathBuf> {
-    let otp_root = mise_otp_root()?;
-    let erlc = otp_root.join("bin/erlc");
-    if !erlc.is_file() {
-        eprintln!(
-            "SKIP compile_fixture: mise erlc not found at {}",
-            erlc.display()
-        );
-        return None;
-    }
+    let otp = require_otp("compile_fixture")?;
+    let erlc = otp_executable(&otp, "erlc");
     std::fs::create_dir_all(out_ebin).expect("create fixture ebin dir");
     let status = Command::new(&erlc)
         .arg("-o")
@@ -98,31 +64,13 @@ pub fn compile_fixture(src: &Path, out_ebin: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Collect every `lib/<app>/ebin` directory under the OTP root.
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(otp_root.join("lib")) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
-
 /// Locate the daemon binary. Prefers `DREAM_CLI_BIN`, then the binary sitting
 /// next to this test's own target dir (debug or release), so the default
-/// `cargo test` (debug) finds it. Mirrors r5b's discovery, which is debug-aware
-/// -- unlike `harness::dream_cli_bin`, which only finds the release binary the
-/// `just acceptance` recipe builds.
+/// `cargo test` (debug) finds it. Unlike [`super::dream_cli_bin`], this helper
+/// also searches the debug profile used by the self-contained cluster tests.
 ///
-/// The `dreamvm-cli` crate ships its binary under the name `dreamvm` (the
-/// `[[bin]] name = "dreamvm"` rename); `dreamvm-cli` is kept as a fallback so a
-/// stale pre-rename artifact still resolves. Without `dreamvm` in the list this
-/// discovery silently missed the renamed binary and every ClusterLab test
-/// self-skipped green instead of running.
+/// The `dreamvm-cli` package ships its binary as `dreamvm`. The package name is
+/// retained as a fallback for existing local build artifacts.
 fn dream_cli_bin() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
         let p = PathBuf::from(explicit);
@@ -192,13 +140,9 @@ impl Drop for TempDir {
 }
 
 // ---------------------------------------------------------------------------
-// Daemon guard: one running `dreamvm-cli daemon`, SIGTERM'd (then killed) on
-// drop. Same teardown contract as the existing DaemonGuards.
-//
-// It remembers the exact config (`dream.toml` + optional `sys.config`) it was
-// spawned with so [`DaemonGuard::restart`] can re-launch the IDENTICAL node
-// after a [`DaemonGuard::kill9`] -- the R6 takeover step restarts the returning
-// primary with the same fixed dist port so it re-registers identically.
+// Daemon guard: one running `dreamvm daemon`, terminated and reaped on drop.
+// It retains its launch configuration so restart preserves node identity and
+// the fixed distribution port.
 // ---------------------------------------------------------------------------
 
 struct DaemonGuard {
@@ -206,7 +150,7 @@ struct DaemonGuard {
     /// The node name (`name@host`), so the lab can find this guard by name
     /// for the failover lifecycle ops (`kill9` / `restart` / `is_alive`).
     name: String,
-    /// The `dreamvm-cli` binary, kept so a restart re-spawns the same way.
+    /// The `dreamvm` binary, kept so a restart re-spawns the same way.
     bin: PathBuf,
     /// The node's `dream.toml` path (the dist port is pinned in it).
     toml: PathBuf,
@@ -219,8 +163,7 @@ struct DaemonGuard {
 
 impl DaemonGuard {
     /// Whether the daemon child is still running (has not crashed / exited).
-    /// `false` once it has exited or been `kill9`'d. Lifted from the
-    /// `global_converge` test's `DaemonGuard::is_alive`.
+    /// `false` once it has exited or been killed.
     fn is_alive(&mut self) -> bool {
         match self.child.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(None)),
@@ -236,9 +179,8 @@ impl DaemonGuard {
             .and_then(|c| c.try_wait().ok().flatten())
     }
 
-    /// `kill -9` the daemon (the R6 failover trigger: an abrupt SIGKILL, no
-    /// orderly shutdown, so the surviving peer observes a dropped dist
-    /// connection -> `{nodedown, Node}`). Idempotent: a second call is a no-op.
+    /// Kill the daemon without orderly shutdown so peers observe a dropped
+    /// distribution connection. Idempotent: a second call is a no-op.
     fn kill9(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -246,10 +188,8 @@ impl DaemonGuard {
         }
     }
 
-    /// Re-spawn the daemon from its original config (the R6 takeover step:
-    /// restart the killed primary with the IDENTICAL `dream.toml` -- same fixed
-    /// dist port -- so it re-registers as the same node). A no-op if already
-    /// running. Returns the spawn error if the relaunch failed.
+    /// Re-spawn the daemon from its original configuration and fixed
+    /// distribution port. A no-op if already running.
     fn restart(&mut self) -> std::io::Result<()> {
         if self.child.is_some() {
             return Ok(());
@@ -312,9 +252,9 @@ impl Drop for DaemonGuard {
 /// Which kind of node to boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
-    /// A real `dreamvm-cli daemon` OS process.
+    /// A real `dreamvm daemon` OS process.
     Dream,
-    /// A real `erl -name` C BEAM node (the pinned mise OTP 29.0.1 `erl`),
+    /// A real `erl -name` C BEAM node from the selected OTP installation,
     /// booted alongside the DREAM daemons and registered against the SAME
     /// shared embedded EPMD (`ERL_EPMD_PORT` + `-start_epmd false`). This is
     /// the ADR-0008 differential peer: a test drives the same RPC against a
@@ -331,7 +271,7 @@ pub enum NodeKind {
 pub struct NodeSpec {
     /// The node name (`name@host`, e.g. `n1@127.0.0.1`).
     pub name: String,
-    /// The node kind (increment 1: always [`NodeKind::Dream`]).
+    /// The node implementation to launch.
     pub kind: NodeKind,
     /// OTP applications to `application:ensure_all_started/1` on boot
     /// (`[boot] start_apps`). `["kernel", "stdlib"]` is the baseline.
@@ -345,16 +285,13 @@ pub struct NodeSpec {
     /// ebins (e.g. a materialised app ebin).
     pub extra_ebins: Vec<PathBuf>,
     /// The `[dist] epmd_mode`. `"auto"` (the default): connect to a reachable
-    /// shared EPMD, else bind it. `"embedded"`: own the embedded EPMD. The R6
-    /// failover shape pins EPMD to the SURVIVOR node (`"embedded"`) so killing
-    /// the other node does not take the name registry down -- see
-    /// [`NodeSpec::with_embedded_epmd`].
+    /// shared EPMD, else bind it. `"embedded"`: own the embedded EPMD. Pin
+    /// ownership to a node that remains alive when a scenario kills a peer.
     pub epmd_mode: String,
     /// A delay to wait BEFORE spawning this node, relative to the previous
     /// node's spawn. Lets a caller give the EPMD-owning node a head start so it
-    /// binds the shared port before a later `"auto"` node probes it (R6 staggers
-    /// 750ms; global_converge staggers 2s). `Duration::ZERO` (the default) boots
-    /// back-to-back.
+    /// binds the shared port before a later `"auto"` node probes it.
+    /// `Duration::ZERO` boots nodes back-to-back.
     pub start_delay: Duration,
     /// Extra environment variables to set on the daemon's OS process (on top of
     /// the inherited environment). Used to point a node at a per-node scratch
@@ -449,9 +386,7 @@ impl NodeSpec {
         self
     }
 
-    /// Pin the embedded EPMD to this node (`epmd_mode = "embedded"`). The R6
-    /// failover shape gives this to the SURVIVOR so killing the other node does
-    /// not drop the shared name registry.
+    /// Pin embedded EPMD ownership to this node.
     pub fn with_embedded_epmd(mut self) -> Self {
         self.epmd_mode = "embedded".to_owned();
         self
@@ -496,7 +431,7 @@ impl NodeSpec {
 /// "auto"`), so dropping the daemons drops the EPMD -- there is no separate
 /// EPMD process to tear down for the DREAM-DREAM shape.
 pub struct ClusterLab {
-    /// The `dreamvm-cli` binary all probes shell out to.
+    /// The `dreamvm` binary all probes shell out to.
     bin: PathBuf,
     /// The shared embedded-EPMD address (`127.0.0.1:<port>`) the probes pass via
     /// `--epmd-address` so a peer's dist port resolves.
@@ -515,8 +450,9 @@ pub struct ClusterLab {
 
 impl ClusterLab {
     /// Boot the cluster from `specs`. Returns `None` (the caller self-skips
-    /// green) when the mise OTP toolchain or the `dreamvm-cli` binary is absent,
-    /// or a node could not be spawned.
+    /// green) during an ordinary workspace run when OTP or the `dreamvm`
+    /// binary is absent, or a node could not be spawned. Missing OTP follows
+    /// the acceptance prerequisite policy.
     ///
     /// All nodes share ONE embedded EPMD on a fixed ephemeral port: the first
     /// DREAM daemon to boot binds it (`epmd_mode = "auto"`), the rest -- DREAM
@@ -546,22 +482,20 @@ impl ClusterLab {
             }
         }
 
-        let Some(otp_root) = mise_otp_root() else {
-            eprintln!(
-                "SKIP ClusterLab::boot: mise OTP 29.0.1 not installed. \
-                 Run `mise install` to provision the pinned toolchain."
-            );
-            return None;
-        };
+        let otp = require_otp("ClusterLab::boot")?;
         let Some(bin) = dream_cli_bin() else {
             eprintln!(
-                "SKIP ClusterLab::boot: `dreamvm-cli` binary not found next to the \
+                "SKIP ClusterLab::boot: `dreamvm` binary not found next to the \
                  test target. Build it with `cargo build -p dreamvm-cli`."
             );
             return None;
         };
 
-        let otp_ebins = collect_otp_ebin_dirs(&otp_root);
+        let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
+        let erl = specs
+            .iter()
+            .any(|spec| spec.kind == NodeKind::CBeam)
+            .then(|| otp_executable(&otp, "erl"));
         let dir = TempDir::new("boot");
 
         // One shared embedded EPMD port for the whole cluster.
@@ -611,8 +545,7 @@ impl ClusterLab {
                             .collect()
                     };
 
-                    // Pin the dist port in the toml so a `restart` re-registers
-                    // identically (R6 takeover restarts the same node).
+                    // Pin the distribution port so restart preserves identity.
                     let toml = write_dream_toml(
                         dir.path(),
                         &spec.name,
@@ -689,7 +622,11 @@ impl ClusterLab {
                         );
                         return None;
                     }
-                    match spawn_cbeam(&otp_root, epmd_port, spec) {
+                    match spawn_cbeam(
+                        erl.as_deref().expect("CBeam nodes require erl"),
+                        epmd_port,
+                        spec,
+                    ) {
                         Ok(guard) => cbeam_nodes.push(guard),
                         Err(e) => {
                             eprintln!(
@@ -719,9 +656,8 @@ impl ClusterLab {
     }
 
     /// Issue a generic `rpc:call(M, F, Args)` against `node` over the real dist
-    /// wire (via the `dreamvm-cli cluster rpc` control plane) and return the
-    /// reply term's printed form. Shells out exactly as r5b's
-    /// `query_app_status` shells out to `cluster app-status`.
+    /// wire (via the `dreamvm cluster rpc` control plane) and return the
+    /// reply term's printed form.
     ///
     /// `args` are SIMPLE term tokens (atoms / base-10 integers / `"strings"`);
     /// the verb parses them. Returns `Err` on a failed dial / non-zero exit.
@@ -877,7 +813,7 @@ impl ClusterLab {
         }
     }
 
-    // -- daemon lifecycle (R6 failover / takeover, global_converge survival) --
+    // -- daemon lifecycle ---------------------------------------------------
 
     /// The index of the DREAM daemon named `node` in `self.daemons` (panics on
     /// an unknown name -- a test bug, not an environment gap). The failover
@@ -893,8 +829,7 @@ impl ClusterLab {
     }
 
     /// Whether daemon `node`'s OS process is still running (has not crashed /
-    /// exited). The global_converge survival invariant polls this after each
-    /// churn round.
+    /// exited).
     pub fn is_alive(&mut self, node: &str) -> bool {
         let idx = self.daemon_index(node);
         self.daemons[idx].is_alive()
@@ -907,16 +842,14 @@ impl ClusterLab {
         self.daemons[idx].exit_status()
     }
 
-    /// `kill -9` daemon `node` (the R6 failover trigger: an abrupt SIGKILL so
-    /// the surviving peer observes `{nodedown, node}`). Idempotent.
+    /// Kill daemon `node` without orderly shutdown. Idempotent.
     pub fn kill9(&mut self, node: &str) {
         let idx = self.daemon_index(node);
         self.daemons[idx].kill9();
     }
 
-    /// Restart daemon `node` from its original config (the R6 takeover step:
-    /// the returning primary re-registers on its pinned dist port). Returns the
-    /// spawn error if the relaunch failed (a no-op if still running).
+    /// Restart daemon `node` from its original configuration and pinned
+    /// distribution port. A no-op if it is still running.
     pub fn restart(&mut self, node: &str) -> std::io::Result<()> {
         let idx = self.daemon_index(node);
         self.daemons[idx].restart()
@@ -1041,8 +974,7 @@ pub enum ProbeOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// Config writers (dist-only shape, lifted from r5b/r6 -- NOT the TLS shape in
-// harness/mod.rs)
+// Distribution-only configuration writers
 // ---------------------------------------------------------------------------
 
 /// Write a per-node `dream.toml`: node name, cookie, dist port, the shared
@@ -1110,7 +1042,7 @@ fn write_sys_config(dir: &Path, node: &str, body: &str) -> PathBuf {
     path
 }
 
-/// Spawn one `dreamvm-cli daemon` with the given config, optionally passing a
+/// Spawn one `dreamvm daemon` with the given config, optionally passing a
 /// `--sys-config`. Inherits stdout/stderr so a failing daemon's banner/error is
 /// visible in the test output (dev tooling: loud is good).
 fn spawn_daemon(
@@ -1150,7 +1082,7 @@ fn spawn_daemon(
 }
 
 // ---------------------------------------------------------------------------
-// C BEAM peer guard: one real `erl -name` node (the pinned mise OTP `erl`),
+// C BEAM peer guard: one real `erl -name` node from the selected OTP,
 // registered against the shared embedded EPMD, killed on drop so a panicking
 // assertion never leaks a `beam.smp`. `bin/erl` exec-chains into `beam.smp`
 // (no fork), so the spawned child PID *is* the VM -- killing it reaps the node
@@ -1178,11 +1110,9 @@ impl Drop for CBeamGuard {
 /// it came up. A `CBeam` node must not boot before the EPMD it registers
 /// against exists (`-start_epmd false` means `erl` will not bind one itself).
 ///
-/// This is THE readiness primitive that replaces fixed boot sleeps: a daemon
-/// that owns an embedded EPMD is "ready for peers to register" exactly when
-/// its EPMD port accepts connections. Polling that bound (instead of sleeping
-/// a fixed `Duration::from_millis(750)` that races under parallel load) keeps
-/// the boot deterministic regardless of host CPU pressure.
+/// A daemon that owns an embedded EPMD is ready for peers once its EPMD port
+/// accepts connections. Polling the port avoids fixed sleeps that race under
+/// host load.
 pub fn wait_tcp(port: u16, timeout: Duration) -> bool {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let deadline = Instant::now() + timeout;
@@ -1197,13 +1127,13 @@ pub fn wait_tcp(port: u16, timeout: Duration) -> bool {
     }
 }
 
-/// Boot a real `erl -name` C BEAM node from the pinned mise OTP, registered
+/// Boot a real `erl -name` C BEAM node from the selected OTP, registered
 /// against the shared embedded EPMD on `epmd_port`. `extra_ebins` become `-pa`
 /// code-path entries (so an rpc-driven driver module loads), `env` is applied
 /// on top of the inherited environment, and the node idles (`-noinput
 /// -noshell`, no halting `-eval`) until killed on drop.
-fn spawn_cbeam(otp_root: &Path, epmd_port: u16, spec: &NodeSpec) -> std::io::Result<CBeamGuard> {
-    let mut cmd = Command::new(otp_root.join("bin/erl"));
+fn spawn_cbeam(erl: &Path, epmd_port: u16, spec: &NodeSpec) -> std::io::Result<CBeamGuard> {
+    let mut cmd = Command::new(erl);
     cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
         .arg("-name")
         .arg(&spec.name)

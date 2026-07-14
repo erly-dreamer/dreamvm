@@ -101,9 +101,9 @@ erly-rpc = { workspace = true }
 erly-rpc-tokio = { workspace = true }
 thiserror = { workspace = true }
 dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
-# R5b 2-daemon distributed-app placement probe: the committed `r5_dist_app`
-# `.beam` fixtures are materialised into an ebin the spawned daemons load.
+# Acceptance fixtures and reference-toolchain discovery.
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 
 [lints]
 workspace = true

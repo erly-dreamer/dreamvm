@@ -12,7 +12,7 @@
 //!
 //! # What it proves (when green)
 //!
-//! Two REAL `dreamvm-cli daemon` OS processes (n1, n2) boot as seed peers over an
+//! Two real `dreamvm daemon` OS processes (n1, n2) boot as seed peers over an
 //! embedded EPMD. n1 loads a small `dist_spawn_initiator_drv` driver (compiled at
 //! TEST TIME via `erlc` into a temp ebin -- NOT a committed fixture, so this test
 //! never touches the shared `.beam` / provenance tree). A registered, trap_exit
@@ -52,11 +52,10 @@
 //!
 //! # Gating / self-skip
 //!
-//! Like R5b/R6/`dist_exit_link_e2e`: self-contained (compiles its own driver
-//! ebin, embedded EPMD via CB-5, no external `epmd`), runs under the default
-//! `cargo test -p dreamvm-acceptance`, and self-skips green when the mise OTP
-//! 29.0.1 toolchain or the `dreamvm-cli` binary is absent, or the cluster never
-//! forms (a sandboxed-loopback environment).
+//! The test is self-contained: it compiles its driver, uses embedded EPMD, and
+//! needs no external EPMD daemon. An ordinary workspace run may skip when OTP
+//! or the `dreamvm` binary is unavailable, or when the cluster cannot form in a
+//! sandboxed loopback environment.
 //!
 //! # History -- the DREAM-as-initiator arg-detach defect (now fixed)
 //!
@@ -86,6 +85,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use harness::cluster_lab::{ClusterLab, NodeSpec};
+use harness::{otp_executable, require_otp};
 
 // ---------------------------------------------------------------------------
 // Test-local driver source, compiled at TEST TIME (no committed fixture).
@@ -216,21 +216,8 @@ await_down(ReqId, ChildPid) ->
 "#;
 
 // ---------------------------------------------------------------------------
-// Toolchain discovery (self-skip) -- shared shape with cluster_lab.
+// Toolchain discovery
 // ---------------------------------------------------------------------------
-
-/// The mise OTP 29.0.1 install root, or `None` (skip) when absent.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// The `erlc` binary in the mise OTP root, or `None` when absent.
-fn erlc_bin(otp_root: &Path) -> Option<PathBuf> {
-    let p = otp_root.join("bin/erlc");
-    p.is_file().then_some(p)
-}
 
 // ---------------------------------------------------------------------------
 // Throwaway temp dir (the driver source + compiled ebin), removed on drop.
@@ -298,14 +285,10 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
 
 #[test]
 fn dream_as_initiator_spawn_request_daemon_to_daemon() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP dist_spawn_initiator: mise OTP 29.0.1 not installed.");
+    let Some(otp) = require_otp("dist_spawn_initiator") else {
         return;
     };
-    let Some(erlc) = erlc_bin(&otp_root) else {
-        eprintln!("SKIP dist_spawn_initiator: erlc not found in the OTP root.");
-        return;
-    };
+    let erlc = otp_executable(&otp, "erlc");
 
     let dir = TempDir::new("cluster");
     let Some(driver_ebin) = build_driver_ebin(dir.path(), &erlc) else {
@@ -329,7 +312,7 @@ fn dream_as_initiator_spawn_request_daemon_to_daemon() {
     ];
 
     let Some(lab) = ClusterLab::boot(&specs) else {
-        // boot() already printed the skip reason (no mise OTP / no binary).
+        // boot() already printed the skip reason.
         return;
     };
 

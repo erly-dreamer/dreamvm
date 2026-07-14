@@ -1,11 +1,8 @@
 //! OS-process orchestration support for acceptance clusters.
 //!
-//! Everything here drives *real* processes and sockets: a private `epmd`, three
-//! `dreamvm daemon` children, and TLS clients. Nothing
-//! is mocked. The guards (`EpmdGuard`, `DaemonGuard`) tear their process down on
-//! drop, so a panicking assertion still cleans up -- no leaked daemons or held
-//! EPMD port. `Cluster` owns all the guards and drops them in declaration order
-//! (daemons first, then epmd).
+//! The harness drives real processes and sockets: a private `epmd`, DREAM
+//! daemon children, and TLS clients. Process guards clean up on drop so a
+//! failing assertion does not leave daemons or an EPMD port behind.
 
 #![allow(dead_code)]
 
@@ -22,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_acceptance::prerequisite::{require, unavailable};
+use dreamvm_test_toolchain::OtpInstallation;
 
 /// The shared cluster cookie. All three daemons + any prober use this.
 pub const COOKIE: &str = "g1acceptancecookie";
@@ -35,39 +33,40 @@ pub const NODE_NAMES: [&str; 3] = ["n1@127.0.0.1", "n2@127.0.0.1", "n3@127.0.0.1
 // Toolchain discovery and prerequisite reporting
 // ---------------------------------------------------------------------------
 
-/// Build a `Command` for an OTP program, routed through `mise exec` when
-/// `ERLY_OTP_VERSION` is set (so CI runs against the pinned OTP), else plain.
-/// Mirrors the `dreamvm-distribution` test harness's `otp_command`.
-pub fn otp_command(program: &str) -> Command {
-    match std::env::var("ERLY_OTP_VERSION") {
-        Ok(version) if !version.trim().is_empty() => {
-            let mut cmd = Command::new("mise");
-            cmd.arg("exec")
-                .arg(format!("erlang@{}", version.trim()))
-                .arg("--")
-                .arg(program);
-            cmd
+/// Discover the OTP installation for an acceptance scenario.
+///
+/// Ordinary workspace runs may skip when no installation is available. The
+/// strict acceptance recipe turns the same absence into a failure. Once an
+/// installation is selected, callers must treat missing contents as an error.
+pub fn require_otp(context: &str) -> Option<OtpInstallation> {
+    match OtpInstallation::discover() {
+        Ok(otp) => Some(otp),
+        Err(error) => {
+            unavailable(format!("{context}: {error}"));
+            None
         }
-        _ => Command::new(program),
     }
 }
 
-/// Whether `epmd` is runnable. Tests self-skip (return green) when this is
-/// `false`, printing why -- a headless box without the mise OTP toolchain must
-/// not fail the suite.
+/// Resolve a required executable from an already selected OTP installation.
+///
+/// A selected installation missing one of its expected tools is malformed and
+/// must fail rather than disguising the problem as an unavailable environment.
+pub fn otp_executable(otp: &OtpInstallation, program: &str) -> PathBuf {
+    otp.executable(program)
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Whether `epmd` can be selected for this run.
 pub fn epmd_available() -> bool {
-    match otp_command("epmd").arg("-version").output() {
-        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
-        Err(_) => {
-            unavailable(
-                "`epmd` is not runnable on PATH; run `mise install` to install the pinned OTP toolchain",
-            );
-            false
-        }
-    }
+    let Some(otp) = require_otp("epmd prerequisite") else {
+        return false;
+    };
+    let _ = otp_executable(&otp, "epmd");
+    true
 }
 
-/// Locate the release `dreamvm-cli` binary the `just acceptance` recipe builds.
+/// Locate the release `dreamvm` binary the `just acceptance` recipe builds.
 ///
 /// The integration test runs from the crate dir; the workspace `target/` is two
 /// levels up (`crates/dreamvm-acceptance/` -> workspace root). An explicit
@@ -93,15 +92,11 @@ pub fn dream_cli_bin() -> Option<PathBuf> {
 
 /// A private `epmd` daemon on an EPHEMERAL port, killed on drop.
 ///
-/// The daemon now takes a `--epmd-address` (#53), so the harness no longer has
-/// to seize the well-known port 4369 -- it runs a private epmd on an OS-assigned
-/// ephemeral port and points the three daemons at it via `--epmd-address`. This
-/// stops the EPMD-contention flake observed at G1a / C5 / the ERLY-4 merge gate:
-/// parallel dist clusters (sibling agents, the per-crate dist tests) each own a
-/// private port instead of fighting over 4369. The node/dist integration tests
-/// already do this; the daemon knob lets the acceptance harness join them.
+/// The harness uses an OS-assigned port and points every daemon at it through
+/// `--epmd-address`, so parallel clusters do not contend for port 4369.
 pub struct EpmdGuard {
     child: Child,
+    epmd: PathBuf,
     port: u16,
 }
 
@@ -110,12 +105,14 @@ impl EpmdGuard {
     /// connections. Returns `None` if it could not be spawned or did not come
     /// up in time.
     pub fn start() -> Option<Self> {
+        let otp = require_otp("private EPMD")?;
+        let epmd = otp_executable(&otp, "epmd");
         // Grab an OS-assigned free port, then drop the listener so epmd can bind
         // it. A small race window remains (another process could grab it first),
         // but on a loopback test box it is negligible and the wait-loop below
         // catches a failed bind by timing out (-> skip, not a false failure).
         let port = free_port();
-        let child = otp_command("epmd")
+        let child = Command::new(&epmd)
             .arg("-daemon")
             .arg("-relaxed_command_check")
             .arg("-port")
@@ -134,10 +131,10 @@ impl EpmdGuard {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Some(Self { child, port })
+        Some(Self { child, epmd, port })
     }
 
-    /// The `host:port` address string to pass to `dreamvm-cli daemon
+    /// The `host:port` address string to pass to `dreamvm daemon
     /// --epmd-address`.
     pub fn address(&self) -> String {
         format!("127.0.0.1:{}", self.port)
@@ -147,7 +144,7 @@ impl EpmdGuard {
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
         // Best-effort: ask epmd to stop, then reap our child.
-        let _ = otp_command("epmd")
+        let _ = Command::new(&self.epmd)
             .arg("-port")
             .arg(self.port.to_string())
             .arg("-kill")
@@ -166,12 +163,12 @@ impl Drop for EpmdGuard {
 /// Returns the file path. Lives in `dir`, which the caller (the PKI / cluster)
 /// keeps alive for the run.
 ///
-/// `code_paths` (Phase 6.1+): the OTP / Elixir / acceptance-app ebin
+/// `code_paths`: the OTP, Elixir, and acceptance-application ebin
 /// directories the daemon must add to its runtime code path so the Phoenix
 /// supervision tree's modules auto-load. Empty for the dist-only cluster
 /// tests; non-empty when `start_apps` includes the acceptance app.
 ///
-/// `start_apps` (Phase 6.0+): the OTP applications the daemon runs
+/// `start_apps` lists the OTP applications the daemon runs
 /// `application:ensure_all_started/1` for after boot. The cluster tests use
 /// `["dream_acceptance"]` to bring the Phoenix endpoint up; the dist-only
 /// tests pass an empty list.
@@ -244,15 +241,14 @@ fn write_dream_toml(
 
 /// Write a per-node `sys.config` carrying the Phoenix endpoint env override.
 ///
-/// Phase 6.2: the committed `config/config.exs` sets `server: false`, so the
+/// The committed `config/config.exs` sets `server: false`, so the
 /// endpoint supervisor starts without the Bandit listener. The daemon ingests
 /// this file via `--sys-config` BEFORE `application:ensure_all_started/1`, so
 /// the override wins over the compile-time baseline -- same pattern an
-/// operator uses to per-environment customise an OTP release.
+/// operator uses to customize an OTP release for an environment.
 ///
 /// The endpoint runs HTTPS only (`http: false`, `https: [...]`) using the
-/// shared cluster HTTPS leaf cert/key. Phase 6.2's crypto-BIF lift
-/// (`crypto:supports/{0,1}` + `ssl:sockname/1`) unblocked this path.
+/// shared cluster HTTPS leaf cert and key.
 fn write_sys_config(
     dir: &Path,
     idx: usize,
@@ -270,9 +266,9 @@ fn write_sys_config(
     // single-quoting; ASCII atoms unquoted is standard OTP shape.
     // ThousandIsland defaults to 100 acceptors per listener; for a single
     // GET probe over a 3-node cluster that's 300 acceptor-spawn rounds
-    // dominating the boot budget. 5 is plenty for the G1b assertions
-    // (LiveView mount + cross-node PubSub broadcast + Presence diff +
-    // rolling reload) -- each test opens at most 3 concurrent connections.
+    // dominating the boot budget. Five is enough for the LiveView, PubSub,
+    // Presence, and rolling-reload scenarios, which open at most three
+    // concurrent connections.
     let text = format!(
         "[\n  \
          {{dream_acceptance, [\n    \
@@ -332,16 +328,14 @@ fn free_port() -> u16 {
 // Daemon guard
 // ---------------------------------------------------------------------------
 
-/// One running `dreamvm-cli daemon` child, SIGTERM'd (then killed) on drop.
+/// One running `dreamvm daemon` child, SIGTERM'd (then killed) on drop.
 pub struct DaemonGuard {
     /// The node name this daemon registered.
     pub node: String,
     /// The dist port it was told to bind.
     pub dist_port: u16,
-    /// The Phoenix endpoint port (Phase 6.1) the daemon serves on, if the
-    /// cluster booted with the acceptance app. `None` for the dist-only
-    /// cluster shape (no `start_apps`). Plain HTTP at Phase 6.1; HTTPS once
-    /// the crypto-BIF expansion lands (Phase 6.2).
+    /// The Phoenix HTTPS port when the acceptance application is running.
+    /// `None` for a distribution-only cluster.
     pub endpoint_port: Option<u16>,
     child: Option<Child>,
 }
@@ -457,7 +451,7 @@ pub struct Cluster {
     pub daemons: Vec<DaemonGuard>,
     /// The generated PKI (CA + per-node dist certs + HTTPS cert).
     pub pki: ClusterPki,
-    /// The private EPMD's port (#53): the tests query `epmd -names -port <P>`.
+    /// The private EPMD port used by the cluster.
     pub epmd_port: u16,
     _epmd: EpmdGuard,
     _dir: TempDir,
@@ -469,7 +463,7 @@ impl Cluster {
         &self.daemons[idx].node
     }
 
-    /// The client-facing HTTPS cert/key paths for the G1b LiveView-over-TLS leg.
+    /// The client-facing HTTPS certificate and key paths.
     pub fn https_cert(&self) -> (&Path, &Path) {
         (&self.pki.https.cert_pem, &self.pki.https.key_pem)
     }
@@ -505,26 +499,18 @@ impl Drop for TempDir {
 /// Spawn the full 3-node cluster: generate the PKI, start epmd, write per-node
 /// `dream.toml`s, and launch three TLS-dist daemons health-gated on `--check`.
 ///
-/// Returns `None` (the caller self-skips) when `epmd`, the `dreamvm-cli`
+/// Returns `None` (the caller self-skips) when `epmd`, the `dreamvm`
 /// release binary, or `--check` health-gating is unavailable.
 ///
-/// Dist-only shape: no Phoenix acceptance app booted. For the G1a
-/// endpoint-listens and Phase 6.2 G1b assertions, use
-/// [`start_cluster_with_acceptance_app`] instead, which writes per-node
-/// code paths + a `sys.config` carrying the endpoint env override + a
-/// `[boot] start_apps = ["dream_acceptance"]` directive.
+/// This distribution-only shape does not start the Phoenix application. Use
+/// [`start_cluster_with_acceptance_app`] when the scenario needs the endpoint.
 pub fn start_cluster() -> Option<Cluster> {
     start_cluster_inner(None)
 }
 
-/// Spawn a single dist-less daemon with the Phoenix acceptance app
-/// (Phase 6.3 bisection harness). No EPMD registration, no dist
-/// listener, no seed nodes -- the daemon stands up only the Phoenix
-/// supervision tree + the HTTPS endpoint. The cluster behaviour
-/// (3-node TLS mesh, cross-node PubSub, Presence CRDT) is exercised
-/// by `start_cluster_with_acceptance_app`; the single-daemon shape
-/// is for isolating "daemon run-loop / TLS-accept substrate bug" from
-/// "cluster contention".
+/// Spawn one daemon with the Phoenix acceptance application but no node name,
+/// distribution listener, or seed nodes. This isolates endpoint behavior from
+/// cluster behavior.
 ///
 /// Returns the daemon (with its `endpoint_port` populated), the
 /// generated HTTPS cert/key paths the harness uses to dial the
@@ -669,12 +655,8 @@ pub const NO_DIST_LABEL: &str = "no-dist";
 /// no-node-name branch and uses the dist-less `drive_scheduler_until_
 /// signal` loop to drive the scheduler.
 ///
-/// This is the Phase 6.3 bisection variant: if `GET /` returns 200 here
-/// but not against the dist-enabled single-daemon variant, dist setup
-/// (more concretely: the dist-side supervised processes that share the
-/// process table with Phoenix) is the cause of the daemon-vs-probe
-/// substrate gap. If it fails too, the gap is independent of dist and
-/// lives somewhere else in the daemon binary path.
+/// Compare this with the distribution-enabled single-daemon variant to
+/// distinguish endpoint failures from interference by distribution processes.
 pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon> {
     let ebins = match acceptance_ebins() {
         Some(e) => e,
@@ -765,11 +747,11 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
 /// count with `DREAM_SERVING_STEAL=on` (steal-on-idle serving), its stdout+stderr
 /// captured to a log file the caller can grep.
 ///
-/// This is the shape the R6 serving steal-ON saturation gate needs: a multi-
-/// scheduler (`+S N`) serving daemon whose wind-down migration-count line
+/// This shape runs a multi-scheduler (`+S N`) serving daemon whose shutdown
+/// migration-count line
 /// (`daemon_cmd.rs`, emitted at teardown when `N > 1` under `DREAM_SERVING_STEAL=on`)
-/// is readable, so a test can assert that work actually migrated off the boot
-/// scheduler AND scan for the misrouted-reply signature. Identical to
+/// is readable, so a test can assert that work migrated off the boot scheduler
+/// and scan for the misrouted-reply signature. It matches
 /// [`start_single_daemon_no_dist_with_acceptance_app`] except it (a) forces the
 /// scheduler count via `DREAM_SCHEDULERS`, (b) opts serving into steal-on-idle via
 /// `DREAM_SERVING_STEAL=on`, and (c) captures the daemon's log into
@@ -997,13 +979,11 @@ fn write_single_node_toml(
     path
 }
 
-/// Spawn a 3-node cluster with the Phoenix acceptance app started on each
-/// node (Phase 6.1+). Each daemon's `dream.toml` carries the OTP / Elixir
+/// Spawn a three-node cluster with the Phoenix acceptance app on each node.
+/// Each daemon's `dream.toml` carries the OTP, Elixir,
 /// / `dream_acceptance` ebin paths so cross-module calls auto-load the
 /// supervision tree, and a per-node `sys.config` overrides the endpoint
-/// env to flip `server: false` -> `server: true` + inject a plain HTTP
-/// listener on a per-node port (HTTPS deferred to Phase 6.2 pending the
-/// full crypto-BIF surface).
+/// environment to enable an HTTPS listener on a per-node port.
 ///
 /// Returns `None` when the prerequisite ebins are not built
 /// (`just acceptance-fixtures` provisions them) or any other start_cluster
@@ -1051,9 +1031,7 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
     };
     let code_paths_slice: &[PathBuf] = code_paths.as_deref().unwrap_or(&[]);
 
-    // 1. Health-gate the binary itself: a `--check` on n1's config must exit 0
-    //    before we commit to spawning long-lived daemons. This is the G1
-    //    config-validation gate -- a bad binary or bad config fails fast here.
+    // Validate n1's launch configuration before spawning long-lived daemons.
     let probe_toml = write_dream_toml(
         dir.path(),
         0,
@@ -1122,8 +1100,8 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
         let mut cmd = Command::new(&bin);
         cmd.arg("daemon").arg("--config").arg(&toml);
 
-        // Phase 6.2: per-node sys.config carries the endpoint env override
-        // (server: true, HTTPS-only on a per-node port). Only written for
+        // Per-node sys.config carries the endpoint environment override
+        // (server: true, HTTPS-only on a per-node port). It is written only for
         // the acceptance-app shape; the dist-only cluster has no endpoint.
         // The HTTPS leaf cert + key come from the shared cluster PKI.
         let endpoint_port = if code_paths.is_some() {
@@ -1171,27 +1149,45 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
 /// tree. Returns `None` if any of the three roots is absent (the daemon
 /// would crash on first cross-module call into an unloaded module).
 ///
-/// Matches the discovery the in-process Phase 5 / 6 probes do
-/// (`crates/dreamvm/tests/phase5_phoenix_boot.rs`,
-/// `crates/dreamvm/tests/phase6_endpoint_bind.rs`).
 fn acceptance_ebins() -> Option<Vec<PathBuf>> {
-    let home = std::env::var_os("HOME")?;
-    let home_path = Path::new(&home);
-    let otp_root = home_path.join(".local/share/mise/installs/erlang/29.0.1");
-    let elixir_root = home_path.join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
+    let otp = require_otp("acceptance application code path")?;
+    let elixir_root = discover_elixir_root()?;
     let phoenix_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../acceptance/phoenix_app/_build/prod/lib")
         .canonicalize()
         .ok()?;
-    if !otp_root.is_dir() || !elixir_root.is_dir() || !phoenix_root.is_dir() {
+    if !phoenix_root.is_dir() {
         return None;
     }
 
-    let mut out: Vec<PathBuf> = Vec::new();
-    out.extend(collect_app_ebins(&otp_root.join("lib")));
+    let mut out = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
     out.extend(collect_app_ebins(&elixir_root.join("lib")));
     out.extend(collect_app_ebins(&phoenix_root));
     Some(out)
+}
+
+/// Resolve an Elixir installation from `DREAM_ELIXIR_ROOT` or `elixir` on
+/// `PATH`. An explicitly selected but incomplete root is a configuration error.
+fn discover_elixir_root() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("DREAM_ELIXIR_ROOT").map(PathBuf::from) {
+        assert!(
+            root.join("lib/elixir/ebin").is_dir(),
+            "DREAM_ELIXIR_ROOT={} has no lib/elixir/ebin directory",
+            root.display()
+        );
+        return Some(root);
+    }
+
+    let output = Command::new("elixir")
+        .args(["-e", "IO.write(:code.lib_dir(:elixir))"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let app_dir = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    let root = app_dir.parent()?.parent()?.to_path_buf();
+    root.join("lib/elixir/ebin").is_dir().then_some(root)
 }
 
 /// Walk one `lib/<app>/ebin` shape (OTP / Elixir install layout) and

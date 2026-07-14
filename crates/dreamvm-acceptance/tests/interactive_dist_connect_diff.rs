@@ -20,7 +20,7 @@
 //!
 //! # What this proves (when green)
 //!
-//! Against a REAL OTP 29.0.1 target node, an interactive `dreamvm erl -name ...
+//! Against a real OTP target node, an interactive `dreamvm erl -name ...
 //! -boot no_dot_erlang` shell (the native-host path):
 //!
 //!   * `net_kernel:connect_node('tgt@...')` returns `true`, and
@@ -31,7 +31,7 @@
 //!
 //! # Self-skip convention
 //!
-//! Self-skips GREEN when the mise OTP 29.0.1 toolchain or the `dreamvm` binary
+//! An ordinary workspace run may skip when OTP or the `dreamvm` binary
 //! is absent, when `epmd` will not start, or when an OTP-vs-OTP ORACLE dial
 //! cannot form loopback dist in this environment (a sandboxed-loopback box).
 //! Only a WRONG DREAM result -- `{error, not_supported}`, `false`, or a target
@@ -42,18 +42,15 @@
 //!   cargo test -p dreamvm-acceptance --test interactive_dist_connect_diff \
 //!       -- --test-threads=1
 
+mod harness;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// The mise OTP 29.0.1 install root, or `None` (skip) when absent.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
+use harness::{otp_executable, require_otp};
 
 /// Locate the `dreamvm` binary: `DREAM_CLI_BIN`, then next to this test's target
 /// dir (debug/release), then the sibling profile. Mirrors the ClusterLab
@@ -124,11 +121,10 @@ fn run_with_stdin(mut cmd: Command, stdin_data: &str, budget: Duration) -> Optio
 }
 
 /// Wait until `node` shows up in `epmd -names`, or the budget passes.
-fn epmd_has(otp_root: &Path, node_short: &str, budget: Duration) -> bool {
-    let epmd = otp_root.join("bin/epmd");
+fn epmd_has(epmd: &Path, node_short: &str, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
-        if let Ok(out) = Command::new(&epmd).arg("-names").output() {
+        if let Ok(out) = Command::new(epmd).arg("-names").output() {
             let text = String::from_utf8_lossy(&out.stdout);
             if text.contains(&format!("name {node_short} at port")) {
                 return true;
@@ -141,20 +137,15 @@ fn epmd_has(otp_root: &Path, node_short: &str, budget: Duration) -> bool {
 
 #[test]
 fn interactive_dream_erl_connect_node_dials_out() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP interactive_dist_connect_diff: mise OTP 29.0.1 not installed");
+    let Some(otp) = require_otp("interactive_dist_connect_diff") else {
         return;
     };
     let Some(dream) = dream_bin() else {
         eprintln!("SKIP interactive_dist_connect_diff: dreamvm binary not found");
         return;
     };
-    let erl = otp_root.join("bin/erl");
-    let epmd = otp_root.join("bin/epmd");
-    if !erl.is_file() || !epmd.is_file() {
-        eprintln!("SKIP interactive_dist_connect_diff: mise erl/epmd missing");
-        return;
-    }
+    let erl = otp_executable(&otp, "erl");
+    let epmd = otp_executable(&otp, "epmd");
 
     // Unique node short-names (epmd is process-global) so parallel/repeat runs
     // do not collide.
@@ -185,7 +176,7 @@ fn interactive_dream_erl_connect_node_dials_out() {
     };
     let _target = Reaped(child);
 
-    if !epmd_has(&otp_root, &tgt_short, Duration::from_secs(15)) {
+    if !epmd_has(&epmd, &tgt_short, Duration::from_secs(15)) {
         eprintln!(
             "SKIP interactive_dist_connect_diff: OTP target never registered in epmd \
              (sandboxed-loopback environment)"
@@ -223,7 +214,7 @@ fn interactive_dream_erl_connect_node_dials_out() {
             "-boot",
             "no_dot_erlang",
         ])
-        .env("DREAM_OTP_ROOT", &otp_root);
+        .env("DREAM_OTP_ROOT", otp.root());
     let script = format!(
         "io:format(\"DREAM_CONNECT=~p~n\", [net_kernel:connect_node('{tgt}')]).\n\
          io:format(\"DREAM_NODES=~p~n\", [nodes()]).\n\

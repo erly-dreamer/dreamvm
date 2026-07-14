@@ -24,12 +24,12 @@
 //!
 //! # What this proves (when green)
 //!
-//! Against a REAL OTP 29.0.1 pinger, a scripted-boot `dreamvm erl -name ... -boot
+//! Against a real OTP pinger, a scripted-boot `dreamvm erl -name ... -boot
 //! no_dot_erlang` TARGET node answers `net_adm:ping(DreamNode) -> pong`.
 //!
 //! # Self-skip convention
 //!
-//! Self-skips GREEN when the mise OTP 29.0.1 toolchain or the `dreamvm` binary
+//! An ordinary workspace run may skip when OTP or the `dreamvm` binary
 //! is absent, when `epmd` will not start, or when an OTP-vs-OTP ORACLE ping
 //! cannot form loopback dist in this environment (a sandboxed-loopback box).
 //! The oracle ping is the gate: it proves the environment CAN form dist, so a
@@ -40,18 +40,15 @@
 //!   cargo test -p dreamvm-acceptance --test inbound_ping_diff \
 //!       -- --test-threads=1
 
+mod harness;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// The mise OTP 29.0.1 install root, or `None` (skip) when absent.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
+use harness::{otp_executable, require_otp};
 
 /// Locate the `dreamvm` binary: `DREAM_CLI_BIN`, then next to this test's target
 /// dir (debug/release), then the sibling profile.
@@ -126,11 +123,10 @@ fn run_with_stdin(mut cmd: Command, stdin_data: &str, budget: Duration) -> Optio
 }
 
 /// Wait until `node_short` shows up in `epmd -names`, or the budget passes.
-fn epmd_has(otp_root: &Path, node_short: &str, budget: Duration) -> bool {
-    let epmd = otp_root.join("bin/epmd");
+fn epmd_has(epmd: &Path, node_short: &str, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
-        if let Ok(out) = Command::new(&epmd).arg("-names").output() {
+        if let Ok(out) = Command::new(epmd).arg("-names").output() {
             let text = String::from_utf8_lossy(&out.stdout);
             if text.contains(&format!("name {node_short} at port")) {
                 return true;
@@ -178,20 +174,15 @@ fn otp_ping(
 
 #[test]
 fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP inbound_ping_diff: mise OTP 29.0.1 not installed");
+    let Some(otp) = require_otp("inbound_ping_diff") else {
         return;
     };
     let Some(dream) = dream_bin() else {
         eprintln!("SKIP inbound_ping_diff: dreamvm binary not found");
         return;
     };
-    let erl = otp_root.join("bin/erl");
-    let epmd = otp_root.join("bin/epmd");
-    if !erl.is_file() || !epmd.is_file() {
-        eprintln!("SKIP inbound_ping_diff: mise erl/epmd missing");
-        return;
-    }
+    let erl = otp_executable(&otp, "erl");
+    let epmd = otp_executable(&otp, "epmd");
 
     // Unique node short-names (epmd is process-global) so parallel/repeat runs
     // do not collide.
@@ -216,7 +207,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
         eprintln!("SKIP inbound_ping_diff: could not spawn OTP oracle target");
         return;
     };
-    if !epmd_has(&otp_root, &orc_tgt_short, Duration::from_secs(15)) {
+    if !epmd_has(&epmd, &orc_tgt_short, Duration::from_secs(15)) {
         eprintln!(
             "SKIP inbound_ping_diff: OTP oracle target never registered in epmd \
              (sandboxed-loopback environment)"
@@ -254,7 +245,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
             "-boot",
             "no_dot_erlang",
         ])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAM_OTP_ROOT", otp.root())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -271,7 +262,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
         _stdin: dream_stdin,
     };
 
-    if !epmd_has(&otp_root, &drm_short, Duration::from_secs(30)) {
+    if !epmd_has(&epmd, &drm_short, Duration::from_secs(30)) {
         eprintln!(
             "SKIP inbound_ping_diff: dream target never registered in epmd \
              (boot did not complete in time)"

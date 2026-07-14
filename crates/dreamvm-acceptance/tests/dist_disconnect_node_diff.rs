@@ -21,7 +21,7 @@
 //!
 //! # What it proves (when green)
 //!
-//! Two real `dreamvm-cli daemon` OS processes (n1, n2) boot as seed peers over
+//! Two real `dreamvm daemon` OS processes (n1, n2) boot as seed peers over
 //! an embedded EPMD, each loading the SAME `dist_exit_link_drv` fixture the
 //! natural-nodedown differential uses. n1's registered `trap_exit` coordinator
 //! links to a fresh pid on n2 (`link_remote/1`). n1 then calls
@@ -40,15 +40,12 @@
 //!
 //! # Why this is NOT behind `#![cfg(acceptance)]`
 //!
-//! Same rationale as `dist_exit_link_e2e` / R5b / R6: self-contained
-//! (materialises the driver ebin from the committed `.beam` fixture, embedded
-//! EPMD, no external `epmd`), so it RUNS under the default
-//! `cargo test -p dreamvm-acceptance`, self-skipping green when the mise OTP
-//! toolchain or the `dreamvm-cli` binary is absent or loopback dist is blocked.
-//!
-//! The harness here is a deliberate near-copy of `dist_exit_link_e2e`'s (the
-//! same "shared shape with R5b/R6" duplication that file documents): keeping it
-//! self-contained avoids perturbing that proven gate.
+//! The test is self-contained: it materializes the committed driver fixture,
+//! uses embedded EPMD, and needs no external EPMD daemon. An ordinary workspace
+//! run may skip when OTP or the `dreamvm` binary is unavailable, or when the
+//! environment blocks loopback distribution.
+
+mod harness;
 
 use std::io::Write as _;
 use std::net::TcpListener;
@@ -61,31 +58,13 @@ use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
 use erly_rpc_tokio::{AsyncClient, DriveError};
 use erly_symbols::{Atom, NodeName};
+use harness::require_otp;
 
 const COOKIE: &str = "discnodecookie";
 
 // ---------------------------------------------------------------------------
-// Toolchain + binary discovery (self-skip) -- shared shape with delx e2e.
+// Binary discovery
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(otp_root.join("lib")) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn dream_cli_bin() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
@@ -384,10 +363,10 @@ struct Cluster {
 /// Boot n1 + n2 as seed peers loading the driver, dial both as hidden RPC
 /// nodes, and start the coordinator on each. Returns `None` (caller self-skips
 /// green) when the toolchain / binary is absent or the cluster never forms.
-fn boot_cluster(bin: &Path, otp_root: &Path) -> Option<Cluster> {
+fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
     let dir = TempDir::new("cluster");
     let drv_ebin = build_drv_ebin(dir.path());
-    let mut code_paths = collect_otp_ebin_dirs(otp_root);
+    let mut code_paths = otp_ebins.to_vec();
     code_paths.push(drv_ebin);
 
     let epmd_port = free_port();
@@ -496,12 +475,12 @@ async fn spawn_target(c2: &DaemonClient, tag: &'static str) -> Term {
 /// (oracle: the `nodedown` step's `noconnection`).
 #[test]
 fn disconnect_node_delivers_noconnection_link_exit_matching_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP dist_disconnect_node_diff: mise OTP 29.0.1 not installed.");
+    let Some(otp) = require_otp("dist_disconnect_node_diff") else {
         return;
     };
+    let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
     let Some(bin) = dream_cli_bin() else {
-        eprintln!("SKIP dist_disconnect_node_diff: `dreamvm-cli` binary not found.");
+        eprintln!("SKIP dist_disconnect_node_diff: `dreamvm` binary not found.");
         return;
     };
 
@@ -511,7 +490,7 @@ fn disconnect_node_delivers_noconnection_link_exit_matching_c_beam() {
         "oracle nodedown reason must be noconnection"
     );
 
-    let Some(cluster) = boot_cluster(&bin, &otp_root) else {
+    let Some(cluster) = boot_cluster(&bin, &otp_ebins) else {
         return;
     };
     let Cluster {

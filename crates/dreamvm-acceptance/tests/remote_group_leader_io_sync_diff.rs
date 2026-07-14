@@ -1,5 +1,5 @@
 //! REMOTE group-leader `io:format` SYNCHRONY differential: DREAM 2-daemon
-//! cluster vs C BEAM (OTP 29.0.1, mise-pinned).
+//! cluster vs C BEAM using the selected reference OTP installation.
 //!
 //! # What this proves (when green)
 //!
@@ -40,7 +40,7 @@
 //! # Gating / self-skip
 //!
 //! Self-contained (compiles its own driver ebin, embedded EPMD) and self-skips
-//! green when the mise OTP 29.0.1 toolchain or the `dreamvm` binary is absent,
+//! green when OTP or the `dreamvm` binary is absent,
 //! or the cluster never forms (a sandboxed-loopback environment).
 
 mod harness;
@@ -51,6 +51,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use harness::cluster_lab::{ClusterLab, NodeSpec};
+use harness::{otp_executable, require_otp};
 
 const DRIVER_MODULE: &str = "rgl_io_drv";
 
@@ -103,24 +104,8 @@ b(false) -> "false".
 "#;
 
 // ---------------------------------------------------------------------------
-// Toolchain discovery (self-skip).
+// Toolchain discovery
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn erlc_bin(otp_root: &Path) -> Option<PathBuf> {
-    let p = otp_root.join("bin/erlc");
-    p.is_file().then_some(p)
-}
-
-fn erl_bin(otp_root: &Path) -> Option<PathBuf> {
-    let p = otp_root.join("bin/erl");
-    p.is_file().then_some(p)
-}
 
 // ---------------------------------------------------------------------------
 // Throwaway temp dir (driver source + compiled ebin + oracle escript).
@@ -181,7 +166,7 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
 /// OTP oracle: the escript node is the CALLER; it spawns n1 + n2 `peer` nodes,
 /// connects them, then `rpc:call(N1, run, [N2])`. Returns the parsed `key ->
 /// bool-string` map, or `None` if peers could not boot (sandbox).
-fn otp_oracle(dir: &Path, erl: &Path, ebin: &Path) -> Option<BTreeMap<String, String>> {
+fn otp_oracle(dir: &Path, escript_bin: &Path, ebin: &Path) -> Option<BTreeMap<String, String>> {
     let escript = dir.join("oracle.escript");
     let body = format!(
         r#"#!/usr/bin/env escript
@@ -207,8 +192,7 @@ main(_) ->
     );
     std::fs::write(&escript, body).expect("write oracle escript");
 
-    let escript_bin = erl.parent()?.join("escript");
-    let out = Command::new(&escript_bin).arg(&escript).output().ok()?;
+    let out = Command::new(escript_bin).arg(&escript).output().ok()?;
     if !out.status.success() {
         eprintln!(
             "SKIP remote_group_leader_io_sync_diff: OTP oracle failed (no peer node?): {}",
@@ -261,14 +245,11 @@ fn decode_charlist(rendered: &str) -> Option<String> {
 #[test]
 #[ignore = "acceptance-tier: spawns an OTP peer + a 2-daemon DREAM cluster (~15s); flakes under full-workspace parallel load. Run via `cargo test -- --ignored` / `just acceptance`."]
 fn remote_group_leader_io_format_is_synchronous_like_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP remote_group_leader_io_sync_diff: mise OTP 29.0.1 not installed.");
+    let Some(otp) = require_otp("remote_group_leader_io_sync_diff") else {
         return;
     };
-    let (Some(erlc), Some(erl)) = (erlc_bin(&otp_root), erl_bin(&otp_root)) else {
-        eprintln!("SKIP remote_group_leader_io_sync_diff: erlc/erl not found in the OTP root.");
-        return;
-    };
+    let erlc = otp_executable(&otp, "erlc");
+    let escript = otp_executable(&otp, "escript");
 
     let dir = TempDir::new("cluster");
     let Some(driver_ebin) = build_driver_ebin(dir.path(), &erlc) else {
@@ -276,7 +257,7 @@ fn remote_group_leader_io_format_is_synchronous_like_c_beam() {
     };
 
     // 1. The OTP oracle (the C-BEAM reference).
-    let Some(oracle) = otp_oracle(dir.path(), &erl, &driver_ebin) else {
+    let Some(oracle) = otp_oracle(dir.path(), &escript, &driver_ebin) else {
         return;
     };
     // C BEAM's io:format is synchronous even to a remote group leader, so it

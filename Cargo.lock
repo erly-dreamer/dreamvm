@@ -1200,6 +1200,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-epmd",
  "dreamvm-test-fixtures",
+ "dreamvm-test-toolchain",
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",

@@ -17,7 +17,7 @@
 //!
 //! # What it proves (when green)
 //!
-//! Two REAL `dreamvm-cli daemon` OS processes (n1, n2) boot as seed peers over
+//! Two real `dreamvm daemon` OS processes (n1, n2) boot as seed peers over
 //! an embedded EPMD, each loading the `dist_exit_link_drv` fixture. A registered
 //! trap_exit coordinator runs on each. The probe drives the four live
 //! round-trips over `rpc:call` (n1 is the ACTOR, n2 hosts the TARGET):
@@ -34,7 +34,7 @@
 //!
 //! # Differential gate (ADR 0008)
 //!
-//! C BEAM running the IDENTICAL 2-node scenario (two real OTP `peer` nodes
+//! C BEAM running the same two-node scenario (two real OTP `peer` nodes
 //! loading the SAME `dist_exit_link_drv` source, driven through the SAME four
 //! steps) shows the same observable at each step. That reference is captured in
 //! the committed oracle
@@ -45,10 +45,9 @@
 //!
 //! # Why this is NOT behind `#![cfg(acceptance)]`
 //!
-//! Same rationale as R5b/R6: self-contained (materialises the driver ebin from
-//! the committed `.beam` fixture, embedded EPMD via CB-5, no external `epmd`),
-//! so it RUNS under the default `cargo test -p dreamvm-acceptance`, self-skipping
-//! green when the mise OTP toolchain or the `dreamvm-cli` binary is absent.
+//! The test is self-contained: it materializes the committed driver fixture,
+//! uses embedded EPMD, and needs no external EPMD daemon. An ordinary workspace
+//! run may skip when OTP or the `dreamvm` binary is unavailable.
 //!
 //! # Flake honesty
 //!
@@ -58,6 +57,8 @@
 //! loopback dist). If a future environment makes a step non-deterministic, pin
 //! the deterministic steps and `#[ignore]` the flaky one with a reason rather
 //! than committing a flaky gate.
+
+mod harness;
 
 use std::io::Write as _;
 use std::net::TcpListener;
@@ -70,31 +71,13 @@ use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
 use erly_rpc_tokio::{AsyncClient, DriveError};
 use erly_symbols::{Atom, NodeName};
+use harness::require_otp;
 
 const COOKIE: &str = "delxe2ecookie";
 
 // ---------------------------------------------------------------------------
-// Toolchain + binary discovery (self-skip) -- shared shape with R5b/R6.
+// Binary discovery
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(otp_root.join("lib")) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn dream_cli_bin() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("DREAM_CLI_BIN") {
@@ -430,10 +413,10 @@ struct Cluster {
 /// Boot n1 + n2 as seed peers loading the driver, dial both as hidden RPC
 /// nodes, and start the coordinator on each. Returns `None` (caller self-skips
 /// green) when the toolchain / binary is absent or the cluster never forms.
-fn boot_cluster(bin: &Path, otp_root: &Path) -> Option<Cluster> {
+fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
     let dir = TempDir::new("cluster");
     let drv_ebin = build_drv_ebin(dir.path());
-    let mut code_paths = collect_otp_ebin_dirs(otp_root);
+    let mut code_paths = otp_ebins.to_vec();
     code_paths.push(drv_ebin);
 
     let n1 = "n1@127.0.0.1";
@@ -564,12 +547,12 @@ async fn spawn_target(c2: &DaemonClient, tag: &'static str) -> Term {
 ///     the `noconnection` link-exit -- matching C BEAM.
 #[test]
 fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP dist_exit_link_e2e: mise OTP 29.0.1 not installed.");
+    let Some(otp) = require_otp("dist_exit_link_e2e") else {
         return;
     };
+    let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
     let Some(bin) = dream_cli_bin() else {
-        eprintln!("SKIP dist_exit_link_e2e: `dreamvm-cli` binary not found.");
+        eprintln!("SKIP dist_exit_link_e2e: `dreamvm` binary not found.");
         return;
     };
 
@@ -581,7 +564,7 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
         "oracle nodedown reason must be noconnection"
     );
 
-    let Some(mut cluster) = boot_cluster(&bin, &otp_root) else {
+    let Some(mut cluster) = boot_cluster(&bin, &otp_ebins) else {
         return; // self-skip already logged
     };
 
@@ -717,12 +700,12 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
 /// `..._preserves_remote_pid_creation`.
 #[test]
 fn dist_remote_link_exit_propagation_matching_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP dist_exit_link_e2e: mise OTP 29.0.1 not installed.");
+    let Some(otp) = require_otp("dist_exit_link_e2e") else {
         return;
     };
+    let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
     let Some(bin) = dream_cli_bin() else {
-        eprintln!("SKIP dist_exit_link_e2e: `dreamvm-cli` binary not found.");
+        eprintln!("SKIP dist_exit_link_e2e: `dreamvm` binary not found.");
         return;
     };
 
@@ -731,7 +714,7 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
     assert_eq!(o_link_die, "boom", "oracle link_die reason must be boom");
     assert_eq!(o_unlink, "none", "oracle unlink must be none (no EXIT)");
 
-    let Some(cluster) = boot_cluster(&bin, &otp_root) else {
+    let Some(cluster) = boot_cluster(&bin, &otp_ebins) else {
         return;
     };
     let Cluster {

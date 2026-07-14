@@ -1,5 +1,5 @@
 //! Cross-node `global` name-conflict differential: DREAM 2-daemon cluster vs
-//! C BEAM (OTP 29.0.1, mise-pinned).
+//! C BEAM using the selected reference OTP installation.
 //!
 //! # What this proves (when green)
 //!
@@ -31,7 +31,7 @@
 //!     on the peer via `code:get_object_code` + `erpc:call(N2, code,
 //!     load_binary, ...)` (the same load path `rpc_erpc_surface_diff` uses; the
 //!     master/peer round-trip rides `erpc` over real dist).
-//!   * **DREAM** -- two real `dreamvm-cli daemon` OS processes over the embedded
+//!   * **DREAM** -- two real `dreamvm daemon` OS processes over the embedded
 //!     EPMD, driven via the `cluster rpc` control plane (`rpc:call`).
 //!
 //! The battery token carries: `reg_local` (`yes`), `reg_peer` (`no`),
@@ -41,10 +41,9 @@
 //!
 //! # Self-skip convention
 //!
-//! Returns green (printing why) when the mise OTP 29.0.1 toolchain or the
-//! `dreamvm-cli` binary is absent, the OTP oracle cannot boot a peer node, or the
-//! 2-daemon cluster never forms (a sandboxed-loopback environment). Same pattern
-//! as `rpc_erpc_surface_diff` and `cluster_lab_smoke`.
+//! An ordinary workspace run may skip, printing why, when OTP or the `dreamvm`
+//! binary is unavailable, the OTP oracle cannot boot a peer node, or the
+//! two-daemon cluster cannot form in a sandboxed loopback environment.
 //!
 //! # Run
 //!
@@ -58,6 +57,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use harness::cluster_lab::{ClusterLab, NodeSpec};
+use harness::{otp_executable, require_otp};
 
 /// The test-time driver module name.
 const DRIVER_MODULE: &str = "gconf_battery";
@@ -124,25 +124,8 @@ count_name(Name) ->
 "#;
 
 // ---------------------------------------------------------------------------
-// Toolchain discovery (self-skip) -- shared shape with cluster_lab /
-// rpc_erpc_surface_diff.
+// Toolchain discovery
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn erlc_bin(otp_root: &Path) -> Option<PathBuf> {
-    let p = otp_root.join("bin/erlc");
-    p.is_file().then_some(p)
-}
-
-fn erl_bin(otp_root: &Path) -> Option<PathBuf> {
-    let p = otp_root.join("bin/erl");
-    p.is_file().then_some(p)
-}
 
 // ---------------------------------------------------------------------------
 // Throwaway temp dir (driver source + compiled ebin + oracle escript), removed
@@ -210,7 +193,7 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
 /// the ADR-0008 C-BEAM reference. Returns the parsed `key -> value` map, or `None`
 /// if the oracle could not run (no peer node -- a sandbox gap; the caller
 /// self-skips).
-fn otp_oracle(dir: &Path, erl: &Path, ebin: &Path) -> Option<BTreeMap<String, String>> {
+fn otp_oracle(dir: &Path, escript_bin: &Path, ebin: &Path) -> Option<BTreeMap<String, String>> {
     let escript = dir.join("oracle.escript");
     // The escript boots a `peer` n2, loads the driver binary on it from the
     // master's code server over dist, syncs the two registries, then runs the
@@ -243,8 +226,7 @@ main(_) ->
     );
     std::fs::write(&escript, body).expect("write oracle escript");
 
-    let escript_bin = erl.parent()?.join("escript");
-    let out = Command::new(&escript_bin).arg(&escript).output().ok()?;
+    let out = Command::new(escript_bin).arg(&escript).output().ok()?;
     if !out.status.success() {
         eprintln!(
             "SKIP global_conflict_diff: OTP oracle failed (no peer node?): {}",
@@ -303,14 +285,11 @@ fn decode_charlist(rendered: &str) -> Option<String> {
 #[ignore = "daemon-heavy cluster differential; run via just acceptance"]
 #[test]
 fn global_name_conflict_matches_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP global_conflict_diff: mise OTP 29.0.1 not installed.");
+    let Some(otp) = require_otp("global_conflict_diff") else {
         return;
     };
-    let (Some(erlc), Some(erl)) = (erlc_bin(&otp_root), erl_bin(&otp_root)) else {
-        eprintln!("SKIP global_conflict_diff: erlc/erl not found in the OTP root.");
-        return;
-    };
+    let erlc = otp_executable(&otp, "erlc");
+    let escript = otp_executable(&otp, "escript");
 
     let dir = TempDir::new("cluster");
     let Some(driver_ebin) = build_driver_ebin(dir.path(), &erlc) else {
@@ -319,7 +298,7 @@ fn global_name_conflict_matches_c_beam() {
 
     // 1. The OTP oracle (the C-BEAM reference). Boots its own n1 master + n2 peer;
     //    independent of the DREAM cluster.
-    let Some(oracle) = otp_oracle(dir.path(), &erl, &driver_ebin) else {
+    let Some(oracle) = otp_oracle(dir.path(), &escript, &driver_ebin) else {
         return; // otp_oracle logged the skip reason
     };
 
