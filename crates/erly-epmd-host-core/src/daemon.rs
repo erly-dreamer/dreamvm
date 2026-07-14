@@ -1,7 +1,7 @@
 //! The EPMD daemon state machine: request in, response + directive out.
 //!
 //! `EpmdDaemon` owns a [`Registry`] and turns a decoded [`Request`] into
-//! a [`RequestOutcome`] -- the bytes to write back and a [`ConnDirective`]
+//! a [`RequestOutcome`]: the bytes to write back and a [`ConnDirective`]
 //! telling the driver what to do with the connection afterwards. It owns
 //! no sockets and no clock beyond the injected [`CreationClock`]; the
 //! tokio driver does all I/O.
@@ -46,10 +46,10 @@ pub enum ConnDirective {
 /// connection directive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestOutcome {
-    /// Bytes to write back to the requester. `None` means "no reply" --
+    /// Bytes to write back to the requester. `None` means "no reply":
     /// OTP's `do_request` `return`s without replying on a refused
     /// non-local request; we never hit that path because the driver only
-    /// admits local peers, but the shape is kept faithful.
+    /// admits local peers, but the `Option` is kept for shape parity.
     pub reply: Option<Vec<u8>>,
     /// What to do with the connection.
     pub directive: ConnDirective,
@@ -156,7 +156,7 @@ impl<C: CreationClock> EpmdDaemon<C> {
     }
 
     /// `KILL_REQ`: OTP honours it only when no nodes are registered (and
-    /// always under `brutal_kill`, which we do not model -- a relaxed
+    /// always under `brutal_kill`, which we do not model; a relaxed
     /// command-check mode is out of scope). With nodes present it replies
     /// `b"NO"`; with an empty table it replies `b"OK"` and exits.
     ///

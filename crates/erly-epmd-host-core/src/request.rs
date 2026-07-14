@@ -70,7 +70,7 @@ pub struct Alive2Req {
 /// The 2-byte length prefix has already been consumed by the driver;
 /// `body` starts at the tag byte. Returns a [`RequestError`] for an empty
 /// frame, an unknown tag, a frame shorter than the tag's fixed header, or
-/// an internal length field that overruns the frame -- the conditions on
+/// an internal length field that overruns the frame: the conditions on
 /// which OTP's `do_request` abandons the request.
 pub fn decode_request(body: &[u8]) -> Result<Request, RequestError> {
     let &tag = body.first().ok_or(RequestError::Empty)?;

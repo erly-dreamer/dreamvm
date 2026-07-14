@@ -1,26 +1,98 @@
-//! Erlang Port Mapper Daemon (EPMD) sans-io daemon state machine.
+//! Sans-io server-side state machine for the Erlang Port Mapper Daemon
+//! (EPMD) protocol.
 //!
-//! The server-side completion of `erly-epmd`'s client: a registration
-//! table plus the request/response codec for the daemon side of the EPMD
-//! wire protocol. Owns no sockets, no timers, no runtime -- it is fed
-//! decoded requests and connection-close events and emits responses plus
-//! connection directives. The tokio listener (`erly-epmd-host-tokio`)
-//! drives the wire.
+//! Answer the EPMD requests a BEAM node sends when it registers itself,
+//! looks up another node, lists the table, or asks the daemon to stop.
+//! The daemon owns a registration table and the reply codec; you feed
+//! it decoded requests and connection-close events, and it returns reply
+//! bytes plus a directive telling you what to do with the connection.
 //!
-//! Reuses `erly-epmd`'s shared wire tags (`erly_epmd::tags`) and the
-//! `NodeType` / `Protocol` types so the two crates never diverge on the
-//! protocol constants. The daemon decodes exactly what the client encodes
-//! and encodes exactly what the client decodes.
+//! ## Quick start
 //!
-//! Reference: `erts/epmd/src/epmd_srv.c` (the OTP daemon) and
-//! `erts/doc/guides/erl_dist_protocol.md` (the EPMD wire-format spec).
+//! ```rust
+//! use erly_epmd::{NodeType, Protocol};
+//! use erly_epmd_host_core::{
+//!     Alive2Req, ConnDirective, ConnId, CreationClock, EpmdDaemon, Request,
+//! };
 //!
-//! See `docs/crates/erly-epmd-host-core.md` for full scope, the
-//! connection-liveness model, the creation-counter policy, and the test
-//! strategy.
+//! struct FixedClock(u32);
+//! impl CreationClock for FixedClock {
+//!     fn seed(&mut self) -> u32 { self.0 }
+//! }
 //!
-//! Layer 4 (sans-io protocol daemon over erly-epmd at layer 3) per ADR
-//! 0001 / 0009; sans-io per ADR 0002.
+//! let mut daemon = EpmdDaemon::new(4369, FixedClock(100));
+//!
+//! // Register a node from connection 1.
+//! let outcome = daemon.handle(ConnId(1), Request::Alive2(Alive2Req {
+//!     name: "alice".to_owned(),
+//!     port: 9100,
+//!     node_type: NodeType::Normal,
+//!     protocol: Protocol::TcpIpv4,
+//!     highest_version: 6,
+//!     lowest_version: 6,
+//!     extra: Vec::new(),
+//! }));
+//! assert_eq!(outcome.directive, ConnDirective::Keep);
+//!
+//! // Look up the node from a one-shot connection.
+//! let outcome = daemon.handle(ConnId(2), Request::PortPlease2 {
+//!     name: "alice".to_owned(),
+//! });
+//! assert!(outcome.reply.is_some());
+//! assert_eq!(outcome.directive, ConnDirective::Close);
+//!
+//! // Closing connection 1 unregisters the node.
+//! let dropped = daemon.connection_closed(ConnId(1));
+//! assert_eq!(dropped, vec!["alice".to_owned()]);
+//! ```
+//!
+//! ## Background
+//!
+//! EPMD is the Erlang Port Mapper Daemon. Every Erlang node registers
+//! with a local EPMD on startup, telling it the node name, listen port,
+//! and distribution-protocol version. When one node wants to talk to
+//! another, it asks EPMD for the target's port, the same role DNS plays
+//! for hostnames but for Erlang node names. A node stays registered for
+//! as long as its registration TCP connection stays open; closing that
+//! connection unregisters the node.
+//!
+//! **Sans-io** means this crate takes decoded requests in and gives
+//! reply bytes out, with no socket, no runtime, and no internal
+//! threads. Your code accepts connections, reads frames, feeds the
+//! daemon, and writes replies. The benefit is runtime neutrality: the
+//! same daemon works under blocking I/O, tokio, or any custom runtime.
+//!
+//! ## Main types
+//!
+//! - [`EpmdDaemon`] - the daemon state machine. Construct with
+//!   [`EpmdDaemon::new`], drive with [`EpmdDaemon::handle`] and
+//!   [`EpmdDaemon::connection_closed`].
+//! - [`Request`] / [`Alive2Req`] - decoded EPMD requests. Build
+//!   directly or parse wire bytes with [`decode_request`].
+//! - [`ConnDirective`] - what to do with the requesting connection
+//!   after writing the reply (keep open, close, close another
+//!   connection, stop the daemon).
+//! - [`Registry`] / [`NodeRecord`] - the registration table and a
+//!   single registered node's stored data.
+//! - [`CreationClock`] - trait supplying the seed for a new node's
+//!   creation counter. Inject a wall-clock in production, a fixed
+//!   value in tests.
+//! - [`RequestError`] - typed errors for malformed request frames.
+//!
+//! ## Related crates
+//!
+//! - `erly-epmd` - the client-side codec. Encodes requests and decodes
+//!   responses; this daemon is its server-side counterpart.
+//! - `erly-epmd-host-tokio` - ready-made tokio driver that accepts TCP
+//!   connections, frames requests, and drives this daemon.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io: no sockets, no timers, no runtime. The only injected
+//! dependency is [`CreationClock`]. The daemon does not do length-prefix
+//! framing; the driver strips the 2-byte prefix before calling
+//! [`decode_request`]. Responses carry no length prefix either; the
+//! daemon writes reply bytes directly, matching OTP's `epmd_srv`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -99,9 +171,9 @@ mod tests {
     /// registers it and the CLIENT decodes the daemon's reply; the client
     /// looks the node up via PORT_PLEASE2 and the daemon answers with the
     /// registered port; NAMES lists it; then the connection closes and the
-    /// node is gone. Pins the daemon's wire output to the client's
-    /// decoders (which are themselves pinned to OTP via the ADR-0008
-    /// epmd_oracle in erly-epmd).
+    /// node is gone. Pins the daemon's wire output on the client's
+    /// decoders (which are themselves pinned on OTP via the epmd_oracle
+    /// in erly-epmd).
     #[test]
     fn register_lookup_names_then_connection_close_drops_it() {
         let mut daemon = EpmdDaemon::new(EPMD_PORT, FixedClock(100));

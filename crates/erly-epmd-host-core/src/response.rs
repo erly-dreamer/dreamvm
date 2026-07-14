@@ -73,9 +73,9 @@ pub fn encode_port2_resp_not_found() -> Vec<u8> {
 /// Layout: a 4-byte big-endian EPMD port, then one
 /// `name <Name> at port <Port>\n` line per registered node.
 ///
-/// Reference: `epmd_srv.c:912-950`. The line syntax is load-bearing --
-/// `erl_epmd.erl` parses it; `epmd_srv.c:931-937` carries the matching
-/// "CAREFUL!!!" warning.
+/// Reference: `epmd_srv.c:912-950`. The line syntax must match exactly:
+/// `erl_epmd.erl` parses it, and `epmd_srv.c:931-937` carries the
+/// matching "CAREFUL!!!" warning.
 pub fn encode_names_resp<'a, I>(epmd_port: u16, entries: I) -> Vec<u8>
 where
     I: IntoIterator<Item = (&'a str, u16)>,

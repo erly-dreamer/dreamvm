@@ -188,7 +188,7 @@ impl<C: CreationClock> Registry<C> {
         self.nodes.remove(name).map(|rec| rec.conn)
     }
 
-    /// Drop every registration bound to `conn` -- the connection-liveness
+    /// Drop every registration bound to `conn`: the connection-liveness
     /// model. The runtime driver calls this when a connection closes
     /// (`epmd_srv.c:615-635` -> `node_unreg_sock`, `:1309`).
     ///
