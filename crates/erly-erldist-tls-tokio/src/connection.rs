@@ -467,7 +467,7 @@ impl TlsDistConnection {
     /// `erly_erldist_tokio::DistConnection::enqueue`).
     ///
     /// The non-flushing half of [`AsyncAdapter::send`]: where `send` encodes then
-    /// awaits a full [`flush_tls_write_buf`], this only appends the encoded frame
+    /// awaits a full flush of the write buffer, this only appends the encoded frame
     /// to the write buffer and returns immediately -- the bytes are driven onto
     /// the TLS stream later by [`Self::try_flush`] (or the next `send` / `poll`).
     /// This lets a caller accumulate frames and drive back-pressure off
@@ -534,11 +534,11 @@ impl TlsDistConnection {
     /// [`AsyncAdapter::poll`] call.
     ///
     /// OTP's `net_tick` mechanism (`dist_util.erl:con_loop`) works the
-    /// same way: ticks are sent unconditionally on the write path; the
-    /// read path (driven by the `poll` loop) is the only place where
-    /// inbound tick replies and the net_ticktime deadline are checked.
-    /// Merging both into a single method that then discards inbound
-    /// application frames is not OTP-faithful.
+    /// same way: ticks are sent on the write path, while the read path
+    /// (driven by the `poll` loop) is the only place where inbound tick
+    /// replies and the net_ticktime deadline are checked. Combining tick
+    /// and read into one method would discard pipelined application
+    /// frames; OTP keeps the two paths separate.
     pub async fn health_check(&mut self) -> Result<(), TlsDistTokioError> {
         if self.state.closed_signaled {
             return Err(TlsDistTokioError::Closed);

@@ -1,18 +1,92 @@
-//! Tokio TLS adapter for `erly-erldist`.
+//! Establish and drive the Erlang distribution protocol over TLS using tokio.
 //!
-//! Drives the sans-io [`Handshake`](erly_erldist::Handshake) and [`Connection`] state machines over
-//! `tokio-rustls` / `tokio::net::TcpStream`. TLS first, then the dist
-//! handshake, mirroring OTP's `inet_tls_dist` layering:
-//! `do_setup/7` (initiator) and `accept_one/3` (acceptor).
+//! This crate wraps the sans-io [`erly_erldist`] handshake and connection
+//! state machines with a `tokio-rustls` transport. Two peers complete a TLS
+//! handshake first, then run the standard distribution handshake inside the
+//! encrypted channel, mirroring OTP's `inet_tls_dist` layering.
 //!
-//! See `docs/crates/erly-erldist-tls-tokio.md` for full scope, performance
-//! budget, and open questions. Reference: `lib/kernel/src/inet_tls_dist.erl`
-//! (TLS dist adapter), `lib/kernel/src/dist_util.erl` (handshake and tick
-//! driver).
+//! ## Quick start
 //!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG over
-//! `erly-erldist-tokio` (also layer 5) and `erly-epmd-tokio` (also layer 5)
-//! per ADR 0009.
+//! ```no_run
+//! use erly_erldist_tls_tokio::{
+//!     DFlags, HandshakeIdentity, HandshakeRole, TlsClientMode, TlsConfig,
+//!     TlsConnectOptions, connect,
+//! };
+//! use erly_symbols::NodeName;
+//! use std::sync::Arc;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1")?,
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1")?;
+//!
+//! let tls = TlsConfig {
+//!     mode: TlsClientMode::ServerAuth {
+//!         root_store: Arc::new(rustls::RootCertStore::empty()),
+//!         additional_verifier: None,
+//!     },
+//!     server_name_override: None,
+//!     allowed_versions: vec![&rustls::version::TLS12],
+//!     require_ocsp_staple: false,
+//! };
+//! let options = TlsConnectOptions { tls, ..Default::default() };
+//!
+//! let mut conn = connect(&local, &peer, "cookie", &options).await?;
+//!
+//! // `conn` implements `erly_erldist::AsyncAdapter`; pass it to a dist
+//! // driver or RPC client that feeds it messages and polls for events.
+//! conn.health_check().await?;
+//! conn.close().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! BEAM nodes talk to each other over the distribution protocol: a
+//! challenge-response handshake that authenticates both nodes with a shared
+//! cookie, followed by a framed channel carrying process messages, monitor
+//! signals, and RPC traffic. By default OTP runs this over plaintext TCP.
+//! OTP's `inet_tls_dist` module inserts a TLS layer between the TCP socket
+//! and the distribution handshake, so the peers complete TLS first and then
+//! run the standard handshake inside the encrypted stream. This crate
+//! reproduces that layering in Rust: TLS via `tokio-rustls`, then the
+//! handshake and connection logic from [`erly_erldist`].
+//!
+//! ## Main entry points
+//!
+//! - [`connect`] - initiator side: EPMD lookup, TCP connect, TLS handshake,
+//!   then the distribution handshake. Returns a [`TlsDistConnection`].
+//! - [`bind`] and [`TlsDistListener`] - acceptor side: bind a listening
+//!   socket, register with EPMD, and accept inbound TLS distribution
+//!   connections.
+//! - [`TlsDistConnection`] - the established connection. It implements
+//!   `erly_erldist::AsyncAdapter`, so it can be handed to any dist driver or
+//!   RPC client built on top of `erly-erldist`.
+//! - [`TlsConfig`] and [`TlsServerConfig`] - select the verification posture
+//!   (server-auth, mutual-auth, or insecure) and the allowed TLS versions.
+//!   The `tls_config_*_from_pem_files` helpers build a config from PEM
+//!   material on disk.
+//!
+//! ## Related crates
+//!
+//! - [`erly_erldist`] - the sans-io handshake and connection state machines
+//!   this crate drives.
+//! - [`erly_erldist_tokio`] - the plaintext tokio sibling (no TLS).
+//! - `erly-erldist-tls-blocking` - the blocking TLS sibling with the same
+//!   configuration surface.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Tokio with `tokio-rustls` (pure-Rust TLS via the `ring` provider). No
+//! blocking I/O. TLS 1.2 is the default, matching OTP's `inet_tls_dist`;
+//! pass `&rustls::version::TLS13` in `allowed_versions` to opt into TLS 1.3.
+//! The `TlsClientMode::Insecure` and `TlsServerMode::Insecure` variants
+//! disable certificate verification and are intended for test fixtures.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
