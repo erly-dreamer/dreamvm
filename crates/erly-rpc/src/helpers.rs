@@ -34,7 +34,7 @@ use erly_etf::Term;
 ///
 /// Transport-level errors (nodedown observed by the dist layer, adapter I/O
 /// failure, RPC timeout) surface via the `?` on `run_rpc` and never reach
-/// `is_badrpc` -- they are produced before any reply term exists. The check
+/// `is_badrpc`: they are produced before any reply term exists. The check
 /// is purely for the "RPC completed and the callee returned `{badrpc, _}`"
 /// case, which is OTP's way of signalling a remote-side exception, undef,
 /// system_limit, nodedown observed at the rex worker, etc.
@@ -51,16 +51,15 @@ use erly_etf::Term;
 /// use erly_rpc::is_badrpc;
 ///
 /// // {badrpc, nodedown}
-/// let nodedown = Term::Atom(Atom::from_utf8(b"nodedown").unwrap());
+/// let nodedown = Term::Atom(Atom::known("nodedown"));
 /// let t = Term::Tuple(vec![
-///     Term::Atom(Atom::from_utf8(b"badrpc").unwrap()),
+///     Term::Atom(Atom::known("badrpc")),
 ///     nodedown.clone(),
 /// ]);
 /// assert_eq!(is_badrpc(&t), Some(&nodedown));
 ///
-/// // {ok, result} -- not a badrpc
-/// let ok = Term::Atom(Atom::from_utf8(b"ok").unwrap());
-/// let reply = Term::Tuple(vec![ok, Term::Nil]);
+/// // {ok, result}: not a badrpc
+/// let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), Term::Nil]);
 /// assert!(is_badrpc(&reply).is_none());
 /// ```
 pub fn is_badrpc(term: &Term) -> Option<&Term> {

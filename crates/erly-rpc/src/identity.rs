@@ -16,9 +16,9 @@ use erly_symbols::NodeName;
 ///
 /// `creation` is [`NonZeroU32`], enforcing at the type level that RPC
 /// over distribution requires the EPMD-assigned creation: `creation == 0`
-/// is the pre-distribution / local-encoding marker (ADR 0012; see the
-/// asymmetric [`erly_symbols::Pid`] case) and is not a valid
-/// distribution-tier identity. [`Rpc::new`] is therefore infallible.
+/// is the pre-distribution / local-encoding marker (see the asymmetric
+/// [`erly_symbols::Pid`] case) and is not a valid distribution-tier
+/// identity. [`Rpc::new`] is therefore infallible.
 ///
 /// [`Rpc::new`]: crate::Rpc::new
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -27,7 +27,7 @@ pub struct LocalCaller {
     pub node: NodeName,
     /// The creation counter assigned by EPMD at registration time.
     /// Non-zero by construction; see the type-level doc for the
-    /// protocol reasoning and ADR 0012 for the Pid asymmetry.
+    /// protocol reasoning.
     pub creation: NonZeroU32,
 }
 
@@ -38,9 +38,9 @@ impl LocalCaller {
     }
 
     /// Try to construct from a raw `u32` creation. Returns `None` if
-    /// `creation == 0` -- not a valid distribution-tier identity per
-    /// ADR 0012 (creation == 0 is the pre-distribution / local-encoding
-    /// marker; see `erly_symbols::Pid` doc for the asymmetric Pid case).
+    /// `creation == 0`: not a valid distribution-tier identity, since
+    /// zero is the pre-distribution / local-encoding marker (see the
+    /// asymmetric [`erly_symbols::Pid`] case).
     pub fn try_from_raw(node: NodeName, creation: u32) -> Option<Self> {
         NonZeroU32::new(creation).map(|c| Self::new(node, c))
     }
@@ -57,7 +57,7 @@ impl fmt::Display for ZeroCreation {
         write!(
             f,
             "handshake creation was zero; not valid for distribution-tier RPC \
-             (zero is the pre-distribution / local-encoding marker per ADR 0012)"
+             (zero is the pre-distribution / local-encoding marker)"
         )
     }
 }

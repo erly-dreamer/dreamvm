@@ -37,7 +37,7 @@ pub enum Status {
     ///
     /// For the legacy rex path the term is the reply from the remote
     /// gen_server. For `erpc_call`, the term is the raw reason from the
-    /// `MonitorPExit` / `PayloadMonitorPExit` event -- a tuple of the form
+    /// `MonitorPExit` / `PayloadMonitorPExit` event: a tuple of the form
     /// `{result_ref, Tag, Value}` or `{result_ref, error, Reason, Stack}`,
     /// or a non-tuple atom like `noconnection` when the dist channel breaks;
     /// non-tuple shapes surface via [`ErpcReply::Down(reason)`](ErpcReply::Down)
@@ -149,14 +149,14 @@ pub enum GenServerTarget {
 /// or the `{send_stdout_to_caller, CallerPid}` tuple used by hidden C-nodes to
 /// route stdout through a dedicated group-leader process.
 ///
-/// Reference: `lib/kernel/src/rpc.erl` -- `handle_call/3` (rex path,
+/// Reference: `lib/kernel/src/rpc.erl`, `handle_call/3` (rex path,
 /// lines 179-189) and `set_group_leader/1` (lines 327-328).
 #[derive(Debug, Clone, PartialEq)]
 pub enum GleaderSlot {
     /// Plain process pid for the group leader. OTP's rex worker calls
     /// `group_leader(Pid, self())` directly.
     Pid(Pid),
-    /// `{send_stdout_to_caller, CallerPid}` -- OTP's rex worker spawns a
+    /// `{send_stdout_to_caller, CallerPid}`: OTP's rex worker spawns a
     /// dedicated `cnode_call_group_leader` process and sets it as the group
     /// leader, routing stdout to `CallerPid` before sending the reply.
     SendStdoutToCaller(Pid),
@@ -247,7 +247,7 @@ enum PendingEntry {
 /// repeats. Each [`Rpc`] is a distinct caller "process" on our node, so it
 /// claims a unique slice of this counter at construction: a unique
 /// `self_pid` and a per-`Rpc` reference namespace that cannot collide with
-/// any other `Rpc`'s. One process-wide counter is sufficient -- references
+/// any other `Rpc`'s. One process-wide counter is sufficient: references
 /// and pids also carry the node atom, so distinct nodes never collide
 /// regardless. See `Rpc::new` / `Rpc::fresh_ref`.
 static NEXT_RPC_INSTANCE: AtomicU64 = AtomicU64::new(0);
@@ -259,9 +259,9 @@ static NEXT_RPC_INSTANCE: AtomicU64 = AtomicU64::new(0);
 /// or spawn-request-reference correlation.
 ///
 /// The state machine owns no sockets, no timers, and no runtime. The
-/// blocking adapter (`erly-erldist-blocking`, phase 4) drives the
-/// underlying [`erly_erldist::Connection`] and owns the per-pending
-/// deadline wheel.
+/// consumer drives the underlying [`erly_erldist::Connection`] (typically
+/// via `erly-erldist-blocking` or `erly-erldist-tokio`) and feeds the
+/// resulting dist events to [`Rpc::on_event`].
 #[derive(Debug)]
 pub struct Rpc {
     /// Synthesised once at `Rpc::new` time; reused for every call (one
@@ -418,12 +418,12 @@ impl Rpc {
     ///
     /// Unlike [`Rpc::new`], which synthesises a fabricated `self_pid` from a
     /// process-global counter, this binds the state machine to a pid the
-    /// caller already owns. The Node-bound construction path
-    /// (`erly_node_blocking::Node::start_X`) passes the real local pid allocated from
-    /// the Node's `ProcessRegistry`, so the wire `from` / `group_leader` is a
-    /// registered identity and peer-side `process_info` / IO routing become
-    /// honest (ADR 0022 / 0025). The reference namespace is still drawn from
-    /// the global counter, so references never collide across `Rpc`s.
+    /// caller already owns. Use this when the state machine is hosted inside
+    /// a process registry that allocates a real local pid: the wire `from`
+    /// and `group_leader` fields then carry a registered identity, and
+    /// peer-side `process_info` / IO routing behave as if a real local
+    /// process had issued the call. The reference namespace is still drawn
+    /// from the global counter, so references never collide across `Rpc`s.
     pub fn with_self_pid(local: LocalCaller, spawn_negotiated: bool, self_pid: Pid) -> Rpc {
         let instance = NEXT_RPC_INSTANCE.fetch_add(1, Ordering::Relaxed);
         Self::from_parts(
@@ -472,38 +472,37 @@ impl Rpc {
     /// subsequent `call` / `block_call` envelopes. Pass `Some(pid)` to
     /// route peer-side IO at a real responsive process (typically the
     /// peer's `user` group pid, obtained via `erlang:whereis(user)`),
-    /// or `None` to fall back to the legacy `self_pid` default.
+    /// or `None` to fall back to the `self_pid` default.
     ///
-    /// Has no effect on `_with_gleader` variants -- those still take
+    /// Has no effect on `_with_gleader` variants: those still take
     /// their pid argument as the explicit override and ignore this
     /// default.
     ///
-    /// ## Why consumers should call this once after handshake
+    /// ## When to call this
     ///
     /// The rex worker on the peer sets *its* group leader to the
     /// `Gleader` slot of the incoming `{call, M, F, A, Gleader}`
-    /// tuple (`rpc.erl:176`). The default of `self_pid` is a
-    /// synthesised pid with no real local process behind it; OTP's
-    /// peer-side BIFs that capture or inherit `group_leader()` (eprof's
-    /// gen_server inheritance, fprof's `#analyse{group_leader = ...}`
-    /// record, any `io:format/2` in the worker's spawn tree) then
-    /// write to that dead pid and either hang (no reply arrives) or,
-    /// for monitor-then-write paths, return `{error, terminated}` and
-    /// fall back to the next available GL. The `MONITOR_P_EXIT/noproc`
-    /// auto-reply (`Rpc::on_event`) keeps the *first* failure mode
-    /// from hanging, but it cannot stop the *second* `io:format/2`
-    /// at `eprof.erl:791` from blocking on the dead GL because that
-    /// call uses no explicit `Fd` and so never enters the
-    /// monitor-with-fallback path.
+    /// tuple (`rpc.erl:176`). When `Gleader` is the synthesised
+    /// `self_pid`, peer-side BIFs that capture or inherit
+    /// `group_leader()` (a gen_server spawned by the rex worker,
+    /// `fprof`'s `#analyse{group_leader = ...}` record, any
+    /// `io:format/2` in the worker's spawn tree) write to that
+    /// dead pid and either hang waiting for an `io_reply` that
+    /// never arrives or, for monitor-then-write paths, return
+    /// `{error, terminated}` and fall back to the next available
+    /// group leader.
     ///
-    /// Pointing the default at the peer-side `user` process makes
-    /// erly-rpc behave like `erpc` semantically: peer-side IO from
-    /// remote BIFs flows to the peer's own `user`, the same as it
-    /// would for a locally-initiated call.
+    /// The `MONITOR_P_EXIT { reason: noproc }` auto-reply queued by
+    /// [`Rpc::on_event`] keeps the first failure mode from hanging,
+    /// but it cannot rescue the second: an `io:format/2` with no
+    /// explicit `Fd` argument never enters the monitor-with-fallback
+    /// path. Pointing the default at the peer-side `user` process
+    /// routes peer-side IO to a real io server, matching `erpc`'s
+    /// behaviour for locally-initiated calls.
     ///
     /// Reference: `rpc.erl:173-200` (rex worker's `set_group_leader`),
     /// `eprof.erl:789-792` (the dual-write that exposes the inherited
-    /// GL).
+    /// group leader).
     pub fn set_default_gleader(&mut self, gleader: Option<Pid>) {
         self.gleader_override = gleader;
     }
@@ -525,11 +524,10 @@ impl Rpc {
     /// The fifth element (`Gleader` in OTP) is set to (in order of
     /// precedence) the pid most recently passed to
     /// [`Rpc::set_default_gleader`], or `self_pid` if no default has
-    /// been set. Live wrappers typically point the default at the
-    /// peer-side `user` pid at connect time so peer-side BIFs that
-    /// inherit or capture `group_leader()` write IO to a real
-    /// responsive io server (see `docs/upstream-footguns.md`
-    /// "`eprof:analyze/2` and `fprof:profile/1` hang ..."). Use
+    /// been set. Pointing the default at the peer-side `user` pid at
+    /// connect time routes peer-side IO from BIFs that inherit
+    /// `group_leader()` to a real io server; see
+    /// [`Rpc::set_default_gleader`] for the full rationale. Use
     /// [`Rpc::call_with_gleader`] for a per-call override.
     pub fn call(&mut self, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage) {
         self.call_impl(module, function, args, None)
@@ -582,31 +580,13 @@ impl Rpc {
     /// This crate has no real local process to serve as a group leader.
     /// The slot defaults to whatever was supplied to
     /// [`Rpc::set_default_gleader`] (typically the peer-side `user` pid,
-    /// set by the live wrappers at connect time so peer-side IO routes
-    /// to a real, responsive io server) or, when unset, falls back to
-    /// `self_pid` (the synthesised originator).
-    ///
-    /// With the default unset, output the remote function emits to its
-    /// explicit `Fd = Gleader` (e.g. `io:format(Fd, Format, Args)`)
-    /// reaches our `self_pid` as a `{io_request, From, Mref, _}` send;
-    /// OTP's peer-side `io.erl:1667 execute_request` first does
-    /// `erlang:monitor(process, OurFakePid)` and either (a) routes
-    /// `DOP_MONITOR_P` on the wire -- in which case [`Rpc::on_event`]
-    /// auto-replies `MONITOR_P_EXIT { reason: noproc }` (queued via
-    /// [`Rpc::take_outbound`], mirroring `dist.c:2340-2411`), or (b)
-    /// synthesises the `'DOWN'` locally on the peer node because the
-    /// runtime considers our pid's creation stale -- either way the
-    /// peer's `execute_request` returns `{error, terminated}` promptly
-    /// rather than hanging. The remote function's *subsequent*
-    /// `io:format/2` (no explicit `Fd`) and anything the worker spawns
-    /// inherit the worker's GL: with `set_default_gleader(Some(user_pid))`
-    /// that's the peer's real io server; without it, that's the dead
-    /// `self_pid` and the call hangs (see `docs/upstream-footguns.md`
-    /// "`eprof:analyze/2` and `fprof:profile/1` hang ..."). Consumers
-    /// that need IO routed back to a local process can use
-    /// [`Rpc::block_call_with_gleader`] with a real local pid (e.g.
-    /// from `erly-node-blocking`), mirroring the [`Rpc::call_with_gleader`] /
-    /// [`Rpc::call`] split.
+    /// set at connect time so peer-side IO routes to a real, responsive
+    /// io server) or, when unset, falls back to `self_pid` (the
+    /// synthesised originator). See [`Rpc::set_default_gleader`] for the
+    /// full rationale and the failure modes the default protects against.
+    /// Consumers that need IO routed back to a local process can use
+    /// [`Rpc::block_call_with_gleader`] with a real local pid, mirroring
+    /// the [`Rpc::call_with_gleader`] / [`Rpc::call`] split.
     ///
     /// Returns `(PendingId, DistMessage)` like [`Rpc::call`]; poll with
     /// [`Rpc::poll`] the same way.
@@ -908,13 +888,9 @@ impl Rpc {
     /// - `Status::Unknown` if the id was never issued or has already been
     ///   cancelled (both cases are indistinguishable after the first cancel).
     ///
-    /// Cancellation is clean: the entry is removed entirely. Late inbound
-    /// replies that arrive after cancel will find no index entry and be
-    /// silently ignored by the `?`-early-return in the correlators. The
-    /// defensive `None` arms in `resolve_if_not_cancelled` and
-    /// `handle_monitor_exit` also handle the case where some index entry
-    /// outlives the pending (which cannot happen given clean cancel, but the
-    /// arms remain as future-proof guards).
+    /// Cancellation is clean: the entry is removed entirely, so any late
+    /// inbound reply that arrives after cancel finds no index entry and is
+    /// silently dropped.
     pub fn cancel(&mut self, id: PendingId) -> Status {
         match self.pending.remove(&id) {
             None => Status::Unknown,
@@ -966,23 +942,23 @@ impl Rpc {
     ///
     /// Matches reply shapes for all pending families:
     ///
-    /// 1. `AliasSend { alias, message: {[alias|Mref], Reply} }` -- canonical OTP path.
-    /// 2. `Send { to: self_pid, message: {[alias|Mref], Reply} }` -- legacy path.
-    /// 3. `Send { to: self_pid, message: {reply_wrapper, Node, Reply} }` -- server_call path.
-    /// 4. `SpawnReply { request_id, result: Error(reason) }` -- erpc spawn-error.
-    /// 5. `MonitorPExit { ref_: request_id, reason }` -- erpc worker exit.
-    /// 6. `PayloadMonitorPExit { ref_: request_id, reason }` -- erpc worker exit (payload variant).
-    /// 7. `DistEvent::Closed` -- drains all pending state internally.
+    /// 1. `AliasSend { alias, message: {[alias|Mref], Reply} }`: canonical OTP path.
+    /// 2. `Send { to: self_pid, message: {[alias|Mref], Reply} }`: legacy path.
+    /// 3. `Send { to: self_pid, message: {reply_wrapper, Node, Reply} }`: server_call path.
+    /// 4. `SpawnReply { request_id, result: Error(reason) }`: erpc spawn-error.
+    /// 5. `MonitorPExit { ref_: request_id, reason }`: erpc worker exit.
+    /// 6. `PayloadMonitorPExit { ref_: request_id, reason }`: erpc worker exit (payload variant).
+    /// 7. `DistEvent::Closed`: drains all pending state internally.
     ///
     /// Also handles one inbound shape that has no pending entry: a peer
     /// `MONITOR_P` targeting [`Rpc::self_pid`]. The synthesised `self_pid`
-    /// has no real mailbox or monitor table on our side, so we mirror
-    /// OTP's runtime behaviour for a monitor against a non-existent local
-    /// pid: enqueue an immediate `MONITOR_P_EXIT` carrying reason
-    /// `noproc` onto the outbound queue (drainable via
+    /// has no real mailbox or monitor table on our side, so the state
+    /// machine mirrors OTP's runtime behaviour for a monitor against a
+    /// non-existent local pid: it enqueues an immediate `MONITOR_P_EXIT`
+    /// carrying reason `noproc` onto the outbound queue (drainable via
     /// [`Rpc::take_outbound`]). Without this auto-reply a peer that
-    /// monitors our fake Gleader before sending `io_request` (as
-    /// `io.erl:1667` does) hangs waiting for the `'DOWN'` that never
+    /// monitors the synthesised group leader before sending `io_request`
+    /// (as `io.erl:1667` does) hangs waiting for the `'DOWN'` that never
     /// arrives. See OTP `dist.c:2340-2411`'s `am_noproc` path.
     ///
     /// On a reply match the pending entry transitions to `Ready(reply)`
@@ -1185,7 +1161,7 @@ impl Rpc {
     /// `NodeDown`-shaped error carrying this reason rather than routing
     /// through an adapter-error path. That keeps the post-close error
     /// shape consistent across the call that first observed the close
-    /// and every call after it -- consumers matching on `NodeDown` to
+    /// and every call after it, so consumers matching on `NodeDown` to
     /// trigger reconnection logic see every post-close call.
     pub fn close_reason(&self) -> Option<&NodeDownReason> {
         self.close_reason.as_ref()
@@ -1198,25 +1174,23 @@ impl Rpc {
     /// Returns the drained [`PendingId`]s in ascending order so the caller
     /// can iterate them and clean up application-side state.
     ///
-    /// Entries still awaiting a reply (Awaiting, ServerCallAwaiting,
-    /// AwaitingSpawn, AwaitingExecute) are drained: a call with no reply
-    /// becomes `NodeDown`. **`Ready` entries are preserved**, however -- a
-    /// reply that has already arrived is still delivered to its caller even
-    /// though the connection then closed in the same event batch. This
-    /// mirrors OTP's `gen:call`: the `do_call` receive selects the reply
-    /// arm before the `{'DOWN', _, _, _, noconnection}` arm, and
+    /// Entries still awaiting a reply are drained: a call with no reply
+    /// becomes `NodeDown`. **`Ready` entries are preserved**, however: a
+    /// reply that has already arrived is still delivered to its caller
+    /// even though the connection then closed in the same event batch.
+    /// This mirrors OTP's `gen:call`: the `do_call` receive selects the
+    /// reply arm before the `{'DOWN', _, _, _, noconnection}` arm, and
     /// `demonitor(Mref, [flush])` purges the latent DOWN, so a reply the
-    /// remote computed and sent is never lost to a simultaneous nodedown
-    /// (`gen.erl` do_call). Draining a `Ready` entry here would silently
-    /// discard such a reply.
+    /// remote computed and sent is never lost to a simultaneous nodedown.
+    /// Draining a `Ready` entry here would silently discard such a reply.
     ///
     /// Cancelled calls are not present in the map (cancel removes the entry
     /// entirely), so they do not appear in the returned ids.
     ///
-    /// After this call both indices are empty (a `Ready` entry was already
+    /// After this call both indices are empty. A `Ready` entry was already
     /// removed from `alias_index` / `spawn_index` when it matched, so
-    /// clearing the indices does not orphan it -- it remains pollable in
-    /// `pending` by id).
+    /// clearing the indices does not orphan it; it remains pollable from
+    /// `pending` by id.
     pub fn on_disconnect(&mut self) -> Vec<PendingId> {
         self.alias_index.clear();
         self.spawn_index.clear();

@@ -1,4 +1,4 @@
-//! Canonical RPC call envelope shared across all phase-9.5 codec siblings.
+//! Canonical RPC call envelope shared across sibling BIF-codec crates.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -9,18 +9,17 @@ use erly_symbols::Atom;
 
 /// A fully-encoded RPC call ready to hand to [`crate::Rpc::call`].
 ///
-/// Each phase-9.5 codec crate (e.g. `erly-net-kernel`, `erly-global`,
-/// `erly-supervisor`, ...) exposes encoder functions that return this type.
-/// The caller feeds it directly to `Rpc::call`:
+/// Each sibling BIF-codec crate (for example `erly-net-kernel`,
+/// `erly-global`, `erly-supervisor`) exposes encoder functions that return
+/// this type. The caller feeds it directly to `Rpc::call`:
 ///
 /// ```ignore
 /// let env = erly_net_kernel::encode_get_state_call();
 /// let (id, msg) = rpc.call(env.module, env.function, env.args);
 /// ```
 ///
-/// Defined here (in `erly-rpc`) rather than in each codec sibling so the
-/// type is identical across crates with no conversion overhead. Per ADR 0011
-/// (consolidation-sweep enumeration discipline): identity types live once.
+/// Defined here rather than in each codec sibling so the type is identical
+/// across crates with no conversion overhead.
 #[derive(Debug, Clone)]
 pub struct RpcEnvelope {
     /// The module to invoke on the remote node.
