@@ -1,4 +1,4 @@
-# Running the Rust interop acceptance example
+# Rust interop acceptance
 
 Tokenboard is a Phoenix LiveView application backed by native Rust services.
 It shows BEAM code and Rust code sharing ordinary OTP protocols: Elixir
@@ -11,6 +11,19 @@ Its Rust services live in
 [`dreamvm-tokenboard`](../../crates/dreamvm-tokenboard/), and the executable is
 described by
 [`acceptance/tokenboard.dream.build.toml`](../../acceptance/tokenboard.dream.build.toml).
+
+## Release proposition
+
+> v0.8 is ready when a developer can build and run Tokenboard as a three-node
+> Phoenix-and-Rust application using only public DREAM interfaces, kill any
+> node, and roll out an updated Rust component without losing unrelated work,
+> while ordinary OTP calls, typed Rust-to-BEAM calls, supervision, and
+> observability keep behaving as documented.
+
+This is the release target, not a claim about the current suite. The strict
+suite covers the individual Tokenboard seams and broader multi-node behavior,
+but it does not yet run node loss and a native-code rollout as one uninterrupted
+three-node Tokenboard scenario.
 
 ## Prepare the fixture
 
@@ -34,9 +47,10 @@ Built acceptance app ebin under acceptance/phoenix_app/_build/
 ```
 
 If it fails, fix the dependency or toolchain error before running the tests.
-The integration harness can print `SKIP` and return success when a required
-binary or compiled application tree is absent. A skipped test did not exercise
-the behavior.
+Bare Cargo test commands may report a skipped scenario when an external tool or
+compiled fixture is absent. The `just acceptance-test` and `just acceptance`
+recipes use strict prerequisite handling and also reject `SKIP`, `SKIPPED`, and
+`PENDING` output, so incomplete coverage makes either recipe fail.
 
 ## Run one Tokenboard scenario
 
@@ -85,17 +99,13 @@ artifacts, starts operating-system processes, creates temporary TLS material,
 and binds local ports, so it is intentionally separate from `just gate` and
 `just preflight`.
 
-Read the complete output, not only the final exit status. Search for skipped
-scenarios with:
+The recipe's exit status is the release-validation result. Its strict wrapper
+preserves command failures and turns skipped or pending output into a failure;
+no separate log search is required. If you run one of the underlying Cargo test
+commands directly, read its output because contributor-oriented runs may skip
+an unavailable external prerequisite.
 
-```console
-just acceptance 2>&1 | tee acceptance.log
-rg 'SKIP' acceptance.log
-```
-
-No `SKIP` line should be present when using the suite as release validation.
-
-## What is assembled today
+## Current assembly
 
 The build manifest selects the `elixir` runtime profile and links the
 `dreamvm-tokenboard` Rust crate. The acceptance harness then adds OTP, Elixir,

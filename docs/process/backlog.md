@@ -147,11 +147,11 @@ erly-`NodeSubstrate` convergence (1.x). See `docs/design/02-roadmap.md`.
 
 # v0.8 -- Rust<->BEAM interop + test-suite work (CURRENT)
 
-The standing bar carries forward from v0.7: **no
-`notsup`/`badarg`/stub/wrong-output anywhere a standard / mise-pinned
-OTP 29 build SUCCEEDS** (`cargo xtask bif-gap-sweep` holds at zero;
-re-run on any OTP bump -- see Reference). v0.8's own bar is the
-one-sentence acceptance test in `docs/rust-interop/09-acceptance.md`.
+The standing bar carries forward from v0.7: no
+`notsup`/`badarg`/stub/wrong-output anywhere a standard, mise-pinned OTP 29
+build succeeds. `cargo xtask bif-gap-sweep` must remain at zero and be rerun
+after an OTP bump. v0.8's release bar is the user-facing
+[Rust interop release proposition](../rust-interop/09-acceptance.md#release-proposition).
 
 ## 1. The interop buildout
 

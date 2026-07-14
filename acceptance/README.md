@@ -7,6 +7,8 @@ executable.
 
 The Rust interop walkthrough is in
 [`docs/rust-interop/09-acceptance.md`](../docs/rust-interop/09-acceptance.md).
+That guide also states the complete three-node v0.8 release proposition; this
+directory currently supplies its component scenarios.
 
 ## Layout
 
@@ -39,6 +41,11 @@ locked Mix dependencies, checks them for Hex security advisories, and creates
 the production `ebin` trees under `phoenix_app/_build/prod/lib`. The second
 builds DREAM and the Tokenboard executable, recompiles changed Elixir source,
 and runs the acceptance tests.
+
+`just acceptance` fails when a required prerequisite is unavailable or a test
+reports `SKIP`, `SKIPPED`, or `PENDING`. Bare Cargo test commands remain useful
+for contributor workflows and may skip an unavailable external prerequisite,
+so do not use them alone as release evidence.
 
 For a shorter edit-test loop, select one integration-test binary:
 
