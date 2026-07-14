@@ -149,7 +149,11 @@ WORK="$(mktemp -d "${HOME:-/var/tmp}/perf-dist-XXXXXX")"
 # ---- teardown: one EXIT trap reaps everything (kill-on-drop) ---------------
 PIDS=()
 EPMD_PORT=""
+# The private EPMD stays in the rig's process group. Tracking its foreground
+# process means both the trap and an external process-group cancellation own it.
+EPMD_PID=""
 cleanup() {
+  trap - EXIT INT TERM
   for pid in "${PIDS[@]:-}"; do
     [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
   done
@@ -157,12 +161,14 @@ cleanup() {
   for pid in "${PIDS[@]:-}"; do
     [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null
   done
-  if [ -n "$EPMD_PORT" ]; then
-    "${EPMD_CMD[@]}" -port "$EPMD_PORT" -kill >/dev/null 2>&1 || true
-  fi
+  for pid in "${PIDS[@]:-}"; do
+    [ -n "$pid" ] && wait "$pid" 2>/dev/null || true
+  done
   [ -n "${KEEP_WORK:-}" ] || rm -rf "$WORK" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ---- resource guard: systemd-run preferred, ulimit+timeout fallback -------
 # guard CMD... -> runs CMD under a hard memory + wall-clock cap.
@@ -265,15 +271,21 @@ fi
 free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
 
 EPMD_PORT="$(free_port)"
-"${EPMD_CMD[@]}" -daemon -relaxed_command_check -port "$EPMD_PORT" \
-  || skip "could not start private epmd on $EPMD_PORT"
+"${EPMD_CMD[@]}" -relaxed_command_check -port "$EPMD_PORT" \
+  >"$WORK/epmd.log" 2>&1 &
+EPMD_PID=$!
+PIDS+=( "$EPMD_PID" )
 # Wait for it to accept connections.
+EPMD_READY=0
 for _ in $(seq 1 30); do
   if python3 -c "import socket;socket.create_connection(('127.0.0.1',$EPMD_PORT),0.2).close()" 2>/dev/null; then
+    EPMD_READY=1
     break
   fi
+  kill -0 "$EPMD_PID" 2>/dev/null || break
   sleep 0.1
 done
+[ "$EPMD_READY" -eq 1 ] || skip "could not start private epmd on $EPMD_PORT"
 note "private epmd on 127.0.0.1:$EPMD_PORT"
 
 # ---- spawn a DREAM daemon (plaintext dist) --------------------------------

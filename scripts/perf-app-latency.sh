@@ -261,21 +261,25 @@ fi
 # sibling rig; the client always offers a leaf cert.
 # ---------------------------------------------------------------------------
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/dream-app-latency.XXXXXX")"
-DREAM_PID=""; CBEAM_PID=""; EPMD_PORT=""
+DREAM_PID=""; CBEAM_PID=""; EPMD_PID=""; EPMD_PORT=""
 # shellcheck disable=SC2329  # invoked indirectly via the EXIT trap below.
 cleanup() {
-  for p in "$DREAM_PID" "$CBEAM_PID"; do
+  trap - EXIT INT TERM
+  for p in "$DREAM_PID" "$CBEAM_PID" "$EPMD_PID"; do
     [ -n "$p" ] && kill -TERM "$p" 2>/dev/null
   done
   sleep 0.3
-  for p in "$DREAM_PID" "$CBEAM_PID"; do
+  for p in "$DREAM_PID" "$CBEAM_PID" "$EPMD_PID"; do
     [ -n "$p" ] && kill -KILL "$p" 2>/dev/null
   done
-  # Reap the private EPMD so a re-run does not collide on the port.
-  [ -n "$EPMD_PORT" ] && mise exec -- epmd -port "$EPMD_PORT" -kill >/dev/null 2>&1
+  for p in "$DREAM_PID" "$CBEAM_PID" "$EPMD_PID"; do
+    [ -n "$p" ] && wait "$p" 2>/dev/null || true
+  done
   if [ -z "${KEEP_TMP:-}" ]; then rm -rf "$TMP"; fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
 
@@ -287,14 +291,19 @@ free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0)
 # reach the LIVE process that served the load.
 # ---------------------------------------------------------------------------
 EPMD_PORT="$(free_port)"
-mise exec -- epmd -daemon -relaxed_command_check -port "$EPMD_PORT" \
-  || fail "could not start private epmd on $EPMD_PORT"
+mise exec -- epmd -relaxed_command_check -port "$EPMD_PORT" \
+  >"$TMP/epmd.log" 2>&1 &
+EPMD_PID=$!
+EPMD_READY=0
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   if python3 -c "import socket;socket.create_connection(('127.0.0.1',$EPMD_PORT),0.2).close()" 2>/dev/null; then
+    EPMD_READY=1
     break
   fi
+  kill -0 "$EPMD_PID" 2>/dev/null || break
   sleep 0.2
 done
+[ "$EPMD_READY" -eq 1 ] || fail "could not start private epmd on $EPMD_PORT"
 EPMD_ADDR="127.0.0.1:$EPMD_PORT"
 note "private epmd on $EPMD_ADDR; shared cookie '$COOKIE'"
 
