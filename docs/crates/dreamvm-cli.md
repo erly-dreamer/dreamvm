@@ -175,9 +175,10 @@ resulting service lifecycle without depending on Clap or process-global state.
 Both the configured-node and on-demand paths call
 `DreamNode::drive_scheduler_once` for ordered scheduler queue drains, peer
 polling, backpressure events, and BEAM-visible node-state updates. Both paths
-also use `InboundListenerTask` for one off-scheduler handshake and bounded
-listener close. The CLI still supplies the surrounding scheduler batches,
-reconnect cadence, peer teardown, and process shutdown policy.
+hold the node, listener task, and EPMD lease in `DistributionRuntime`, which
+owns the listener-before-drain and peers-before-EPMD shutdown order. The CLI
+still supplies the surrounding scheduler batches, reconnect cadence, and
+process shutdown policy.
 
 ### On-demand distribution
 

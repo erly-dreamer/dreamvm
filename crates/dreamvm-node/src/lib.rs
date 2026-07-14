@@ -52,12 +52,14 @@
 //!
 //! A runtime integration is responsible for:
 //!
-//! - calling [`DreamNode::listen`] and driving an [`InboundListenerTask`] while
-//!   the node should accept inbound peers;
+//! - composing the configured node and EPMD lease in a
+//!   [`DistributionRuntime`], which owns inbound listener tasks and ordered
+//!   network teardown;
 //! - calling [`DreamNode::drive_scheduler_once`] between scheduler batches to
 //!   route outbound work, service peer traffic and ticks, and publish inbound
 //!   work to the scheduler;
-//! - coordinating process exit, peer disconnect, and shutdown.
+//! - draining the scheduler between [`DistributionRuntime::begin_shutdown`]
+//!   and [`DistributionRuntime::finish_shutdown`].
 //!
 //! [`DreamNode`] supports EPMD discovery, a fixed-port EPMD bypass, custom
 //! `epmd_module` callbacks, TLS distribution, visible and hidden peers, and
@@ -70,8 +72,10 @@ mod epmd_dispatch;
 mod error;
 mod listener;
 mod node;
+mod runtime;
 
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use error::NodeCoordError;
 pub use listener::{InboundListenerEvent, InboundListenerTask};
 pub use node::{DreamNode, InboundAcceptor, PeerDirection, SeedDialOutcome};
+pub use runtime::DistributionRuntime;

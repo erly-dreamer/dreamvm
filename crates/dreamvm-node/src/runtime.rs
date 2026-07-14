@@ -1,0 +1,126 @@
+//! Runtime ownership for one distributed node's network lifecycle.
+
+use crate::{DreamNode, EpmdLease, EpmdOwnership, InboundListenerEvent, InboundListenerTask};
+
+/// Owns the network-side lifecycle of one distributed DREAM node.
+///
+/// The scheduler remains externally owned: a runtime integration must call
+/// [`DreamNode::drive_scheduler_once`] between scheduler batches. This type
+/// owns the pieces which must otherwise be kept in lockstep around that drive
+/// loop: node identity and peers, the off-scheduler inbound listener task, and
+/// the optional EPMD lease.
+///
+/// Graceful shutdown is deliberately split in two. Call
+/// [`begin_shutdown`](Self::begin_shutdown) before draining the scheduler, then
+/// call [`finish_shutdown`](Self::finish_shutdown) after the drain. This stops
+/// new inbound connections without clearing the identity existing peers need
+/// during the drain, then closes peers and EPMD in dependency order.
+#[must_use = "a distribution runtime must remain alive while its node is serving"]
+pub struct DistributionRuntime {
+    node: DreamNode,
+    listener: InboundListenerTask,
+    epmd: Option<EpmdLease>,
+    accepting: bool,
+}
+
+impl DistributionRuntime {
+    /// Compose an already configured node with its EPMD ownership.
+    ///
+    /// `epmd` is `None` for fixed-port operation which bypasses EPMD. When a
+    /// lease is supplied, the caller must have configured `node` to use the
+    /// lease's [`EpmdLease::address`]. The node may already be listening; this
+    /// constructor performs no I/O and starts no task.
+    pub fn new(node: DreamNode, epmd: Option<EpmdLease>) -> Self {
+        Self {
+            node,
+            listener: InboundListenerTask::new(),
+            epmd,
+            accepting: true,
+        }
+    }
+
+    /// Borrow the distribution coordinator.
+    pub fn node(&self) -> &DreamNode {
+        &self.node
+    }
+
+    /// Mutably borrow the distribution coordinator for scheduler driving,
+    /// dialing, and runtime-specific configuration.
+    pub fn node_mut(&mut self) -> &mut DreamNode {
+        &mut self.node
+    }
+
+    /// Whether this runtime owns or borrows its EPMD service.
+    pub fn epmd_ownership(&self) -> Option<EpmdOwnership> {
+        self.epmd.as_ref().map(EpmdLease::ownership)
+    }
+
+    /// Whether an inbound handshake task is active.
+    pub fn listener_is_running(&self) -> bool {
+        self.listener.is_running()
+    }
+
+    /// Wait until the active inbound handshake finishes.
+    ///
+    /// This is cancellation-safe and returns `false` when no task is active.
+    pub async fn wait_listener_ready(&mut self) -> bool {
+        self.listener.wait_ready().await
+    }
+
+    /// Settle a completed handshake and keep one accept task in flight.
+    ///
+    /// Call this outside a `select!` after a listener wake, and once per normal
+    /// drive-loop iteration. It never waits for an active handshake: only an
+    /// already completed task is joined and folded into the peer pool.
+    pub async fn service_listener(&mut self) -> Option<InboundListenerEvent> {
+        if !self.accepting {
+            return None;
+        }
+        if self.listener.is_ready() {
+            let _ = self.listener.wait_ready().await;
+        }
+        let event = self.listener.settle_ready(&mut self.node).await;
+        self.listener.start(&mut self.node);
+        event
+    }
+
+    /// Stop accepting before the scheduler's graceful drain.
+    ///
+    /// A pending accept is cancelled and joined. Existing peers and the cached
+    /// registered identity remain available until
+    /// [`finish_shutdown`](Self::finish_shutdown). Repeated calls are harmless.
+    pub async fn begin_shutdown(&mut self) {
+        if !self.accepting {
+            return;
+        }
+        self.accepting = false;
+        self.listener.shutdown(&mut self.node).await;
+    }
+
+    /// Abort the listener task for a hard-exit path.
+    ///
+    /// This does not wait for task teardown. [`finish_shutdown`](Self::finish_shutdown)
+    /// still closes peers and releases EPMD when the surrounding runtime can do
+    /// so.
+    pub fn abort_listener(&mut self) {
+        self.accepting = false;
+        self.listener.abort();
+    }
+
+    /// Finish teardown after the scheduler drain.
+    ///
+    /// If [`begin_shutdown`](Self::begin_shutdown) was not called, this method
+    /// performs that phase first. It then clears the node's registered identity,
+    /// disconnects every peer, and finally stops an owned EPMD task. Consuming
+    /// the runtime prevents later work from accidentally restarting its listener.
+    pub async fn finish_shutdown(mut self) {
+        self.begin_shutdown().await;
+        self.node.stop_listening();
+        for peer in self.node.nodes_connected() {
+            self.node.disconnect(&peer).await;
+        }
+        if let Some(epmd) = self.epmd.take() {
+            epmd.shutdown().await;
+        }
+    }
+}

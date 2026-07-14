@@ -61,7 +61,7 @@ use dreamvm_config::{
 };
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_node::{
-    DreamNode, EpmdLease, EpmdOwnership, EpmdStrategy, InboundListenerEvent, InboundListenerTask,
+    DistributionRuntime, DreamNode, EpmdLease, EpmdOwnership, EpmdStrategy, InboundListenerEvent,
 };
 use dreamvm_sched::Scheduler;
 
@@ -3569,8 +3569,9 @@ async fn run_node(
     // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
     // then tear the node down cleanly (drop peer connections; EPMD is not
     // registered in ERL_DIST_PORT mode, so no deregistration needed there).
+    let mut distribution = DistributionRuntime::new(node, epmd);
     let exit_code = run_until_signal(
-        &mut node,
+        &mut distribution,
         &mut scheduler,
         &seeds,
         args.shutdown_time,
@@ -3578,25 +3579,16 @@ async fn run_node(
     )
     .await;
 
-    node.stop_listening();
-    for peer in node.nodes_connected() {
-        node.disconnect(&peer).await;
-    }
     // Stop the embedded EPMD daemon (if any) last -- after the node has
     // closed its dist + EPMD-client connections, so the node's
     // unregister-on-conn-close has already fired against the daemon. This
     // releases the bound EPMD port for the next boot.
-    let epmd_shutdown_note = match epmd {
-        Some(lease) if lease.ownership() == EpmdOwnership::Embedded => {
-            lease.shutdown().await;
-            " + embedded EPMD stopped"
-        }
-        Some(lease) => {
-            lease.shutdown().await;
-            ""
-        }
-        None => "",
+    let epmd_shutdown_note = if distribution.epmd_ownership() == Some(EpmdOwnership::Embedded) {
+        " + embedded EPMD stopped"
+    } else {
+        ""
     };
+    distribution.finish_shutdown().await;
     let shutdown_msg = if config.dist.erl_dist_port.is_some() {
         "dreamvm daemon: shutdown complete (peers closed)".to_owned()
     } else {
@@ -8036,7 +8028,10 @@ async fn drive_scheduler_until_signal(
         // `-noshell` node distributed (matching OTP).
         let mut on_demand: Option<OnDemandDist> = boot_on_demand_dist;
 
-        let finish = |code: Option<i32>| {
+        let finish = |code: Option<i32>, on_demand: &mut Option<OnDemandDist>| {
+            if let Some(distribution) = on_demand.take() {
+                handle.block_on(distribution.finish_shutdown());
+            }
             if let Some(c) = code {
                 halt_code_drive.store(c, Ordering::Relaxed);
             }
@@ -8045,7 +8040,7 @@ async fn drive_scheduler_until_signal(
 
         loop {
             if stop_drive.load(Ordering::Relaxed) {
-                finish(None);
+                finish(None, &mut on_demand);
                 return;
             }
             // Teardown phase: apply kernel env hooks once, then deliver
@@ -8055,6 +8050,9 @@ async fn drive_scheduler_until_signal(
             // effective deadline is published before the outer async
             // waiter reads it.
             if begin_teardown_drive.load(Ordering::Relaxed) && !teardown_started {
+                if let Some(distribution) = on_demand.as_mut() {
+                    handle.block_on(distribution.begin_shutdown());
+                }
                 let mut effective_ms = shutdown_time_ms;
                 scheduler.apply_kernel_shutdown_hooks(&mut effective_ms);
                 // Publish the (possibly overridden) deadline so the async
@@ -8110,7 +8108,7 @@ async fn drive_scheduler_until_signal(
             }
             for _ in 0..1024 {
                 if stop_drive.load(Ordering::Relaxed) {
-                    finish(None);
+                    finish(None, &mut on_demand);
                     return;
                 }
                 match scheduler.run_one() {
@@ -8119,7 +8117,7 @@ async fn drive_scheduler_until_signal(
                         // all application processes have exited or parked.
                         // Teardown is complete.
                         if teardown_started {
-                            finish(None);
+                            finish(None, &mut on_demand);
                             return;
                         }
                         // Idle with live work parked (e.g. a process blocked
@@ -8159,7 +8157,7 @@ async fn drive_scheduler_until_signal(
                         // stderr as before.  OTP's erl prints nothing for
                         // this event on the interactive tty.
                         daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
-                        finish(Some(1));
+                        finish(Some(1), &mut on_demand);
                         return;
                     }
                     RunResult::HaltRequested(code) => {
@@ -8169,7 +8167,7 @@ async fn drive_scheduler_until_signal(
                         daemon_enote!(
                             "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
                         );
-                        finish(Some(os_code as i32));
+                        finish(Some(os_code as i32), &mut on_demand);
                         return;
                     }
                     _ => {}
@@ -8537,9 +8535,9 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
 ///     progress (run reductions while runnable). `run_one` drains completed
 ///     blocking-BIF traps (K1), socket deliveries (A7), and fires timers (A4)
 ///     at the top of every slot, so async-IO completions are picked up here.
-///  2. Drives one [`InboundListenerTask`]. A handshake, including TLS, runs to
-///     completion outside the scheduler budget and then folds back into the
-///     single-threaded peer pool.
+///  2. Drives the [`DistributionRuntime`]'s listener task. A handshake,
+///     including TLS, runs to completion outside the scheduler budget and then
+///     folds back into the single-threaded peer pool.
 ///  3. Polls every peer once, routing incoming dist traffic into the scheduler's
 ///     `ProcessTable`. **This is also where the dist net-tick fires** (erly's
 ///     `poll_events` services ticks + the dead-peer deadline every call), so it
@@ -8573,7 +8571,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
 /// Returns the OS exit code: 0 for clean signal, 1 for application crash or
 /// reboot, N for `init:stop(N)`.
 async fn run_until_signal(
-    node: &mut DreamNode,
+    distribution: &mut DistributionRuntime,
     scheduler: &mut Scheduler,
     seeds: &[String],
     shutdown_time_ms: Option<u64>,
@@ -8641,8 +8639,9 @@ async fn run_until_signal(
         // Custom-`epmd_module` seeds resolve via BEAM callbacks; pump the
         // scheduler around the dial (see `maybe_pump_dial`). Default dials await
         // directly, unchanged.
-        let pump = node.dials_via_epmd_module();
-        let outcome = maybe_pump_dial(pump, scheduler, node.dial_seeds(seeds)).await;
+        let pump = distribution.node().dials_via_epmd_module();
+        let outcome =
+            maybe_pump_dial(pump, scheduler, distribution.node_mut().dial_seeds(seeds)).await;
         for name in &outcome.connected {
             daemon_note!("dreamvm daemon: connected to seed {name}");
         }
@@ -8651,11 +8650,6 @@ async fn run_until_signal(
         }
     }
     let mut next_reconnect = Instant::now() + reconnect_interval;
-
-    // A distribution handshake runs off the scheduler tick. The node-owned
-    // driver keeps exactly one task in flight and returns its listener after
-    // completion.
-    let mut listener = InboundListenerTask::new();
 
     // Exit code to propagate when the loop exits for a reason other than
     // clean SIGTERM/SIGINT. `None` = clean signal (exit 0).
@@ -8734,13 +8728,16 @@ async fn run_until_signal(
             break;
         }
 
-        settle_inbound_listener(&mut listener, node).await;
-        listener.start(node);
+        service_inbound_listener(distribution).await;
 
         // Route scheduler-owned distribution work through the reusable node
         // drive step. Transport errors are non-fatal: one failed peer must not
         // stop the VM.
-        match node.drive_scheduler_once(scheduler).await {
+        match distribution
+            .node_mut()
+            .drive_scheduler_once(scheduler)
+            .await
+        {
             Err(error) => {
                 let message = error.to_string();
                 if last_dist_warning.as_ref() != Some(&message) {
@@ -8758,7 +8755,7 @@ async fn run_until_signal(
         // A BEAM-side `Listen(false)` request is applied by the node drive
         // step. Reconcile it before waiting so a detached listener task cannot
         // keep accepting after the node has stopped.
-        settle_inbound_listener(&mut listener, node).await;
+        service_inbound_listener(distribution).await;
         // Periodically re-dial any seed not in the pool.
         //    Also re-dial any previously-connected non-seed peer that dropped
         //    (auto-reconnect after `net_tick_timeout` or clean disconnect).
@@ -8768,17 +8765,23 @@ async fn run_until_signal(
             // Custom-`epmd_module` re-dials resolve via BEAM callbacks; pump the
             // scheduler around them (see `maybe_pump_dial`). Default dials await
             // directly, unchanged.
-            let pump = node.dials_via_epmd_module();
+            let pump = distribution.node().dials_via_epmd_module();
             if !seeds.is_empty() {
-                let outcome = maybe_pump_dial(pump, scheduler, node.dial_seeds(seeds)).await;
+                let outcome =
+                    maybe_pump_dial(pump, scheduler, distribution.node_mut().dial_seeds(seeds))
+                        .await;
                 for name in &outcome.connected {
                     daemon_note!("dreamvm daemon: connected to seed {name}");
                 }
             }
             // Reconnect previously-connected non-seed peers (growing backoff
             // per peer, so a permanently-dead one is not re-dialed every sweep).
-            let dropped =
-                maybe_pump_dial(pump, scheduler, node.reconnect_dropped(Instant::now())).await;
+            let dropped = maybe_pump_dial(
+                pump,
+                scheduler,
+                distribution.node_mut().reconnect_dropped(Instant::now()),
+            )
+            .await;
             for name in &dropped.connected {
                 daemon_note!("dreamvm daemon: reconnected to {name}");
             }
@@ -8809,7 +8812,7 @@ async fn run_until_signal(
             tokio::select! {
                 biased;
                 _ = shutdown_signals.recv() => break,
-                _ = listener.wait_ready(), if listener.is_running() => {}
+                _ = distribution.wait_listener_ready(), if distribution.listener_is_running() => {}
                 _ = tokio::time::sleep(Duration::from_millis(1)) => {}
             }
         } else {
@@ -8846,7 +8849,7 @@ async fn run_until_signal(
             // With zero connected peers there is nothing to poll, so the longer
             // `idle_timeout` backstop is used to keep a quiescent single node
             // from spinning (it still wakes promptly on arm 1/2/3).
-            let idle_wait = if node.nodes_connected().is_empty() {
+            let idle_wait = if distribution.node().nodes_connected().is_empty() {
                 idle_timeout
             } else {
                 idle_repoll
@@ -8854,7 +8857,7 @@ async fn run_until_signal(
             tokio::select! {
                 biased;
                 _ = shutdown_signals.recv() => break,
-                _ = listener.wait_ready(), if listener.is_running() => {}
+                _ = distribution.wait_listener_ready(), if distribution.listener_is_running() => {}
                 _ = dist_notify.notified() => {}
                 _ = socket_notify.notified() => {}
                 _ = tokio::time::sleep(idle_wait) => {}
@@ -8874,10 +8877,10 @@ async fn run_until_signal(
     // that may never arrive. Existing peer connections retain the registered
     // node identity through the grace period.
     if forced_exit_code.is_none() {
-        listener.shutdown(node).await;
+        distribution.begin_shutdown().await;
         tracing::info!("drain: dist listener closed; refusing new inbound connections");
     } else {
-        listener.abort();
+        distribution.abort_listener();
     }
 
     // Drain pre-step 2: emit STOPPING=1 on $NOTIFY_SOCKET so systemd records
@@ -8910,11 +8913,8 @@ async fn run_until_signal(
 }
 
 /// Settle a completed inbound handshake without blocking on an active one.
-async fn settle_inbound_listener(listener: &mut InboundListenerTask, node: &mut DreamNode) {
-    if listener.is_ready() {
-        listener.wait_ready().await;
-    }
-    match listener.settle_ready(node).await {
+async fn service_inbound_listener(distribution: &mut DistributionRuntime) {
+    match distribution.service_listener().await {
         Some(InboundListenerEvent::Accepted(peer)) => {
             daemon_note!("dreamvm daemon: accepted inbound peer {peer}");
         }
@@ -8938,13 +8938,7 @@ async fn settle_inbound_listener(listener: &mut InboundListenerTask, node: &mut 
 /// once a `net_kernel:start` activates it. Bundles the live `DreamNode` with the
 /// embedded EPMD daemon (kept alive so the node stays registered) and the
 /// inbound listener-task owner.
-struct OnDemandDist {
-    node: DreamNode,
-    /// The EPMD lease kept alive for this node's lifetime.
-    _epmd: EpmdLease,
-    /// Owns the off-scheduler inbound handshake task.
-    listener: InboundListenerTask,
-}
+type OnDemandDist = DistributionRuntime;
 
 /// Resolve the cookie for an on-demand `net_kernel:start` (no daemon config to
 /// consult). Mirrors OTP `net_kernel`/`auth`: read `~/.erlang.cookie` if
@@ -9055,14 +9049,7 @@ async fn bring_up_on_demand_dist(
         req.longnames
     );
 
-    Ok((
-        OnDemandDist {
-            node,
-            _epmd: epmd,
-            listener: InboundListenerTask::new(),
-        },
-        supervisor_pid,
-    ))
+    Ok((DistributionRuntime::new(node, Some(epmd)), supervisor_pid))
 }
 
 /// Pump on-demand `net_kernel:start` work from the SYNCHRONOUS boot pump
@@ -9125,14 +9112,13 @@ fn pump_on_demand_dist_boot(
 /// The reusable node step owns scheduler routing and peer polling. The listener
 /// driver owns the off-scheduler handshake task for this node.
 async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
-    settle_inbound_listener(&mut dist.listener, &mut dist.node).await;
-    dist.listener.start(&mut dist.node);
+    service_inbound_listener(dist).await;
 
-    if let Err(error) = dist.node.drive_scheduler_once(scheduler).await {
+    if let Err(error) = dist.node_mut().drive_scheduler_once(scheduler).await {
         tracing::debug!(%error, "on-demand distribution poll failed");
     }
 
-    settle_inbound_listener(&mut dist.listener, &mut dist.node).await;
+    service_inbound_listener(dist).await;
 }
 
 /// Persistent SIGTERM/SIGINT receivers for the orderly-shutdown trigger.

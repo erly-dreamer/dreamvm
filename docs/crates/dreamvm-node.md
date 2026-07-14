@@ -36,6 +36,9 @@ runtime composition drives.
 The root module is the supported import path:
 
 - `DreamNode`: coordinator and peer pool;
+- `DistributionRuntime`: ownership of one node, its inbound listener task, and
+  its optional EPMD lease, with two-phase network teardown around the scheduler
+  drain;
 - `EpmdLease`, `EpmdStrategy`, and `EpmdOwnership`: explicit ownership of an
   embedded or external EPMD service;
 - `InboundListenerTask`: lifecycle owner for the off-scheduler inbound
@@ -88,8 +91,8 @@ Keep the lease alive while nodes register through it. `shutdown` waits for an
 embedded task to release its listener; dropping the lease only signals that
 task. Several local nodes may share one lease, or separate VM compositions may
 own separate leases. This is discovery-service ownership, not the complete
-embedded distribution driver: the caller still owns each `DreamNode`, its
-scheduler, and the drive loop described below.
+embedded distribution driver: `DistributionRuntime` can own the lease beside
+one `DreamNode`, while the caller still owns the scheduler and drive loop.
 
 ### Listening and accepting
 
@@ -116,6 +119,21 @@ cached identity available for a graceful scheduler drain.
 `close_dist_listener` stops new inbound connections while retaining the
 registered identity for existing peers during drain. `stop_listening` also
 clears that identity.
+
+### Runtime composition and teardown
+
+`DistributionRuntime` keeps one `DreamNode`, its `InboundListenerTask`, and an
+optional `EpmdLease` under one owner. `service_listener` settles completed
+handshakes and keeps one accept task in flight. Fixed-port EPMD bypass uses no
+lease; ordinary nodes retain the embedded or external lease selected by their
+composition root.
+
+Shutdown is split at the scheduler boundary. `begin_shutdown` cancels and
+joins the listener task while preserving existing peers and the registered
+identity. The surrounding runtime then drains applications and scheduler work.
+`finish_shutdown` clears the identity, disconnects peers, and shuts down EPMD
+last. Separate compositions do not share task, peer, listener, or EPMD
+ownership unless the caller deliberately supplies a shared external service.
 
 ### Peers and reconnects
 
@@ -193,10 +211,10 @@ There is no static oracle for nonces, sockets, and assigned ports.
 
 - `DreamConfig` does not yet expose this coordinator. EPMD hosting and the
   scheduler-facing routing/poll step are reusable through `EpmdLease` and
-  `DreamNode::drive_scheduler_once`; `InboundListenerTask` also owns inbound
-  handshake tasks and their listener-close boundary. Node identity, reconnect
-  timing, peer teardown, and complete distributed shutdown are not yet part of
-  the `Dream` lifecycle.
+  `DreamNode::drive_scheduler_once`; `DistributionRuntime` owns inbound tasks,
+  peer teardown, and listener/EPMD shutdown ordering. Node identity
+  configuration, reconnect timing, and scheduler-thread driver injection are
+  not yet part of the `Dream` lifecycle.
 - Multiple `DreamNode` values do not by themselves form an in-process cluster;
   each still needs a complete runtime driver and independent process state.
 - This is not a hostile-tenant boundary. Erlang distribution assumes a trusted
@@ -216,6 +234,7 @@ Integration tests cover:
 - fixed-port EPMD bypass;
 - custom `epmd_module` callbacks;
 - listener-task acceptance and bounded listener shutdown;
+- two-phase peer/listener/EPMD teardown and independent runtime isolation;
 - scheduler-facing connect request draining;
 - simultaneous inbound and outbound peers;
 - concurrent polling with quiet peers;
