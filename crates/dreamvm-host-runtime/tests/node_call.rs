@@ -217,33 +217,58 @@ fn call_blocking_timeout_reclaims_the_reply_alias() {
         let reply: Result<i64, CallError> = node.call_blocking(
             atom("missing_server"),
             SumReq { a: 20, b: 22 },
-            std::time::Duration::from_millis(25),
+            std::time::Duration::from_secs(1),
         );
         reply
     });
 
-    let admission_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    // Wait for the caller to deposit its reply sender before driving the VM.
+    // Running the scheduler in this loop can admit and remove the deposit
+    // between observations, which makes the intermediate assertion race under
+    // full-suite contention.
+    let admission_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while sched.off_vm_eval_pending_count() == 0 && std::time::Instant::now() < admission_deadline {
-        let _ = sched.run_one();
         std::thread::yield_now();
     }
     assert_eq!(
         sched.off_vm_eval_pending_count(),
         1,
-        "the unanswered call must own one pending alias before its deadline"
+        "the caller must deposit one reply route before scheduler admission"
     );
+
+    let aliases = sched.process_table().alias_registry_handle();
+    let registration_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while aliases.read().expect("alias registry poisoned").is_empty()
+        && std::time::Instant::now() < registration_deadline
+    {
+        let _ = sched.run_one();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        aliases.read().expect("alias registry poisoned").len(),
+        1,
+        "scheduler admission must register the reply channel alias"
+    );
+    assert_eq!(
+        sched.off_vm_eval_pending_count(),
+        0,
+        "scheduler admission must consume the pending reply route"
+    );
+
     assert!(matches!(
         caller.join().expect("caller thread"),
         Err(CallError::Timeout)
     ));
 
     let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while sched.off_vm_eval_pending_count() != 0 && std::time::Instant::now() < cleanup_deadline {
+    while !aliases.read().expect("alias registry poisoned").is_empty()
+        && std::time::Instant::now() < cleanup_deadline
+    {
         let _ = sched.run_one();
         std::thread::yield_now();
     }
     assert_eq!(
-        sched.off_vm_eval_pending_count(),
+        aliases.read().expect("alias registry poisoned").len(),
         0,
         "timeout must unregister the reply alias so a late reply is dropped"
     );
