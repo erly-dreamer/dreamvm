@@ -43,13 +43,13 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (135 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (139 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names the 135 items from
+`use dreamvm_native::prelude::*` names the 139 items from
 non-internal modules below. Internal modules remain available through
 explicit imports. The inventory check requires the prelude and the union of
 non-internal modules to match.
@@ -118,7 +118,7 @@ non-internal modules to match.
 | `decode_arg` | `dreamvm-nif` |
 | `encode_return` | `dreamvm-nif` |
 
-### `dreamvm_native::embed` -- tier `experimental` (16 items)
+### `dreamvm_native::embed` -- tier `experimental` (20 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -132,7 +132,11 @@ non-internal modules to match.
 | `ChildCommandPolicyError` | `dreamvm-host-runtime` |
 | `Dream` | `dreamvm-host-runtime` |
 | `DreamConfig` | `dreamvm-host-runtime` |
+| `DreamConfigNodeExt` | `dreamvm-node` |
 | `EmbeddedApplication` | `dreamvm-host-runtime` |
+| `EpmdStrategy` | `dreamvm-node` |
+| `NamedNodeBootError` | `dreamvm-node` |
+| `NamedNodeConfig` | `dreamvm-node` |
 | `RuntimeArchiveError` | `dreamvm-host-runtime` |
 | `RuntimeBundle` | `dreamvm-host-runtime` |
 | `RuntimeBundleError` | `dreamvm-host-runtime` |

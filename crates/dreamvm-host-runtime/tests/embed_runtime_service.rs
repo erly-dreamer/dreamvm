@@ -197,6 +197,22 @@ fn service_factory_composes_owned_and_lent_runtime_lifecycles() {
     );
 }
 
+#[test]
+fn application_boot_failure_aborts_a_service_created_before_applications() {
+    let _serial = serial_test();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let error = expect_boot_error(Dream::start_blocking(
+        configured_service(None, Arc::clone(&events)).start_application("missing_application"),
+    ));
+
+    assert!(matches!(error, BootError::ApplicationBoot { .. }));
+    assert_eq!(
+        *events.lock().expect("events lock"),
+        vec!["factory", "abort", "drop"],
+        "the pre-application service is explicitly aborted when application boot fails"
+    );
+}
+
 #[derive(Debug)]
 struct FactoryFailure;
 

@@ -19,7 +19,7 @@ The crate exposes two additive capability levels:
 
 | Feature selection | Available API |
 | --- | --- |
-| Default `beam` feature | Complete native process API plus BEAM execution, code loading, BIF authoring, typed imports, application configuration, NIF interception, and runtime bundles |
+| Default `beam` feature | Complete native process API plus BEAM execution, code loading, BIF authoring, typed imports, application configuration, named-node distribution, NIF interception, and runtime bundles |
 | `default-features = false, features = ["native-processes"]` | Local pids, mailboxes, links, monitors, supervision, embedding, introspection, and async, thread, and fiber process homes |
 
 `beam` implies `native-processes`, so Cargo feature unification can add the
@@ -48,8 +48,8 @@ The named modules group the same API by purpose:
   capabilities.
 - `process` provides `Node`, VM-scoped `ProcessHandle` values, typed services,
   Rust supervisors, and the async, thread, and fiber process homes.
-- `embed` owns `Dream`, `DreamConfig`, runtime ownership, VM-local child
-  commands, and shutdown.
+- `embed` owns `Dream`, `DreamConfig`, runtime ownership, named-node
+  configuration, VM-local child commands, and shutdown.
 - `resources` exposes shared Rust state through resource terms.
 - `introspection` provides typed process and memory summaries.
 - `bif`, `env`, `imports`, `config`, and `interception` are available only with
@@ -105,9 +105,10 @@ envelopes, or system messages; it still starts through
 - A `ProcessHandle` stays attached to the VM that created it. Its canonical pid
   still encodes as an ordinary BEAM pid, but another VM's `Node` rejects the
   handle before delivery.
-- `Dream::start` can create several independent local VMs in one process. They
-  have separate VM state and shutdown lifecycles, but do not become distributed
-  nodes or security boundaries.
+- `Dream::start` can create several independent VMs in one process. With the
+  default `beam` feature, `DreamConfig::named_node` gives each VM its own named
+  distribution service. Names do not connect peers or create a cluster
+  implicitly, and co-resident VMs are not security boundaries.
 - `ChildCommandPolicy` changes only one VM's environment. The application owns
   argv-zero dispatch for every command it exposes.
 - `panic = "unwind"` is required for native panic containment. Embedded boot

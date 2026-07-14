@@ -542,9 +542,11 @@ impl DreamConfig {
 
     /// Attach a VM-local service factory for a higher runtime assembly layer.
     ///
-    /// The factory runs once on the scheduler thread after ordinary VM boot.
-    /// Applications should use a subsystem-specific configuration API rather
-    /// than this type-erased hook.
+    /// The factory runs once on the scheduler thread after the VM substrate is
+    /// wired and before OTP applications start. This lets a VM-local service
+    /// establish identity and other boot invariants that application callbacks
+    /// must observe. Applications should use a subsystem-specific configuration
+    /// API rather than this type-erased hook.
     ///
     /// # Errors
     ///
@@ -690,9 +692,8 @@ impl Dream {
 
         let boot = move |scheduler: &mut dreamvm_sched::Scheduler,
                          handle: &tokio::runtime::Handle| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut service = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::install_native_spawner(scheduler, handle);
-                boot_applications(scheduler, runtime_profile, start_applications)?;
                 runtime_service_factory
                     .as_ref()
                     .map(|factory| {
@@ -701,7 +702,20 @@ impl Dream {
                     })
                     .transpose()
             }))
-            .map_err(|_| BootError::BootPanicked)?
+            .map_err(|_| BootError::BootPanicked)??;
+
+            let applications = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                boot_applications(scheduler, runtime_profile, start_applications)
+            }))
+            .map_err(|_| BootError::BootPanicked)
+            .and_then(|result| result);
+            if let Err(error) = applications {
+                if let Some(service) = service.take() {
+                    service.abort(scheduler, handle);
+                }
+                return Err(error);
+            }
+            Ok(service)
         };
         let runtime = match &config.tokio_handle {
             // Host lends a runtime: DREAM's tasks ride the host's handle.

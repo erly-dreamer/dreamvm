@@ -147,17 +147,20 @@ It is runtime plumbing rather than the application facade.
 
 `SchedulerRuntimeService` is the cycle-breaking extension seam for a higher
 runtime layer that needs the live scheduler and its Tokio runtime. Its factory
-runs on the scheduler thread after that runtime is entered. The service is
-driven after scheduler slots, begins shutdown before the application drain,
-continues driving during the drain, and finishes afterward. Dropping the
-runtime invokes its immediate abort path instead. The service is owned by one
-`SchedulerRuntime`; two embedded VMs never share one accidentally.
+runs on the scheduler thread after that runtime is entered and before OTP
+applications start, so identity and other VM-local boot invariants are visible
+to application callbacks. The service is driven after scheduler slots, begins
+shutdown before the application drain, continues driving during the drain, and
+finishes afterward. Dropping the runtime invokes its immediate abort path.
+Application boot failure after construction also invokes abort before the
+scheduler is joined. The service is owned by one `SchedulerRuntime`; two
+embedded VMs never share one accidentally.
 
 The BEAM `DreamConfig` carries one type-erased service factory through both
-owned and borrowed Tokio runtime boot. The factory runs after ordinary VM and
-application boot, and a failure joins the scheduler before returning a typed
-boot error. The hook is hidden runtime assembly plumbing; public configuration
-should describe the subsystem being assembled instead.
+owned and borrowed Tokio runtime boot. Factory failure joins the scheduler
+before returning a typed boot error. The hook is hidden runtime assembly
+plumbing; `dreamvm-node` supplies the public named-node configuration built on
+it.
 
 ### Services and supervision
 
@@ -315,13 +318,13 @@ runtime remains the embedder's responsibility.
 
 ## Current limitations
 
-- Embedded configuration is local-only. `Dream` can own a higher-layer runtime
-  service, but it does not yet expose node identity or reconnect policy.
-  `dreamvm-node` owns EPMD, listeners, peers, and distributed shutdown. This
-  crate also does not configure an arbitrary release boot script.
+- Host-runtime does not own distribution policy. `dreamvm-node` adds public
+  named-node configuration above this crate and owns EPMD, listeners, peers,
+  and distributed shutdown. Host-runtime does not configure peer seed lists,
+  periodic reconnect sweeps, local clusters, or arbitrary release boot scripts.
   Runtime-profile and explicitly requested applications use the real OTP
-  application controller. Multiple `Dream` instances are independent local
-  VMs, not a cluster.
+  application controller. Multiple `Dream` instances remain independent VMs;
+  naming them does not implicitly connect them.
 - Coexisting VMs share one OS process, allocator, native code, tracing
   subscriber, CPU topology, and other process-wide facilities. This is not a
   hostile-tenant or crash-isolation boundary.
@@ -362,11 +365,11 @@ cores. Its optional `beam` edges add the VM, code server, ETS, distribution,
 and BEAM-facing host adapters.
 
 `dreamvm-cli` and `dreamvm-node` sit above this crate. `dreamvm-node` owns EPMD,
-scheduler-facing distribution routing, inbound listener tasks, and network
-teardown. Its `DistributionRuntime` implements `SchedulerRuntimeService`, so it
-can be driven by an embedded VM without reversing that dependency. The CLI
-still owns process-level node setup, reconnect timing, OS signals, and process
-shutdown policy.
+scheduler-facing distribution routing, inbound listener tasks, public embedded
+node configuration, and network teardown. Its `DistributionRuntime` implements
+`SchedulerRuntimeService`, so it can be driven by an embedded VM without
+reversing that dependency. The CLI retains its process-level configuration,
+topology/reconnect cadence, OS signals, and process shutdown policy.
 `dreamvm-native` sits above it as the public SDK facade. Keep protocol behavior
 in its lower-level owner; this crate should add only the composition required
 to run that behavior inside DREAM.

@@ -52,12 +52,13 @@ measured minimal-build capability boundaries remain active assembly work.
 Embedded distribution can reuse `EpmdLease` and the scheduler-facing
 `DreamNode::drive_scheduler_once` cycle. `DistributionRuntime` owns the inbound
 handshake task and orders listener close, scheduler drain, peer teardown, and
-EPMD shutdown. It now implements the VM-local `SchedulerRuntimeService`, with
-live isolation coverage for two same-named embedded runtimes. `DreamConfig`
-carries its private service factory through owned and borrowed runtime boot,
-including failure and shutdown coverage. Node identity configuration and
-reconnect timing still need an SDK-facing lifecycle before embedded
-applications can configure named nodes or local clusters.
+EPMD shutdown through the VM-local `SchedulerRuntimeService` lifecycle.
+`NamedNodeConfig` and `DreamConfigNodeExt` provide the SDK-facing composition
+for owned and borrowed `Dream` runtimes. Node identity, cookie, creation,
+listener, and `net_kernel` are established before requested applications start;
+later application failure aborts the service and releases its network resources.
+The primitive deliberately adds no seed list or periodic reconnect sweep.
+Static topology and local-cluster convenience remain higher-level composition.
 
 `just gate` now applies strict rustdoc warnings to every workspace library and
 proc macro. Shared OTP test discovery lives in `dreamvm-test-toolchain`; the

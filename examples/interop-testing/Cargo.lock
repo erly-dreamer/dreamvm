@@ -1326,6 +1326,7 @@ dependencies = [
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-nif-derive",
+ "dreamvm-node",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",
@@ -1359,6 +1360,31 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "dreamvm-node"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
+ "dreamvm-distribution",
+ "dreamvm-error",
+ "dreamvm-host-runtime",
+ "dreamvm-mailbox",
+ "dreamvm-process",
+ "dreamvm-resources",
+ "dreamvm-sched",
+ "dreamvm-term",
+ "erly-epmd-host-tokio",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-node-tokio",
+ "erly-symbols",
+ "futures-util",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1743,6 +1769,22 @@ name = "erly-epmd-blocking"
 version = "0.0.0"
 dependencies = [
  "erly-epmd",
+]
+
+[[package]]
+name = "erly-epmd-host-core"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd",
+]
+
+[[package]]
+name = "erly-epmd-host-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-epmd-host-core",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

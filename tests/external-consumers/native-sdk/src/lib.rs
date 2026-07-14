@@ -134,6 +134,16 @@ pub fn configure_library_dirs() -> DreamConfig {
         .library_dirs(["/opt/otp/lib", "/opt/elixir/lib"])
 }
 
+/// Embedded node identity is configurable through the one-dependency SDK.
+pub fn configure_named_node() -> DreamConfig {
+    DreamConfig::new().named_node(
+        NamedNodeConfig::new("consumer@127.0.0.1", "consumer-cookie").epmd(
+            EpmdStrategy::External,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
+        ),
+    )
+}
+
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(Pong)]

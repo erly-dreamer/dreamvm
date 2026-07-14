@@ -1,0 +1,256 @@
+//! Public named-node composition through the embedded `Dream` facade.
+
+use std::error::Error;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ShutdownOutcome};
+use dreamvm_node::{DreamConfigNodeExt, EpmdStrategy, NamedNodeBootError, NamedNodeConfig};
+use erly_epmd_tokio::{EpmdClient, PortResponse};
+use erly_symbols::Atom;
+
+const COOKIE: &str = "named_embed_cookie";
+
+fn serial_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn private_node(name: &str, epmd: SocketAddr) -> NamedNodeConfig {
+    NamedNodeConfig::new(name, COOKIE)
+        .epmd(EpmdStrategy::Embedded, epmd)
+        .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+}
+
+fn unused_address() -> SocketAddr {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("reserve an ephemeral address");
+    listener.local_addr().expect("read ephemeral address")
+}
+
+fn boot_error(config: DreamConfig) -> BootError {
+    match Dream::start_blocking(config) {
+        Ok(dream) => {
+            dream.stop_blocking();
+            panic!("named node unexpectedly booted")
+        }
+        Err(error) => error,
+    }
+}
+
+fn named_source(error: &BootError) -> &NamedNodeBootError {
+    match error {
+        BootError::RuntimeService { source } => source
+            .downcast_ref::<NamedNodeBootError>()
+            .expect("runtime-service error retains the named-node source"),
+        other => panic!("expected named-node runtime-service error, got {other:?}"),
+    }
+}
+
+fn assert_identity(dream: &Dream, expected: &str) {
+    let (node, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) = dream
+        .node()
+        .eval_blocking("named_boot_probe", "identity", &[] as &[i64])
+        .expect("the committed BEAM probe observes the embedded VM identity");
+
+    assert_eq!(node.as_str(), expected);
+    assert!(alive);
+    assert_eq!(cookie.as_str(), COOKIE);
+    assert!(creation > 0);
+    assert!(net_kernel);
+}
+
+#[test]
+fn owned_and_lent_dream_boot_with_vm_local_node_identity() {
+    let _serial = serial_test();
+    let fixture = FixtureLibrary::named_boot_probe();
+    let owned_epmd = unused_address();
+    let owned = Dream::start_blocking(
+        DreamConfig::new()
+            .library_dir(fixture.root())
+            .named_node(private_node("owned_embed@127.0.0.1", owned_epmd)),
+    )
+    .expect("owned named Dream boots");
+    assert_identity(&owned, "owned_embed@127.0.0.1");
+    assert_eq!(owned.stop_blocking(), ShutdownOutcome::Drained);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("lent runtime");
+    let lent_epmd = unused_address();
+    let lent = Dream::start_blocking(
+        DreamConfig::new()
+            .tokio_handle(runtime.handle().clone())
+            .library_dir(fixture.root())
+            .named_node(private_node("lent_embed@127.0.0.1", lent_epmd)),
+    )
+    .expect("lent named Dream boots");
+    assert_identity(&lent, "lent_embed@127.0.0.1");
+    assert_eq!(lent.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(
+        runtime.block_on(async { tokio::spawn(async { 42 }).await.unwrap() }),
+        42,
+        "stopping the VM does not stop a lent runtime"
+    );
+}
+
+#[test]
+fn same_named_vms_on_private_epmds_stop_independently() {
+    let _serial = serial_test();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("probe runtime");
+    let epmd_a = unused_address();
+    let epmd_b = unused_address();
+    let first = Dream::start_blocking(
+        DreamConfig::new().named_node(private_node("isolated_embed@127.0.0.1", epmd_a)),
+    )
+    .expect("first named VM boots");
+    let second = Dream::start_blocking(
+        DreamConfig::new().named_node(private_node("isolated_embed@127.0.0.1", epmd_b)),
+    )
+    .expect("second named VM boots");
+
+    assert!(matches!(
+        runtime
+            .block_on(EpmdClient::new(epmd_a).port_please("isolated_embed"))
+            .expect("first EPMD answers"),
+        PortResponse::Found(_)
+    ));
+    assert!(matches!(
+        runtime
+            .block_on(EpmdClient::new(epmd_b).port_please("isolated_embed"))
+            .expect("second EPMD answers"),
+        PortResponse::Found(_)
+    ));
+
+    assert_eq!(first.stop_blocking(), ShutdownOutcome::Drained);
+    TcpListener::bind(epmd_a).expect("the first VM released its EPMD listener");
+    assert!(matches!(
+        runtime
+            .block_on(EpmdClient::new(epmd_b).port_please("isolated_embed"))
+            .expect("second EPMD remains live"),
+        PortResponse::Found(_)
+    ));
+    assert_eq!(second.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn invalid_identity_and_listener_conflict_preserve_typed_sources() {
+    let _serial = serial_test();
+    let invalid =
+        boot_error(DreamConfig::new().named_node(private_node("missing_host", unused_address())));
+    assert!(matches!(
+        named_source(&invalid),
+        NamedNodeBootError::InvalidNodeName { .. }
+    ));
+
+    let occupied = TcpListener::bind(unused_address()).expect("occupy listener address");
+    let listen_address = occupied.local_addr().expect("occupied address");
+    let conflict = boot_error(
+        DreamConfig::new().named_node(
+            private_node("listener_conflict@127.0.0.1", unused_address())
+                .listen_address(listen_address),
+        ),
+    );
+    assert!(matches!(
+        named_source(&conflict),
+        NamedNodeBootError::Node(_)
+    ));
+}
+
+#[test]
+fn application_boot_failure_releases_named_node_resources() {
+    let _serial = serial_test();
+    let epmd = unused_address();
+    let error = boot_error(
+        DreamConfig::new()
+            .named_node(private_node("failed_app@127.0.0.1", epmd))
+            .start_application("missing_application"),
+    );
+    assert!(matches!(error, BootError::ApplicationBoot { .. }));
+    TcpListener::bind(epmd).expect("failed application boot released its embedded EPMD");
+}
+
+struct FixtureLibrary {
+    root: PathBuf,
+}
+
+impl FixtureLibrary {
+    fn named_boot_probe() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "dreamvm-named-boot-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let ebin = root.join("named_boot_probe-1.0.0").join("ebin");
+        std::fs::create_dir_all(&ebin).expect("create fixture library");
+        std::fs::write(
+            ebin.join("named_boot_probe.app"),
+            b"{application, named_boot_probe, [{vsn, \"1.0.0\"}, {modules, [named_boot_probe]}, {mod, {named_boot_probe, []}}, {applications, [kernel, stdlib]}]}.\n",
+        )
+        .expect("write application descriptor");
+        std::fs::write(
+            ebin.join("named_boot_probe.beam"),
+            dreamvm_test_fixtures::fixture_bytes("named_boot_probe"),
+        )
+        .expect("write committed application callback");
+        Self { root }
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for FixtureLibrary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn otp_lib() -> Option<PathBuf> {
+    let output = std::process::Command::new("erl")
+        .args([
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "-eval",
+            r#"io:format("~s", [code:root_dir()]), halt(0)."#,
+        ])
+        .output()
+        .ok()?;
+    output.status.success().then(|| {
+        PathBuf::from(
+            String::from_utf8(output.stdout)
+                .expect("OTP root is UTF-8")
+                .trim(),
+        )
+        .join("lib")
+    })
+}
+
+#[test]
+fn application_callback_observes_named_identity_during_start() -> Result<(), Box<dyn Error>> {
+    let _serial = serial_test();
+    let Some(otp_lib) = otp_lib() else {
+        eprintln!("SKIP: application ordering proof needs the pinned OTP libraries");
+        return Ok(());
+    };
+    let fixture = FixtureLibrary::named_boot_probe();
+    let dream = Dream::start_blocking(
+        DreamConfig::new()
+            .library_dirs([otp_lib, fixture.root().to_path_buf()])
+            .named_node(private_node("app_boot@127.0.0.1", unused_address()))
+            .start_application("named_boot_probe"),
+    )?;
+    assert_identity(&dream, "app_boot@127.0.0.1");
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
+}

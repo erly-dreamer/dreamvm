@@ -15,6 +15,7 @@ beam = [
     "native-processes",
     "dep:dreamvm-bif-macro",
     "dep:dreamvm-code-server",
+    "dep:dreamvm-node",
     "dreamvm-host-runtime/beam",
 ]
 
@@ -39,6 +40,9 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-process = { path = "../dreamvm-process" }
 # The process homes and application-facing Node spawn APIs (L8, downward).
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false }
+# Named-node embedding composition. Kept behind `beam` so the native-processes
+# graph remains free of distribution and bytecode runtime dependencies.
+dreamvm-node = { path = "../dreamvm-node", optional = true }
 # The fiber tier's body handle + verbs (v0.8 D3): Fiber / Deadline / RecvTimeout.
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 # Link-time metadata for unchanged NIF wrapper packages. The public facade

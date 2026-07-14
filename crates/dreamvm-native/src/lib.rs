@@ -289,8 +289,9 @@ pub mod embed {
     //! also configure the VM environment and runtime bundle. [`Dream::node`]
     //! returns its typed [`Node`](crate::process::Node) handle, and
     //! [`Dream::stop`] runs the bounded application drain and reports a
-    //! [`ShutdownOutcome`]. Concurrent instances remain local and
-    //! non-distributed; stopping one does not stop its siblings.
+    //! [`ShutdownOutcome`]. With `beam`, [`DreamConfigNodeExt::named_node`]
+    //! attaches a VM-local named distribution service. It does not connect
+    //! peers implicitly; stopping one instance does not stop its siblings.
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
@@ -300,6 +301,8 @@ pub mod embed {
     };
     #[cfg(not(feature = "beam"))]
     pub use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ShutdownOutcome};
+    #[cfg(feature = "beam")]
+    pub use dreamvm_node::{DreamConfigNodeExt, EpmdStrategy, NamedNodeBootError, NamedNodeConfig};
 }
 
 pub mod process {
@@ -580,6 +583,8 @@ pub mod prelude {
     };
     #[cfg(not(feature = "beam"))]
     pub use crate::embed::{BootError, Dream, DreamConfig, ShutdownOutcome};
+    #[cfg(feature = "beam")]
+    pub use crate::embed::{DreamConfigNodeExt, EpmdStrategy, NamedNodeBootError, NamedNodeConfig};
     #[cfg(feature = "beam")]
     pub use crate::env::{BifEnv, Env, NoSuspend};
     #[cfg(feature = "beam")]

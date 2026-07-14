@@ -1,0 +1,217 @@
+//! Named-node configuration for the embedded DREAM runtime.
+
+use std::net::{Ipv4Addr, SocketAddr};
+
+use dreamvm_host_runtime::{DreamConfig, install_net_kernel_host};
+use dreamvm_term::AtomIndex;
+use erly_symbols::{Atom, NodeName};
+
+use crate::{
+    DistributionRuntime, DreamNode, EpmdLease, EpmdStartError, EpmdStrategy, NodeCoordError,
+};
+
+/// Configuration for one named, VM-local distribution service.
+///
+/// The default uses visible distribution, an ephemeral distribution listener,
+/// and EPMD in `Auto` mode at `127.0.0.1:4369`. `Auto` borrows a reachable
+/// daemon and otherwise hosts one in the VM's Tokio runtime. It does not dial
+/// peers or add a periodic reconnect policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamedNodeConfig {
+    name: String,
+    cookie: String,
+    epmd_strategy: EpmdStrategy,
+    epmd_address: SocketAddr,
+    listen_address: SocketAddr,
+    visible: bool,
+    longnames: bool,
+    net_ticktime: u32,
+}
+
+impl NamedNodeConfig {
+    /// Configure a node identity and its shared authentication cookie.
+    #[must_use]
+    pub fn new(name: impl Into<String>, cookie: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            cookie: cookie.into(),
+            epmd_strategy: EpmdStrategy::Auto,
+            epmd_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 4369)),
+            listen_address: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            visible: true,
+            longnames: false,
+            net_ticktime: 60,
+        }
+    }
+
+    /// Select how EPMD is obtained and the address nodes use to reach it.
+    #[must_use]
+    pub fn epmd(mut self, strategy: EpmdStrategy, address: SocketAddr) -> Self {
+        self.epmd_strategy = strategy;
+        self.epmd_address = address;
+        self
+    }
+
+    /// Select the local address for the distribution listener.
+    ///
+    /// Port zero requests an OS-assigned port and is the default.
+    #[must_use]
+    pub fn listen_address(mut self, address: SocketAddr) -> Self {
+        self.listen_address = address;
+        self
+    }
+
+    /// Select whether peers observe this as a visible or hidden node.
+    #[must_use]
+    pub fn visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+
+    /// Select OTP long-name behavior reported by `net_kernel`.
+    #[must_use]
+    pub fn longnames(mut self, longnames: bool) -> Self {
+        self.longnames = longnames;
+        self
+    }
+
+    /// Set the network tick time, in seconds.
+    #[must_use]
+    pub fn net_ticktime(mut self, seconds: u32) -> Self {
+        self.net_ticktime = seconds;
+        self
+    }
+}
+
+/// Add named-node distribution to an embedded [`DreamConfig`].
+///
+/// The service establishes the node name, cookie, creation, listener, and
+/// `net_kernel` host before OTP applications start. Application callbacks
+/// therefore observe the final node identity, matching static `-name` and
+/// `-sname` startup in OTP.
+pub trait DreamConfigNodeExt {
+    /// Attach one named distribution service to this VM.
+    #[must_use]
+    fn named_node(self, config: NamedNodeConfig) -> Self;
+}
+
+impl DreamConfigNodeExt for DreamConfig {
+    fn named_node(self, config: NamedNodeConfig) -> Self {
+        self.with_runtime_service_factory(move |scheduler, runtime| {
+            build_named_node(config.clone(), scheduler, runtime)
+        })
+    }
+}
+
+/// Why a configured named node could not start.
+#[derive(Debug, thiserror::Error)]
+pub enum NamedNodeBootError {
+    /// The node name is not a valid `name@host` identity.
+    #[error("invalid named-node identity {name:?}: {reason}")]
+    InvalidNodeName {
+        /// The rejected identity.
+        name: String,
+        /// The parser's reason.
+        reason: String,
+    },
+    /// Distribution must not use an empty authentication cookie.
+    #[error("named-node cookie must not be empty")]
+    EmptyCookie,
+    /// The configured network tick time is outside the host's supported range.
+    #[error("named-node net tick time must be between 1 and {max} seconds, got {seconds}")]
+    InvalidNetTicktime {
+        /// The rejected duration.
+        seconds: u32,
+        /// The largest supported duration.
+        max: u32,
+    },
+    /// Another process already owns the VM-local `net_kernel` name.
+    #[error("cannot install named-node service because net_kernel is already registered")]
+    NetKernelAlreadyRegistered,
+    /// EPMD could not be acquired according to the configured strategy.
+    #[error("could not acquire EPMD: {0}")]
+    Epmd(#[from] EpmdStartError),
+    /// The distribution coordinator or listener could not start.
+    #[error("could not start distribution node: {0}")]
+    Node(#[from] NodeCoordError),
+}
+
+fn build_named_node(
+    config: NamedNodeConfig,
+    scheduler: &mut dreamvm_sched::Scheduler,
+    runtime: &tokio::runtime::Handle,
+) -> Result<DistributionRuntime, NamedNodeBootError> {
+    NodeName::parse(&config.name).map_err(|error| NamedNodeBootError::InvalidNodeName {
+        name: config.name.clone(),
+        reason: error.to_string(),
+    })?;
+    if config.cookie.is_empty() {
+        return Err(NamedNodeBootError::EmptyCookie);
+    }
+    let net_ticktime = i32::try_from(config.net_ticktime)
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .ok_or(NamedNodeBootError::InvalidNetTicktime {
+            seconds: config.net_ticktime,
+            max: i32::MAX as u32,
+        })?;
+
+    let net_kernel = Atom::from_utf8(b"net_kernel").expect("net_kernel is a valid atom");
+    if scheduler
+        .process_table()
+        .whereis_name(&AtomIndex::pack(net_kernel, 0, 0))
+        .is_some()
+    {
+        return Err(NamedNodeBootError::NetKernelAlreadyRegistered);
+    }
+    let node_name = Atom::from_utf8(config.name.as_bytes()).map_err(|error| {
+        NamedNodeBootError::InvalidNodeName {
+            name: config.name.clone(),
+            reason: error.to_string(),
+        }
+    })?;
+
+    runtime.block_on(async move {
+        let epmd = EpmdLease::start(config.epmd_strategy, config.epmd_address).await?;
+        let epmd_address = epmd.address();
+        let mut node = match DreamNode::with_epmd(
+            &config.name,
+            &config.cookie,
+            scheduler.arc_atom_table(),
+            epmd_address,
+        ) {
+            Ok(node) => node
+                .with_io_accounting(scheduler.io_accounting())
+                .with_visibility(config.visible)
+                .with_native_callback_handle(scheduler.native_callback_handle())
+                .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit()),
+            Err(error) => {
+                epmd.shutdown().await;
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = node.listen(config.listen_address).await {
+            epmd.shutdown().await;
+            return Err(error.into());
+        }
+
+        let registries = scheduler.vm_registries();
+        dreamvm_bif_erlang::lifecycle::seed_default_cookie(&registries, &config.cookie);
+        dreamvm_bif_erlang::lifecycle::seed_node_alive(&registries, true);
+        dreamvm_bif_erlang::lifecycle::seed_live_node(&registries, &config.name);
+        dreamvm_bif_erlang::lifecycle::seed_node_creation(&registries, node.node_creation());
+
+        install_net_kernel_host(
+            scheduler,
+            node_name,
+            net_ticktime,
+            config.longnames,
+            runtime,
+        );
+        // Settle the host's registration before an application callback can
+        // resolve `whereis(net_kernel)`.
+        let _ = scheduler.run_one();
+
+        Ok(DistributionRuntime::new(node, Some(epmd)))
+    })
+}

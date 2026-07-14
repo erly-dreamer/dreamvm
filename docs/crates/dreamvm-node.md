@@ -39,6 +39,10 @@ The root module is the supported import path:
 - `DistributionRuntime`: ownership of one node, its inbound listener task, and
   its optional EPMD lease, with two-phase network teardown around the scheduler
   drain;
+- `NamedNodeConfig` and `DreamConfigNodeExt`: public composition of that runtime
+  service into owned or borrowed `Dream` boot;
+- `NamedNodeBootError`: typed configuration, EPMD, listener, and host-install
+  failures preserved through `BootError::RuntimeService`;
 - `EpmdLease`, `EpmdStrategy`, and `EpmdOwnership`: explicit ownership of an
   embedded or external EPMD service;
 - `InboundListenerTask`: lifecycle owner for the off-scheduler inbound
@@ -58,6 +62,20 @@ and refreshes the BEAM-visible peer snapshot.
 The source modules are private. Consumers should not depend on their layout.
 
 ### Construction and configuration
+
+Application embedders use `DreamConfig::named_node` after importing
+`DreamConfigNodeExt`. `NamedNodeConfig::new` requires a complete `name@host`
+identity and a non-empty cookie. Its defaults are visible distribution, an
+ephemeral listener, a 60-second tick time, and `EpmdStrategy::Auto` at
+`127.0.0.1:4369`. Builders select a different EPMD strategy/address, listener
+address, visibility, long-name mode, or tick time.
+
+The service factory validates configuration, acquires EPMD, listens, seeds the
+VM-local name/cookie/creation registries, and installs `net_kernel` before OTP
+applications start. This matches static OTP distribution startup: application
+callbacks observe the final node identity. If application boot subsequently
+fails, host-runtime invokes the service abort path and waits for listener and
+owned-EPMD release before returning the boot error.
 
 `DreamNode::start` validates the local node name and constructs an idle
 coordinator. It performs no network I/O. `with_epmd` selects a non-default EPMD
@@ -155,6 +173,11 @@ redials due peers with exponential backoff. An explicit
 intent wins. The lower-level `disconnect` is for shutdown and transient runtime
 tools that have no local link or monitor state to release.
 
+The named-node embedding primitive does not install a seed list or call
+`reconnect_dropped` on a timer. OTP reconnect is demand-driven; a periodic
+topology convergence policy belongs to a cluster composition that explicitly
+owns its seed set and cadence.
+
 ### Drive loop and routing
 
 `drive_scheduler_once` is the normal runtime drive step. Call it between bounded
@@ -215,13 +238,10 @@ There is no static oracle for nonces, sockets, and assigned ports.
 
 ## Current limitations
 
-- `DreamConfig` does not yet expose this coordinator. EPMD hosting and the
-  scheduler-facing routing/poll step are reusable through `EpmdLease` and
-  `DreamNode::drive_scheduler_once`; `DistributionRuntime` owns inbound tasks,
-  peer teardown, and listener/EPMD shutdown ordering. Node identity
-  configuration and reconnect timing are not yet part of the public `Dream`
-  lifecycle. Host-runtime already carries the type-erased service factory
-  through owned and borrowed VM boot.
+- Named `Dream` configuration composes one node service. It does not expose
+  seed topology, periodic convergence, TLS, fixed-port bypass, or custom
+  `epmd_module` through the application facade; those remain lower-level
+  `DreamNode` capabilities until a coherent public configuration needs them.
 - Multiple `DreamNode` values do not by themselves form an in-process cluster;
   each still needs a complete runtime driver and independent process state.
 - This is not a hostile-tenant boundary. Erlang distribution assumes a trusted
@@ -244,6 +264,8 @@ Integration tests cover:
 - two-phase peer/listener/EPMD teardown and independent runtime isolation;
 - two same-named embedded scheduler runtimes with independent EPMD, listeners,
   peers, and shutdown;
+- owned and borrowed `Dream` named-node boot, application-start ordering,
+  typed boot errors, and rollback after application failure;
 - scheduler-facing connect request draining;
 - simultaneous inbound and outbound peers;
 - concurrent polling with quiet peers;

@@ -1704,6 +1704,7 @@ dependencies = [
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-nif-derive",
+ "dreamvm-node",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",

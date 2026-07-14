@@ -62,6 +62,7 @@ dreamvm-loader = { path = "../dreamvm-loader" }
 # Hosts the OTP compiler for the custom epmd_module test. Compiler output is
 # setup here; callback dispatch and distribution behavior are the subject.
 dreamvm-test = { path = "../dreamvm-test" }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

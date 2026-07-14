@@ -143,6 +143,7 @@ static FIBER_VIA_REGISTRY_BEAM: &[u8] = include_bytes!("../fixtures/fiber_via_re
 static NATIVE_GET_STATE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/native_get_state_probe.beam");
 static NODE_EVAL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_eval_probe.beam");
+static NAMED_BOOT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/named_boot_probe.beam");
 static NODE_IMPORT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_import_probe.beam");
 static GLOBAL_BEAM: &[u8] = include_bytes!("../fixtures/global.beam");
 /// Zstandard differential driver (`zstd:compress`/`decompress` via bytecode).
@@ -1775,6 +1776,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "fiber_via_registry" => FIBER_VIA_REGISTRY_BEAM,
         "native_get_state_probe" => NATIVE_GET_STATE_PROBE_BEAM,
         "node_eval_probe" => NODE_EVAL_PROBE_BEAM,
+        "named_boot_probe" => NAMED_BOOT_PROBE_BEAM,
         "node_import_probe" => NODE_IMPORT_PROBE_BEAM,
         "global" => GLOBAL_BEAM,
         "zstd_probe" => ZSTD_PROBE_BEAM,
@@ -2476,6 +2478,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "max_heap_size_monitor_down",
         "max_heap_size_offheap_mailbox",
         "meck_apply_fun_trap_test",
+        "named_boot_probe",
         "native_app_env_facade_probe",
         "native_get_state_probe",
         "native_records",
