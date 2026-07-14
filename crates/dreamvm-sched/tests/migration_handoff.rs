@@ -1,11 +1,9 @@
-//! Cross-table process migration handoff (multi-scheduler M1).
+//! Cross-table process migration handoff.
 //!
-//! The constructed two-scheduler DoD for the M1 handoff *mechanism* (the design
-//! `docs/design/scheduler-migration.md`, "M1: the migration handoff protocol").
-//! M1 lands the record-move + override directory + FIFO flush + forward-on-miss;
-//! it does NOT land the steal *trigger* (M2). So this test drives the handoff
-//! directly -- the way R2's DoD drove cross-sched send with two tables -- rather
-//! than waiting for an idle scheduler to probe and steal.
+//! This test drives the handoff from `docs/design/scheduler-migration.md`
+//! directly instead of waiting for an idle scheduler to choose a victim. That
+//! isolates record transfer, routing, and installation from load-balancing
+//! policy.
 //!
 //! Two real `Scheduler`s over one shared `Arc<Environment>`, built by
 //! `SchedulerSet`. A live process `P` is seeded on the victim `V` with a

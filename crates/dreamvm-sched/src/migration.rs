@@ -1,4 +1,4 @@
-//! Cross-table process migration handoff (multi-scheduler M1).
+//! Cross-table process migration and load-balancing policy.
 //!
 //! A migration moves one live process `P` from a victim scheduler `V`'s tables
 //! to a thief scheduler `T`'s tables. In DREAM a run-queue entry is only a pid;
@@ -10,7 +10,7 @@
 //! coherent steal in DREAM is not a pointer swap (OTP's model) but a **physical
 //! cross-thread move of two owned records**.
 //!
-//! The move travels over the *same* R2 cross-scheduler inbox the
+//! The move travels over the same cross-scheduler inbox the
 //! [`CrossSchedSignal`](dreamvm_resources::cross_sched::CrossSchedSignal) surface
 //! already uses, as one heavier variant: the victim packs the two records into a
 //! [`MigratableProcess`], wraps it in the opaque
@@ -18,7 +18,7 @@
 //! object the layer-5 transport carries without inspecting, and enqueues a
 //! `CrossSchedSignal::Migrate` onto the thief's inbox. The thief downcasts back
 //! to `MigratableProcess` at its drain and installs the records under its own
-//! `&mut`. See `docs/design/scheduler-migration.md` (the M1 chunk).
+//! `&mut`. See "Migration handoff" in `docs/design/scheduler-migration.md`.
 //!
 //! # Why a concrete payload behind a `dyn` trait object
 //!
@@ -28,8 +28,8 @@
 //! at layer 5 and implemented here by the concrete `MigratableProcess` that owns
 //! both records. This reuses the one inbox notify/drain seam (the design's
 //! decided default over a dedicated typed migration channel, which would double
-//! the slot-boundary drain seams for a downcast the v0.6 migration frequency
-//! makes negligible). The `dyn`-to-concrete downcast at the drain is one
+//! the slot-boundary drain seams for a downcast performed only during migration).
+//! The `dyn`-to-concrete downcast at the drain is one
 //! `Box<dyn Any>::downcast` per handoff -- a rare event by construction.
 
 use std::sync::Arc;

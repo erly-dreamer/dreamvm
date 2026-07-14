@@ -1,20 +1,14 @@
-//! Scheduler fairness oracle over a real `SchedulerSet` (multi-scheduler M4).
+//! Scheduler fairness oracle over a real `SchedulerSet`.
 //!
-//! This is the deterministic redistribution / no-starvation / bounded-migration
-//! oracle the design (`docs/design/scheduler-migration.md`, the M4 chunk) and
-//! ADR 0014 both named ("a fairness oracle shows steal-on-idle [does not]
-//! starve"). It is the **real-`.beam`** restatement of M2's `steal_on_idle.rs`
-//! redistribution proof: where that test ran a hand-built `Jump`-loop module,
-//! this one drives genuine compiled bytecode (`fairness_balanced.beam`,
-//! `fairness_producer_consumer.beam`) through a real `SchedulerSet` of N real
-//! schedulers on N OS threads, so the migrations are real record moves over the
-//! real inbox (ADR 0008's real-fixture spine -- a mock would assert on the mock,
-//! not the VM).
+//! The tests drive compiled `fairness_balanced.beam` and
+//! `fairness_producer_consumer.beam` bytecode through real schedulers on real OS
+//! threads. They cover the redistribution, progress, and bounded-migration
+//! properties described by `docs/design/scheduler-migration.md` without mocking
+//! either the interpreter or migration transport.
 //!
 //! # What it asserts (all structural, none wall-clock)
 //!
-//! Per the design's three properties, each a hard assertion over slot /
-//! reduction COUNTS:
+//! Each property is a hard assertion over slot and reduction counts:
 //!
 //! 1. **Redistribution (liveness).** M identical CPU-bound processes seeded ALL
 //!    on scheduler 0, schedulers `1..N` idle; after the run, the seeded work is
@@ -24,8 +18,7 @@
 //!    the bounded window. A process stuck un-run while others advance fails this.
 //! 3. **No livelock (bounded migrations).** The global migration counter
 //!    (`Environment::migration_count`, an `AtomicU64` incremented per handoff)
-//!    stays under a `K * M` ceiling -- the M2 anti-thrash guards keep a process
-//!    from being ping-ponged forever.
+//!    stays under a `K * M` ceiling, catching process ping-pong.
 //!
 //! # Determinism
 //!
@@ -44,16 +37,12 @@
 //!
 //! # The two fixtures
 //!
-//! - **`fairness_balanced.beam`** (`balanced_workload_redistributes`): pull-based
-//!   steal-on-idle HANDLES this topology (idle siblings steal the backlog), so it
-//!   PASSES and gates M2.
+//! - **`fairness_balanced.beam`** (`balanced_workload_redistributes`): idle
+//!   siblings pull work from a scheduler with a backlog.
 //! - **`fairness_producer_consumer.beam`**
-//!   (`producer_consumer_redistributes_under_push_rebalance`): steal-only CANNOT
-//!   balance a slow-producer/fast-consumer topology (the consumer never idles, so
-//!   never steals). This was the named M5 trigger; with the periodic
-//!   push-rebalance (M5) landed, the over-full scheduler proactively pushes its
-//!   tail toward the idle-starved siblings on the balance cadence, so it now
-//!   PASSES and gates M5.
+//!   (`producer_consumer_redistributes_under_push_rebalance`): siblings remain
+//!   busy and never pull, so the overloaded scheduler must push work out on the
+//!   balance cadence.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

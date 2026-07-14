@@ -1651,8 +1651,7 @@ impl Scheduler {
     /// from ITS `&mut` tables) -- the push initiator is the over-full scheduler
     /// itself, which OWNS the records. So it packs DIRECTLY under its own `&mut` and
     /// routes one `Migrate` handoff per candidate via
-    /// [`Self::pack_and_route_migration`] (push direction, `publish_override = true`
-    /// because the pushed pid moves AWAY from its pure-resolver home). The same
+    /// [`Self::pack_and_route_migration`]. The same
     /// record-move as steal, one fewer hop.
     ///
     /// The steal-cooldown recency pin (shared with M2) is honoured here so a
@@ -1714,10 +1713,9 @@ impl Scheduler {
                 self.requeue_declined_steal(&key);
                 continue;
             }
-            // Pack + route the handoff to the target sibling. The push MOVES the pid
-            // away from its pure-resolver home, so publish the override (`true`) for
-            // sends to find the new owner -- identical to the M2 steal grant.
-            self.pack_and_route_migration(DreamPid::new(key), target_home, true);
+            // Pack and route the handoff to the target sibling. Publishing the
+            // override makes subsequent sends resolve the new owner.
+            self.pack_and_route_migration(DreamPid::new(key), target_home);
         }
         // Poke the target so a parked sibling wakes and drains the handoffs within
         // one loop trip (the same wakeup poke the steal/grant paths use).
@@ -1768,11 +1766,11 @@ impl Scheduler {
         // never targets self.
         for (i, pid) in runnable.into_iter().enumerate() {
             let dest_home = i % online;
-            // Publish the override (`true`): the pid moves off its pure-resolver
-            // home, so sends must follow it to `dest_home`. Pinned / ineligible
+            // The pid moves off its previous home, so sends must follow it to
+            // `dest_home`. Pinned or ineligible
             // processes are re-enqueued locally by this call (declined), so they
             // remain runnable here for the caller to service.
-            self.pack_and_route_migration(DreamPid::new(pid), dest_home, true);
+            self.pack_and_route_migration(DreamPid::new(pid), dest_home);
         }
     }
 
@@ -1828,13 +1826,10 @@ impl Scheduler {
         // removed on these paths (or are re-installed first), so this is a safe
         // run-queue repair, not a double-enqueue.
         //
-        // Scheduler-bound-I/O pin: a process that owns a port OR a live socket
-        // resource is bound to this scheduler (the direct analogue of OTP's
-        // ERTS_RUNQ_BOUND_FLAG). Port ownership lives in the per-scheduler
-        // PortTable; socket/listener ownership lives in the inet/ssl resource
-        // tables -- both are bound to the origin scheduler's reader-task /
-        // async-accept routing, so the scheduler enforces this pin on top of
-        // `Process::is_migratable` (multi-scheduler K-A chunk 5h).
+        // A process that owns a port is bound to this scheduler, the direct
+        // analogue of OTP's ERTS_RUNQ_BOUND_FLAG. Socket work uses the shared
+        // runtime and is not pinned here; a process suspended in an I/O trap is
+        // already rejected by `Process::is_migratable`.
         if self.holds_scheduler_bound_io(&key) {
             self.requeue_declined_steal(&key);
             return;
@@ -1851,16 +1846,13 @@ impl Scheduler {
             self.requeue_declined_steal(&key);
             return;
         }
-        // Pack + route the handoff to the thief. M2's steal MOVES the pid away
-        // from its pure-resolver home, so the override directory must be published
-        // (`pid -> thief_home`) for sends to find the new owner -- `publish_override
-        // = true`.
-        self.pack_and_route_migration(pid, requester_home, true);
+        // Pack and route the handoff to the thief. The override directory is
+        // published before the handoff so sends can find the new owner.
+        self.pack_and_route_migration(pid, requester_home);
     }
 
     /// Pack a process's two records and route the migration handoff to
-    /// `dest_home`, the shared core of M2 steal-grant and M3 spawn-re-home
-    /// (multi-scheduler M1).
+    /// `dest_home`.
     ///
     /// Lifts the `Process` (lifecycle) + `Task` (execution) out of this
     /// scheduler's tables under its `&mut`, packs them into a
@@ -1869,25 +1861,9 @@ impl Scheduler {
     /// A declined pack (ineligible / no task) restores the run-queue token so the
     /// process is not stranded.
     ///
-    /// `publish_override` controls the override directory write:
-    ///
-    /// - **`true` (M2 steal):** the pid moves to a scheduler that is NOT its
-    ///   pure-resolver home, so the directory must record `pid -> dest_home` for
-    ///   `home_of` to route subsequent sends to the new owner. Published BEFORE
-    ///   routing so a racing send forward-on-misses to the thief.
-    /// - **`false` (M3 spawn-placement re-home):** the pid moves TO its
-    ///   pure-resolver home (`dest_home == pid.id() % N`), so the pure resolver
-    ///   already routes there -- an override entry would be redundant. Leaving it
-    ///   unwritten keeps the directory **empty for spawn-placement re-homing**, so
-    ///   the `is_empty()` fast path stays hot and the directory's size tracks only
-    ///   *genuine* (steal / M5-push) migrations, exactly as the design's M3 DoD
-    ///   requires.
-    fn pack_and_route_migration(
-        &mut self,
-        pid: DreamPid,
-        dest_home: usize,
-        publish_override: bool,
-    ) {
+    /// The override is published before routing, so a concurrent send observes
+    /// either the old home and forwards on miss or the new home directly.
+    fn pack_and_route_migration(&mut self, pid: DreamPid, dest_home: usize) {
         let key = pid.inner().clone();
         // Pack the lifecycle record (eligibility-checked inside pack_for_migration).
         // None here means the pid is absent (already gone -- nothing to restore) or
@@ -1912,11 +1888,9 @@ impl Scheduler {
             process.status,
             dreamvm_process::ProcessStatus::Runnable | dreamvm_process::ProcessStatus::Running
         );
-        // Publish the override BEFORE routing the handoff (M2 only), so any send
-        // that races the in-flight handoff forwards to the new home.
-        if publish_override {
-            self.env.migration_override.set(key.clone(), dest_home);
-        }
+        // Publish the override before routing the handoff, so any send that races
+        // the in-flight handoff can resolve the new home.
+        self.env.migration_override.set(key.clone(), dest_home);
         // Pack and route the handoff onto the destination's inbox.
         let payload = crate::MigratableProcess::new(pid, process, task, runnable);
         let signal = CrossSchedSignal::Migrate(
@@ -6556,7 +6530,7 @@ impl Scheduler {
                     // override FIRST so a decline leaves coherent routing; the
                     // successful handoff path overwrites it with the sibling home.
                     self.env.migration_override.set(child.clone(), my_home);
-                    self.pack_and_route_migration(DreamPid::new(child), target, true);
+                    self.pack_and_route_migration(DreamPid::new(child), target);
                 }
             }
         }

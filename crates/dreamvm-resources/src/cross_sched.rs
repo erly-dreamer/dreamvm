@@ -498,8 +498,8 @@ pub enum CrossSchedSignal {
     /// The victim grants the request only for a pid that is still local,
     /// runnable, and not pinned (`Process::is_migratable` + a live `Task`); an
     /// ineligible request is silently dropped (the thief re-probes -- M2). The
-    /// design's three-phase handoff (`docs/design/scheduler-migration.md`, "The
-    /// handoff protocol (M1)").
+    /// See "Migration handoff" in `docs/design/scheduler-migration.md` for the
+    /// complete request and installation protocol.
     ///
     /// # N=1 dormant
     ///

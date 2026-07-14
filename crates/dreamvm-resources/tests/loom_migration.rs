@@ -1,6 +1,7 @@
-//! Loom concurrency harnesses for cross-table process migration (multi-scheduler
-//! M1) -- harness #1 (handoff no-loss), #6 (FIFO flush), #override (directory
-//! consistency), #strand (migration mailbox-strand, K-A chunk 5d).
+//! Loom concurrency harnesses for cross-table process migration.
+//!
+//! The scenarios cover handoff installation, send ordering, routing-override
+//! consistency, and delivery that arrives before the process records.
 //!
 //! Activated by `cfg(loom)`; not compiled or run during a normal `cargo test`:
 //!
@@ -8,21 +9,21 @@
 //! RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_migration
 //! ```
 //!
-//! These join the R1/R2 inbox harnesses (`loom_cross_sched_inbox.rs`) in
-//! `dreamvm-resources` -- the loom-buildable crate (`dreamvm-sched` cannot compile
-//! under `--cfg loom`, its transitive `tokio::net` dep is `#![cfg(not(loom))]`).
+//! These join the inbox harnesses in `loom_cross_sched_inbox.rs`.
+//! `dreamvm-resources` is the loom-buildable crate; `dreamvm-sched` cannot compile
+//! under `--cfg loom` because its transitive `tokio::net` dependency is excluded.
 //! The records a migration moves (`Process` / `Task`) are layer-6/7 types loom
 //! cannot name; loom models the *transport* carrying an opaque payload (exactly
-//! the shape harness #1 already proves for `CrossSchedSignal`) plus the override
-//! directory's lock discipline. See `docs/design/scheduler-migration.md` ("loom
-//! DoD") for the scenarios.
+//! the shape used by `CrossSchedSignal`) plus the override directory's lock
+//! discipline. See the verification section in
+//! `docs/design/scheduler-migration.md` for the full coverage map.
 
 #![cfg(loom)]
 
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, MigratePayload, MigrationOverride, MigrationPayload,
 };
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
 
 /// A minimal `MigrationPayload` stand-in for the loom model. The real
 /// `MigratableProcess` carries the opaque `Process` + `Task`; loom only needs to
@@ -61,7 +62,7 @@ fn migrate_sig(pid: u32) -> CrossSchedSignal {
 fn send_sig(target: u32, n: i64) -> CrossSchedSignal {
     CrossSchedSignal::Send {
         target: test_pid(target),
-        msg: Term::int(n),
+        msg: OffHeapTerm::detach(&Term::int(n)),
         token: dreamvm_resources::cross_sched::StagedToken::Preserve,
         priority: false,
     }
