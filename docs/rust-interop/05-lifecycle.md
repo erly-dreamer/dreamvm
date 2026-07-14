@@ -267,11 +267,11 @@ The async `Node` methods clean up the work governed by their explicit timeout:
 - Fiber call deadlines remove their pending reply and monitor state. A timeout
   does not kill the target.
 
-For `Node::eval` and direct-destination `Node::call`, the timeout starts after
-the bounded ingress queue accepts the request. A global or via call uses the
-duration once for name resolution and again for the reply. The interop backlog
-tracks making these end-to-end deadlines; callers that need a hard wall-clock
-bound should wrap the whole future in their async runtime's timeout as well.
+For `Node::eval` and `Node::call`, one deadline covers bounded ingress,
+execution, and the reply. Global and via calls include name resolution in the
+same deadline. Timing out while a request is still waiting for ingress reclaims
+its pending reply sender; timing out after dispatch unregisters the alias and,
+for eval, kills the transient runner.
 
 `eval_blocking`, `call_blocking`, and `compile_and_load_blocking` have no
 timeout. They park the calling OS thread until a reply arrives or the VM closes

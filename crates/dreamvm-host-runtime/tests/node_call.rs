@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{CallError, NodeDest, SchedulerRuntime, SpawnError, spawn_gen_server};
+use dreamvm_host_runtime::{
+    CallError, Node, NodeDest, SchedulerRuntime, SpawnError, ThreadTierPool, spawn_gen_server,
+};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
@@ -61,6 +63,31 @@ fn runtime() -> Runtime {
         .enable_all()
         .build()
         .expect("runtime builds")
+}
+
+/// Build a public `Node` without starting the scheduler and fill its bounded
+/// ingress lane. The next async operation must wait for capacity.
+fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
+    let ingress = sched.host_op_bounded_sender();
+    loop {
+        let op = dreamvm_node_substrate::HostOp::Unregister {
+            name: atom("unused"),
+        };
+        match ingress.try_send(op) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                panic!("scheduler ingress closed before the test started")
+            }
+        }
+    }
+
+    Node::new(
+        sched.eval_handle(),
+        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
+        sched.spawn_child_sender(),
+        ThreadTierPool::new(1),
+    )
 }
 
 /// A server that answers `{A, B}` with `A + B`. A real `erly-genserver-core`
@@ -463,6 +490,30 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
     assert_eq!(reply, 42);
 
     drop(vm);
+}
+
+#[tokio::test]
+async fn call_timeout_includes_the_ingress_wait() {
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let node = node_with_saturated_ingress(&sched);
+
+    let outcome: Result<i64, CallError> = node
+        .call(
+            atom("sum"),
+            SumReq { a: 20, b: 22 },
+            std::time::Duration::from_millis(25),
+        )
+        .await;
+
+    assert!(
+        matches!(outcome, Err(CallError::Timeout)),
+        "a saturated ingress lane must consume the call deadline, got {outcome:?}"
+    );
+    assert_eq!(
+        sched.off_vm_eval_pending_count(),
+        0,
+        "timing out before ingress must reclaim the pending reply sender"
+    );
 }
 
 #[test]

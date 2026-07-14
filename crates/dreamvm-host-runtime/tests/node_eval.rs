@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{EvalError, SchedulerRuntime};
+use dreamvm_host_runtime::{EvalError, Node, SchedulerRuntime, ThreadTierPool};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_nif::{ExceptionClass, OwnedTerm};
 use dreamvm_sched::Scheduler;
@@ -38,6 +38,31 @@ fn boot() -> SchedulerRuntime {
     sched.register_module(Arc::new(module));
 
     SchedulerRuntime::spawn(sched)
+}
+
+/// Build a public `Node` without starting the scheduler and fill its bounded
+/// ingress lane. The next async operation must wait for capacity.
+fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
+    let ingress = sched.host_op_bounded_sender();
+    loop {
+        let op = dreamvm_node_substrate::HostOp::Unregister {
+            name: erly_symbols::Atom::known("unused"),
+        };
+        match ingress.try_send(op) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                panic!("scheduler ingress closed before the test started")
+            }
+        }
+    }
+
+    Node::new(
+        sched.eval_handle(),
+        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
+        sched.spawn_child_sender(),
+        ThreadTierPool::new(1),
+    )
 }
 
 #[test]
@@ -167,4 +192,29 @@ async fn eval_async_times_out_and_kills_a_stuck_runner() {
     );
 
     drop(vm);
+}
+
+#[tokio::test]
+async fn eval_timeout_includes_the_ingress_wait() {
+    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let node = node_with_saturated_ingress(&sched);
+
+    let outcome: Result<i64, EvalError> = node
+        .eval(
+            "node_eval_probe",
+            "add",
+            &[20_i64, 22],
+            Duration::from_millis(25),
+        )
+        .await;
+
+    assert!(
+        matches!(outcome, Err(EvalError::Timeout)),
+        "a saturated ingress lane must consume the eval deadline, got {outcome:?}"
+    );
+    assert_eq!(
+        sched.off_vm_eval_pending_count(),
+        0,
+        "timing out before ingress must reclaim the pending reply sender"
+    );
 }

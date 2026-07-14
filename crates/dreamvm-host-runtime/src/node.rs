@@ -10,10 +10,9 @@
 //!
 //! - [`Node::eval`] and [`Node::eval_blocking`] (with the `beam` feature) run
 //!   `M:F(Args)` on a fresh, crash-isolated, BEAM-visible transient runner and
-//!   decode the result. The async form awaits ingress
-//!   capacity then the reply under a caller timeout (cancelling + killing the
-//!   runner on expiry or future drop). The blocking form is for ordinary OS
-//!   threads.
+//!   decode the result. The async form applies one caller deadline to ingress
+//!   and execution, cancelling and killing the runner on expiry or future
+//!   drop. The blocking form is for ordinary OS threads.
 //! - [`Node::compile_and_load`] and [`Node::compile_and_load_blocking`] compile
 //!   a small Erlang source module with the compiler running inside this VM,
 //!   then install it. The async form has one timeout for the complete pipeline.
@@ -73,8 +72,8 @@ pub enum EvalError {
     /// The eval could not be queued onto the VM's ingress lane (the VM is gone,
     /// or the non-blocking path found the bounded lane full).
     Dispatch(EvalDispatchError),
-    /// The caller-supplied timeout elapsed before a reply arrived. The runner
-    /// has been cancelled (killed).
+    /// The caller-supplied deadline elapsed while waiting for ingress or a
+    /// reply. The runner has been cancelled (killed) if it started.
     Timeout,
     /// The MFA raised. Class, reason, and stacktrace are preserved as detached
     /// BEAM values.
@@ -424,12 +423,13 @@ impl Node {
     }
 
     /// Run `module:function(args)` on a fresh crash-isolated runner and decode
-    /// the result as `T`, awaiting the reply for at most `timeout`.
+    /// the result as `T`, completing the whole operation within `timeout`.
     ///
     /// Backpressure-aware: awaits ingress capacity before the eval is queued.
-    /// Once queued, the reply has the supplied timeout. On timeout the runner is
-    /// cancelled (killed) and [`EvalError::Timeout`] is returned; a raise
-    /// surfaces as [`EvalError::Raised`].
+    /// One deadline covers that wait and runner execution. On timeout the
+    /// request is reclaimed or the runner is cancelled (killed), and
+    /// [`EvalError::Timeout`] is returned; a raise surfaces as
+    /// [`EvalError::Raised`].
     ///
     /// # Cancellation
     ///
@@ -488,9 +488,10 @@ impl Node {
     }
 
     /// The eval flow returning the raw success value (not decoded): mint alias,
-    /// request, await under `timeout`, and decode the tagged eval wire. Backs both
-    /// [`Self::eval`] (which then decodes) and the `{global,_}`/`{via,_,_}`
-    /// resolver (which inspects the outcome for a pid). Args are pre-built terms.
+    /// request and await under one deadline, then decode the tagged eval wire.
+    /// Backs both [`Self::eval`] (which then decodes) and the
+    /// `{global,_}`/`{via,_,_}` resolver (which inspects the outcome for a pid).
+    /// Args are pre-built terms.
     #[cfg(feature = "beam")]
     async fn eval_outcome(
         &self,
@@ -499,25 +500,34 @@ impl Node {
         args: Vec<OffHeapTerm>,
         timeout: Duration,
     ) -> Result<Term, EvalError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let alias = self.eval.mint_alias();
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = completion_channel();
-        if let Err(error) = self
-            .eval
-            .request(
+        match tokio::time::timeout_at(
+            deadline,
+            self.eval.request(
                 alias.clone(),
                 sender,
                 mfa_atom(module),
                 mfa_atom(function),
                 args,
-            )
-            .await
+            ),
+        )
+        .await
         {
-            cancellation.disarm();
-            return Err(EvalError::Dispatch(error));
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                cancellation.disarm();
+                return Err(EvalError::Dispatch(error));
+            }
+            Err(_elapsed) => {
+                cancellation.cancel();
+                return Err(EvalError::Timeout);
+            }
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(reply)) => {
                 cancellation.disarm();
                 outcome_of(reply.as_term())
@@ -793,13 +803,11 @@ impl Node {
     ///
     /// Builds the OTP 24+ alias-form envelope `{'$gen_call', {From, [alias |
     /// Ref]}, Req}` and sends it to the resolved server; the reply routes back
-    /// through the channel alias (the `reply_gen_call` local-alias route). Once
-    /// the call is queued, `timeout` bounds the reply wait. Waiting for bounded
-    /// VM ingress is currently outside that duration. Global and via
-    /// destinations first use the same duration for their ordinary
-    /// `whereis_name/1` callback and then receive a fresh reply timeout. On a
-    /// reply timeout the alias is unregistered, so a late reply is dropped. A
-    /// process handle from another VM is rejected before dispatch.
+    /// through the channel alias (the `reply_gen_call` local-alias route). One
+    /// deadline covers global or via resolution, bounded VM ingress, and the
+    /// reply wait. A resolver timeout retains its [`ResolveError`] context. A
+    /// timeout after resolution unregisters the call alias, so a late reply is
+    /// dropped. A process handle from another VM is rejected before dispatch.
     ///
     /// # Cancellation
     ///
@@ -811,8 +819,10 @@ impl Node {
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let dest = self
-            .resolve_dest(to.into_node_dest(), timeout)
+            .resolve_dest(to.into_node_dest(), remaining)
             .await
             .map_err(CallError::Resolve)?;
         let alias = self.eval.mint_alias();
@@ -820,16 +830,25 @@ impl Node {
         let envelope =
             OffHeapTerm::detach(&build_gen_call_envelope(self.eval.caller(), &alias, req));
         let (sender, rx) = completion_channel();
-        if let Err(error) = self
-            .eval
-            .request_call(alias.clone(), sender, dest, envelope)
-            .await
+        match tokio::time::timeout_at(
+            deadline,
+            self.eval
+                .request_call(alias.clone(), sender, dest, envelope),
+        )
+        .await
         {
-            cancellation.disarm();
-            return Err(CallError::Dispatch(error));
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                cancellation.disarm();
+                return Err(CallError::Dispatch(error));
+            }
+            Err(_elapsed) => {
+                cancellation.cancel();
+                return Err(CallError::Timeout);
+            }
         }
 
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(reply)) => {
                 cancellation.disarm();
                 decode_call_reply::<R::Reply>(reply.as_term())
@@ -880,10 +899,10 @@ impl Node {
     ///
     /// Each dest is called through the ordinary [`Self::call`] machinery (its
     /// own alias + reply route), and the calls are awaited concurrently against
-    /// one `timeout`-derived reply deadline rather than independent reply
-    /// deadlines. Ingress waits and asynchronous name resolution can extend the
-    /// total wall time. A destination that does not reply in time, or whose call
-    /// fails during dispatch, decode, or resolution, lands in `failed`.
+    /// one `timeout`-derived deadline rather than independent deadlines. A
+    /// destination that does not finish resolution, ingress, and reply handling
+    /// in time, or whose call fails during dispatch or decode, lands in
+    /// `failed`.
     ///
     /// `req` is cloned once per dest, so `R: Clone`.
     ///
@@ -1918,8 +1937,10 @@ impl std::error::Error for NodeDestError {}
 pub enum CallError {
     /// The call could not be queued onto the VM's ingress lane.
     Dispatch(EvalDispatchError),
-    /// The timeout elapsed before the server replied (the alias was
-    /// unregistered). A crashed / absent server also surfaces here.
+    /// The deadline elapsed during ingress or the reply wait. The alias is
+    /// unregistered, so a late reply is dropped. A crashed or absent server
+    /// also surfaces here. Resolver timeouts retain their [`ResolveError`]
+    /// context in [`Self::Resolve`].
     Timeout,
     /// The reply channel closed with no value (the VM shut down mid-call).
     Closed,

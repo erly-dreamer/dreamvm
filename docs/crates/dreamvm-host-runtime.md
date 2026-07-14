@@ -292,14 +292,14 @@ and supervision APIs.
 
 ## Cancellation, quiescence, and shutdown
 
-Async calls and evals wait for bounded ingress capacity outside the caller's
-timeout. A global or via call may also spend one timeout resolving its name
-before starting a fresh reply timeout. A call timeout or future drop
-unregisters its reply alias. Eval cancellation additionally kills the transient
-BEAM runner. Source compilation applies one deadline to its complete pipeline,
-including each stage's ingress wait. A cancelled final load can still have
-installed the module before its reply was dropped. Sends complete once the
-scheduler accepts the message; they do not wait for the receiver to consume it.
+Async calls and evals apply one deadline to bounded ingress, execution, and the
+reply. A global or via call includes name resolution in that same deadline. A
+call timeout or future drop unregisters its reply alias. Eval cancellation also
+kills the transient BEAM runner when it has started and reclaims a request that
+is still waiting for ingress. Source compilation applies one deadline to its
+complete pipeline. A cancelled final load can still have installed the module
+before its reply was dropped. Sends complete once the scheduler accepts the
+message; they do not wait for the receiver to consume it.
 
 The blocking call, eval, source-compilation, lifecycle, and spawn variants park
 the calling OS thread and must not run on a Tokio worker. Async start, stop, and
