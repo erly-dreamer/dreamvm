@@ -1,4 +1,4 @@
-//! File / byte entry points.
+//! File and byte entry points for parsing fprof trace files.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,7 +50,17 @@ impl FprofProfile {
     }
 }
 
-/// Open an fprof trace file. Returns a typed [`FprofProfile`].
+/// Open and parse an fprof trace file from disk.
+///
+/// Reads the file synchronously with `std::fs` and runs the same decode
+/// path as [`parse`]. The returned [`FprofProfile`] owns the decoded
+/// event stream.
+///
+/// # Errors
+///
+/// - [`FprofError::Io`]: the file could not be read.
+/// - All errors documented on [`parse`] may surface once the bytes are
+///   in memory.
 pub fn open(path: impl AsRef<Path>) -> Result<FprofProfile, FprofError> {
     let path = path.as_ref().to_path_buf();
     let bytes = fs::read(&path).map_err(|source| FprofError::Io {
@@ -61,11 +71,19 @@ pub fn open(path: impl AsRef<Path>) -> Result<FprofProfile, FprofError> {
     Ok(FprofProfile { path, events })
 }
 
-/// Parse fprof trace bytes (sans-io). Same decode path
-/// [`open`] uses.
+/// Parse fprof trace bytes (sans-io). Same decode path [`open`] uses.
 ///
-/// Fail-fast: returns the first framing or ETF error encountered.
-/// Use [`crate::iter_events`] for streaming over corrupted or truncated files.
+/// Fail-fast: returns the first framing or ETF error encountered. Use
+/// [`crate::iter_events`] for streaming over corrupted or truncated files.
+///
+/// # Errors
+///
+/// - [`FprofError::Framing`]: the byte framing layer rejected a frame.
+/// - [`FprofError::Etf`]: a frame body was not valid ETF.
+/// - [`FprofError::FrameShape`]: a frame's top-level term had an
+///   invalid or unrecognised shape.
+/// - [`FprofError::FieldShape`]: a field within a recognised event
+///   tuple had an unexpected shape.
 pub fn parse(bytes: &[u8]) -> Result<Vec<FprofEvent>, FprofError> {
     let mut events = Vec::new();
     let mut frame_index = 0usize;

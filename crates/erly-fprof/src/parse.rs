@@ -1,9 +1,9 @@
 //! Term -> [`FprofEvent`] decoder.
 //!
-//! Mirrors the tag vocabulary in `fprof:trace_handler/4`
-//! (`fprof.erl:2345-2547`). The fprof dialect's distinctive
-//! shape is the 6-tuple call record carrying a `{cp, CP}`
-//! annotation; everything else is a standard `trace_ts` shape.
+//! Mirrors the tag vocabulary in `fprof:trace_handler/4`. The fprof
+//! dialect's distinctive shape is the 6-tuple call record carrying a
+//! `{cp, CP}` annotation; everything else is a standard `trace_ts`
+//! shape.
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::{Atom, Mfa, Pid};

@@ -1,68 +1,52 @@
-//! Per-MFA aggregation replicating `fprof:analyse/1` semantics.
+//! Per-MFA timing aggregation replicating `fprof:analyse/1`.
 //!
-//! `fprof:analyse/1` builds a per-`{Pid, Caller, Func}` clock table as
-//! it replays the trace-event stream, then sums across all callers and
-//! pids to produce global per-MFA `{cnt, acc, own}` triples.  Time
+//! [`FprofAnalysis::compute`] walks a decoded [`FprofEvent`] stream and
+//! produces a global per-function `{cnt, acc, own}` table, equivalent to
+//! running `fprof:analyse/1` with the `{totals, true}` option. Time
 //! values are in microseconds throughout (OTP stores them as integer
 //! microseconds; `fprof:analyse` displays them as fractional
-//! milliseconds -- the `Own*0.001` in `fprof.erl:3395-3408`).
+//! milliseconds).
 //!
-//! ## Attribution semantics (verified against `fprof.erl:2700-2861`)
+//! ## Attribution semantics
 //!
-//! **CNT** -- incremented by 1 on every `trace_call_push` and
-//! `trace_call_shove` call, i.e. every `Call` event that changes the
-//! active function (`fprof.erl:2709, 2723`).
-//!
-//! **OWN** -- accumulated wall-clock time a function spent executing
-//! *excluding* any callee time.  Credited via `trace_clock(...,
-//! #clocks.own)` which fires:
-//! - in `trace_call_push`: for the function displaced from the stack
-//!   top (`fprof.erl:2706`).
-//! - in `trace_call_shove`: for the function at the current tail-
-//!   recursive level (`fprof.erl:2714`).
-//! - in `trace_return_to_int`: for the function that just ran, before
-//!   the stack is trimmed (`fprof.erl:2794`).
-//! - `suspend` always gets OWN=0 (`trace_clock_1` special-case,
-//!   `fprof.erl:3036-3037`).
-//!
-//! **ACC** -- accumulated wall-clock time including callee time.
-//! Credited via `trace_clock(..., #clocks.acc)` during
-//! `trace_return_to_1`/`2` stack unwind (`fprof.erl:2825, 2847`).
-//! Each function is charged with ACC *at most once per return event*
-//! (the `Charged` set prevents double-counting,
-//! `fprof.erl:2822-2828`).  The "highest duration" (outermost)
-//! instance wins when a function appears recursively on the stack
-//! (see OTP docs, lines 404-414): the caller charged for ACC is the
-//! one at the deepest point the return unwinds to.
+//! - **CNT** is the number of times a function was called. Incremented
+//!   once per `Call` event that changes the active function.
+//! - **OWN** is the wall-clock time a function spent executing,
+//!   excluding time spent in its callees. Credited when a function is
+//!   displaced from the stack top by a call, return, scheduling-out,
+//!   or exit.
+//! - **ACC** is the wall-clock time including callee time. Credited
+//!   during stack unwind on `return_to` and at process exit. Each
+//!   function is charged ACC at most once per return event; when a
+//!   function appears recursively on the stack, the outermost
+//!   (longest-span) instance is charged.
 //!
 //! ## Pseudo-functions
 //!
-//! fprof inserts two pseudo-functions:
-//! - **`suspend`** (`out`/`in` scheduling): OWN is always 0.
-//! - **`garbage_collect`** (`gc_*_start`/`gc_*_end`): OWN = ACC
-//!   (`do_analyse_1` assigns `gc` ACC to its own OWN too).
+//! fprof inserts two pseudo-functions into the table:
+//! - **`suspend`** represents time a process spent descheduled
+//!   (`out`/`in` pairs). OWN is always zero because the process was
+//!   not running.
+//! - **`garbage_collect`** represents time spent in GC (`gc_*_start` /
+//!   `gc_*_end` pairs). OWN equals ACC.
 //!
-//! The `suspend` and `garbage_collect` pseudo-functions appear in
-//! fprof's output under those names; we include them here under
-//! `PseudoMfa::Suspend` and `PseudoMfa::GarbageCollect`.
-//!
-//! ## Stack representation
-//!
-//! Per-Pid: `Vec<Level>` where `Level = Vec<(StackEntry, Timestamp)>`.
-//! - Outer `Vec`: stack depth (head = shallowest / most recent push).
-//! - Inner `Vec`: tail-recursive siblings sharing the same level.
-//!   The front element of a level is the "current" function.
-//!
-//! This mirrors `[[{Func, TS} | TailSiblings] | DeepLevels]` from
-//! `fprof.erl:2585-2588`.
+//! Access pseudo-function entries with [`FprofAnalysis::pseudo`] using
+//! the names `"suspend"` and `"garbage_collect"`.
 //!
 //! ## Scope
 //!
-//! Only NowStyle timestamps are handled (the only kind fprof writes,
-//! `fprof.erl:2143-2148`).  Monotonic / StrictMonotonic timestamps
-//! return `delta = None` from `Timestamp::delta_to`; those events
-//! contribute no time to OWN/ACC but still advance the stack
-//! (CNT is always updated).
+//! Timing is computed only for `NowStyle` timestamps (the only kind
+//! `fprof:trace/2` produces). Events carrying monotonic or
+//! strict-monotonic timestamps still advance the call stack and
+//! increment CNT, but contribute no time to OWN or ACC.
+//!
+//! [`FprofAnalysis::compute`] returns
+//! [`FprofAnalysisError::InconsistentTrace`] when the event stream
+//! reaches a state that OTP's `fprof` state machine rejects (for
+//! example, a `call` arriving while the process is suspended or
+//! garbage-collecting). Well-formed fprof trace files never trigger
+//! this error; it surfaces for trace streams that mix fprof events
+//! with shapes from another tracer.
 
 use std::collections::HashMap;
 
@@ -130,20 +114,20 @@ impl FprofAnalysis {
     /// stream, replicating `fprof:analyse/1`'s `{totals, true}` output.
     ///
     /// Pure: takes the decoded events slice, allocates internal state,
-    /// returns the aggregated result.  No I/O.
-    ///
-    /// Returns `Err(FprofAnalysisError::InconsistentTrace)` when the event
-    /// stream contains a state that OTP's `fprof:trace_handler/4` would
-    /// throw `{inconsistent_trace_data, ...}` on (e.g. a `Call` event
-    /// arriving while the pid's stack top is `suspend` or `garbage_collect`,
-    /// or an `In` event when the stack top is not `suspend`).  Inputs that
-    /// are well-formed fprof trace files will never trigger this error; it
-    /// fires only for non-fprof trace streams that contain inconsistent
-    /// scheduling / GC / call ordering.
+    /// returns the aggregated result. No I/O.
     ///
     /// Events that cannot contribute timing (non-NowStyle timestamps,
     /// `Drop`, `Unknown`) are skipped gracefully; CNT is still updated
     /// where appropriate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FprofAnalysisError::InconsistentTrace`] when the event
+    /// stream reaches a state OTP's `fprof` state machine rejects (a
+    /// `Call` arriving while the pid is suspended or garbage-collecting,
+    /// or an `In` whose stack top is not `suspend`). Well-formed fprof
+    /// trace files never trigger this; it fires only for non-fprof
+    /// trace streams with inconsistent scheduling, GC, or call ordering.
     pub fn compute(events: &[FprofEvent]) -> Result<Self, FprofAnalysisError> {
         let mut state = AnalysisState::default();
         for ev in events {

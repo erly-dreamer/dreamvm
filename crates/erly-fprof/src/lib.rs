@@ -1,16 +1,11 @@
-//! Read-only reader for OTP fprof binary trace files.
+//! Parse OTP fprof binary trace files (`fprof.trace`) into a typed
+//! event stream and aggregate them into a per-function timing table.
 //!
-//! Composes [`erly_trace_events::frames`] for the binary file
-//! framing (5-byte header + ETF body, defined by `dbg.erl`'s
-//! `read_term/2` at lines 2667-2693) and decodes the
-//! fprof-dialect terms (the `{cp, CP}` annotation on call
-//! records is fprof-specific) locally.
-//!
-//! Layer 3 composition crate. [`parse`] is sans-io; [`open`]
-//! uses `std::fs` synchronously.
-//!
-//! See `docs/crates/erly-fprof.md` for the full scope, format
-//! details, and trust model.
+//! `fprof:trace/2` writes a binary trace file recording every call,
+//! return, scheduling switch, spawn, exit, and garbage collection on
+//! the traced processes. This crate reads those bytes into typed
+//! [`FprofEvent`] values and offers an [`FprofAnalysis`] aggregation
+//! that mirrors `fprof:analyse/1`'s `{totals, true}` output.
 //!
 //! ## Quick start
 //!
@@ -19,7 +14,74 @@
 //! for event in profile.events() {
 //!     println!("{event:?}");
 //! }
+//!
+//! // Aggregate into the per-MFA {cnt, acc, own} table that
+//! // `fprof:analyse/1` produces.
+//! let analysis =
+//!     erly_fprof::FprofAnalysis::compute(profile.events()).unwrap();
+//! for (mfa, timing) in analysis.iter_mfa() {
+//!     println!("{mfa:?}: cnt={} acc={} own={}",
+//!         timing.cnt, timing.acc, timing.own);
+//! }
 //! ```
+//!
+//! ## Background
+//!
+//! An fprof trace file is a sequence of frames. Each frame is a 5-byte
+//! header (an op byte plus a 4-byte big-endian size) followed by an
+//! ETF-encoded body. The body is a `trace_ts` tuple
+//! (`{trace_ts, Pid, Tag, ..., Timestamp}`) carrying one traced event.
+//! The fprof dialect's distinctive shape is the call record
+//! `{trace_ts, Pid, call, MFA, {cp, Caller}, TS}`, which carries a
+//! `{cp, _}` annotation a plain trace file does not produce.
+//!
+//! If you are coming from Rust: `fprof` is Erlang/OTP's call-graph
+//! profiler. `fprof:trace/2` starts tracing, `fprof:trace(stop)` stops
+//! it and writes the binary trace file, and `fprof:analyse/1` reads
+//! the file back and prints a per-function timing table. This crate
+//! is the read-and-aggregate side in Rust; it does not write trace
+//! files and cannot start a trace.
+//!
+//! ## Main entry points
+//!
+//! - [`open`] - read and parse a trace file from disk into an
+//!   [`FprofProfile`].
+//! - [`parse`] - parse trace bytes already in memory. Sans-io.
+//! - [`iter_events`] - streaming iterator over trace bytes; yields
+//!   events one at a time and resynchronises after framing corruption.
+//! - [`probe`] - cheap byte-level check for whether a slice starts
+//!   with an fprof frame. Useful when routing bytes between parsers.
+//! - [`FprofProfile`] - the parsed profile. Walk via
+//!   [`FprofProfile::events`] or infer trace flags via
+//!   [`FprofProfile::observed_flags`].
+//! - [`FprofEvent`] - the typed event enum (call, return_to, in, out,
+//!   gc, spawn, exit, ...).
+//! - [`FprofAnalysis`] / [`MfaTiming`] - per-MFA `{cnt, acc, own}`
+//!   aggregation replicating `fprof:analyse/1`.
+//! - [`FprofError`] - typed errors for each failure mode.
+//!
+//! ## Related crates
+//!
+//! - [`erly_trace_events`] - the binary framing layer this crate
+//!   composes. Re-exports [`StreamItem`], [`Timestamp`], and
+//!   [`ExceptionClass`] so consumers need no direct dep on it.
+//! - [`erly_etf`] - decodes the ETF body of each frame.
+//! - [`erly_symbols`] - the identity types ([`erly_symbols::Pid`],
+//!   [`erly_symbols::Mfa`], [`erly_symbols::Atom`]) carried by events.
+//!
+//! ## Runtime stance and limitations
+//!
+//! [`parse`], [`iter_events`], and [`probe`] are sans-io: no sockets,
+//! no runtime, no threads. [`open`] uses `std::fs` synchronously to
+//! read the file. Read-only: this crate decodes trace files, it does
+//! not write them.
+//!
+//! Timing aggregation handles only `NowStyle` timestamps (the only
+//! kind `fprof:trace/2` writes). Monotonic and strict-monotonic
+//! timestamps advance the call stack but contribute no time to
+//! OWN/ACC. Unknown `trace_ts` tags surface as [`FprofEvent::Unknown`]
+//! rather than producing an error, so a trace containing a tag this
+//! crate does not model is still readable.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -49,11 +111,10 @@ pub use erly_trace_events::{ExceptionClass, StreamItem, Timestamp};
 /// file written by `fprof:trace/2`. The check is a bounded structural
 /// inspection of the first frame only; it never calls [`parse`] or [`open`].
 ///
-/// The fprof discriminator (per ADR 0018) is the shape of the first Op==0
-/// frame's ETF body:
+/// The fprof discriminator is the shape of the first op-0 frame's ETF body:
 ///
 /// - Op byte must be `0x00` (fprof always opens with a call record, never
-///   with an Op==1 drop frame).
+///   with an op-1 drop frame).
 /// - 4-byte big-endian size field must be nonzero and at most 16 MiB.
 /// - ETF body starts at offset 5 with version byte `0x83`.
 /// - ETF tag at offset 6 must be `SMALL_TUPLE_EXT` (104,
@@ -63,15 +124,15 @@ pub use erly_trace_events::{ExceptionClass, StreamItem, Timestamp};
 ///   (5-arity or 6-arity for fprof's `{cp, CP}` call records).
 ///
 /// Any input accepted here is rejected by `erly_trace_events::probe` and
-/// vice versa (mutual exclusion within the op-framed family, ADR 0018).
+/// vice versa, so the two probes partition the op-framed trace family.
 ///
 /// False positives are bugs. False negatives on structurally degenerate
-/// inputs are acceptable (per ADR 0018).
+/// inputs are acceptable.
 ///
 /// # Byte layout
 ///
 /// ```text
-/// Op-0: [0x00] [size:u32be] [0x83] [tag=104] [arity>=4] ...
+/// op-0: [0x00] [size:u32be] [0x83] [tag=104] [arity>=4] ...
 /// ```
 ///
 /// This function never panics, never allocates, and never calls [`parse`].
@@ -106,19 +167,21 @@ pub fn probe(bytes: &[u8]) -> bool {
     bytes[7] >= 4
 }
 
-/// Streaming iterator over a fprof trace byte slice.
+/// Streaming iterator over an fprof trace byte slice.
 ///
-/// Yields [`StreamItem<FprofEvent, FprofError>`]:
+/// Returns an [`EventStream`] that yields
+/// [`StreamItem<FprofEvent, FprofError>`]:
 /// - [`StreamItem::Event`]: a decoded fprof event.
-/// - [`StreamItem::Error`]: a well-framed body that failed ETF decode or whose
-///   fprof-dialect projection failed with a structural error (`FrameShape` /
-///   `FieldShape`).  The iterator continues from the next frame.
-/// - [`StreamItem::Corruption`]: framing was lost; the scanner found the next
-///   candidate frame header.  Treat the gap as a timing discontinuity.
+/// - [`StreamItem::Error`]: a well-framed body that failed ETF decode or
+///   whose fprof-dialect projection failed with a structural error
+///   ([`FprofError::FrameShape`] / [`FprofError::FieldShape`]). The
+///   iterator continues from the next frame.
+/// - [`StreamItem::Corruption`]: framing was lost; the scanner found the
+///   next candidate frame header. Treat the gap as a timing
+///   discontinuity.
 ///
-/// Unrecognised `trace_ts` tags (unknown event kinds) still surface as
-/// [`FprofEvent::Unknown`] for forward-compatibility.  Only structural failures
-/// on *known* tag shapes surface as `StreamItem::Error`.
+/// Unrecognised `trace_ts` tags surface as [`FprofEvent::Unknown`] so
+/// only structural failures on known tag shapes reach the `Error` arm.
 ///
 /// Use [`parse`] for the eager `Vec<FprofEvent>` convenience path.
 pub fn iter_events(bytes: &[u8]) -> EventStream<'_> {

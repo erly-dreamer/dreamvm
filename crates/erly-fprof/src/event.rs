@@ -1,7 +1,7 @@
 //! Typed event shape for fprof trace files.
 //!
 //! Variants mirror the `trace_ts` tags consumed by
-//! `fprof:trace_handler/4` (`fprof.erl:2345-2547`).
+//! `fprof:trace_handler/4`.
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Mfa, Pid};
@@ -109,11 +109,9 @@ pub enum FprofEvent {
     /// is one of `error`, `exit`, `throw` (or an unrecognised atom for
     /// forward-compatibility); `value` is the raw exception term.
     ///
-    /// Routing to `FprofEvent::Unknown` before this variant existed
-    /// silently corrupted aggregation engines: the function was never
-    /// popped from the call stack, so all subsequent OWN/ACC
-    /// accumulation on that process was wrong. The proper variant lets
-    /// the engine pop the call stack on exception.
+    /// Aggregation treats this like a return: the raising function is
+    /// popped from the call stack so its caller receives the correct
+    /// ACC attribution.
     ExceptionFrom {
         /// The traced process.
         pid: Pid,

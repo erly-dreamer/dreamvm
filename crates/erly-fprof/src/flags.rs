@@ -20,7 +20,7 @@ pub struct ObservedFlags {
 
     /// `return_to` trace flag: `{trace_ts, Pid, return_to, ...}` events
     /// present. Always paired with `call` in fprof recordings; fprof sets
-    /// both at trace start (`fprof.erl:2143-2148`).
+    /// both at trace start.
     pub return_to: bool,
 
     /// `running` (or `running_procs`) trace flag: implied by the presence
