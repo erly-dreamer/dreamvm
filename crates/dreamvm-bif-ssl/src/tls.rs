@@ -51,7 +51,6 @@ use std::sync::OnceLock;
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_mailbox::RecvResult;
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::Resource;
 use dreamvm_term::{Pid, ReprView, Term};
@@ -69,8 +68,8 @@ use crate::atoms::{
     atom_badarg, atom_binary, atom_cacerts, atom_closed, atom_einval, atom_enoent, atom_error,
     atom_fail_if_no_peer_cert, atom_incompatible, atom_list, atom_no_cert,
     atom_no_cert_or_key_specified, atom_no_runtime, atom_nooptions, atom_not_a_proplist,
-    atom_notsup, atom_ok, atom_options, atom_sni_fun, atom_sni_hosts, atom_socket_options,
-    atom_timeout, atom_verify, atom_verify_none, atom_verify_peer,
+    atom_not_owner, atom_notsup, atom_ok, atom_options, atom_sni_fun, atom_sni_hosts,
+    atom_socket_options, atom_timeout, atom_verify, atom_verify_none, atom_verify_peer,
 };
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
@@ -2678,7 +2677,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         return Ok(error_tuple(io_error_term(&e)));
     }
     // Apply the open-time kernel options (SO_RCVBUF/SO_SNDBUF, TCP_NODELAY,
-    // SO_KEEPALIVE) to the listen fd (task #62). OTP's `tls_socket:listen` opens
+    // SO_KEEPALIVE) to the listen fd. OTP's `tls_socket:listen` opens
     // the transport with the user's inet options, and `accept(2)` copies the
     // listen socket's buffer sizes onto each accepted socket -- so this is how an
     // accepted TLS socket inherits an open-time `{recbuf, N}` / `{sndbuf, N}`,
@@ -2695,7 +2694,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     // Payload mode the accepted sockets inherit. OTP's default is `list`;
     // `binary` / `{mode, binary}` flips it. Phoenix/Bandit pass `binary`.
     let binary_mode = parse_mode_opt(&opts_term).unwrap_or(false);
-    // The `{active, _}` mode accepted sockets inherit (task #49). OTP's ssl
+    // The `{active, _}` mode accepted sockets inherit. OTP's ssl
     // seeds the listen socket's emulated options with `{active, true}` and each
     // accepted connection starts with them, so an accepted socket delivers
     // `{ssl, S, Data}` without a post-accept `setopts`. Default `True`; an
@@ -3019,9 +3018,9 @@ fn sockname_term(addr: SocketAddr) -> Term {
 /// Accept the TCP connection and drive the TLS handshake.
 ///
 /// OTP splits this into `transport_accept/1` (TCP accept) followed by
-/// `handshake/1` (TLS handshake). DREAM collapses both into a single call at
-/// v0.4 for simplicity; the distinction matters for process scheduling which
-/// is not wired at v0.4.
+/// `handshake/1` (TLS handshake). DREAM currently completes both phases in
+/// this trapped operation and keeps `handshake/1,2,3` as completed-socket
+/// validation and option application.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:transport_accept/1`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "transport_accept", arity = 1, cost = 100)]
@@ -3087,7 +3086,7 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exce
                     owner,
                     listener_binary_mode,
                 );
-                // Inherit the listener's `{active, _}` (task #49): park it so the
+                // Inherit the listener's `{active, _}`: park it so the
                 // scheduler arms the accepted socket's reader on trap resume (the
                 // same `set_pending_active` + `arm_pending_connect_active` seam
                 // the connect path uses -- the trap task runs on a tokio worker
@@ -3135,7 +3134,7 @@ pub fn bif_transport_accept_2(
 
 /// `ssl:handshake(Socket) -> {ok, SslSocket} | {error, Reason}`
 ///
-/// At v0.4 the handshake is already completed inside `transport_accept/1`.
+/// The handshake is already completed inside `transport_accept/1`.
 /// This BIF is a no-op passthrough that returns `{ok, Socket}` unchanged,
 /// matching the shape OTP programs expect.
 ///
@@ -3223,7 +3222,7 @@ pub fn bif_handshake_3(
 /// listener's option tracker (`tls_socket:get_all_opts` ->
 /// `emulated_socket_options`, `lib/ssl/src/ssl.erl:2517`), NOT from the passed
 /// options, so the accepted socket's active mode is the one inherited at accept
-/// (task #49) and a handshake-time `{active, _}` neither arms a passive socket
+/// and a handshake-time `{active, _}` neither arms a passive socket
 /// nor disarms an inherited-active one. Verified against OTP 29.0.1: a passive
 /// listener with `handshake([{active,true}])` stays passive, and an active
 /// listener with `handshake([{active,false}])` then `recv` yields
@@ -3252,7 +3251,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
 
 /// `ssl:accept(ListenSocket, Timeout) -> {ok, SslSocket} | {error, Reason}`
 ///
-/// Accept with timeout.  At v0.4 the timeout is respected at the TCP layer
+/// Accept with timeout. The timeout is respected at the TCP layer
 /// via tokio's `timeout` wrapper; the TLS handshake is not separately bounded.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/2`.
@@ -3328,7 +3327,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
                     owner,
                     listener_binary_mode,
                 );
-                // Inherit the listener's `{active, _}` (task #49); see the
+                // Inherit the listener's `{active, _}`; see the
                 // matching park in `bif_transport_accept_1`.
                 if listen_active.is_active() {
                     state.set_pending_active(listen_active);
@@ -3408,7 +3407,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
 
     // OTP rejects `ssl:recv` on a socket in ACTIVE mode with `{error, einval}`
     // (`ssl_gen_statem` refuses a synchronous recv on a non-passive connection).
-    // Post-#49 a socket accepted from an `{active, _}` listener is active by
+    // A socket accepted from an `{active, _}` listener is active by
     // default, so a bare `transport_accept` + `handshake` + `recv` reaches this;
     // without the guard the active reader owns the stream and recv would block.
     if tls_socket_active_mode(&socket_res).is_active() {
@@ -3424,7 +3423,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
     // K1: trap (the HTTPS request leg). Split the async I/O from the payload
     // BUILD so a list-mode charlist is consed in-slot at resume (on the resuming
     // process's GC-reclaimable heap) rather than off-slot on a tokio worker
-    // (task #47). See `dreamvm_bif_inet::trap_io_build`.
+    // there. See `dreamvm_bif_inet::trap_io_build`.
     trap_io_build(
         async move { tls_socket_recv(&inner_arc, length).await },
         move |data| tls_recv_io_to_term(data, binary_mode),
@@ -3541,10 +3540,10 @@ pub fn bif_recv_3(
 /// OTP's `ssl:close/1` can return `{error, Reason}`: the listener-close path
 /// (`Transport:close/1`) and the connection-close path (`ssl_gen_statem:close/2`)
 /// both surface transport errors other than `{error, closed}` (which OTP itself
-/// maps to `ok`). At v0.4 DREAM's close is best-effort -- the rustls shutdown
+/// maps to `ok`). DREAM's close is currently best-effort: rustls shutdown
 /// errors are discarded -- so it cannot replicate the `{error, Reason}` returns
-/// without the gen_statem process model. That replication is a v0.5 deferral;
-/// at v0.4 close always returns `ok`. OTP: `lib/ssl/src/ssl.erl:2596-2604`.
+/// without retaining more of the live connection state. It therefore returns
+/// `ok`. OTP: `lib/ssl/src/ssl.erl:2596-2604`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "close", arity = 1, cost = 10)]
 pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
@@ -3608,9 +3607,9 @@ pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
         registry.remove_listener(key);
     }
 
-    // Unknown / already-closed handles return ok at v0.4 (best-effort close).
+    // Unknown / already-closed handles return ok (best-effort close).
     // OTP can return {error, Reason} from the transport/gen_statem close paths;
-    // replicating that is a v0.5 deferral (see the doc comment above).
+    // retaining the live connection state (see the doc comment above).
     Ok(NativeOutcome::Return(Term::atom(atom_ok())))
 }
 
@@ -3765,8 +3764,8 @@ pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<NativeOutcome
 /// ## Performance
 ///
 /// O(n) scan per process exit (n = live TLS sockets + listeners); the tables are
-/// keyed by `Arc`-pointer, not owner. Fine for v0.5 connection counts; an
-/// owner->keys index is the perf follow-up if it shows up in a profile.
+/// keyed by `Arc` pointer rather than owner. Add an owner-to-keys index if this
+/// scan becomes visible in process-exit profiles.
 ///
 /// OTP: `lib/ssl/src/ssl_connection.erl` owner-monitor terminate path; the fd is
 /// released when the owning process goes down.
@@ -3850,9 +3849,10 @@ pub fn close_owned_sockets_for_owner(
     closed
 }
 
-/// Whether `owner` currently owns any live TLS socket or listener resource
-/// (multi-scheduler K-A chunk 5h, the socket-holder migration pin -- the TLS
-/// counterpart of `dreamvm_bif_inet::any_socket_owned_by`).
+/// Whether `owner` currently owns any live TLS socket or listener resource.
+///
+/// This is the TLS counterpart of
+/// `dreamvm_bif_inet::any_socket_owned_by`.
 ///
 /// A TLS connection's reader task and acceptor are bound to the origin scheduler
 /// exactly as a plain TCP socket's are, so a process holding one must not be
@@ -4047,7 +4047,7 @@ fn bif_connect_inner(
     }
 
     // Open-time kernel options (`{recbuf, N}` / `{sndbuf, N}` / `nodelay` /
-    // `keepalive`) applied to the connected fd inside the trap (task #62). Parsed
+    // `keepalive`) applied to the connected fd inside the trap. Parsed
     // on-slot to owned primitives since the option-list `Term` cannot cross into
     // the tokio worker the connect future runs on.
     let open_kopts = OpenKernelOpts::from_opts(&opts_term);
@@ -4098,7 +4098,7 @@ fn bif_connect_inner(
             }
         };
         // Apply the open-time kernel options to the connected fd before the TLS
-        // handshake (task #62), matching OTP's `ssl:connect` inet-option pass.
+        // handshake, matching OTP's `ssl:connect` inet-option pass.
         open_kopts.apply(&tcp_stream);
         // Wrap the raw TCP stream so every encrypted wire byte (handshake +
         // records) feeds the node-wide `statistics(io)` aggregate, matching
@@ -5443,10 +5443,8 @@ pub fn bif_filter_cipher_suites_2_inner(
 /// ## Preemptibility
 ///
 /// Uses the synchronous `apply_fun` path (same as `lists:sort/2`). The
-/// filter funs are expected to be tiny boolean closures; any fun that parks
-/// on a receive will trip the `apply_fun` fault. The trap-conversion sweep
-/// (`apply_fun -> NativeOutcome::Trap`) is deferred; it will pick this up when
-/// that substrate lands.
+/// filter funs are expected to be tiny boolean closures. A fun that needs to
+/// park cannot currently be resumed through this synchronous callback path.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2`,
 ///      `lib/ssl/src/ssl_cipher.erl:filter_suites/2`,
@@ -7012,16 +7010,11 @@ fn is_timeout(term: &Term) -> bool {
 /// target of active-mode `{ssl, Socket, Data}` / `{ssl_closed, Socket}`
 /// messages.
 ///
-/// This BIF is registered in the regular BIF dispatch table (`BIF_REGISTRY`).
-/// It performs the ownership transfer and delivery registry re-target, but
-/// CANNOT flush the old owner's mailbox because the regular BIF dispatch path
-/// (`BifFn`) carries no `ProcessTable` reference.
-///
-/// Full mailbox-flush semantics (mirroring OTP's `tcp_sync_input/3`) are
-/// available via `bif_controlling_process_2_proc_inner`, which is registered in
-/// `PROCESS_BIF_REGISTRY` and dispatched through the process-context path
-/// (same mechanism as `dreamvm-bif-erlang`'s process BIFs). The interpreter
-/// must register the ssl `PROCESS_BIF_REGISTRY` to enable the flush path.
+/// The ordinary BIF entry supports direct dispatch and off-slot tests. Normal
+/// interpreter calls use the process-aware entry below, which can enforce the
+/// TCP listener's owner check. Connected TLS sockets follow
+/// `ssl_gen_statem:new_user/2`: OTP accepts the handoff from any caller and
+/// does not move messages already delivered to the old user's mailbox.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:2745` (`controlling_process/2` ->
 /// `ssl_gen_statem:new_user/2`).
@@ -7032,26 +7025,32 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
         _ => return Err(function_clause()),
     };
 
-    // Unknown/closed socket handle -> einval.
-    let Some(socket_res) = lookup_tls_socket(&rref) else {
-        return Ok(error_tuple(Term::atom(atom_einval())));
-    };
-
-    let delivery_id = match socket_res.with_value(|ss| {
-        ss.set_owner(new_owner.clone());
-        ss.delivery_id()
-    }) {
-        Ok(id) => id,
-        Err(_) => return Ok(error_tuple(Term::atom(atom_einval()))),
-    };
-    if let Some(id) = delivery_id {
-        socket_delivery::set_owner(id, new_owner.clone());
+    if let Some(socket_res) = lookup_tls_socket(&rref) {
+        let delivery_id = match socket_res.with_value(|ss| {
+            ss.set_owner(new_owner.clone());
+            ss.delivery_id()
+        }) {
+            Ok(id) => id,
+            Err(_) => return Ok(error_tuple(Term::atom(atom_einval()))),
+        };
+        if let Some(id) = delivery_id {
+            socket_delivery::set_owner(id, new_owner);
+        }
+        return Ok(Term::atom(atom_ok()));
     }
-    Ok(Term::atom(atom_ok()))
+
+    if let Some(listener_res) = lookup_tls_listener(&rref) {
+        return match listener_res.with_value_mut(|listener| listener.set_owner(new_owner)) {
+            Ok(()) => Ok(Term::atom(atom_ok())),
+            Err(_) => Ok(error_tuple(Term::atom(atom_einval()))),
+        };
+    }
+
+    Ok(error_tuple(Term::atom(atom_einval())))
 }
 
 // ---------------------------------------------------------------------------
-// ssl:controlling_process/2 -- process-context version with mailbox flush
+// ssl:controlling_process/2 -- process-aware ownership handoff
 // ---------------------------------------------------------------------------
 
 // `ssl:controlling_process/2` registers as a process-aware BIF via the shared
@@ -7091,126 +7090,59 @@ fn shim_controlling_process_2(
     }
 }
 
-/// `ssl:controlling_process/2` with full mailbox flush.
+/// Process-aware `ssl:controlling_process/2` dispatch.
 ///
-/// Called from `shim_controlling_process_2` (process-context path) when the
-/// interpreter has loaded `ssl::PROCESS_BIF_REGISTRY`. Performs:
-/// 1. Ownership transfer on the `TlsSocketState` resource.
-/// 2. Active-mode delivery registry re-target.
-/// 3. Mailbox flush of `{ssl, Sock, _}` family messages from old owner to new.
-///
-/// The OTP owner-check (`{error, not_owner}`) is not implemented: requires the
-/// caller pid to be threaded through the dispatch surface (same gap as inet).
-///
-/// OTP: `ssl_gen_statem:new_user/2`; mailbox flush mirrors `tcp_sync_input/3`.
+/// Connected sockets follow `ssl_gen_statem:new_user/2`, which changes the
+/// monitored user without checking who called or moving messages already sent
+/// to the old user. TLS listeners follow `ssl:controlling_process/2`'s
+/// delegation to `gen_tcp:controlling_process/2`: the current owner may hand
+/// the listener to another pid, while any caller may request the existing owner
+/// as a no-op.
 pub fn bif_controlling_process_2_proc_inner(
-    _caller: &Pid,
+    caller: &Pid,
     socket_term: Term,
     pid_term: Term,
-    table: &mut ProcessTable,
+    _table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let (rref, new_owner) = match (socket_term.view(), pid_term.view()) {
         (ReprView::Resource(r), ReprView::Pid(p)) => ((*r).clone(), (*p).clone()),
         _ => return Err(function_clause()),
     };
 
-    let Some(socket_res) = lookup_tls_socket(&rref) else {
-        return Ok(error_tuple(Term::atom(atom_einval())));
-    };
-
-    let (old_owner, delivery_id) = match socket_res.with_value(|ss| {
-        let old = ss.owner();
-        ss.set_owner(new_owner.clone());
-        (old, ss.delivery_id())
-    }) {
-        Ok(pair) => pair,
-        Err(_) => return Ok(error_tuple(Term::atom(atom_einval()))),
-    };
-
-    // Re-target active-mode delivery registry.
-    if let Some(id) = delivery_id {
-        socket_delivery::set_owner(id, new_owner.clone());
-    }
-
-    // Flush `{ssl, Sock, _}` family messages from old owner's mailbox.
-    if let Some(old_pid) = old_owner {
-        ssl_flush_mailbox(table, &old_pid, &new_owner, &socket_term);
-    }
-
-    Ok(Term::atom(atom_ok()))
-}
-
-/// Walk `old_owner`'s mailbox and re-deliver `{ssl, Sock, _}`,
-/// `{ssl_closed, Sock}`, `{ssl_error, Sock, _}`, and
-/// `{ssl_passive, Sock}` messages to `new_owner`.
-///
-/// OTP analogue: `tcp_sync_input/3` in `lib/kernel/src/inet.erl:4623`.
-/// We use `try_receive` in a loop (matching by the socket pointer), not a
-/// raw `receive` expression -- the BIF runs synchronously and can walk the
-/// mailbox directly.
-fn ssl_flush_mailbox(table: &mut ProcessTable, old_pid: &Pid, new_pid: &Pid, sock: &Term) {
-    // Skip if the old and new owners are the same (OTP no-ops in this case too).
-    if old_pid == new_pid {
-        return;
-    }
-    // Collect matching messages from the old owner's mailbox.
-    // `dreamvm_term::Pid` is a newtype over `erly_symbols::Pid`; the table
-    // keyed on `erly_symbols::Pid` directly.
-    let msgs = {
-        let Some(proc) = table.get_mut(&old_pid.0) else {
-            return;
+    if let Some(socket_res) = lookup_tls_socket(&rref) {
+        let delivery_id = match socket_res.with_value(|socket| {
+            socket.set_owner(new_owner.clone());
+            socket.delivery_id()
+        }) {
+            Ok(id) => id,
+            Err(_) => return Ok(error_tuple(Term::atom(atom_einval()))),
         };
-        let mut drained: Vec<Term> = Vec::new();
-        // Repeatedly pull matching messages until none remain. `try_receive`
-        // scans from `save_ptr`; reset after each match. We reset via the
-        // return value: on `RecvResult::Consumed` the save ptr is already
-        // reset to 0, so the next scan starts from the head and sees the
-        // full remaining queue. We keep draining until `Suspend` (no match).
-        loop {
-            let found = proc.inbox.try_receive(|msg| is_ssl_socket_msg(msg, sock));
-            match found {
-                RecvResult::Consumed(msg) => drained.push(msg),
-                RecvResult::Suspend => break,
-            }
+        if let Some(id) = delivery_id {
+            socket_delivery::set_owner(id, new_owner);
         }
-        drained
-    };
-    // Re-deliver to the new owner. `ProcessTable::send` does not wake; the
-    // new owner picks up at its next receive (correct -- same as OTP).
-    for msg in msgs {
-        table.send(&new_pid.0, msg);
+        return Ok(Term::atom(atom_ok()));
     }
-}
 
-/// Return `true` if `msg` is an ssl socket message for `sock`.
-///
-/// Matches:
-/// - `{ssl, Sock, _}` (active data)
-/// - `{ssl_closed, Sock}` (peer closed)
-/// - `{ssl_error, Sock, _}` (transport error)
-/// - `{ssl_passive, Sock}` (active:N exhausted)
-fn is_ssl_socket_msg(msg: &Term, sock: &Term) -> bool {
-    let ReprView::Tuple(elems) = msg.view() else {
-        return false;
-    };
-    let len = elems.len();
-    if len < 2 {
-        return false;
+    if let Some(listener_res) = lookup_tls_listener(&rref) {
+        let outcome = listener_res.with_value_mut(|listener| {
+            let old_owner = listener.owner();
+            if old_owner.as_ref() == Some(&new_owner) {
+                return true;
+            }
+            if old_owner.as_ref().is_some_and(|owner| owner != caller) {
+                return false;
+            }
+            listener.set_owner(new_owner);
+            true
+        });
+        return match outcome {
+            Ok(true) => Ok(Term::atom(atom_ok())),
+            Ok(false) => Ok(error_tuple(Term::atom(atom_not_owner()))),
+            Err(_) => Ok(error_tuple(Term::atom(atom_einval()))),
+        };
     }
-    // Check the tag atom.
-    let ReprView::Atom(tag) = elems[0].view() else {
-        return false;
-    };
-    let tag_str = tag.atom().as_str();
-    let is_ssl_tag = matches!(tag_str, "ssl" | "ssl_closed" | "ssl_error" | "ssl_passive");
-    if !is_ssl_tag {
-        return false;
-    }
-    // The socket is always the second element. Compare as Resource pointer.
-    match (elems[1].view(), sock.view()) {
-        (ReprView::Resource(a), ReprView::Resource(b)) => a.as_ptr() == b.as_ptr(),
-        _ => false,
-    }
+
+    Ok(error_tuple(Term::atom(atom_einval())))
 }
 
 // ---------------------------------------------------------------------------
@@ -7288,7 +7220,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
 
     // Apply the kernel socket options (`recbuf` / `sndbuf` / `nodelay` /
     // `keepalive`) once the whole list validated, via the same parse
-    // `ssl:listen` / `ssl:connect` use (task #62). These sockopts are
+    // `ssl:listen` / `ssl:connect` use. These sockopts are
     // independent, so a fixed apply order is indistinguishable from list order.
     if let Some(ref fd) = socket_fd_opt {
         OpenKernelOpts::from_opts(&opts_term).apply(fd.as_ref());
@@ -7436,7 +7368,7 @@ fn parse_active_value(val: &Term) -> Option<ActiveMode> {
 }
 
 /// The `{active, _}` mode an `ssl:listen/2` opt list records for its accepted
-/// sockets to inherit (task #49, the ssl mirror of gen_tcp #43). Defaults to
+/// sockets to inherit. This mirrors `gen_tcp` and defaults to
 /// `True`: OTP's `default_inet_values(tls_socket_tcp)` seeds the listen socket's
 /// emulated options with `{active, true}` (`lib/ssl/src/tls_socket.erl:293`),
 /// and `tls_socket:accept/3` starts each accepted connection with the tracker's
@@ -9745,6 +9677,13 @@ mod tests {
         Term::pid(dreamvm_term::Pid::new(inner))
     }
 
+    fn pid(id: u32) -> dreamvm_term::Pid {
+        match pid_term(id).view() {
+            ReprView::Pid(pid) => pid.clone(),
+            _ => unreachable!("pid_term always returns a pid"),
+        }
+    }
+
     /// Read the recorded controlling pid off a TLS socket resource term.
     fn owner_of(socket_term: &Term) -> Option<dreamvm_term::Pid> {
         let rref = match socket_term.view() {
@@ -9938,6 +9877,25 @@ mod tests {
     }
 
     #[test]
+    fn connected_socket_handoff_accepts_a_foreign_caller_like_otp() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (listener, server, _data_tx) = tls_connected_server();
+        let initial = bif_controlling_process_2_inner(server.clone(), pid_term(1)).unwrap();
+        assert!(is_ok_atom(&initial));
+
+        let mut table = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let handoff =
+            bif_controlling_process_2_proc_inner(&pid(2), server.clone(), pid_term(3), &mut table)
+                .unwrap();
+        assert!(is_ok_atom(&handoff));
+        assert_eq!(owner_of(&server), Some(pid(3)));
+
+        let _ = t_close_1(server);
+        let _ = t_close_1(listener);
+    }
+
+    #[test]
     fn controlling_process_bad_args_raise_function_clause() {
         let rt = rt();
         let _g = rt.enter();
@@ -9960,30 +9918,77 @@ mod tests {
     }
 
     #[test]
-    fn controlling_process_unknown_socket_returns_einval() {
+    fn controlling_process_accepts_a_tls_listener() {
         let rt = rt();
         let _g = rt.enter();
-        // A TLS listener handle is a Resource but is not in the socket registry, so
-        // it is an unknown *socket* handle -> {error, einval}.
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-cp-ein", &cert_pem);
         let key_path = write_temp_pem("key-cp-ein", &key_pem);
         let listen =
             bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
         let lref = rref_term(&listen);
-        let result = bif_controlling_process_2_inner(lref, pid_term(1)).expect("must not raise");
-        match result.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                match (elems[0].view(), elems[1].view()) {
-                    (ReprView::Atom(e), ReprView::Atom(r)) => {
-                        assert_eq!(e.atom().as_str(), "error");
-                        assert_eq!(r.atom().as_str(), "einval");
-                    }
-                    _ => panic!("expected {{error, einval}}, got {result:?}"),
-                }
-            }
-            _ => panic!("expected {{error, einval}}, got {result:?}"),
-        }
+        let result =
+            bif_controlling_process_2_inner(lref.clone(), pid_term(1)).expect("must not raise");
+        assert!(is_ok_atom(&result));
+        let listener = lookup_tls_listener(match lref.view() {
+            ReprView::Resource(rref) => rref,
+            _ => unreachable!("listener handle is a resource"),
+        })
+        .expect("listener remains registered");
+        assert_eq!(
+            listener.with_value(TlsListenerState::owner).unwrap(),
+            Some(pid(1))
+        );
+
+        let _ = t_close_1(lref);
+    }
+
+    #[test]
+    fn listener_handoff_enforces_the_tcp_owner_contract() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-cp-owner", &cert_pem);
+        let key_path = write_temp_pem("key-cp-owner", &key_pem);
+        let listen =
+            bif_listen_2_inner(int(0), listen_opts(&cert_path, &key_path)).expect("listen");
+        let lref = rref_term(&listen);
+        let listener = lookup_tls_listener(match lref.view() {
+            ReprView::Resource(rref) => rref,
+            _ => unreachable!("listener handle is a resource"),
+        })
+        .expect("listener is registered");
+        listener
+            .with_value_mut(|state| state.set_owner(pid(1)))
+            .unwrap();
+
+        let mut table = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let denied =
+            bif_controlling_process_2_proc_inner(&pid(2), lref.clone(), pid_term(3), &mut table)
+                .unwrap();
+        assert_error_atom(&denied, "not_owner");
+        assert_eq!(
+            listener.with_value(TlsListenerState::owner).unwrap(),
+            Some(pid(1))
+        );
+
+        let handed_off =
+            bif_controlling_process_2_proc_inner(&pid(1), lref.clone(), pid_term(3), &mut table)
+                .unwrap();
+        assert!(is_ok_atom(&handed_off));
+        assert_eq!(
+            listener.with_value(TlsListenerState::owner).unwrap(),
+            Some(pid(3))
+        );
+
+        // `gen_tcp:controlling_process/2` returns `ok` when the requested
+        // owner is already current, regardless of who issued the call.
+        let same_owner =
+            bif_controlling_process_2_proc_inner(&pid(2), lref.clone(), pid_term(3), &mut table)
+                .unwrap();
+        assert!(is_ok_atom(&same_owner));
+
+        let _ = t_close_1(lref);
     }
 
     // -----------------------------------------------------------------------
@@ -11311,7 +11316,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // NativeOutcome::Trap path (chunk 5)
+    // NativeOutcome::Trap path
     // -----------------------------------------------------------------------
 
     #[test]
@@ -12662,8 +12667,7 @@ mod tests {
     /// `ssl:recv/2` call and non-zero `send_oct` / `send_cnt` after a real
     /// `ssl:send/2` call.
     ///
-    /// This test exercises the counter instrumentation added in the v0.6
-    /// Network/TLS cluster: `tls_socket_recv` and `tls_socket_send` both call
+    /// `tls_socket_recv` and `tls_socket_send` both call
     /// `SocketCounters::record_recv` / `record_send` respectively; the active-
     /// mode reader task does the same.
     #[test]

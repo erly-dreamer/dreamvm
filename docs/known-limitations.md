@@ -51,6 +51,19 @@ A small PCRE2-specific tail still differs or is rejected. The
 `dreamvm-bif-erlang` component has an optional `c-pcre2` backend, but the
 top-level CLI does not yet expose a supported feature switch for it.
 
+### TLS features outside the rustls connection model
+
+DREAM's `ssl` backend supports the Phoenix HTTPS path, TLS 1.2 and 1.3,
+certificate verification, client and server certificates, SNI, ALPN, active
+delivery, and automatic session reuse. It does not support DTLS, paused
+ClientHello handshakes, TLS 1.2 renegotiation, manual ticket export/replay, or
+0-RTT early data. `ssl:update_keys/2`, `ssl:export_key_materials/4`, and the
+canonical `ssl:prf/5` form return unsupported errors because the current
+read/write split no longer retains access to rustls's live connection. OTP can
+succeed on those operations, so these are compatibility gaps rather than
+alternate implementations. See the
+[`dreamvm-bif-ssl` scope](crates/dreamvm-bif-ssl.md) for the exact boundary.
+
 ### Non-Unix spawned-port options
 
 On Unix, spawned ports support explicit `arg0`, descriptor 3/4 communication

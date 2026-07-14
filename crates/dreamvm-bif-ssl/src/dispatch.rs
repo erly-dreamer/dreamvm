@@ -40,7 +40,7 @@ use crate::tls::{
 // BifFn
 // ---------------------------------------------------------------------------
 
-/// The v0.4 BIF function pointer type (matches `dreamvm-bif-inet`'s shape).
+/// The BIF function pointer type shared with the other native BIF crates.
 pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
@@ -53,7 +53,7 @@ const LISTEN_COST: u32 = 50;
 /// `ssl:transport_accept/1` -- blocks on TCP accept + TLS handshake; high cost.
 const TRANSPORT_ACCEPT_COST: u32 = 100;
 
-/// `ssl:handshake/1,2` -- no-op passthrough at v0.4; minimal cost.
+/// `ssl:handshake/1,2` -- completed-socket validation and option application.
 const HANDSHAKE_COST: u32 = 5;
 
 /// `ssl:accept/1,2` -- delegates to transport_accept; same cost.
@@ -74,10 +74,10 @@ const PEERCERT_COST: u32 = 3;
 /// `ssl:controlling_process/2` -- ownership re-target; minimal cost.
 const CONTROLLING_PROCESS_COST: u32 = 3;
 
-/// `ssl:setopts/2` -- accept-and-ignore at v0.4; low cost.
+/// `ssl:setopts/2` -- validate and apply emulated socket options.
 const SETOPTS_COST: u32 = 5;
 
-/// `ssl:getopts/2` -- placeholder values at v0.4; low cost.
+/// `ssl:getopts/2` -- read emulated and transport socket options.
 const GETOPTS_COST: u32 = 5;
 
 /// `ssl:sockname/1` -- memory read off the resource state; minimal cost.
@@ -89,7 +89,7 @@ const PEERNAME_COST: u32 = 3;
 /// `ssl:negotiated_protocol/1` -- memory read off the resource state.
 const NEGOTIATED_PROTOCOL_COST: u32 = 3;
 
-/// `ssl:getstat/{1,2}` -- builds a stub stats list; pure term construction.
+/// `ssl:getstat/{1,2}` -- read connection I/O counters and build the result.
 const GETSTAT_COST: u32 = 3;
 
 /// `ssl:connect/3,4` -- TCP connect + TLS handshake; high cost (async trap).
@@ -142,40 +142,11 @@ pub struct BifEntry {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The v0.4 static BIF registry for `ssl:*`.
+/// Synchronous `ssl:*` functions available to the interpreter.
 ///
-/// BIFs shipped at v0.4:
-/// - `ssl:listen/2`               -- bind + load TLS cert/key.
-/// - `ssl:transport_accept/1`     -- TCP accept + TLS handshake.
-/// - `ssl:handshake/1`            -- no-op passthrough (handshake done in accept).
-/// - `ssl:handshake/2`            -- as above, with timeout (validated, ignored).
-/// - `ssl:accept/1`               -- OTP compatibility alias for transport_accept/1.
-/// - `ssl:accept/2`               -- as above, with timeout.
-/// - `ssl:send/2`                 -- send bytes over TLS.
-/// - `ssl:recv/2`                 -- receive bytes from TLS.
-/// - `ssl:recv/3`                 -- receive bytes from TLS with timeout.
-/// - `ssl:close/1`                -- TLS close_notify + drop.
-/// - `ssl:peercert/1`             -- DER-encoded peer certificate.
-/// - `ssl:controlling_process/2`  -- records the new controlling pid on the
-///   socket (active-message re-target half; the mailbox flush + delivery loop
-///   land with the scheduler/process-model integration).
-/// - `ssl:setopts/2`              -- accept-and-ignore socket options.
-/// - `ssl:getopts/2`              -- placeholder option values.
-///
-/// Deferred from v0.4:
-/// - `ssl:connect/3,4`            -- client-side TLS handshake. Engineering
-///   reason: Phoenix HTTPS at v0.4 only requires server-side TLS; client-side
-///   connect deferred to v0.5 when Phoenix reverse-proxy upstream connections
-///   need it. The rustls `ClientConfig` plumbing is not wired.
-/// - Full `ssl:setopts/2` enforcement -- actual kernel socket options deferred
-///   to v0.5 per the same reasoning as `dreamvm-bif-inet`.
-/// - `ssl:controlling_process/2` mailbox flush + active-message delivery loop
-///   -- the owner-pid re-target is done here; flushing already-queued
-///   `{ssl, Socket, _}` messages and delivering active messages to the owner
-///   require the scheduler/process-model integration above this crate's layer.
-/// - Mutual TLS (client certificate verification) -- server-side mTLS not
-///   required for Phoenix's standard deployment; deferred to v0.5.
-/// - TLS session resumption -- correctness-irrelevant at v0.4 single-tenant.
+/// Functions that need process context, higher-order callbacks, or an async
+/// wait use their corresponding registries and trap paths instead. The crate
+/// scope document records the supported surface and remaining OTP gaps.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "ssl",

@@ -43,6 +43,7 @@ cached_atom!(atom_cacerts, "cacerts");
 cached_atom!(atom_fail_if_no_peer_cert, "fail_if_no_peer_cert");
 cached_atom!(atom_undefined, "undefined");
 cached_atom!(atom_notsup, "notsup");
+cached_atom!(atom_not_owner, "not_owner");
 cached_atom!(atom_no_cert, "no_cert");
 cached_atom!(atom_no_cert_or_key_specified, "no_cert_or_key_specified");
 cached_atom!(atom_list, "list");

@@ -981,7 +981,6 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
- "dreamvm-mailbox",
  "dreamvm-node-substrate",
  "dreamvm-process",
  "dreamvm-resources",

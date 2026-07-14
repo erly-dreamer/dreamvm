@@ -25,9 +25,8 @@
 //! `ssl:controlling_process/2` transfers the TLS socket to a fresh connection
 //! process; the new owner is the target of active-mode `{ssl, Socket, Data}` /
 //! `{ssl_closed, Socket}` messages.  `TlsSocketState` records the owner pid;
-//! see the matching note in `dreamvm-bif-inet::resource` for why recording the
-//! owner here is the durable, layer-correct half of the transfer and why the
-//! mailbox flush + active-delivery loop live above this crate in the layer DAG.
+//! connected sockets and listeners both retain the current owner so active
+//! delivery and process-exit cleanup follow a handoff.
 //!
 //! Both types implement `dreamvm_resources::ResourceState` via the blanket
 //! impl (`Send + Sync + 'static`).  They are wrapped in
@@ -287,12 +286,10 @@ pub struct TlsListenerState {
     local_addr: SocketAddr,
     /// The owning process pid -- the process that called `ssl:listen/2`.
     ///
-    /// A listener is not handed off via `controlling_process/2`; its owner is
-    /// fixed at creation. Recorded so the owner-EOL sweep
-    /// (`close_owned_sockets_for_owner`) can release the listen fd if the
-    /// listening process exits without `ssl:close/1`. `None` only for listeners
-    /// created off a scheduler slot (unit tests), which the sweep never runs
-    /// against.
+    /// `ssl:controlling_process/2` may transfer this owner. The owner-EOL sweep
+    /// (`close_owned_sockets_for_owner`) uses the current value to release the
+    /// listen fd if its process exits without `ssl:close/1`. `None` is used only
+    /// for listeners created off a scheduler slot in unit tests.
     owner: Option<Pid>,
     /// The `binary` / `list` payload mode the listener was created with
     /// (`ssl:listen/2` opts). Inherited by each accepted socket so a passive
@@ -399,6 +396,11 @@ impl TlsListenerState {
     /// Return the owning process pid, if one was recorded at creation.
     pub(crate) fn owner(&self) -> Option<Pid> {
         self.owner.clone()
+    }
+
+    /// Set the listener's controlling process.
+    pub(crate) fn set_owner(&mut self, owner: Pid) {
+        self.owner = Some(owner);
     }
 
     /// Clone the inner `TlsListenerCell` and the `TlsAcceptor` for driving
@@ -1140,8 +1142,8 @@ pub fn spawn_tls_socket_reader(
                     // `{mode, binary}`, an Erlang charlist in `{mode, list}`
                     // (OTP's `ssl` default). List mode carries RAW BYTES
                     // (`FramedList`) so the charlist is consed in-slot at delivery
-                    // (GC-reclaimable) rather than off-slot here on the reader task
-                    // (task #47), exactly as `dreamvm_bif_inet`'s reader does for
+                    // (GC-reclaimable) rather than off-slot here on the reader task,
+                    // exactly as `dreamvm_bif_inet`'s reader does for
                     // list-mode `gen_tcp`.
                     let msg = if binary_mode.load(std::sync::atomic::Ordering::Relaxed) {
                         SocketMessage::Data(buf[..n].to_vec())

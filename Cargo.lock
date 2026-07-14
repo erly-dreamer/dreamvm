@@ -1536,13 +1536,13 @@ dependencies = [
 name = "dreamvm-bif-ssl"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-atom-table",
  "dreamvm-bif-crypto",
  "dreamvm-bif-inet",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
- "dreamvm-mailbox",
  "dreamvm-node-substrate",
  "dreamvm-process",
  "dreamvm-resources",

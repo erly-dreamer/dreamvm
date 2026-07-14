@@ -7,9 +7,9 @@
 //! BIF in every linked crate, collected at link time.
 //!
 //! `dreamvm-bif-ssl` is the one non-`dreamvm-bif-erlang` such crate:
-//! `ssl:controlling_process/2` needs `&mut ProcessTable` to flush the old
-//! owner's mailbox during the ownership handover, so it is a process-aware BIF
-//! rather than a stateless `BifTable` entry. Because it submits against the
+//! `ssl:controlling_process/2` needs the caller pid to enforce TCP listener
+//! ownership during a handover, so it is a process-aware BIF rather than only
+//! a stateless `BifTable` entry. Because it submits against the
 //! shared inventory, `ProcessBifTable::new` collects it automatically in any
 //! binary that links the ssl crate -- no manual `extend_from` aggregation.
 //! `dreamvm-bif-inet` and `dreamvm-bif-pg` have no process-aware BIFs.
@@ -50,8 +50,7 @@ fn ssl_controlling_process_resolves_through_aggregated_table() {
 
     let idx = table.lookup("ssl", "controlling_process", 2).expect(
         "ssl:controlling_process/2 must resolve through the aggregated process-BIF table; \
-         dreamvm_bif_ssl::PROCESS_BIF_REGISTRY is folded into ProcessBifTable at \
-         Environment::new (Audit round 2, B#2)",
+         the shared registration inventory must include every linked process-aware BIF",
     );
 
     // The slot carries the registry's declared cost -- proving it is the ssl

@@ -18,11 +18,9 @@ dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 # TLS StaplingVerifier (full pkix_ocsp_validate/5 parity: parse + responder-sig
 # + good/revoked/unknown + freshness + nonce). Downward edge ssl (7) -> crypto (6).
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
-# dreamvm-process (layer 6) is needed for `controlling_process/2` mailbox
-# flush via the `wants_process = true` BIF surface. Downward edge allowed.
+# dreamvm-process (layer 6) supplies the process-aware
+# `ssl:controlling_process/2` dispatch used for listener ownership checks.
 dreamvm-process = { path = "../dreamvm-process" }
-# dreamvm-mailbox (layer 5) for RecvResult used in the mailbox flush.
-dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 # dreamvm-node-substrate (layer 7, same-layer DAG edge -- no reverse edge back
 # into bif-ssl) is the layer-legal home of the relocated NativeCallbackHandle
@@ -50,6 +48,7 @@ socket2 = { workspace = true }
 ml-kem = { workspace = true }
 
 [dev-dependencies]
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 tokio = { workspace = true }
 rcgen = { workspace = true }
 serde = { workspace = true }
