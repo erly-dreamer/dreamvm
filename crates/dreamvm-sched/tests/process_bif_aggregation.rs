@@ -57,7 +57,7 @@ fn ssl_controlling_process_resolves_through_aggregated_table() {
     // The slot carries the registry's declared cost -- proving it is the ssl
     // entry that landed at this index, not an erlang shadow.
     assert_eq!(
-        table.cost(idx),
+        table.cost(idx, &[]),
         Some(5),
         "ssl:controlling_process/2's slot must carry its registry cost (5)"
     );

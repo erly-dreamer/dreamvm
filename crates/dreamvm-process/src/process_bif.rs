@@ -57,7 +57,12 @@ pub struct ProcessBifRegistration {
     /// The Erlang arity.
     pub arity: u32,
     /// Static reduction cost charged to the calling process.
+    ///
+    /// Used when [`cost_fn`](Self::cost_fn) is `None`. Dynamic costs set this
+    /// to zero and supply a callback instead.
     pub cost: u32,
+    /// Optional cost callback evaluated against the live BEAM arguments.
+    pub cost_fn: Option<dreamvm_error::BifCostFn>,
     /// The process-aware BIF body (via the per-BIF shim the macro generates,
     /// or a hand-written shim of the same signature).
     pub func: ProcessBifFn,

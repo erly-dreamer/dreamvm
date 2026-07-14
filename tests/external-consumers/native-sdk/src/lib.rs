@@ -43,6 +43,17 @@ fn current_process(env: &mut dyn EnvOps) -> Term {
     Term::pid(env.self_pid().into())
 }
 
+#[bif(
+    module = "Elixir.NativeSdkConsumer.Nif",
+    name = "list_size",
+    arity = 1,
+    cost = "len(arg1)",
+    wants_env = true
+)]
+fn list_size(_env: &mut dyn EnvOps, values: Vec<u64>) -> u64 {
+    values.len() as u64
+}
+
 /// The named facade exposes the same usable BIF context as the prelude without
 /// requiring an application-facing suspension marker.
 pub fn current_process_from_named_env(env: &mut dyn sdk::env::EnvOps) -> Pid {

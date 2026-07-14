@@ -10298,6 +10298,7 @@ inventory::submit! {
         function: "exit",
         arity: 2,
         cost: EXIT2_COST,
+        cost_fn: None,
         func: shim_exit_2,
         origin: module_path!(),
     }
@@ -10308,6 +10309,7 @@ inventory::submit! {
         function: "exit",
         arity: 3,
         cost: EXIT2_COST,
+        cost_fn: None,
         func: shim_exit_3,
         origin: module_path!(),
     }
@@ -10318,6 +10320,7 @@ inventory::submit! {
         function: "exit_signal",
         arity: 2,
         cost: EXIT_SIGNAL_COST,
+        cost_fn: None,
         func: shim_exit_signal_2,
         origin: module_path!(),
     }
@@ -10328,6 +10331,7 @@ inventory::submit! {
         function: "exit_signal",
         arity: 3,
         cost: EXIT_SIGNAL_COST,
+        cost_fn: None,
         func: shim_exit_signal_3,
         origin: module_path!(),
     }
@@ -10338,6 +10342,7 @@ inventory::submit! {
         function: "alias",
         arity: 0,
         cost: ALIAS_COST,
+        cost_fn: None,
         func: shim_alias_0,
         origin: module_path!(),
     }
@@ -10348,6 +10353,7 @@ inventory::submit! {
         function: "alias",
         arity: 1,
         cost: ALIAS_COST,
+        cost_fn: None,
         func: shim_alias_1,
         origin: module_path!(),
     }
@@ -10358,13 +10364,14 @@ inventory::submit! {
         function: "unalias",
         arity: 1,
         cost: UNALIAS_COST,
+        cost_fn: None,
         func: shim_unalias_1,
         origin: module_path!(),
     }
 }
 
-/// A resolved process-BIF slot: the dispatchable function plus the static
-/// reduction cost.
+/// A resolved process-BIF slot: the dispatchable function and its flat or
+/// argument-dependent reduction cost.
 ///
 /// The dispatch table owns a `Vec` of these. Process-aware BIFs from *other*
 /// crates (e.g. `dreamvm-bif-ssl`'s `ssl:controlling_process/2`, whose
@@ -10378,6 +10385,7 @@ inventory::submit! {
 #[derive(Clone, Copy)]
 struct ProcessBifSlot {
     cost: u32,
+    cost_fn: Option<dreamvm_error::BifCostFn>,
     body: ProcessBifBody,
 }
 
@@ -10493,6 +10501,7 @@ impl ProcessBifTable {
                 (
                     (reg.module, reg.function, reg.arity),
                     reg.cost,
+                    reg.cost_fn,
                     ProcessBifBody::Table(reg.func),
                     reg.origin,
                 )
@@ -10501,11 +10510,12 @@ impl ProcessBifTable {
                 (
                     (reg.module, reg.function, reg.arity),
                     reg.cost,
+                    reg.cost_fn,
                     ProcessBifBody::Env(reg.func),
                     reg.origin,
                 )
             }));
-        for (key, cost, body, origin) in entries {
+        for (key, cost, cost_fn, body, origin) in entries {
             let (module, function, arity) = key;
             if let Some(first_origin) = origins.get(&key) {
                 panic!(
@@ -10522,7 +10532,11 @@ impl ProcessBifTable {
                 .entry(function)
                 .or_default()
                 .insert(arity, idx);
-            table.slots.push(ProcessBifSlot { cost, body });
+            table.slots.push(ProcessBifSlot {
+                cost,
+                cost_fn,
+                body,
+            });
         }
         table
     }
@@ -10546,10 +10560,14 @@ impl ProcessBifTable {
             .copied()
     }
 
-    /// The static reduction cost declared for the process BIF at `idx`, as
-    /// carried by its registry entry. `None` for an out-of-range index.
-    pub fn cost(&self, idx: usize) -> Option<u32> {
-        self.slots.get(idx).map(|slot| slot.cost)
+    /// Evaluate the reduction cost for a process BIF against its live
+    /// arguments. Dynamic registrations use their callback; flat registrations
+    /// return the stored constant. `None` indicates an out-of-range index.
+    pub fn cost(&self, idx: usize, args: &[Term]) -> Option<u32> {
+        self.slots.get(idx).map(|slot| match slot.cost_fn {
+            Some(cost_fn) => cost_fn(args),
+            None => slot.cost,
+        })
     }
 
     /// Dispatch a process BIF by index.
@@ -14517,6 +14535,7 @@ mod tests {
                 function: "self",
                 arity: 0,
                 cost: 1,
+                cost_fn: None,
                 func: erlang_self,
                 origin: "test::erlang",
             },
@@ -14525,6 +14544,7 @@ mod tests {
                 function: "controlling_process",
                 arity: 2,
                 cost: 5,
+                cost_fn: None,
                 func: foreign_bif,
                 origin: "test::ssl",
             },
@@ -14535,7 +14555,11 @@ mod tests {
         let idx = t
             .lookup("ssl", "controlling_process", 2)
             .expect("foreign MFA must resolve after aggregation");
-        assert_eq!(t.cost(idx), Some(5), "the foreign slot must carry its cost");
+        assert_eq!(
+            t.cost(idx, &[]),
+            Some(5),
+            "a flat registration must evaluate to its stored cost"
+        );
 
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(Arc::clone(&at));
@@ -14571,6 +14595,7 @@ mod tests {
                 function: "self",
                 arity: 0,
                 cost: 1,
+                cost_fn: None,
                 func: a,
                 origin: "origin_alpha",
             },
@@ -14579,6 +14604,7 @@ mod tests {
                 function: "self",
                 arity: 0,
                 cost: 1,
+                cost_fn: None,
                 func: b,
                 origin: "origin_beta",
             },
@@ -14600,6 +14626,7 @@ mod tests {
                     function: "self",
                     arity: 0,
                     cost: 1,
+                    cost_fn: None,
                     func: a,
                     origin: "origin_alpha",
                 },
@@ -14608,6 +14635,7 @@ mod tests {
                     function: "self",
                     arity: 0,
                     cost: 1,
+                    cost_fn: None,
                     func: a,
                     origin: "origin_beta",
                 },

@@ -7336,11 +7336,7 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
         ),
         "erlang" => matches!(
             (func_name, arity),
-            ("alias", 0)
-                | ("alias", 1)
-                | ("unalias", 1)
-                | ("spawn_request_abandon", 1)
-                | ("module_loaded", 1)
+            ("module_loaded", 1)
                 | ("loaded", 0)
                 | ("get_module_info", 1)
                 | ("get_module_info", 2)
@@ -7406,51 +7402,6 @@ fn dispatch_runtime_bif(
     // filtered to native_info, so this branch only ever sees native_info).
     if module_name == "dreamvm" {
         return dispatch::runtime_native_info::dispatch(func_name, arity, args, ctx);
-    }
-    // erlang:alias/{0,1} and erlang:unalias/1 -- process-context BIFs that create
-    // and deactivate message aliases. These are in PROCESS_BIF_REGISTRY but need
-    // intercepting here to ensure they reach the correct dispatch path even when
-    // erlang.beam is loaded in the module table (otherwise the nif_error(undefined)
-    // stub body in erlang.beam would execute, raising error:undefined).
-    //
-    // OTP source: erts/preloaded/src/erlang.erl alias/0,1 + unalias/1;
-    //             erts/emulator/beam/bif.c alias_0, alias_1, unalias_1.
-    //
-    // The intercept is placed here (in dispatch_runtime_bif) rather than in
-    // dispatch_erlang_runtime_bif because we need the `caller_pid` argument,
-    // which is only available at this level.
-    if module_name == "erlang" {
-        match (func_name, arity) {
-            // `erlang:alias/{0,1}`, `unalias/1`, and `spawn_request_abandon/1` are
-            // process-context BIFs whose preloaded `erlang.beam` bodies are
-            // `nif_error(undefined)` stubs. Without intercepting here, that stub
-            // executes (raising `error:undefined`) instead of the native BIF.
-            // `spawn_request_abandon/1` is the linchpin of every `rpc`/`erpc`
-            // timeout path (`erpc:result(timeout, ...)` -> `call_abandon/1`); the
-            // stub crash surfaced as `error:undefined` on every timed-out call.
-            // OTP: `erts/preloaded/src/erlang.erl` `spawn_request_abandon/1`
-            // (`nif_error(undefined)` stub); `erts/emulator/beam/dist.c`
-            // `spawn_request_abandon_1`.
-            ("alias", 0) | ("alias", 1) | ("unalias", 1) | ("spawn_request_abandon", 1) => {
-                if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, arity) {
-                    let caller = Pid::new(caller.pid.clone());
-                    return Some(
-                        match ctx
-                            .process_bif_table
-                            .dispatch(idx, &caller, args, ctx.table)
-                        {
-                            dreamvm_error::NativeOutcome::Return(t) => Ok(t),
-                            dreamvm_error::NativeOutcome::Except(e) => Err(e),
-                            _ => unreachable!(
-                                "alias/unalias/spawn_request_abandon BIFs do not trap \
-                                 or use HO dispatch"
-                            ),
-                        },
-                    );
-                }
-            }
-            _ => {}
-        }
     }
     dispatch_erlang_runtime_bif(
         func_name,
@@ -10786,6 +10737,10 @@ fn discard_pending_pdict_writes<P: SchedulingPolicy>(
 /// Dispatch the process-context BIF at `idx`, handing its body the borrow its
 /// pole asks for.
 ///
+/// The helper evaluates and charges the slot's flat or argument-dependent cost
+/// before decoding or invoking the body. Every production process-BIF path
+/// enters through this function or [`dispatch_process_bif_with_args`].
+///
 /// The single site where DREAM builds a production [`Env`](dreamvm_bif_traits::Env).
 /// Both poles need the executing process plus mutable node state; they differ in
 /// the shape they take it in:
@@ -10817,12 +10772,17 @@ fn dispatch_process_bif_slot<P: SchedulingPolicy>(
             let args: Vec<Term> = process.x_regs[..arg_count].to_vec();
             dispatch_process_bif_with_args(idx, process, ctx, &args)
         }
-        _ => table.dispatch(
-            idx,
-            &process.pid,
-            &process.x_regs[..arg_count],
-            &mut *ctx.table,
-        ),
+        _ => {
+            let scaled_cost =
+                scaled_process_bif_cost::<P>(table, idx, &process.x_regs[..arg_count]);
+            process.charge_reductions(scaled_cost);
+            table.dispatch(
+                idx,
+                &process.pid,
+                &process.x_regs[..arg_count],
+                &mut *ctx.table,
+            )
+        }
     }
 }
 
@@ -10831,6 +10791,8 @@ fn dispatch_process_bif_slot<P: SchedulingPolicy>(
 /// (a dynamically-applied `fun M:F/A` that resolves to a process BIF).
 ///
 /// Because `args` does not borrow `process`, the env pole needs no copy here.
+/// Reduction accounting follows the same pre-dispatch path as
+/// [`dispatch_process_bif_slot`].
 fn dispatch_process_bif_with_args<P: SchedulingPolicy>(
     idx: usize,
     process: &mut ProcessImpl<P>,
@@ -10838,6 +10800,8 @@ fn dispatch_process_bif_with_args<P: SchedulingPolicy>(
     args: &[Term],
 ) -> NativeOutcome {
     let table = ctx.process_bif_table;
+    let scaled_cost = scaled_process_bif_cost::<P>(table, idx, args);
+    process.charge_reductions(scaled_cost);
     match table.kind(idx) {
         Some(ProcessBifKind::Env) => {
             let caller = process.pid.inner().clone();
@@ -10846,6 +10810,19 @@ fn dispatch_process_bif_with_args<P: SchedulingPolicy>(
         }
         _ => table.dispatch(idx, &process.pid, args, &mut *ctx.table),
     }
+}
+
+fn scaled_process_bif_cost<P: SchedulingPolicy>(
+    table: &ProcessBifTable,
+    idx: usize,
+    args: &[Term],
+) -> u32 {
+    let raw = table
+        .cost(idx, args)
+        .expect("process BIF index must resolve before cost accounting");
+    raw.saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -30658,22 +30635,13 @@ mod tests {
         assert_eq!(halt, Some(0), "init:stop(0) halt code = 0");
     }
 
-    // ---------------------------------------------------------------------
-    // The `wants_env` pole (v0.8: the reachability unblock)
-    // ---------------------------------------------------------------------
-    //
-    // A test-only `#[bif(wants_env = true)]`. Its `inventory::submit!` lands in
-    // THIS test binary's `ENV_BIF_REGISTRY` only, so `ProcessBifTable::new()`
-    // picks it up here and nowhere else -- the pole is proved without shipping a
-    // test BIF in the production surface.
-    //
-    // The body is the shape the pole exists for: it holds an `Env` and reaches a
-    // privileged VM effect through it, naming no `ProcessTable`.
+    // These test-only registrations land in this test binary's inventories, so
+    // `ProcessBifTable::new()` sees them without adding test MFAs to production.
     #[dreamvm_bif_macro::bif(
         module = "dreamvm_test",
         name = "env_send",
         arity = 2,
-        cost = 1,
+        cost = "len(arg2)",
         wants_env = true
     )]
     fn bif_test_env_send(
@@ -30685,23 +30653,39 @@ mod tests {
         Ok(Term::atom(erly_symbols::Atom::known("sent")))
     }
 
-    /// The `wants_env` pole, end to end through the PRODUCTION dispatch helper.
-    ///
-    /// This is the test that would have failed before the reachability unblock:
-    /// there was no way to register an `Env`-holding BIF, no way for the
-    /// interpreter to build an `Env` at a dispatch site, and so every
-    /// `Env::new_bif` call site in the workspace lived inside a `#[cfg(test)]`
-    /// mod. It asserts the three links of the new chain:
-    ///
-    /// 1. the BIF registered into the process-BIF table's index space, and the
-    ///    table reports it as the `Env` pole (so the dispatch site can tell the
-    ///    two poles apart before it takes a borrow);
-    /// 2. `dispatch_process_bif_with_args` -- the real function `op_call_ext`
-    ///    calls -- built an `Env` from the executing process + its
-    ///    `ProcessBifCtx` and handed it to the body;
-    /// 3. the body's `env.send` landed a real message in a real target's real
-    ///    mailbox, i.e. the `Env` verb routed through `ProcessImpl<P>`'s
-    ///    `BifProcess` impl into the live `ProcessTable`.
+    fn bif_test_process_echo_cost(args: &[Term]) -> u32 {
+        let mut count = 0u32;
+        let mut cursor = &args[0];
+        while let ReprView::Cons(_, tail) = cursor.view() {
+            count = count.saturating_add(1);
+            cursor = tail;
+        }
+        count
+    }
+
+    fn bif_test_process_echo(
+        _caller: &Pid,
+        args: &[Term],
+        _table: &mut dreamvm_process::ProcessTable,
+    ) -> NativeOutcome {
+        NativeOutcome::Return(args[0].clone())
+    }
+
+    inventory::submit! {
+        dreamvm_process::ProcessBifRegistration {
+            module: "dreamvm_test",
+            function: "process_echo",
+            arity: 1,
+            cost: 0,
+            cost_fn: Some(bif_test_process_echo_cost),
+            func: bif_test_process_echo,
+            origin: module_path!(),
+        }
+    }
+
+    /// Exercises registration, dynamic reduction accounting, `Env`
+    /// construction, and a real message delivery through the production
+    /// process-BIF dispatch helper.
     #[test]
     fn wants_env_bif_dispatches_through_the_production_path_and_sends() {
         use dreamvm_process::{ProcessTable, SpawnOpts};
@@ -30722,7 +30706,9 @@ mod tests {
         );
 
         let mut process = Process::new(Pid::new(caller_erl.clone()));
-        let args = [Term::pid(Pid::new(target_erl.clone())), Term::int(42)];
+        let message = args_list_from_slice(&(0..7).map(Term::int).collect::<Vec<_>>());
+        let args = [Term::pid(Pid::new(target_erl.clone())), message];
+        let fcalls_before = process.fcalls;
 
         let (outcome, mailbox_len) = {
             let mut ctx =
@@ -30748,6 +30734,45 @@ mod tests {
         assert_eq!(
             mailbox_len, 1,
             "env.send from a #[bif] body must deliver into the real target's real mailbox"
+        );
+        assert_eq!(
+            fcalls_before - process.fcalls,
+            7,
+            "the env BIF must charge its dynamic cost from the live argument slice"
+        );
+    }
+
+    #[test]
+    fn wants_process_bif_charges_its_dynamic_cost() {
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let idx = process_bif_table
+            .lookup("dreamvm_test", "process_echo", 1)
+            .expect("a #[bif(wants_process)] must register into the process-BIF table");
+        let mut process = Process::new(Pid::new(caller));
+        let argument = args_list_from_slice(&(0..11).map(Term::int).collect::<Vec<_>>());
+        let fcalls_before = process.fcalls;
+
+        let outcome = {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            dispatch_process_bif_with_args(
+                idx,
+                &mut process,
+                &mut ctx,
+                std::slice::from_ref(&argument),
+            )
+        };
+
+        assert_eq!(outcome, NativeOutcome::Return(argument));
+        assert_eq!(
+            fcalls_before - process.fcalls,
+            11,
+            "the process BIF must charge its dynamic cost from the live argument slice"
         );
     }
 

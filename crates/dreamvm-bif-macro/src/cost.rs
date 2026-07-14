@@ -87,9 +87,9 @@ impl CostExpr {
     ///
     /// For `Literal(n)` returns the integer literal; for `Path(p)` returns the
     /// path (must resolve to a `u32` const in the consumer crate's scope).
-    /// For dynamic DSL expressions (`Len`, `Add`, etc.) returns `0u32` -- no
-    /// current BIF crate uses DSL cost expressions in production; they appear
-    /// only in compile-fail tests and documentation.
+    /// For dynamic DSL expressions (`Len`, `Add`, etc.) returns `0u32`. The
+    /// registration pairs that placeholder with the generated runtime callback;
+    /// dispatch uses the callback rather than the placeholder.
     pub(crate) fn to_static_cost_token(&self) -> TokenStream2 {
         match self {
             CostExpr::Literal(n) => {
@@ -97,8 +97,7 @@ impl CostExpr {
                 quote! { #lit }
             }
             CostExpr::Path(path) => quote! { #path },
-            // Dynamic DSL expressions are not constant; fall back to 0.
-            // No production BIF uses a DSL cost expression.
+            // Dynamic expressions use the registration's runtime callback.
             _ => quote! { 0u32 },
         }
     }

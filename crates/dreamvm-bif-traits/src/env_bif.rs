@@ -273,7 +273,12 @@ pub struct EnvBifRegistration {
     /// The Erlang arity (the argument count the body sees, excluding `env`).
     pub arity: u32,
     /// Static reduction cost charged to the calling process.
+    ///
+    /// Used when [`cost_fn`](Self::cost_fn) is `None`. Dynamic costs set this
+    /// to zero and supply a callback instead.
     pub cost: u32,
+    /// Optional cost callback evaluated against the live BEAM arguments.
+    pub cost_fn: Option<dreamvm_error::BifCostFn>,
     /// The body, via the shim `#[bif]` generates.
     pub func: EnvBifFn,
     /// `module_path!()` at the submission site -- names both sides of a

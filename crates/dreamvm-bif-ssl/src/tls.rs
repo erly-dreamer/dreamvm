@@ -7072,6 +7072,7 @@ inventory::submit! {
         function: "controlling_process",
         arity: 2,
         cost: 5,
+        cost_fn: None,
         func: shim_controlling_process_2,
         origin: module_path!(),
     }

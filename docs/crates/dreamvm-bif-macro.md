@@ -136,7 +136,7 @@ For a function named `add`, the expansion introduces these items:
 | --- | --- | --- |
 | `add_inner` | Original body and signature, with its attributes preserved | Tests or shared BIF implementation code |
 | `add_cost` | Computes cost from raw `&Term` arguments | Generated dispatch code |
-| `add_cost_slice` | Adapts a dynamic cost to a `BifRegistration` callback | Normal or dirty registration, when needed |
+| `add_cost_slice` | Adapts a dynamic cost to the registry callback shape | Any dynamic registration |
 | `add_bif` | Fast `-> Term` wrapper with charging and panic isolation | Pool or JIT dispatch |
 | `add_shim` | `NativeOutcome` registry adapter | Generated registry entry |
 | `ADD_MODULE`, `ADD_NAME`, `ADD_ARITY` | MFA metadata | Runtime introspection |
@@ -190,10 +190,11 @@ tuple elements, or map entries and returns one for other terms. Addition,
 subtraction, multiplication, and lengths saturate at `u32::MAX`; division by
 zero returns zero.
 
-Normal and dirty registrations can carry a generated callback for dynamic
-costs. Environment and process registrations currently store only a constant
-cost. A dynamic expression on either of those forms is registered as zero, so
-authors should use an integer or constant path there.
+Every registration form carries a generated callback for dynamic costs. The
+process-context dispatch path evaluates environment and process BIF costs from
+the live BEAM arguments before decoding, then applies the active scheduler
+policy's multiplier. Flat costs use the same accounting path without a
+callback.
 
 ## Facade and component consumers
 
@@ -248,7 +249,9 @@ The suite includes:
 - parser tests for the cost language;
 - `trybuild` pass and fail cases for each signature form and diagnostic;
 - runtime tests for owned, borrowed, `Term`, and `&Term` arguments, typed
-  returns, `badarg`, and reduction charging.
+  returns, `badarg`, and reduction charging;
+- interpreter tests for dynamic environment and process BIF costs through the
+  production registry path.
 
 The external SDK and assembled native-extension checks cover facade rewriting
 and a real BEAM caller:

@@ -88,7 +88,13 @@ fn bif_test_self(caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Except
 }
 
 /// Case 2: arity = 1, one Erlang arg.
-#[bif(module = "erlang", name = "echo", arity = 1, cost = 1, wants_process = true)]
+#[bif(
+    module = "erlang",
+    name = "echo",
+    arity = 1,
+    cost = "len(arg1)",
+    wants_process = true
+)]
 fn bif_test_echo(_caller: &Pid, val: u64, _table: &mut ProcessTable) -> Result<u64, Exception> {
     Ok(val)
 }
