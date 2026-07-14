@@ -95,6 +95,14 @@ fn map_three() -> Term {
     ])
 }
 
+fn integer_range_map(start: i64, end: i64, value_offset: i64) -> Term {
+    Term::map_from_pairs(
+        (start..=end)
+            .map(|key| (Term::int(key), Term::int(key + value_offset)))
+            .collect(),
+    )
+}
+
 /// Not-a-map: just an integer.
 fn not_a_map() -> Term {
     Term::from(99i64)
@@ -298,6 +306,12 @@ fn dispatch_by_tag(
             let m2 = Term::map_from_pairs(vec![(Term::from(2i64), Term::from(20i64))]);
             let result = bif_table.dispatch(bif_ref, &[m1, m2]);
             return Some(result.map(|br| map_size(&unwrap_br(br))));
+        }
+        "map_merge_large_right_wins_value" => {
+            let left = integer_range_map(1, 64, 0);
+            let right = integer_range_map(32, 96, 1_000);
+            let result = bif_table.dispatch(bif_ref, &[left, right]);
+            return Some(result.map(|br| map_get_key(&unwrap_br(br), 40)));
         }
 
         // --- from_list/1 ---
@@ -505,6 +519,7 @@ fn dispatch_by_tag(
 fn map_size(t: &Term) -> Term {
     match t.view() {
         ReprView::Map(pairs) => Term::from(pairs.len() as i64),
+        ReprView::HamtMap(map) => Term::from(map.len() as i64),
         _ => panic!("map_size: expected Map, got {t:?}"),
     }
 }
@@ -520,6 +535,10 @@ fn map_get_key(t: &Term, key: i64) -> Term {
             }
             panic!("map_get_key: key {key} not found in {t:?}");
         }
+        ReprView::HamtMap(map) => map
+            .get(&Term::from(key))
+            .cloned()
+            .unwrap_or_else(|| panic!("map_get_key: key {key} not found in {t:?}")),
         _ => panic!("map_get_key: expected Map, got {t:?}"),
     }
 }

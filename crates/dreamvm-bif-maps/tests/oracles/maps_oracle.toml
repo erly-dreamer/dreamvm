@@ -320,6 +320,8 @@ otp_expr = "length(maps:values(#{1 => 42}))"
 #   1> maps:merge(#{1=>a},{}).      -> #{1 => a}  (size 1)
 #   2> maps:merge(#{1=>a},{1=>b}).  -> #{1 => b}  (right wins; size 1)
 #   3> maps:merge(#{1=>a},{2=>b}).  -> size 2
+#   4> maps:merge(Map1,Map2), where both have >32 entries and overlap at 40.
+#      -> maps:get(40, Result) == 1040 (right wins on the HAMT path)
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -348,6 +350,15 @@ args = []
 expected_value = "2"
 oracle_tag = "map_merge_disjoint_size"
 otp_expr = "maps:size(maps:merge(#{1 => 10}, #{2 => 20}))"
+
+[[entries]]
+name = "merge_large_maps_right_wins"
+function = "merge"
+arity = 2
+args = []
+expected_value = "1040"
+oracle_tag = "map_merge_large_right_wins_value"
+otp_expr = "maps:get(40, maps:merge(maps:from_list([{I, I} || I <- lists:seq(1, 64)]), maps:from_list([{I, I + 1000} || I <- lists:seq(32, 96)])))"
 
 # ---------------------------------------------------------------------------
 # maps:from_list/1 and maps:to_list/1 -- round-trip size

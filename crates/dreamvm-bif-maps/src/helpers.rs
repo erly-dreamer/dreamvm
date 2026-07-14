@@ -26,8 +26,8 @@
 //! Returns `Cow::Borrowed` for small maps (zero cost) and `Cow::Owned` with a
 //! freshly-collected, sorted Vec for large maps (O(n log n) allocation).
 //! Use this only when the caller genuinely needs sorted pairs: `to_list/1`,
-//! `keys/1`, `values/1`, `merge/2`, `without/2`, `with/2`, iterator BIFs,
-//! and multi-pair mutation helpers.
+//! `keys/1`, `values/1`, `without/2`, `with/2`, iterator BIFs, and multi-pair
+//! mutation helpers. `merge/2` preserves the HAMT representation directly.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -108,9 +108,10 @@ pub fn map_repr_len(repr: &MapRepr<'_>) -> usize {
 /// For `Repr::HamtMap`: collects, sorts, and returns `Cow::Owned` -- O(n log n).
 ///
 /// **When to use this**: bulk callers that need sorted iteration order
-/// (`to_list/1`, `keys/1`, `values/1`, `merge/2`, `without/2`, `with/2`,
-/// iterator BIFs, mutation helpers). For single-key lookups, use [`map_repr`]
-/// instead to avoid the O(n log n) sort on large maps.
+/// (`to_list/1`, `keys/1`, `values/1`, `without/2`, `with/2`, iterator BIFs,
+/// mutation helpers). For single-key lookups, use [`map_repr`] instead to
+/// avoid the O(n log n) sort on large maps. `merge/2` uses persistent HAMT
+/// updates and does not pass through this helper.
 ///
 /// The returned pairs are always in strictly-ascending BEAM term order.
 /// Callers that need an owned `Vec` for mutation call `.into_owned()`.
@@ -355,6 +356,52 @@ pub fn map_merge(left: &[(Term, Term)], right: &[(Term, Term)]) -> Vec<(Term, Te
     result.extend_from_slice(&left[li..]);
     result.extend_from_slice(&right[ri..]);
     result
+}
+
+/// Merge two map terms while preserving the persistent large-map shape.
+///
+/// The caller has already established that both arguments are maps. Two small
+/// maps use the bounded sorted-Vec merge above. If either side is a HAMT, the
+/// result starts from an existing HAMT and applies only the other side's
+/// entries: large-map interiors are already detached and structurally shared;
+/// small-map entries are detached before entering the shared representation.
+/// Values from `right` win for duplicate keys.
+pub fn map_merge_persistent(left: &Term, right: &Term) -> Term {
+    match (left.view(), right.view()) {
+        (ReprView::Map(left), ReprView::Map(right)) => {
+            make_map_sorted(map_merge(left.as_slice(), right.as_slice()))
+        }
+        (ReprView::HamtMap(_), ReprView::HamtMap(_)) => left
+            .hamt_map_with_shared_updates(right)
+            .expect("matched two HAMT maps"),
+        (ReprView::HamtMap(_), ReprView::Map(right)) => {
+            let updates = right.iter().map(|(key, value)| {
+                (
+                    dreamvm_term::OffHeapTerm::detach(key),
+                    dreamvm_term::OffHeapTerm::detach(value),
+                )
+            });
+            left.hamt_map_with_updates(updates)
+                .expect("matched left HAMT map")
+        }
+        (ReprView::Map(left), ReprView::HamtMap(right_hamt)) => {
+            // Start from the right map so its values win. Only left-only keys
+            // need inserting, and a flat map contributes at most 32 entries.
+            let updates = left
+                .iter()
+                .filter(|(key, _)| !right_hamt.contains_key(key))
+                .map(|(key, value)| {
+                    (
+                        dreamvm_term::OffHeapTerm::detach(key),
+                        dreamvm_term::OffHeapTerm::detach(value),
+                    )
+                });
+            right
+                .hamt_map_with_updates(updates)
+                .expect("matched right HAMT map")
+        }
+        _ => unreachable!("map_merge_persistent called with a non-map"),
+    }
 }
 
 // ---------------------------------------------------------------------------

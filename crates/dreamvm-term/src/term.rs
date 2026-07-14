@@ -1169,6 +1169,29 @@ impl Term {
         Some(Term::from_boxed(Boxed::HamtMap(result)))
     }
 
+    /// Apply every entry from another large map as persistent updates.
+    ///
+    /// Both terms must use the HAMT representation. Their entries already
+    /// satisfy the detached-interior invariant. The result shares the source
+    /// map's unchanged nodes; each insertion clones the update map's detached
+    /// key and value terms and replaces only the affected source path. Later
+    /// entries win when a key exists in both maps. Returns `None` when either
+    /// term has another shape.
+    #[inline]
+    pub fn hamt_map_with_shared_updates(&self, updates: &Term) -> Option<Term> {
+        let ReprView::HamtMap(source) = self.view() else {
+            return None;
+        };
+        let ReprView::HamtMap(updates) = updates.view() else {
+            return None;
+        };
+        let mut result = source.clone();
+        for (key, value) in updates {
+            result.insert(key.clone(), value.clone());
+        }
+        Some(Term::from_boxed(Boxed::HamtMap(result)))
+    }
+
     /// Remove a key from an existing large map while preserving its detached
     /// persistent representation. Returns `None` for another term shape.
     #[inline]

@@ -17,32 +17,26 @@ call the fun via `BifProcess::apply_fun`.
 
 ## Map representation decision
 
-DREAM's `Repr::Map` carries `Vec<(Term, Term)>` (the v0.1 placeholder shape
-in `dreamvm-term`). This crate maintains the **sorted-key invariant**: all
-map values in `Repr::Map` are kept sorted by BEAM term order (`Term::cmp`),
-matching C BEAM's flatmap layout (sorted `{key, val}` array for maps with
-<= `MAP_SMALL_MAP_LIMIT` = 32 entries). BTreeMap is used as an intermediate
-for sorted-merge operations in `maps:merge/2`, with the result converted back
-to a sorted Vec.
+DREAM uses the same broad representation split as BEAM: maps with at most
+`MAP_SMALL_MAP_LIMIT` (32) entries use a compact `SortedMap`, while larger maps
+use a persistent `imbl::HashMap` HAMT. `SortedMap` keeps keys in BEAM term
+order and provides binary-search lookup. HAMT interiors are detached from
+process arenas so a new map can safely share unchanged nodes.
 
 ### Why sorted Vec rather than BTreeMap in the Repr?
 
-`BTreeMap<Term, Term>` does not implement `std::hash::Hash` in Rust's stdlib
-(ordered maps don't hash consistently). Changing `Repr::Map` from
-`Vec<(Term, Term)>` to `BTreeMap<Term, Term>` would break `Term`'s `Hash`
-impl, which must remain consistent with `Eq` per the Rust contract. The sorted
-Vec delivers identical O(log n) lookup performance via binary search while
-preserving the `Hash` impl. `Repr::Map` remains unchanged in `dreamvm-term`.
+`BTreeMap<Term, Term>` does not implement `Hash`, while DREAM terms must keep
+`Hash` consistent with exact term equality. The bounded sorted vector gives
+small maps O(log n) lookup without introducing another ordering contract.
 
 ### HAMT transition
 
-C BEAM transitions from flatmap to HAMT (hashmap) at `MAP_SMALL_MAP_LIMIT` = 32
-entries. DREAM v0.3 uses the sorted Vec for all maps regardless of size.
-Maps larger than 32 entries will work correctly but will not match C BEAM's
-HAMT internal layout, which only matters for iteration order observability
-(HAMT iteration order is undefined in the BEAM spec; `maps:next/1` observability
-is a v0.4 deferral). OTP gen_server and Phoenix-facing state maps are typically
-well under 32 keys.
+C BEAM transitions from flatmap to HAMT at 32 entries, and DREAM follows that
+boundary. Single-key reads and updates operate directly on the HAMT. Bulk
+operations materialise sorted pairs only when their observable result requires
+that order. `maps:merge/2` instead starts from an existing HAMT and applies the
+other map's entries persistently, with the right map winning on duplicate keys;
+it does not sort and rebuild both large inputs.
 
 ## Scope
 
@@ -177,7 +171,10 @@ Cost values per `#[bif(cost = N)]`:
   (fun Order, HO path). `next/1`: `cost = 2`. The `ordered`/`reversed` arms
   build the observable `[Keys | Map]` key list the same streamed way as
   `keys/1` (no intermediate Vec).
-- `merge/2`: `cost = 3` (O(n+m) sorted merge).
+- `merge/2`: `cost = 3`. Two small maps use the bounded sorted merge. If either
+  input is large, the result structurally shares an existing HAMT and applies
+  only the other input's entries, preserving right-hand-wins semantics without
+  sorting and rebuilding the large maps.
 - HO BIFs: `update_with/{3,4}`: `cost = 3`; `merge_with/3`,
   `intersect_with/3`: `cost = 5`.
 - `erts_internal:map_next/3`: `cost = 2`; `mc_iterator/1`, `mc_refill/1`:
