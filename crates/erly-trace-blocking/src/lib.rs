@@ -1,26 +1,21 @@
-//! Safe, recipe-driven blocking tracer for BEAM nodes.
+//! Blocking client for running recipe-driven `dbg` traces against a
+//! remote BEAM node.
 //!
-//! Wraps the OTP `dbg` API with redbug-style safety guardrails so a
-//! tool builder can say "trace these MFA patterns on these processes
-//! for this long, emit events to me, then stop and clean up" without
-//! hand-assembling RPC calls, running a TCP listener, managing a
-//! tracer process, and remembering to `dbg:stop()` on every
-//! exit path.
-//!
-//! See `docs/crates/erly-trace-blocking.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connect to a node over the Erlang distribution protocol, install a
+//! set of trace patterns and process flags described by a [`Recipe`],
+//! and iterate the resulting [`TraceEvent`] stream until a limit fires
+//! or the caller stops the session. Setup and teardown are fully
+//! owned: dropping the session sends a best-effort `dbg:stop()` so a
+//! forgotten cleanup never leaks a tracer process on the remote node.
 //!
 //! ## Quick start
 //!
 //! ```no_run
 //! use std::time::Duration;
 //! use erly_trace_blocking::{
-//!     ConnectOptions, HandshakeIdentity, HandshakeRole, Recipe, TraceClient,
-//!     Pattern, PatternAction, PatternScope, ProcessSelector, ProcessFlags,
-//!     Limits, DFlags,
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole, Limits,
+//!     Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector,
+//!     Recipe, TraceClient,
 //! };
 //! use erly_symbols::{Atom, NodeName};
 //!
@@ -31,13 +26,13 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut trace_client = TraceClient::connect(&local, &peer, "cookie", &ConnectOptions::default())
+//! let mut client = TraceClient::connect(&local, &peer, "cookie", &ConnectOptions::default())
 //!     .unwrap();
 //!
 //! let recipe = Recipe {
 //!     patterns: vec![Pattern::Mfa {
-//!         module: Atom::from_utf8(b"lists").unwrap(),
-//!         function: Atom::from_utf8(b"seq").unwrap(),
+//!         module: Atom::known("lists"),
+//!         function: Atom::known("seq"),
 //!         arity: 2,
 //!         action: PatternAction::ReturnTrace,
 //!         scope: PatternScope::Exported,
@@ -51,11 +46,73 @@
 //!     },
 //! };
 //!
-//! let session = trace_client.trace(&recipe).unwrap();
-//! for event in session {
-//!     println!("{:?}", event.unwrap());
+//! let mut session = client.trace(&recipe).unwrap();
+//! while let Some(event) = session.next_event().unwrap() {
+//!     println!("{:?}", event);
 //! }
+//! let summary = session.stop().unwrap();
+//! eprintln!("saw {} events, stopped: {:?}", summary.events_seen, summary.stop_reason);
 //! ```
+//!
+//! ## Background
+//!
+//! Erlang's `dbg` module (in `runtime_tools`) is the standard way to
+//! attach a tracer that emits `call`, `return_from`, `send`, `receive`,
+//! `procs`, and scheduling events. Driving it by hand from a non-BEAM
+//! process means assembling several RPC calls (`dbg:tracer`,
+//! `dbg:tp` / `dbg:tpl`, `dbg:p`), opening a TCP listener the remote
+//! node's trace-port driver connects back to, decoding the resulting
+//! binary event stream, and remembering to call `dbg:stop()` on every
+//! exit path. This crate wraps that whole loop behind a [`Recipe`]
+//! value and a blocking iterator.
+//!
+//! If you are coming from the Rust side: a [`Recipe`] is the
+//! declarative description of "trace these MFAs on these processes for
+//! this long." If you are coming from the BEAM side: this is the
+//! Rust equivalent of pointing redbug at a remote node, except the
+//! event stream is typed ([`TraceEvent`]) rather than raw tuples.
+//!
+//! For an async sibling with the same recipe shape, use
+//! `erly-trace-tokio`.
+//!
+//! ## Main entry points
+//!
+//! - [`TraceClient`] - the client handle. Construct via
+//!   [`TraceClient::connect`] (standalone TCP) or
+//!   [`TraceClient::with_adapter`] (pre-existing transport).
+//! - [`TraceClient::trace`] - installs the recipe on the remote node
+//!   and returns a live [`TraceSession`].
+//! - [`TraceSession::next_event`] - blocking pull of the next typed
+//!   event; honours the recipe's `max_events`, `max_duration`, and
+//!   `read_timeout` limits.
+//! - [`TraceSession::stop`] - explicit early stop with a typed
+//!   [`TraceSummary`].
+//! - [`Recipe`], [`Pattern`], [`ProcessSelector`], [`ProcessFlags`],
+//!   [`Limits`] - the recipe value the session is built from.
+//!
+//! ## Related crates
+//!
+//! - `erly-trace-tokio` - async tokio sibling with the same recipe
+//!   shape and event stream.
+//! - `erly-trace-events` - the typed [`TraceEvent`] model and the
+//!   binary-to-event decoder used to parse the trace stream.
+//! - `erly-tracer-client` - the lower-level driver for the
+//!   trace-port TCP stream; used internally for frame decoding.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Blocking. The client owns a TCP connection thread for the dist
+//! control plane and a second TCP connection for the trace data
+//! stream. Each [`TraceSession::next_event`] call blocks until an
+//! event arrives, the read timeout fires, or the wall-clock cap is
+//! reached. [`TraceClient`] is not `Clone`; share it via `Arc<Mutex<>>`
+//! if multiple callers need access.
+//!
+//! At most one [`TraceSession`] may be alive per `TraceClient` at a
+//! time; the `&mut self` borrow on [`TraceClient::trace`] enforces
+//! this at compile time. The remote node's `dbg` state is global, so
+//! concurrent traces against the same peer must use separate
+//! `TraceClient` instances on separate connections.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

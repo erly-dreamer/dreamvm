@@ -87,7 +87,7 @@ pub enum TraceClientError {
     #[error("invalid recipe: {0}")]
     InvalidRecipe(&'static str),
     /// Spawn was not negotiated for this connection but an erpc call
-    /// was attempted (ADR 0012).
+    /// was attempted.
     #[error("rpc encode failed: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
     /// The remote node closed the dist connection or the alias-reply
@@ -105,7 +105,7 @@ pub enum TraceClientError {
         call: &'static str,
     },
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
@@ -134,7 +134,7 @@ mod tests {
     /// `TraceClient::connect`.
     ///
     /// Full `connect` cannot run without a real EPMD / peer, so we exercise
-    /// the conversion logic directly -- it's the exact expression in
+    /// the conversion logic directly. It is the exact expression used in
     /// `session.rs`.
     #[test]
     fn zero_creation_identity_maps_to_zero_creation_error() {

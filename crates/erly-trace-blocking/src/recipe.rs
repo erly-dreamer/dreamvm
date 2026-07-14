@@ -7,8 +7,8 @@
 //! `dbg:tpl` / `dbg:p` call.
 //!
 //! Reference: `lib/runtime_tools/src/dbg.erl`:
-//! - `tp/4`, `tpl/4` (lines ~534, ~631) -- pattern install.
-//! - `p/2` (line ~1647) -- per-process flags.
+//! - `tp/4`, `tpl/4` (lines ~534, ~631): pattern install.
+//! - `p/2` (line ~1647): per-process flags.
 
 use std::time::Duration;
 
@@ -17,10 +17,8 @@ use erly_symbols::{Atom, Pid};
 
 use crate::error::TraceClientError;
 
-/// A trace recipe.
-///
-/// See `docs/crates/erly-trace-blocking.md` for the design rationale and
-/// the rationale for which fields are mandatory vs defaulted.
+/// A declarative description of a trace session: which MFA patterns
+/// to enable, which processes to flag, and what limits to apply.
 #[derive(Debug, Clone)]
 pub struct Recipe {
     /// MFA patterns to enable call-tracing on. An empty list means
@@ -91,9 +89,9 @@ pub enum Pattern {
 /// (`dbg:tp`) or also local call sites (`dbg:tpl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatternScope {
-    /// `dbg:tp` -- only globally callable functions.
+    /// `dbg:tp`: only globally callable functions.
     Exported,
-    /// `dbg:tpl` -- both local and exported call sites.
+    /// `dbg:tpl`: both local and exported call sites.
     Local,
 }
 
@@ -104,12 +102,12 @@ pub enum PatternScope {
 /// See `encode_action` for the rationale.
 #[derive(Debug, Clone)]
 pub enum PatternAction {
-    /// `[{'_', [], []}]` -- bare call event, no extra metadata.
+    /// `[{'_', [], []}]`: bare call event, no extra metadata.
     Default,
-    /// `[{'_', [], [{return_trace}]}]` -- call event plus a follow-on
+    /// `[{'_', [], [{return_trace}]}]`: call event plus a follow-on
     /// `return_from` event carrying the return value.
     ReturnTrace,
-    /// `[{'_', [], [{exception_trace}]}]` -- call event plus a
+    /// `[{'_', [], [{exception_trace}]}]`: call event plus a
     /// follow-on `return_from` (on normal return) or `exception_from`
     /// (when the call raises). Strict superset of `ReturnTrace`.
     ExceptionTrace,
@@ -140,19 +138,19 @@ pub enum ProcessSelector {
 /// `[call]` at encode time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessFlags {
-    /// `c` -- enable call tracing for the selected processes.
+    /// `c`: enable call tracing for the selected processes.
     pub call: bool,
-    /// `s` -- emit `send` events for messages sent.
+    /// `s`: emit `send` events for messages sent.
     pub send: bool,
-    /// `r` -- emit `receive` events for messages received.
+    /// `r`: emit `receive` events for messages received.
     pub recv: bool,
-    /// `p` -- emit `spawn` / `link` / `exit` events.
+    /// `p`: emit `spawn` / `link` / `exit` events.
     pub procs: bool,
-    /// `running` -- emit `in` / `out` events for scheduling.
+    /// `running`: emit `in` / `out` events for scheduling.
     pub running: bool,
-    /// `garbage_collection` -- emit GC start/end events.
+    /// `garbage_collection`: emit GC start/end events.
     pub garbage_collection: bool,
-    /// `timestamp` -- attach a timestamp tuple to every event.
+    /// `timestamp`: attach a timestamp tuple to every event.
     pub timestamp: bool,
 }
 
@@ -199,7 +197,8 @@ impl ProcessFlags {
     }
 }
 
-/// Bounded-session limits. See scope doc *Behavioural guarantee #4*.
+/// Bounded-session limits. Enforced client-side: the session stops on
+/// the first limit to fire.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Maximum number of trace events before auto-stop. `None` is
@@ -295,7 +294,7 @@ pub fn encode_tracer_call(port_fun: Term) -> RpcEnvelope {
     }
 }
 
-/// Encode the `dbg:trace_port(ip, 0)` call -- the first round trip
+/// Encode the `dbg:trace_port(ip, 0)` call: the first round trip
 /// used to obtain the port-spec fun.
 ///
 /// Wire shape: `dbg:trace_port(ip, 0)` returns a fun the remote node
@@ -309,7 +308,7 @@ pub fn encode_trace_port_spec_call() -> RpcEnvelope {
     }
 }
 
-/// Encode the `dbg:trace_port_control(Node, get_listen_port)` call --
+/// Encode the `dbg:trace_port_control(Node, get_listen_port)` call:
 /// asks the remote dbg server which TCP port the trace-ip driver is
 /// listening on.
 ///
@@ -368,9 +367,7 @@ pub fn encode_stop_call() -> RpcEnvelope {
 /// message, not a bare `timeout` atom).
 ///
 /// The call is global per node (not per-process) and is idempotent:
-/// installing the same spec twice is harmless. See
-/// `docs/upstream-issues.md` for the receive-trace timeout-path
-/// disambiguation context.
+/// installing the same spec twice is harmless.
 pub fn encode_receive_match_spec_call() -> RpcEnvelope {
     // Match spec: [{ ['$1', '_', '_'], [], [{message, '$1'}] }]
     let wildcard = atom_term("_");
@@ -544,7 +541,7 @@ fn encode_action(action: &PatternAction) -> Result<Term, TraceClientError> {
     }
 }
 
-/// Build `[{'_', [], <body>}]` -- the canonical single-clause match
+/// Build `[{'_', [], <body>}]`: the canonical single-clause match
 /// spec used by all three named [`PatternAction`] variants.
 fn match_spec_with_body(body: Vec<Term>) -> Term {
     list_or_nil(vec![Term::Tuple(vec![

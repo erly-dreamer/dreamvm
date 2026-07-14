@@ -70,14 +70,14 @@ impl TraceClient<DistConnection> {
 impl<A: Adapter> TraceClient<A> {
     /// Build a `TraceClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`TraceClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock::MockAdapter`.
+    /// Constructor for sharing an existing adapter across multiple
+    /// BIF families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`TraceClient::connect`] when the consumer already
+    /// holds an authenticated `(adapter, rpc, peer_info)` triple,
+    /// letting several client constructors share a single connection
+    /// without re-running EPMD lookup + dist handshake. Also the
+    /// entry point tests use to drive the lifecycle through a
+    /// recording `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self {
             adapter,
@@ -285,7 +285,7 @@ impl<A: Adapter> TraceClient<A> {
     /// reply.
     ///
     /// Used as best-effort cleanup when setup fails after the remote
-    /// tracer is already running. Errors are swallowed -- the caller
+    /// tracer is already running. Errors are swallowed; the caller
     /// holds the real error to surface.
     fn run_one_shot_cleanup(&mut self) -> Result<(), TraceClientError> {
         let env = encode_stop_call();
@@ -541,7 +541,7 @@ pub enum StopReason {
     RemoteClosed,
     /// Caller invoked [`TraceSession::stop`].
     UserStop,
-    /// Transport or RPC error -- see the propagated [`TraceClientError`].
+    /// Transport or RPC error; see the propagated [`TraceClientError`].
     Error,
 }
 
