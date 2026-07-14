@@ -1,7 +1,11 @@
 //! Key and flag enums for the system-info BIF family.
 //!
-//! Closed sets at v0.1. `Custom(Atom)` escape hatches are deferred per
-//! the scope doc -- each long-tail key warrants its own typed shape.
+//! Each variant corresponds to a documented OTP argument. Keys whose
+//! reply shape is rich (such as `cpu_topology`, `allocator`,
+//! `check_io`) still appear in the enum but decode to
+//! [`SystemInfoValue::OpaqueTerm`].
+//!
+//! [`SystemInfoValue::OpaqueTerm`]: crate::SystemInfoValue::OpaqueTerm
 
 use erly_symbols::Atom;
 
@@ -42,9 +46,12 @@ impl CpuTopologyVariant {
 /// Reference: `erts/preloaded/src/erlang.erl::system_info/1` spec,
 /// lines 10409-10510.
 ///
-/// The set is closed at v0.1; the long-tail keys (`allocator`,
-/// `cpu_topology`, `dist_ctrl`, `procs`, etc.) are deferred -- each has
-/// a non-trivial reply shape worth typing properly when a consumer surfaces.
+/// Keys whose reply shape is rich (`allocator`, `cpu_topology`,
+/// `dist_ctrl`, `procs`, ...) are present in this enum but decode to
+/// [`SystemInfoValue::OpaqueTerm`]; the raw term is passed through for
+/// the consumer to interpret.
+///
+/// [`SystemInfoValue::OpaqueTerm`]: crate::SystemInfoValue::OpaqueTerm
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemInfoKey {
     // ----- Identity / version -----
@@ -151,7 +158,7 @@ pub enum SystemInfoKey {
     /// is allocator-specific and complex.
     AllocatedAreas,
     /// `allocator` -- `{Allocator, Version, Features, Settings}`. Decoded as
-    /// `OpaqueTerm`; nested proplist shape deferred.
+    /// `OpaqueTerm`; the nested proplist shape is consumer-specific.
     Allocator,
     /// `{allocator, Alloc}` -- per-instance allocator info. Decoded as
     /// `OpaqueTerm`; allocator sub-shape is consumer-specific.
@@ -252,12 +259,10 @@ pub enum SystemInfoKey {
 }
 
 impl SystemInfoKey {
-    /// All v0.1-supported keys, in a stable order.
+    /// Every `system_info` key this codec supports, in a stable order.
     ///
-    /// This is the authoritative source for "every `system_info` key
-    /// the codec knows about". Consumers wanting to query the full
-    /// surface delegate here so that adding a new variant flows
-    /// through automatically.
+    /// Consumers querying the full surface delegate here so a newly
+    /// added variant flows through automatically.
     pub const ALL: &'static [SystemInfoKey] = &[
         Self::SystemVersion,
         Self::OtpRelease,
@@ -564,8 +569,8 @@ impl StatisticsKey {
 /// Reference: `erts/preloaded/src/erlang.erl::memory/1` spec,
 /// lines 13062-13099.
 ///
-/// `maximum` is out of scope: it requires an instrumented ERTS build
-/// that production OTP does not ship.
+/// The `maximum` category is omitted: it is only available on
+/// instrumented ERTS builds, which production OTP does not ship.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryType {
     /// `total` -- total memory used by the node in bytes.
@@ -665,10 +670,9 @@ pub struct NodesInfoOptions {
 /// Reference: `erts/preloaded/src/erlang.erl::system_flag/2` spec,
 /// lines 9912-9975.
 ///
-/// Closed at v0.1: only the ergonomic subset of flags is exposed.
-/// The long-tail flags (`cpu_topology`, `erts_alloc`, `time_offset`, etc.)
-/// are deferred -- each has a special argument shape. See the scope doc
-/// *Deferred* section.
+/// Covers the flags with a plain value argument. Flags whose argument
+/// needs a special shape (`cpu_topology`, `erts_alloc`, `time_offset`)
+/// are not included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemFlag {
     /// `backtrace_depth` -- set the maximum depth of call backtraces.
@@ -766,10 +770,9 @@ pub enum SystemFlagPrevious {
 /// OTP's `bif.c` returns `am_blocked_normal` for the
 /// `ERTS_SCHDLR_SSPND_DONE_NMSCHED_BLOCKED` case (lines 4980-4986) and
 /// at the `bif_return_trap` at line 5431. The `system_flag/2` spec at
-/// `erlang.erl:9944` lists only `blocked | disabled | enabled`, but the C
-/// runtime is authoritative: `blocked_normal` is a real reply atom.
-/// `MultiSchedulingStatus` (the `system_info(multi_scheduling)` path) has
-/// always included `BlockedNormal`; this enum now mirrors it correctly.
+/// `erlang.erl:9944` lists only `blocked | disabled | enabled`, but the
+/// C runtime is authoritative: `blocked_normal` is a real reply atom,
+/// and this enum includes it to match what OTP actually sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MultiSchedulingState {
     /// Multi-scheduling was blocked.

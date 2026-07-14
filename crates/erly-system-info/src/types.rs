@@ -115,8 +115,8 @@ pub enum SystemInfoValue {
     /// warrant a dedicated consumer-side decoder (e.g. `cpu_topology`,
     /// `allocator`, `check_io`, `dist_ctrl`).
     ///
-    /// Typed sub-shape decoders are deferred; consumers can call
-    /// `term_to_<shape>` from their preferred typed crate.
+    /// The raw term is passed through untyped; consumers decode the
+    /// sub-shape themselves with their preferred ETF walker.
     OpaqueTerm(Term),
 }
 
@@ -347,8 +347,8 @@ pub enum StatisticsValue {
     ///
     /// OTP returns `[#{type => atom(), id => integer(), counters => #{...}}]`
     /// or `undefined` when not enabled. The per-thread counter map shape is
-    /// rich; typed decoding is deferred to a consumer profile. Consumers can
-    /// decode the inner term with their preferred ETF map walker.
+    /// rich; this variant wraps the raw term and consumers decode the inner
+    /// structure with their preferred ETF map walker.
     MicrostateAccounting(Option<erly_etf::Term>),
 }
 

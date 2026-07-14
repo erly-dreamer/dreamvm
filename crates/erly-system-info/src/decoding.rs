@@ -1184,8 +1184,7 @@ fn expect_integer(t: &Term, key: ErrorKey, call: &'static str) -> Result<i64, Sy
 ///
 /// `BigInt::digits` is little-endian base-256. We accumulate up to 8
 /// digits and then apply the sign. Values outside `i64` range return
-/// `None`. Used for the `connection_id` decode path; can be promoted to
-/// a shared helper if a second consumer surfaces.
+/// `None`.
 fn bigint_to_i64(b: &BigInt) -> Option<i64> {
     if b.digits.len() > 8 {
         return None;
@@ -1228,9 +1227,8 @@ fn expect_tuple_ref<'a>(
 /// Decode a string from a binary, charlist, or Nil term.
 ///
 /// Delegates to `erly_etf::decode_string`, which is strict: invalid
-/// codepoints and improper charlists surface as errors rather than being
-/// silently skipped. This fixes the previous local implementation, which
-/// silently dropped invalid codepoints and did not handle `Term::Nil`.
+/// codepoints and improper charlists surface as errors rather than
+/// being silently skipped.
 fn decode_string(t: &Term, key: ErrorKey, call: &'static str) -> Result<String, SystemInfoError> {
     etf_decode_string(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
 }

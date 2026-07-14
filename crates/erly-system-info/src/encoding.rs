@@ -27,8 +27,9 @@ pub use erly_rpc::RpcEnvelope;
 
 /// Encode an `erlang:system_info(Key)` envelope.
 ///
-/// Single-key-per-call design: the BIF does not accept a list of keys.
-/// `system_info_many` loops this on the local side -- N keys = N round trips.
+/// The BIF takes a single key per call (not a list), so querying N keys
+/// is N round trips. The blocking client's `system_info_many` helper
+/// drives that loop.
 ///
 /// Reference: `erts/preloaded/src/erlang.erl::system_info/1`, lines 10409-10510.
 pub fn encode_system_info_call(key: SystemInfoKey) -> RpcEnvelope {
@@ -100,7 +101,7 @@ pub fn encode_nodes_call() -> RpcEnvelope {
 /// For single-atom filters, builds `erlang:nodes(atom)`.
 ///
 /// Returns `Err(SystemInfoError::NestedMultiFilter)` if `filter` is a
-/// `Multi` that contains another `Multi` -- nested lists are not valid OTP
+/// `Multi` that contains another `Multi`: nested lists are not valid OTP
 /// argument shapes for `nodes/1,2`, and `NodeFilter` is user-constructible.
 ///
 /// Reference: `erts/preloaded/src/erlang.erl::nodes/1`, lines 11530-11639.
@@ -122,10 +123,10 @@ pub fn encode_nodes_filtered_call(filter: &NodeFilter) -> Result<RpcEnvelope, Sy
 /// remote and would be unreachable through the public API.
 ///
 /// An empty options request is encoded as `#{}` (an empty map), not
-/// `[]` -- the BIF accepts both per spec but the map form is canonical.
+/// `[]`: the BIF accepts both per spec but the map form is canonical.
 ///
 /// Returns `Err(SystemInfoError::NestedMultiFilter)` if `filter` is a
-/// `Multi` that contains another `Multi` -- see `encode_nodes_filtered_call`.
+/// `Multi` that contains another `Multi`; see `encode_nodes_filtered_call`.
 ///
 /// Reference: `erts/preloaded/src/erlang.erl::nodes/2`, lines 11625-11639.
 pub fn encode_nodes_with_info_call(

@@ -1,11 +1,10 @@
 //! Error type for the sans-io system-info codec.
 //!
-//! Per ADR 0017, the sans-io error captures the codec-side failure
-//! modes (decoder shape mismatches, encode-side RPC failures). The
-//! live drive loop's failure modes (Connect, Adapter, RpcTimeout,
-//! NodeDown) live in
-//! `erly_system_info_blocking::SystemInfoClientError`, which wraps this
-//! type via `From<SystemInfoError>`.
+//! The sans-io error captures the codec-side failure modes (decoder
+//! shape mismatches, encode-side RPC failures). The blocking drive
+//! loop's failure modes (Connect, Adapter, RpcTimeout, NodeDown) live
+//! in `erly_system_info_blocking::SystemInfoClientError`, which wraps
+//! this type via `From<SystemInfoError>`.
 
 use erly_etf::Term;
 
@@ -42,7 +41,7 @@ pub enum ErrorKey {
 
 /// Errors returned by the sans-io codec for the system-info BIF family.
 ///
-/// Covers the codec-side failure modes. The live drive loop's
+/// Covers the codec-side failure modes. The blocking drive loop's
 /// failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
 /// `erly_system_info_blocking::SystemInfoClientError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
@@ -106,11 +105,10 @@ pub enum SystemInfoError {
 
     /// A `NodeFilter::Multi` contained a nested `Multi` variant.
     ///
-    /// OTP's `nodes/1,2` accepts a single filter atom or a flat list of atoms.
-    /// Nested lists are not a valid OTP argument shape. `NodeFilter::Multi` is
-    /// user-constructible, so this must surface as a typed error rather than a
-    /// panic. Per `docs/stewardship/resilience.md`: "`unwrap` on user-supplied
-    /// input is never."
+    /// OTP's `nodes/1,2` accepts a single filter atom or a flat list of
+    /// atoms; nested lists are not a valid argument shape. `NodeFilter::Multi`
+    /// is user-constructible, so this surfaces as a typed error rather than a
+    /// panic.
     #[error(
         "NodeFilter::Multi may not contain nested Multi variants \
          (OTP nodes/1,2 accepts only flat atom lists)"

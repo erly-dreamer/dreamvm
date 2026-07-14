@@ -1,17 +1,88 @@
-//! Sans-io codec for `erlang:system_info/1`, `erlang:statistics/1`,
-//! `erlang:memory/0,1`, `erlang:nodes/0,1,2`, and `erlang:system_flag/2`.
+//! Typed request and reply shapes for the VM-wide OTP introspection
+//! BIFs: `erlang:system_info/1`, `erlang:statistics/1`,
+//! `erlang:memory/0,1`, `erlang:nodes/0,1,2`, and
+//! `erlang:system_flag/2`.
 //!
-//! This crate owns the wire encoders, reply decoders, typed key
-//! enums, and typed reply shapes for the VM-wide introspection BIFs.
-//! No I/O, no `Adapter`, no connection management. The live client
-//! lives in `erly-system-info-blocking` (ADR 0017's sans-io / -live
-//! pair).
+//! Encodes each call as an Erlang term and decodes the typed reply.
+//! Pure functions over [`erly_etf::Term`]; no I/O, no connection
+//! management. To call a live node from Rust, use
+//! `erly-system-info-blocking` or `erly-system-info-tokio`, which drive
+//! this codec over a dist connection.
 //!
-//! See `docs/crates/erly-system-info.md` for full scope,
-//! behavioural guarantees, performance budget, and test strategy.
+//! ## Quick start
 //!
-//! Layer 4 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-rpc` per ADR 0009. Sans-io per ADR 0002.
+//! ```
+//! use erly_system_info::{SystemInfoKey, encode_system_info_call};
+//! use erly_symbols::Atom;
+//!
+//! let call = encode_system_info_call(SystemInfoKey::OtpRelease);
+//!
+//! // `call` is an `RpcEnvelope` with module=erlang, function=system_info.
+//! // Hand it to your RPC driver; feed the reply back through
+//! // `parse_system_info_reply`.
+//! assert_eq!(call.module, Atom::known("erlang"));
+//! assert_eq!(call.function, Atom::known("system_info"));
+//! ```
+//!
+//! ## Background
+//!
+//! OTP exposes VM-wide state through a small family of BIFs.
+//! `erlang:system_info/1` takes an atom key (`schedulers`,
+//! `otp_release`, `process_count`, ...) and returns the matching value.
+//! `statistics/1` returns runtime counters (reductions, run-queue
+//! length, GC stats). `memory/0,1` returns per-category byte counts.
+//! `nodes/0,1,2` lists connected peers. `system_flag/2` mutates a
+//! runtime setting and returns its previous value.
+//!
+//! If you are coming from Rust and have not worked with OTP: a *BIF* is
+//! a built-in function implemented in the VM rather than in Erlang
+//! source. This crate wraps a BIF family as typed encode/decode
+//! functions over [`erly_etf::Term`], roughly the BEAM analogue of a
+//! typed serde adapter.
+//!
+//! **Sans-io** means these are pure functions. You call `encode_*` to
+//! build the wire term, send it through whatever transport you use, and
+//! pass the reply term to `parse_*` for a typed result. The codec does
+//! not own a socket or a runtime.
+//!
+//! ## Main entry points
+//!
+//! **Encoding** (build call terms):
+//! - [`encode_system_info_call`], [`encode_statistics_call`],
+//!   [`encode_memory_call`], [`encode_memory_one_call`],
+//!   [`encode_nodes_call`], [`encode_nodes_filtered_call`],
+//!   [`encode_nodes_with_info_call`], [`encode_system_flag_call`].
+//!
+//! **Decoding** (parse reply terms):
+//! - [`parse_system_info_reply`], [`parse_statistics_reply`],
+//!   [`parse_memory_reply`], [`parse_memory_one_reply`],
+//!   [`parse_nodes_reply`], [`parse_nodes_with_info_reply`],
+//!   [`parse_system_flag_reply`].
+//! - [`apply_system_info_value`] folds a decoded value into a
+//!   [`SystemInfo`] struct for multi-key aggregation.
+//!
+//! **Keys and flags**: [`SystemInfoKey`], [`StatisticsKey`],
+//! [`MemoryType`], [`NodeFilter`], [`NodesInfoOptions`], [`SystemFlag`].
+//!
+//! **Typed replies**: [`SystemInfoValue`], [`StatisticsValue`],
+//! [`MemorySnapshot`], [`NodeInfo`], [`SystemFlagPrevious`].
+//!
+//! **Errors**: [`SystemInfoError`] carries typed failures including
+//! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
+//! (the reply did not match the expected shape), and `DecodeKey` for
+//! specific field mismatches.
+//!
+//! ## Related crates
+//!
+//! - `erly-system-info-blocking` - blocking client that owns the dist
+//!   connection and drives this codec. Start here if you want to query a
+//!   live node.
+//! - `erly-system-info-tokio` - async tokio sibling.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
+//! connection management, no threads, no logging.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
