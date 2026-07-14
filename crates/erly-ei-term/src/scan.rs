@@ -1,20 +1,20 @@
-//! Faithful port of OTP's `ei_format` term scanner
+//! Port of OTP's `ei_format` term scanner
 //! (`lib/erl_interface/src/misc/ei_format.c`).
 //!
 //! The C scanner walks a `const char*` cursor and emits ETF bytes into
 //! an `ei_x_buff`. This port walks a byte cursor and builds
 //! [`erly_etf::Term`] values instead, reproducing the C control flow
 //! arm-for-arm so the produced `Term` equals the term `ei` builds. The
-//! differential oracle compares STRUCTURALLY (decode `ei`'s bytes,
+//! differential oracle compares structurally (decode `ei`'s bytes,
 //! compare the `Term`): `ei` encodes an integer list as `LIST_EXT`
 //! while `erly-etf` uses the term-equivalent `STRING_EXT`, and both
 //! decode to the identical Erlang term. The integer Term variant still
 //! mirrors `ei`'s `ERL_MIN..ERL_MAX` encoder band so the values agree.
 //!
-//! The `~` vararg format path (`pformat`) is NOT ported: `erl_call`
+//! The `~` vararg format path (`pformat`) is not ported: `erl_call`
 //! passes no varargs, so a `~` reads uninitialised `union arg` memory
 //! (undefined behaviour). A leading `~` (and `~` reached as a
-//! collection element) is rejected. See the scope doc.
+//! collection element) is rejected.
 
 use erly_etf::{BigInt, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
@@ -44,7 +44,7 @@ pub struct Parsed {
     pub term: Term,
     /// Bytes the scanner consumed from the front of the input.
     pub consumed: usize,
-    /// `input.len() - consumed`: trailing bytes `eiformat` left
+    /// `input.len() - consumed`: trailing bytes the scanner left
     /// unconsumed. `erl_call` ignores these.
     pub trailing: usize,
 }
@@ -90,7 +90,7 @@ impl<'a> Scanner<'a> {
         self.bytes.get(self.pos + 1).copied().unwrap_or(0)
     }
 
-    /// `c = *(*fmt)++` -- read the current byte and advance. The
+    /// `c = *(*fmt)++`: read the current byte and advance. The
     /// cursor may advance one past `bytes.len()` exactly as the C
     /// pointer does after consuming the final NUL; further reads keep
     /// returning `0`.
@@ -101,7 +101,7 @@ impl<'a> Scanner<'a> {
         c
     }
 
-    /// `--(*fmt)` -- step the cursor back one byte.
+    /// `--(*fmt)`: step the cursor back one byte.
     #[inline]
     fn back(&mut self) {
         self.pos -= 1;
@@ -235,7 +235,7 @@ impl Scanner<'_> {
         atom_from_latin1(&self.bytes[start..start + len])
     }
 
-    /// Port of `pquotedatom`: `'...'`, escapes NOT processed -- a
+    /// Port of `pquotedatom`: `'...'`. Escapes are not processed; a
     /// backslash before the closing quote keeps the atom going but
     /// stays a literal byte. Bytes read as latin-1.
     fn pquotedatom(&mut self) -> Result<Term, ParseError> {
@@ -282,7 +282,7 @@ impl Scanner<'_> {
 
     // -- strings ------------------------------------------------------
 
-    /// Port of `pstring`: `"..."`, escapes NOT processed. The byte
+    /// Port of `pstring`: `"..."`. Escapes are not processed. The byte
     /// span becomes the charlist shape: empty -> `Nil`; otherwise a
     /// proper list of `SmallInteger` byte values. `ei`'s
     /// `ei_encode_string_len` emits NIL / STRING_EXT / LIST_EXT by
@@ -371,7 +371,7 @@ impl Scanner<'_> {
     ///   emits the raw element bytes with NO header here (a degenerate
     ///   encoding that no single ETF term reproduces); we return the
     ///   correct improper-list `Term` and mark these as value-divergent
-    ///   in the oracle. See the scope doc's improper-list note.
+    ///   in the oracle.
     fn plist_entry(&mut self) -> Result<Term, ParseError> {
         let mut acc = ListAcc::default();
         let res = self.plist(0, &mut acc)?;

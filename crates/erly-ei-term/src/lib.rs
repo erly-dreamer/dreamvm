@@ -1,66 +1,90 @@
-//! Parser for the `ei_format` text-term dialect -- the term syntax that
-//! OTP's `erl_call` command-line tool parses from its `-a 'Module
-//! Function Args'` argument.
+//! Parse the `ei_format` text-term dialect that OTP's `erl_call`
+//! command-line tool reads from its `-a 'Module Function Args'`
+//! argument, producing a typed [`Term`] value plus the count of
+//! trailing bytes the scanner did not consume. The result is the exact
+//! term `erl_call` would build and ship to the remote node.
 //!
-//! Converts text bytes into a single [`erly_etf::Term`] value (plus the
-//! count of trailing bytes the scanner did not consume), reproducing
-//! the behaviour of `ei`'s `ei_x_format_wo_ver` -- the exact term
-//! `erl_call` would build and ship to the remote node.
+//! ## Quick start
 //!
-//! ## This is NOT the `file:consult/1` dialect
+//! ```
+//! use erly_ei_term::{parse_term, parse_term_only, Term};
 //!
-//! `erly-erl-term` parses the richer, standard `file:consult/1`
-//! grammar. `ei_format` is a poorer, quirkier, *different* grammar:
-//! it rejects `<<binaries>>` and float exponents-without-mantissa-dot
-//! handling, truncates over-long atoms instead of failing, tolerates
-//! trailing bytes after the first term, encodes integers through
-//! `ei`'s own threshold table, and has whitespace-sensitive
-//! improper-list quirks. The two dialects' accept/reject sets diverge
-//! in both directions; they are separate crates with separate oracles.
+//! // `erl_call -a 'lists seq [1,5]'` parses its Args list as one term.
+//! let term = parse_term_only(b"[1,5]").unwrap();
+//! assert_eq!(term, Term::List {
+//!     elements: vec![Term::SmallInteger(1), Term::SmallInteger(5)],
+//!     tail: Box::new(Term::Nil),
+//! });
 //!
-//! ## Primary entry points
-//!
-//! ```text
-//! pub fn probe(bytes: &[u8]) -> bool;
-//! pub fn parse_term(bytes: &[u8]) -> Result<Parsed, ParseError>;
-//! pub fn parse_term_only(bytes: &[u8]) -> Result<Term, ParseError>;
+//! // The dialect parses one term and reports trailing bytes it ignored.
+//! let parsed = parse_term(b"[1,2]XYZ").unwrap();
+//! assert_eq!(parsed.consumed, 5);
+//! assert_eq!(parsed.trailing, 3);
 //! ```
 //!
-//! `parse_term` is the faithful `erl_call` shape: it parses ONE term
-//! from the front and returns it together with how many bytes were
-//! consumed. Trailing bytes are not an error -- `[1,2]garbage` parses
-//! `[1,2]` and reports `trailing = 7`. `parse_term_only` discards the
-//! trailing count for callers that do not need it (it still does not
-//! reject trailing bytes -- that would diverge from `erl_call`).
+//! ## Background
 //!
-//! ## Scope
+//! `erl_call` is OTP's CLI for invoking a function on a running BEAM
+//! node over RPC. Its `-a 'Module Function Args'` flag takes a term as
+//! text; OTP parses `Args` with the `ei` C library's
+//! `ei_x_format_wo_ver` function. That scanner has its own grammar,
+//! separate from standard Erlang term syntax and from what
+//! `file:consult/1` accepts: it rejects `<<binaries>>`, does not
+//! process backslash escapes, truncates over-long bare atoms instead
+//! of failing, and stops after the first term (ignoring trailing
+//! bytes). This crate reproduces that grammar so the [`Term`] you get
+//! matches what `erl_call` would have shipped.
 //!
-//! Covers the `ei_format`-accepted surface: bare and single-quoted
-//! atoms (truncated at 255 input bytes), integers across `ei`'s
-//! SMALL / INTEGER / SMALL_BIG encoder bands, floats (with C `strtod`
-//! exponent handling), strings (charlist shape), tuples, lists, and
-//! `#{...}` maps. The `~` vararg format path, binaries, and escape
-//! processing are out of scope (rejected / not decoded), matching
-//! `ei`.
+//! If you are parsing a `.app`, `.rel`, or `.appup` file instead, use
+//! `erly-erl-term`: the `file:consult/1` dialect it parses is richer
+//! and the two grammars diverge in both directions.
 //!
-//! See `docs/crates/erly-ei-term.md` for the full scope doc, the
-//! integer-encoder threshold rationale, the improper-list whitespace
-//! quirk, trust model, deferred items, and open questions.
+//! ## Main entry points
 //!
-//! ## Layer
+//! - [`parse_term`] - parse a single term from the front of a byte
+//!   slice, returning the [`Term`] plus how many bytes the scanner
+//!   consumed and how many are trailing.
+//! - [`parse_term_only`] - convenience that returns just the [`Term`].
+//! - [`probe`] - cheap byte-level check for whether the input looks
+//!   like an `ei_format` term. A weak probe; run it last, after all
+//!   binary-format probes.
+//! - [`Parsed`] - the result struct returned by [`parse_term`].
+//! - [`ParseError`] / [`ParseErrorKind`] - typed errors carrying the
+//!   byte offset and the structural origin of a rejection.
 //!
-//! Layer 2 (same layer as `erly-etf`, `erly-erl-term`). Depends on
-//! `erly-symbols` (layer 1) and `erly-etf` (layer 2). Per ADR 0009
-//! same-layer DAGs are allowed.
+//! ## Related crates
 //!
-//! ## Oracle discipline
+//! - [`erly_etf`] - provides the [`Term`] value type this crate
+//!   returns. Re-exported here so consumers need not depend on
+//!   `erly-etf` directly.
+//! - [`erly_symbols`] - provides the [`Atom`](erly_symbols::Atom)
+//!   carried by `Term::Atom`.
+//! - `erly-erl-term` - parses the standard `file:consult/1` Erlang
+//!   term syntax. A different grammar; use it for `.app`, `.rel`, and
+//!   `.appup` files.
 //!
-//! This is a format crate in the ADR 0008 sense. The differential
-//! oracle lives in
-//! `crates/erly-ei-term/tests/fixtures/ei_term_oracle.toml`,
-//! generated by `cargo xtask gen-ei-term-oracle`, which compiles a C
-//! harness against the pinned OTP `libei` and drives the real
-//! `ei_x_format_wo_ver`. See ADR 0008.
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. The parser
+//! is a single linear scan over the input bytes.
+//!
+//! The accepted surface matches OTP's `ei_format` scanner: bare and
+//! single-quoted atoms, integers, floats (with C `strtod` exponent
+//! handling), double-quoted strings (charlist shape), tuples, lists,
+//! and `#{...}` maps. The following are rejected or absent, matching
+//! `ei`:
+//!
+//! - **Binaries.** No `<<...>>` literal syntax; a leading `<` is
+//!   rejected with [`ParseErrorKind::UnexpectedByte`].
+//! - **Escape sequences.** `\n`, `\t`, and similar backslash escapes
+//!   are not processed; the backslash stays a literal byte inside
+//!   strings and quoted atoms.
+//! - **Vararg directives.** The `~` format path (`~a`, `~s`, ...) is
+//!   rejected. `erl_call` passes no varargs, so the `~` directives are
+//!   unusable.
+//! - **Multi-term parsing.** The dialect parses one term and stops;
+//!   trailing bytes are reported via [`Parsed::trailing`], not
+//!   consumed.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -78,9 +102,9 @@ pub use erly_etf::Term;
 
 /// Parse a single `ei_format` term from the front of `bytes`.
 ///
-/// Returns the parsed [`Parsed`] (term plus consumed / trailing byte
-/// counts) on success, or a typed [`ParseError`] on rejection.
-/// Trailing bytes after the first term are NOT an error -- `eiformat`
+/// Returns the parsed [`Parsed`] (the term plus consumed and trailing
+/// byte counts) on success, or a typed [`ParseError`] on rejection.
+/// Trailing bytes after the first term are not an error: the scanner
 /// returns after one term and `erl_call` ignores the rest.
 pub fn parse_term(bytes: &[u8]) -> Result<Parsed, ParseError> {
     scan::parse(bytes)
@@ -89,10 +113,10 @@ pub fn parse_term(bytes: &[u8]) -> Result<Parsed, ParseError> {
 /// Parse a single `ei_format` term, discarding the trailing-byte
 /// count.
 ///
-/// Convenience for callers that only want the term. This still does
-/// NOT reject trailing bytes (that would diverge from `erl_call`);
-/// callers wanting strict single-term semantics use [`parse_term`] and
-/// inspect [`Parsed::trailing`].
+/// Convenience for callers that only want the term. Trailing bytes are
+/// still not rejected (that would diverge from `erl_call`); callers
+/// wanting strict single-term semantics use [`parse_term`] and inspect
+/// [`Parsed::trailing`].
 pub fn parse_term_only(bytes: &[u8]) -> Result<Term, ParseError> {
     scan::parse(bytes).map(|p| p.term)
 }

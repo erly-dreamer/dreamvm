@@ -6,16 +6,16 @@ use thiserror::Error;
 ///
 /// `ei_format` collapses every rejection to a single `-1` and
 /// `erl_call` maps that to one generic "Failed to parse arguments"
-/// message. This type keeps a small, honest set of variants that
-/// distinguish the structural origin of the rejection (the
-/// information the C scanner actually had at the point it gave up),
-/// carrying the byte offset where the scan stopped for diagnostics.
+/// message. This type keeps a small set of variants that distinguish
+/// the structural origin of the rejection (the information the C
+/// scanner had at the point it gave up), carrying the byte offset
+/// where the scan stopped for diagnostics.
 ///
-/// See `docs/crates/erly-ei-term.md` ("Faithful structural port, not
-/// bug-for-bug malformed-input minutiae"): the parser reproduces
-/// `ei`'s *accepted* surface byte-for-byte, and rejects exactly what
-/// `ei` rejects -- but it does not promise the same internal
-/// `-1`-propagation path on a rejected input.
+/// The parser reproduces `ei`'s accepted surface and rejects exactly
+/// what `ei` rejects. It does not promise the same internal
+/// `-1`-propagation path on a rejected input; the typed variants
+/// exist for Rust callers that want more detail than `erl_call`
+/// surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("ei_format parse error at byte {offset}: {kind}")]
 pub struct ParseError {
@@ -28,12 +28,10 @@ pub struct ParseError {
 /// The structural origin of an `ei_format` parse rejection.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ParseErrorKind {
-    /// Empty or all-whitespace input. `eiformat` skips leading
-    /// whitespace and then finds the terminating NUL, failing the
-    /// default arm.
+    /// Empty or all-whitespace input.
     #[error("empty input")]
     Empty,
-    /// A byte that no `eiformat` arm accepts in this position: a
+    /// A byte that the scanner does not accept in this position: a
     /// leading `<` (binaries are rejected), `~` (the vararg format
     /// path, unusable without varargs), an uppercase or punctuation
     /// atom-start, a bare `.`, and so on.
@@ -46,23 +44,21 @@ pub enum ParseErrorKind {
     /// input.
     #[error("unterminated quoted atom")]
     UnterminatedQuotedAtom,
-    /// A `'...'` quoted atom whose byte length is `>= MAXATOMLEN`
-    /// (256). `ei` rejects over-long quoted atoms (unlike bare atoms,
-    /// which truncate at 255): `pquotedatom` calls
-    /// `ei_x_encode_atom_len` without the pre-clamp `patom` applies, so
-    /// `ei_encode_atom_len_as`'s `len >= MAXATOMLEN` guard fires.
+    /// A `'...'` quoted atom whose byte length is at least 256.
+    /// `ei` rejects over-long quoted atoms; bare atoms of the same
+    /// length are truncated instead. This asymmetry matches OTP's `ei`
+    /// scanner.
     #[error("quoted atom too long")]
     AtomTooLong,
-    /// `plist` returned `-1`: a malformed list such as `[1,]`,
-    /// `[,1]`-after-comma, `[1|2,3]`, or a `|` not followed by `]`.
+    /// A malformed list such as `[1,]`, `[,1]`, `[1|2,3]`, or a `|`
+    /// not followed by `]`.
     #[error("malformed list")]
     BadList,
-    /// `ptuple` returned `-1`: a malformed tuple such as `{1,}`,
-    /// `{,}`, or a trailing comma.
+    /// A malformed tuple such as `{1,}`, `{,}`, or a trailing comma.
     #[error("malformed tuple")]
     BadTuple,
-    /// `pmap` returned `-1`: a malformed map such as `#{a =>}`,
-    /// a missing `=>`, or a trailing comma.
+    /// A malformed map such as `#{a =>}`, a missing `=>`, or a
+    /// trailing comma.
     #[error("malformed map")]
     BadMap,
 }
