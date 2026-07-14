@@ -1,66 +1,84 @@
-//! OTP `erl_crash.dump` text-format encoder.
+//! Encode a [`CrashDump`] to OTP's `erl_crash.dump` text format.
 //!
-//! The inverse of [`erly_crashdump`]'s reader: it takes a structured
-//! [`erly_crashdump::CrashDump`] snapshot of VM state and serialises it
-//! to the exact OTP `erl_crash.dump` textual format, so crash-dump
-//! viewers (`crashdump_viewer`, `observer`) and [`erly_crashdump`]
-//! itself can read it back.
-//!
-//! Sans-io per ADR 0002: this crate takes the structured data and emits
-//! bytes. It does **not** gather VM state -- that is the host runtime's
-//! job at crash time. The output edge (whole-file `std::fs::write`) is a
-//! one-line consumer concern, intentionally left out of the sans-io core
-//! per the same split the reader observes.
-//!
-//! ## What this crate is for
-//!
-//! A real BEAM-compatible VM (DREAM) emits an `erl_crash.dump` when it
-//! terminates abnormally so post-mortem tooling can read it. The VM
-//! constructs a [`erly_crashdump::CrashDump`] from its live process
-//! table, ETS tables, ports, memory counters, and node info, then calls
-//! [`encode`] to render the OTP text format.
-//!
-//! ## Format authority
-//!
-//! Every section header and line shape is cited to OTP source. The
-//! emulator writes the format from:
-//!
-//! - `erts/emulator/beam/erl_crash_dump.c::erl_crash_dump_v` -- the
-//!   header (`=erl_crash_dump:0.5`, `Slogan:`, `System version:`,
-//!   `Taints:`, `Atoms:`, `Calling Thread:`), and the `=loaded_modules`,
-//!   `=atoms`, `=memory`, `=end` section frames.
-//! - `erts/emulator/beam/break.c::dump_process_info` /
-//!   `print_process_info` -- the `=proc:<Pid>` body
-//!   (`State:`, `Name:`, `Spawned as:`, `Spawned by:`,
-//!   `Message queue length:`, `Link list:`, `Reductions:`,
-//!   `Stack+heap:`, `OldHeap:`, `Heap unused:`, `Memory:`,
-//!   `Program counter:`, `Internal State:`) and the `=mod:<Name>` body
-//!   (`Current size:`, `Old size:`).
-//! - `erts/emulator/beam/erl_db.c::db_info_print` -- the `=ets:<Pid>`
-//!   body (`Table:`, `Name:`, `Objects:`, `Words:`, `Type:`,
-//!   `Protection:`, ...).
-//! - `erts/emulator/beam/io.c::dump_port` /
-//!   `dump_port_state` -- the `=port:<Id>` body and the `State:` flag set.
-//! - `erts/emulator/beam/erl_alloc.c` -- the `=memory` key/value lines.
-//! - `erts/emulator/beam/dist.c::info_dist_entry` -- the `=node`,
-//!   `=visible_node`, `=hidden_node`, `=not_connected` frames.
-//!
-//! Round-trip with [`erly_crashdump`] is the fidelity proof: the bytes
-//! [`encode`] produces parse back through
-//! [`erly_crashdump::from_bytes`] to a [`erly_crashdump::CrashDump`]
-//! that carries the same field values. See the crate's round-trip tests.
+//! This is the write direction over the data model [`erly_crashdump`]
+//! reads: it takes a snapshot of VM state and serialises it to the OTP
+//! text format that crash-dump viewers (`crashdump_viewer`, `observer`)
+//! and [`erly_crashdump`] itself consume.
 //!
 //! ## Quick start
 //!
+//! The encoder is the inverse of the reader, so a dump round-trips
+//! through both directions:
+//!
 //! ```
-//! # use erly_crashdump::CrashDump;
-//! # fn snapshot<'a>() -> CrashDump<'a> { unimplemented!() }
-//! # if false {
-//! let dump: CrashDump<'_> = snapshot();
-//! let text: String = erly_crashdump_encode::encode(&dump);
-//! std::fs::write("erl_crash.dump", text).unwrap();
-//! # }
+//! let bytes = b"=erl_crash_dump:0.5\n\
+//!     Mon Jan  1 00:00:00 2025\n\
+//!     Slogan: test\n\
+//!     System version: Erlang/OTP 28\n\
+//!     Atoms: 1\n\
+//!     Calling Thread: scheduler:1\n\
+//!     =no_distribution\n\
+//!     =atoms\n\
+//!     ok\n\
+//!     =end\n";
+//! let dump = erly_crashdump::from_bytes(bytes).unwrap();
+//! let text = erly_crashdump_encode::encode(&dump);
+//! let again = erly_crashdump::from_bytes(text.as_bytes()).unwrap();
+//! assert_eq!(again.header.slogan, "test");
+//! assert_eq!(again.atoms.atoms.len(), 1);
+//! assert!(!again.is_truncated());
 //! ```
+//!
+//! ## Background
+//!
+//! When a BEAM VM terminates abnormally it writes an `erl_crash.dump`
+//! text file describing the state at crash time, so post-mortem tooling
+//! can read it back. The VM builds a snapshot of its process table,
+//! ports, ETS tables, memory counters, schedulers, distribution links,
+//! loaded modules, and atom table, then renders the OTP text format
+//! section by section.
+//!
+//! If you are coming from Rust and have not worked with Erlang crash
+//! dumps: this crate does the rendering step only. The host runtime (a
+//! real BEAM VM, or a BEAM-compatible VM such as DREAM) builds the
+//! [`CrashDump`] from its live state at crash time and passes it to
+//! [`encode`]; the returned [`String`] is what gets written to disk as
+//! `erl_crash.dump`. The output matches the section order and line
+//! shapes OTP's emulator emits, so it parses back through the reader
+//! and renders correctly in `crashdump_viewer`.
+//!
+//! ## Main entry points
+//!
+//! - [`encode`] - render a [`CrashDump`] to the OTP `erl_crash.dump`
+//!   text format. The output opens with `=erl_crash_dump:<version>` and
+//!   closes with `=end`, unless the source dump is flagged truncated.
+//! - [`encode_binary_body`] - encode raw bytes as a `=binary:<HexAddr>`
+//!   section body line, for hosts that emit refc-binary contents.
+//!
+//! ## Related crates
+//!
+//! - [`erly_crashdump`] - the reader this crate is the inverse of. Both
+//!   directions share one `CrashDump` data model.
+//! - [`erly_symbols`] - the identity types (`Pid`, `Port`,
+//!   `MonitorTarget`) carried by a dump.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. [`encode`]
+//! is a pure function over the reader's data model; the file-write edge
+//! (`std::fs::write`) is a one-line consumer concern and stays out of
+//! the core.
+//!
+//! The `serde` feature (off by default) pulls the matching feature on
+//! [`erly_crashdump`] and [`erly_symbols`] so borrowed projections
+//! round-trip; this crate adds no serde-derived types of its own.
+//!
+//! The crate emits the summary sections a crashing VM needs for a
+//! usable triage view (header, memory, processes, ports, ETS,
+//! schedulers, distribution, loaded modules, atoms). The term-decoded
+//! sections (process heaps, mailboxes, dictionaries, persistent terms,
+//! binaries) are not emitted; a host that needs them emits that text
+//! directly.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -76,21 +94,21 @@ use erly_symbols::{MonitorTarget, Pid, Port};
 
 /// Encode a [`CrashDump`] to the OTP `erl_crash.dump` text format.
 ///
-/// The output begins with the source dump's `=erl_crash_dump:<version>`
-/// header line (per `erl_crash_dump.c:566`) and ends with the `=end`
-/// marker (per `erl_crash_dump.c:693`) whenever the source dump is not
-/// flagged truncated; a [`CrashDump::is_truncated`] dump is rendered
-/// without the `=end` marker so the round-trip preserves the truncation
-/// bit.
+/// The output opens with the source dump's `=erl_crash_dump:<version>`
+/// header line and ends with the `=end` marker whenever the source dump
+/// is not flagged truncated; a truncated dump is rendered without
+/// `=end` so the round-trip preserves the truncation bit
+/// ([`CrashDump::is_truncated`]).
 ///
 /// Sections are emitted in OTP's canonical order: header, memory,
-/// per-process (`=proc:<Pid>`), per-port (`=port:<Id>`), per-ETS-table
-/// (`=ets:<Pid>`), per-scheduler (`=scheduler:<N>`), distribution
-/// (`=node` / `=visible_node` / `=hidden_node` / `=not_connected` /
-/// `=no_distribution`), loaded modules (`=loaded_modules` +
-/// `=mod:<Name>`), and atoms (`=atoms`), then `=end`.
+/// per-process (`=proc:<Pid>`), per-port (`=port:<Id>`),
+/// per-ETS-table (`=ets:<Pid>`), per-scheduler (`=scheduler:<N>`),
+/// distribution (`=node` / `=visible_node` / `=hidden_node` /
+/// `=not_connected` / `=no_distribution`), loaded modules
+/// (`=loaded_modules` + `=mod:<Name>`), and atoms (`=atoms`), then
+/// `=end`.
 ///
-/// Never panics; total over any [`CrashDump`] value.
+/// This function never panics; it renders any [`CrashDump`] value.
 pub fn encode(dump: &CrashDump<'_>) -> String {
     let mut out = String::new();
 
@@ -182,7 +200,7 @@ fn encode_memory(out: &mut String, mem: &MemoryInfo) {
 /// `OldHeap unused:` (396), `BinVHeap:` (398), `OldBinVHeap:` (399),
 /// binary-vheap-unused lines (400-407), `Memory:` (408),
 /// `Internal State:` (423). The reader keys off the exact `Key: Value`
-/// text, so the spelling here is load-bearing.
+/// text, so the spelling here must match OTP token-for-token.
 fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
     let _ = writeln!(out, "=proc:{}", fmt_pid(&proc.pid));
     let _ = writeln!(out, "State: {}", fmt_process_state(&proc.state));
@@ -589,7 +607,7 @@ fn encode_atom_table_entry(out: &mut String, name: &str) {
 /// The crashdump always prints node-id `0` for the local node; the
 /// reader's `parse_pid` discards the leading node-id field. The erly
 /// `Pid` Display prints the node *atom* (`<nonode@nohost.id.serial>`),
-/// which the reader would reject -- so we format the OTP shape directly.
+/// which the reader would reject, so we format the OTP shape directly.
 fn fmt_pid(pid: &Pid) -> String {
     format!("<0.{}.{}>", pid.id(), pid.serial())
 }
