@@ -63,8 +63,8 @@ pub struct DateTime {
 /// is the fixed 5-element positional list `[PDict, SysState, Parent, Debug, Misc]`
 /// constructed by `sys:get_status/5` (sys.erl lines 1005-1016).
 ///
-/// `pdict`, `debug`, and `misc` are returned opaque at v0.1 -- their shapes
-/// vary across OTP behaviours and `format_status/2` overrides.
+/// `pdict`, `debug`, and `misc` are returned as opaque `Term` values; their
+/// shapes vary across OTP behaviours and `format_status/2` overrides.
 #[derive(Debug, Clone)]
 pub struct SysStatus {
     /// The pid of the target process.
@@ -80,15 +80,15 @@ pub struct SysStatus {
     /// where `Module` is the second argument to
     /// `sys:handle_system_msg/6` -- the behaviour name).
     pub module: Atom,
-    /// The process dictionary as a `[{Key, Value}]` list; opaque at v0.1.
+    /// The process dictionary as a `[{Key, Value}]` list; opaque `Term`.
     pub pdict: Term,
     /// Whether the process is running or suspended.
     pub sys_state: SysState,
     /// The parent pid.
     pub parent: Pid,
-    /// The debug options list `[dbg_opt()]`; opaque at v0.1.
+    /// The debug options list `[dbg_opt()]`; opaque `Term`.
     pub debug: Term,
-    /// Callback-module-specific miscellaneous info; opaque at v0.1.
+    /// Callback-module-specific miscellaneous info; opaque `Term`.
     pub misc: Term,
 }
 
@@ -124,7 +124,7 @@ pub enum LogReply {
     Ok,
     /// `{ok, [system_event()]}` 2-tuple -- returned for the `get` flag.
     ///
-    /// Events are returned as opaque `Term` values at v0.1. OTP defines a
+    /// Events are returned as opaque `Term` values. OTP defines a
     /// 12-variant `system_event()` union plus a `term()` escape hatch
     /// (sys.erl lines 163-176); consumers pattern-match on the shapes they
     /// care about.

@@ -14,7 +14,7 @@
 //! - [`name_local`] -- encode a locally-registered process name.
 //! - [`name_pid`] -- encode a process by pid.
 //!
-//! All four BIFs take `Name :: name()` as their first argument.
+//! All entry points take `Name :: name()` as their first argument.
 //! `name()` is an open type per `sys.erl` lines 102-104
 //! (`pid() | atom() | {global, term()} | {via, module(), term()}`).
 //! Encoders accept `Term` directly so all four wire forms compose

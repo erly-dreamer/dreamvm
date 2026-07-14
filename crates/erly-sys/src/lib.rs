@@ -1,33 +1,92 @@
-//! Sans-io codec for the OTP `sys` query surface.
+//! Typed request and reply shapes for the OTP `sys` module.
 //!
-//! Covers the query-only BIFs:
-//! - `sys:get_status/1` -- the status tuple for an OTP-behaviour process:
-//!   pid, callback module, process dictionary, sys-state, parent, debug
-//!   options, and the module-specific `Misc` payload.
-//! - `sys:get_state/1` -- the state of the callback module, opaque `term()`.
-//! - `sys:log/2` -- enable / disable / fetch the bounded log of system events
-//!   the target process has recorded via `handle_debug/4`.
-//! - `sys:statistics/2` -- enable / disable / fetch the per-process message
+//! Encodes `sys` BIF calls as Erlang terms and decodes the typed
+//! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
+//! connection management. If you want to call a live OTP process
+//! from Rust, use `erly-sys-blocking` instead, which drives this
+//! codec over a dist connection.
+//!
+//! ## Quick start
+//!
+//! ```
+//! use erly_sys::{encode_get_status_call, name_local};
+//! use erly_symbols::Atom;
+//!
+//! let name = name_local(Atom::known("my_server"));
+//! let call = encode_get_status_call(name);
+//!
+//! // `call` is an `RpcEnvelope` with module=sys, function=get_status.
+//! // Hand it to your RPC driver; feed the reply back through
+//! // `parse_get_status_reply`.
+//! assert_eq!(call.module, Atom::known("sys"));
+//! assert_eq!(call.function, Atom::known("get_status"));
+//! ```
+//!
+//! ## Background
+//!
+//! OTP's `sys` module is the standard introspection surface for any
+//! process started under a `gen_*` behaviour (`gen_server`,
+//! `gen_statem`, `gen_event`, `supervisor`). Such processes honour a
+//! system-message protocol: they can be suspended, resumed, queried
+//! for state, and asked to log debug events. The `sys` module is the
+//! user-facing entry point for those operations.
+//!
+//! If you are coming from Rust and have not worked with OTP: think of
+//! `sys` as a remote-control surface for behaviour processes. The
+//! operations this codec covers:
+//!
+//! - `get_status/1` returns the public status tuple (pid, module,
+//!   process dictionary, sys-state, parent, debug options, and a
+//!   module-specific `Misc` payload).
+//! - `get_state/1` returns the callback module's state as an opaque
+//!   term.
+//! - `log/2` enables, disables, prints, or fetches the bounded log
+//!   of debug events the process has recorded.
+//! - `statistics/2` enables, disables, or fetches per-process message
 //!   and reduction counters.
+//! - `suspend/1` and `resume/1` pause and resume processing of
+//!   non-system messages.
 //!
-//! This crate owns the wire encoders, reply decoders, typed reply shapes,
-//! and the codec error type. Pure functions over `erly_etf::Term`; no I/O,
-//! no connection management, no `Adapter`.
+//! **Sans-io** means these are pure encode/decode functions. You call
+//! `encode_*` to build the wire term, send it through whatever
+//! transport you use, and pass the reply term to `parse_*` for a typed
+//! result. The codec does not own a socket or a runtime.
 //!
-//! Consumers compose the codec with their own I/O strategy:
+//! ## Main entry points
 //!
-//! - The blocking consumer: `erly-sys-blocking` calls the encoder, drives the round
-//!   trip through a `erly-erldist-blocking` adapter, and feeds the reply back
-//!   through the decoder.
-//! - The sans-io consumer: `erly-cluster` may delegate to these encoders when
-//!   the cluster session earns sys verbs.
+//! **Encoding** (build call terms):
+//! - [`encode_get_status_call`], [`encode_get_state_call`],
+//!   [`encode_log_call`], [`encode_statistics_call`].
+//! - Mutating: [`encode_suspend_call`], [`encode_resume_call`].
+//! - [`name_local`] / [`name_pid`] build the process reference (a
+//!   registered name or a pid) that the BIFs operate on.
 //!
-//! See `docs/crates/erly-sys.md` for full scope, behavioural guarantees,
-//! performance budget, and test strategy.
+//! **Decoding** (parse reply terms):
+//! - [`parse_get_status_reply`], [`parse_get_state_reply`],
+//!   [`parse_log_reply`], [`parse_statistics_reply`].
+//! - Mutating: [`parse_suspend_reply`], [`parse_resume_reply`].
+//! - [`decode_datetime`] decodes an OTP `calendar:datetime()` term
+//!   returned inside the statistics reply.
 //!
-//! Layer 4 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-rpc` per ADR 0009. Sans-io per ADR 0002 (this crate is
-//! foundation-tier for the sys codec).
+//! **Types**: [`SysStatus`] (the decoded `get_status` reply),
+//! [`SysState`], [`LogFlag`] / [`LogReply`], [`StatisticsFlag`] /
+//! [`StatisticsReply`] / [`Statistics`], [`DateTime`].
+//!
+//! **Errors**: [`SysError`] carries typed failures including
+//! `BadRpc` (the peer's RPC layer returned an error),
+//! `UnexpectedReply` (the reply did not match the expected shape),
+//! and `Decode*` variants for specific field mismatches.
+//!
+//! ## Related crates
+//!
+//! - `erly-sys-blocking` - blocking client that owns the dist
+//!   connection and drives this codec. Start here if you want to
+//!   introspect a live OTP process from Rust.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
+//! connection management, no threads, no logging.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

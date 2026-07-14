@@ -1,6 +1,6 @@
 //! Error type for the sans-io `sys` codec.
 //!
-//! Per ADR 0017, the sans-io error captures the codec-side failure modes
+//! The sans-io error captures the codec-side failure modes
 //! (decoder shape mismatches, missing required stats keys, encode-side RPC
 //! failures). The blocking drive loop's failure modes (Connect, Adapter,
 //! RpcTimeout, NodeDown) live in `erly_sys_blocking::SysClientError`,

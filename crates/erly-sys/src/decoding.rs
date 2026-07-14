@@ -257,8 +257,8 @@ pub fn parse_log_reply(term: Term, call: &'static str) -> Result<LogReply, SysEr
 ///
 /// Rejects improper lists (non-Nil tail) rather than silently truncating
 /// the tail: OTP returns the event log as a proper list of `system_event()`
-/// terms, and an improper tail signals corruption / a peer that is not
-/// OTP-faithful.
+/// terms, so an improper tail signals corruption or a peer whose reply
+/// does not match the OTP wire shape.
 fn decode_event_list(term: &Term, call: &'static str) -> Result<Vec<Term>, SysError> {
     match term {
         Term::Nil => Ok(vec![]),
@@ -392,8 +392,8 @@ pub fn parse_statistics_reply(term: Term, call: &'static str) -> Result<Statisti
 /// Rejects improper lists (non-Nil tail) rather than silently truncating
 /// the tail: OTP's `sys:statistics/2 get` returns the typed
 /// `[StatisticsTuple]` proplist (sys.erl `StatisticsTuple` type, lines
-/// 639-650), and an improper tail signals corruption / a peer that is not
-/// OTP-faithful.
+/// 639-650), so an improper tail signals corruption or a peer whose reply
+/// does not match the OTP wire shape.
 fn decode_statistics_payload(
     payload: &Term,
     call: &'static str,
