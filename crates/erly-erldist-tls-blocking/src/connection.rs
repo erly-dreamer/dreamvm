@@ -1,4 +1,4 @@
-//! `TlsDistConnection` -- post-handshake distribution connection over TLS.
+//! `TlsDistConnection`: post-handshake distribution connection over TLS.
 //!
 //! Thin wrapper around `erly_erldist_blocking::BlockingDistState` and the
 //! shared driver functions. The transport-specific type `TlsStream` lives here
@@ -157,21 +157,18 @@ impl BlockingTransport for TlsStream {
     /// Half-close the write side of the connection.
     ///
     /// rustls's `StreamOwned` does not expose a direct half-close. The
-    /// canonical graceful shutdown for TLS is: send a `close_notify` alert,
-    /// flush it to the peer, then half-close the underlying TCP write side.
+    /// graceful shutdown for TLS is: send a `close_notify` alert, flush it to
+    /// the peer, then half-close the underlying TCP write side.
     /// `conn.send_close_notify()` queues the alert;
-    /// `conn.complete_io(&mut sock)` drives it onto the wire.
-    /// The TCP `shutdown(Write)` signals EOF on the plaintext side after the
-    /// TLS record is flushed.
+    /// `conn.complete_io(&mut sock)` drives it onto the wire. The TCP
+    /// `shutdown(Write)` signals EOF on the plaintext side after the TLS
+    /// record is flushed.
     ///
     /// After the write half-close, the peer's `close_notify` is drained from
-    /// the read side with a bounded 500 ms timeout. This is erly's own bounded
-    /// drain: close should not block, and a live peer sends `close_notify`
-    /// within microseconds. OTP's own drain timeout is the longer 5000 ms
-    /// `DEFAULT_TIMEOUT` (`ssl_internal.hrl:58`, used by
-    /// `ssl_gen_statem.erl:1228` via `tls_gen_connection.erl:562-574`).
-    /// Drain errors are not fatal -- the close is already in progress; they
-    /// are discarded silently.
+    /// the read side with a bounded 500 ms timeout. Close should not block,
+    /// and a live peer sends `close_notify` within microseconds; OTP's own
+    /// drain uses the longer 5000 ms `DEFAULT_TIMEOUT`. Drain errors are not
+    /// fatal (the close is already in progress), so they are discarded.
     fn shutdown_write(&mut self) -> io::Result<()> {
         // Macro-like helper to avoid repeating the drain logic for each arm.
         macro_rules! do_shutdown {
@@ -500,7 +497,7 @@ impl Adapter for TlsDistConnection {
     /// Uses `select(2)` over the underlying TCP socket fd and the wakeup pipe.
     /// A `wake()` call interrupts the blocked select promptly, allowing the
     /// dist pool worker to drain its command queue without waiting the full
-    /// timeout. Mirrors the same ADR 0030 contract as `DistConnection::poll`.
+    /// timeout. Mirrors the same wake-up contract as `DistConnection::poll`.
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
         let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
         erly_erldist_blocking::driver::poll(

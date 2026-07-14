@@ -582,7 +582,7 @@ impl TlsListener {
 /// Run the dist acceptor handshake over an already-established TLS stream.
 ///
 /// Mirrors `run_acceptor_handshake_inner` in `erly-erldist-blocking`.
-/// Always uses `AcceptDecision::Accept` (no predicate in the TLS path v0.1).
+/// Always uses `AcceptDecision::Accept` (no accept predicate in the TLS path).
 fn run_acceptor_dist_handshake(
     mut stream: TlsStream,
     local: &erly_erldist::HandshakeIdentity,
@@ -813,8 +813,8 @@ fn run_acceptor_dist_handshake(
 /// (plaintext adapter). Key differences: uses TLS framing (Packet4 4-byte
 /// length prefix) and `TlsStream` instead of `TcpStream`.
 ///
-/// Reference: `dist_util.erl` `recv_name/1` DFLAG_NAME_ME handling;
-/// OTP dist_util.erl:1246-1270.
+/// Reference: OTP's `dist_util.erl` `recv_name/1` handling of
+/// `DFLAG_NAME_ME`.
 fn handle_dynamic_peer_name_tls(
     stream: &mut TlsStream,
     handshake: &mut Handshake,
@@ -871,7 +871,7 @@ fn handle_dynamic_peer_name_tls(
 /// length prefix): `[len:4][b's'][status_bytes]`.
 ///
 /// TLS dist uses `{packet, 4}` throughout
-/// (`inet_tls_dist.erl:367` acceptor, `:657` initiator), so the status
+/// (`inet_tls_dist`, both initiator and acceptor), so the status
 /// frame prefix must be 4 bytes, not the 2-byte prefix used by the
 /// plaintext dist adapter.
 fn encode_status_frame_packet4(status: &[u8]) -> Vec<u8> {

@@ -56,14 +56,14 @@ pub trait ServerCertVerifier: Send + Sync {
 /// [`TlsDistBlockingError::TlsCertVerification`]; the accept attempt fails
 /// cleanly and the listener continues serving subsequent connections.
 ///
-/// Mirrors OTP's `verify_client/3` in `inet_tls_dist.erl:482-499`, which
+/// Mirrors OTP's `verify_client/3` in `inet_tls_dist`, which
 /// performs `public_key:pkix_verify_hostname/2` against allowed host names.
 /// The adapter ships the hook without a built-in policy; operators replicate
 /// OTP's inbound posture (or their own) in their `ClientCertVerifier` impl.
 pub trait ClientCertVerifier: Send + Sync {
     /// Verify the client's leaf certificate and intermediate chain.
     ///
-    /// `peer_node` is always `None` in v0.1: the node name lives in the
+    /// `peer_node` is always `None`: the node name lives in the
     /// dist-handshake `send_name` frame, which arrives only after TLS
     /// completes. The hook fires inside the TLS handshake, so no node name
     /// is available yet. Operators needing node-name-vs-cert checks can
@@ -113,7 +113,7 @@ pub enum TlsClientMode {
     },
     /// No certificate verification.
     ///
-    /// **Test fixtures only -- never use in production.** Both the client
+    /// **Test fixtures only; never use in production.** Both the client
     /// and the server skip all X.509 chain validation. Useful for in-process
     /// harness tests where generating a valid CA-signed chain is inconvenient.
     Insecure,
@@ -142,13 +142,13 @@ pub enum TlsServerMode {
     ServerAuth,
     /// Server presents its cert AND verifies the client's cert.
     ///
-    /// Both fields are required -- MutualAuth's contract requires explicit
+    /// Both fields are required: MutualAuth's contract requires explicit
     /// policy. `client_cert_store` drives X.509 chain validation against
     /// known trust anchors; `client_cert_verifier` is the operator hook that
     /// runs after chain validation passes (hostname / SAN match, fingerprint
     /// pin, etc.). rustls has no implicit anchor for client certs, and
-    /// silently installing accept-anything would defeat the mode. See
-    /// `docs/by-design.md` for the full asymmetry rationale.
+    /// silently installing an accept-anything verifier would defeat the mode,
+    /// so the store and hook are both mandatory.
     MutualAuth {
         /// Trust anchor store used to validate the client cert chain.
         client_cert_store: Arc<rustls::RootCertStore>,
@@ -158,7 +158,7 @@ pub enum TlsServerMode {
     },
     /// No client-cert verification.
     ///
-    /// **Test fixtures only -- never use in production.**
+    /// **Test fixtures only; never use in production.**
     Insecure,
 }
 
@@ -309,7 +309,7 @@ pub struct TlsAcceptOptions {
     /// Reject inbound connections whose peer IP is outside the listener's
     /// local subnet.
     ///
-    /// Mirrors OTP's `check_ip/2` in `inet_tcp_dist.erl:559-589` (shared
+    /// Mirrors OTP's `check_ip/2` in `inet_tcp_dist` (shared
     /// between plaintext and TLS dist adapters in OTP). When `true`, the
     /// listener compares the peer's IP against the local interface's exact
     /// netmask using `if_addrs::get_if_addrs()`, mirroring OTP's bitwise
@@ -329,17 +329,18 @@ pub struct TlsAcceptOptions {
     /// Assign a concrete node identity to an inbound dynamic-name peer.
     ///
     /// Called when the connecting initiator sends `DFLAG_NAME_ME` (its local
-    /// node name is `nonode@nohost` -- anonymous / test nodes). The closure
-    /// receives the `host` string extracted from the initiator's `send_name`
-    /// frame and returns `Some((name, creation))` to accept the connection
-    /// with that identity, or `None` to reject it with `not_allowed`.
+    /// node name is `nonode@nohost`, the anonymous / test-node placeholder).
+    /// The closure receives the `host` string extracted from the initiator's
+    /// `send_name` frame and returns `Some((name, creation))` to accept the
+    /// connection with that identity, or `None` to reject it with
+    /// `not_allowed`.
     ///
     /// Mirrors `AcceptOptions::dynamic_name_assigner` in
     /// `erly-erldist-blocking`. Default: `None`, which rejects all
     /// dynamic-name inbound peers.
     ///
-    /// Reference: `dist_util.erl` `recv_name/1`, OTP's handling of
-    /// `DFLAG_NAME_ME` at `dist_util.erl:1246-1270`.
+    /// Reference: OTP's `dist_util.erl` `recv_name/1` handling of
+    /// `DFLAG_NAME_ME`.
     pub dynamic_name_assigner: Option<erly_erldist_blocking::DynamicNameAssigner>,
 }
 
@@ -415,8 +416,8 @@ pub fn tls_server_config_server_auth_from_pem_files(
 ///
 /// Loads the CA bundle for client cert chain validation from `ca_pem`, the
 /// server cert chain from `cert_pem`, and the private key from `key_pem`.
-/// `client_cert_verifier` is required; see the `TlsServerMode` docs and
-/// `docs/by-design.md` for why it is not optional.
+/// `client_cert_verifier` is required; see the [`TlsServerMode`] docs for
+/// why it is not optional.
 pub fn tls_server_config_mutual_auth_from_pem_files(
     ca_pem: &Path,
     cert_pem: &Path,

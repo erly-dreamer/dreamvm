@@ -17,7 +17,7 @@ pub use erly_erldist_blocking::{AuthStage, CloseReason, TimeoutStage};
 ///
 /// Carries a human-readable `reason` and an optional typed `source`. OTP's
 /// `verify_fun` returns `{fail, Reason}` with an arbitrary term
-/// (`inet_tls_dist.erl:482-499`), preserving structure; the `source` field is
+/// (`inet_tls_dist`), preserving structure; the `source` field is
 /// the Rust analogue so a consumer's typed verification cause survives the
 /// error chain instead of being flattened to a string. Construct via
 /// [`VerifyError::new`] (no cause) or [`VerifyError::with_source`] (typed
@@ -296,7 +296,7 @@ pub enum TlsDistBlockingError {
     ///
     /// Surface of `DistError::PeerStatusNotAllowed` at the TLS blocking adapter
     /// boundary. Mirrors `DistBlockingError::PeerStatusNotAllowed` in the
-    /// plaintext sibling. OTP `dist_util.erl:1055-1057` raises
+    /// plaintext sibling. OTP's `dist_util` raises
     /// `{recv_status_failed, not_allowed}` on the initiator.
     PeerStatusNotAllowed,
     /// Cookie digest mismatch; the peer used a different cookie.
@@ -304,15 +304,15 @@ pub enum TlsDistBlockingError {
         /// Which handshake stage produced the failure.
         stage: AuthStage,
     },
-    /// The peer uses an older dist protocol version than v0.1 supports.
+    /// The peer uses an older dist protocol version than is supported.
     PeerVersionTooOld {
         /// The version the peer reported, if it could be parsed.
         peer_supports: Option<u16>,
     },
-    /// The peer did not set one or more flags that v0.1 requires.
+    /// The peer did not set one or more required capability flags.
     ///
     /// `missing` is the bitwise AND of `DFLAG_DIST_MANDATORY` with the
-    /// complement of the peer's expanded flag set -- i.e. every mandatory bit
+    /// complement of the peer's expanded flag set, i.e. every mandatory bit
     /// the peer failed to set after `expand_mandatory_25_flag` normalisation.
     /// Check individual bits against [`erly_erldist::DFlag`] variants or inspect
     /// the raw bitmask for unnamed legacy bits.
@@ -350,14 +350,14 @@ pub enum TlsDistBlockingError {
     /// The peer's IP address is outside the listener's local subnet.
     ///
     /// Only produced when [`crate::TlsAcceptOptions::check_ip`] is `true`.
-    /// Mirrors OTP's `check_ip/1` in `inet_tls_dist.erl:713-735`.
+    /// Mirrors OTP's `check_ip/1` in `inet_tls_dist`.
     PeerOutsideLocalSubnet {
         /// The peer IP that was rejected.
         peer: IpAddr,
     },
     /// An internal state machine invariant was violated.
     ///
-    /// This variant signals a bug in the adapter's handshake wiring -- a
+    /// This variant signals a bug in the adapter's handshake wiring: a
     /// `HandshakeEvent` variant that the current code path cannot produce
     /// reached an arm that should never fire. If this surfaces in production,
     /// file a bug with the `detail` string included.
