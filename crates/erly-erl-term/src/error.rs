@@ -93,7 +93,7 @@ pub enum ParseErrorKind {
     #[error("bad binary segment: {detail}")]
     BadBinarySegment { detail: String },
 
-    /// A map literal with duplicate keys (strict mode for v0.1).
+    /// A map literal with duplicate keys.
     #[error("duplicate map key: {detail}")]
     BadMapKeyDuplicate { detail: String },
 

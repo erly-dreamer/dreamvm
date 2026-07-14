@@ -1,11 +1,19 @@
 //! Pretty-printer: `Term` -> Erlang source text.
 //!
-//! Contract: `parse_term(print_term(t).as_bytes()) == Ok(t)` for any
-//! parser-producible `t` (excluding `Term::Map` -- see scope doc Open Q).
+//! [`print_term`] emits a single term without a trailing period;
+//! [`print_terms`] emits each term in a slice followed by `.\n`. The
+//! round-trip contract is `parse_terms(print_terms(&[t]).as_bytes())
+//! == Ok(vec![t])` for any parser-producible `t`. The round-trip
+//! property test excludes `Term::Map`; per-shape unit tests cover
+//! maps separately, because map-key iteration order through the
+//! print -> parse cycle is deterministic but the workspace has no
+//! canonical map-equality semantics for cross-representation
+//! comparison.
 //!
-//! Output is ASCII; atoms are quoted per `erl_scan` rules when necessary.
-//! The printer is not the canonical OTP form; byte-for-byte match with
-//! `io:format("~p", [T])` is not the bar.
+//! Output is ASCII; atoms are quoted per `erl_scan` rules when
+//! necessary. The printer does not aim for byte-for-byte equality
+//! with `io:format("~p", [T])` or `erl_pp`; it aims for round-trip
+//! correctness through this crate's parser.
 
 use erly_etf::Term;
 use erly_etf::{BigInt, Sign};
@@ -92,9 +100,9 @@ fn write_native_record(record: &erly_etf::NativeRecord, out: &mut String) {
 
 /// Append an atom name to `out` in source-level Erlang form.
 ///
-/// Delegates to the canonical `erly_symbols::push_atom_name` helper
-/// (ADR 0004). Handles bare-atom predicate, reserved-keyword check, and
-/// the standard escape sequences.
+/// Delegates to the canonical `erly_symbols::push_atom_name` helper,
+/// which handles the bare-atom predicate, the reserved-keyword check,
+/// and the standard escape sequences.
 fn write_atom(name: &str, out: &mut String) {
     erly_symbols::push_atom_name(out, name);
 }

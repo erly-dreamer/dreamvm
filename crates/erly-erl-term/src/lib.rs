@@ -1,45 +1,95 @@
-//! Parser for the `file:consult/1`-acceptable subset of Erlang source text.
+//! Parse the `file:consult/1`-acceptable subset of Erlang source text
+//! into [`erly_etf::Term`] values.
 //!
-//! Converts Erlang source bytes into [`erly_etf::Term`] values -- the same
-//! value type the rest of the erly ecosystem already speaks. Consumers
-//! (`erly-appup`, `erly-relup`, `erly-release`, the anticipated
-//! `erly-app-resource`) hand the result directly to their existing
-//! `from_term` entry points without conversion.
+//! Hand the parser bytes from a `.appup`, `.rel`, `.app`, or any other
+//! file that Erlang's `file:consult/1` accepts, and get back typed
+//! [`Term`] values in the same shape the rest of the erly ecosystem
+//! uses. No conversion is needed before passing the result to a
+//! consumer's `from_term` entry point.
 //!
-//! ## Primary entry points
+//! ## Quick start
 //!
-//! ```text
-//! pub fn parse_terms(bytes: &[u8]) -> Result<Vec<Term>, ParseError>;
-//! pub fn parse_term(bytes: &[u8])  -> Result<Term, ParseError>;
-//! pub fn print_term(term: &Term)   -> String;
-//! pub fn print_terms(terms: &[Term]) -> String;
+//! ```
+//! use erly_erl_term::{parse_terms, print_terms};
+//! use erly_etf::Term;
+//! use erly_symbols::Atom;
+//!
+//! let src = b"{ok, \"hello\"}.\n";
+//! let terms = parse_terms(src).unwrap();
+//!
+//! let expected = Term::Tuple(vec![
+//!     Term::Atom(Atom::known("ok")),
+//!     Term::List {
+//!         elements: vec![
+//!             Term::SmallInteger(b'h'),
+//!             Term::SmallInteger(b'e'),
+//!             Term::SmallInteger(b'l'),
+//!             Term::SmallInteger(b'l'),
+//!             Term::SmallInteger(b'o'),
+//!         ],
+//!         tail: Box::new(Term::Nil),
+//!     },
+//! ]);
+//! assert_eq!(terms, vec![expected]);
+//!
+//! // `print_terms` round-trips any parser-producible list of terms.
+//! let reprinted = print_terms(&terms);
+//! assert_eq!(parse_terms(reprinted.as_bytes()).unwrap(), terms);
 //! ```
 //!
-//! `parse_terms` matches the shape `file:consult/1` produces: zero or more
-//! period-terminated terms in source order. `parse_term` is the convenience
-//! for files containing exactly one term.
+//! ## Background
 //!
-//! ## Scope
+//! Erlang's `file:consult/1` reads a file as a sequence of Erlang
+//! terms, each terminated by a period. The accepted surface is a
+//! subset of full Erlang source: atoms, integers, floats, strings,
+//! char literals, tuples, lists, maps, and binaries. Variables,
+//! records, macros, and expression-level syntax are rejected because
+//! term files do not use them.
 //!
-//! Covers the `file:consult/1` surface: atoms, integers (decimal and
-//! base-prefixed), floats, strings, char literals, tuples, proper and improper
-//! lists, maps, and `<<...>>` binaries. Comments are stripped. Records,
-//! variables, and Erlang expressions are explicitly rejected with typed errors.
+//! If you are coming from Rust and have not worked with Erlang before:
+//! a `.appup` or `.rel` file is text in this format, similar in role
+//! to a Cargo manifest but expressed as Erlang data. Double-quoted
+//! strings in Erlang are *charlists* (proper lists of integer
+//! codepoints), not UTF-8 byte strings, which is why `"hello"` parses
+//! to a list of `SmallInteger` values rather than a `Binary`.
 //!
-//! See `docs/crates/erly-erl-term.md` for the full scope doc, trust model,
-//! deferred items, and open questions.
+//! ## Main entry points
 //!
-//! ## Layer
+//! - [`parse_terms`] - parse zero or more period-terminated terms in
+//!   source order. Matches the shape `file:consult/1` produces.
+//! - [`parse_term`] - parse exactly one period-terminated term;
+//!   rejects empty input and trailing content with a typed error.
+//! - [`print_term`] / [`print_terms`] - pretty-print a [`Term`] back to
+//!   Erlang source text. Round-trips any parser-producible value.
+//! - [`probe`] - cheap byte-level check for whether the input looks
+//!   like Erlang term source. Use it to route bytes when a tool reads
+//!   several BEAM-adjacent text formats; run it last, after all
+//!   binary-format probes, because it is deliberately permissive.
+//! - [`ParseError`] - typed parse error carrying 1-indexed source line
+//!   and column, plus a [`ParseErrorKind`] that distinguishes empty
+//!   input, unexpected token, unterminated literal, unsupported
+//!   syntax, and other failure modes.
 //!
-//! Layer 2 (same layer as `erly-etf`, `erly-beam-format`). Depends on
-//! `erly-symbols` (layer 1) and `erly-etf` (layer 2). Per ADR 0009
-//! same-layer DAGs are allowed.
+//! ## Related crates
 //!
-//! ## Oracle discipline
+//! - [`erly_etf`] - provides the [`Term`] value type this crate
+//!   returns. The same type the ETF decoder produces.
+//! - [`erly_symbols`] - provides the [`Atom`](erly_symbols::Atom)
+//!   carried by `Term::Atom`.
 //!
-//! This is a format crate in the ADR 0008 sense. The differential oracle
-//! lives in `crates/erly-erl-term/tests/fixtures/erl_term_oracle.toml`,
-//! regenerated by `cargo xtask gen-erl-term-oracle`. See ADR 0008.
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. The parser
+//! is a single linear pass over the input bytes; consumers typically
+//! parse one source file per artefact per analysis pass.
+//!
+//! Input must be valid UTF-8; latin-1 source bytes are rejected. The
+//! accepted surface is exactly what `file:consult/1` accepts: records
+//! (`#name{...}`), variables, and expression-level syntax (`1 + 2`,
+//! function calls) are rejected with
+//! [`ParseErrorKind::UnsupportedSyntax`]. The `utf16`, `utf32`,
+//! `signed`, `little`, and `native` binary segment specifiers, and
+//! non-byte-aligned segment sizes, are not accepted.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

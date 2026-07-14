@@ -1,39 +1,46 @@
-/// Returns `true` if `bytes` look like an Erlang term source file parseable
-/// by `file:consult/1`.
+/// Returns `true` if `bytes` look like an Erlang term source file
+/// parseable by `file:consult/1`.
 ///
-/// # Structural check (per ADR 0018)
+/// A cheap structural check, not a full parse:
 ///
 /// 1. The bytes must be valid UTF-8. Erlang term files are text.
-/// 2. The first non-whitespace byte must be a legal Erlang term-starter:
-///    `{` (tuple), `[` (list), `"` (string literal), `'` (quoted atom),
-///    a decimal digit (`0`-`9`), `$` (char literal), `-` (negative number),
-///    `#` (map literal `#{...}`), or an ASCII lowercase letter (`a`-`z`)
-///    (unquoted atom or `true`/`false`/`undefined`/...).
-///    A `<<` binary shape uses `<` as the start byte -- included.
+/// 2. The first non-whitespace byte (skipping `%` comment lines) must
+///    be a legal Erlang term-starter: `{` (tuple), `[` (list), `"`
+///    (string literal), `'` (quoted atom), a decimal digit (`0`-`9`),
+///    `$` (char literal), `-` (negative number), `#` (map literal
+///    `#{...}`), `<` (binary literal `<<...>>`), or an ASCII lowercase
+///    letter (`a`-`z`) (unquoted atom such as `true`, `false`,
+///    `undefined`, ...).
 ///
-/// # Weakness caveat (from ADR 0018)
+/// # When to run this probe
 ///
-/// This probe is deliberately permissive: many text files that would fail
-/// full parse will probe `true`. Per ADR 0018, consumers must run this
-/// probe **after** all binary-format probes. It is never a false positive
-/// for binary formats (ETF, BEAM IFF, disk_log, DETS, Cap'n Proto packed)
-/// because all of those have initial bytes outside the ASCII text range or
-/// use byte patterns that do not match Erlang term-source text.
+/// Run this probe **after** all binary-format probes (ETF, BEAM IFF,
+/// disk_log, DETS, ...). It is deliberately permissive: many text
+/// files that would fail a full parse will probe `true`. The
+/// ordering matters because every binary format in the erly toolbox
+/// has initial bytes outside the ASCII text range or uses byte
+/// patterns that do not match Erlang term-source text, so this probe
+/// is never a false positive for them. Run last and the routing is
+/// unambiguous.
 ///
 /// # False positives and negatives
 ///
-/// False positives: any UTF-8 text whose first non-blank line starts with a
-/// `{`, `[`, `"`, `'`, digit, `$`, `<`, or lowercase letter will probe
-/// `true`, even if it is not valid Erlang. Tools like TOML, JSON, Markdown,
-/// Elixir source, or `.erl` source files may probe `true` if they happen to
-/// start with one of these characters. This is an in-domain limitation of
-/// cheap text probes; consumers are expected to run it last.
+/// False positives: any UTF-8 text whose first non-blank line starts
+/// with a `{`, `[`, `"`, `'`, digit, `$`, `<`, or lowercase letter
+/// will probe `true`, even if it is not valid Erlang. TOML, JSON,
+/// Markdown, Elixir source, or `.erl` source files may all probe
+/// `true` if they happen to start with one of these characters. This
+/// is an in-domain limitation of cheap text probes; consumers are
+/// expected to run the probe last.
 ///
-/// False negatives: none for files that `file:consult/1` would accept --
-/// every valid term file starts with a term-starter character after
-/// whitespace, and all starters are included in the set above.
+/// False negatives: none for files that `file:consult/1` would
+/// accept. Every valid term file starts with a term-starter
+/// character after whitespace, and all starters are included in the
+/// set above.
 ///
-/// # Never panics
+/// # Panics
+///
+/// Never panics, including on empty input.
 pub fn probe(bytes: &[u8]) -> bool {
     // Reject non-UTF-8 immediately: Erlang term files are always text.
     let Ok(text) = std::str::from_utf8(bytes) else {
