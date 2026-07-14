@@ -101,7 +101,10 @@ fn otp_oracle(otp_root: &Path, fixtures_dir: &Path) -> String {
 
     let status = Command::new(otp_root.join("bin/erl"))
         .arg("-noshell")
-        .arg("-pa")
+        // The shared fixture directory also contains reduced OTP-module
+        // fixtures. Keep it behind the reference VM's own code path so those
+        // fixtures cannot shadow modules such as `global` during kernel boot.
+        .arg("-pz")
         .arg(fixtures_dir)
         .arg("-eval")
         .arg(format!(
