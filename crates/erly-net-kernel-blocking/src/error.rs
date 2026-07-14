@@ -2,11 +2,9 @@
 //!
 //! Wraps `erly_net_kernel::NetKernelError` (the sans-io codec error)
 //! and adds the five blocking-drive-loop failure modes: `Connect`,
-//! `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`. Per ADR 0017's
-//! API-stability commitment, the
-//! variant set mirrors the pre-split shape; `From<NetKernelError>` flattens
-//! decoder errors into the matching variants so call sites can
-//! `?`-propagate naturally.
+//! `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`.
+//! `From<NetKernelError>` flattens decoder errors into the matching
+//! variants so call sites can `?`-propagate naturally.
 
 use std::error::Error as StdError;
 
@@ -90,7 +88,7 @@ pub enum NetKernelClientError {
         call: &'static str,
     },
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
