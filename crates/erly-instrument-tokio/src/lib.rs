@@ -1,27 +1,21 @@
-//! Async tokio client for `instrument:allocations/1` and
-//! `instrument:carriers/1`.
+//! Async tokio client for OTP allocator instrumentation snapshots.
 //!
-//! The async counterpart of `erly-instrument-blocking`. Wire encoding is
-//! shared via `erly-instrument-blocking::_internals`; only the drive loop
-//! differs (`AsyncClient` from `erly-rpc-tokio` instead of `BlockingClient`).
-//!
-//! See `docs/crates/erly-instrument-tokio.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! Connect to a BEAM node over the Erlang distribution protocol and call
+//! `instrument:allocations/1` and `instrument:carriers/1` with typed
+//! results. Each method is an `async fn` driven over a tokio dist adapter.
+//! Wire encoding and reply parsers are shared with the blocking sibling
+//! ([`erly_instrument_blocking`]); only the drive loop differs.
 //!
 //! ## Quick start
 //!
 //! ```no_run
 //! use erly_instrument_tokio::{
-//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
-//!     InstrumentTokioClient, AllocationsOptions,
+//!     AllocationsOptions, ConnectOptions, DFlags, HandshakeIdentity,
+//!     HandshakeRole, InstrumentTokioClient,
 //! };
 //! use erly_symbols::NodeName;
 //!
-//! # #[tokio::main]
-//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
 //!     1,
@@ -30,16 +24,71 @@
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
 //! let client = InstrumentTokioClient::connect(
-//!     &local, &peer, "cookie", &ConnectOptions::default()
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).await?;
 //!
 //! let data = client.allocations(&AllocationsOptions::default()).await?;
-//! println!("origins: {}", data.origins().len());
+//! eprintln!("origins: {}", data.origins().len());
 //!
 //! client.close().await;
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Background
+//!
+//! OTP's `instrument` module (in the `runtime_tools` application) snapshots
+//! what each allocator is doing: per-origin allocation histograms from
+//! `instrument:allocations/1`, and per-carrier memory layout from
+//! `instrument:carriers/1`. Both BIFs require the VM to be started with
+//! `+M<S>atags true` (or equivalent); if instrumentation is not enabled,
+//! every call returns `{error, not_enabled}`, which this crate surfaces as
+//! [`InstrumentTokioClientError::NotEnabled`].
+//!
+//! This crate is the async tokio sibling in the instrument family. The
+//! sans-io codec ([`erly_instrument`]) owns the wire shapes and reply
+//! parsers; this crate owns the async connection lifecycle and the
+//! request/reply round-trip. The typed output ([`Allocations`],
+//! [`Carriers`]) is the same shape `erly-instrument` produces from a saved
+//! ETF blob, so the same consumer code handles a live snapshot and an
+//! offline capture.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call(Node, instrument, allocations, [Opts])` from inside a
+//! GenServer, where the caller's process is free to handle other messages
+//! while the RPC is in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`InstrumentTokioClient`] - the async client handle. Construct via
+//!   [`InstrumentTokioClient::connect`] (standalone TCP) or
+//!   [`InstrumentTokioClient::with_adapter`] (pre-existing transport).
+//! - [`InstrumentTokioClient::allocations`] /
+//!   [`InstrumentTokioClient::carriers`] - the two snapshot methods.
+//! - [`AllocationsOptions`] / [`CarriersOptions`] - per-call option structs
+//!   (scheduler subset, allocator subset, histogram bounds).
+//! - [`AllocationFlags`] - per-process / per-port / per-mfa attribution
+//!   toggles for `allocations`.
+//! - `close` - async shutdown.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec output types ([`Allocations`], [`Carriers`],
+//! [`AllocationOrigin`], [`CarrierEntry`], [`TypeHistogram`], etc.) are
+//! re-exported so you do not need a separate `erly-instrument` dependency
+//! for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-instrument-blocking` - blocking sibling with the same API shape.
+//! - `erly-instrument` - the sans-io codec and parser. Use directly if you
+//!   drive your own transport or parse saved ETF captures.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public async
+//! methods are cancellation-safe: dropping the future leaves the client
+//! state consistent, though a cancellation mid-call may leave the peer with
+//! an in-flight request that will eventually time out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
