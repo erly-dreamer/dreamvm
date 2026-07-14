@@ -20,6 +20,10 @@ use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
 mod beam_project;
 
+pub(super) fn maybe_run_internal_producer_supervisor() -> Option<ExitCode> {
+    beam_project::maybe_run_internal_producer_supervisor()
+}
+
 /// Exit 5: the generated `cargo build` failed (a native crate did not compile,
 /// or the toolchain is missing). Distinct from a manifest/usage error (2) so CI
 /// can tell "you wrote the manifest wrong" from "the build broke."

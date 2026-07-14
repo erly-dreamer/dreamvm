@@ -33,7 +33,155 @@ struct ResolvedMixTool {
     prefix_args: Vec<std::ffi::OsString>,
 }
 
+impl ResolvedMixTool {
+    fn invocation(&self, args: &[&str]) -> String {
+        let mut invocation_args = self.prefix_args.clone();
+        invocation_args.extend(args.iter().map(std::ffi::OsString::from));
+        render_command(&self.program, &invocation_args)
+    }
+}
+
 const PRODUCER_PACKAGE_CACHE_ENV: &str = "DREAM_BUILD_PACKAGE_CACHE";
+
+#[cfg(unix)]
+const PRODUCER_SUPERVISOR_ENV: &str = "DREAMVM_INTERNAL_PRODUCER_SUPERVISOR";
+#[cfg(unix)]
+const PRODUCER_STATUS_PATH_ENV: &str = "DREAMVM_INTERNAL_PRODUCER_STATUS_PATH";
+#[cfg(unix)]
+const PRODUCER_PID_PATH_ENV: &str = "DREAMVM_INTERNAL_PRODUCER_PID_PATH";
+
+/// Enter the private producer-supervisor mode used by `dreamvm build`.
+///
+/// The supervisor is the same executable rather than a second installed
+/// helper, which keeps generated DREAM applications self-contained. Its stdin
+/// is a liveness pipe held by the build process. If that process disappears,
+/// EOF wakes a watcher which stops the producer's isolated process group.
+#[cfg(unix)]
+pub(super) fn maybe_run_internal_producer_supervisor() -> Option<std::process::ExitCode> {
+    (std::env::var_os(PRODUCER_SUPERVISOR_ENV).as_deref() == Some(std::ffi::OsStr::new("1")))
+        .then(run_internal_producer_supervisor)
+}
+
+#[cfg(not(unix))]
+pub(super) fn maybe_run_internal_producer_supervisor() -> Option<std::process::ExitCode> {
+    None
+}
+
+#[cfg(unix)]
+fn run_internal_producer_supervisor() -> std::process::ExitCode {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let mut arguments = std::env::args_os().skip(1);
+    let Some(program) = arguments.next() else {
+        eprintln!("dreamvm build: internal producer supervisor received no program");
+        return std::process::ExitCode::from(126);
+    };
+    let Some(status_path) = std::env::var_os(PRODUCER_STATUS_PATH_ENV).map(PathBuf::from) else {
+        eprintln!("dreamvm build: internal producer supervisor received no status path");
+        return std::process::ExitCode::from(126);
+    };
+    let Some(pid_path) = std::env::var_os(PRODUCER_PID_PATH_ENV).map(PathBuf::from) else {
+        eprintln!("dreamvm build: internal producer supervisor received no pid path");
+        return std::process::ExitCode::from(126);
+    };
+
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(arguments)
+        .env_remove(PRODUCER_SUPERVISOR_ENV)
+        .env_remove(PRODUCER_STATUS_PATH_ENV)
+        .env_remove(PRODUCER_PID_PATH_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .process_group(0);
+    let mut producer = match command.spawn() {
+        Ok(producer) => producer,
+        Err(error) => {
+            eprintln!(
+                "dreamvm build: cannot start producer {}: {error}",
+                Path::new(&program).display()
+            );
+            return std::process::ExitCode::from(126);
+        }
+    };
+    let producer_group = rustix::process::Pid::from_child(&producer);
+
+    // Start the liveness watcher before doing any fallible bookkeeping. Once
+    // the producer exists, every return path must leave something able to stop
+    // its group if the parent build process has gone away.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let watcher_cancelled = Arc::clone(&cancelled);
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut byte = [0_u8; 1];
+        loop {
+            match stdin.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        watcher_cancelled.store(true, Ordering::Release);
+        let _ = rustix::process::kill_process_group(producer_group, rustix::process::Signal::KILL);
+    });
+
+    if let Err(error) = std::fs::write(&pid_path, producer.id().to_string()) {
+        eprintln!(
+            "dreamvm build: internal producer supervisor cannot publish {}: {error}",
+            pid_path.display()
+        );
+        let _ = rustix::process::kill_process_group(producer_group, rustix::process::Signal::KILL);
+        let _ = producer.wait();
+        return std::process::ExitCode::from(126);
+    }
+
+    let status = match producer.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!(
+                "dreamvm build: cannot wait for producer {}: {error}",
+                Path::new(&program).display()
+            );
+            let _ =
+                rustix::process::kill_process_group(producer_group, rustix::process::Signal::KILL);
+            return std::process::ExitCode::from(126);
+        }
+    };
+
+    // A producer that leaves helpers behind does not own them past the command
+    // boundary. This also closes inherited stdout/stderr writers before the
+    // parent joins its capture threads.
+    let _ = rustix::process::kill_process_group(producer_group, rustix::process::Signal::KILL);
+
+    if cancelled.load(Ordering::Acquire) {
+        if let Some(directory) = status_path.parent() {
+            let _ = std::fs::remove_dir_all(directory);
+        }
+        return std::process::ExitCode::from(1);
+    }
+
+    let exit_code = status
+        .code()
+        .map(|code| code.clamp(0, u8::MAX as i32) as u8)
+        .unwrap_or_else(|| {
+            status
+                .signal()
+                .map(|signal| 128_u8.saturating_add(signal as u8))
+                .unwrap_or(1)
+        });
+    if let Err(error) = std::fs::write(&status_path, status.into_raw().to_string()) {
+        eprintln!(
+            "dreamvm build: internal producer supervisor cannot publish {}: {error}",
+            status_path.display()
+        );
+        return std::process::ExitCode::from(126);
+    }
+    std::process::ExitCode::from(exit_code)
+}
 
 /// Optional package-object cache shared by all producers in one build.
 ///
@@ -225,6 +373,57 @@ struct ProducerOutput {
     stderr: CapturedStream,
 }
 
+#[cfg(unix)]
+struct ProducerStatusChannel {
+    _directory: tempfile::TempDir,
+    status_path: PathBuf,
+    pid_path: PathBuf,
+}
+
+struct SpawnedProducer {
+    child: std::process::Child,
+    #[cfg(unix)]
+    process_group: rustix::process::Pid,
+    #[cfg(unix)]
+    liveness: Option<std::process::ChildStdin>,
+    #[cfg(unix)]
+    status_channel: Option<ProducerStatusChannel>,
+}
+
+impl SpawnedProducer {
+    fn reported_status(&self, supervisor_status: ExitStatus) -> Result<ExitStatus, BuildError> {
+        #[cfg(unix)]
+        if let Some(channel) = &self.status_channel {
+            use std::os::unix::process::ExitStatusExt as _;
+
+            let raw = match std::fs::read_to_string(&channel.status_path) {
+                Ok(raw) => raw,
+                // A supervisor which could not start or wait for the real
+                // producer has no child status to publish. Its own status and
+                // captured diagnostic are authoritative in that case.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(supervisor_status);
+                }
+                Err(error) => {
+                    return Err(BuildError::BadProducer(format!(
+                        "cannot read the producer status from {}: {error}",
+                        channel.status_path.display()
+                    )));
+                }
+            };
+            let raw = raw.trim().parse::<i32>().map_err(|error| {
+                BuildError::BadProducer(format!(
+                    "the producer supervisor wrote an invalid status to {}: {error}",
+                    channel.status_path.display()
+                ))
+            })?;
+            return Ok(ExitStatus::from_raw(raw));
+        }
+
+        Ok(supervisor_status)
+    }
+}
+
 #[derive(Debug)]
 struct CapturedStream {
     head: Vec<u8>,
@@ -379,13 +578,20 @@ impl ProducerCommand {
     }
 
     fn label(&self) -> String {
-        let args = self
-            .args
-            .iter()
-            .map(|arg| arg.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("{} {args}", self.program.display())
+        render_command(&self.program, &self.args)
+    }
+}
+
+fn render_command(program: &Path, args: &[std::ffi::OsString]) -> String {
+    let args = args
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if args.is_empty() {
+        program.display().to_string()
+    } else {
+        format!("{} {args}", program.display())
     }
 }
 
@@ -524,8 +730,9 @@ fn run_gleam_producer(
     let lock_path = project.join("manifest.toml");
     let lock_before = read_lock(&lock_path, "Gleam")?;
     if lock_before.is_none() {
+        let recovery = render_command(&tool, &["deps".into(), "download".into()]);
         return Err(BuildError::BadProducer(format!(
-            "Gleam project {} has no {}; run `gleam deps download`, review the manifest, and rebuild",
+            "Gleam project {} has no {}; run `{recovery}`, review the manifest, and rebuild",
             project.display(),
             lock_path.display()
         )));
@@ -568,8 +775,9 @@ fn run_mix_producer(
         package_cache,
     )?;
     if lock_before.is_none() && has_dependencies {
+        let recovery = tool.invocation(&["deps.get"]);
         return Err(BuildError::BadProducer(format!(
-            "Mix project {} declares dependencies but has no {}; run `mix deps.get`, review the resulting lock, and rebuild",
+            "Mix project {} declares dependencies but has no {}; run `{recovery}`, review the resulting lock, and rebuild",
             project.display(),
             lock_path.display()
         )));
@@ -1388,6 +1596,81 @@ fn execute_producer_command(
     command: &ProducerCommand,
     execution: ProducerExecution,
 ) -> Result<ProducerOutput, BuildError> {
+    let mut producer = spawn_producer(command)?;
+    let stdout = producer
+        .child
+        .stdout
+        .take()
+        .expect("piped producer stdout is available");
+    let stderr = producer
+        .child
+        .stderr
+        .take()
+        .expect("piped producer stderr is available");
+    let stdout_reader = capture_stream(stdout, execution.output_limit);
+    let stderr_reader = capture_stream(stderr, execution.output_limit);
+
+    let started = Instant::now();
+    let supervisor_status = loop {
+        match producer.child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < execution.timeout => {
+                let remaining = execution.timeout.saturating_sub(started.elapsed());
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Ok(None) => {
+                let cleanup_error = terminate_producer(&mut producer).err();
+                let (stdout, stderr) = finish_captures(stdout_reader, stderr_reader, command)?;
+                return Err(producer_command_timeout(
+                    command,
+                    execution.timeout,
+                    &stdout,
+                    &stderr,
+                    cleanup_error.as_ref(),
+                ));
+            }
+            Err(error) => {
+                let _ = terminate_producer(&mut producer);
+                let _ = finish_captures(stdout_reader, stderr_reader, command);
+                return Err(BuildError::BadProducer(format!(
+                    "cannot wait for `{}` in {}: {error}",
+                    command.label(),
+                    command.current_dir.display()
+                )));
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        // The direct unit-test path owns the producer group itself. In normal
+        // CLI use the supervisor already stopped the nested producer group;
+        // this harmlessly makes the supervisor boundary just as strict.
+        let _ = rustix::process::kill_process_group(
+            producer.process_group,
+            rustix::process::Signal::KILL,
+        );
+    }
+    let (stdout, stderr) = finish_captures(stdout_reader, stderr_reader, command)?;
+    let status = producer.reported_status(supervisor_status)?;
+    Ok(ProducerOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn spawn_producer(command: &ProducerCommand) -> Result<SpawnedProducer, BuildError> {
+    #[cfg(unix)]
+    if !cfg!(test) {
+        return spawn_supervised_producer(command);
+    }
+
+    // A lib-test executable runs Rust's test harness rather than `run()`, so
+    // it cannot enter the private supervisor mode. Unit tests keep exercising
+    // the direct deadline/group machinery; CLI integration tests exercise the
+    // supervisor and its parent-liveness protocol.
+
     let mut process = std::process::Command::new(&command.program);
     process
         .args(&command.args)
@@ -1409,7 +1692,7 @@ fn execute_producer_command(
         process.process_group(0);
     }
 
-    let mut child = process.spawn().map_err(|error| {
+    let child = process.spawn().map_err(|error| {
         let hint = if error.kind() == std::io::ErrorKind::NotFound {
             "; install the producer tool or set this [[beam_projects]] entry's `tool` to an executable"
         } else {
@@ -1421,71 +1704,80 @@ fn execute_producer_command(
             command.current_dir.display()
         ))
     })?;
-    #[cfg(unix)]
-    let process_group = rustix::process::Pid::from_child(&child);
-    let stdout = child
-        .stdout
-        .take()
-        .expect("piped producer stdout is available");
-    let stderr = child
-        .stderr
-        .take()
-        .expect("piped producer stderr is available");
-    let stdout_reader = capture_stream(stdout, execution.output_limit);
-    let stderr_reader = capture_stream(stderr, execution.output_limit);
+    Ok(SpawnedProducer {
+        #[cfg(unix)]
+        process_group: rustix::process::Pid::from_child(&child),
+        child,
+        #[cfg(unix)]
+        liveness: None,
+        #[cfg(unix)]
+        status_channel: None,
+    })
+}
 
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < execution.timeout => {
-                let remaining = execution.timeout.saturating_sub(started.elapsed());
-                std::thread::sleep(remaining.min(Duration::from_millis(20)));
-            }
-            Ok(None) => {
-                let cleanup_error = terminate_producer(
-                    &mut child,
-                    #[cfg(unix)]
-                    process_group,
-                )
-                .err();
-                let (stdout, stderr) = finish_captures(stdout_reader, stderr_reader, command)?;
-                return Err(producer_command_timeout(
-                    command,
-                    execution.timeout,
-                    &stdout,
-                    &stderr,
-                    cleanup_error.as_ref(),
-                ));
-            }
-            Err(error) => {
-                let _ = terminate_producer(
-                    &mut child,
-                    #[cfg(unix)]
-                    process_group,
-                );
-                let _ = finish_captures(stdout_reader, stderr_reader, command);
-                return Err(BuildError::BadProducer(format!(
-                    "cannot wait for `{}` in {}: {error}",
-                    command.label(),
-                    command.current_dir.display()
-                )));
-            }
-        }
-    };
+#[cfg(unix)]
+fn spawn_supervised_producer(command: &ProducerCommand) -> Result<SpawnedProducer, BuildError> {
+    use std::os::unix::process::CommandExt as _;
 
-    #[cfg(unix)]
-    {
-        // A producer that exits while leaving a background helper behind does
-        // not own that process past this command boundary. Stopping the group
-        // also closes inherited pipe writers before the capture threads join.
-        let _ = rustix::process::kill_process_group(process_group, rustix::process::Signal::KILL);
+    let executable = std::env::current_exe().map_err(|error| {
+        BuildError::BadProducer(format!(
+            "cannot locate this executable to supervise `{}`: {error}",
+            command.label()
+        ))
+    })?;
+    let directory = tempfile::Builder::new()
+        .prefix(".dreamvm-producer-")
+        .tempdir()
+        .map_err(|error| {
+            BuildError::BadProducer(format!(
+                "cannot create producer supervision state for `{}`: {error}",
+                command.label()
+            ))
+        })?;
+    let status_path = directory.path().join("status");
+    let pid_path = directory.path().join("pid");
+
+    let mut process = std::process::Command::new(executable);
+    process
+        .arg(&command.program)
+        .args(&command.args)
+        .current_dir(&command.current_dir)
+        .envs(&command.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    for name in &command.env_remove {
+        process.env_remove(name);
     }
-    let (stdout, stderr) = finish_captures(stdout_reader, stderr_reader, command)?;
-    Ok(ProducerOutput {
-        status,
-        stdout,
-        stderr,
+    // Apply the private protocol variables last so a producer manifest cannot
+    // accidentally shadow or remove the supervisor handshake.
+    process
+        .env(PRODUCER_SUPERVISOR_ENV, "1")
+        .env(PRODUCER_STATUS_PATH_ENV, &status_path)
+        .env(PRODUCER_PID_PATH_ENV, &pid_path);
+
+    let mut child = process.spawn().map_err(|error| {
+        BuildError::BadProducer(format!(
+            "cannot start the producer supervisor for `{}` in {}: {error}",
+            command.label(),
+            command.current_dir.display()
+        ))
+    })?;
+    let process_group = rustix::process::Pid::from_child(&child);
+    let liveness = child
+        .stdin
+        .take()
+        .expect("piped producer-supervisor stdin is available");
+    Ok(SpawnedProducer {
+        child,
+        process_group,
+        liveness: Some(liveness),
+        status_channel: Some(ProducerStatusChannel {
+            _directory: directory,
+            status_path,
+            pid_path,
+        }),
     })
 }
 
@@ -1539,21 +1831,48 @@ fn finish_captures(
     Ok((stdout?, stderr?))
 }
 
-fn terminate_producer(
-    child: &mut std::process::Child,
-    #[cfg(unix)] process_group: rustix::process::Pid,
-) -> std::io::Result<()> {
+fn terminate_producer(producer: &mut SpawnedProducer) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if producer.liveness.take().is_some() {
+        // Closing the liveness pipe asks the supervisor to stop and reap its
+        // producer group. Give that normal path a short bounded window before
+        // applying the hard fallback below.
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        loop {
+            match producer.child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        // The supervisor publishes the nested producer group immediately
+        // after spawn. This fallback keeps cleanup complete even if the
+        // supervisor itself becomes unresponsive after that point.
+        if let Some(channel) = &producer.status_channel
+            && let Ok(raw) = std::fs::read_to_string(&channel.pid_path)
+            && let Ok(raw) = raw.trim().parse::<i32>()
+            && let Some(group) = rustix::process::Pid::from_raw(raw)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+
     #[cfg(unix)]
     let group_result =
-        rustix::process::kill_process_group(process_group, rustix::process::Signal::KILL);
-    let child_result = child.kill();
+        rustix::process::kill_process_group(producer.process_group, rustix::process::Signal::KILL);
+    let child_result = producer.child.kill();
     #[cfg(unix)]
     if group_result.is_err() && child_result.is_err() {
         return child_result;
     }
     #[cfg(not(unix))]
     child_result?;
-    child.wait().map(|_| ())
+    producer.child.wait().map(|_| ())
 }
 
 fn producer_command_failure(command: &ProducerCommand, output: &ProducerOutput) -> BuildError {
@@ -2177,6 +2496,13 @@ mod tests {
             command.args,
             ["mix", "compile"].map(std::ffi::OsString::from)
         );
+        assert_eq!(
+            tool.invocation(&["deps.get"]),
+            format!(
+                "{} mix deps.get",
+                std::env::current_exe().unwrap().display()
+            )
+        );
 
         let explicit = resolve_mix_tool(
             Path::new("/srv/ledger"),
@@ -2192,6 +2518,10 @@ mod tests {
         );
         assert_eq!(command.program, Path::new("/srv/ledger/tools/pinned-mix"));
         assert_eq!(command.args, ["compile"].map(std::ffi::OsString::from));
+        assert_eq!(
+            explicit.invocation(&["deps.get"]),
+            "/srv/ledger/tools/pinned-mix deps.get"
+        );
     }
 
     #[cfg(unix)]
@@ -2772,6 +3102,66 @@ fi
 
         assert!(error.to_string().contains("failed with"));
         assert!(error.to_string().contains("partial dependency"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_mix_lock_names_the_resolved_recovery_command() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("mix.exs"), "# fixture\n").unwrap();
+        let mix = project.path().join("private-mix");
+        write_executable(&mix, "#!/bin/sh\nprintf '* local_dependency 1.0.0\\n'\n");
+        let normalized = tempfile::tempdir().unwrap();
+
+        let error = run_mix_producer(
+            &MixProjectSection {
+                project: project.path().to_path_buf(),
+                tool: Some(mix.clone()),
+                timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
+            },
+            Path::new("/unused"),
+            normalized.path(),
+            &std::env::var_os("PATH").unwrap_or_default(),
+            &std::env::var_os("PATH").unwrap_or_default(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.contains(&format!("run `{} deps.get`", mix.display())),
+            "{error}"
+        );
+        assert!(!error.contains("run `mix deps.get`"), "{error}");
+    }
+
+    #[test]
+    fn missing_gleam_manifest_names_the_resolved_recovery_command() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("gleam.toml"), "name = \"probe\"\n").unwrap();
+        let gleam = project.path().join("private-gleam");
+        let normalized = tempfile::tempdir().unwrap();
+
+        let error = run_gleam_producer(
+            &GleamProjectSection {
+                project: project.path().to_path_buf(),
+                tool: Some(gleam.clone()),
+                timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
+            },
+            Path::new("/unused"),
+            normalized.path(),
+            &std::env::var_os("PATH").unwrap_or_default(),
+            &std::env::var_os("PATH").unwrap_or_default(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.contains(&format!("run `{} deps download`", gleam.display())),
+            "{error}"
+        );
+        assert!(!error.contains("run `gleam deps download`"), "{error}");
     }
 
     #[test]

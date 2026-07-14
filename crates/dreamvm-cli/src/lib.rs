@@ -1361,6 +1361,10 @@ enum InspectWhat {
 /// and a `dreamvm_cli::register_build_info` stamp (E1 assembly,
 /// `docs/rust-interop/07-assembly.md`).
 pub fn run() -> ExitCode {
+    if let Some(exit) = build_cmd::maybe_run_internal_producer_supervisor() {
+        return exit;
+    }
+
     let profile = if cfg!(feature = "embedded-elixir") {
         RuntimeProfile::Elixir
     } else if cfg!(feature = "embedded-otp") {
@@ -1482,6 +1486,12 @@ fn initialize_runtime_support() {
 /// bundle is installed only into VMs created by this invocation; no
 /// process-global bundle registry is used.
 pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
+    // Generated applications call `run_with_bundle` directly, so they need to
+    // recognize the same private producer-supervisor mode as the stock binary.
+    if let Some(exit) = build_cmd::maybe_run_internal_producer_supervisor() {
+        return exit;
+    }
+
     if let Some(exit) = dispatch_compat_tool_with_bundle(&bundle) {
         return exit;
     }
