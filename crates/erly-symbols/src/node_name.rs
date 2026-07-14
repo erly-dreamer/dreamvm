@@ -40,10 +40,11 @@ use std::sync::Arc;
 /// IPv6 literals, and IDN hostnames that OTP's own nodes may carry).
 /// Structural host parsing (RFC 952, RFC 5952) is out of scope: the
 /// distribution protocol carries node names as atoms with no structural
-/// constraint beyond "it was a valid atom." See the crate scope doc.
+/// constraint beyond "it was a valid atom."
+///
 /// With the `serde` feature, `NodeName` serializes as the raw
 /// `name@host` string and deserializes via [`NodeName::parse`] so
-/// the `name@host` invariant is enforced -- per ADR 0014.
+/// the `name@host` invariant is enforced on deserialize.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(into = "String", try_from = "String"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

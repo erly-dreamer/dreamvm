@@ -25,9 +25,8 @@ pub const REF_MAX_IDS: usize = 5;
 /// ## Invariants
 ///
 /// - `creation` is `u32`; any value is accepted. OTP emits
-///   `creation = 0` for local-encoding fast paths (see ADR
-///   0012); rejecting it would recast a valid wire-format
-///   value as corruption.
+///   `creation = 0` for local-encoding fast paths; rejecting
+///   it would recast a valid wire-format value as corruption.
 /// - `len` is in `1..=REF_MAX_IDS`. [`Ref::new`] rejects 0 or > 5 with
 ///   [`ConstructionError::InvalidRefLen`].
 /// - `ids[len..]` (the trailing slots beyond `len`) are **always zero**.
@@ -42,15 +41,14 @@ pub const REF_MAX_IDS: usize = 5;
 ///
 /// With the `serde` feature, `Ref` round-trips through `RefRepr` so the
 /// `1..=REF_MAX_IDS` invariant on `ids.len()` is enforced via
-/// [`Ref::new`] on deserialize -- per ADR 0014.
+/// [`Ref::new`] on deserialize.
 #[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(into = "RefRepr", try_from = "RefRepr"))]
 pub struct Ref {
     /// The originating node's atom.
     node: Atom,
-    /// 32-bit big-endian unsigned creation. Zero is valid
-    /// (see ADR 0012).
+    /// 32-bit big-endian unsigned creation. Zero is valid.
     creation: u32,
     /// Up to [`REF_MAX_IDS`] uninterpreted 32-bit words.
     /// Slots `ids[len..]` are always zero; only `ids[..len]` are significant.
@@ -132,9 +130,9 @@ impl Ref {
         &self.node
     }
 
-    /// The 32-bit creation value. Zero indicates a
-    /// local-encoding fast path (see ADR 0012); any non-zero
-    /// value identifies a distributed node incarnation.
+    /// The 32-bit creation value. Zero indicates a local-encoding
+    /// fast path; any non-zero value identifies a distributed node
+    /// incarnation.
     pub fn creation(&self) -> u32 {
         self.creation
     }

@@ -13,8 +13,8 @@ use std::fmt;
 
 /// Errors returned when constructing a [`Pid`], [`Port`], or [`Ref`].
 ///
-/// `creation = 0` is **accepted** per ADR 0012: OTP emits it deliberately
-/// for local-encoding fast paths and for non-distributed nodes that have
+/// `creation = 0` is **accepted**: OTP emits it deliberately for
+/// local-encoding fast paths and for non-distributed nodes that have
 /// not started `net_kernel`. Decoders that reject creation=0 mistakenly
 /// recast a valid wire-format value as a corruption indicator.
 ///

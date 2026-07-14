@@ -14,9 +14,8 @@ use crate::Atom;
 /// ## Invariants
 ///
 /// - `creation` is `u32`; any value is accepted. OTP emits
-///   `creation = 0` for local-encoding fast paths (see ADR
-///   0012); rejecting it would recast a valid wire-format
-///   value as corruption.
+///   `creation = 0` for local-encoding fast paths; rejecting
+///   it would recast a valid wire-format value as corruption.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Port {
@@ -24,8 +23,7 @@ pub struct Port {
     node: Atom,
     /// 64-bit big-endian unsigned identifier.
     id: u64,
-    /// 32-bit big-endian unsigned creation. Zero is valid (see
-    /// ADR 0012).
+    /// 32-bit big-endian unsigned creation. Zero is valid.
     creation: u32,
 }
 
@@ -46,16 +44,16 @@ impl Port {
         self.id
     }
 
-    /// The 32-bit creation value. Zero indicates a
-    /// local-encoding fast path (see ADR 0012); any non-zero
-    /// value identifies a distributed node incarnation.
+    /// The 32-bit creation value. Zero indicates a local-encoding
+    /// fast path; any non-zero value identifies a distributed node
+    /// incarnation.
     pub fn creation(&self) -> u32 {
         self.creation
     }
 }
 
 impl fmt::Display for Port {
-    /// Display as `#Port<node.id>` -- a erly-specific debug-friendly format
+    /// Display as `#Port<node.id>` -- an erly-specific debug-friendly format
     /// showing the node atom and id. This is **not** byte-equal to OTP shell
     /// output: OTP prints `#Port<creation.id>` with the numeric creation value
     /// in the first position. The erly format is chosen for human-readability

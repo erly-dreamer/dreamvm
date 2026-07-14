@@ -1,17 +1,11 @@
 //! Cross-language type reference: an `M:T/A` triple naming an
 //! Erlang `-type` / `-opaque` / `-nominal` declaration.
 //!
-//! Identity type for a declared type. Per ADR 0004, identity types
-//! live once in `erly-symbols`; consumers like `erly-spec` and
-//! higher-layer spec-diff tools key on this type rather than
-//! defining a parallel shape.
-//!
 //! [`TypeRef`] is a distinct type from [`FunctionRef`](crate::FunctionRef)
-//! even though they look identical on the surface. Functions and
-//! types share neither namespace nor lookup semantics in OTP --
-//! `lists:reverse/1` and `lists:reverse/1` (the imaginary type) do
-//! not collide -- and collapsing them would let a function lookup
-//! accidentally consult a type table (or vice versa) by mistake.
+//! even though they look identical on the surface. Functions and types
+//! share neither namespace nor lookup semantics in OTP: collapsing them
+//! would let a function lookup accidentally consult a type table (or
+//! vice versa) by mistake.
 
 use std::fmt;
 

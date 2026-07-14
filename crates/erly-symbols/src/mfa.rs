@@ -1,7 +1,4 @@
 //! Canonical `{Module, Function, Arity}` identity triple.
-//!
-//! Shared across `erly-fprof`, `erly-eprof`, `erly-cprof`,
-//! `erly-trace-events`, and `erly-process-info` per ADR 0019.
 
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
@@ -18,20 +15,14 @@ use crate::{Atom, AtomError, parse_atom_name, write_atom_name};
 ///
 /// `Display` formats as `module:function/arity` with Erlang-convention
 /// atom quoting. Dialect-aware rendering (Elixir `Foo.Bar.baz/0`, Gleam
-/// `mod/sub.init/0`) belongs to the forthcoming `erly-dialect` crate
-/// and is out of scope here; the foundation type has one display, the
-/// Erlang one.
+/// `mod/sub.init/0`) belongs to `erly-dialect` and is out of scope here;
+/// the foundation type has one display, the Erlang one.
 ///
-/// Serde derive is direct (no `try_from` wrapper) per ADR 0014: the
-/// structural shape is the only invariant; any `(Atom, Atom, u32)`
-/// triple is a valid MFA.
+/// With the `serde` feature, `Mfa` derives `Serialize` / `Deserialize`
+/// directly: the structural shape is the only invariant, so any
+/// `(Atom, Atom, u32)` triple is valid.
 ///
 /// `Hash + Ord` are derived consistently with `FunctionRef`.
-///
-/// Per ADR 0019: consolidates `FprofMfa`, `EprofMfa`, `CprofMfa`, and
-/// the arity-only half of `erly-trace-events::Mfa`. The `erly-trace-events`
-/// crate keeps `MfaArgs` as a standalone type for the args-vs-arity
-/// discriminator (a trace concept, not an identity-type concept).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Mfa {

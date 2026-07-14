@@ -48,8 +48,7 @@ impl ModuleParts {
 /// A module reference keyed by source language, carrying enough
 /// to reconstruct the canonical BEAM atom form on demand.
 ///
-/// See the module-level docs and the crate scope doc for invariants
-/// and conversion rules.
+/// See the module-level docs above for invariants and conversion rules.
 ///
 /// ## Construction
 ///

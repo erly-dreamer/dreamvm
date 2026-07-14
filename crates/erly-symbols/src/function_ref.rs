@@ -1,15 +1,10 @@
 //! Cross-language function reference: an `M:F/A` triple.
 //!
-//! Identity type for an Erlang/Elixir/Gleam function. Per ADR 0004,
-//! identity types live once in `erly-symbols`; consumers like
-//! `erly-spec` and higher-layer spec-diff tools key on this type
-//! rather than defining a parallel shape.
-//!
-//! Functions and types share neither namespace nor lookup semantics
-//! in OTP, which is why [`FunctionRef`] and [`TypeRef`] are distinct
-//! types even though they look identical on the surface. Collapsing
-//! them into a single shared type would let a function lookup
-//! accidentally consult a type table (or vice versa) by mistake.
+//! [`FunctionRef`] and [`TypeRef`](crate::TypeRef) are distinct types
+//! even though they look identical on the surface. Functions and types
+//! share neither namespace nor lookup semantics in OTP: collapsing them
+//! into a single type would let a function lookup accidentally consult a
+//! type table (or vice versa) by mistake.
 
 use std::fmt;
 

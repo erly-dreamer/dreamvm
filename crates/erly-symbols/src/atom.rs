@@ -7,12 +7,12 @@ use std::sync::Arc;
 /// Erlang atom backed by `Arc<str>`.
 ///
 /// Cheap to clone (one atomic increment); equality and hashing
-/// are content-based. See the crate scope doc for construction
-/// rules and the performance budget.
+/// are content-based. Atoms are constructed via [`Atom::from_utf8`],
+/// [`Atom::from_latin1`], [`Atom::known`], or the [`FromStr`] impl.
 ///
 /// With the `serde` feature, an `Atom` serializes as a plain
 /// string and deserializes via [`Atom::from_str`] so the
-/// 255-character cap (per ADR 0014's validation rule) is honoured.
+/// 255-character cap is honoured on deserialize.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(into = "String", try_from = "String"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

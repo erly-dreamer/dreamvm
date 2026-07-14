@@ -20,10 +20,9 @@ use crate::Atom;
 ///
 /// - `creation` is `u32`; any value is accepted. OTP emits
 ///   `creation = 0` for local-encoding fast paths and for
-///   non-distributed nodes (see ADR 0012); rejecting it would
-///   recast a valid wire-format value as corruption. Consumers
-///   that care about the distinction can inspect
-///   `pid.creation() == 0`.
+///   non-distributed nodes; rejecting it would recast a valid
+///   wire-format value as corruption. Consumers that care about
+///   the distinction can inspect `pid.creation() == 0`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Pid {
@@ -33,8 +32,7 @@ pub struct Pid {
     id: u32,
     /// 32-bit big-endian unsigned serial.
     serial: u32,
-    /// 32-bit big-endian unsigned creation. Zero is valid (see
-    /// ADR 0012).
+    /// 32-bit big-endian unsigned creation. Zero is valid.
     creation: u32,
 }
 
@@ -64,8 +62,7 @@ impl Pid {
     /// - `creation = 1` (not 0): the dump records post-restart pids; using 1
     ///   keeps crashdump-origin pids distinguishable from live local-encoding
     ///   pids (which carry `creation = 0` on OTP's
-    ///   `DFLAG_LOCAL_EXT`/`DFLAG_ETS_COMPRESSED` fast path). ADR 0012
-    ///   permits any creation value.
+    ///   `DFLAG_LOCAL_EXT`/`DFLAG_ETS_COMPRESSED` fast path).
     ///
     /// Returns `None` if `text` does not match the expected shape
     /// (`<digits.digits.digits>`, no whitespace, no extra content).
@@ -99,17 +96,16 @@ impl Pid {
         self.serial
     }
 
-    /// The 32-bit creation value. Zero indicates a
-    /// local-encoding fast path or non-distributed origin
-    /// (see ADR 0012); any non-zero value identifies a
-    /// distributed node incarnation.
+    /// The 32-bit creation value. Zero indicates a local-encoding
+    /// fast path or non-distributed origin; any non-zero value
+    /// identifies a distributed node incarnation.
     pub fn creation(&self) -> u32 {
         self.creation
     }
 }
 
 impl fmt::Display for Pid {
-    /// Display as `<node.id.serial>` -- a erly-specific debug-friendly format
+    /// Display as `<node.id.serial>` -- an erly-specific debug-friendly format
     /// showing the node atom, id, and serial. This is **not** byte-equal to OTP
     /// shell output: OTP prints `<creation.id.serial>` for local pids (no node
     /// atom, creation value in the first position). The erly format is chosen

@@ -1,13 +1,80 @@
-//! Cross-cutting BEAM identity types for the erly toolbox.
+//! Identity types for BEAM values: atoms, pids, ports, references,
+//! node names, and module references.
 //!
-//! See `docs/crates/erly-symbols.md` for scope, performance
-//! budget, test strategy, and the open questions whose
-//! resolution will be reflected in the type bodies below.
+//! Every other erly crate uses these types, so a [`crate::Pid`] in
+//! `erly-etf` is the same `Pid` you get back from `erly-erldist` or
+//! pass to `erly-supervisor-blocking`. No conversion at layer
+//! boundaries.
 //!
-//! This crate is layer 1 per ADR 0001 and depends only on `std`
-//! (ADR 0001 / ADR 0002 foundation constraint). It defines, once,
-//! the identity types that flow through every other crate in the
-//! workspace per ADR 0004.
+//! ## Quick start
+//!
+//! ```
+//! use erly_symbols::{Atom, NodeName};
+//!
+//! let ok = Atom::known("ok");
+//! let node = NodeName::parse("erly@127.0.0.1").unwrap();
+//!
+//! assert_eq!(ok.as_str(), "ok");
+//! assert_eq!(node.name(), "erly");
+//! assert_eq!(node.host(), "127.0.0.1");
+//! ```
+//!
+//! ## Background
+//!
+//! Erlang has several value types that have no direct Rust analog:
+//!
+//! - **Atoms** are named constants. `ok`, `error`, `true`, `undefined`
+//!   are atoms. There is a fixed vocabulary per OTP version but the
+//!   set is open; atoms are garbage-collected on the BEAM. Here an
+//!   [`Atom`] is backed by `Arc<str>`, so cloning is cheap and
+//!   content-equal atoms compare equal.
+//! - **Pids** identify processes. A [`crate::Pid`] carries a node name,
+//!   a numeric id, a serial, and a creation counter.
+//! - **Ports** identify external resources (file handles, sockets). A
+//!   [`crate::Port`] is structurally similar to a pid.
+//! - **References** are unique tokens created by
+//!   `erlang:make_ref/0`. A [`crate::Ref`] carries a node name, a
+//!   creation counter, and one to five id words.
+//!
+//! If you are coming from the BEAM side: these are the Rust-side
+//! shapes of `atom()`, `pid()`, `port()`, and `reference()`. Fields
+//! are private with smart constructors so invariants (atom length
+//! cap, reference id-word count) are enforced at construction time.
+//!
+//! ## Main types
+//!
+//! - [`Atom`] - named constant, the most-used type in the toolbox.
+//! - [`crate::Pid`], [`crate::Port`], [`crate::Ref`] - process, port,
+//!   and reference identity.
+//! - [`NodeName`] - a parsed `name@host` string.
+//! - [`ModuleRef`] - a cross-language module reference (Erlang, Elixir,
+//!   or Gleam), with conversion helpers.
+//! - [`FunctionRef`] / [`crate::TypeRef`] - `M:F/A` and `M:T/A`
+//!   triples for function and type references.
+//! - [`crate::Mfa`] - a `{Module, Function, Arity}` triple with public
+//!   fields, used by profilers and trace tools.
+//!
+//! Construction is fallible where invariants apply ([`Atom::from_utf8`],
+//! [`NodeName::parse`], [`crate::Ref::new`]) and infallible where any
+//! value is valid ([`crate::Pid::new`], [`crate::Port::new`],
+//! [`Atom::known`]).
+//!
+//! ## Related crates
+//!
+//! - `erly-etf` - carries these identity types in its `Term`
+//!   enum and handles byte-level encode/decode.
+//! - `erly-erldist` - produces [`crate::Pid`] / [`crate::Port`] /
+//!   [`crate::Ref`] values from the distribution protocol.
+//!
+//! ## Runtime stance
+//!
+//! Pure data. No I/O, no async, no logging. Every type is
+//! `Send + Sync + 'static`. Cloning is `O(1)` (atoms and node names
+//! share via `Arc`; pids, ports, and refs are fixed-size values).
+//!
+//! The `serde` feature (off by default) adds `Serialize` and
+//! `Deserialize` on public types. Types with construction invariants
+//! deserialize through their validating constructors.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

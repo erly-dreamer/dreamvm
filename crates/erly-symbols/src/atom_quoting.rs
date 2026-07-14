@@ -1,15 +1,11 @@
 //! Erlang atom-quoting predicate and source-form printer.
 //!
-//! Whether a given atom name can be rendered as a bare (unquoted) atom in
-//! Erlang source -- and, when not, how to escape it inside the
-//! single-quoted form -- is a decision multiple erly crates have to
-//! agree on. Per ADR 0004 (identity types live once), the canonical
-//! source-form rules live here alongside [`crate::Atom`] itself.
-//!
-//! The rules are documented at OTP source:
+//! Whether a given atom name can be rendered as a bare (unquoted) atom
+//! in Erlang source, and when not, how to escape it inside the
+//! single-quoted form. The rules mirror OTP's `erl_scan` lexer:
 //! `lib/stdlib/src/erl_scan.erl::reserved_word/1` is the canonical
 //! reserved-keyword set; `erl_scan`'s lexer rules govern the bare-atom
-//! continuation alphabet. This module mirrors both.
+//! continuation alphabet.
 
 /// Returns `true` if the atom name `s` can be rendered as a bare
 /// (unquoted) atom in Erlang source.
