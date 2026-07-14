@@ -1,9 +1,8 @@
 # Subsystem first-baselines: networking / TLS / binary / zlib / ETF / timers / counters, 2026-07-10
 
-Lane Z. FIRST hardware-counter baselines for the never-profiled subsystems in
-section B of `docs/perf/zeek-distillation-2026-07-09.md`. The harness had no
-instrument for any of these before this run. Built the P1-P3 subset (rows
-1-5, 10, 11); rows 6-9 and 12 stay specced-but-unbuilt.
+First hardware-counter baselines for the subsystem rows now maintained in
+`docs/perf/subsystem-measurements.md`. The harness did not cover these paths
+before this run.
 
 - Rig: `scripts/perf-subsystems.sh` (REPORT rig; boot-subtracted
   instructions:u / cycles:u ratios, per-row correctness gate, boot-share
@@ -211,13 +210,11 @@ already matches. No encoder change; coverage extended
 `dreamvm-bif-erlang/src/term_to_binary.rs`). Full write-up + citations:
 `docs/perf/runs/etf-map-order-parity-2026-07-10.md`.
 
-## Unbuilt rows (specs intact in the distillation doc)
+## Unbuilt rows
 
-- Row 6 (dist small-message RTT + RPC), 7 (process-death fanout), 8
-  (trace-active path), 9 (file/code cold path), 12 (QLC composite) -- OUT of
-  this lane's P1-P3 scope; specs left in section B. Rows 6-8 are the natural
-  next networking/observability wave; row 9 pairs with the file lane; row 12
-  is a differential-test split.
+- Distribution small-message RTT and RPC, process-death fanout, active tracing,
+  cold file/code paths, and a QLC composite remain unbuilt. Their current
+  definitions live in `docs/perf/subsystem-measurements.md`.
 
 ## Integration risks
 

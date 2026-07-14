@@ -21,6 +21,7 @@ The maintained entry points are:
 
 - `scripts/perf-throughput.sh` for compute and process microbenchmarks;
 - `scripts/perf-counters.sh` for instruction and hardware-counter comparisons;
+- `scripts/perf-subsystems.sh` for networking, codecs, timers, and counters;
 - `scripts/perf-daemon.sh` for scheduler-count comparisons through the daemon
   path;
 - `scripts/perf-app-latency.sh` and
@@ -75,6 +76,8 @@ The durable implementation queue belongs in
 - [experiments/](experiments/): hypotheses, results, and decisions by lever.
 - [ideal/](ideal/): actual-versus-ideal code generation and reduction models.
 - [runs/](runs/): selected dated evidence referenced by a maintained document.
+- [subsystem-measurements.md](subsystem-measurements.md): current subsystem
+  rows, method, and coverage gaps.
 - [investigate-later.md](investigate-later.md): performance leads that still
   need measurement.
 - [branches.md](branches.md): useful unmerged experiment branches.

@@ -1,22 +1,15 @@
 #!/usr/bin/env bash
 #
-# perf-subsystems.sh -- hardware-counter REPORT rig for the never-profiled
-# subsystems (networking / TLS / binary-parse / zlib / ETF / timers /
-# counters), DREAM vs C BEAM. The subsystem companion to perf-counters.sh
-# (compute rows) and perf-daemon.sh (multi-scheduler process rows).
+# perf-subsystems.sh -- compare networking, codec, timer, and counter paths on
+# DREAM and the pinned OTP release. See docs/perf/subsystem-measurements.md.
 #
-# WHAT THIS IS
-#   Section B of docs/perf/zeek-distillation-2026-07-09.md lists twelve
-#   subsystem measurement rows the harness never had an instrument for. This
-#   rig builds the P1-P3 subset (rows 1-5, 10, 11). Each row drives BOTH VMs
-#   through their `erl -noshell -eval` front door with the SAME eval string,
-#   printing one comparable answer (byte counts, checksums, term equality) so
-#   every row is also a mini-differential. Each VM's boot-only counters are
-#   subtracted per-metric so the ratio is over the workload, not the boot.
+# Each row drives both VMs through `erl -noshell -eval` with the same input and
+# checks one comparable answer before measuring it. Boot counters are measured
+# separately for each VM and scheduler count, then subtracted from the row.
 #
-#   REPORT rig: it prints instructions:u / cycles:u ratios and the boot share;
-#   verdict classification lives in the run doc (docs/perf/runs/). instructions
-#   is the load-robust signal (~0.02% under load); read it WITH cycles.
+# The report prints instruction and cycle ratios plus the boot share. Read both
+# counters; instructions are more stable under incidental host load, while a
+# larger cycle gap can point to allocation or cache stalls.
 #
 # CROSS-VM COMPARABILITY RULES (docs/perf/ideal/README.md)
 #   - OTP runs `+S N +sbwt none` (busy-wait off; unpinned busy-wait inflates
@@ -26,15 +19,10 @@
 #     subtraction noise dominates; the rig prints the boot share and flags a
 #     boot-dominated row instead of silently reporting a bad ratio.
 #
-#   NETWORKING SIZING: the socket + TLS rows stream a bulk one-directional flow
-#   over ONE connection, sized by BYTES-PER-PACKET at COUNT <= 50. The old
-#   pipeline-depth ceiling (the boot-eval driver deadlocking past ~60-70
-#   frames, task #32's eval-path residual) is GONE -- the #48 wedge fix
-#   removed it (probed 2026-07-10: COUNT=200 and COUNT=500 run clean through
-#   `dream erl -eval`). COUNT=50 is kept as the ROW DEFINITION for
-#   comparability with the recorded baselines; COUNT-based growth (a
-#   many-small-frames per-frame-overhead row) is now an available rig
-#   extension. History: docs/perf/runs/socket-bulk-levers-2026-07-10.md.
+#   NETWORKING SIZING: socket and TLS rows stream one-way over one connection.
+#   COUNT=50 remains the row definition so new samples compare with the retained
+#   baselines. Change packet size for bulk throughput; use a separate row when
+#   measuring per-frame overhead.
 #
 # USAGE
 #   scripts/perf-subsystems.sh                      # default row set
@@ -60,19 +48,10 @@ ERL="$MISE_OTP/bin/erl"
 
 EVENTS="task-clock:u,cycles:u,instructions:u"
 
-# Per-row sizes (env-overridable). Defaults chosen to clear the boot floor
-# where the subsystem allows it; resized 2026-07-10 after the wave-4b/5
-# batch made most rows fast enough that the old sizes went boot-dominated
-# (the rig's own flag). Target: OTP-side net compute >= ~3x its boot
-# (share <= ~25%).
-# Networking bulk sizing: bytes-per-packet at COUNT <= 50 (the row
-# definition; the old pipeline-depth ceiling is gone -- header note).
+# Per-row sizes are environment-overridable. Defaults aim to keep the measured
+# workload well above the boot floor. The report flags boot-dominated rows.
 SOCK_PKTSIZE="${SOCK_PKTSIZE:-1200000}" # bytes per packet (50 x ~1.2 MB = 60 MiB)
 SOCK_COUNT="${SOCK_COUNT:-50}"          # frames in the single connection (<= 50)
-# TLS row at 768 KiB: the close(2)-RST truncation (unread TLS 1.3
-# NewSessionTicket in a write-only client's RX) is FIXED by
-# drain-before-close (tls-bulk-record-drop-fix-2026-07-11.md); 30/30
-# byte-exact at this size, DREAM faster (0.51 ins).
 TLS_PKTSIZE="${TLS_PKTSIZE:-786432}"    # bytes per ssl:send (40 x 768 KiB = 30 MiB)
 TLS_COUNT="${TLS_COUNT:-40}"            # records in the single connection (<= 50)
 BINPARSE_BYTES="${BINPARSE_BYTES:-1048576}"
@@ -81,15 +60,10 @@ ZLIB_BYTES="${ZLIB_BYTES:-262144}"
 ZLIB_CHUNK="${ZLIB_CHUNK:-16384}"
 ZLIB_ITERS="${ZLIB_ITERS:-80}"
 ETF_ITERS="${ETF_ITERS:-500}"
-# TIMER_N held at 200000: the subsys_timers fixture's DELAY_MS=300
-# determinism margin assumes arming N timers + building the Refs list +
-# lists:split beats 300ms. At 400000 DREAM misses it (row mismatches with
-# Cancelled=0) because its compiled timer+list-build path is ~2.2-2.6x OTP
-# -- a pure instruction-count / interp-overhead gap, NOT blocking (0 context
-# switches, wall tracks instructions; see the #57 re-size in
-# docs/perf/runs/timer-insertion-blocking-2026-07-11.md). Grow only after the
-# generic boxed-term-churn / interp cost narrows (tasks #40 / #59) or with a
-# DELAY_MS-scaled fixture regen.
+# The timer fixture assumes it can arm TIMER_N timers and build its reference
+# list before a fixed 300 ms deadline. Raise TIMER_N only with a matching
+# fixture deadline, or the correctness check measures setup lateness instead of
+# timer churn.
 TIMER_N="${TIMER_N:-200000}"
 COUNTER_WORKERS="${COUNTER_WORKERS:-4}"
 COUNTER_PER="${COUNTER_PER:-3000000}"
@@ -205,24 +179,24 @@ ETF_EXPR="io:format(\"~p~n\", [subsys_etf:run($ETF_ITERS)]), halt(0)."
 TIMER_EXPR="io:format(\"~p~n\", [subsys_timers:run($TIMER_N)]), halt(0)."
 COUNTER_EXPR="io:format(\"~p~n\", [subsys_counters:run($COUNTER_WORKERS, $COUNTER_PER)]), halt(0)."
 
-# P1: networking -- bulk stream over one connection (COUNT <= 50 is the row
-# definition, not a ceiling; see the header NETWORKING SIZING note).
+# Networking: bulk stream over one connection.
 row socket_recv_binary 1 "$SOCK_BIN_EXPR"
 row socket_recv_list   1 "$SOCK_LIST_EXPR"
 row tls_record         1 "$TLS_EXPR"
-# P2: binary / zlib / ETF (sized to clear the boot floor).
+# Binary and codec paths.
 row binary_parse       1 "$BINPARSE_EXPR"
 row zlib_codec         1 "$ZLIB_EXPR"
 row etf_roundtrip      1 "$ETF_EXPR"
-# P3: timers + counters (counters run at +S1 and +S4 -- it is contention-shaped).
+# Timers and counters. Counters run at +S1 and +S4 to expose contention.
 row timer_churn        1 "$TIMER_EXPR"
 row counters_add       1 "$COUNTER_EXPR"
 row counters_add       4 "$COUNTER_EXPR"
 
 echo
 echo "ratio = (DREAM - DREAM_boot@S) / (CBEAM - CBEAM_boot@S), lower is better."
-echo "Read ins WITH cyc. OTP +sbwt none at every S; DREAM default parking. REPEAT=$REPEAT."
+echo "Read instruction and cycle ratios together. OTP uses +sbwt none; DREAM uses default parking."
+echo "REPEAT=$REPEAT."
 echo "Networking rows are a bulk stream over one connection (COUNT=50, large packets;"
-echo "the old eval-path COUNT ceiling is gone post-#48 -- COUNT=50 is the row definition)."
+echo "COUNT=50 is the retained row definition for comparisons)."
 
 exit "$fail"

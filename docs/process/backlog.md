@@ -317,18 +317,13 @@ steward directive; executions land v0.8-parallel / v0.9). The shelf:
 
 ### Open perf lanes (ranked; task list is a subset -- this is the source)
 
-- Unmined subsystem levers + benchmark rows (zeek distillation,
-  `docs/perf/zeek-distillation-2026-07-09.md`): verified-open levers in
-  subsystems the interp/scheduler program never entered (ETS
-  set-storage Vec, counters SeqCst + per-call atom rebuild, socket/TLS
-  receive+record paths, timer cardinality, zlib/ETF codec copies, regex
-  cache, map ordering cache, literal identity) + 12 OTP-anchored
-  measurement rows the status harness lacks (socket, TLS, binary parse,
-  zlib, ETF, dist RTT, death-fanout, trace-active, cold file, timer
-  churn, counters contention, qlc composite). Pull rows into
-  `perf-throughput.sh`/`perf-macro.sh` as the seam program stabilizes;
-  pull levers as measured lanes. The branch's NORTHSTAR
-  profile-contract cluster stays out (trades away OTP compat).
+- Subsystem measurement coverage
+  (`docs/perf/subsystem-measurements.md`): the maintained rig covers sockets,
+  TLS, binary parsing, zlib, ETF, timers, and counters. Add rows for
+  distribution round trips, process-exit fanout, active tracing, cold
+  file/code paths, and QLC before selecting optimizations in those areas.
+  Re-check implementation leads in `docs/perf/investigate-later.md` against
+  current code and a measured row before scheduling them.
 - HTTP active-mode charlists ({packet,http}, not http_bin): the SOLE
   open spine-class row (deferred from the trap-seam lane -- needs a
   stateful reader-task deferral in the delicate active-framing path,
