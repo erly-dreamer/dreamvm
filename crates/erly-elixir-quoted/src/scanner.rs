@@ -7,7 +7,7 @@
 //! - Module-relationship calls: `use`, `import`, `alias`, `require`
 //! - Top-level forms outside any `defmodule`
 //!
-//! ## AST shapes (confirmed by probe against tree-sitter-elixir 0.3.5)
+//! ## AST shapes
 //!
 //! ### defmodule
 //! `defmodule A.B.C do ... end`
@@ -80,7 +80,6 @@ pub fn extract(source: &str) -> ElixirSource {
 /// literal dotted-path name.
 ///
 /// Implemented as an early-return walk; does not allocate the full result.
-/// Per ADR 0018.
 pub fn probe(source: &str) -> bool {
     let parsed = parse(Language::Elixir, source);
     probe_node(parsed.tree.root_node(), source)
@@ -456,9 +455,9 @@ fn try_extract_use(call: tree_sitter::Node<'_>, source: &str) -> Option<UseCall>
 /// Extract import calls from an `import` call node.
 ///
 /// Handles three forms:
-/// 1. `import Foo.Bar` -- single entry
-/// 2. `import Foo.{Bar, Baz}` -- multi-entry, one ImportCall per expanded path
-/// 3. `import :lists` -- Erlang atom module, single entry
+/// 1. `import Foo.Bar`: single entry
+/// 2. `import Foo.{Bar, Baz}`: multi-entry, one ImportCall per expanded path
+/// 3. `import :lists`: Erlang atom module, single entry
 fn try_extract_import(call: tree_sitter::Node<'_>, source: &str) -> Vec<ImportCall> {
     let Some(arguments) = call_arguments(call) else {
         return Vec::new();
@@ -494,10 +493,10 @@ fn try_extract_import(call: tree_sitter::Node<'_>, source: &str) -> Vec<ImportCa
 /// Extract alias calls from an `alias` call node.
 ///
 /// Handles four forms:
-/// 1. `alias Foo.Bar` -- single entry, no expansion
-/// 2. `alias Foo.{Bar, Baz}` -- multi-entry, one AliasCall per path
-/// 3. `alias Foo, as: F` -- single entry with `as_alias`
-/// 4. `alias :math` / `alias :"my-module"` -- Erlang-style single-segment
+/// 1. `alias Foo.Bar`: single entry, no expansion
+/// 2. `alias Foo.{Bar, Baz}`: multi-entry, one AliasCall per path
+/// 3. `alias Foo, as: F`: single entry with `as_alias`
+/// 4. `alias :math` / `alias :"my-module"`: Erlang-style single-segment
 ///    atom name (unquoted `atom` or quoted `quoted_atom` node)
 fn try_extract_alias(call: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall> {
     let Some(arguments) = call_arguments(call) else {
@@ -714,14 +713,12 @@ fn expand_multi_require(dot: tree_sitter::Node<'_>, source: &str) -> Vec<Require
 /// Extract require calls from a `require` call node.
 ///
 /// Handles four forms:
-/// 1. `require Foo` -- single entry, no alias
-/// 2. `require Foo, as: Bar` -- single entry with `as_alias`
-/// 3. `require Foo.{Bar, Baz}` -- multi-entry, one RequireCall per expanded path
-/// 4. `require :calendar` -- Erlang atom module, single entry
+/// 1. `require Foo`: single entry, no alias
+/// 2. `require Foo, as: Bar`: single entry with `as_alias`
+/// 3. `require Foo.{Bar, Baz}`: multi-entry, one RequireCall per expanded path
+/// 4. `require :calendar`: Erlang atom module, single entry
 ///
-/// `require` accepts the same `as:` option as `alias`; see
-/// `elixir_expand.erl:103` where require routes through `alias()` to register
-/// the name.
+/// `require` accepts the same `as:` option as `alias`.
 fn try_extract_require(call: tree_sitter::Node<'_>, source: &str) -> Vec<RequireCall> {
     let Some(arguments) = call_arguments(call) else {
         return Vec::new();

@@ -17,9 +17,9 @@ pub struct ElixirSource {
 pub struct ModuleDef {
     /// Dotted module path as written in source. `defmodule A.B.C`
     /// produces `parts: ["A", "B", "C"]`. Nested `defmodule X`
-    /// inside `defmodule A do ... end` produces `parts: ["X"]`
-    /// (NOT the resolved fully-qualified form -- callers compose
-    /// nested-module names themselves).
+    /// inside `defmodule A do ... end` produces `parts: ["X"]`,
+    /// not the resolved fully-qualified form; callers compose
+    /// nested-module names themselves.
     pub name: ModuleName,
     /// Byte range of the full `defmodule ... end` block.
     pub span: ByteRange,
@@ -134,7 +134,7 @@ pub struct AliasCall {
     /// The resolved module name for this alias entry.
     pub module: ModuleName,
     /// Optional `:as` rename, e.g. `alias Foo, as: F` ->
-    /// `Some(["F"])`. The default name (last segment) is NOT
+    /// `Some(["F"])`. The default name (last segment) is not
     /// materialised; consumers default to `module.parts.last()`
     /// when `as` is `None`.
     pub as_alias: Option<ModuleName>,
@@ -151,10 +151,9 @@ pub struct RequireCall {
     /// Module name as written in `require Foo`.
     pub module: ModuleName,
     /// Optional `:as` rename, e.g. `require Foo, as: Bar` ->
-    /// `Some(["Bar"])`. `require` accepts the same `as:` option as `alias`;
-    /// see `elixir_expand.erl:103`. The default name (last segment) is NOT
-    /// materialised; consumers default to `module.parts.last()` when `as`
-    /// is `None`.
+    /// `Some(["Bar"])`. `require` accepts the same `as:` option as
+    /// `alias`. The default name (last segment) is not materialised;
+    /// consumers default to `module.parts.last()` when `as` is `None`.
     pub as_alias: Option<ModuleName>,
     /// Byte range of the full `require ...` call (or the specific
     /// identifier within a multi-require brace expansion).
