@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Shared BEAM trace/observability primitives: F_TRACE_* flag types, per-MFA match-spec storage + session registries, and the trace-message timestamp builders. Container-independent (no per-VM state) so the BIF surface, interpreter, and scheduler share one home (observability O8)"
+description = "Trace flags, match specifications, sessions, and event construction shared across DREAM"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

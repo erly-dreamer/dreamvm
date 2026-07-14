@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "rustls-backed :ssl API surface for TLS in DREAM (v0.4 C2)"
+description = "Rustls-backed implementation of the Erlang ssl API for DREAM"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

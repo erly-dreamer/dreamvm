@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "DREAM-side push-only impl of erly's NodeSubstrate trait: the tokio-side DreamSubstrateTx that queues typed HostOps for the scheduler drain (ADR 0015 C1)"
+description = "Typed host-operation bridge between erly node services and DREAM's scheduler"
 
 [dependencies]
 dreamvm-term       = { path = "../dreamvm-term" }

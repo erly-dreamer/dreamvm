@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Real :logger/error_logger/SASL backend bridging to tracing for DREAM (v0.5 B3)"
+description = "Erlang logger, error_logger, and SASL integration for Rust tracing"
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

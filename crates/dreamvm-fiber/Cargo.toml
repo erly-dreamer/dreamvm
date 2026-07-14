@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The fiber process tier: corosensei-as-trap-future, the Fiber handle, and the suspend verbs (v0.8 D3, experimental)."
+description = "Stackful Rust process fibers integrated with DREAM's scheduler"
 
 [dependencies]
 # The stackful coroutine primitive (pin vendored from the verified spike).

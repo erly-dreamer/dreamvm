@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "DER encode/decode BIFs for :public_key and OTP ASN.1 support (v0.4 B3)"
+description = "DER encoding and decoding for Erlang public_key and ASN.1 support"
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

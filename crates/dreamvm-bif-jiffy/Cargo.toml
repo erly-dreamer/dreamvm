@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "jiffy:encode/1 and jiffy:decode/1 NIF reimplementation via serde_json for DREAM (v0.3)"
+description = "Native jiffy-compatible JSON encoding and decoding for DREAM"
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

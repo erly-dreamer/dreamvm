@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Cranelift-backed Tier 1 (non-specialized) JIT compiler for DREAM (v0.4 C1)"
+description = "Cranelift-backed baseline JIT compiler for DREAM"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

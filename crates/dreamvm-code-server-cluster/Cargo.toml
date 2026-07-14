@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Cross-node hot code reload 2PC coordinator (layer-9, sans-io state machine) (v0.5 D2)"
+description = "State machine for coordinating atomic cross-node code reloads"
 
 [dependencies]
 # The 2PC control messages ride as DREAM terms (REG_SEND broadcast payloads);

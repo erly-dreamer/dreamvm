@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Flat Copy Type lattice (classify/meet/join/satisfies) for DREAM JIT type guards (v0.4 B1)"
+description = "Type lattice for DREAM's JIT guards and specialization"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

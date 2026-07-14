@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The Tokenboard acceptance demo's Rust natives: the ex_tokenize ported-NIF package (v0.8 E5)"
+description = "Rust services and NIF interception used by the Tokenboard acceptance application"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "gen_tcp / inet / socket BIFs for HTTP/HTTPS transport in DREAM (v0.4 A6)"
+description = "Native Erlang TCP, inet, and socket operations for DREAM"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

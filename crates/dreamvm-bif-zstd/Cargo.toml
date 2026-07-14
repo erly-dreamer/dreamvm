@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "OTP stdlib:zstd NIF primitives -- streaming/context/dict/params over libzstd (NIF-5)"
+description = "Native implementation of OTP zstd NIF primitives for DREAM"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
