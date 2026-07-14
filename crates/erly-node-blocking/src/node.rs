@@ -228,12 +228,11 @@ fn accept_tls_with_timeout(
 ///
 /// The split between `Node` (listener / EPMD / lifecycle) and the shared
 /// `NodeCore` (routing + registries) exists so that Node-hosted client
-/// state machines (ADR 0025 `Node::start_X`) can share access to the
-/// routing machinery through an internal `NodePeerHandle` without exclusively
-/// borrowing the whole `Node`. The `Rc<RefCell<>>` makes `Node` `!Send`,
-/// matching BEAM's single-threaded-per-node model (ADR 0025 amendment).
-///
-/// See `docs/crates/erly-node-blocking.md` for full scope and design notes.
+/// state machines (the `Node::start_<family>_blocking` constructors) can
+/// share access to the routing machinery through an internal
+/// [`NodePeerHandle`] without exclusively borrowing the whole `Node`. The
+/// `Rc<RefCell<>>` makes `Node` `!Send`, matching BEAM's single-threaded-
+/// per-node model.
 pub struct Node {
     /// Cached for the [`Node::name`] accessor; the authoritative copy used by
     /// routing lives on [`NodeCore`]. Immutable after construction.
@@ -257,14 +256,13 @@ pub struct Node {
     /// simultaneous-connect tiebreak rather than a blind "second arrival
     /// displaces first."
     ///
-    /// See `docs/crates/erly-node-blocking.md` Open Q 5 and
-    /// `net_kernel.erl:1500-1542` for the OTP behaviour being modelled.
+    /// The OTP behaviour being modelled lives in `net_kernel.erl:1500-1542`.
     pending_outbounds: Arc<Mutex<HashSet<NodeName>>>,
     /// TLS outbound connect configuration. `Some` when the node uses TLS
     /// distribution; `None` for plaintext. Held behind `Arc` because
     /// `TlsConnectOptions` contains `Arc<dyn ...>` fields and is not `Clone`.
     /// All `connect` / `connect_at_addr` calls share the same config via the
-    /// `Arc`. See `NodeConfig::tls_connect` and `docs/crates/erly-node-blocking.md`.
+    /// `Arc`. See [`NodeConfig::tls_connect`].
     tls_connect: Option<Arc<erly_erldist_tls_blocking::TlsConnectOptions>>,
     /// Auto-refuse timeout from `NodeConfig::spawn_defer_timeout`. `None`
     /// preserves the historic "hang the peer" behaviour (no auto-refuse).
@@ -287,9 +285,9 @@ pub struct Node {
 /// Holds everything the dist-event router and the public message-passing API
 /// touch: the process / named / peer registries, the mailbox manager, the
 /// link and monitor registries, and the installed handlers. Both
-/// [`Node::poll`] and (in the ADR 0025 `start_X` buildout) a Node-hosted
-/// client's adapter drive this core; the split keeps the consumer-facing
-/// `Node` API ergonomic while letting an internal handle share access.
+/// [`Node::poll`] and a Node-hosted client's adapter drive this core; the
+/// split keeps the consumer-facing `Node` API ergonomic while letting an
+/// internal handle share access.
 pub(crate) struct NodeCore {
     name: NodeName,
     name_atom: Atom,
@@ -307,7 +305,7 @@ pub(crate) struct NodeCore {
     /// [`NodeEvent::SpawnRequest`] and is awaiting a reply for, keyed by request
     /// ref. `reply_spawn_request` consumes the entry to dispatch the
     /// `SPAWN_REPLY`. There is no synchronous spawn handler; every request is
-    /// surfaced to the consumer's event loop (ADR 0034 follow-on).
+    /// surfaced to the consumer's event loop.
     pending_spawn_requests: HashMap<Ref, SpawnRequestHandle>,
     global_strategy: GlobalStrategy,
     net_kernel_strategy: NetKernelStrategy,
@@ -335,8 +333,10 @@ impl Node {
     /// When `config.tls` is `Some`, a TLS listener is bound instead of a
     /// plaintext listener. All inbound connections use TLS; the node registers
     /// with EPMD exactly as in the plaintext path (OTP's `proto_dist` is
-    /// node-wide and homogeneous). See `docs/crates/erly-node-blocking.md` for the
-    /// design decision (enum-over-generics, node-side EPMD registration).
+    /// node-wide and homogeneous). The design uses an enum-over-generics
+    /// listener (plaintext or TLS) and performs EPMD registration on the Node
+    /// side when TLS is enabled, so the registration lifetime matches the
+    /// listener's.
     pub fn start(mut config: NodeConfig) -> Result<Self, NodeError> {
         config.validate()?;
         let identity = make_handshake_identity(&config);
@@ -625,7 +625,7 @@ impl Node {
     /// cannot fail -- `NodeError::NameAlreadyRegistered` is the only failure
     /// `spawn_local_named` adds -- and returns the `(Pid, Mailbox)` tuple
     /// directly. This is the operation the `NodeSubstrate::spawn_local` trait
-    /// method maps onto (ADR 0034).
+    /// method maps onto.
     pub fn spawn_local(&mut self, options: MailboxOptions) -> (Pid, Mailbox) {
         let pid = self.local_pid();
         // The pid was just allocated by this node, so it is local by
@@ -845,7 +845,7 @@ impl NodeCore {
     ///
     /// Composite over the process registry (allocate a pid) and the mailbox
     /// manager (create its slot), so it lives on `NodeCore` rather than on
-    /// `ProcessRegistry` alone. Used by the ADR 0025 `Node::start_X`
+    /// `ProcessRegistry` alone. Used by the `Node::start_<family>_blocking`
     /// constructors; the returned `Mailbox` is the consumer's `recv` handle.
     pub(crate) fn allocate_client_pid(&mut self) -> (Pid, Mailbox) {
         let pid = self.process_registry.allocate_pid();
@@ -1557,8 +1557,6 @@ impl NodeCore {
     /// link / monitor / handler traffic is never lost while a client RPC
     /// drives). On disconnect the Node's peer cleanup runs and a synthetic
     /// `Closed` is returned so the client's drive loop sees NodeDown.
-    ///
-    /// See ADR 0025 (amended) for the split rationale.
     pub(crate) fn poll_peer_for_client(
         &mut self,
         peer: &NodeName,
@@ -1713,10 +1711,7 @@ impl NodeCore {
     /// an alias the Node itself owns; and the hosted client's `Rpc::on_event`
     /// drops any `AliasSend` whose alias is not in its `alias_index` via
     /// `correlate_alias_reply`'s lookup (returns `None`, no consumer-side
-    /// effect). The predicate is the OTP-faithful shape for when Node-side
-    /// alias minting lands and a fallback routing destination becomes
-    /// available; until then it is forward-compatible scaffolding, not a
-    /// today-observable behaviour gap.
+    /// effect).
     pub(crate) fn is_rpc_reply(
         m: &DistMessage,
         self_pid: &Pid,
@@ -1827,11 +1822,6 @@ impl Node {
     /// TLS inbound connections should also set `tls_connect` for outbound.
     ///
     /// Returns `Ok(())` once the peer is connected (or was already connected).
-    ///
-    /// Note (NodeCore split): this previously returned `&mut DistConnection`.
-    /// The connection now lives inside the shared `Rc<RefCell<NodeCore>>` and a
-    /// `&mut` reference cannot outlive the cell borrow, so the return type is
-    /// now `Result<(), NodeError>`. No caller used the returned reference.
     pub fn connect(&mut self, peer: &NodeName) -> Result<(), NodeError> {
         if self.core.borrow().peer_registry.contains(peer) {
             return Ok(());
@@ -2002,14 +1992,14 @@ impl Node {
         self.core.borrow_mut().disconnect(peer)
     }
 
-    /// Start a Node-bound RPC client targeting `peer` (ADR 0022 / 0024 / 0025).
+    /// Start a Node-bound RPC client targeting `peer`.
     ///
     /// Allocates a real local pid + mailbox from this Node and binds a fresh
     /// [`Rpc`] to that pid via [`Rpc::with_self_pid`], so the wire
-    /// `from` / `group_leader` is a registered identity -- peer-side
-    /// `process_info` sees a live pid and IO routing is honest. Returns the
-    /// `Rpc`, a [`NodePeerHandle`] that shares this Node's connection to
-    /// `peer`, the allocated [`Pid`], and its [`Mailbox`].
+    /// `from` / `group_leader` is a registered identity: peer-side
+    /// `process_info` sees a live pid and IO routing uses a real local pid as
+    /// the sender. Returns the `Rpc`, a [`NodePeerHandle`] that shares this
+    /// Node's connection to `peer`, the allocated [`Pid`], and its [`Mailbox`].
     ///
     /// Drive RPCs with `erly_rpc_blocking::drive(&mut handle, &mut rpc, ..)`:
     /// the handle reads `peer`'s socket, returns this client's replies, and
@@ -2019,7 +2009,7 @@ impl Node {
     ///
     /// Replies must be alias-based (`rpc:call` / `gen_server:call` / `erpc`);
     /// the legacy `rpc:server_call`'s bare-`Send` reply is not supported
-    /// Node-hosted (it routes to the mailbox). See ADR 0025.
+    /// Node-hosted (it routes to the mailbox).
     ///
     /// `spawn_negotiated` must reflect whether the peer negotiated
     /// `DFLAG_SPAWN` (required for the erpc entry points).
@@ -2036,9 +2026,9 @@ impl Node {
         Ok((rpc, handle, pid, mailbox))
     }
 
-    /// Start a Node-bound `erly-app-runtime-blocking` client targeting `peer`
-    /// (ADR 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`AppRuntimeClient`]
-    /// via its `with_adapter` entry point. `application` BIFs use the rex
+    /// Start a Node-bound `erly-app-runtime-blocking` client targeting `peer`.
+    /// Wraps the `Rpc` + [`NodePeerHandle`] in [`AppRuntimeClient`] via its
+    /// `with_adapter` entry point. `application` BIFs use the rex
     /// `gen_server:call` path (no spawn negotiation), matching
     /// `AppRuntimeClient::connect`.
     ///
@@ -2056,8 +2046,8 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-code-blocking` client targeting `peer` (ADR
-    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`CodeClient`] via its
+    /// Start a Node-bound `erly-code-blocking` client targeting `peer`. Wraps
+    /// the `Rpc` + [`NodePeerHandle`] in [`CodeClient`] via its
     /// `with_adapter` entry point. `code` BIFs use the rex `gen_server:call`
     /// path (no spawn negotiation), matching `CodeClient::connect`.
     ///
@@ -2075,8 +2065,8 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-cprof-blocking` client targeting `peer` (ADR
-    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`CprofClient`] via its
+    /// Start a Node-bound `erly-cprof-blocking` client targeting `peer`. Wraps
+    /// the `Rpc` + [`NodePeerHandle`] in [`CprofClient`] via its
     /// `with_adapter` entry point. `cprof` BIFs use the rex `gen_server:call`
     /// path (no spawn negotiation), matching `CprofClient::connect`.
     ///
@@ -2094,8 +2084,8 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-eprof-blocking` client targeting `peer` (ADR
-    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`EprofClient`] via its
+    /// Start a Node-bound `erly-eprof-blocking` client targeting `peer`. Wraps
+    /// the `Rpc` + [`NodePeerHandle`] in [`EprofClient`] via its
     /// `with_adapter` entry point. `eprof` BIFs use the rex `gen_server:call`
     /// path (no spawn negotiation), matching `EprofClient::connect`.
     ///
@@ -2113,8 +2103,8 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-file-blocking` client targeting `peer` (ADR
-    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`FileClient`] via its
+    /// Start a Node-bound `erly-file-blocking` client targeting `peer`. Wraps
+    /// the `Rpc` + [`NodePeerHandle`] in [`FileClient`] via its
     /// `with_adapter` entry point. `file` BIFs use the rex `gen_server:call`
     /// path (no spawn negotiation), matching `FileClient::connect`.
     ///
@@ -2132,8 +2122,8 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-fprof-blocking` client targeting `peer` (ADR
-    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`FprofClient`] via its
+    /// Start a Node-bound `erly-fprof-blocking` client targeting `peer`. Wraps
+    /// the `Rpc` + [`NodePeerHandle`] in [`FprofClient`] via its
     /// `with_adapter` entry point. `fprof` BIFs use the rex `gen_server:call`
     /// path (no spawn negotiation), matching `FprofClient::connect`.
     ///
@@ -2151,8 +2141,8 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-global-blocking` client targeting `peer` (ADR
-    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`GlobalClient`] via its
+    /// Start a Node-bound `erly-global-blocking` client targeting `peer`. Wraps
+    /// the `Rpc` + [`NodePeerHandle`] in [`GlobalClient`] via its
     /// `with_adapter` entry point. `global` BIFs use the rex `gen_server:call`
     /// path (no spawn negotiation), matching `GlobalClient::connect`.
     ///
@@ -2170,9 +2160,9 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-instrument-blocking` client targeting `peer`
-    /// (ADR 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`InstrumentClient`]
-    /// via its `with_adapter` entry point. `instrument` BIFs use the rex
+    /// Start a Node-bound `erly-instrument-blocking` client targeting `peer`.
+    /// Wraps the `Rpc` + [`NodePeerHandle`] in [`InstrumentClient`] via its
+    /// `with_adapter` entry point. `instrument` BIFs use the rex
     /// `gen_server:call` path (no spawn negotiation), matching
     /// `InstrumentClient::connect`.
     ///
@@ -2190,8 +2180,8 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-msacc-blocking` client targeting `peer` (ADR
-    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`MsaccClient`] via its
+    /// Start a Node-bound `erly-msacc-blocking` client targeting `peer`. Wraps
+    /// the `Rpc` + [`NodePeerHandle`] in [`MsaccClient`] via its
     /// `with_adapter` entry point. `msacc` BIFs use the rex `gen_server:call`
     /// path (no spawn negotiation), matching `MsaccClient::connect`.
     ///
@@ -2209,9 +2199,9 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-net-kernel-blocking` client targeting `peer`
-    /// (ADR 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`NetKernelClient`]
-    /// via its `with_adapter` entry point. `net_kernel` BIFs use the rex
+    /// Start a Node-bound `erly-net-kernel-blocking` client targeting `peer`.
+    /// Wraps the `Rpc` + [`NodePeerHandle`] in [`NetKernelClient`] via its
+    /// `with_adapter` entry point. `net_kernel` BIFs use the rex
     /// `gen_server:call` path (no spawn negotiation), matching
     /// `NetKernelClient::connect`.
     ///
@@ -2229,8 +2219,8 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-pg-blocking` client targeting `peer` (ADR
-    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`PgClient`] via its
+    /// Start a Node-bound `erly-pg-blocking` client targeting `peer`. Wraps
+    /// the `Rpc` + [`NodePeerHandle`] in [`PgClient`] via its
     /// `with_adapter` entry point. `pg` BIFs use the rex `gen_server:call`
     /// path (no spawn negotiation), matching `PgClient::connect`.
     ///
@@ -2244,9 +2234,9 @@ impl Node {
         Ok((PgClient::with_adapter(handle, rpc, peer_info), pid, mailbox))
     }
 
-    /// Start a Node-bound `erly-port-info-blocking` client targeting `peer`
-    /// (ADR 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`PortInfoClient`]
-    /// via its `with_adapter` entry point. `port_info` BIFs use the rex
+    /// Start a Node-bound `erly-port-info-blocking` client targeting `peer`.
+    /// Wraps the `Rpc` + [`NodePeerHandle`] in [`PortInfoClient`] via its
+    /// `with_adapter` entry point. `port_info` BIFs use the rex
     /// `gen_server:call` path (no spawn negotiation), matching
     /// `PortInfoClient::connect`.
     ///
@@ -2264,16 +2254,14 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-process-info-blocking` client targeting `peer`
-    /// (ADR 0025). The representative phase-9.5 `-blocking` family hosted on the
-    /// Node; the remaining families ship per-family on demand under the same
-    /// pattern (see `docs/crates/erly-node-blocking.md`).
+    /// Start a Node-bound `erly-process-info-blocking` client targeting `peer`.
     ///
     /// Like [`Node::start_rpc`] but wraps the `Rpc` + [`NodePeerHandle`] in the
     /// family's typed client via its `with_adapter` entry point, so the
     /// consumer calls `ProcessInfoClient::info(..)` directly. `process_info`
     /// uses the rex `gen_server:call` path (no spawn negotiation), matching
-    /// `ProcessInfoClient::connect`.
+    /// `ProcessInfoClient::connect`. The same constructor shape hosts every
+    /// other `-blocking` BIF family on the Node.
     ///
     /// Returns [`NodeError::PeerNotConnected`] if `peer` has no live
     /// connection.
@@ -2289,9 +2277,9 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-supervisor-blocking` client targeting `peer`
-    /// (ADR 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`SupervisorClient`]
-    /// via its `with_adapter` entry point. `supervisor` BIFs use the rex
+    /// Start a Node-bound `erly-supervisor-blocking` client targeting `peer`.
+    /// Wraps the `Rpc` + [`NodePeerHandle`] in [`SupervisorClient`] via its
+    /// `with_adapter` entry point. `supervisor` BIFs use the rex
     /// `gen_server:call` path (no spawn negotiation), matching
     /// `SupervisorClient::connect`.
     ///
@@ -2309,8 +2297,8 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-sys-blocking` client targeting `peer` (ADR
-    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`SysClient`] via its
+    /// Start a Node-bound `erly-sys-blocking` client targeting `peer`. Wraps
+    /// the `Rpc` + [`NodePeerHandle`] in [`SysClient`] via its
     /// `with_adapter` entry point. `sys` BIFs use the rex `gen_server:call`
     /// path (no spawn negotiation), matching `SysClient::connect`.
     ///
@@ -2328,9 +2316,9 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-system-info-blocking` client targeting `peer`
-    /// (ADR 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`SystemInfoClient`]
-    /// via its `with_adapter` entry point. `system_info` BIFs use the rex
+    /// Start a Node-bound `erly-system-info-blocking` client targeting `peer`.
+    /// Wraps the `Rpc` + [`NodePeerHandle`] in [`SystemInfoClient`] via its
+    /// `with_adapter` entry point. `system_info` BIFs use the rex
     /// `gen_server:call` path (no spawn negotiation), matching
     /// `SystemInfoClient::connect`.
     ///
@@ -2348,8 +2336,8 @@ impl Node {
         ))
     }
 
-    /// Start a Node-bound `erly-trace-blocking` client targeting `peer` (ADR
-    /// 0025). Wraps the `Rpc` + [`NodePeerHandle`] in [`TraceClient`] via its
+    /// Start a Node-bound `erly-trace-blocking` client targeting `peer`. Wraps
+    /// the `Rpc` + [`NodePeerHandle`] in [`TraceClient`] via its
     /// `with_adapter` entry point. `trace` BIFs use the rex `gen_server:call`
     /// path (no spawn negotiation), matching `TraceClient::connect`.
     ///
@@ -2367,11 +2355,12 @@ impl Node {
         ))
     }
 
-    /// Shared Node-bound construction for `start_rpc` / `start_X_live`:
-    /// validates the peer is connected, allocates a real local pid + mailbox,
-    /// binds a fresh [`Rpc`] to that pid via [`Rpc::with_self_pid`], and builds
-    /// a [`NodePeerHandle`] sharing this Node's connection. Returns the peer's
-    /// [`PeerInfo`] too (the `-live` families' `with_adapter` takes it).
+    /// Shared Node-bound construction for `start_rpc` /
+    /// `start_<family>_blocking`: validates the peer is connected, allocates a
+    /// real local pid + mailbox, binds a fresh [`Rpc`] to that pid via
+    /// [`Rpc::with_self_pid`], and builds a [`NodePeerHandle`] sharing this
+    /// Node's connection. Returns the peer's [`PeerInfo`] too (the
+    /// `-blocking` families' `with_adapter` takes it).
     fn start_client_parts(
         &mut self,
         peer: &NodeName,
@@ -4276,7 +4265,7 @@ fn try_decode_rpc_call(request: &Term) -> Option<RpcCall> {
 }
 
 /// Build the `{badrpc, {'EXIT', {undef, [{Module, Function, Args, []}]}}}`
-/// reply for an rex `{call, ...}` whose MFA erly-node-blocking cannot execute.
+/// reply for a rex `{call, ...}` whose MFA erly-node-blocking cannot execute.
 ///
 /// This is the term a real OTP node returns when the requested function is
 /// not loaded: `rpc:execute_call/3` (rpc.erl:306-323) wraps the `undef`
@@ -4409,7 +4398,7 @@ fn global_phase_kind(phase: &GlobalPhase) -> GlobalPhaseKind {
 #[cfg(test)]
 mod client_split_tests {
     //! Unit coverage for the `NodeCore::is_rpc_reply` split classifier that
-    //! `NodePeerHandle::poll` uses (ADR 0025). Documents exactly which inbound
+    //! `NodePeerHandle::poll` uses. Documents exactly which inbound
     //! messages a Node-hosted client's `Rpc` claims vs which route to the Node.
     use super::*;
 

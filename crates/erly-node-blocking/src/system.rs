@@ -3,13 +3,11 @@ use erly_symbols::Pid;
 
 /// The decoded inbound `sys` system message.
 ///
-/// Lifted into `erly-node-substrate` (ADR 0034) as the canonical home so the
-/// trait's `SubstrateEvent::SysCall` contract and every implementor share one
-/// definition; re-exported here so existing consumer import paths
-/// (`erly_node_blocking::SystemMessage`) keep working unchanged. The
-/// node-side [`SystemMessageHandler`] and [`SystemMessageKind`] stay here --
-/// they are Node config / event-classifier types, not part of the substrate
-/// contract.
+/// Re-exported from `erly-node-substrate`, the canonical home so the
+/// `NodeSubstrate` trait's `SubstrateEvent::SysCall` contract and every
+/// implementor share one definition. The node-side [`SystemMessageHandler`]
+/// and [`SystemMessageKind`] stay here: they are Node config / event-classifier
+/// types, not part of the substrate contract.
 pub use erly_node_substrate::SystemMessage;
 
 /// Consumer-supplied handler for `sys`-protocol system messages.

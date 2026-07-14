@@ -18,7 +18,7 @@ pub struct NodeConfig {
     pub mode: NodeMode,
     /// Address to bind the dist TCP listener on. Port 0 = OS-assigned.
     pub bind: SocketAddr,
-    /// Node creation counter. Must not be zero (ADR 0012).
+    /// Node creation counter. Must not be zero.
     pub creation: u32,
     /// EPMD connection options used during listener registration.
     ///
@@ -54,8 +54,9 @@ pub struct NodeConfig {
     /// on the same node is not supported (and not what OTP does). When `None`
     /// (the default), the node uses plaintext TCP distribution.
     ///
-    /// See `docs/crates/erly-node-blocking.md` for the design decision (enum-over-
-    /// generics, node-side EPMD registration for TLS, deferred OTP differential).
+    /// The design uses an enum-over-generics listener (plaintext or TLS) and
+    /// performs EPMD registration on the Node side when TLS is enabled, so the
+    /// registration lifetime matches the listener's.
     pub tls: Option<erly_erldist_tls_blocking::TlsAcceptOptions>,
 
     /// Optional TLS outbound connect configuration.
@@ -83,7 +84,7 @@ pub struct NodeConfig {
     /// never replies to accumulate in the stash indefinitely. The requesting
     /// peer's `spawn_request` / `erpc:call` will hang until its own timeout
     /// fires or the peer disconnects (which prunes the stash entry via
-    /// `on_peer_disconnect`). This is OTP-faithful for an unanswered
+    /// `on_peer_disconnect`). This matches OTP for an unanswered
     /// `spawn_request`.
     ///
     /// When `Some(d)`, each poll sweeps the stash and auto-refuses any entry
@@ -103,12 +104,12 @@ pub struct NodeConfig {
 impl NodeConfig {
     /// Validate the configuration. Returns `Err` if any field violates an
     /// invariant. In particular, `creation == 0` is rejected: identity
-    /// types accept creation=0 for decoding messages from old peers (ADR 0012),
-    /// but a node registering itself with creation=0 is invalid.
+    /// types accept creation=0 for decoding messages from old peers, but a
+    /// node registering itself with creation=0 is invalid.
     pub fn validate(&self) -> Result<(), NodeError> {
         if self.creation == 0 {
             return Err(NodeError::InvalidConfig {
-                reason: "creation must not be zero; a node registering itself with creation=0 is invalid (ADR 0012)".to_string(),
+                reason: "creation must not be zero; a node registering itself with creation=0 is invalid".to_string(),
             });
         }
         Ok(())

@@ -1,4 +1,4 @@
-//! Inbound spawn-request handling (ADR 0034/0035 follow-on, event model).
+//! Inbound spawn-request handling.
 //!
 //! The value types (`SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse`)
 //! live in `erly-node-substrate` so the seam can model the inbound
@@ -11,11 +11,9 @@
 //! the request ref. The consumer replies -- accept or refuse -- via
 //! [`Node::reply_spawn_request`](crate::Node::reply_spawn_request) (with
 //! `&mut Node`, from the drive loop). The node owns the stashed reply context;
-//! there is no synchronous `SpawnHandler` callback and no `Send + Sync` reply
-//! handle (the ADR-0023 `NodeReplyHandle` mechanism was superseded by the event
-//! model -- a host has `&mut` in its drive loop, and a worker thread that
-//! computes a reply hands it back to the owning thread rather than replying
-//! through a node handle).
+//! there is no synchronous spawn-handler callback and no `Send + Sync` reply
+//! handle. A worker thread that computes a reply hands it back to the owning
+//! thread rather than replying through a node handle.
 
 use std::time::Instant;
 

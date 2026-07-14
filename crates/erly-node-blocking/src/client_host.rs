@@ -1,20 +1,20 @@
 //! `NodePeerHandle`: the [`Adapter`] a Node-hosted client drives.
 //!
 //! Returned (alongside an [`Rpc`](erly_rpc::Rpc), pid, and mailbox) by
-//! [`Node::start_rpc`](crate::Node::start_rpc) and the forthcoming
-//! `Node::start_X_live` constructors. It implements [`Adapter`] over a shared
-//! handle to the Node's internals (`Rc<RefCell<NodeCore>>`), so the existing
-//! blocking drive loop (`erly_rpc_blocking::drive`) and the phase-9.5 `-live`
-//! clients can drive it unchanged.
+//! [`Node::start_rpc`](crate::Node::start_rpc) and the
+//! `Node::start_<family>_blocking` constructors. It implements [`Adapter`]
+//! over a shared handle to the Node's internals (`Rc<RefCell<NodeCore>>`), so
+//! the existing blocking drive loop (`erly_rpc_blocking::drive`) and the
+//! Node-hosted `-blocking` clients can drive it unchanged.
 //!
 //! Its `poll` does the split-routing the design hinges on: the client's RPC
 //! replies are returned to the drive loop; every other inbound event is
 //! dispatched into the Node's normal routing (mailboxes, links, monitors,
 //! handlers) so the Node never loses its own traffic while a client RPC
-//! drives. See `docs/decisions/0025-*.md` (amended) for the rationale.
+//! drives.
 //!
 //! Node-hosted clients are `!Send` (the Node is single-threaded by design;
-//! cross-thread use is the actor pattern -- message the Node's thread, do not
+//! cross-thread use is the actor pattern: message the Node's thread, do not
 //! lock it). Dropping the handle releases the Node-allocated pid.
 
 use std::cell::RefCell;
@@ -53,7 +53,7 @@ impl AdapterWaker for NodePeerHandleWaker {
 
 /// An [`Adapter`] bound to one peer connection owned by a hosting `Node`.
 ///
-/// See the module docs and ADR 0025.
+/// See the module docs for the split-routing rationale.
 pub struct NodePeerHandle {
     core: Rc<RefCell<NodeCore>>,
     peer: NodeName,
@@ -62,8 +62,8 @@ pub struct NodePeerHandle {
 
 impl NodePeerHandle {
     /// Build a handle sharing `core`, targeting `peer`, on behalf of the
-    /// client bound to `self_pid`. Constructed only by the `Node::start_X`
-    /// methods.
+    /// client bound to `self_pid`. Constructed only by the
+    /// `Node::start_<family>_blocking` constructors.
     pub(crate) fn new(core: Rc<RefCell<NodeCore>>, peer: NodeName, self_pid: Pid) -> Self {
         Self {
             core,

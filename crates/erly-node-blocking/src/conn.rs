@@ -4,7 +4,7 @@
 //! [`erly_erldist_blocking::DistConnection`] or a
 //! [`erly_erldist_tls_blocking::TlsDistConnection`] in the same
 //! [`crate::peers::PeerEntry`] without making `Node` / `NodePeerHandle` /
-//! `Node::start_X` generic.
+//! the `start_<family>_blocking` constructors generic.
 //!
 //! ## Homogeneity invariant
 //!
@@ -33,9 +33,11 @@ use erly_erldist_tls_blocking::{TlsDistBlockingError, TlsDistConnection};
 /// and TLS dist peers.
 ///
 /// Used as the [`erly_erldist::Adapter::Error`] type on [`NodePeerHandle`].
-/// Keeps the typed inner errors intact rather than stringifying them (see
-/// `docs/stewardship/resilience.md`). `is_peer_not_responding()` bridges the
-/// variant-specific sentinel so callers do not need to pattern-match twice.
+/// Keeps the typed inner errors intact rather than stringifying them, so
+/// callers can downcast via [`Error::source`](std::error::Error::source) to
+/// recover the underlying plaintext or TLS error.
+/// `is_peer_not_responding()` bridges the variant-specific sentinel so callers
+/// do not need to pattern-match twice.
 ///
 /// [`NodePeerHandle`]: crate::NodePeerHandle
 #[derive(Debug)]

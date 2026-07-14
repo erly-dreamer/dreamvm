@@ -1,4 +1,4 @@
-//! `From<MailboxEvent> for SubstrateEvent` (ADR 0034).
+//! `From<MailboxEvent> for SubstrateEvent`.
 //!
 //! The driver-supplied bridge: a consumer's poll loop drains concrete
 //! [`MailboxEvent`]s from a [`Mailbox`](crate::Mailbox) and converts each into
@@ -7,9 +7,7 @@
 //!
 //! Peer lifecycle (`NodeUp` / `NodeDown`) is delivered on the separate
 //! `NodeEvent` stream from `Node::poll`, not in the mailbox. The blocking node
-//! never enqueues `NodeUp` or `NodeDown` into a pid's mailbox; those events
-//! can be re-added intentionally later if/when `net_kernel:monitor_nodes`
-//! delivery is designed for this substrate.
+//! does not enqueue `NodeUp` or `NodeDown` into a pid's mailbox.
 
 use erly_node_substrate::{SubstrateEvent, try_strip_gen_cast};
 

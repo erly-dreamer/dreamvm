@@ -1,9 +1,10 @@
-//! `impl NodeSubstrate for Node` (ADR 0034).
+//! `impl NodeSubstrate for Node`.
 //!
 //! Maps each [`NodeSubstrate`] trait method onto the existing `Node` method.
-//! The impl is thin because the operation surface is a near-mechanical lift of
-//! today's `impl Node { … }`: the only new Node surface this seam required was
-//! the unnamed [`Node::spawn_local`] counterpart of `spawn_local_named`.
+//! The impl is thin because the operation surface mirrors `impl Node { ... }`;
+//! the one piece of Node surface the trait required beyond what `Node` already
+//! exposed was the unnamed [`Node::spawn_local`] counterpart of
+//! `spawn_local_named`.
 //!
 //! The substrate-neutral [`SpawnOptions`] maps onto the Node's `MailboxOptions`
 //! with the unbounded overflow policy (matching OTP's unbounded mailbox
