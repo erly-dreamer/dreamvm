@@ -13,10 +13,11 @@ The project keeps the boundary in three places:
 
 ## Prerequisites
 
-Assembly needs a distribution build of `dreamvm` on `PATH`, Rust, and rebar3.
-rebar3 remains a build-host tool. Its Erlang subprocesses run through DREAM's
-compatibility commands, so the assembled executable does not depend on the
-build host's OTP installation at runtime.
+Assembly needs a distribution build of `dreamvm` on `PATH` and Rust. DREAM uses
+the pinned rebar3 from its verified cache, imports a matching host executable,
+or downloads the checked official release. rebar3's Erlang subprocesses run
+through DREAM's compatibility commands, so a separate OTP installation is not
+required.
 
 From this directory:
 

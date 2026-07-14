@@ -541,6 +541,23 @@ struct PinnedTool {
     version_prefix: &'static str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemotePayload {
+    Executable,
+    TarGz,
+    Zip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteToolArtifact {
+    url: String,
+    sha256: &'static str,
+    payload: RemotePayload,
+}
+
+const MAX_REMOTE_TOOL_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_REMOTE_TOOL_EXECUTABLE_BYTES: u64 = 64 * 1024 * 1024;
+
 const REBAR3_TOOL: PinnedTool = PinnedTool {
     name: "rebar3",
     label: "rebar3",
@@ -591,7 +608,12 @@ fn select_producer_tool_cache(
         if root.is_empty() {
             return Err(format!("{PRODUCER_TOOL_CACHE_ENV} must not be empty"));
         }
-        return Ok(PathBuf::from(root));
+        return std::path::absolute(root).map_err(|error| {
+            format!(
+                "cannot resolve {PRODUCER_TOOL_CACHE_ENV}={}: {error}",
+                Path::new(root).display()
+            )
+        });
     }
     if let Some(root) = xdg_cache_home.filter(|root| !root.is_empty()) {
         let root = PathBuf::from(root);
@@ -624,6 +646,16 @@ fn resolve_pinned_tool_from(
     candidate: Option<&Path>,
     producer_path: &std::ffi::OsStr,
 ) -> Result<PathBuf, BuildError> {
+    resolve_pinned_tool(tool, cache_root, candidate, producer_path, true)
+}
+
+fn resolve_pinned_tool(
+    tool: &PinnedTool,
+    cache_root: &Path,
+    candidate: Option<&Path>,
+    producer_path: &std::ffi::OsStr,
+    allow_download: bool,
+) -> Result<PathBuf, BuildError> {
     let version = pinned_tool_version(tool.pin_key).ok_or_else(|| {
         BuildError::BadProducer(format!(
             "the DREAM distribution has no {} pin for {}; rebuild it from a complete source bundle",
@@ -644,6 +676,24 @@ fn resolve_pinned_tool_from(
     };
 
     let Some(candidate) = candidate else {
+        if allow_download {
+            return acquire_remote_tool(
+                cache_root,
+                tool,
+                &version,
+                &reference,
+                producer_path,
+            )
+            .map_err(|remote_error| {
+                let cache_detail = cache_problem
+                    .map(|problem| format!(" The cached entry is unusable: {problem}."))
+                    .unwrap_or_default();
+                BuildError::BadProducer(format!(
+                    "cannot acquire the pinned {} {version}.{cache_detail} {remote_error}. Set this [[beam_projects]] entry's `tool` to use a local executable",
+                    tool.label
+                ))
+            });
+        }
         let cache_detail = cache_problem
             .map(|problem| format!(" The cached entry is unusable: {problem}."))
             .unwrap_or_default();
@@ -655,8 +705,252 @@ fn resolve_pinned_tool_from(
         )));
     };
 
-    verify_tool_version(tool, &version, candidate, producer_path)?;
-    import_tool(cache_root, tool, &version, candidate, &reference)
+    match verify_tool_version(tool, &version, candidate, producer_path) {
+        Ok(()) => import_tool(cache_root, tool, &version, candidate, &reference),
+        Err(candidate_error) if allow_download => acquire_remote_tool(
+            cache_root,
+            tool,
+            &version,
+            &reference,
+            producer_path,
+        )
+        .map_err(|remote_error| {
+            BuildError::BadProducer(format!(
+                "cannot acquire the pinned {} {version}: the build-host executable is unusable ({candidate_error}); {remote_error}. Set this [[beam_projects]] entry's `tool` to use a local executable",
+                tool.label
+            ))
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+fn remote_tool_artifact(tool: &PinnedTool, version: &str) -> Result<RemoteToolArtifact, String> {
+    // Keep these versions and published release-asset digests paired with the
+    // repository pins. An unknown pin or platform fails closed.
+    if tool.name == "rebar3" && version == "3.25.1" && std::env::consts::OS != "windows" {
+        return Ok(RemoteToolArtifact {
+            url: format!("https://github.com/erlang/rebar3/releases/download/{version}/rebar3"),
+            sha256: "924576737f0d3098e1fa4691e6f542bf61036d234c61ebdc18aafef8e2bccf67",
+            payload: RemotePayload::Executable,
+        });
+    }
+
+    let (target, sha256, payload) = match (
+        tool.name,
+        version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ) {
+        ("gleam", "1.15.0", "linux", "x86_64") => (
+            "x86_64-unknown-linux-musl",
+            "b941e256b65630f89ae0d488b9681ae2f3e800a6a22a460ac334d62cd1a10ba3",
+            RemotePayload::TarGz,
+        ),
+        ("gleam", "1.15.0", "linux", "aarch64") => (
+            "aarch64-unknown-linux-musl",
+            "72aae823719c85f6daf0b01003bbe1a33d6a120d2c30c5a7543bd4dea69869a8",
+            RemotePayload::TarGz,
+        ),
+        ("gleam", "1.15.0", "macos", "x86_64") => (
+            "x86_64-apple-darwin",
+            "d5362d30830646c0706f3a42cb0dc86e71a4371edf274f4db172f12e937bfc07",
+            RemotePayload::TarGz,
+        ),
+        ("gleam", "1.15.0", "macos", "aarch64") => (
+            "aarch64-apple-darwin",
+            "aa440d698f50374d3c908dd8e3ab1d62ad9b58912cd9e47924212239f76f65ef",
+            RemotePayload::TarGz,
+        ),
+        ("gleam", "1.15.0", "windows", "x86_64") => (
+            "x86_64-pc-windows-msvc",
+            "df087eca557d2c5a554ae9d45a42f9d1583541feba2818d9088f50cc9523783c",
+            RemotePayload::Zip,
+        ),
+        ("gleam", "1.15.0", "windows", "aarch64") => (
+            "aarch64-pc-windows-msvc",
+            "ef7b1804b8b33840a8e9f6a042fb9761edd8d0d22cb68398d2406a028f9b6058",
+            RemotePayload::Zip,
+        ),
+        _ => {
+            return Err(format!(
+                "DREAM has no checked official download for {} {version} on {}-{}",
+                tool.label,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ));
+        }
+    };
+    let extension = if payload == RemotePayload::Zip {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    Ok(RemoteToolArtifact {
+        url: format!(
+            "https://github.com/gleam-lang/gleam/releases/download/v{version}/gleam-v{version}-{target}.{extension}"
+        ),
+        sha256,
+        payload,
+    })
+}
+
+fn acquire_remote_tool(
+    cache_root: &Path,
+    tool: &PinnedTool,
+    version: &str,
+    reference: &Path,
+    producer_path: &std::ffi::OsStr,
+) -> Result<PathBuf, String> {
+    let artifact = remote_tool_artifact(tool, version)?;
+    eprintln!(
+        "dreamvm build: downloading pinned {} {version} from {}",
+        tool.label, artifact.url
+    );
+    let archive = download_remote_tool(&artifact.url)?;
+    let actual = sha256_hex(&archive);
+    if actual != artifact.sha256 {
+        return Err(format!(
+            "downloaded {} has SHA-256 {actual}, expected {}",
+            artifact.url, artifact.sha256
+        ));
+    }
+    let executable = extract_remote_tool(tool, artifact.payload, &archive)?;
+    let temporary = tempfile::Builder::new()
+        .prefix("dreamvm-tool-")
+        .tempdir()
+        .map_err(|error| format!("cannot create a temporary tool directory: {error}"))?;
+    let mut file_name = std::ffi::OsString::from(tool.name);
+    file_name.push(std::env::consts::EXE_SUFFIX);
+    let candidate = temporary.path().join(file_name);
+    std::fs::write(&candidate, executable)
+        .map_err(|error| format!("cannot stage {}: {error}", candidate.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("cannot make {} executable: {error}", candidate.display()))?;
+    }
+    verify_tool_version(tool, version, &candidate, producer_path)
+        .map_err(|error| error.to_string())?;
+    import_tool(cache_root, tool, version, &candidate, reference).map_err(|error| error.to_string())
+}
+
+fn download_remote_tool(url: &str) -> Result<Vec<u8>, String> {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5 * 60)))
+        .user_agent("dreamvm-build")
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|error| format!("cannot download {url}: {error}"))?;
+    response
+        .body_mut()
+        .with_config()
+        .limit(MAX_REMOTE_TOOL_ARCHIVE_BYTES as u64 + 1)
+        .read_to_vec()
+        .map_err(|error| format!("cannot read {url}: {error}"))
+        .and_then(|bytes| {
+            if bytes.len() > MAX_REMOTE_TOOL_ARCHIVE_BYTES {
+                Err(format!(
+                    "{url} exceeds the {} byte tool archive limit",
+                    MAX_REMOTE_TOOL_ARCHIVE_BYTES
+                ))
+            } else {
+                Ok(bytes)
+            }
+        })
+}
+
+fn extract_remote_tool(
+    tool: &PinnedTool,
+    payload: RemotePayload,
+    bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    match payload {
+        RemotePayload::Executable => read_remote_executable(bytes),
+        RemotePayload::TarGz => extract_tar_gz_executable(tool, bytes),
+        RemotePayload::Zip => extract_zip_executable(tool, bytes),
+    }
+}
+
+fn read_remote_executable(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.len() as u64 > MAX_REMOTE_TOOL_EXECUTABLE_BYTES {
+        return Err(format!(
+            "downloaded executable exceeds the {MAX_REMOTE_TOOL_EXECUTABLE_BYTES} byte limit"
+        ));
+    }
+    Ok(bytes.to_vec())
+}
+
+fn extract_tar_gz_executable(tool: &PinnedTool, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+    let mut archive = tar::Archive::new(decoder);
+    let mut executable = None;
+    for entry in archive
+        .entries()
+        .map_err(|error| format!("cannot read downloaded {} archive: {error}", tool.label))?
+    {
+        let mut entry = entry
+            .map_err(|error| format!("cannot read downloaded {} entry: {error}", tool.label))?;
+        let path = entry
+            .path()
+            .map_err(|error| format!("cannot read downloaded {} path: {error}", tool.label))?;
+        if path != Path::new(tool.name) {
+            continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err(format!("downloaded {} entry is not a file", tool.label));
+        }
+        if executable.is_some() {
+            return Err(format!(
+                "downloaded {} archive contains more than one {} entry",
+                tool.label, tool.name
+            ));
+        }
+        executable = Some(read_limited_executable(&mut entry, tool.label)?);
+    }
+    executable.ok_or_else(|| {
+        format!(
+            "downloaded {} archive does not contain {}",
+            tool.label, tool.name
+        )
+    })
+}
+
+fn extract_zip_executable(tool: &PinnedTool, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|error| format!("cannot read downloaded {} archive: {error}", tool.label))?;
+    let mut file_name = String::from(tool.name);
+    file_name.push_str(std::env::consts::EXE_SUFFIX);
+    let mut file = archive.by_name(&file_name).map_err(|error| {
+        format!(
+            "downloaded {} archive does not contain {file_name}: {error}",
+            tool.label
+        )
+    })?;
+    if !file.is_file() {
+        return Err(format!(
+            "downloaded {} entry {file_name} is not a file",
+            tool.label
+        ));
+    }
+    read_limited_executable(&mut file, tool.label)
+}
+
+fn read_limited_executable(reader: &mut impl Read, label: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_REMOTE_TOOL_EXECUTABLE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read downloaded {label} executable: {error}"))?;
+    if bytes.len() as u64 > MAX_REMOTE_TOOL_EXECUTABLE_BYTES {
+        return Err(format!(
+            "downloaded {label} executable exceeds the {MAX_REMOTE_TOOL_EXECUTABLE_BYTES} byte limit"
+        ));
+    }
+    Ok(bytes)
 }
 
 fn cached_tool(
@@ -1827,6 +2121,11 @@ mod tests {
 
     #[test]
     fn producer_tool_cache_uses_xdg_then_home() {
+        assert!(
+            select_producer_tool_cache(Some(std::ffi::OsStr::new("local-cache")), None, None,)
+                .unwrap()
+                .is_absolute()
+        );
         assert_eq!(
             select_producer_tool_cache(
                 None,
@@ -1879,7 +2178,7 @@ mod tests {
             resolve_pinned_tool_from(&GLEAM_TOOL, cache.path(), Some(&gleam), &path).unwrap();
         std::fs::write(&acquired, b"damaged").unwrap();
 
-        let error = resolve_pinned_tool_from(&GLEAM_TOOL, cache.path(), None, &path)
+        let error = resolve_pinned_tool(&GLEAM_TOOL, cache.path(), None, &path, false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("cached entry is unusable"), "{error}");
@@ -1889,14 +2188,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn acquisition_rejects_a_host_tool_that_does_not_match_the_pin() {
+    fn offline_acquisition_rejects_a_host_tool_that_does_not_match_the_pin() {
         let host = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let gleam = host.path().join("gleam");
         write_executable(&gleam, "#!/bin/sh\necho 'gleam 1.14.0'\n");
         let path = std::env::join_paths([host.path()]).unwrap();
 
-        let error = resolve_pinned_tool_from(&GLEAM_TOOL, cache.path(), Some(&gleam), &path)
+        let error = resolve_pinned_tool(&GLEAM_TOOL, cache.path(), Some(&gleam), &path, false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("pinned version 1.15.0"), "{error}");
@@ -1908,6 +2207,102 @@ mod tests {
     fn producer_tool_versions_come_from_the_repository_pins() {
         assert_eq!(pinned_tool_version("rebar").as_deref(), Some("3.25.1"));
         assert_eq!(pinned_tool_version("gleam").as_deref(), Some("1.15.0"));
+    }
+
+    #[test]
+    fn pinned_tool_downloads_name_an_official_checked_asset() {
+        let rebar = remote_tool_artifact(&REBAR3_TOOL, "3.25.1");
+        if std::env::consts::OS == "windows" {
+            assert!(rebar.is_err());
+        } else {
+            let rebar = rebar.unwrap();
+            assert_eq!(rebar.payload, RemotePayload::Executable);
+            assert!(rebar.url.starts_with("https://github.com/erlang/rebar3/"));
+            assert_eq!(rebar.sha256.len(), 64);
+        }
+
+        let gleam = remote_tool_artifact(&GLEAM_TOOL, "1.15.0");
+        if matches!(std::env::consts::ARCH, "x86_64" | "aarch64")
+            && matches!(std::env::consts::OS, "linux" | "macos" | "windows")
+        {
+            let gleam = gleam.unwrap();
+            assert!(
+                gleam
+                    .url
+                    .starts_with("https://github.com/gleam-lang/gleam/")
+            );
+            assert_eq!(gleam.sha256.len(), 64);
+        } else {
+            assert!(gleam.is_err());
+        }
+    }
+
+    #[test]
+    fn gleam_tarball_extraction_reads_only_the_named_regular_file() {
+        use std::io::Write as _;
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut archive = tar::Builder::new(&mut encoder);
+            let bytes = b"gleam compiler";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, "gleam", bytes.as_slice())
+                .unwrap();
+            archive.finish().unwrap();
+        }
+        encoder.flush().unwrap();
+        let tarball = encoder.finish().unwrap();
+
+        assert_eq!(
+            extract_remote_tool(&GLEAM_TOOL, RemotePayload::TarGz, &tarball).unwrap(),
+            b"gleam compiler"
+        );
+    }
+
+    #[test]
+    fn gleam_zip_extraction_reads_only_the_named_regular_file() {
+        use std::io::Write as _;
+
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        archive
+            .start_file(
+                format!("gleam{}", std::env::consts::EXE_SUFFIX),
+                zip::write::FileOptions::default(),
+            )
+            .unwrap();
+        archive.write_all(b"gleam compiler").unwrap();
+        let archive = archive.finish().unwrap().into_inner();
+
+        assert_eq!(
+            extract_remote_tool(&GLEAM_TOOL, RemotePayload::Zip, &archive).unwrap(),
+            b"gleam compiler"
+        );
+    }
+
+    #[test]
+    fn remote_tool_download_has_a_bounded_http_body() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntool")
+                .unwrap();
+        });
+
+        assert_eq!(
+            download_remote_tool(&format!("http://{address}/tool")).unwrap(),
+            b"tool"
+        );
+        server.join().unwrap();
     }
 
     #[test]

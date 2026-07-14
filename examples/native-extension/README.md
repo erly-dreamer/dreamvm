@@ -25,7 +25,10 @@ terms seen on the other side.
 
 ## Run it
 
-Assembly needs a distribution build of `dreamvm` on `PATH`, Rust, and rebar3.
+Assembly needs a distribution build of `dreamvm` on `PATH` and Rust. DREAM
+acquires its pinned rebar3 release when the verified cache and build host do
+not already provide it.
+
 From this directory:
 
 ```console

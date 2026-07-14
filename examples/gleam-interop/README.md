@@ -16,8 +16,9 @@ The project keeps the boundary small:
 
 ## Run it
 
-You need a distribution build of `dreamvm` on `PATH`, Rust, and the Gleam
-version pinned by DREAM's `mise.toml`. During assembly, Gleam's Erlang compiler
+You need a distribution build of `dreamvm` on `PATH` and Rust. DREAM uses the
+pinned Gleam compiler from its verified cache, imports a matching host
+executable, or downloads the checked official release. Gleam's Erlang compiler
 subprocesses run through the distribution executable, so a separate Erlang
 installation is not required. Building that distribution executable from the
 DREAM checkout has its own toolchain requirements.

@@ -439,6 +439,8 @@ ciborium = "0.2"
 # `zlib:inflateSetDictionary/2` BIFs. Guarded by the
 # `zlib_oracle_compression_output_is_byte_exact_with_otp` differential test.
 flate2 = { version = "1", features = ["zlib"], default-features = false }
+tar = "0.4"
+ureq = { version = "3.3", default-features = false, features = ["rustls"] }
 # Persistent HAMT-backed HashMap for large maps (>32 entries, Repr::HamtMap).
 # `imbl` is the actively maintained fork of the archived `im` 15.x crate;
 # the public API is identical (same HashMap, same insert/get/contains_key/iter

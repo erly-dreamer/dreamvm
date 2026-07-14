@@ -99,6 +99,11 @@ tempfile = { workspace = true }
 # `dreamvm build` extracts the bundled unpublished DREAM + erly workspaces
 # into the generated Cargo project so ejected projects remain copyable.
 zip = { workspace = true }
+# Pinned producer tools are downloaded from their official release assets when
+# neither the verified cache nor a matching host executable is available.
+flate2 = { workspace = true }
+tar = { workspace = true }
+ureq = { workspace = true }
 # `dreamvm lint` / the `dreamvm build` warn hook (E6, docs/rust-interop/13-lints.md):
 # the Tier-A footgun scanner parses each native `.rs` with `syn` and walks it with
 # the `visit` recursor. `span-locations` on `proc-macro2` turns node spans into the

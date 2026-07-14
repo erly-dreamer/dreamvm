@@ -106,8 +106,8 @@ pub struct Rebar3ProjectSection {
     #[serde(default = "default_beam_project")]
     pub project: PathBuf,
     /// Optional rebar3 executable override. When omitted, DREAM acquires the
-    /// repository-pinned version from PATH into its persistent producer-tool
-    /// cache and reuses the verified object on later builds.
+    /// repository-pinned version from the build host or its checked official
+    /// download, then reuses the verified object from its persistent cache.
     #[serde(default)]
     pub tool: Option<PathBuf>,
     /// rebar3 profile to compile. The default profile invokes `rebar3 compile`
@@ -132,8 +132,8 @@ pub struct GleamProjectSection {
     #[serde(default = "default_beam_project")]
     pub project: PathBuf,
     /// Optional Gleam executable override. When omitted, DREAM acquires the
-    /// repository-pinned version from PATH into its persistent producer-tool
-    /// cache and reuses the verified object on later builds.
+    /// repository-pinned version from the build host or its checked official
+    /// download, then reuses the verified object from its persistent cache.
     #[serde(default)]
     pub tool: Option<PathBuf>,
     /// Deadline for each Gleam command run by this producer.
@@ -1054,13 +1054,13 @@ fn option_string(value: Option<&str>) -> String {
   `[[beam_projects]] kind = "gleam"` runs `gleam export erlang-shipment`.
 
 An omitted Mix tool uses this executable's `mix` command. Omitted rebar3 and
-Gleam tools use the versions pinned by DREAM: the first build imports a matching
-host executable into a persistent content-addressed cache, and later builds can
-reuse it without the host installation. An explicit `tool` remains a build-host
-override. The distribution executable supplies standard Erlang and Elixir
-commands used by those producers. Other programs started by project tasks must
-be on the build-host PATH. The resulting executable contains the produced OTP
-applications, not the producer tools."#)]
+Gleam tools use the versions pinned by DREAM. The first build imports a matching
+host executable or downloads a checked official release into a persistent
+content-addressed cache. Later builds reuse the verified object. An explicit
+`tool` remains a build-host override. The distribution executable supplies
+standard Erlang and Elixir commands used by those producers. Other programs
+started by project tasks must be on the build-host PATH. The resulting
+executable contains the produced OTP applications, not the producer tools."#)]
 pub struct BuildArgs {
     /// The build manifest. Default: `dream.build.toml` in the current
     /// directory.

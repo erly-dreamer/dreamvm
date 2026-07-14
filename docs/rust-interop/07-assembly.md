@@ -22,26 +22,28 @@ Assembly currently requires:
 - a DREAM distribution executable built with the default `embedded-source`
   feature;
 - the Rust toolchain used by the bundled DREAM source; and
-- the pinned rebar3 or Gleam executable on `PATH` the first time an omitted
-  producer tool is used.
+- network access when a required rebar3 or Gleam release is absent from both
+  the build host and DREAM's producer-tool cache.
 
 The distribution executable supplies the exact OTP and Elixir archives selected
 by the runtime profile. Rebuilding an ejected project does not need OTP or
 Elixir installed. A Mix producer uses the distribution executable's own `mix`
 command unless `tool` overrides it. For omitted rebar3 and Gleam tools, DREAM
-checks the version from `mise.toml`, imports the matching executable into its
-persistent build-tool cache, and verifies the cached object digest before every
-reuse. Their standard Erlang and Elixir subprocesses resolve through the
-distribution executable first. Selecting either producer therefore does not
-add a separate host OTP installation to the assembly requirements.
+checks the version from `mise.toml`. It imports a matching host executable when
+one is available, otherwise it downloads the official release and verifies its
+checked SHA-256 before extraction. The resulting executable lives in DREAM's
+persistent build-tool cache, where its digest is verified before every reuse.
+Their standard Erlang and Elixir subprocesses resolve through the distribution
+executable first. Selecting either producer therefore does not add a separate
+host OTP installation to the assembly requirements.
 
 The producer-tool cache is separate from self-cleaning build scratch. It uses
 `$XDG_CACHE_HOME/dreamvm/tools` or `$HOME/.cache/dreamvm/tools`; set
 `DREAM_BUILD_TOOL_CACHE` to choose another location. After one successful
-import, the original rebar3 or Gleam installation may be absent. A missing or
-damaged cache entry reports the pinned version, cache location, and the command
-needed to seed it again. Setting `tool` opts out of pinning and caching for that
-project entry.
+acquisition, later builds need neither the network nor a host installation for
+that tool. A missing or damaged entry is reacquired when a checked download is
+available for the host platform. Setting `tool` opts out of pinning, downloads,
+and caching for that project entry.
 
 Each Mix producer gets private build and dependency directories inside the
 generated workspace. Existing `_build` and `deps` directories in the source
@@ -56,8 +58,7 @@ its captured output.
 
 This is the application-assembly path. Building a DREAM distribution with a
 different OTP or Elixir version still needs those inputs on the build host.
-Remote tool downloads and finer-grained runtime-content selection are not
-implemented yet.
+Finer-grained runtime-content selection is not implemented yet.
 
 DREAM's crates are not published yet. A normal source build of `dreamvm-cli`
 contains the DREAM and erly sources used by assembly. A generated application

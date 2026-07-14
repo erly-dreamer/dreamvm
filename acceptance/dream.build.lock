@@ -1332,6 +1332,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-build"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-code-server",
+ "sha2",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
 name = "dreamvm-cli"
 version = "0.8.0-dev"
 dependencies = [
@@ -1340,6 +1350,7 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
+ "dreamvm-build",
  "dreamvm-code-server",
  "dreamvm-config",
  "dreamvm-distribution",
@@ -1357,7 +1368,6 @@ dependencies = [
  "erly-app-resource",
  "erly-config",
  "erly-cookie",
- "erly-epmd-host-tokio",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-file-host-core",
@@ -1365,18 +1375,21 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-tokio",
  "erly-symbols",
+ "flate2",
  "proc-macro2",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
  "syn",
+ "tar",
  "tempfile",
  "thiserror",
  "tikv-jemallocator",
  "tokio",
  "toml",
  "tracing",
+ "ureq",
  "zip",
 ]
 
@@ -1708,6 +1721,7 @@ name = "dreamvm-node"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-erlang",
  "dreamvm-distribution",
  "dreamvm-error",
  "dreamvm-host-runtime",
@@ -1716,6 +1730,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-sched",
  "dreamvm-term",
+ "erly-epmd-host-tokio",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-node-tokio",
@@ -2651,6 +2666,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "http"
+version = "1.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6970f50e31d6fc17d3fa27329444bfa74e196cf62e95052a3f6fee181dba6425"
+dependencies = [
+ "bytes",
+ "itoa",
+]
+
+[[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3214,6 +3245,12 @@ checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
 dependencies = [
  "base64ct",
 ]
+
+[[package]]
+name = "percent-encoding"
+version = "2.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phf"
@@ -4403,6 +4440,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "ureq"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dea7109cdcd5864d4eeb1b58a1648dc9bf520360d7af16ec26d0a9354bafcfc0"
+dependencies = [
+ "base64",
+ "log",
+ "percent-encoding",
+ "rustls",
+ "rustls-pki-types",
+ "ureq-proto",
+ "utf8-zero",
+ "webpki-roots",
+]
+
+[[package]]
+name = "ureq-proto"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e994ba84b0bd1b1b0cf92878b7ef898a5c1760108fe7b6010327e274917a808c"
+dependencies = [
+ "base64",
+ "http",
+ "httparse",
+ "log",
+]
+
+[[package]]
+name = "utf8-zero"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
+
+[[package]]
 name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4506,6 +4577,15 @@ dependencies = [
  "libc",
  "wasmtime-internal-core",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf85cb06032201fa7c6f829d7db5a7e5aa45bcc0655327713065f6f0576731bf"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

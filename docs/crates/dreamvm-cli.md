@@ -307,10 +307,12 @@ offline.
 The chosen Rust target and any explicitly selected producer-tool overrides are
 build-host requirements. Omitted Mix tools route through the current DREAM
 executable. Omitted rebar3 and Gleam tools use the versions pinned in
-`mise.toml`. On first use, DREAM verifies a matching executable from the
-build-host `PATH`, imports its bytes into a persistent content-addressed cache,
-and records the digest under the pinned version and host platform. Later builds
-verify and reuse that object even if the original installation is unavailable.
+`mise.toml`. On first use, DREAM imports a matching executable from the
+build-host `PATH` or downloads a checked official release. Remote archives are
+bounded and their pinned SHA-256 is verified before extraction. DREAM stores
+the executable in a persistent content-addressed cache and records the digest
+under the pinned version and host platform. Later builds verify and reuse that
+object even if the original installation and network are unavailable.
 `DREAM_BUILD_TOOL_CACHE` selects a non-default cache; otherwise DREAM uses the
 user's XDG or HOME cache directory. These producer tools are build inputs, not
 runtime requirements of the resulting executable. External producers receive a

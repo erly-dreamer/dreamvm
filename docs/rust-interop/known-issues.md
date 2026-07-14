@@ -31,13 +31,14 @@ or external BEAM tools. The remaining issue is on the production side:
 
 `dreamvm build` drives host-installed Cargo and any explicit producer-tool
 override. Its default Mix producer uses the current DREAM executable. Omitted
-rebar3 and Gleam tools are version-checked against `mise.toml`, imported into a
-content-addressed cache, and reusable after the original installation is
-removed. External producers use the DREAM executable for standard Erlang and
-Elixir subprocesses. Mix build and dependency trees are isolated per producer,
-but package-manager homes, downloaded package objects, other external tools,
-and network policy still come from the build host. DREAM does not download
-toolchains remotely or replay those broader inputs without network access.
+rebar3 and Gleam tools are version-checked against `mise.toml`, acquired from a
+matching host executable or a checked official release, and kept in a
+content-addressed cache. External producers use the DREAM executable for
+standard Erlang and Elixir subprocesses. Mix build and dependency trees are
+isolated per producer, but package-manager homes, downloaded package objects,
+other external tools, and network policy still come from the build host. DREAM
+does not acquire Rust or full BEAM toolchains remotely or replay those broader
+inputs without network access.
 `dreamvm build --locked` refuses changes to the generated Cargo graph, but it
 is not an offline producer sandbox. `dream.build.lock` still records only that
 Cargo graph; each BEAM producer keeps its own native lock.
