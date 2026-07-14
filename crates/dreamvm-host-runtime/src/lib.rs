@@ -189,7 +189,7 @@ pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host}
 // the scheduler producer and this host share one contract.
 #[doc(hidden)]
 pub use scheduler_runtime::SchedulerRuntime;
-pub use scheduler_runtime::{DEFAULT_SHUTDOWN_TIMEOUT, ShutdownOutcome};
+pub use scheduler_runtime::{DEFAULT_SHUTDOWN_TIMEOUT, SchedulerRuntimeService, ShutdownOutcome};
 // Public embedding surface.
 pub use dreamvm_node_substrate::EvalDispatchError;
 #[cfg(feature = "beam")]

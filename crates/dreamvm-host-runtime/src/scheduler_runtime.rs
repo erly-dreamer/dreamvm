@@ -2,6 +2,8 @@
 //!
 //! [`SchedulerRuntime`] pairs the scheduler with the [`Node`] handle used by
 //! off-VM callers. It can own a Tokio runtime or borrow one supplied by the host.
+//! A higher layer can attach one [`SchedulerRuntimeService`] without making
+//! host-runtime depend on that service's crate.
 //! Application authors normally use `Dream`; this module is the lower-level
 //! bridge used by runtime assembly and `dreamvm-test`.
 
@@ -34,6 +36,51 @@ pub enum ShutdownOutcome {
     /// The scheduler thread stopped before it could acknowledge the request.
     SchedulerStopped,
 }
+
+/// A VM-local service driven on the scheduler's owning thread.
+///
+/// Higher runtime layers use this seam to compose facilities which need both
+/// the live [`Scheduler`] and its Tokio runtime without adding an upward
+/// dependency to host-runtime. The scheduler runtime owns the service after
+/// boot and invokes its lifecycle in this order:
+///
+/// 1. [`drive`](Self::drive) after each scheduler slot;
+/// 2. [`begin_shutdown`](Self::begin_shutdown) before the graceful scheduler
+///    drain;
+/// 3. [`finish_shutdown`](Self::finish_shutdown) after that drain; or
+/// 4. [`abort`](Self::abort) when the runtime is dropped without a graceful
+///    shutdown.
+///
+/// Implementations must keep each call bounded. They run between scheduler
+/// slots and may use `runtime.block_on(...)` only to complete one bounded,
+/// VM-owned service cycle on the supplied multi-thread runtime. An operation
+/// whose completion depends on a VM callback must continue pumping `scheduler`
+/// while it waits. This hook is not permission to block inside a BIF body.
+/// Implementations must not move or retain `scheduler`.
+pub trait SchedulerRuntimeService: Send + 'static {
+    /// Drive one bounded service cycle after a scheduler slot.
+    fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle);
+
+    /// Stop admitting new work before the scheduler's graceful drain.
+    fn begin_shutdown(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle);
+
+    /// Release retained resources after the scheduler drain.
+    fn finish_shutdown(
+        self: Box<Self>,
+        scheduler: &mut Scheduler,
+        runtime: &tokio::runtime::Handle,
+    );
+
+    /// Release resources when the runtime skips its graceful drain.
+    ///
+    /// The default uses the orderly finish path. Services with an admission
+    /// task should cancel it first, then release the remaining resources.
+    fn abort(self: Box<Self>, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
+        self.finish_shutdown(scheduler, runtime);
+    }
+}
+
+type RuntimeService = Box<dyn SchedulerRuntimeService>;
 
 struct ShutdownRequest {
     started: Instant,
@@ -118,7 +165,49 @@ impl SchedulerRuntime {
             .expect("scheduler tokio runtime builds");
         let handle = runtime.handle().clone();
         scheduler.configure_blocking_pool_size(Some(OWNED_BLOCKING_POOL_SIZE));
-        Self::try_spawn_inner(scheduler, handle, Some(runtime), thread_ceiling, boot)
+        Self::try_spawn_inner(
+            scheduler,
+            handle,
+            Some(runtime),
+            thread_ceiling,
+            move |scheduler, runtime| boot(scheduler, runtime).map(|()| None),
+        )
+    }
+
+    /// Spawn with one higher-layer VM-local service on a DREAM-owned runtime.
+    ///
+    /// `factory` runs on the scheduler thread after the Tokio runtime is
+    /// entered, so it can construct VM-scoped async resources without borrowing
+    /// the caller's ambient runtime. The returned service is driven and torn
+    /// down with this scheduler instance only.
+    ///
+    /// # Errors
+    ///
+    /// Returns the factory error after joining the failed boot thread and
+    /// releasing the newly-created Tokio runtime.
+    pub fn try_spawn_with_service<E, F, S>(scheduler: Scheduler, factory: F) -> Result<Self, E>
+    where
+        E: Send + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<S, E> + Send + 'static,
+        S: SchedulerRuntimeService,
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(OWNED_BLOCKING_POOL_SIZE)
+            .enable_all()
+            .build()
+            .expect("scheduler tokio runtime builds");
+        let handle = runtime.handle().clone();
+        scheduler.configure_blocking_pool_size(Some(OWNED_BLOCKING_POOL_SIZE));
+        Self::try_spawn_inner(
+            scheduler,
+            handle,
+            Some(runtime),
+            DEFAULT_THREAD_CEILING,
+            move |scheduler, runtime| {
+                factory(scheduler, runtime).map(|service| Some(Box::new(service) as RuntimeService))
+            },
+        )
     }
 
     /// Run a seeded scheduler on a dedicated thread using the host's Tokio
@@ -149,7 +238,39 @@ impl SchedulerRuntime {
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
     {
         scheduler.configure_blocking_pool_size(None);
-        Self::try_spawn_inner(scheduler, handle, None, thread_ceiling, boot)
+        Self::try_spawn_inner(
+            scheduler,
+            handle,
+            None,
+            thread_ceiling,
+            move |scheduler, runtime| boot(scheduler, runtime).map(|()| None),
+        )
+    }
+
+    /// [`try_spawn_with_service`](Self::try_spawn_with_service) using a
+    /// host-owned Tokio runtime.
+    ///
+    /// The host runtime must outlive the returned scheduler runtime.
+    pub fn try_spawn_with_handle_and_service<E, F, S>(
+        scheduler: Scheduler,
+        handle: tokio::runtime::Handle,
+        factory: F,
+    ) -> Result<Self, E>
+    where
+        E: Send + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<S, E> + Send + 'static,
+        S: SchedulerRuntimeService,
+    {
+        scheduler.configure_blocking_pool_size(None);
+        Self::try_spawn_inner(
+            scheduler,
+            handle,
+            None,
+            DEFAULT_THREAD_CEILING,
+            move |scheduler, runtime| {
+                factory(scheduler, runtime).map(|service| Some(Box::new(service) as RuntimeService))
+            },
+        )
     }
 
     /// Shared spine: clone the `Node`'s senders, then drive the scheduler on a
@@ -164,7 +285,9 @@ impl SchedulerRuntime {
     ) -> Result<Self, E>
     where
         E: Send + 'static,
-        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
+            + Send
+            + 'static,
     {
         Self::try_spawn_inner_with_idle_park(
             scheduler,
@@ -193,7 +316,7 @@ impl SchedulerRuntime {
             thread_ceiling,
             idle_park_ms,
             idle_park_tx,
-            |_, _| Ok::<(), std::convert::Infallible>(()),
+            |_, _| Ok::<_, std::convert::Infallible>(None),
         )
         .expect("infallible scheduler boot")
     }
@@ -209,7 +332,9 @@ impl SchedulerRuntime {
     ) -> Result<Self, E>
     where
         E: Send + 'static,
-        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
+            + Send
+            + 'static,
     {
         let ingress_tx = scheduler.host_op_bounded_sender();
         let node = Node::new(
@@ -234,19 +359,31 @@ impl SchedulerRuntime {
                 let _guard = drive_handle.enter();
                 #[cfg(feature = "beam")]
                 scheduler.claim_fiber_home_thread();
-                match boot(&mut scheduler, &drive_handle) {
-                    Ok(()) => {
+                let mut service = match boot(&mut scheduler, &drive_handle) {
+                    Ok(service) => {
                         let _ = boot_tx.send(Ok(()));
+                        service
                     }
                     Err(error) => {
                         let _ = boot_tx.send(Err(error));
                         return;
                     }
-                }
+                };
                 while !stop_thread.load(Ordering::Relaxed) {
                     if let Ok(request) = shutdown_rx.try_recv() {
-                        let outcome =
-                            drain_for_shutdown(&mut scheduler, request.started, request.timeout);
+                        if let Some(service) = service.as_mut() {
+                            service.begin_shutdown(&mut scheduler, &drive_handle);
+                        }
+                        let outcome = drain_for_shutdown(
+                            &mut scheduler,
+                            service.as_deref_mut(),
+                            &drive_handle,
+                            request.started,
+                            request.timeout,
+                        );
+                        if let Some(service) = service.take() {
+                            service.finish_shutdown(&mut scheduler, &drive_handle);
+                        }
                         let _ = request.reply.send(outcome);
                         return;
                     }
@@ -267,12 +404,19 @@ impl SchedulerRuntime {
                     }
                     // Idle: park briefly so an arriving eval op wakes us within the
                     // backstop rather than busy-spinning a core.
-                    if let RunResult::Drained = scheduler.run_one() {
+                    let result = scheduler.run_one();
+                    if let Some(service) = service.as_mut() {
+                        service.drive(&mut scheduler, &drive_handle);
+                    }
+                    if let RunResult::Drained = result {
                         if let Some(tx) = &idle_park_tx {
                             let _ = tx.send(());
                         }
                         scheduler.park_for_io_public(idle_park_ms);
                     }
+                }
+                if let Some(service) = service.take() {
+                    service.abort(&mut scheduler, &drive_handle);
                 }
             })
             .expect("spawn scheduler thread");
@@ -401,6 +545,8 @@ impl SchedulerRuntime {
 
 fn drain_for_shutdown(
     scheduler: &mut Scheduler,
+    mut service: Option<&mut dyn SchedulerRuntimeService>,
+    runtime: &tokio::runtime::Handle,
     started: Instant,
     requested: Option<Duration>,
 ) -> ShutdownOutcome {
@@ -424,8 +570,17 @@ fn drain_for_shutdown(
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return ShutdownOutcome::TimedOut;
         }
-        if run_is_terminal(scheduler.run_one()) {
-            return ShutdownOutcome::Drained;
+        let result = scheduler.run_one();
+        if let Some(service) = service.as_deref_mut() {
+            service.drive(scheduler, runtime);
+        }
+        if run_is_terminal(result) {
+            // The service cycle may have admitted scheduler work after the
+            // slot reported `Drained`. Recheck once before declaring the whole
+            // VM quiescent; a non-terminal result returns to the ordinary loop.
+            if service.is_none() || run_is_terminal(scheduler.run_one()) {
+                return ShutdownOutcome::Drained;
+            }
         }
     }
 }

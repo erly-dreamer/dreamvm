@@ -213,10 +213,11 @@ Current quality-of-life candidates:
   peer poll, disconnect requests, backpressure reconciliation, and node-state
   publication shared by the daemon and on-demand distribution paths.
   `DistributionRuntime` now owns off-scheduler handshakes and the two-phase
-  listener/peer/EPMD shutdown sequence around the scheduler drain. Move node
-  identity configuration, reconnect timing, and scheduler-thread driver
-  injection behind `Dream` before adding named distributed `DreamConfig` or an
-  in-process local-cluster facade.
+  listener/peer/EPMD shutdown sequence around the scheduler drain, and
+  implements the cycle-free `SchedulerRuntimeService` hook on the VM's owning
+  thread. Move node identity configuration, reconnect timing, and the private
+  service factory behind `Dream` before adding named distributed `DreamConfig`
+  or an in-process local-cluster facade.
 - **Mixed-language assembly completion.** Add remote pinned toolchain
   acquisition, isolated package-object reuse, and filesystem development overlays
   with defined precedence and reload invalidation. Generated crates already

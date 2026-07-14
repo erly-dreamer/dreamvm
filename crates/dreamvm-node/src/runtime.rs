@@ -1,5 +1,8 @@
 //! Runtime ownership for one distributed node's network lifecycle.
 
+use dreamvm_host_runtime::SchedulerRuntimeService;
+use dreamvm_sched::Scheduler;
+
 use crate::{DreamNode, EpmdLease, EpmdOwnership, InboundListenerEvent, InboundListenerTask};
 
 /// Owns the network-side lifecycle of one distributed DREAM node.
@@ -122,5 +125,50 @@ impl DistributionRuntime {
         if let Some(epmd) = self.epmd.take() {
             epmd.shutdown().await;
         }
+    }
+}
+
+impl SchedulerRuntimeService for DistributionRuntime {
+    fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
+        runtime.block_on(async {
+            trace_listener_event(self.service_listener().await);
+            if let Err(error) = self.node.drive_scheduler_once(scheduler).await {
+                tracing::debug!(%error, "embedded distribution drive failed");
+            }
+            trace_listener_event(self.service_listener().await);
+        });
+    }
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
+        runtime.block_on(DistributionRuntime::begin_shutdown(self));
+    }
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        runtime.block_on(DistributionRuntime::finish_shutdown(*self));
+    }
+
+    fn abort(self: Box<Self>, _scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
+        let mut distribution = *self;
+        distribution.abort_listener();
+        runtime.block_on(distribution.finish_shutdown());
+    }
+}
+
+fn trace_listener_event(event: Option<InboundListenerEvent>) {
+    match event {
+        Some(InboundListenerEvent::Accepted(peer)) => {
+            tracing::debug!(%peer, "embedded distribution accepted peer");
+        }
+        Some(InboundListenerEvent::Rejected(error)) => {
+            tracing::warn!(%error, "embedded inbound distribution handshake failed");
+        }
+        Some(InboundListenerEvent::TaskFailed(error)) => {
+            tracing::warn!(%error, "embedded inbound listener task failed");
+        }
+        Some(InboundListenerEvent::Stopped) | None => {}
     }
 }

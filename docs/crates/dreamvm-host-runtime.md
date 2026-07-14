@@ -145,6 +145,14 @@ thread, keeps the owned or borrowed Tokio runtime available to native hosts,
 constructs the `Node` ingress handles, and joins the scheduler during teardown.
 It is runtime plumbing rather than the application facade.
 
+`SchedulerRuntimeService` is the cycle-breaking extension seam for a higher
+runtime layer that needs the live scheduler and its Tokio runtime. Its factory
+runs on the scheduler thread after that runtime is entered. The service is
+driven after scheduler slots, begins shutdown before the application drain,
+continues driving during the drain, and finishes afterward. Dropping the
+runtime invokes its immediate abort path instead. The service is owned by one
+`SchedulerRuntime`; two embedded VMs never share one accidentally.
+
 ### Services and supervision
 
 `spawn_gen_server` hosts an `erly_genserver_core::GenServer` with ordinary
@@ -249,8 +257,14 @@ and supervision APIs.
 
 - The scheduler or process kernel is the sole mutable owner of its process
   table. Host tasks receive channels and handles, never `&mut ProcessTable`.
-- The scheduler thread does not wait for Tokio work, filesystem work, host
-  callbacks, or application-facing blocking calls.
+- BIF bodies and ordinary scheduler slots do not wait for Tokio work,
+  filesystem work, host callbacks, or application-facing blocking calls. A
+  runtime service may synchronously complete one bounded VM-owned cycle between
+  slots; work which depends on a VM callback must pump the scheduler while it
+  waits.
+- A `SchedulerRuntimeService` callback stays bounded and never retains a
+  scheduler borrow. Its graceful admission close precedes the application
+  drain, while its resource release follows that drain.
 - Terms crossing a task, thread, or channel boundary are detached or converted
   to an owned representation. Heap words do not outlive their process heap.
 - Atoms, pids, refs, and node names use the canonical erly identity types.
@@ -343,9 +357,11 @@ cores. Its optional `beam` edges add the VM, code server, ETS, distribution,
 and BEAM-facing host adapters.
 
 `dreamvm-cli` and `dreamvm-node` sit above this crate. `dreamvm-node` owns EPMD,
-scheduler-facing distribution routing, and the inbound listener task; the CLI
-still owns process-level node setup, reconnect timing, OS signals, peer
-teardown, and shutdown policy.
+scheduler-facing distribution routing, inbound listener tasks, and network
+teardown. Its `DistributionRuntime` implements `SchedulerRuntimeService`, so it
+can be driven by an embedded VM without reversing that dependency. The CLI
+still owns process-level node setup, reconnect timing, OS signals, and process
+shutdown policy.
 `dreamvm-native` sits above it as the public SDK facade. Keep protocol behavior
 in its lower-level owner; this crate should add only the composition required
 to run that behavior inside DREAM.

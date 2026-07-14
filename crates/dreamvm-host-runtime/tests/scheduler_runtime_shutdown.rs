@@ -3,12 +3,13 @@
 #![cfg(feature = "beam")]
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
-use dreamvm_host_runtime::{SchedulerRuntime, ShutdownOutcome};
+use dreamvm_host_runtime::{SchedulerRuntime, SchedulerRuntimeService, ShutdownOutcome};
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term;
@@ -94,5 +95,87 @@ fn explicit_shutdown_runs_the_kernel_hook_before_joining() {
     assert!(
         SHUTDOWN_HOOK_RAN.load(Ordering::Acquire),
         "SchedulerRuntime must apply kernel shutdown hooks before joining"
+    );
+}
+
+struct RecordingService {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl SchedulerRuntimeService for RecordingService {
+    fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        let mut events = self.events.lock().expect("events lock");
+        if events.last() != Some(&"drive") {
+            events.push("drive");
+        }
+    }
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        self.events.lock().expect("events lock").push("begin");
+    }
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+        self.events.lock().expect("events lock").push("finish");
+    }
+
+    fn abort(self: Box<Self>, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        self.events.lock().expect("events lock").push("abort");
+    }
+}
+
+#[test]
+fn scheduler_service_brackets_graceful_drain_and_aborts_on_drop() {
+    let graceful_events = Arc::new(Mutex::new(Vec::new()));
+    let service_events = Arc::clone(&graceful_events);
+    let runtime = SchedulerRuntime::try_spawn_with_service(
+        Scheduler::new(AtomTable::default(), BifTable::new()),
+        move |_, _| {
+            Ok::<_, std::convert::Infallible>(RecordingService {
+                events: service_events,
+            })
+        },
+    )
+    .expect("service boot is infallible");
+    assert_eq!(runtime.shutdown(), ShutdownOutcome::Drained);
+    let events = graceful_events.lock().expect("events lock");
+    let begin = events
+        .iter()
+        .position(|event| *event == "begin")
+        .expect("begin event");
+    let finish = events
+        .iter()
+        .position(|event| *event == "finish")
+        .expect("finish event");
+    let drain_drive = events
+        .iter()
+        .enumerate()
+        .skip(begin + 1)
+        .find_map(|(index, event)| (*event == "drive").then_some(index))
+        .expect("service is driven while the scheduler drains");
+    assert!(
+        begin < drain_drive && drain_drive < finish,
+        "service finishes only after the scheduler drain"
+    );
+    drop(events);
+
+    let abort_events = Arc::new(Mutex::new(Vec::new()));
+    let service_events = Arc::clone(&abort_events);
+    let runtime = SchedulerRuntime::try_spawn_with_service(
+        Scheduler::new(AtomTable::default(), BifTable::new()),
+        move |_, _| {
+            Ok::<_, std::convert::Infallible>(RecordingService {
+                events: service_events,
+            })
+        },
+    )
+    .expect("service boot is infallible");
+    drop(runtime);
+    assert_eq!(
+        abort_events.lock().expect("events lock").last(),
+        Some(&"abort")
     );
 }

@@ -151,9 +151,12 @@ local nodes. `DreamNode::drive_scheduler_once` now owns the ordered scheduler
 queue drains, peer poll, and BIF-visible node-state publication used by both CLI
 distribution paths. `DistributionRuntime` owns the node, off-scheduler inbound
 task, optional EPMD lease, and two-phase peer/listener/EPMD teardown around the
-scheduler drain. Node naming, reconnect timing, and injection of that driver
-into the application-facing `Dream` scheduler thread are still outside the SDK.
-This limitation is tracked in the
+scheduler drain. It implements host-runtime's downward-defined
+`SchedulerRuntimeService`, whose factory and callbacks run on the owning
+scheduler thread. This avoids a host-runtime -> node dependency cycle while
+preserving per-VM ownership. Node naming, reconnect timing, and attaching that
+service through the application-facing `DreamConfig` are still outside the
+SDK. This limitation is tracked in the
 [Rust interop issue register](../rust-interop/known-issues.md).
 
 ## Test structure

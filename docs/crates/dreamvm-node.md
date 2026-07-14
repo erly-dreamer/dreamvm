@@ -128,6 +128,12 @@ handshakes and keeps one accept task in flight. Fixed-port EPMD bypass uses no
 lease; ordinary nodes retain the embedded or external lease selected by their
 composition root.
 
+It implements `dreamvm_host_runtime::SchedulerRuntimeService`. The scheduler
+runtime can therefore construct and drive distribution on its owning thread
+without host-runtime depending upward on this crate. Service shutdown maps
+directly onto the two phases below, including the immediate-abort path used
+when an embedded runtime is dropped rather than stopped.
+
 Shutdown is split at the scheduler boundary. `begin_shutdown` cancels and
 joins the listener task while preserving existing peers and the registered
 identity. The surrounding runtime then drains applications and scheduler work.
@@ -213,8 +219,9 @@ There is no static oracle for nonces, sockets, and assigned ports.
   scheduler-facing routing/poll step are reusable through `EpmdLease` and
   `DreamNode::drive_scheduler_once`; `DistributionRuntime` owns inbound tasks,
   peer teardown, and listener/EPMD shutdown ordering. Node identity
-  configuration, reconnect timing, and scheduler-thread driver injection are
-  not yet part of the `Dream` lifecycle.
+  configuration, reconnect timing, and attachment of the available
+  `SchedulerRuntimeService` factory are not yet part of the public `Dream`
+  lifecycle.
 - Multiple `DreamNode` values do not by themselves form an in-process cluster;
   each still needs a complete runtime driver and independent process state.
 - This is not a hostile-tenant boundary. Erlang distribution assumes a trusted
@@ -235,6 +242,8 @@ Integration tests cover:
 - custom `epmd_module` callbacks;
 - listener-task acceptance and bounded listener shutdown;
 - two-phase peer/listener/EPMD teardown and independent runtime isolation;
+- two same-named embedded scheduler runtimes with independent EPMD, listeners,
+  peers, and shutdown;
 - scheduler-facing connect request draining;
 - simultaneous inbound and outbound peers;
 - concurrent polling with quiet peers;
