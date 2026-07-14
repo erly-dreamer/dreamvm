@@ -108,9 +108,25 @@ higher layers add runtime choice (blocking, tokio) and composition.
 
 ## Status
 
-Pre-1.0. No backwards-compatibility commitments. Crates are published
-to crates.io to reserve names; the API may change between minor
-versions until a crate reaches 1.0.
+Pre-1.0. No backwards-compatibility commitments; APIs may change
+between minor versions until a crate reaches 1.0. Every crate is
+written against the OTP specification, but no correctness guarantees
+are made for any particular use case.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+erly implements specifications from [Erlang/OTP](https://www.erlang.org/),
+which is licensed under the Apache License 2.0. We are grateful to the
+OTP Team and the broader BEAM community for the documentation and source
+that serve as the reference for every format, protocol, and behaviour in
+this toolbox.
 
 ## For contributors
 

@@ -1,25 +1,12 @@
 # erly - agent bootstrap
 
-## What this project is
+Read `README.md` for the project overview, ecosystem map, and
+positioning. Read `CONTRIBUTING.md` for dev environment setup,
+gates, commit conventions, and the documentation voice guide.
 
-`erly` is a **production-grade Rust toolbox of BEAM/OTP/Erlang/
-Elixir/Gleam primitives.** Format parsers (BEAM, ETF, crashdump,
-DETS, disk_log, ETS snapshot, cover, fprof, eprof), identity
-types (atoms, modules, terms, type lattice), protocol state
-machines (distribution, EPMD, cluster strategies, dist pools),
-node and cluster participation, OTP-equivalent libraries
-(genserver, supervisor, application runtime), BIF wrappers,
-profiler clients, and tracing primitives. Suitable for any
-BEAM-adjacent Rust tool or runtime.
-
-The intent is a toolbox: small, focused crates that compose
-cleanly, each ready to be reached for in production-like
-scenarios. The same foundation crates underpin a short-lived
-batch tool and a long-running Rust-side OTP-connected service;
-the toolbox does not assume one shape over the other. Identity
-types flow without conversion noise; foundations do not impose
-runtime or framework choices on consumers; layered architecture
-is enforced.
+This file covers agent-specific operational guidance: the working
+loop, stewardship disciplines, decision-making, and common
+pitfalls.
 
 ## To make progress on erly right now
 
@@ -30,22 +17,6 @@ the doc tree. Then `docs/process/loop.md` for the working loop
 (question-driven reflection, routing to durable destinations) and
 `docs/process/plan.md` for the current *Now* item. The loop and
 plan target tight length budgets so they get read end-to-end.
-
-Crates target distinct concerns:
-
-- BEAM file formats: IFF containers, ETF (external term format),
-  chunk readers (`Dbgi`, `AtU8`, `ExpT`, ...).
-- Cross-language identity: atoms, module references, terms,
-  type lattice.
-- Project-layout introspection: Mix, rebar3, Gleam.
-- Source trees: tree-sitter + rowan per language.
-- Erlang distribution protocol and cluster introspection.
-- OTP-equivalent libraries: genserver, supervisor, application
-  runtime, behaviours.
-- BIF wrappers and node-side primitives: rpc, code, pg, global,
-  sys, system_info, process_info, file, io.
-- Profiling and tracing clients: cprof, eprof, fprof, msacc,
-  trace, ttb, tracer-client.
 
 ## Stewardship
 
@@ -747,29 +718,9 @@ side AND upstream should clarify the contract.
 
 ## Build and test
 
-The justfile recipes are the canonical entry points:
-
-```bash
-just gate        # fmt-check + check-layers (~3s) -- run before every commit
-just preflight   # full local CI sweep -- run before push or when in doubt
-```
-
-`just preflight` delegates to `cargo xtask preflight`, which runs
-the five workspace gates in order:
-
-```bash
-cargo fmt --check --all
-cargo build --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo xtask check-layers
-```
-
-The BEAM-side toolchain (Erlang, Elixir, Gleam) is pinned in
-`mise.toml` so differential tests, fixture regeneration, and
-oracle generation all run against a known reference. Run
-`mise install` once to fetch the pinned versions; `mise current`
-verifies what is active.
+See `CONTRIBUTING.md` for the canonical gate recipes (`just gate`,
+`just preflight`), the full five-gate sweep, and the BEAM-side
+toolchain setup (`mise install`, pinned versions).
 
 ## Genuine ambiguity
 
