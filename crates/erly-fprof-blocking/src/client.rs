@@ -57,11 +57,10 @@ pub const FPROF_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 ///    remote node.
 ///
 /// The trace file remains on the remote node's filesystem. Retrieval is
-/// the operator's concern (NFS, scp, etc.) -- the live wrapper does not
-/// transfer file contents. See `docs/crates/erly-fprof-blocking.md` for
-/// the design rationale.
+/// the operator's concern (NFS, scp, etc.); this client does not
+/// transfer file contents.
 ///
-/// The typical session via the `sample` sugar:
+/// The typical session via the [`sample`](FprofClient::sample) sugar:
 ///
 /// ```text
 /// trace_start(filename, procs) -> sleep(duration) -> trace_stop() -> profile(filename)
@@ -78,36 +77,20 @@ impl FprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for function-call profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_blocking::connect`], synthesises the local
-    /// caller identity for the [`Rpc`] state machine, and probes the
-    /// peer for its `user` group pid so subsequent calls inherit a
-    /// responsive group leader. See the `bootstrap_default_gleader` note
-    /// below for why.
+    /// [`erly_erldist_blocking::connect`], then probes the peer for its
+    /// `user` group-leader pid and installs it as the default group
+    /// leader for subsequent RPCs. fprof's `profile/0,1` writes progress
+    /// output to the calling process's `group_leader()`; the synthesised
+    /// caller pid the RPC state machine uses by default has no real
+    /// process behind it, so that output would block forever waiting for
+    /// an `io_reply`. Routing the group leader to the peer-side `user`
+    /// server gives fprof a responsive io target, matching what
+    /// `erpc:call` gets for free.
     ///
-    /// **Why the gleader bootstrap is mandatory for fprof.** fprof's
-    /// `profile/N` and `analyse/N` capture `group_leader()` from the
-    /// *calling* process at request-build time (`fprof.erl:1084`, `1102`,
-    /// `1259`) and store it on the `#profile{}` / `#analyse{}` records.
-    /// The calling process is the rex worker spawned on the peer; its
-    /// group leader is the `Gleader` slot of our `rpc:call` envelope.
-    /// With the [`Rpc::call`] default of `self_pid` (a synthesised pid
-    /// with no real local process behind it), fprof captures that dead
-    /// pid as its IO target. Subsequent
-    /// `io:format(GroupLeader, "Processing data...~n", [])` at
-    /// `fprof.erl:3148` and similar calls block forever waiting for
-    /// an `io_reply` from our dead synthesised pid.
-    ///
-    /// Setting the peer-side `user` group pid as the default `Gleader`
-    /// makes fprof capture a real, responsive io server. This matches
-    /// the semantics `erpc:call` gets for free.
-    ///
-    /// If `whereis(user)` returns the atom `undefined` (e.g. an embedded
-    /// BEAM without the standard io stack) the default remains `None` and
-    /// the legacy `self_pid` behaviour applies; the documented hang is
-    /// unavoidable in that environment without a real local io server.
-    ///
-    /// References: `rpc.erl:173-200` (rex worker `set_group_leader`),
-    /// `fprof.erl:1259`, `fprof.erl:3148`.
+    /// If `whereis(user)` returns the atom `undefined` (an embedded BEAM
+    /// without the standard io stack) the default is left unset and the
+    /// behaviour above applies; provide a real io server in that
+    /// environment.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -129,14 +112,14 @@ impl FprofClient<DistConnection> {
 impl<A: Adapter> FprofClient<A> {
     /// Build a `FprofClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`FprofClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock::MockAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`FprofClient::connect`] when the consumer already holds
+    /// an authenticated `(adapter, rpc, peer_info)` triple: chain
+    /// several client constructors on a single connection without
+    /// re-running EPMD lookup + dist handshake. Also the entry point
+    /// tests use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         let mut inner = BlockingClient::with_adapter(adapter, rpc, peer_info);
         inner.set_rpc_timeout(FPROF_RPC_TIMEOUT);
@@ -170,10 +153,8 @@ impl<A: Adapter> FprofClient<A> {
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
     /// peer is reachable and the dist control plane is alive.
     ///
-    /// Useful as a no-op sentinel for callers that need to check liveness
-    /// without starting fprof, and as the sentinel for
-    /// `erly_otp_harness::OtpFixture::connect_live_with_retry` in
-    /// realotp tests.
+    /// Useful as a no-op liveness check before starting fprof, or to
+    /// confirm a connection is still up between profiling passes.
     ///
     /// Returns the peer's `node()` atom on success.
     pub fn probe(&mut self) -> Result<Atom, FprofClientError> {
@@ -209,12 +190,12 @@ impl<A: Adapter> FprofClient<A> {
     /// The trace data is written to `filename` on the remote node's
     /// filesystem. `procs` controls which processes are traced:
     ///
-    /// - `FprofProcs::All` -- all processes on the remote node. This is
+    /// - `FprofProcs::All`: all processes on the remote node. This is
     ///   the most useful option for cross-process profiling.
-    /// - `FprofProcs::Existing` -- processes alive at trace start only.
-    /// - `FprofProcs::New` -- only processes spawned after trace starts.
-    /// - `FprofProcs::Listed(pids)` -- a specific set of remote pids.
-    /// - `FprofProcs::CallerSpawned` -- fprof's default: the remote RPC
+    /// - `FprofProcs::Existing`: processes alive at trace start only.
+    /// - `FprofProcs::New`: only processes spawned after trace starts.
+    /// - `FprofProcs::Listed(pids)`: a specific set of remote pids.
+    /// - `FprofProcs::CallerSpawned`: fprof's default. The remote RPC
     ///   worker process and its spawned descendants. This typically means
     ///   only the rex worker is traced, which is rarely the target of
     ///   interest for application profiling.
@@ -297,17 +278,17 @@ impl<A: Adapter> FprofClient<A> {
     /// Run a controlled trace window and profile the result.
     ///
     /// This is the ergonomic entry point for the common profiling pattern:
-    /// 1. `fprof:trace([start, {file, filename}, {procs, procs}])` -- start tracing.
-    /// 2. `timer:sleep(duration_ms)` -- let the remote accumulate trace.
-    /// 3. `fprof:trace(stop)` -- stop tracing.
-    /// 4. `fprof:profile([{file, filename}])` -- load trace into fprof.
+    /// 1. `fprof:trace([start, {file, filename}, {procs, procs}])`: start tracing.
+    /// 2. `timer:sleep(duration_ms)`: let the remote accumulate trace.
+    /// 3. `fprof:trace(stop)`: stop tracing.
+    /// 4. `fprof:profile([{file, filename}])`: load trace into fprof.
     ///
     /// `procs` controls which processes are traced. Use `FprofProcs::All`
     /// for node-wide profiling. See [`trace_start`] for full details.
     ///
     /// The trace file is written to `filename` on the **remote node's
     /// filesystem**. This method does not transfer the file; retrieval
-    /// is the operator's concern. See `docs/crates/erly-fprof-blocking.md`.
+    /// is the operator's concern (NFS, scp, etc.).
     ///
     /// The remote BEAM blocks for `duration` during the sleep step; the
     /// per-call RPC timeout for that step is `FPROF_RPC_TIMEOUT +
@@ -322,13 +303,13 @@ impl<A: Adapter> FprofClient<A> {
     /// **Error handling.** Failures in step 1 (`trace_start`) split by
     /// kind:
     ///
-    /// - A *transport* error -- [`run_rpc`] returning `Err` (channel
-    ///   closed, RPC timeout, adapter failure) -- means the RPC never
-    ///   reached the remote node, so no tracer was started. The error
-    ///   propagates immediately; no cleanup is attempted.
-    /// - A *reply-shape* error -- the RPC round-trip completed but the
-    ///   reply term was unexpected -- means the remote may have started
-    ///   tracing despite the malformed reply. `trace_stop` is attempted
+    /// - A *transport* error: [`run_rpc`] returned `Err` (channel closed,
+    ///   RPC timeout, adapter failure). The RPC never reached the remote
+    ///   node, so no tracer was started. The error propagates
+    ///   immediately; no cleanup is attempted.
+    /// - A *reply-shape* error: the RPC round-trip completed but the
+    ///   reply term was unexpected. The remote may have started tracing
+    ///   despite the malformed reply. `trace_stop` is attempted
     ///   defensively before the step-1 error is returned. If the cleanup
     ///   `trace_stop` itself fails, that error is dropped and the
     ///   original step-1 error is what the caller sees.
@@ -432,7 +413,7 @@ impl<A: Adapter> FprofClient<A> {
 /// `{badrpc, Reason}` is surfaced as `BadRpc` before any other pattern
 /// match so remote crashes are not conflated with legitimate reply shapes.
 /// The documented `{error, Reason}` contract leg becomes `OperationFailed`.
-/// The `{'EXIT', _, Reason}` leg becomes `ServerDown` -- it is a plain
+/// The `{'EXIT', _, Reason}` leg becomes `ServerDown`; it is a plain
 /// return value from `fprof:just_call/2` (`fprof.erl` lines 1547-1574),
 /// not an Erlang exception, so `rpc:call/4` passes it through unwrapped.
 /// Slot 1 of the EXIT tuple is either a concrete pid (server died mid-call)

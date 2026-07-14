@@ -1,22 +1,9 @@
-//! Typed live wrapper over OTP's fprof trace lifecycle.
+//! Blocking client for the OTP `fprof` trace and profile lifecycle.
 //!
-//! A tool builder calls [`FprofClient::sample`] to run a controlled
-//! trace window -- start tracing, sleep remotely, stop tracing, profile
-//! the trace file -- in one call; or uses the fine-grained
-//! [`FprofClient::trace_start`] / [`FprofClient::trace_stop`] /
-//! [`FprofClient::profile_file`] controls for multi-step profiling passes.
-//!
-//! The trace file is written to the **remote node's filesystem**.
-//! File retrieval is out-of-domain: use NFS, scp, or a future
-//! `erly-file-transfer-trigger` to retrieve it. Once retrieved,
-//! pass the local path to [`erly_fprof::open`] or
-//! [`erly_fprof::parse`] to decode the event stream.
-//!
-//! See `docs/crates/erly-fprof-blocking.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connects to a BEAM node over the Erlang distribution protocol and
+//! drives `fprof:trace/1` (start, stop) and `fprof:profile/0,1` with
+//! typed results. Owns the dist connection; each method is a
+//! synchronous round-trip.
 //!
 //! ## Quick start
 //!
@@ -34,27 +21,65 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = FprofClient::connect(
-//!     &local, &peer, "cookie", &ConnectOptions::default()
+//! let mut client = FprofClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).unwrap();
 //!
-//! // Sample: trace all processes for 200ms, then profile the trace file.
-//! // The trace file is written to "myapp.trace" on the remote node.
-//! live.sample("myapp.trace", &FprofProcs::All, Duration::from_millis(200)).unwrap();
-//!
-//! // Retrieve "myapp.trace" from the remote node (operator concern)
-//! // then decode locally:
-//! //   let profile = erly_fprof::open("myapp.trace").unwrap();
-//! //   for event in profile.events() { ... }
+//! // One-call sample: trace all processes for 200ms, then profile the
+//! // trace file. The file is written on the remote node's filesystem.
+//! client.sample("myapp.trace", &FprofProcs::All, Duration::from_millis(200))
+//!     .unwrap();
 //!
 //! // Fine-grained: start trace, run workload, stop, profile.
-//! live.trace_start("myapp2.trace", &FprofProcs::All).unwrap();
-//! // ... trigger work on remote ...
-//! live.trace_stop().unwrap();
-//! live.profile_file("myapp2.trace").unwrap();
+//! client.trace_start("myapp2.trace", &FprofProcs::All).unwrap();
+//! // ... trigger work on the remote node ...
+//! client.trace_stop().unwrap();
+//! client.profile_file("myapp2.trace").unwrap();
 //!
-//! live.close();
+//! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! `fprof` is OTP's function-call profiler. It records a trace of calls
+//! (which process, which function, how long), then collates the trace
+//! into a call-tree summary of accrued time. The two stages are separate
+//! RPC calls: a *trace* stage that writes a trace file on the remote
+//! node's filesystem, and a *profile* stage that reads the file back and
+//! builds the analysis tables in the fprof server's ETS.
+//!
+//! The trace file stays on the remote node. Retrieve it out of band
+//! (NFS, scp, or another file-transfer mechanism), then decode it
+//! locally with [`erly_fprof::open`] or [`erly_fprof::parse`]. This
+//! crate does not transfer file contents.
+//!
+//! ## Main entry points
+//!
+//! - [`FprofClient`] - the client handle. Construct via
+//!   [`FprofClient::connect`] (standalone) or
+//!   [`FprofClient::with_adapter`] (pre-existing transport).
+//! - [`FprofClient::sample`] - one-call trace window plus profile. The
+//!   ergonomic entry point for the common profiling pattern.
+//! - **Fine-grained controls**: [`FprofClient::trace_start`],
+//!   [`FprofClient::trace_stop`], [`FprofClient::profile`],
+//!   [`FprofClient::profile_file`].
+//! - [`FprofProcs`] - selects which processes the trace covers.
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! ## Related crates
+//!
+//! - `erly-fprof` - the sans-io trace-file parser. Use it to decode the
+//!   trace file once you have retrieved it from the remote node.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`FprofClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! multiple callers need access. The default per-call timeout
+//! ([`FPROF_RPC_TIMEOUT`]) is 30s to cover the profile step, which
+//! reads potentially large trace files on the remote node.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

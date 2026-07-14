@@ -1,4 +1,4 @@
-//! `FprofProcs` -- the process-set argument for `fprof:trace/1 start`.
+//! `FprofProcs`: the process-set argument for `fprof:trace/1 start`.
 
 use erly_symbols::Pid;
 
@@ -25,11 +25,11 @@ use erly_symbols::Pid;
 /// is traced, which is typically not what you want. Use `All` for
 /// node-wide profiling.
 ///
-/// References (`~/github/erlang/otp/lib/tools/src/fprof.erl`):
-/// - `pid_spec()` type (line 500): `pid() | atom()`.
-/// - `trace_option()` type (line 502): `{procs, pid_spec()}` or
+/// References (`fprof.erl`):
+/// - `pid_spec()` type: `pid() | atom()`.
+/// - `trace_option()` type: `{procs, pid_spec()}` or
 ///   `{procs, [pid_spec()]}`.
-/// - `trace/1` (line 896): procs option handling (lines 931-940).
+/// - `trace/1`: procs option handling.
 /// - `erlang:trace/3` `PidSpec` atoms: `all`, `existing`, `new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FprofProcs {

@@ -4,17 +4,17 @@
 //! `erly_rpc::Rpc::call`. Args follow the OTP wire convention:
 //! a proper Erlang list of the positional arguments.
 //!
-//! References (`~/github/erlang/otp/lib/tools/src/fprof.erl`):
-//! - `trace/1` start form  (line 896): `[{start, [start, {file, Filename}]}]`.
-//! - `trace/1` stop form   (line 882): atom `stop`.
-//! - `profile/0`           (line 958): no args; profiles `fprof.trace`.
-//! - `profile/1` file form (line 1056): one arg -- `{file, Filename}`.
-//! - `timer:sleep/1`       : integer milliseconds; used by the `sample` sugar.
+//! References (`fprof.erl`):
+//! - `trace/1` start form: `[{start, [start, {file, Filename}]}]`.
+//! - `trace/1` stop form: atom `stop`.
+//! - `profile/0`: no args; profiles `fprof.trace`.
+//! - `profile/1` file form: one arg, `{file, Filename}`.
+//! - `timer:sleep/1`: integer milliseconds; used by the `sample` sugar.
 //!
-//! fprof uses a server process (`?FPROF_SERVER`) that must be running.
-//! `trace/1` and `profile/0,1` start it automatically if absent
-//! (`fprof.erl:1533-1543`). No explicit `start/0` BIF is wrapped here;
-//! the server lifecycle is handled internally.
+//! fprof uses a server process that must be running. `trace/1` and
+//! `profile/0,1` start it automatically if absent. No explicit
+//! `start/0` BIF is wrapped here; the server lifecycle is handled
+//! internally.
 //!
 //! All calls return `ok` on success. `trace/1` start may return
 //! `{error, Reason}` or `{EXIT, Pid, Reason}` on failure.

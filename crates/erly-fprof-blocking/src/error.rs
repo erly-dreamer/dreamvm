@@ -12,22 +12,21 @@ use erly_symbols::Pid;
 ///
 /// `fprof:just_call/2` returns either `{'EXIT', Pid, Reason}` (when the
 /// server died during the call) or `{'EXIT', fprof_server, noproc}` (when
-/// the server was never registered -- `fprof.erl` lines 1547-1548 use
-/// `?FPROF_SERVER`, the atom literal `fprof_server`, in slot 1 of the
-/// EXIT tuple in that case). Both shapes are surfaced as
-/// [`FprofClientError::ServerDown`] with this enum disambiguating which
-/// arm fired.
+/// the server was never registered; OTP emits the atom literal
+/// `fprof_server` in slot 1 of the EXIT tuple in that case). Both shapes
+/// are surfaced as [`FprofClientError::ServerDown`] with this enum
+/// disambiguating which arm fired.
 ///
 /// [`ServerDown`]: FprofClientError::ServerDown
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FprofServerIdentity {
-    /// The server process died during the call. `fprof.erl` lines
-    /// 1572-1574: `{'EXIT', Pid, Reason}` where `Pid` is the live pid
-    /// `just_call/2` had already resolved via `whereis(?FPROF_SERVER)`.
+    /// The server process died during the call. Carries the live pid
+    /// `fprof:just_call/2` had resolved before the call (`{'EXIT', Pid,
+    /// Reason}`).
     Pid(Box<Pid>),
-    /// The server was never registered. `fprof.erl` lines 1547-1548:
-    /// `{'EXIT', ?FPROF_SERVER, noproc}` where `?FPROF_SERVER` is the
-    /// atom literal `fprof_server` -- no pid is available because
+    /// The server was never registered. OTP emitted the atom literal
+    /// `fprof_server` in slot 1 of the EXIT tuple (`{'EXIT',
+    /// fprof_server, noproc}`); no pid is available because
     /// `whereis(fprof_server)` returned `undefined`.
     NotRegistered,
 }
@@ -57,11 +56,9 @@ pub enum FprofClientError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// The remote `rpc:call/4` returned a `{badrpc, Reason}` envelope
-    /// indicating a remote-side failure (system_limit on spawn, code_server
-    /// crash, node going down mid-call, etc.). Per OTP's
-    /// `~/github/erlang/otp/lib/kernel/src/rpc.erl::rpcify_exception/1`
-    /// lines 540-563.
+    /// The remote `rpc:call/4` returned a `{badrpc, Reason}` envelope,
+    /// indicating a remote-side failure (system_limit on spawn, a
+    /// code_server crash, the node going down mid-call).
     #[error("remote call returned {{badrpc, _}}: {call}: {reason:?}")]
     BadRpc {
         /// The call site name (e.g. "fprof:trace/1 start").
@@ -74,19 +71,16 @@ pub enum FprofClientError {
     /// fprof returned a documented `{error, Reason}` contract value.
     ///
     /// `fprof:trace/1` and `fprof:profile/0,1` are specified to return
-    /// `ok | {error, Reason} | {'EXIT', Pid, Reason}` (`fprof.erl`). The
-    /// `{error, Reason}` leg carries documented reasons such as
+    /// `ok | {error, Reason} | {'EXIT', Pid, Reason}`. This variant
+    /// covers the `{error, Reason}` leg: documented reasons such as
     /// `already_tracing`, `not_tracing`, `already_profiling`,
     /// `profiling_file`, `not_profiling`, `not_supported`, `empty_trace`,
-    /// `unknown_request`, and file-open failures -- these are the
-    /// function's contract, not malformed replies, so they get their own
-    /// variant rather than collapsing into
+    /// `unknown_request`, and file-open failures. These are the
+    /// function's contract, not malformed replies, so they get their
+    /// own variant rather than collapsing into
     /// [`UnexpectedReply`](Self::UnexpectedReply). The reason stays a
-    /// [`Term`] because fprof's reason set is open (`result/1` wraps
-    /// arbitrary reasons). The `{'EXIT', Pid, Reason}` leg is surfaced as
-    /// [`ServerDown`](Self::ServerDown); it is a plain return value from
-    /// `fprof:just_call/2`, not an Erlang exception, so `rpc:call/4` does
-    /// NOT wrap it in `{badrpc, _}`.
+    /// [`Term`] because fprof's reason set is open. The `{'EXIT', Pid,
+    /// Reason}` leg is surfaced as [`ServerDown`](Self::ServerDown).
     #[error("fprof operation {call} failed: {reason:?}")]
     OperationFailed {
         /// The call site name (e.g. "fprof:trace/1 start").
@@ -102,16 +96,14 @@ pub enum FprofClientError {
     /// disambiguated by [`FprofServerIdentity`]:
     ///
     /// - `{'EXIT', fprof_server, noproc}` when the server is not
-    ///   registered (`fprof.erl` lines 1547-1548) -- `?FPROF_SERVER` is
-    ///   the atom literal `fprof_server`, not a pid. Surfaces as
-    ///   [`FprofServerIdentity::NotRegistered`].
-    /// - `{'EXIT', Pid, Reason}` when the server dies during the call
-    ///   (lines 1572-1574). Surfaces as [`FprofServerIdentity::Pid`].
+    ///   registered; OTP emits the atom literal `fprof_server`, not a
+    ///   pid. Surfaces as [`FprofServerIdentity::NotRegistered`].
+    /// - `{'EXIT', Pid, Reason}` when the server dies during the call.
+    ///   Surfaces as [`FprofServerIdentity::Pid`].
     ///
-    /// This is a plain return value, not an Erlang exception, so
-    /// `rpc:call/4` passes it through unwrapped -- `{badrpc, _}` is not
-    /// involved. Consumers should attempt to restart the fprof server
-    /// before retrying.
+    /// This is a plain return value from `fprof:just_call/2`, not an
+    /// Erlang exception, so `rpc:call/4` passes it through unwrapped.
+    /// Restart the fprof server before retrying.
     #[error("fprof server {server:?} is down: {reason:?}")]
     ServerDown {
         /// Identity of the unavailable server: either a concrete pid
@@ -159,8 +151,8 @@ pub enum FprofClientError {
     #[error("invalid window for sample: {0}")]
     InvalidWindow(&'static str),
 
-    /// Spawn was not negotiated for this connection but an erpc call
-    /// was attempted (ADR 0012).
+    /// Spawn was not negotiated for this connection but an erpc call was
+    /// attempted.
     #[error("rpc encode failed: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
@@ -178,7 +170,7 @@ pub enum FprofClientError {
         call: &'static str,
     },
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
