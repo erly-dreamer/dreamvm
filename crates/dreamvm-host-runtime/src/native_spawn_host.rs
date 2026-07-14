@@ -159,8 +159,9 @@ macro_rules! register_native_typed_gen_server {
 /// The body is blocking-style straight-line Rust on a VM-owned coroutine stack,
 /// polled in the scheduler. It waits on its mailbox through
 /// [`dreamvm_fiber::Fiber`] and returns `Result<(), ExitReason>`. An error is
-/// the process exit reason. The body also receives a [`crate::Node`] so it can
-/// answer a `Delivery::Call` through `ReplyTo::reply_via` without an `Env`.
+/// the process exit reason. The body receives a [`crate::Node`] for off-process
+/// runtime work; calls received by the fiber should be answered through
+/// [`dreamvm_fiber::Fiber::reply`].
 ///
 /// `init_args` is the term passed to `dreamvm:spawn_native/2,3`, including the
 /// argument from an Elixir child specification.

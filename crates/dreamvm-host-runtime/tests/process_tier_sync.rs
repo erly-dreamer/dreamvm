@@ -2,9 +2,7 @@
 //!
 //! These use a real scheduler thread and coroutine-backed process. They cover
 //! spawning, registered-name routing, calls and replies, initialization,
-//! timeouts, links, and exit propagation. A fiber currently answers a received
-//! call through a captured `Node` and `ReplyTo::reply_via`; a direct fiber reply
-//! effect is still missing.
+//! timeouts, links, exit propagation, and process-local replies.
 
 use std::sync::mpsc::channel;
 use std::time::Duration;
@@ -99,21 +97,19 @@ struct RustPanic {
 }
 
 // ===========================================================================
-// A fiber gen-loop serving Delivery::Call via ReplyTo (through a captured Node).
+// A fiber gen-loop serving Delivery::Call through its process context.
 // ===========================================================================
 #[test]
-fn sync_tier_serves_a_call_via_reply_via() {
+fn sync_tier_serves_a_call_through_its_context() {
     let vm = booted_vm();
     let node = vm.node().clone();
-    let body_node = node.clone();
-
-    // A straight-line fiber receive loop: recv a Delivery::Call, answer it
-    // off-Env through the captured Node. The first recv acks init, so spawning
+    // A straight-line fiber receive loop: recv a Delivery::Call and answer as
+    // that process. The first recv acks init, so spawning
     // returns as soon as the loop is live.
     let spec = ProcessSpec::fiber(atom("fib_adder"), move |fib| {
         loop {
             if let Delivery::Call { msg, from } = fib.recv::<AddReq>() {
-                let _ = from.reply_via(&body_node, msg.a + msg.b);
+                let _ = fib.reply(from, msg.a + msg.b);
             }
         }
     });
@@ -138,14 +134,13 @@ fn sync_tier_serves_a_call_via_reply_via() {
 fn fiber_name_on_node_send_and_call_use_the_registered_process() {
     let vm = booted_vm();
     let node = vm.node().clone();
-    let reply_node = node.clone();
     let (info_tx, info_rx) = channel();
 
     let server = ProcessSpec::fiber(atom("named_fiber_server"), move |fib| {
         loop {
             match fib.recv::<AddReq>() {
                 Delivery::Call { msg, from } => {
-                    let _ = from.reply_via(&reply_node, msg.a + msg.b);
+                    let _ = fib.reply(from, msg.a + msg.b);
                 }
                 Delivery::Info(msg) => {
                     let _ = info_tx.send(msg.a + msg.b);
@@ -194,7 +189,6 @@ fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
     install_resolver_fixture(&mut sched, "fiber_via_registry");
     let vm = SchedulerRuntime::spawn(sched);
     let node = vm.node().clone();
-    let reply_node = node.clone();
     let (events_tx, events_rx) = channel();
 
     let target = node
@@ -205,8 +199,7 @@ fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
                     match ctx.recv::<AddReq>().await {
                         Some(Delivery::Call { msg, from }) => {
                             events_tx.send("call").expect("record call");
-                            from.reply_via(&reply_node, msg.a + msg.b)
-                                .expect("reply to call");
+                            ctx.reply(from, msg.a + msg.b).expect("reply to call");
                         }
                         Some(Delivery::Info(_)) => events_tx.send("send").expect("record send"),
                         Some(_) => {}

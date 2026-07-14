@@ -102,10 +102,8 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
     let (started_tx, started_rx) = mpsc::channel();
     let attempts = Arc::new(AtomicUsize::new(0));
 
-    let reply_node = node.clone();
     let child_attempts = Arc::clone(&attempts);
     let child = Child::process(atom("doubler"), move || {
-        let reply_node = reply_node.clone();
         let started_tx = started_tx.clone();
         let attempt = child_attempts.fetch_add(1, Ordering::SeqCst);
         ProcessSpec::thread(atom("doubler"), move |mut ctx| {
@@ -117,7 +115,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
             loop {
                 match ctx.recv::<Double>() {
                     Some(Delivery::Call { msg, from }) => {
-                        let _ = from.reply_via(&reply_node, msg.0 * 2);
+                        let _ = ctx.reply(from, msg.0 * 2);
                         return Err(ExitReason::stop("finished_one_job".to_owned()));
                     }
                     Some(_) => {}
@@ -166,10 +164,8 @@ fn async_and_fiber_process_specs_are_restartable_children() {
     let node = dream.node().clone();
     let (started_tx, started_rx) = mpsc::channel();
 
-    let async_reply_node = node.clone();
     let async_started = started_tx.clone();
     let async_child = Child::process(atom("async_worker"), move || {
-        let reply_node = async_reply_node.clone();
         let started = async_started.clone();
         ProcessSpec::async_task(atom("async_worker"), move |mut ctx| async move {
             ctx.ready();
@@ -177,7 +173,7 @@ fn async_and_fiber_process_specs_are_restartable_children() {
             loop {
                 match ctx.recv::<Stop>().await {
                     Some(Delivery::Call { from, .. }) => {
-                        let _ = from.reply_via(&reply_node, true);
+                        let _ = ctx.reply(from, true);
                         return Err(ExitReason::stop("async_restart".to_owned()));
                     }
                     Some(_) => {}
@@ -187,15 +183,13 @@ fn async_and_fiber_process_specs_are_restartable_children() {
         })
     });
 
-    let fiber_reply_node = node.clone();
     let fiber_child = Child::process(atom("fiber_worker"), move || {
-        let reply_node = fiber_reply_node.clone();
         let started = started_tx.clone();
         ProcessSpec::fiber(atom("fiber_worker"), move |fiber| {
             started.send("fiber").ok();
             loop {
                 if let Delivery::Call { from, .. } = fiber.recv::<Stop>() {
-                    let _ = from.reply_via(&reply_node, true);
+                    let _ = fiber.reply(from, true);
                     return Err(ExitReason::stop("fiber_restart".to_owned()));
                 }
             }

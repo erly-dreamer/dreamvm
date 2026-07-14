@@ -40,7 +40,6 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     // This pair exercises the fiber-side gen_call machinery in the native-only
     // kernel. The fiber parks while the async process handles the request; no
     // BEAM interpreter is linked into this example.
-    let echo_node = node.clone();
     let echo = node.spawn_process(ProcessSpec::async_task(
         atom("echo"),
         move |mut ctx| async move {
@@ -50,7 +49,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                         msg: JobProtocol::Run(input),
                         from,
                     }) => {
-                        let _ = from.reply_via(&echo_node, JobResult { value: input + 1 });
+                        let _ = ctx.reply(from, JobResult { value: input + 1 });
                     }
                     Some(_) => {}
                     None => return Ok(()),
@@ -75,7 +74,6 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     let (fiber_waiting_tx, fiber_waiting_rx) = mpsc::channel();
     let (worker_exit_tx, worker_exit_rx) = mpsc::channel();
     let (worker_started_tx, worker_started_rx) = mpsc::channel();
-    let fiber_node = node.clone();
     let result_board = node.spawn_process(
         ProcessSpec::fiber(atom("result_board"), move |fiber| {
             loop {
@@ -99,7 +97,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                             _ => {}
                         }
                         if let (Some(result), true) = (&result, worker_exited) {
-                            let _ = from.reply_via(&fiber_node, result.clone());
+                            let _ = fiber.reply(from, result.clone());
                             break;
                         }
                     }
@@ -115,10 +113,8 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
         .init_timeout(Duration::from_secs(1)),
     )?;
 
-    let worker_node = node.clone();
     let result_board_pid = result_board.pid().clone();
     let worker_child = Child::process(atom("blocking_worker"), move || {
-        let thread_node = worker_node.clone();
         let result_board_pid = result_board_pid.clone();
         let worker_started_tx = worker_started_tx.clone();
         ProcessSpec::thread(atom("blocking_worker"), move |mut ctx| {
@@ -134,7 +130,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                         // Blocking is expected in the thread home.
                         std::thread::sleep(Duration::from_millis(20));
                         let result = JobResult { value: input * 2 };
-                        let _ = from.reply_via(&thread_node, result);
+                        let _ = ctx.reply(from, result);
 
                         // A transient child restarts after this abnormal,
                         // non-shutdown exit. The linked result board observes
@@ -197,7 +193,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                             .map_err(|error| {
                                 ExitReason::shutdown(format!("result delivery failed: {error}"))
                             })?;
-                        let _ = from.reply_via(&async_node, result);
+                        let _ = ctx.reply(from, result);
                     }
                     Some(_) => {}
                     None => return Ok(()),

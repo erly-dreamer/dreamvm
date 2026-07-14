@@ -26,9 +26,10 @@ composing them into the messaging layer every service tier wraps.
   (the fiber recv, the in-scheduler specialist, the test facade). NOT
   used by the erly `GenServer` core, which owns its own service-side
   classify; they coexist by design.
-- [`ReplyTo`] -- the typed reply capability, DATA not connection. Its
-  `reply` is POLE-GENERIC (a reply is a SEND, not a suspend), so a
-  `NoSuspend` callback replies exactly like a fiber.
+- [`ReplyTo`] -- an owned, single-use reply capability. An in-VM callback uses
+  `ReplyTo::reply`; async, thread, and fiber process homes expose matching
+  context-local `reply` methods. `ReplyTo::reply_via` is reserved for work that
+  has deliberately left its receiving process.
 - [`Request`] -- one call shape defined once, consumed by every
   caller tier; `type Reply` carries both `Encode + Decode`.
 - [`Dest`] / [`IntoDest`] -- the full OTP destination grammar

@@ -91,8 +91,10 @@ target returns `ProcessEffectError::NoProcess`; unlinking an absent link or a
 peer that has already exited succeeds. A dead monitor target returns a
 `ProcessMonitor` and queues `Delivery::Down` with reason `noproc`. `demonitor`
 reports whether its monitor was still active. Eval and node monitoring remain
-missing. A fiber can answer a received call through a
-captured `Node` and `ReplyTo::reply_via`.
+missing. A fiber answers a received call with `Fiber::reply`, preserving the
+fiber pid as the sender for tracing and sequential-trace propagation.
+`ReplyTo::reply_via` remains available after a reply capability moves into
+detached work.
 
 ## Lifecycle and failure behavior
 

@@ -101,6 +101,24 @@ fn enable_receive_trace(
     assert_eq!(result.decode::<i64>(), Ok(1));
 }
 
+fn enable_send_trace(
+    node: &dreamvm_host_runtime::Node,
+    target: &ProcessHandle,
+    tracer: &ProcessHandle,
+) {
+    let result = node
+        .eval_blocking_terms(
+            "trace_events",
+            "enable_send_trace",
+            vec![
+                OwnedTerm::from_raw(&pid_term(target)),
+                OwnedTerm::from_raw(&pid_term(tracer)),
+            ],
+        )
+        .expect("erlang:trace/3 succeeds");
+    assert_eq!(result.decode::<i64>(), Ok(1));
+}
+
 fn assert_receive_events(
     rx: &Receiver<OwnedTerm>,
     target: &ProcessHandle,
@@ -154,7 +172,6 @@ fn exercise_traced_target(target: ProcessHandle, trace_rx: Receiver<OwnedTerm>) 
 fn async_home_emits_receive_events_in_enqueue_order() {
     let vm = booted_vm();
     let node = vm.node().clone();
-    let body_node = node.clone();
     let target = node
         .spawn_process(ProcessSpec::async_task(
             atom("traced_async"),
@@ -162,7 +179,7 @@ fn async_home_emits_receive_events_in_enqueue_order() {
                 loop {
                     match ctx.recv::<TraceReq>().await {
                         Some(Delivery::Call { msg, from }) => {
-                            from.reply_via(&body_node, msg.sequence).ok();
+                            ctx.reply(from, msg.sequence).ok();
                         }
                         Some(_) => {}
                         None => return Ok(()),
@@ -177,10 +194,56 @@ fn async_home_emits_receive_events_in_enqueue_order() {
 }
 
 #[test]
+fn context_reply_uses_the_native_process_as_trace_sender() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let target = node
+        .spawn_process(ProcessSpec::async_task(
+            atom("reply_trace_sender"),
+            move |mut ctx| async move {
+                loop {
+                    match ctx.recv::<TraceReq>().await {
+                        Some(Delivery::Call { msg, from }) => {
+                            ctx.reply(from, msg.sequence).ok();
+                        }
+                        Some(_) => {}
+                        None => return Ok(()),
+                    }
+                }
+            },
+        ))
+        .expect("spawn traced reply target");
+    let (tracer, trace_rx) = spawn_trace_sink(&node);
+    enable_send_trace(&node, &target, &tracer);
+
+    let reply: i64 = target
+        .call_blocking(TraceReq { sequence: 42 })
+        .expect("native target replies");
+    assert_eq!(reply, 42);
+
+    let event = trace_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("send trace event arrives");
+    let fields = event
+        .borrow()
+        .raw()
+        .as_tuple()
+        .unwrap_or_else(|| panic!("send trace event must be a tuple, got {event:?}"));
+    assert_eq!(fields.len(), 5);
+    assert!(matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace"));
+    assert!(matches!(fields[1].view(), ReprView::Pid(p) if p.inner() == target.pid()));
+    assert!(matches!(fields[2].view(), ReprView::Atom(a) if a.atom().as_str() == "send"));
+    let reply_message = fields[3]
+        .as_tuple()
+        .unwrap_or_else(|| panic!("traced reply must be a tuple: {:?}", fields[3]));
+    assert_eq!(reply_message.len(), 2);
+    assert!(matches!(reply_message[1].view(), ReprView::Int(42)));
+}
+
+#[test]
 fn thread_home_emits_receive_events_in_enqueue_order() {
     let vm = booted_vm();
     let node = vm.node().clone();
-    let body_node = node.clone();
     let target = node
         .spawn_process(ProcessSpec::thread(
             atom("traced_thread"),
@@ -188,7 +251,7 @@ fn thread_home_emits_receive_events_in_enqueue_order() {
                 loop {
                     match ctx.recv::<TraceReq>() {
                         Some(Delivery::Call { msg, from }) => {
-                            from.reply_via(&body_node, msg.sequence).ok();
+                            ctx.reply(from, msg.sequence).ok();
                         }
                         Some(_) => {}
                         None => return Ok(()),
@@ -206,12 +269,11 @@ fn thread_home_emits_receive_events_in_enqueue_order() {
 fn fiber_home_emits_receive_events_in_enqueue_order() {
     let vm = booted_vm();
     let node = vm.node().clone();
-    let body_node = node.clone();
     let target = node
         .spawn_process(ProcessSpec::fiber(atom("traced_fiber"), move |fiber| {
             loop {
                 if let Delivery::Call { msg, from } = fiber.recv::<TraceReq>() {
-                    from.reply_via(&body_node, msg.sequence).ok();
+                    fiber.reply(from, msg.sequence).ok();
                 }
             }
         }))

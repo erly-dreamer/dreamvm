@@ -8,7 +8,7 @@
 %%   - erts/preloaded/src/erlang.erl   (trace/3 API)
 -module(trace_events).
 -export([add/2, call_add/2, send_msg/2, recv_one/0, spawn_child/0, do_gc/0, do_nothing_exit/0]).
--export([enable_receive_trace/2]).
+-export([enable_receive_trace/2, enable_send_trace/2]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
 
 %% Used for return_to and call tracing.
@@ -53,6 +53,9 @@ send_msg(To, Msg) ->
 %% context, rather than mutating ProcessFlags from the test.
 enable_receive_trace(Pid, Tracer) ->
     erlang:trace(Pid, true, ['receive', {tracer, Tracer}]).
+
+enable_send_trace(Pid, Tracer) ->
+    erlang:trace(Pid, true, [send, {tracer, Tracer}]).
 
 %% Waits to receive one message and returns it.
 recv_one() ->

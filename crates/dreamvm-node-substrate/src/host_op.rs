@@ -229,37 +229,34 @@ impl Eq for ProcessEffectAck {}
 
 /// The target of a [`HostOp::Send`].
 ///
-/// Mirrors the routing distinction `erly_node_substrate::SendTarget` makes
-/// (local pid / local name / remote), but pre-resolved to the C2-drainable
-/// shape: a local pid goes to its mailbox via `ProcessTable::send`, a local
-/// name resolves via `whereis_name` first, and a remote target routes onto the
-/// existing `pending_dist_sends` queue. The remote forms carry the canonical
-/// `Pid` / `(node, name)` so the drain reuses the dist send path unchanged.
+/// This is the resolved counterpart of
+/// `erly_node_substrate::SendTarget`. The scheduler converts it back to the
+/// corresponding BEAM target term and applies ordinary send routing, including
+/// registered-name lookup, aliases, distribution, tracing, and cross-scheduler
+/// delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendDest {
-    /// A local pid -- `ProcessTable::send(&pid, msg)`.
+    /// A local pid.
     LocalPid(Pid),
-    /// A local registered name -- `whereis_name(name)` then `send`.
+    /// A local registered name.
     LocalName(Atom),
-    /// A remote pid -- routes onto the dist send queue.
+    /// A remote pid.
     RemotePid(Pid),
-    /// A remote registered name -- `{name, node}` over the dist send queue.
+    /// A remote registered name.
     RemoteName {
         /// The remote node name (as the canonical node atom).
         node: Atom,
         /// The registered name on that node.
         name: Atom,
     },
-    /// A peer process alias (OTP 24+) -- routes onto the dist alias-send path.
+    /// A peer process alias (OTP 24+).
     AliasRef {
         /// The peer node that owns the alias.
         peer_node: Atom,
         /// The alias reference.
         alias_ref: Ref,
     },
-    /// A LOCAL process/channel alias (v0.8 C3) -- routes through the local alias
-    /// registry via `ProcessTable::deliver_send_prio`, exactly as a BEAM
-    /// `Alias ! Msg` does. The alias resolution decides: a live pid alias
+    /// A local process or channel alias. Alias resolution decides whether a live pid alias
     /// enqueues into its owner's mailbox; a channel alias (the off-VM `call` /
     /// `eval` reply route) hands the term to the waiting channel and unregisters;
     /// an unregistered alias drops silently (BEAM reply-to-a-spent-alias
@@ -287,15 +284,13 @@ pub enum SendDest {
 /// direct mapping onto `ProcessTable` primitives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostOp {
-    /// The crux: deliver a `'$gen_call'` reply into the caller's mailbox.
+    /// Deliver a `'$gen_call'` reply to the caller.
     ///
     /// `msg` is the fully-built, already-DREAM-converted `{Mref, Reply}` wire
     /// term. Alias tags route through [`HostOp::Send`] so the alias registry or
-    /// distribution path can apply its normal delivery rules.
-    /// The drain does `ProcessTable::send(&to, msg)` + a `pending_wakeups`
-    /// entry so the parked `receive {Tag, Reply}` re-runs. `send` returning
-    /// `false` for an already-exited caller is the benign no-op BEAM's "reply
-    /// to a dead caller is dropped" prescribes.
+    /// distribution path can apply its normal delivery rules. Delivery uses
+    /// the ordinary send path, so cross-scheduler routing, wakeups, tracing,
+    /// and dead-caller drops match a BEAM process send.
     Reply {
         /// The replying host process. This is the sender in ordinary
         /// `erlang:trace/3` send events.
@@ -308,8 +303,8 @@ pub enum HostOp {
 
     /// Fire-and-forget `send` (OTP `!`).
     ///
-    /// The drain routes by [`SendDest`]: local -> `send` / `deliver_send`,
-    /// remote -> the `pending_dist_sends` queue.
+    /// The scheduler routes the resolved [`SendDest`] through its ordinary
+    /// send path.
     ///
     /// `from` is the host's own pid (ADR 0015 Decision 2a). The
     /// `NodeSubstrate::send(target, message)` trait is correctly *senderless* --
@@ -318,10 +313,8 @@ pub enum HostOp {
     /// inbound `{io_request, From, MRef, _}` named, not to a wire `From`). But
     /// the dist `From` field of a *remote* `!` frame is load-bearing on the
     /// wire, and DREAM mints the `HostOp` next to the host, where its own pid is
-    /// known. So the Tx fills `from` with the host's self-pid; the drain uses it
-    /// as the dist `From` for the remote arms (replacing the node-local sentinel
-    /// the C2 drain used before this widening). Local mailbox delivery ignores
-    /// `from` -- a `!`'d message carries no sender in the recipient's mailbox.
+    /// known. The scheduler also uses `from` for sender-side tracing and
+    /// sequential-trace token propagation on local sends.
     Send {
         /// The host's own pid -- the dist `From` for the remote send arms.
         from: Pid,

@@ -13,15 +13,15 @@
 //! direct process-table access: each effect method records a [`Desire`] and
 //! yields, then the scheduler performs the effect while it owns the process.
 //! The current surface provides [`self_pid`](Fiber::self_pid),
-//! [`send`](Fiber::send), [`link`](Fiber::link), [`unlink`](Fiber::unlink),
+//! [`send`](Fiber::send), [`reply`](Fiber::reply), [`link`](Fiber::link),
+//! [`unlink`](Fiber::unlink),
 //! [`monitor`](Fiber::monitor), [`demonitor`](Fiber::demonitor),
 //! [`start_timer`](Fiber::start_timer), [`send_after`](Fiber::send_after),
 //! [`read_timer`](Fiber::read_timer), [`cancel_timer`](Fiber::cancel_timer),
 //! [`call`](Fiber::call), [`multi_call`](Fiber::multi_call), and
 //! [`pg_monitor`](Fiber::pg_monitor).
 //! Eval and remote standalone lifecycle effects are not implemented yet;
-//! `docs/rust-interop/known-issues.md` tracks that gap. A
-//! fiber replies through a captured `Node` with `ReplyTo::reply_via` today.
+//! `docs/rust-interop/known-issues.md` tracks that gap.
 //!
 //! Receive methods classify with this fiber's kernel-event mask. Once
 //! [`pg_monitor`](Fiber::pg_monitor) arms
@@ -37,7 +37,7 @@
 use corosensei::Yielder;
 use dreamvm_error::Exception;
 use dreamvm_messaging::{
-    Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, Request,
+    Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
     classify_with_kernel,
 };
 use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term};
@@ -352,6 +352,29 @@ impl<'y> Fiber<'y> {
                 msg,
             },
         };
+        self.yield_send(desire)
+    }
+
+    /// Answer a received gen call as this fiber process.
+    ///
+    /// The reply follows the caller's pid or alias route and has ordinary OTP
+    /// send semantics. A caller that has exited or cancelled its alias drops a
+    /// late reply silently. The capability is consumed, preventing a second
+    /// reply through the same value.
+    ///
+    /// The fiber parks while its scheduler applies the send effect.
+    ///
+    /// # Errors
+    ///
+    /// A `ReplyTo` produced by [`classify_with_kernel`] always has a routable
+    /// pid or alias target. The result uses the shared process-effect error type
+    /// so reply code composes the same way across all process homes.
+    pub fn reply(&mut self, to: ReplyTo, value: impl Encode) -> Result<(), ProcessEffectError> {
+        let (dest, msg) = to.into_reply_message(value);
+        self.yield_send(Desire::Send { dest, msg })
+    }
+
+    fn yield_send(&mut self, desire: Desire) -> Result<(), ProcessEffectError> {
         channel::record_desire(desire);
         self.yielder.suspend(());
         match channel::take_resume() {

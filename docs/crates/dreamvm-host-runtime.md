@@ -86,6 +86,13 @@ effects. An explicit query channel covers the small set of authoritative reads
 that cannot be answered from host-owned state. An idle scheduler is notified
 when new effects arrive.
 
+`AsyncCtx`, `ThreadCtx`, and `Fiber` expose `reply` alongside `send`. Replies
+use the process pid as their sender and pass through ordinary scheduler send
+routing, including tracing, sequential-trace propagation, and delivery to a
+process owned by another scheduler. `ReplyTo::reply_via(&node, value)` remains
+the escape hatch when a process deliberately hands the reply capability to
+detached work.
+
 Fibers are the exception to off-scheduler execution. Their coroutine stacks
 run on the scheduler thread and cooperate through receive, send, call, and
 sleep operations.

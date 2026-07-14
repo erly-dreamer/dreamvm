@@ -373,7 +373,9 @@ impl ProcessKernel {
 
     fn apply_host_op(&mut self, op: HostOp) {
         match op {
-            HostOp::Reply { to, msg, .. } => self.send_pid(to, msg.into_term()),
+            HostOp::Reply { from, to, msg } => {
+                self.send(from, SendDest::LocalPid(to), msg.into_term())
+            }
             HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
             HostOp::Register { name, pid } => {
                 let _ = self.table.register_name(AtomIndex::pack(name, 0, 0), pid);
@@ -546,32 +548,17 @@ impl ProcessKernel {
         }
     }
 
-    fn send_pid(&mut self, pid: ErlPid, msg: Term) {
-        if self.table.send(&pid, msg) {
-            self.table.pending_wakeups.push(pid);
-        }
-    }
-
     fn send(&mut self, from: ErlPid, dest: SendDest, msg: Term) {
-        match dest {
-            SendDest::LocalPid(pid) => self.send_pid(pid, msg),
-            SendDest::LocalName(name) => {
-                if let Some(dreamvm_process::RegName::Pid(pid)) =
-                    self.table.whereis_name(&AtomIndex::pack(name, 0, 0))
-                {
-                    self.send_pid(pid, msg);
-                }
-            }
-            SendDest::LocalAliasRef { alias_ref } => {
-                let target = Term::reference(DreamRef::new(alias_ref));
-                let _ = self
-                    .table
-                    .deliver_send_prio(&from, &target, &msg, true, false);
-            }
+        let target = match dest {
+            SendDest::LocalPid(pid) => Term::pid(DreamPid::new(pid)),
+            SendDest::LocalName(name) => Term::atom(name),
+            SendDest::LocalAliasRef { alias_ref } => Term::reference(DreamRef::new(alias_ref)),
             SendDest::RemotePid(_) | SendDest::RemoteName { .. } | SendDest::AliasRef { .. } => {
                 tracing::warn!("remote send rejected by native process kernel");
+                return;
             }
-        }
+        };
+        let _ = self.table.deliver_send(&from, &target, &msg, true);
     }
 
     fn drain_queries(&mut self) -> bool {

@@ -1,6 +1,6 @@
 //! End-to-end proofs of the thread process tier (v0.8 D2, Home 4): a
 //! `ProcessSpec::thread` OS-thread process that IS a pid, answering a
-//! `Node::call_blocking` via `reply_via` (genuine blocking in the body), the
+//! `Node::call_blocking` through its process context (genuine blocking in the body), the
 //! `recv_timeout` idiom doing real blocking work, and the bounded-pool
 //! saturation backpressure (P6). Real seams throughout: a `SchedulerRuntime`, the C1
 //! spawn seam, a real OS thread per process, and the alias-form gen_call reply.
@@ -57,18 +57,16 @@ struct RustPanic {
 }
 
 #[test]
-fn thread_tier_serves_a_call_via_reply_via_with_blocking_recv() {
+fn thread_tier_serves_a_call_through_its_context_with_blocking_recv() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();
-    let body_node = node.clone();
-
-    // An OS-thread process: block on recv(), answer the Delivery::Call off-Env.
+    // An OS-thread process: block on recv() and answer as that process.
     let spec = ProcessSpec::thread(atom("multiplier"), move |mut ctx| {
         loop {
             match ctx.recv::<MulReq>() {
                 None => return Ok(()),
                 Some(Delivery::Call { msg, from }) => {
-                    let _ = from.reply_via(&body_node, msg.a * msg.b);
+                    let _ = ctx.reply(from, msg.a * msg.b);
                 }
                 Some(_) => {}
             }
@@ -280,15 +278,13 @@ fn thread_context_unlink_is_idempotent_and_stops_exit_delivery() {
 fn thread_tier_recv_timeout_idiom_does_real_blocking_work() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();
-    let body_node = node.clone();
-
     // The recv_timeout idiom: wake periodically to do real blocking work
     // (std::thread::sleep) and still answer a call when one arrives.
     let spec = ProcessSpec::thread(atom("ticker"), move |mut ctx| {
         loop {
             match ctx.recv_timeout::<MulReq>(Duration::from_millis(25)) {
                 Ok(Delivery::Call { msg, from }) => {
-                    let _ = from.reply_via(&body_node, msg.a * msg.b);
+                    let _ = ctx.reply(from, msg.a * msg.b);
                 }
                 Ok(_) => {}
                 Err(RecvTimeout::Timeout) => {

@@ -186,50 +186,44 @@ fn start_service(runtime: &Runtime, home: Home) -> (Dream, ProcessHandle) {
         Home::TypedGenServer => node
             .spawn_typed_gen_server(name, EchoService)
             .expect("typed gen_server starts"),
-        Home::AsyncTask => {
-            let reply_node = node.clone();
-            node.spawn_process(ProcessSpec::async_task(name, move |mut ctx| async move {
+        Home::AsyncTask => node
+            .spawn_process(ProcessSpec::async_task(name, move |mut ctx| async move {
                 loop {
                     match ctx.recv::<BoundaryCall>().await {
                         Some(Delivery::Call { msg, from }) => {
-                            let _ = from.reply_via(&reply_node, reply_for(msg));
+                            let _ = ctx.reply(from, reply_for(msg));
                         }
                         Some(_) => {}
                         None => return Ok(()),
                     }
                 }
             }))
-            .expect("async process starts")
-        }
-        Home::Thread => {
-            let reply_node = node.clone();
-            node.spawn_process(ProcessSpec::thread(name, move |mut ctx| {
+            .expect("async process starts"),
+        Home::Thread => node
+            .spawn_process(ProcessSpec::thread(name, move |mut ctx| {
                 loop {
                     match ctx.recv::<BoundaryCall>() {
                         Some(Delivery::Call { msg, from }) => {
-                            let _ = from.reply_via(&reply_node, reply_for(msg));
+                            let _ = ctx.reply(from, reply_for(msg));
                         }
                         Some(_) => {}
                         None => return Ok(()),
                     }
                 }
             }))
-            .expect("thread process starts")
-        }
-        Home::Fiber => {
-            let reply_node = node.clone();
-            node.spawn_process(
+            .expect("thread process starts"),
+        Home::Fiber => node
+            .spawn_process(
                 ProcessSpec::fiber(name, move |fiber| {
                     loop {
                         if let Delivery::Call { msg, from } = fiber.recv::<BoundaryCall>() {
-                            let _ = from.reply_via(&reply_node, reply_for(msg));
+                            let _ = fiber.reply(from, reply_for(msg));
                         }
                     }
                 })
                 .stack_size(128 * 1024),
             )
-            .expect("fiber process starts")
-        }
+            .expect("fiber process starts"),
     };
 
     (dream, handle)

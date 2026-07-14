@@ -18,10 +18,9 @@ use dreamvm_node_substrate::{
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{MonitorObject, Signal};
 use dreamvm_process::{
-    DistSendTarget, ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MailboxAwaitResolution,
-    MailboxAwaitState, MonitorRef, MsgToken, PendingDistDemonitor, PendingDistMonitor,
-    PendingDistSend, PendingDistSpawnReply, ProcessStatus, RegName, SeqTraceToken, SignalDispatch,
-    SpawnOpts,
+    ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MailboxAwaitResolution, MailboxAwaitState,
+    MonitorRef, MsgToken, PendingDistDemonitor, PendingDistMonitor, PendingDistSpawnReply,
+    ProcessStatus, RegName, SeqTraceToken, SignalDispatch, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, DistMonitorObject, socket_delivery};
@@ -2071,12 +2070,9 @@ impl Scheduler {
     ///
     /// # The op -> primitive mapping
     ///
-    /// Each variant maps onto an existing `ProcessTable` / dist-queue
-    /// primitive (the design doc's op table):
+    /// Each variant maps onto an existing scheduler primitive:
     ///
-    /// - [`HostOp::Reply`] -> `send` + `pending_wakeups` (the crux: a parked
-    ///   `gen_server:call` caller's `receive {Tag, Reply}` re-runs).
-    /// - [`HostOp::Send`] -> local `send` / remote `pending_dist_sends`.
+    /// - [`HostOp::Reply`] and [`HostOp::Send`] -> ordinary send delivery.
     /// - [`HostOp::Register`] / [`HostOp::Unregister`] -> `register_name` /
     ///   `unregister_name`.
     /// - [`HostOp::TerminateLocal`] -> `exit_process(_, Normal)` for a `None`
@@ -2088,17 +2084,10 @@ impl Scheduler {
     /// - [`HostOp::Exit`] -> a `Signal::Exit` into the target's queue.
     /// - [`HostOp::SpawnReply`] -> the `pending_dist_spawn_req_replies` queue.
     ///
-    /// # Cross-scheduler routing seam (N>1, ADR 0014)
-    ///
-    /// At N=1 (v0.6) the host drain and the caller's `ProcessTable` are on the
-    /// same thread, so a [`HostOp::Reply`] is a direct `table.send`. At N>1 a
-    /// reply whose target caller lives on a *different* scheduler than the host
-    /// task's drain must route onto that caller's cross-scheduler inbox (ADR
-    /// 0014 §3) keyed on the caller pid's home scheduler -- the same
-    /// generalisation `pending_dist_sends` gets. The routing decision belongs
-    /// in [`Self::apply_host_op`]'s `Reply` arm (and the local-`Send` arm); it
-    /// is the single point the multi-scheduler series widens. Marked here so
-    /// that series has one place to look.
+    /// Send and reply effects use `ProcessTable::deliver_send`, which owns
+    /// local and remote routing. A target owned by another scheduler therefore
+    /// crosses the same inbox as a BEAM `!`, rather than being dropped from the
+    /// draining scheduler's local table.
     pub(super) fn drain_host_ops(&mut self) {
         // External-ingress lane gate (v0.8 A4 / substrate R2). Until an external
         // producer is handed a bounded sender (`host_op_bounded_sender`), that
@@ -2558,28 +2547,8 @@ impl Scheduler {
     /// existing primitive -- no new node-state machinery lives here.
     fn apply_host_op(&mut self, op: HostOp) {
         match op {
-            // The crux (ADR 0015 step 1): deliver a `'$gen_call'` reply into
-            // the parked caller's mailbox. `msg` is the fully-built, already-
-            // DREAM-converted `{Tag, Reply}` term (the Tx built it; the N0
-            // Repr-boxing lane is untouched here -- we only pass it through).
-            // `send` returns `false` for an already-exited caller, which is the
-            // benign no-op BEAM's "reply to a dead caller is dropped" wants.
-            // The `pending_wakeups` entry flips the parked caller
-            // Waiting -> Runnable in `drain_table_signal_wakeups` so its
-            // `receive {Tag, Reply}` re-runs.
-            //
-            // N>1 seam: at N>1 route to `to`'s home scheduler's inbox instead
-            // of the local table (see the method-level seam note).
             HostOp::Reply { from, to, msg } => {
-                let msg = msg.into_term();
-                self.emit_native_send_trace(
-                    &from,
-                    Term::pid(DreamPid::new(to.clone())),
-                    msg.clone(),
-                );
-                if self.table.send(&to, msg) {
-                    self.table.pending_wakeups.push(to);
-                }
+                self.apply_host_send(from, SendDest::LocalPid(to), msg.into_term());
             }
 
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
@@ -3473,102 +3442,28 @@ impl Scheduler {
         self.table.send(&device_pid, msg);
     }
 
-    /// Apply a [`HostOp::Send`] (local mailbox or remote dist queue).
+    /// Apply a [`HostOp::Send`] through the ordinary process-send route.
     ///
-    /// `from` is the host's own pid (ADR 0015 Decision 2a). Local mailbox
-    /// delivery ignores it -- a `!`'d message records no sender in the
-    /// recipient's mailbox. The remote arms thread it through as the dist
-    /// `From` of the wire frame, replacing the node-local sentinel the drain
-    /// used before this widening.
+    /// Native effects act on behalf of the process named by `from`. Using
+    /// `deliver_send` preserves its send tracing and sequence-trace token while
+    /// routing local pids, registered names, aliases, and migrated processes to
+    /// their current owner. Remote targets enter the same distribution queue as
+    /// a BEAM `!` operation.
     fn apply_host_send(&mut self, from: ErlPid, dest: SendDest, msg: Term) {
-        let trace_target = match &dest {
+        let target = match dest {
             SendDest::LocalPid(pid) | SendDest::RemotePid(pid) => {
-                Term::pid(DreamPid::new(pid.clone()))
+                Term::pid(DreamPid::new(pid))
             }
-            SendDest::LocalName(name) => Term::atom(name.clone()),
+            SendDest::LocalName(name) => Term::atom(name),
             SendDest::RemoteName { node, name } => {
-                Term::tuple2(Term::atom(name.clone()), Term::atom(node.clone()))
+                Term::tuple2(Term::atom(name), Term::atom(node))
             }
             SendDest::AliasRef { alias_ref, .. } | SendDest::LocalAliasRef { alias_ref } => {
-                Term::reference(DreamRef::new(alias_ref.clone()))
+                Term::reference(DreamRef::new(alias_ref))
             }
         };
-        self.emit_native_send_trace(&from, trace_target, msg.clone());
-
-        match dest {
-            SendDest::LocalPid(pid) => {
-                if self.table.send(&pid, msg) {
-                    self.table.pending_wakeups.push(pid);
-                }
-            }
-            SendDest::LocalName(name) => {
-                if let Some(dreamvm_process::RegName::Pid(target)) =
-                    self.table.whereis_name(&AtomIndex::pack(name, 0, 0))
-                    && self.table.send(&target, msg)
-                {
-                    self.table.pending_wakeups.push(target);
-                }
-                // Unregistered name: silent drop (OTP `Name ! Msg` semantics).
-            }
-            SendDest::RemotePid(pid) => {
-                self.queue_host_dist_send(from, DistSendTarget::Pid(pid), msg);
-            }
-            SendDest::RemoteName { node, name } => {
-                // Intern through the shared table so the queued indexes resolve
-                // via `AtomTable::by_index` at flush. `AtomIndex::pack(_, 0, 0)`
-                // produces an UNTABLED index the daemon's outbound flush drops
-                // (the same defect that broke the BEAM `{Name, Node}` send path
-                // for OTP `global`'s locker exchange). The host path holds only
-                // the canonical `Atom`, so it resolves the tabled index here.
-                let name = self.table.intern_atom_for_dist(&name);
-                let node = self.table.intern_atom_for_dist(&node);
-                self.queue_host_dist_send(from, DistSendTarget::RegName { name, node }, msg);
-            }
-            SendDest::AliasRef { alias_ref, .. } => {
-                // Native-host alias sends carry no `[priority]` option (the
-                // `NodeSubstrate::send` boundary has no priority form), so this
-                // is always an ordinary DOP_ALIAS_SEND (EEP-76 priority is a
-                // BEAM `erlang:send/3 [priority]` concern).
-                self.queue_host_dist_send(
-                    from,
-                    DistSendTarget::AliasRef {
-                        alias: alias_ref,
-                        priority: false,
-                    },
-                    msg,
-                );
-            }
-            SendDest::LocalAliasRef { alias_ref } => {
-                // Route a LOCAL alias reply through the alias registry exactly as
-                // a BEAM `Alias ! Msg` does (v0.8 C3): `deliver_send_prio` on the
-                // alias-ref term resolves it -- a live pid alias enqueues into its
-                // owner's mailbox (returning the owner to wake), a channel alias
-                // hands the term to the off-VM caller's channel and unregisters
-                // (`Ok(None)`), an unregistered alias drops silently (`Ok(None)`).
-                // No `[priority]` at the substrate boundary, so ordinary delivery.
-                let to = Term::reference(DreamRef::new(alias_ref));
-                if let Ok(Some(owner)) = self.table.deliver_send_prio(&from, &to, &msg, true, false)
-                {
-                    self.table.pending_wakeups.push(owner);
-                }
-            }
-        }
-    }
-
-    /// Queue a host-originated remote send onto `pending_dist_sends`.
-    ///
-    /// The dist `From` field is load-bearing for the remote wire frame. Since
-    /// ADR 0015 Decision 2a, `HostOp::Send` carries the host's own pid as
-    /// `from`, so the wire frame names the real sending host process (the io
-    /// host's group_leader pid for a cross-node `{io_reply, ...}`), not the
-    /// node-local sentinel the drain used before the widening.
-    fn queue_host_dist_send(&mut self, from: ErlPid, target: DistSendTarget, msg: Term) {
-        self.table.pending_dist_sends.push(PendingDistSend {
-            target,
-            from,
-            msg: dreamvm_term::OffHeapTerm::detach(&msg),
-            trace_token: None,
-        });
+        self.emit_native_send_trace(&from, target.clone(), msg.clone());
+        let _ = self.table.deliver_send(&from, &target, &msg, true);
     }
 
     /// Apply a [`HostOp::Monitor`] (local primitive or remote dist queue).

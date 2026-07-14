@@ -259,12 +259,12 @@ struct Pinger;
 impl NativeFiber for Pinger {
     fn run(
         fib: &mut dreamvm_host_runtime::Fiber<'_>,
-        node: dreamvm_host_runtime::Node,
+        _node: dreamvm_host_runtime::Node,
         _init_args: EtfTerm,
     ) -> Result<(), dreamvm_process::ExitReason> {
         loop {
             if let Delivery::Call { msg: _, from } = fib.recv::<PingCall>() {
-                let _ = from.reply_via(&node, PingReply::Pong);
+                let _ = fib.reply(from, PingReply::Pong);
             }
         }
     }

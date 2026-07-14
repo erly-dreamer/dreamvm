@@ -36,8 +36,7 @@ it.
 
 ## Serve calls from a native process
 
-The following async process receives calls and replies through the `Node` that
-owns it:
+The following async process receives calls and replies as its own process:
 
 ```rust
 use dreamvm_native::prelude::*;
@@ -57,17 +56,15 @@ fn atom(name: &str) -> Atom {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dream = Dream::start(DreamConfig::new())?;
     let node = dream.node();
-    let reply_node = node.clone();
-
     let adder = node.spawn_process(ProcessSpec::async_task(
         atom("adder"),
         move |mut ctx| async move {
             while let Some(delivery) = ctx.recv::<Add>().await {
                 match delivery {
                     Delivery::Call { msg, from } => {
-                        // A timed-out caller may already be gone, so decide
-                        // whether a failed late reply should stop this process.
-                        let _ = from.reply_via(&reply_node, msg.left + msg.right);
+                        // A timed-out caller may already be gone. Late replies
+                        // to its cancelled alias are dropped.
+                        let _ = ctx.reply(from, msg.left + msg.right);
                     }
                     Delivery::Foreign(term) => {
                         eprintln!("adder ignored an unexpected message: {term:?}");
@@ -96,7 +93,7 @@ let spec = ProcessSpec::fiber(atom("adder"), move |fiber| {
     loop {
         match fiber.recv::<Add>() {
             Delivery::Call { msg, from } => {
-                let _ = from.reply_via(&reply_node, msg.left + msg.right);
+                let _ = fiber.reply(from, msg.left + msg.right);
             }
             Delivery::Foreign(term) => {
                 eprintln!("adder ignored an unexpected message: {term:?}");
@@ -148,11 +145,17 @@ not yet exposed through the application-facing process homes.
 consumed by a reply, which prevents accidental double replies:
 
 ```rust
-let _ = from.reply_via(&node, response);
+let _ = ctx.reply(from, response);
 ```
 
-Process-home bodies use `reply_via` with a captured `Node`. Code that already
-has an in-VM `Env` can use `from.reply(env, response)` instead.
+Async and thread bodies reply through their context; fibers use
+`fiber.reply(from, response)`. This keeps the process pid as the sender for
+tracing and sequential-trace propagation. Code that already has an in-VM
+`Env` can use `from.reply(env, response)`.
+
+If ownership of the reply leaves the receiving process, move the `ReplyTo`
+into that work and use `from.reply_via(&node, response)`. That form is for
+detached work, where there is no longer a process context to apply the effect.
 
 You can move a `ReplyTo` into state and answer later. While it is outstanding,
 do not block the receive loop on work that may call back into the same process;

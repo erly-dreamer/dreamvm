@@ -1,0 +1,290 @@
+//! Host-originated messages use the same cross-scheduler route as BEAM sends.
+//!
+//! Native process homes queue `HostOp` values on the scheduler that owns the
+//! sending process. The destination may live on another scheduler, so a local
+//! table lookup is not sufficient. These tests pin a sender and receiver to
+//! different schedulers and exercise the public host-operation ingress.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_node_substrate::{HostOp, SendDest};
+use dreamvm_process::{MsgToken, SeqTraceToken, SpawnOpts, signal_queue::Signal};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
+use erly_symbols::{Atom, Pid as ErlPid};
+
+const SENDER_SCHED: usize = 0;
+const RECEIVER_SCHED: usize = 1;
+
+fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
+    let module = atoms
+        .intern(&format!("host_op_receiver_{suffix}"))
+        .expect("intern module name");
+    let function = atoms.intern("loop").expect("intern function name");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::Wait { start: Label(2) },
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    for (offset, instruction) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instruction {
+            label_offsets.insert(Label(*n), offset);
+        }
+    }
+    (
+        DreamModule::with_defaults(
+            module,
+            vec![FunctionIr {
+                name: function.clone(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        ),
+        function,
+    )
+}
+
+fn spawn_parked(scheduler: &mut Scheduler, suffix: &str) -> ErlPid {
+    let (module, function) = recv_loop_module(scheduler.atom_table(), suffix);
+    let pid = scheduler.spawn(
+        module,
+        EntryPoint {
+            function,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..16 {
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            break;
+        }
+    }
+    pid
+}
+
+fn pinned_pair() -> (Vec<Scheduler>, ErlPid, ErlPid) {
+    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let resolver_placement = Arc::clone(&placement);
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        2,
+        Arc::new(move |pid| {
+            *resolver_placement
+                .lock()
+                .expect("placement map poisoned")
+                .get(pid)
+                .unwrap_or(&SENDER_SCHED)
+        }),
+    );
+    let mut schedulers = set.into_schedulers();
+
+    let sender = spawn_parked(&mut schedulers[SENDER_SCHED], "sender");
+    placement
+        .lock()
+        .expect("placement map poisoned")
+        .insert(sender.clone(), SENDER_SCHED);
+    let receiver = spawn_parked(&mut schedulers[RECEIVER_SCHED], "receiver");
+    placement
+        .lock()
+        .expect("placement map poisoned")
+        .insert(receiver.clone(), RECEIVER_SCHED);
+
+    assert!(
+        schedulers[SENDER_SCHED]
+            .process_table()
+            .get(&receiver)
+            .is_none()
+    );
+    assert!(
+        schedulers[RECEIVER_SCHED]
+            .process_table()
+            .get(&receiver)
+            .is_some()
+    );
+    (schedulers, sender, receiver)
+}
+
+fn queue_and_drain(scheduler: &mut Scheduler, op: HostOp) {
+    scheduler
+        .host_op_sender()
+        .send(op)
+        .expect("scheduler holds the host-operation receiver");
+    let _ = scheduler.run_one();
+}
+
+fn owned(term: &Term) -> OffHeapTerm {
+    OffHeapTerm::detach(term)
+}
+
+fn delivered_messages(scheduler: &mut Scheduler, receiver: &ErlPid) -> Vec<Term> {
+    scheduler.process_table_mut().ingest(receiver);
+    scheduler
+        .process_table()
+        .get(receiver)
+        .expect("receiver remains resident")
+        .inbox
+        .peek_all()
+}
+
+#[test]
+fn host_reply_reaches_a_sibling_owned_caller() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    let reply = Term::tuple2(Term::int(7), Term::int(42));
+
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Reply {
+            from: sender,
+            to: receiver.clone(),
+            msg: owned(&reply),
+        },
+    );
+
+    assert_eq!(
+        delivered_messages(&mut schedulers[RECEIVER_SCHED], &receiver),
+        vec![reply]
+    );
+}
+
+#[test]
+fn host_pid_send_reaches_a_sibling_owned_process() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Send {
+            from: sender,
+            dest: SendDest::LocalPid(receiver.clone()),
+            msg: owned(&Term::int(42)),
+        },
+    );
+
+    assert_eq!(
+        delivered_messages(&mut schedulers[RECEIVER_SCHED], &receiver),
+        vec![Term::int(42)]
+    );
+}
+
+#[test]
+fn host_name_send_reaches_a_sibling_owned_process() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    let name = Atom::known("host_op_named_receiver");
+    schedulers[RECEIVER_SCHED]
+        .process_table_mut()
+        .register_name(AtomIndex::pack(name.clone(), 0, 0), receiver.clone())
+        .expect("register receiver name");
+
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Send {
+            from: sender,
+            dest: SendDest::LocalName(name),
+            msg: owned(&Term::int(84)),
+        },
+    );
+
+    assert_eq!(
+        delivered_messages(&mut schedulers[RECEIVER_SCHED], &receiver),
+        vec![Term::int(84)]
+    );
+}
+
+#[test]
+fn host_alias_send_reaches_a_sibling_owned_process() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    let alias = schedulers[SENDER_SCHED].eval_handle().mint_alias();
+    schedulers[SENDER_SCHED]
+        .process_table_mut()
+        .insert_alias(alias.clone(), receiver.clone());
+
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Send {
+            from: sender,
+            dest: SendDest::LocalAliasRef { alias_ref: alias },
+            msg: owned(&Term::int(126)),
+        },
+    );
+
+    let table = schedulers[RECEIVER_SCHED].process_table_mut();
+    table.ingest(&receiver);
+    let process = table.get(&receiver).expect("receiver remains resident");
+    assert!(process.inbox.peek_all().is_empty());
+    match process.inbox.signal_iter().next() {
+        Some(Signal::AliasMsg { msg, .. }) => assert_eq!(*msg, Term::int(126)),
+        other => panic!("host alias send did not reach the sibling inbox: {other:?}"),
+    }
+}
+
+#[test]
+fn tokenless_host_send_marks_the_sibling_message_with_a_nil_token() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Send {
+            from: sender,
+            dest: SendDest::LocalPid(receiver.clone()),
+            msg: owned(&Term::int(1)),
+        },
+    );
+
+    let table = schedulers[RECEIVER_SCHED].process_table_mut();
+    table.ingest(&receiver);
+    assert_eq!(
+        table
+            .get_mut(&receiver)
+            .expect("receiver remains resident")
+            .inbox
+            .consume_current_message(),
+        Some(MsgToken::Nil)
+    );
+}
+
+#[test]
+fn traced_host_send_installs_the_senders_token_on_a_sibling_receiver() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    let token = SeqTraceToken {
+        label: Term::int(88),
+        ..Default::default()
+    };
+    schedulers[SENDER_SCHED]
+        .process_table_mut()
+        .get_mut(&sender)
+        .expect("sender remains resident")
+        .flags
+        .seq_trace_token = Some(token);
+
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Send {
+            from: sender,
+            dest: SendDest::LocalPid(receiver.clone()),
+            msg: owned(&Term::int(2)),
+        },
+    );
+
+    let table = schedulers[RECEIVER_SCHED].process_table_mut();
+    table.ingest(&receiver);
+    match table
+        .get_mut(&receiver)
+        .expect("receiver remains resident")
+        .inbox
+        .consume_current_message()
+    {
+        Some(MsgToken::Token(token)) => assert_eq!(token.label, Term::int(88)),
+        other => panic!("host send did not carry the sender token: {other:?}"),
+    }
+}

@@ -1,9 +1,9 @@
 //! Native processes backed by Tokio tasks, OS threads, or stackful fibers.
 //!
 //! Each process has an ordinary pid and mailbox. The scheduler forwards
-//! messages to the selected execution home over a channel; the process answers
-//! calls through its captured [`Node`](crate::Node) handle rather than a BIF
-//! call environment.
+//! messages to the selected execution home over a channel. The process answers
+//! calls through its context, which retains its pid and scheduler-owned effect
+//! lane.
 //!
 //! Spawning uses a separate initialization acknowledgement so the scheduler
 //! never waits for code which it must itself drive. The body acknowledges by
@@ -30,7 +30,9 @@ use dreamvm_fiber::{
 };
 
 use crate::node::SpawnProcessError;
-use dreamvm_messaging::{Delivery, Dest, IntoDest, ProcessEffectError, ProcessMonitor, classify};
+use dreamvm_messaging::{
+    Delivery, Dest, IntoDest, ProcessEffectError, ProcessMonitor, ReplyTo, classify,
+};
 use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
 use dreamvm_node_substrate::{
     HostMonitorTarget, HostOp, HostOpSender, ProcessEffectAck, ProcessEffectOutcome, SendDest,
@@ -235,6 +237,42 @@ fn send_from_process_home(
         .map_err(|_| ProcessEffectError::RuntimeStopped)
 }
 
+fn reply_from_process_home(
+    from: &ErlPid,
+    host_op_tx: &HostOpSender,
+    reply_to: ReplyTo,
+    value: impl Encode,
+) -> Result<(), ProcessEffectError> {
+    let (target, msg) = reply_to.into_reply_message(value);
+    let dest = if let Some(pid) = target.as_pid() {
+        let pid = pid.inner().clone();
+        if pid.node() == from.node() {
+            SendDest::LocalPid(pid)
+        } else {
+            SendDest::RemotePid(pid)
+        }
+    } else if let Some(reference) = target.as_reference() {
+        let alias_ref = reference.inner().clone();
+        if alias_ref.node() == from.node() {
+            SendDest::LocalAliasRef { alias_ref }
+        } else {
+            SendDest::AliasRef {
+                peer_node: alias_ref.node().clone(),
+                alias_ref,
+            }
+        }
+    } else {
+        unreachable!("ReplyTo produced a target that was neither a pid nor an alias")
+    };
+    host_op_tx
+        .send(HostOp::Send {
+            from: from.clone(),
+            dest,
+            msg: OffHeapTerm::detach(&msg),
+        })
+        .map_err(|_| ProcessEffectError::RuntimeStopped)
+}
+
 // ---------------------------------------------------------------------------
 // The async ctx
 // ---------------------------------------------------------------------------
@@ -243,8 +281,6 @@ fn send_from_process_home(
 /// process body.
 ///
 /// Receiving awaits a Tokio channel rather than suspending through a VM `Env`.
-/// Reply to a captured call with
-/// [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via) and a `Node`.
 pub struct AsyncCtx {
     pid: ErlPid,
     inbound: UnboundedReceiver<OffHeapTerm>,
@@ -274,6 +310,21 @@ impl AsyncCtx {
     /// into BEAM and return [`ProcessEffectError::UnroutableDestination`].
     pub fn send(&self, dest: impl IntoDest, msg: impl Encode) -> Result<(), ProcessEffectError> {
         send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
+    }
+
+    /// Answer a received gen call as this process.
+    ///
+    /// The reply follows the caller's pid or alias route and has ordinary OTP
+    /// send semantics. A caller that has exited or cancelled its alias drops a
+    /// late reply silently. The capability is consumed, preventing a second
+    /// reply through the same value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RuntimeStopped`] when the VM stops before
+    /// the reply can be queued.
+    pub fn reply(&self, to: ReplyTo, value: impl Encode) -> Result<(), ProcessEffectError> {
+        reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
     }
 
     /// Arm a one-shot timer that delivers `{timeout, Ref, msg}`.
@@ -492,8 +543,7 @@ impl std::error::Error for RecvTimeout {}
 /// process body.
 ///
 /// Receiving blocks this process's admitted OS thread. It does not suspend
-/// through a VM `Env`. Reply to a captured call with
-/// [`ReplyTo::reply_via`](dreamvm_messaging::ReplyTo::reply_via) and a `Node`.
+/// through a VM `Env`.
 pub struct ThreadCtx {
     pid: ErlPid,
     inbound: StdReceiver<OffHeapTerm>,
@@ -522,6 +572,21 @@ impl ThreadCtx {
     /// into BEAM and return [`ProcessEffectError::UnroutableDestination`].
     pub fn send(&self, dest: impl IntoDest, msg: impl Encode) -> Result<(), ProcessEffectError> {
         send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
+    }
+
+    /// Answer a received gen call as this process.
+    ///
+    /// The reply follows the caller's pid or alias route and has ordinary OTP
+    /// send semantics. A caller that has exited or cancelled its alias drops a
+    /// late reply silently. The capability is consumed, preventing a second
+    /// reply through the same value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RuntimeStopped`] when the VM stops before
+    /// the reply can be queued.
+    pub fn reply(&self, to: ReplyTo, value: impl Encode) -> Result<(), ProcessEffectError> {
+        reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
     }
 
     /// Arm a one-shot timer that delivers `{timeout, Ref, msg}`.
@@ -913,8 +978,7 @@ impl ProcessSpec<crate::home::Fiber> {
     /// [`init_timeout`](Self::init_timeout).
     ///
     /// The [`Fiber`] handle also provides pid, send, call, link, unlink,
-    /// monitor, demonitor, and one-shot timer operations. Reply to a captured
-    /// call with `ReplyTo::reply_via` and a [`Node`](crate::Node). Eval and node
+    /// monitor, demonitor, reply, and one-shot timer operations. Eval and node
     /// monitoring are not available from a fiber.
     pub fn fiber<F>(name: Atom, body: F) -> Self
     where

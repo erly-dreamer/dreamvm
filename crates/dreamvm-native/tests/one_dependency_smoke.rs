@@ -461,20 +461,18 @@ mod end_to_end {
 
     // The D1 async tier reached one-dependency-only: a `ProcessSpec::async_task`
     // process DEFINED with prelude imports (its body answers a `Delivery::Call`
-    // via `reply_via`), SPAWNED through `Node::spawn_process`, and CALLED by its
+    // through its context), SPAWNED through `Node::spawn_process`, and CALLED by its
     // registered name. Mirrors the TypedCounter proof for the bare-tier home.
     #[test]
     fn a_prelude_defined_async_tier_process_answers_a_call() {
         let vm = dreamvm_test::LiveVm::new();
         let node = vm.node().clone();
-        let body_node = node.clone();
-
         let spec = ProcessSpec::async_task(atom("echo_adder"), move |mut ctx| async move {
             loop {
                 match ctx.recv::<AddPair>().await {
                     None => return Ok(()),
                     Some(Delivery::Call { msg, from }) => {
-                        let _ = from.reply_via(&body_node, msg.a + msg.b);
+                        let _ = ctx.reply(from, msg.a + msg.b);
                     }
                     Some(_) => {}
                 }

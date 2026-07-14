@@ -1,6 +1,6 @@
 //! End-to-end proofs of the async process tier (v0.8 D1, Home 3): a
 //! `ProcessSpec::async_task` task that IS a pid, spawned off-VM through the `Node`,
-//! answering a `Node::call` via `reply_via`, plus the init-handshake matrix
+//! answering a `Node::call` through its process context, plus the init-handshake matrix
 //! (P3). The full seam, nothing mocked: a real `SchedulerRuntime` scheduler thread, a
 //! real spawn through the C1 `SpawnChildRequest` seam, a real tokio drive task,
 //! and the alias-form gen_call reply routing back through the channel alias.
@@ -60,20 +60,18 @@ struct RustPanic {
 }
 
 #[test]
-fn async_tier_serves_a_call_via_reply_via() {
+fn async_tier_serves_a_call_through_its_context() {
     let vm = booted_vm();
     let node = vm.node().clone();
-    let body_node = node.clone();
-
-    // An async task that IS a pid: recv a Delivery::Call, answer it off-Env
-    // through the Node handle. The first recv acks init, so spawn_process returns
+    // An async task that IS a pid: recv a Delivery::Call and answer as that
+    // process. The first recv acks init, so spawn_process returns
     // as soon as the loop is live.
     let spec = ProcessSpec::async_task(atom("adder"), move |mut ctx| async move {
         loop {
             match ctx.recv::<AddReq>().await {
                 None => return Ok(()),
                 Some(Delivery::Call { msg, from }) => {
-                    let _ = from.reply_via(&body_node, msg.a + msg.b);
+                    let _ = ctx.reply(from, msg.a + msg.b);
                 }
                 Some(_) => {}
             }

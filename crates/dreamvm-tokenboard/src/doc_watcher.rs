@@ -91,7 +91,7 @@ pub enum WatchReply {
 pub struct DocWatcher;
 
 impl NativeFiber for DocWatcher {
-    fn run(fib: &mut Fiber<'_>, node: Node, _init_args: EtfTerm) -> Result<(), ExitReason> {
+    fn run(fib: &mut Fiber<'_>, _node: Node, _init_args: EtfTerm) -> Result<(), ExitReason> {
         let incarnation = INCARNATIONS.fetch_add(1, Ordering::SeqCst) + 1;
 
         // Straight-line state. On a gen_server these three would be fields on a
@@ -122,11 +122,7 @@ impl NativeFiber for DocWatcher {
                             WatchReply::Stats(docs_seen, bytes_seen, sweeps, incarnation)
                         }
                     };
-                    // A fiber has no `Env`, so it answers off-`Node` -- a
-                    // non-blocking `try_send` onto the scheduler ingress, which
-                    // is what makes it legal from a body running ON the
-                    // scheduler thread.
-                    let _ = from.reply_via(&node, &reply);
+                    let _ = fib.reply(from, &reply);
                 }
                 // A cast or a plain message: record it and carry on. A supervised
                 // service must not die because something unexpected arrived --

@@ -32,7 +32,7 @@ fn atom(name: &str) -> Atom {
 }
 
 fn process_child(
-    node: Node,
+    _node: Node,
     id: &'static str,
     events: Sender<Event>,
     generation: Arc<AtomicUsize>,
@@ -40,7 +40,6 @@ fn process_child(
     shutdown: Shutdown,
 ) -> Child {
     Child::process(atom(id), move || {
-        let node = node.clone();
         let events = events.clone();
         let generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
         ProcessSpec::async_task(atom(id), move |mut ctx| async move {
@@ -49,7 +48,7 @@ fn process_child(
             loop {
                 match ctx.recv::<Crash>().await {
                     Some(Delivery::Call { from, .. }) => {
-                        let _ = from.reply_via(&node, true);
+                        let _ = ctx.reply(from, true);
                         return Err(ExitReason::stop("requested_crash".to_owned()));
                     }
                     Some(Delivery::Exit { .. }) => match behavior {

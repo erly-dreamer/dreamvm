@@ -26,11 +26,11 @@ pub struct ReplyTo {
     alias: bool,
 }
 
-/// A runtime capable of delivering a reply outside an [`EnvOps`] callback.
+/// A runtime capable of delivering a reply after work leaves its process home.
 ///
-/// `dreamvm-host-runtime` implements this trait for `Node`, allowing async,
-/// thread, and fiber process homes to answer a captured [`ReplyTo`] without
-/// depending on an in-scheduler environment.
+/// Process contexts provide their own `reply` methods so ordinary replies keep
+/// the process pid as their sender. A detached task that owns a [`ReplyTo`] can
+/// use a host instead; `dreamvm-host-runtime` implements this trait for `Node`.
 pub trait ReplyHost {
     /// Why a delivery failed (the host's own transport error).
     type Error;
@@ -107,9 +107,11 @@ impl ReplyTo {
 
     /// Reply through a runtime [`ReplyHost`].
     ///
-    /// Use this form from async, thread, or fiber processes that do not hold an
-    /// [`EnvOps`] callback context. The method consumes the capability and
-    /// returns the host's delivery error unchanged.
+    /// Use this after moving the capability into work detached from the
+    /// receiving process. Inside a process body, prefer that body's `reply`
+    /// method so tracing and other sender-sensitive behavior retain the
+    /// process identity. This method consumes the capability and returns the
+    /// host's delivery error unchanged.
     pub fn reply_via<H: ReplyHost>(self, host: &H, value: impl Encode) -> Result<(), H::Error> {
         let (target, msg) = self.into_reply_message(value);
         host.deliver(target, msg)
@@ -117,8 +119,9 @@ impl ReplyTo {
 
     /// Build the encoded `(target, {Tag, Reply})` pair used by reply hosts.
     ///
-    /// This is runtime plumbing. Application code should use
-    /// [`reply`](Self::reply) or [`reply_via`](Self::reply_via).
+    /// This is runtime plumbing. Application code should use its process
+    /// context's `reply` method, [`reply`](Self::reply), or
+    /// [`reply_via`](Self::reply_via) for detached work.
     #[doc(hidden)]
     pub fn into_reply_message(self, value: impl Encode) -> (Term, Term) {
         let reply_term = dreamvm_nif::encode_owned_to_term(value);
