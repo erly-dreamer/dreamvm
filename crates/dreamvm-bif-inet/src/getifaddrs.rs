@@ -1,12 +1,12 @@
 //! `inet:getifaddrs/0` -- native host interface enumeration.
 //!
-//! DREAM creates sockets as `Resource` handles, not ports, so OTP's
+//! DREAM creates classic sockets as `Resource` handles, not ports, so OTP's
 //! `prim_inet:getifaddrs(Socket)` -- which guards `is_port(Socket)` at
 //! `erts/preloaded/src/prim_inet.erl:1108` -- raises a `function_clause` on a
 //! DREAM socket. The default `inet` backend (`inet:getifaddrs/0` ->
 //! `do_getifaddrs(inet, [])` -> `prim_inet:getifaddrs(S)`,
-//! `lib/kernel/src/inet.erl:1675`) is therefore broken on DREAM. We shadow
-//! `inet:getifaddrs/0` with a native walk over the host's `getifaddrs(3)`
+//! `lib/kernel/src/inet.erl:1675`) cannot operate on that representation.
+//! DREAM therefore shadows `inet:getifaddrs/0` with a native walk over the host's `getifaddrs(3)`
 //! linked list, producing the identical `{ok, [{Ifname, Ifopts}]}` shape.
 //!
 //! ## Result shape (matches `prim_inet:comp_ifaddrs/1`)

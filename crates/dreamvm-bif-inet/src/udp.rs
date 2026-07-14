@@ -25,7 +25,7 @@
 //! These call `tokio::net::UdpSocket::join_multicast_v4` et al. synchronously
 //! (the kernel calls are not async).
 //!
-//! ## `inet:gethostbyname/{1,2}`
+//! ## `inet:gethostbyname/{1,2,3}` and timer form
 //!
 //! Implemented via `tokio::net::lookup_host` (uses the OS `getaddrinfo`). Returns
 //! `{ok, Hostent}` on success, `{error, nxdomain}` on failure. The `Hostent`
@@ -39,7 +39,8 @@
 //! - `gen_udp:send/3,4`:    `lib/kernel/src/gen_udp.erl:send/3,4`
 //! - `gen_udp:recv/2,3`:    `lib/kernel/src/gen_udp.erl:recv/2,3`
 //! - `gen_udp:controlling_process/2`: `lib/kernel/src/gen_udp.erl:controlling_process/2`
-//! - `inet:gethostbyname/1,2`: `lib/kernel/src/inet.erl:gethostbyname/1,2`
+//! - `inet:gethostbyname/1,2,3` and `gethostbyname_tm/3`:
+//!   `lib/kernel/src/inet.erl`
 //! - Multicast setopts: `lib/kernel/src/inet.erl:setopts/2` +
 //!   `erts/emulator/drivers/common/inet_drv.c` multicast socket options.
 
@@ -1298,7 +1299,7 @@ pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutc
 
     // Split async I/O from the payload BUILD so a list-mode datagram's charlist
     // is consed in-slot at resume (GC-reclaimable) rather than off-slot on a
-    // tokio worker (task #47). See `trap_io_build`.
+    // tokio worker. See `trap_io_build`.
     trap_io_build(async move { udp_recv(&inner, None).await }, move |io| {
         udp_recv_io_to_term(io, binary_mode)
     })

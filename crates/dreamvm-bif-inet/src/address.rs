@@ -8,10 +8,8 @@
 //! `uri_string` (RFC 3986) uses to decide whether a host component is an IPv4
 //! literal, an IPv6 literal, or a reg-name: `uri_string:validate_ipv4_address/1`
 //! and `validate_ipv6_address/1` (`lib/stdlib/src/uri_string.erl:1529,1583`)
-//! call the *strict* variants, and `classify_host/1` (line 2108) routes
-//! `encode_host/1` through them. Without these, `uri_string:recompose/1` /
-//! `normalize/1,2` / `parse/1` raise `undef` the moment a host is present --
-//! a live BEAM-compat divergence (C BEAM produces the URI; DREAM crashed).
+//! call the *strict* variants, and `classify_host/1` routes `encode_host/1`
+//! through them.
 //!
 //! # Strict vs non-strict (OTP semantics, verified against OTP 29.0.1)
 //!

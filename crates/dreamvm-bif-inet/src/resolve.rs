@@ -1,12 +1,9 @@
-//! Name- and address-resolution BIFs that OTP routes through the
-//! `inet_gethost_native` port program (or `prim_inet`), neither of which DREAM
-//! runs. These intercept the cross-module entry points and resolve in pure
-//! Rust (OS `getaddrinfo` for forward lookups; the hosts file + loopback
-//! self-entry for reverse). Without them, `inet:getaddr/2`, `getaddrs/2`,
-//! `gethostbyaddr/1,2` crash with `{could_not_start_server,inet_gethost_native}`
-//! and `gethostname/0` returns the `"nohost.nodomain"` fallback instead of the
-//! real OS hostname -- a live BEAM-compat divergence (confirmed differentially
-//! against OTP 29.0.1).
+//! Classic inet name and address resolution.
+//!
+//! OTP routes these operations through `inet_gethost_native` or `prim_inet`.
+//! DREAM does not host that port program, so this module intercepts the public
+//! cross-module entry points. Forward lookup uses the OS resolver through
+//! Tokio; reverse lookup covers the hosts file and OTP's loopback self-entry.
 //!
 //! # Why a BIF and not bytecode
 //!
@@ -14,9 +11,8 @@
 //! the *internal* `gethostbyname_tm/3` (not the exported `gethostbyname/1,2`
 //! that DREAM already intercepts), which bottoms out in
 //! `inet_gethost_native:gethostbyname/1` -- a C port program DREAM has no
-//! driver for. Shadowing `getaddr/2` whole is cleaner than trying to splice the
-//! native sub-path (it is a same-module call, not a BIF-dispatched one), so the
-//! intercept replicates the full OTP semantics including the tuple-family
+//! driver for. A same-module call does not pass through DREAM's BIF dispatch,
+//! so the host intercepts `getaddr/2` as a whole and preserves the tuple-family
 //! validation (`einval` / `eafnosupport`) that bytecode handles today.
 //!
 //! # Reverse-DNS scope (`inet_gethost_native`)
@@ -27,11 +23,10 @@
 //! hermetic cases: the hosts file (`/etc/hosts`, which `nss-files` consults for
 //! exactly these addresses) plus OTP's loopback self-entry special case
 //! (`inet.erl:3912-3915`: `{127,0,0,1}` / `{0,0,0,0,0,0,0,1}` resolve to the
-//! local hostname even when every method misses). Addresses with neither a
-//! hosts-file entry nor a PTR record return `{error,nxdomain}` -- exactly what
-//! OTP returns when `native`/`file` all miss. Real wide-area PTR queries are
-//! out of scope (they need a resolver DREAM does not embed); the common cases
-//! resolved here match C BEAM byte-for-byte.
+//! local hostname even when every method misses). Addresses without a
+//! hosts-file entry return `{error,nxdomain}`. DREAM does not currently perform
+//! a general PTR query, so an address that OTP resolves only through DNS
+//! differs; the crate scope document records this gap.
 //!
 //! # Forward-resolution duplicate nuance
 //!
@@ -40,10 +35,8 @@
 //! per-socktype duplicates that OTP's hint-less `getaddrinfo` enumeration
 //! returns: e.g. `getaddrs("localhost", inet)` yields `[{127,0,0,1}]` here vs
 //! OTP's `[{127,0,0,1},{127,0,0,1}]`. The *set* of resolved addresses is
-//! identical; only OTP's incidental duplicate multiplicity differs. This
-//! matches the existing `inet:gethostbyname/1,2` BIF (`udp.rs`), which made the
-//! same choice -- replicating the exact multiplicity would require unsafe,
-//! platform-specific `getaddrinfo` FFI for a cosmetic match.
+//! identical; only duplicate multiplicity differs. `prim_net` uses direct
+//! `getaddrinfo` FFI where its richer per-socktype result requires it.
 
 use std::net::IpAddr;
 

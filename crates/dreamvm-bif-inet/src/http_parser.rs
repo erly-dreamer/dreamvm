@@ -157,7 +157,7 @@ fn is_tspecial(c: u8) -> bool {
 // delivery consumer (`dreamvm-sched`, layer 7) both depend on. The active-mode
 // reader ships the parsed structure across its task boundary in a
 // `SocketMessage::FramedHttp` and the tuple is built at delivery with the
-// owner's `Region` installed (task #60). This module owns the *parser*; it
+// owner's `Region` installed. This module owns the parser; it
 // re-exports the shared types so `crate::http_parser::HttpParsed` etc. keep
 // resolving for every existing in-crate caller.
 pub(crate) use dreamvm_resources::http_delivery::{HttpParsed, HttpUri, HttpVersion};

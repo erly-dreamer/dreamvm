@@ -1,14 +1,9 @@
-//! Native `prim_net` host -- the modern `net` API backend (ADR 0025).
+//! Native `prim_net` host for the modern `net` API (ADR 0025).
 //!
-//! ## What this module is
-//!
-//! OTP's modern `net` module is a thin Erlang veneer (`net.erl`) over
+//! OTP's `net` module is a thin Erlang veneer (`net.erl`) over
 //! `prim_net.erl`, which calls into the `prim_net_nif.c` C NIF (part of
-//! `esock`). OTP 29 ships that NIF enabled by default, so `net:getaddrinfo/1,2`,
-//! `net:gethostname/0`, `net:getifaddrs/0,1`, `net:if_names/0`,
-//! `net:if_name2index/1`, `net:if_index2name/1`, and
-//! `net:getservbyname/1,2` / `net:getservbyport/1,2` must work in DREAM to meet
-//! the v0.7 no-surprises bar.
+//! `esock`). This module provides the standard address, hostname, interface,
+//! interface-index, and service lookups through native POSIX calls.
 //!
 //! Per ADR 0025 DREAM does **not** implement the C `erl_nif` ABI. Instead this
 //! module provides a native Rust host that drives the corresponding POSIX

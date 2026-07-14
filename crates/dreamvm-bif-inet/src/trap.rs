@@ -1,63 +1,24 @@
-//! The blocking-I/O BIF trapping helpers (K1) -- the ONE home for the
-//! trap-completion slot+wake discipline shared across the socket / file / pg
-//! BIF crates.
+//! Trap-completion helpers shared by networking, file, and process-group BIFs.
 //!
-//! A blocking BIF (`gen_tcp:accept/recv/send`, `ssl:*`, `prim_file:*`, `pg:*`)
-//! must not `block_on` the scheduler thread -- doing so wedges the entire VM
-//! (the first scheduled Thousand-Island acceptor looping `gen_tcp:accept` at
-//! `infinity` would freeze every other process forever). Instead it *traps*:
-//! the BIF spawns the work on the tokio runtime and returns
-//! `NativeOutcome::Trap(future)`, so the interpreter installs the future on
-//! `Process.pending_trap` and parks the caller. The scheduler polls the
-//! per-process future in `resume_completed_traps` and resumes the process when
-//! it resolves.
+//! A wait-bearing native operation must not block a scheduler thread. It runs
+//! on the Tokio runtime and returns `NativeOutcome::Trap`; the interpreter
+//! parks the calling process and resumes it when the trap resolves.
 //!
-//! ## The store-before-wake slot (why every producer routes through here)
+//! Every producer follows one completion rule: store the result, then wake the
+//! scheduler. The trap future resolves from the shared result slot rather than
+//! from the Tokio join handle, so a scheduler awakened for that completion
+//! always observes the stored value. A task that panics or is aborted without
+//! filling the slot resolves through the caller-supplied `dead` result.
 //!
-//! `resume_completed_traps` polls each `pending_trap` future once per slot with
-//! a `noop` waker, and re-polls only when something wakes the scheduler out of
-//! its idle park (`park_for_io` selects on `socket_delivery_notify`, among
-//! others, whenever a trap is in flight). Two invariants make a trap resolve
-//! promptly and safely, and BOTH live here, once:
-//!
-//! 1. **Fire a completion wake.** The spawned task fires the socket-delivery
-//!    fan-out waker the instant its work resolves, so an idle-parked scheduler
-//!    wakes and re-polls within one loop trip instead of waiting out the park
-//!    backstop (`park_for_io(10)` = up to 10 ms of latency; the boot-eval
-//!    driver's `park_idle(1)` retry loop is ~1 ms). The socket path always did
-//!    this; before the consolidation the file/pg producers fired nothing, so
-//!    their completions waited out the backstop -- a latency gap, closed here.
-//!
-//! 2. **Store the result BEFORE firing the wake, and resolve off the store.**
-//!    The task writes its result into an `Arc<Mutex<Option<_>>>` slot and THEN
-//!    fires the wake; the trap future is a `poll_fn` that resolves off the slot,
-//!    never off the tokio `JoinHandle`. Because the store happens-before the
-//!    wake (same `Mutex`), any scheduler re-polling on that wake observes a
-//!    filled slot. (This also side-steps any `JoinHandle` re-poll subtleties:
-//!    the completion signal is decoupled from tokio's waker machinery
-//!    entirely.) A task that ends without filling the slot -- panic / abort --
-//!    resolves via `dead` (`{error, closed}` for I/O, `badarg` for pg RPC),
-//!    matching the old `JoinError` arm.
-//!
-//! Consolidating both invariants into [`finish_slot_trap`] +
-//! [`store_and_wake`] dissolves the lock-step that the socket [`trap_io`] and
-//! [`trap_io_build`] pair used to carry independently (a prior lane once
-//! reintroduced the pre-fix shape into one of them because they were separate
-//! copies). Every trap producer -- socket recv/send/accept/connect, `prim_file`
-//! sync/pread/pwrite/sendfile/copy, and `pg` RPC -- now shares this one seam.
+//! [`trap_io_build`] also separates host work from BEAM term construction.
+//! The worker returns owned Rust data; the resumed process builds the final
+//! term while its region is installed.
 //!
 //! ## Off-slot path (unit tests)
 //!
-//! When `owning_pid_attribution()` returns `None` (no scheduler slot active),
-//! the future is driven synchronously via `block_on` and
-//! `NativeOutcome::Return`/`Err` is returned. This preserves off-slot test
-//! ergonomics without spinning up a scheduler. `prim_file`'s cancellable path
-//! keeps its own runtime-flavour gate + inline fallback (see
-//! `dreamvm-bif-file`); it calls [`trap_blocking_slot`] only on the offload arm.
-//!
-//! This module is shared by the socket BIF crates (`dreamvm-bif-inet` here,
-//! `dreamvm-bif-ssl` via the re-exports), `dreamvm-bif-file`, and
-//! `dreamvm-bif-pg`, so the trapping convention is implemented once.
+//! When no scheduler slot is active, the helpers may drive the future
+//! synchronously. This path supports unit tests and native re-entry where no
+//! BEAM process exists to park; it is not used by an on-slot BIF call.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -136,8 +97,8 @@ fn poll_slot<T>(slot: &Mutex<Option<T>>, is_finished: impl Fn() -> bool) -> Slot
 /// `build` maps the slot payload into the resume term and runs HERE -- inside
 /// the poll_fn, on the scheduler thread during `resume_completed_traps`, with
 /// the resuming process's young `Region` installed as the current arena. So a
-/// list-mode payload's cons spine is built GC-reclaimable in-slot rather than
-/// off-slot immortal (`#47`). `guard`, if present, is captured by move and
+/// list-mode payload's cons spine is built in the process region rather than
+/// in off-slot storage. `guard`, if present, is captured by move and
 /// dropped when the future drops (a scheduler kill drops `pending_trap`),
 /// cancelling the `CancelToken` -- the `prim_file` cancel-on-drop lifecycle,
 /// preserved for the dirty-CPU checkpointing closures.
@@ -175,8 +136,7 @@ where
                 // peer close yields, so a spawned recv/send task that PANICS
                 // mid-stream is otherwise indistinguishable from an orderly
                 // close in user code. The trace makes a masked task-death
-                // greppable (the TLS-bulk `{error,closed}` intermittent, task
-                // #56, is exactly this shape if a reader task dies mid-stream).
+                // visible when a reader task dies mid-stream.
                 tracing::warn!(
                     target: "dreamvm_resources::trap",
                     "trap task ended without filling its result slot (panic/abort); \
@@ -202,7 +162,7 @@ where
 ///
 /// Serves `gen_tcp`/`ssl`/`gen_udp` recv/send/accept/connect, `prim_file`
 /// sendfile/copy, and `pg` RPC. Requires a tokio runtime; without one returns
-/// `Err(badarg)` (the v0.4 `no_runtime` stance). Off-slot (no scheduler slot)
+/// `Err(badarg)`. Off-slot (no scheduler slot)
 /// drives synchronously and builds inline.
 pub fn trap_future_with<F, T, B>(
     io: F,
@@ -302,8 +262,7 @@ where
     )
 }
 
-/// A blocking-I/O trap that SPLITS the async I/O from the result-term BUILD, so
-/// the term is not consed on a tokio worker (task #47).
+/// A blocking-I/O trap that separates async I/O from result-term construction.
 ///
 /// `io` performs only the async I/O and resolves to a plain data value; `build`
 /// maps it into the term at resume, in-slot (the list-mode charlist fix). A thin

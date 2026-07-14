@@ -8,9 +8,9 @@
 //! surface: `AsFd` in, `Result<(), io::Error>` / `Result<Vec<u8>, io::Error>`
 //! out.
 //!
-//! The `#[allow(unsafe_code)]` attribute below covers *only* this module.
-//! All other modules in this crate are safe Rust. See `Cargo.toml` for the
-//! `unsafe_code = "deny"` + `#[allow(...)]` pattern (mirrors `dreamvm-gc`).
+//! The `#[allow(unsafe_code)]` attribute below covers only this module. The
+//! crate's other necessary-FFI seams are isolated independently in
+//! `getifaddrs.rs` and `net_nif.rs`; all remaining modules are safe Rust.
 //!
 //! OTP citation: `erts/preloaded/src/prim_inet.erl` enc_opt for `raw` ->
 //! `inet_drv.c INET_REQ_SETOPTS` -> `inet_set_opts` -> `setsockopt(2)`.

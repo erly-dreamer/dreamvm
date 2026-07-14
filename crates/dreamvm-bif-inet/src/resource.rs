@@ -1,103 +1,22 @@
-//! Resource types for TCP listener and socket handles.
+//! TCP listener and connected-socket resources.
 //!
-//! `ListenerState` wraps a `tokio::net::TcpListener` and is stored in a
-//! `Repr::Resource` term handed back to Erlang code as the opaque listener
-//! handle.
+//! Listener and socket handles are typed DREAM resources backed by per-VM
+//! registries. Resource internals live behind `Arc`s so a BIF can clone the
+//! state inside `Resource::with_value` and then await outside that closure.
 //!
-//! `SocketState` wraps a connected `tokio::net::TcpStream`, split into
-//! independent read and write halves (`OwnedReadHalf` / `OwnedWriteHalf`) so
-//! that `recv` and `send` on the same socket can proceed concurrently.
+//! Connected streams use independent owned read and write halves. A passive
+//! receive or active reader can therefore wait without holding the write path.
+//! The active reader owns the read half while armed and observes shared packet,
+//! delivery-mode, delimiter, header, and active-budget state.
 //!
-//! Both types implement `dreamvm_resources::ResourceState` via the blanket
-//! impl (`Send + Sync + 'static`). They are wrapped in
-//! `dreamvm_resources::Resource<T>` and type-erased to `ResourceRef` before
-//! being returned to the Erlang term universe.
+//! Each resource records its controlling process. Active deliveries consult
+//! that owner, ownership transfer updates it, and process-exit cleanup closes
+//! matching resources. Close signals the reader task, removes the registry
+//! entry, and lets the final owned halves release the host descriptor.
 //!
-//! ## Design note: Arc-clone pattern for async access
-//!
-//! `Resource<T>::with_value` gives a `&T` via a closure. Async methods on `T`
-//! that take `&self` produce futures that borrow `T` -- those borrows cannot
-//! escape the `with_value` closure boundary. To bridge this, each resource type
-//! stores the mutable state in a `std::sync::Arc<...>` and exposes a sync
-//! `clone_inner` method that clones the `Arc`. BIF callers clone the `Arc`
-//! from within `with_value`, then drive the operation outside the closure.
-//!
-//! ## Design note: read/write split (A6 v0.5 follow-up)
-//!
-//! A connection process (Bandit/Phoenix per-connection worker, a WebSocket
-//! handler) reads and writes the same socket concurrently. At v0.4 a single
-//! `Mutex<SocketInner>` serialised send and recv: a blocking `recv` held the
-//! lock and stalled any concurrent `send`. The fix is `TcpStream::into_split`,
-//! which yields an `OwnedReadHalf` and an `OwnedWriteHalf` over the same fd.
-//! Each half lives behind its own `Mutex`, so `socket_recv` locks only the read
-//! half and `socket_send` locks only the write half -- the two paths never
-//! contend. This does not change the v0.4 `block_on` stance (full trap-resume
-//! is a separate chunk); it only removes the artificial cross-direction
-//! serialisation.
-//!
-//! ## Design note: ownership tracking (controlling_process/2)
-//!
-//! `gen_tcp:controlling_process/2` transfers the socket from the accepting
-//! process to a fresh connection worker. The new owner is the pid that future
-//! active-mode `{tcp, Socket, Data}` / `{tcp_closed, Socket}` messages must be
-//! delivered to. `SocketState` records the owner pid (`owner`); a successful
-//! `controlling_process/2` updates it. The owner is consulted by the active-mode
-//! delivery loop once the scheduler/process model wires socket-message delivery
-//! (the cross-crate integration tracked separately from A6). Recording it here
-//! is the durable, layer-correct half of the transfer: the socket carries its
-//! controlling pid regardless of which scheduler chunk lands the delivery loop.
-//!
-//! ## Design note: drop hook (A6 v0.5 follow-up)
-//!
-//! Closing a socket is driven by dropping its owned halves: when the last
-//! `Arc` clone of an `OwnedReadHalf` / `OwnedWriteHalf` drops, the OS fd closes.
-//! `gen_tcp:close/1` signals the active-mode reader to stop (via `shutdown`)
-//! and trusts that the fd closes when the last `Arc` clone of the `SocketInner`
-//! is released -- which happens immediately after the resource table entry is
-//! removed. `ListenerInner` carries an explicit `Drop` to make the listen-fd
-//! close deterministic at the drop point. Note: while the thread-local
-//! `SOCKET_TABLE` / `LISTENER_TABLE` holds a clone (until `gen_tcp:close/1`
-//! removes it), the last clone does not drop on its own -- that table-pinning
-//! limitation is the separate `ResourceTable` v0.5 item, not the drop hook
-//! itself.
-//!
-//! ## Design note: no block_on in close/addr paths
-//!
-//! All close and address-query operations are now synchronous (no `block_on` /
-//! `run_blocking_io`). The strategy per path:
-//!
-//! - `listener_close`: the `TcpListener` lives inside an
-//!   `Arc<std::sync::Mutex<Option<Arc<TcpListener>>>>`. Close takes the inner
-//!   `Arc` synchronously (brief mutex hold); the fd closes when the last
-//!   `Arc<TcpListener>` clone drops. `listener_accept` clones the inner `Arc`
-//!   under the std mutex, drops the mutex, then awaits `accept()` on the
-//!   cloned reference -- no async lock held.
-//!
-//! - `socket_close`: signals `shutdown.notify_one()`. The write half drops
-//!   when the last `Arc` clone of the `SocketInner` releases (after the resource
-//!   table entry is removed). The read half is either held by the active-mode
-//!   reader task (which exits on shutdown and drops it), or in the `Option`
-//!   and drops with the last Arc.
-//!
-//! - `socket_peer_addr` / `socket_local_addr`: addresses are cached at
-//!   `SocketState::new` (connected-socket addresses are immutable for the socket's
-//!   lifetime). Queries return the cached values synchronously, matching the
-//!   OTP semantics of `getpeername` / `getsockname` on a connected socket -- the
-//!   fd-level result is the same as caching since the addresses never change.
-//!
-//! - `spawn_socket_reader` (Q1 option b): takes the read half out of the
-//!   `Arc<tokio::sync::Mutex<Option<OwnedReadHalf>>>` at task start (one
-//!   async-lock acquisition), then loops using the owned half directly in a
-//!   `select!` against `shutdown.notified()`. The mutex is never held across
-//!   the per-iteration `read().await`.
-//!
-//! ## OTP citations
-//!
-//! - `gen_tcp` socket lifecycle: `lib/kernel/src/gen_tcp.erl`
-//! - `gen_tcp:controlling_process/2`: `lib/kernel/src/inet.erl:4584`
-//!   (`tcp_controlling_process/2`).
-//! - Socket resource type: `erts/emulator/nifs/common/socket_nif.c`
-//!   `ESock_NativeSocketData` (the NIF resource wrapping the OS fd).
+//! Endpoint addresses are immutable after connection and cached for
+//! synchronous `sockname` and `peername` queries. No close or endpoint query
+//! blocks a scheduler thread.
 
 use std::net::SocketAddr;
 use std::os::unix::io::OwnedFd;
@@ -195,7 +114,7 @@ pub struct ListenerState {
     /// `SoftOpts` deliberately does NOT carry `active` (it is not a store-only
     /// soft flag -- it drives the reader-task lifecycle), so accepted-socket
     /// active-mode inheritance is recorded here separately. Every `listen`
-    /// overwrites this via `active_mode_from_listen_opts` (task #43), whose
+    /// overwrites this via `active_mode_from_listen_opts`, whose
     /// seed is `True` -- the OTP `inet` default -- so a listener opened
     /// without `{active, _}` inherits ACTIVE accepted sockets exactly like
     /// OTP, and an explicit listen-opt `{active, _}` (last one wins)
@@ -662,12 +581,9 @@ impl SocketStats {
 /// Packet-framing mode for the `packet` inet option.
 ///
 /// `getopts` round-trips every value faithfully. On the passive `recv` path,
-/// DREAM frames the modes it understands: `{packet, line}` splits on `\n`
-/// (delimiter included) and `{packet, 1 | 2 | 4}` strips an N-byte big-endian
-/// length prefix (see [`FrameMode`] / [`socket_recv_framed`]). The remaining
-/// named modes (`http`, `http_bin`, `asn1`, `cdr`, ...) and the active-mode
-/// delivery path are not yet framed -- they hand back raw bytes. `raw`/`0` is a
-/// no-op, matching ranch/cowboy which do their own framing.
+/// DREAM applies framing on both passive receive and active delivery. Supported
+/// modes include line, length-prefixed, HTTP, Sun RPC, TPKT, ASN.1, CDR, and
+/// FastCGI. `raw`/`0` is unframed.
 ///
 /// OTP: `prim_inet:type_opt_1(packet)` enum (`prim_inet.erl:1746`). DREAM stores
 /// the named atom (`raw`, `line`, `http`, ...) or the integer length-prefix
@@ -737,8 +653,8 @@ pub struct SoftOpts {
     ///
     /// OTP: `prim_inet:type_opt_1(delay_send)` -> `bool` (`prim_inet.erl:1778`).
     pub delay_send: bool,
-    /// `{packet_size, N}` -- max packet size for framed modes. Store-only since
-    /// DREAM does not frame. Default 0 (unlimited), matching the driver.
+    /// `{packet_size, N}` -- max packet size for framed modes. The value
+    /// round-trips but is not yet enforced. Default 0 (unlimited).
     ///
     /// OTP: `prim_inet:type_opt_1(packet_size)` -> `uint` (`prim_inet.erl:1779`).
     pub packet_size: u32,
@@ -1145,7 +1061,7 @@ impl SocketState {
 /// Spawn a tokio reader task that pumps the socket's read half into the
 /// active-mode delivery channel.
 ///
-/// ## Q1 option (b): no mutex held across `.await`
+/// ## No mutex held across `.await`
 ///
 /// The read half lives behind `Arc<tokio::sync::Mutex<Option<OwnedReadHalf>>>`.
 /// At task start the task acquires the tokio lock *once*, takes the read half
@@ -1161,7 +1077,7 @@ impl SocketState {
 /// after the resource table entry is removed.
 ///
 /// Using the read half (not a full duplex lock) means a concurrent `send` on
-/// the write half is never blocked by this reader (A6's split). In active mode
+/// the write half is never blocked by this reader. In active mode
 /// the reader has exclusive ownership of the read half; `socket_recv` is only
 /// called in passive mode (mutually exclusive with the reader task).
 ///
@@ -1345,7 +1261,7 @@ struct DrainOutcome {
 ///   the shared `http_state`, and emit the PARSED structure as
 ///   `FramedHttp { parsed, binary }` -- the `{http_request,...}` tuple is built
 ///   at delivery in `message_term` (owner `Region` installed) so the `http`-mode
-///   charlist string fields do not leak off-slot (task #60), and delivered as
+///   charlist string fields do not leak off-slot, and delivered as
 ///   `{http, S, <tuple>}` (OTP `http_request_inetdrv`, `inet_drv.c:2925`).
 ///
 /// # Budget gating (OTP parity)
@@ -1454,7 +1370,7 @@ fn drain_active_frames(
         } else {
             // List mode: carry raw bytes so the charlist is consed in-slot at
             // delivery (GC-reclaimable), not off-slot here on the reader task
-            // (task #47). `message_term` renders it as `{tcp, S, Charlist}`.
+            // `message_term` renders it as `{tcp, S, Charlist}`.
             SocketMessage::FramedList(data)
         };
         alive = tx.send(msg).is_ok();
@@ -1496,7 +1412,7 @@ fn drain_active_frames(
                 // `message_term` with the owner's `Region` installed. Building
                 // the charlist here on the reader task (no process arena) would
                 // strand it in the immortal `Box`-RAII form the Cheney GC never
-                // reclaims (task #60, the HTTP analogue of the `FramedList`
+                // reclaims (the HTTP analogue of the `FramedList`
                 // list-mode leak). The parse must stay here -- it advances the
                 // shared `http_state` for the next line -- but the term build
                 // defers.
@@ -1518,7 +1434,7 @@ fn drain_active_frames(
                 };
                 // Binary mode: pre-build the (Arc-backed) binary payload. List
                 // mode: carry raw bytes so the charlist is consed in-slot at
-                // delivery, not off-slot here (task #47).
+                // delivery, not off-slot here.
                 let msg = if binary_mode {
                     SocketMessage::Framed {
                         payload: OffHeapTerm::detach(&binary_payload_with_header(&frame, header)),
@@ -1781,9 +1697,7 @@ impl FrameMode {
     /// Map a stored [`PacketMode`] to a framed-recv mode, or `None` for raw
     /// (`{packet, 0 | raw}`), which uses the plain [`socket_recv`] path.
     ///
-    /// Only the modes DREAM frames on the read path are returned. The remaining
-    /// named modes (`asn1`, `cdr`, ...) are not yet honoured and fall through to
-    /// `None` (raw passthrough), the pre-existing behaviour.
+    /// Unknown named modes return `None` and use raw passthrough.
     ///
     /// `http`/`httph` map to `Http { binary: false }` and `http_bin`/`httph_bin`
     /// to `Http { binary: true }`. OTP exposes only `http` and `http_bin` as the
@@ -1837,7 +1751,7 @@ fn try_extract_line(buf: &mut Vec<u8>, delim: u8) -> Option<Vec<u8>> {
 /// `SoftOpts::line_delimiter`). `FrameMode::Http` always uses `\n` -- the
 /// HTTP parser expects LF-terminated lines regardless of any `{line_delimiter,
 /// C}` setopts.
-/// Passive-recv fast path (task #44): if a complete frame is ALREADY buffered in
+/// Passive-recv fast path: if a complete frame is already buffered in
 /// `recv_buf` from a prior read, extract and return its bytes synchronously --
 /// no socket read, no `NativeOutcome::Trap`, no tokio task spawn (the ~35-64 us
 /// per-op trap/scheduler round-trip). `None` means "trap as usual" (the buffer
@@ -2551,7 +2465,7 @@ mod tests {
         assert_eq!(unrelated.totals(), (0, 0));
     }
 
-    /// Task #44 fast path: a passive socket with a complete `{packet, 4}` frame
+    /// Fast path: a passive socket with a complete `{packet, 4}` frame
     /// already buffered yields the frame synchronously; a partial frame, an
     /// active socket, and `{packet, http}` all decline (`None` -> trap as usual).
     #[tokio::test]

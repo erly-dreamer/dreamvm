@@ -21,21 +21,17 @@ socket2 = { workspace = true }
 # The raw 4-tuple option is a direct pass-through to the kernel setsockopt(2)
 # syscall with arbitrary byte payloads; no safe Rust abstraction exists for
 # this (socket2 and rustix only expose typed options). The unsafe code is
-# isolated to `raw_sockopt.rs` behind #[allow(unsafe_code)], following the
-# same pattern as dreamvm-gc (ADR 0009 correctness exception: not a perf win,
-# but a functionality gap that cannot be closed with safe code).
+# isolated to the audited modules documented below (ADR 0021 necessary FFI).
 libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate needs a small
-# unsafe block in `raw_sockopt.rs` for the `{raw, Proto, OptNum, ValBin}`
-# setsockopt/getsockopt path (arbitrary byte payloads to libc::setsockopt;
-# no safe Rust abstraction exists). Pattern mirrors `dreamvm-gc` and
-# `dreamvm-jit-cranelift`: inline the workspace lint set with
-# `unsafe_code = "deny"`, then open it for exactly the one module that needs
-# it with `#[allow(unsafe_code)]`. Keep in sync with
+# unsafe in `raw_sockopt.rs`, `getifaddrs.rs`, and `net_nif.rs` for raw socket
+# options and POSIX resolver/interface APIs without safe equivalents. Keep the
+# workspace lint at `deny` and open it only inside those audited modules with
+# `#[allow(unsafe_code)]`. Keep this set in sync with the crate scope doc and
 # `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"

@@ -1,25 +1,17 @@
-//! Native `prim_socket` host -- the modern `socket` / `net` API backend (ADR 0025).
+//! Native host for the modern `socket` API through `prim_socket` (ADR 0025).
 //!
-//! ## What this module is
-//!
-//! OTP's modern `socket` module (distinct from `gen_tcp`/`gen_udp`/`inet`) is a
-//! thin Erlang veneer (`socket.erl`) over `prim_socket.erl`, which in turn calls
-//! into the `prim_socket_nif.c` C NIF (~30k lines). OTP 29 ships that NIF
-//! (`esock`) enabled by default, so `socket:open/bind/connect/...` must work in
-//! DREAM to meet the v0.7 no-surprises bar.
-//!
-//! Per ADR 0025 DREAM does **not** implement the C `erl_nif` ABI. Instead this
-//! module provides a native Rust host for the surface.
+//! OTP's `socket.erl` delegates to `prim_socket.erl` and its `esock` NIF.
+//! DREAM does not implement the C NIF ABI; this module hosts the supported
+//! IPv4 and IPv6 stream and datagram operations directly in Rust.
 //!
 //! ## Why intercept the `prim_socket` *public* API, not `nif_*`
 //!
 //! `socket.erl` calls the `prim_socket` public functions (`prim_socket:open/4`,
 //! `bind/2`, `connect/3`, `accept/2`, `send/4`, `recv/4`, ...) **cross-module**
-//! (`call_ext`), which is exactly what DREAM's merged BIF table dispatches. The
+//! (`call_ext`), which DREAM's merged BIF table dispatches. The
 //! public functions then locally call `nif_*` -- and a *local* call bypasses BIF
-//! dispatch (only a cross-module `call_ext` fires it; the same wrinkle the
-//! `inet:gethostbyname_tm` intercepts documented). So intercepting the public
-//! functions is both what actually fires AND lets us skip `prim_socket.erl`'s
+//! dispatch. Intercepting the public functions is therefore what fires and
+//! lets DREAM skip `prim_socket.erl`'s
 //! `persistent_term`-backed encode tables (`enc_protocol`, `enc_sockopt`,
 //! `enc_sockaddr`) entirely -- we parse the raw Erlang arguments directly.
 //!
@@ -38,16 +30,21 @@
 //!   an indistinguishable `reference()` handle for both the nowait and the
 //!   blocking paths, the blocking (`*_deadline`) path is driven by `socket.erl`'s
 //!   own `receive`-loop off those same messages.
-//! - `send`, `sendto`, `recvfrom`, `shutdown` still return
+//! - `send`, `sendto`, `recvfrom`, and `shutdown` return
 //!   `NativeOutcome::Trap(future)` via [`crate::trap::trap_io`]: the I/O future
 //!   is driven on a tokio worker thread while the scheduler parks the caller and
 //!   resumes it with the final result. `socket.erl`'s driver clauses accept a
 //!   direct `ok` / `{ok, _}` / `{error, _}`, so the completed trap result
-//!   composes without a select message. Their `nowait` (`select` / `completion`)
-//!   mode is enumerated follow-on work.
+//!   composes without a select message. They do not yet implement the complete
+//!   `nowait` select/completion contract.
 //!
 //! Non-waiting ops (`open`, `bind`, `listen`, `close`, `setopt`, `getopt`,
 //! `sockname`, `peername`) stay synchronous.
+//!
+//! This is a partial host. Registry-backed `socket:info`, `supports`, monitor,
+//! and enumeration behavior; most socket options; message-vector and ancillary
+//! I/O; local/raw/SCTP sockets; and several cancellation paths still differ
+//! from standard OTP. The crate scope document tracks the precise boundary.
 //!
 //! ## Socket handle
 //!

@@ -163,6 +163,13 @@ implementation plan.
 
 Current quality-of-life candidates:
 
+- **Network compatibility gaps.** The current `dreamvm-bif-inet` scope records
+  standard OTP successes that the native hosts still stub or handle
+  differently. Highest-signal gaps include classic socket monitoring and
+  metadata, `prim_inet:open`, modern `socket` registry/info/support behavior,
+  protocol validation, and options that report success without being applied.
+  Close these under the standing parity bar and keep the scope's verified gap
+  list current as each differential lands.
 - **Native semantic-intercept reduction audit.** Registry-backed BIF bodies now
   enter one accounted dispatch operation in the interpreter, JIT, and
   spawn-target bootstrap. Intercepts that implement the BEAM operation directly

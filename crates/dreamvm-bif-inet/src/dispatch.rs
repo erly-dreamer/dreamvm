@@ -1,8 +1,8 @@
 //! BIF registry and runtime dispatch table for `dreamvm-bif-inet`.
 //!
-//! [`BIF_REGISTRY`] is a static array of all `gen_tcp:*` and `inet:*` BIFs
-//! shipped at v0.4. [`BifTable`] is built once at VM startup by walking the
-//! registry and indexing entries by MFA (`(module, function, arity)`).
+//! [`BIF_REGISTRY`] is the authoritative list of classic inet operations,
+//! modern `prim_socket` and `prim_net` operations, and address helpers hosted
+//! by this crate. [`BifTable`] indexes those entries by MFA at VM startup.
 //!
 //! Pattern mirrors `dreamvm-bif-crypto::dispatch` exactly so the interpreter
 //! can hold all registries without a shared trait dependency.
@@ -58,34 +58,25 @@ use crate::udp::{
 // BifFn
 // ---------------------------------------------------------------------------
 
-/// The v0.4 BIF function pointer type (matches `dreamvm-bif-erlang`'s shape).
+/// The native BIF function-pointer type shared by DREAM's BIF crates.
 pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
-// prim_inet:open/{3,4} -- kernel on_load boot stubs
+// prim_inet:open/{3,4} compatibility stubs
 // ---------------------------------------------------------------------------
 //
-// `prim_inet.beam` is the preloaded module that bridges Erlang to the
-// inet port driver; its body ends at `open/6` which calls
-// `erlang:open_port({spawn_driver, Drv}, _)` -- a port-driver primitive
-// DREAM does not implement at v0.5 Phase 3 (port drivers land for real
-// in Phase 5 alongside the Phoenix HTTPS endpoint).
+// `prim_inet.beam` bridges Erlang to the legacy inet port driver. DREAM does
+// not implement that driver protocol; the high-level classic APIs are native
+// operations elsewhere in this crate.
 //
 // The cross-module call sites that need shadowing are `open/3` /
 // `open/4` (called from `inet:open_opts/8`, `inet_udp:open/2`, etc.).
 // `open/6` is a *local* call within prim_inet.beam and does not go
 // through the BIF dispatch table, so a stub there would not fire.
 //
-// Returning `{error, eafnosupport}` lets `inet_config:set_hostname/0`
-// fall through to its `{ok, []}` branch ("nohost"), so
-// `inet_db:start_link/0` completes initialization without resolver
-// state and the kernel supervisor's child boot continues.
-//
-// Honest stub: DNS lookups (`inet:getaddr/2` etc.) and TCP listen /
-// accept will surface the missing-socket reality when they next run.
-// The right replacement is a real port-driver host (Phase 5 work,
-// paired with `gen_tcp:listen` actually binding) -- not a
-// pretend-this-works synthetic socket.
+// Returning `{error, eafnosupport}` preserves the boot probe's error shape,
+// but it is not full OTP compatibility: standard OTP can create a driver
+// socket through these functions. The scope doc records that gap.
 //
 // OTP source: `erts/preloaded/src/prim_inet.erl` `open/{3,4,6}`.
 
@@ -97,7 +88,7 @@ fn eafnosupport_error() -> Term {
     ])
 }
 
-/// `prim_inet:open/3` -- kernel on_load boot stub; returns `{error, eafnosupport}`.
+/// `prim_inet:open/3` compatibility stub; returns `{error, eafnosupport}`.
 ///
 /// See module-level comment for rationale. OTP source:
 /// `erts/preloaded/src/prim_inet.erl` `open/3`.
@@ -106,7 +97,7 @@ pub fn bif_prim_inet_open_3(_a: Term, _b: Term, _c: Term) -> Result<Term, Except
     Ok(eafnosupport_error())
 }
 
-/// `prim_inet:open/4` -- kernel on_load boot stub; returns `{error, eafnosupport}`.
+/// `prim_inet:open/4` compatibility stub; returns `{error, eafnosupport}`.
 ///
 /// See module-level comment for rationale. OTP source:
 /// `erts/preloaded/src/prim_inet.erl` `open/4`.
@@ -137,38 +128,12 @@ pub struct BifEntry {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The static BIF registry for `gen_tcp:*`, `gen_udp:*`, `inet:*`, and the
-/// `prim_inet:*` stubs. The array below is the authoritative list; this
-/// summary groups the surface by family.
+/// Native inet BIF registrations.
 ///
-/// TCP / inet (v0.4 surface, evolved through v0.5/v0.6):
-/// - `gen_tcp:listen/2`   -- bind + listen.
-/// - `gen_tcp:accept/1,2` -- accept (traps; resumes on inbound connection).
-/// - `gen_tcp:connect/3,4` -- outbound connect (4-arg form adds a timeout).
-/// - `gen_tcp:send/2`     -- send iodata.
-/// - `gen_tcp:recv/2,3`   -- receive bytes (3-arg form adds a timeout).
-/// - `gen_tcp:shutdown/2`, half-close read, write, or both directions.
-/// - `gen_tcp:close/1`    -- close socket or listener.
-/// - `gen_tcp:controlling_process/2` -- record the new controlling pid on the
-///   socket (active-message re-target half; see scope-doc caller-pid deferral).
-/// - `inet:setopts/2`     -- set socket options (active-mode arming, multicast,
-///   send-timeout/exit-on-close flags; bad `{active, _}` -> `{error, einval}`).
-/// - `inet:getopts/2`     -- get socket options (live `active` state).
-/// - `inet:peername/1` / `inet:sockname/1` -- remote / local address.
-/// - `inet:port/1`        -- local port number.
-/// - `inet:close/1`       -- close any inet socket (TCP, TCP listener, or UDP).
-///
-/// UDP (v0.6):
-/// - `gen_udp:open/1,2`, `close/1`, `send/3,4`, `recv/2,3`,
-///   `controlling_process/2` (see `udp.rs`).
-/// - `inet:gethostbyname/1,2` -- resolve via `getaddrinfo` (see `udp.rs`).
-///
-/// `prim_inet:open/3,4` and `prim_inet:async_accept/2` are permanent stubs
-/// (`eafnosupport`); DREAM creates sockets via native BIFs, not the port
-/// driver. See the scope doc's `prim_inet:open` rationale.
-///
-/// Out of domain:
-/// - `gen_sctp:*` (SCTP) and the lower-level `:socket` NIF API.
+/// This array, rather than a prose inventory, is the source of truth. It
+/// includes classic TCP and UDP, `inet` helpers, the supported modern
+/// `prim_socket` and `prim_net` surfaces, and the explicit `prim_inet:open`
+/// compatibility stubs. See the crate scope document for behavioral gaps.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "gen_tcp",
@@ -360,14 +325,10 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 30,
         func: bif_getifaddrs_0_shim,
     },
-    // v0.5 Phase 3 (iter 44): minimal stub to unblock the kernel
-    // on_load chain's downstream child boot via inet_db. Returns
-    // `{error, eafnosupport}` so inet_config:set_hostname/0 falls
-    // through to "nohost". Real port-driver-backed implementation
-    // lands in Phase 5 alongside the Phoenix HTTPS endpoint. Both
-    // /3 and /4 arities are shadowed because they're the cross-
-    // module entry points (open/6 is a local call within
-    // prim_inet.beam and doesn't go through BIF dispatch).
+    // Both arities are cross-module entry points and can be intercepted;
+    // `open/6` is a local call inside prim_inet.beam. These explicit stubs
+    // preserve the boot probe's error shape while the legacy driver surface
+    // remains unsupported.
     BifEntry {
         module: "prim_inet",
         function: "open",
@@ -382,8 +343,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 5,
         func: bif_prim_inet_open_4_shim,
     },
-    // task #90 -- peer.erl TCP connection path.
-    //
     // `prim_inet:async_accept/2` is the async counterpart of the C driver's
     // `INET_REQ_ACCEPT` ioctl.  It returns `{ok, Ref}` immediately and later
     // delivers `{inet_async, ListenSocket, Ref, {ok, Socket}}` to the caller's
@@ -418,14 +377,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 2,
         func: bif_inet_db_register_socket_2_shim,
     },
-    // Note: `rand:seed/{1,2}` and `rand:uniform/{0,1}` previously lived
-    // here as iter-46 boot-path stubs. They moved to
-    // `dreamvm-bif-erlang::rand_mod` as real Xoshiro256++ natives once
-    // the lying return shape needed fixing -- the BIF table is a flat
-    // namespace, not a per-module-crate registry, so the rand surface
-    // belongs alongside the rest of the `erlang:*`-adjacent natives.
-    //
-    // v0.6 gen_udp surface (DNS / service-discovery / multicast):
+    // UDP, resolver, and multicast surface.
     BifEntry {
         module: "gen_udp",
         function: "open",
@@ -528,7 +480,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 5,
         func: bif_udp_controlling_process_2_shim,
     },
-    // v0.6 inet:gethostbyname -- DNS resolution via OS getaddrinfo.
+    // Classic hostname resolution via OS getaddrinfo.
     BifEntry {
         module: "inet",
         function: "gethostbyname",
@@ -568,7 +520,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 30,
         func: bif_gethostbyname_3_shim,
     },
-    // v0.6 pure IP-address parsers (no socket / no I/O). uri_string's host
+    // Pure IP-address parsers (no socket or I/O). uri_string's host
     // classification (validate_ipv4_address / validate_ipv6_address) calls the
     // strict variants; without them recompose/normalize/parse-with-host raised
     // undef. OTP: lib/kernel/src/inet_parse.erl.
@@ -621,7 +573,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 3,
         func: bif_ntoa_1_shim,
     },
-    // v0.6 name/address resolution -- the surface OTP routes through the
+    // Name and address resolution -- the surface OTP routes through the
     // `inet_gethost_native` port program (forward/reverse) or `prim_inet`
     // (gethostname), neither of which DREAM runs. Without these, the string /
     // hostname / reverse paths crash with

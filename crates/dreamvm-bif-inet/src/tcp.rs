@@ -674,7 +674,7 @@ fn active_mode_from_connect_opts(opts: &Term) -> ActiveMode {
 }
 
 /// The `{active, _}` mode a `gen_tcp:listen` opt list records for its accepted
-/// sockets to inherit (tasks #32, #43). Defaults to `True` -- OTP's
+/// sockets to inherit. Defaults to `True` -- OTP's
 /// `inet:listen_options/2` (`inet.erl:3187`) seeds a listen socket with
 /// `[{active, true}]` when the caller passes no explicit `{active, _}`, and that
 /// default "cannot be changed" (`inet.erl:65`). An accepted socket inherits the
@@ -684,8 +684,7 @@ fn active_mode_from_connect_opts(opts: &Term) -> ActiveMode {
 /// post-accept `setopts` -- matching OTP (`accept_default_active_delivers_like_otp`).
 /// An explicit `{active, _}` in the listen opts overrides the default (last one
 /// wins). This mirrors [`active_mode_from_connect_opts`], whose `True` seed is
-/// the same OTP `inet:connect_options/2` default (task #32 already fixed the
-/// connect side; #43 makes the listen/accept side symmetric).
+/// the same OTP `inet:connect_options/2` default.
 fn active_mode_from_listen_opts(opts: &Term) -> ActiveMode {
     let mut mode = ActiveMode::True;
     let mut current = opts;
@@ -862,7 +861,7 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
                 dreamvm_resources::io_accounting::current_or_standalone(),
             );
             // Record the open-time `{active, _}` so each accepted socket inherits
-            // it and `gen_tcp:accept` arms its active-mode reader (tasks #32, #43).
+            // it and `gen_tcp:accept` arms its active-mode reader.
             // Default `True` when no `{active, _}` is given -- OTP's listen default
             // (`inet.erl:3187`, "cannot be changed" at :65), so accepted sockets
             // deliver `{tcp, S, _}` unprompted like OTP.
@@ -883,10 +882,7 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
 ///
 /// Accept one inbound connection. Blocks until a connection arrives.
 ///
-/// ## Blocking stance (v0.4)
-///
-/// This BIF blocks the scheduler thread. See crate-level documentation for
-/// the v0.5 trap-resume upgrade path.
+/// The operation traps while waiting; it does not block the scheduler thread.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/1`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 1, cost = 50)]
@@ -927,17 +923,14 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     let owner = async_bif::owning_pid_attribution();
     let registry = current_or_standalone_tcp_registry();
 
-    // K1: trap via NativeOutcome::Trap. The driver task awaits the accept, and on
-    // completion registers the new socket resource through the captured VM
-    // registry
-    // and builds the `{ok, Socket}` / `{error, Reason}` term itself. The
-    // scheduler parks the caller and resumes it with this term.
+    // Await accept off-slot, register through the captured VM registry, and
+    // resume the parked caller with the result.
     trap_io(async move {
         match listener_accept(&cell).await {
             Ok((stream, _peer)) => {
                 let state = SocketState::new(stream, owner, io_accounting);
                 state.set_soft_opts(soft_opts);
-                // Accepted-socket active-mode inheritance (task #32): a listen
+                // Accepted-socket active-mode inheritance: a listen
                 // socket opened `{active, _}` arms the accepted socket's reader
                 // so it delivers `{tcp, S, _}` without a post-accept setopts (OTP
                 // accepted-descriptor option inheritance). The reader cannot be
@@ -999,7 +992,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
     let owner = async_bif::owning_pid_attribution();
     let registry = current_or_standalone_tcp_registry();
 
-    // K1: trap via NativeOutcome::Trap (with the optional timeout inside the driver future).
+    // Trap with the optional timeout inside the driver future.
     trap_io(async move {
         let result = match timeout_ms {
             None => listener_accept(&cell).await,
@@ -1015,7 +1008,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
             Ok((stream, _peer)) => {
                 let state = SocketState::new(stream, owner, io_accounting);
                 state.set_soft_opts(soft_opts);
-                // Accepted-socket active-mode inheritance (task #32): a listen
+                // Accepted-socket active-mode inheritance: a listen
                 // socket opened `{active, _}` arms the accepted socket's reader
                 // so it delivers `{tcp, S, _}` without a post-accept setopts (OTP
                 // accepted-descriptor option inheritance). The reader cannot be
@@ -1328,7 +1321,7 @@ pub fn bif_inet_db_register_socket_2(
 /// `Host` accepts the full OTP `connect/3` address space:
 /// a binary or list IP-literal string (`"127.0.0.1"`), an IP-literal atom or
 /// the special atoms `any` / `loopback`, an IPv4 4-tuple or IPv6 8-tuple, and
-/// -- as of A6 -- a string/atom DNS hostname (`"localhost"`,
+/// a string/atom DNS hostname (`"localhost"`,
 /// `"db.example.com"`), resolved via `tokio::net::lookup_host`.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:connect/3` (address guard at `connect/3`);
@@ -1371,7 +1364,7 @@ pub fn bif_connect_3(
     let io_accounting = dreamvm_resources::io_accounting::current_or_standalone();
     let registry = current_or_standalone_tcp_registry();
 
-    // K1: trap via NativeOutcome::Trap. The driver future resolves the host (DNS
+    // The trap future resolves the host (DNS
     // may block), connects, and on success registers the socket + builds `{ok, Socket}`.
     trap_io(async move {
         let result = match host {
@@ -1709,7 +1702,7 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, E
         data
     };
 
-    // K1: trap. A send can block on socket write backpressure (a slow peer +
+    // A send can wait on socket backpressure (a slow peer +
     // full send buffer), so it parks like the other blocking BIFs.
     //
     // If send_timeout is set, race the write against a tokio timeout.
@@ -1743,7 +1736,7 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, E
 // `dreamvm-resources::http_delivery` (`http_parsed_to_term`) so the active-mode
 // reader can defer the build off its task -- shipping the parsed structure in a
 // `SocketMessage::FramedHttp` and building the tuple at delivery with the
-// owner's `Region` installed (task #60). The passive `recv` path here builds the
+// owner's `Region` installed. The passive `recv` path here builds the
 // identical payload in-slot at trap resume. Re-exported so the in-crate callers
 // keep resolving `http_parsed_to_term`.
 pub(crate) use dreamvm_resources::http_delivery::http_parsed_to_term;
@@ -1759,10 +1752,7 @@ pub(crate) use dreamvm_resources::http_delivery::http_parsed_to_term;
 /// - `Length == 0`: return all available bytes (up to 4096).
 /// - `Length > 0`: block until exactly `Length` bytes have been received.
 ///
-/// ## Blocking stance (v0.4)
-///
-/// This BIF blocks the scheduler thread. See crate-level documentation for
-/// the v0.5 trap-resume upgrade path.
+/// The operation traps while waiting; it does not block the scheduler thread.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:recv/2`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "recv", arity = 2, cost = 20)]
@@ -1813,7 +1803,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
         )));
     }
 
-    // Task #44 fast path: when a complete frame is ALREADY buffered from a prior
+    // Fast path: when a complete frame is already buffered from a prior
     // read, extract and return it synchronously -- skipping the tokio task spawn
     // + trap/scheduler round-trip (the ~35-64 us per-op cost). Passive framed
     // recv only; `try_buffered_frame` guards on `active_budget == 0` + a
@@ -1830,7 +1820,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
         ))));
     }
 
-    // K1: trap. recv is the HTTP request leg -- it parks the process until the
+    // Recv parks the process until the
     // peer sends data instead of wedging the scheduler thread.
     //
     // The passive `recv` return honours the socket's `{mode, binary | list}`
@@ -1846,7 +1836,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
     // Split the async I/O (spawned on a worker) from the payload-term BUILD
     // (`recv_io_to_term`, run in-slot at resume): a list-mode charlist then
     // lands on the resuming process's GC-reclaimable young heap instead of the
-    // off-slot immortal `Box`-RAII form a worker build would strand (task #47).
+    // off-slot storage a worker-side build would require.
     trap_io_build(
         async move {
             // {packet, http*} carries the parsed struct; else the de-framed bytes.
@@ -1884,7 +1874,7 @@ fn recv_payload_term(data: Vec<u8>, binary_mode: bool, header: u32) -> Term {
 /// is built from it later, in-slot at trap resume (`recv_io_to_term` runs in the
 /// `trap_io_build` outer future with the resuming process's arena installed), so
 /// a list-mode charlist's cons spine is GC-reclaimable instead of the off-slot
-/// `Box`-RAII immortal form a worker build leaves (task #47).
+/// storage a worker-side build would require.
 enum RecvIo {
     /// Raw / length-prefix / line framing: the de-framed bytes.
     Data(Result<Vec<u8>, std::io::Error>),
@@ -1977,7 +1967,7 @@ pub fn bif_recv_3(
         )));
     }
 
-    // Task #44 fast path: a complete frame already buffered -> return it
+    // Fast path: a complete frame already buffered -> return it
     // synchronously, no trap spawn (see recv/2 for the guards). The timeout is
     // irrelevant when data is already available.
     if let Some(fm) = frame_mode.as_ref()
@@ -1990,10 +1980,10 @@ pub fn bif_recv_3(
         ))));
     }
 
-    // K1: trap (timeout applied inside the driver future). The I/O yields raw
+    // Trap with the timeout inside the driver future. The I/O yields raw
     // DATA (bytes / parsed struct); the payload term is built from it in-slot at
     // resume (`recv_io_to_term` via `trap_io_build`), so a list-mode charlist's
-    // cons spine is GC-reclaimable rather than off-slot immortal (task #47).
+    // cons spine belongs to the resuming process rather than off-slot storage.
     // Under `{mode, _}`: a binary (binary mode) or an Erlang string of byte
     // integers (list mode) for raw / length-prefix / line modes, or a parsed
     // `http_*` tuple for `{packet, http*}`.
@@ -2259,9 +2249,8 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
 /// ## Performance
 ///
 /// O(n) scan of each table per process exit (n = live sockets + listeners),
-/// because the tables are keyed by `Arc`-pointer, not by owner. For v0.5
-/// connection counts this is fine; a future owner->keys index is the perf
-/// follow-up if exit-time scans show up in a profile.
+/// because the tables are keyed by `Arc` pointer, not by owner. An owner-to-key
+/// index is warranted only if exit-time scans show up in a profile.
 ///
 /// OTP: `erts/emulator/beam/erl_process.c` `erts_do_exit_process` ->
 /// driver/port release; sockets follow the same owner-release discipline.
@@ -2356,18 +2345,16 @@ pub fn close_owned_sockets_for_owner(
     closed
 }
 
-/// Whether `owner` currently owns any live TCP socket or listener resource
-/// (multi-scheduler K-A chunk 5h, the socket-holder migration pin).
+/// Whether `owner` currently owns a live TCP socket or listener resource.
 ///
-/// The pragmatic v0.6 guard against the socket-resource-migration hazard: a
-/// process holding an in-flight serving socket (a tunnel listener/acceptor or a
+/// A process holding an in-flight serving socket (a tunnel listener/acceptor or a
 /// connected socket) must NOT be stolen onto a sibling scheduler, because the
 /// socket's reader task and async-accept completion routing are bound to its
 /// origin scheduler -- re-homing the process severs the socket and the forwarded
 /// connection is refused (`forwarded_tcpip={error,econnrefused}` /
-/// `{error,timeout}` at N>1). Full socket-resource migration is v0.7 (chunk 8);
-/// until then the scheduler's migration-grant predicate ANDs this with the
-/// port-pin (`PortTable::any_owned_by`) and `Process::is_migratable`, so a
+/// `{error,timeout}` at N>1). The scheduler's migration-grant predicate combines
+/// this with the port pin (`PortTable::any_owned_by`) and
+/// `Process::is_migratable`, so a
 /// socket-holder stays pinned to its home while a pure-compute process is still
 /// freely stolen (the parallelism win is preserved).
 ///
@@ -2404,7 +2391,7 @@ pub fn any_socket_owned_by(registry: &TcpRegistry, owner: &dreamvm_term::Pid) ->
 /// register it in `registry` under `owner`, returning the listener resource
 /// `Term`. The cross-crate analogue of the in-module
 /// `register_listener_owned` test helper, exposed so the `dreamvm-sched`
-/// migration-pin integration test (K-A chunk 5h) can seed a real socket-holder
+/// migration-pin integration test can seed a real socket-holder
 /// against the production resource table. NOT a production API -- it exists only
 /// to make the socket-holder pin testable end-to-end through the real registry
 /// rather than a mock.
@@ -2462,12 +2449,12 @@ pub fn test_close_listener(registry: &TcpRegistry, term: &Term) {
 /// (`{tcp, Socket, Data}`, `{tcp_closed, Socket}`); after a transfer those
 /// messages -- and any already queued to the old owner -- belong to `NewOwner`.
 ///
-/// What this BIF does at A6:
+/// This BIF:
 /// - validates `(Resource, Pid)` arguments (`badarg` on a non-socket / non-pid,
 ///   matching OTP's `is_port(S), is_pid(NewOwner)` head guard);
 /// - records `NewOwner` as the socket's controlling pid on the resource
 ///   (`SocketState::set_owner`), so the active-mode delivery loop targets the
-///   new owner once it is wired;
+///   new owner;
 /// - returns `{error, einval}` for an unknown/closed socket handle (OTP's
 ///   `port_info(S, connected) =:= undefined` branch).
 ///
@@ -2482,8 +2469,7 @@ pub fn test_close_listener(registry: &TcpRegistry, term: &Term) {
 /// `gen_tcp:controlling_process/2`, calls this BIF for the gate + re-target, and
 /// then sweeps the caller's mailbox with [`is_sync_input_message`] as the
 /// forward predicate. Recording the owner here is the layer-correct half of the
-/// transfer: the socket carries its controlling pid regardless of which
-/// scheduler chunk lands the message-delivery loop, and the predicate this crate
+/// transfer: the socket carries its controlling pid, and the predicate this crate
 /// owns names exactly the shapes OTP's `tcp_sync_input/3` forwards.
 ///
 /// OTP: `lib/kernel/src/inet.erl:4584` (`tcp_controlling_process/2`), reached
@@ -4558,8 +4544,7 @@ pub fn extract_socket_fd(socket_term: &Term) -> Option<Arc<std::os::unix::io::Ow
 /// Convert a `SocketAddr` to an OTP-style `{Addr, Port}` tuple term.
 ///
 /// IPv4: `{{A, B, C, D}, Port}` -- each octet as an integer.
-/// IPv6: `{{S0,..,S7}, Port}` -- each segment as an integer (placeholder
-/// at v0.4; full IPv6 support deferred to v0.5 per scope doc).
+/// IPv6: `{{S0,..,S7}, Port}` -- each segment as an integer.
 ///
 /// OTP: `lib/kernel/src/inet.erl` returns 4-tuples for IPv4, 8-tuples for
 /// IPv6.
@@ -4695,7 +4680,7 @@ mod tests {
 
     // Off-slot test wrappers: call the trapping BIF inner functions and extract
     // the Term from `NativeOutcome::Return`. These exist because the inner functions
-    // now return `Result<NativeOutcome, Exception>` (chunk 5), but the test helpers
+    // return `Result<NativeOutcome, Exception>`, but the test helpers
     // (`rref_term`, `is_ok_atom`, etc.) still operate on `Term`. In production
     // these BIFs return `NativeOutcome::Trap`; off-slot they return `NativeOutcome::Return`
     // via trap_io's synchronous fallback.
@@ -4970,8 +4955,8 @@ mod tests {
         // setopts on a listener is unusual but should not panic.
         // (OTP allows setopts on listeners for option inheritance.)
         let r = bif_setopts_2_inner(listener_rref_t.clone(), opts);
-        // Should return ok or badarg -- both are acceptable at v0.4 since
-        // the listener is not in the socket table. We just verify it doesn't panic.
+        // Either result is acceptable here; the listener is not in the socket
+        // table and this unit test only verifies that the call does not panic.
         let _ = r;
 
         let _ = bif_close_1_inner(listener_rref_t);
@@ -6484,7 +6469,7 @@ mod tests {
         let _ = bif_close_1_inner(listener_rref_t);
     }
 
-    /// A DNS-name atom (non-IP-literal) is now resolved (A6 async DNS). An
+    /// A DNS-name atom (non-IP-literal) is resolved asynchronously. An
     /// unresolvable name returns `{error, nxdomain}` -- not `badarg` -- matching
     /// OTP, where `getaddrs_tm/3` does `atom_to_list` then re-dispatches into
     /// the resolver.
@@ -7385,7 +7370,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // A7: active-mode delivery over a real connected socket pair
+    // Active-mode delivery over a real connected socket pair
     // -----------------------------------------------------------------------
 
     /// Serialise the registry-touching active-mode tests: the delivery registry
@@ -7520,7 +7505,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Task #63: owner-EOL sweep (close_owned_sockets_for_owner)
+    // Owner-exit sweep (close_owned_sockets_for_owner)
     // -----------------------------------------------------------------------
 
     /// Extract the inner `dreamvm_term::Pid` from a `Repr::Pid` term.
@@ -7824,7 +7809,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // NativeOutcome::Trap path (chunk 5)
+    // NativeOutcome::Trap path
     // -----------------------------------------------------------------------
     //
     // Verify that trapping BIFs return `NativeOutcome::Trap` when a scheduler
@@ -9877,7 +9862,7 @@ mod tests {
         // delivered as a `Framed` message (the active reader's list-mode shape).
         match one_active_delivery(nil(), 5301) {
             // List mode carries raw bytes (`FramedList`); the charlist is consed
-            // in-slot at delivery in `message_term` (task #47).
+            // in-slot at delivery in `message_term`.
             socket_delivery::SocketMessage::FramedList(bytes) => {
                 assert_eq!(
                     bytes, b"abc",
@@ -10409,7 +10394,7 @@ mod tests {
     ///
     /// The reader task ships the PARSED structure (`FramedHttp`), NOT a pre-built
     /// term: the `{http_request,...}` tuple -- and its `http`-mode charlist string
-    /// fields -- are built at delivery in `message_term` (task #60), so the cons
+    /// fields -- are built at delivery in `message_term`, so the cons
     /// spine lands in the owner's `Region` and not the off-slot immortal `Box`
     /// form the Cheney GC never reclaims. This test locks BOTH: the delivered
     /// message is the deferred `FramedHttp { binary: false, .. }`, and the term
@@ -10424,7 +10409,7 @@ mod tests {
         assert_eq!(d.len(), 3, "request + header + eoh");
         // Every HTTP delivery is the DEFERRED parsed structure (`http`, not
         // `http_bin`, so `binary: false`) -- the build has NOT run on the reader
-        // task. This is the structural guarantee behind the task #60 leak fix.
+        // task. This is the structural guarantee behind the region-safe build.
         for del in &d {
             assert!(
                 matches!(
@@ -10553,7 +10538,7 @@ mod tests {
             .collect();
         assert_eq!(d.len(), 1, "one line delivered");
         // List mode carries raw bytes (`FramedList`); `message_term` renders the
-        // charlist in-slot at delivery (task #47).
+        // charlist in-slot at delivery.
         let socket_delivery::SocketMessage::FramedList(bytes) = &d[0].message else {
             panic!(
                 "line-mode list delivery must be a FramedList message, got {:?}",
