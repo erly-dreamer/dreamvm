@@ -211,8 +211,7 @@ pub enum DFlag {
     UnlinkId,
 
     /// Peer supports all capability flags that became mandatory in
-    /// OTP 25. Despite the name, the digest algorithm is still MD5;
-    /// see `docs/crates/erly-erldist.md` Notes on design choices.
+    /// OTP 25. Despite the name, the digest algorithm is still MD5.
     ///
     /// `dist.h`: `DFLAG_MANDATORY_25_DIGEST = 0x4000000`
     Mandatory25Digest,

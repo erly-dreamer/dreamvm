@@ -316,8 +316,7 @@ pub enum HandshakeEvent {
     /// / `'named:'` status branch).
     ///
     /// v0.1 supports receiving this event (acceptor-side parsing) but
-    /// does not initiate `DFLAG_NAME_ME` requests. See Open question 5
-    /// in the scope doc.
+    /// does not initiate `DFLAG_NAME_ME` requests.
     DynamicNameAssigned {
         /// The node name assigned by the acceptor.
         name: NodeName,
@@ -464,8 +463,7 @@ pub enum HandshakeEvent {
     /// strings (`ok`, `ok_simultaneous`, `nok`, `not_allowed`, `alive`, or
     /// the `named:` prefix).
     ///
-    /// Note: the status bytes are raw ASCII, not ETF terms; the scope doc's
-    /// `erly_etf::Term` field type is incorrect for this wire shape.
+    /// Note: the status bytes are raw ASCII, not ETF terms.
     ///
     /// The state machine transitions to `Failed` and emits `Closed` as a
     /// second event in the same call.
@@ -633,10 +631,9 @@ impl Handshake {
     /// dist (`inet_tls_dist`, `{packet, 4}`).
     ///
     /// `peer_creation` is accepted for API compatibility but carries no
-    /// information (see scope doc Open question 1: resolved as redundant;
-    /// the wire bytes the initiator sends do not include the peer's
-    /// creation, and `PORT2_RESP` has no creation field).  Pass `0`.
-    /// This parameter is removed in the next surface-shaping pass.
+    /// information: the wire bytes the initiator sends do not include
+    /// the peer's creation, and `PORT2_RESP` has no creation field.
+    /// Pass `0`.
     ///
     /// Reference: `dist_util.erl` `send_name` and `dist.h`
     /// `DFLAG_DIST_DEFAULT`.

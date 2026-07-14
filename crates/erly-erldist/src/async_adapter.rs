@@ -1,4 +1,4 @@
-//! Async adapter trait for the distribution state machine (ADR 0028).
+//! Async adapter trait for the distribution state machine.
 //!
 //! [`LocalAsyncAdapter`] is the non-`Send` variant for single-threaded
 //! executors (`LocalSet`, glommio, per-core architectures). The
@@ -6,7 +6,7 @@
 //! `#[trait_variant::make]` from the same source definition.
 //!
 //! Neither trait pulls in a runtime. `trait-variant` is pure type-level
-//! macro machinery; sans-io per ADR 0002.
+//! macro machinery; no runtime dependency.
 //!
 //! # Differences from the sync `Adapter` trait
 //!

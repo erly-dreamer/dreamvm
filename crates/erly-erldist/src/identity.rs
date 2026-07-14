@@ -20,10 +20,9 @@ pub enum HandshakeRole {
 /// The local node's identity as announced in the distribution handshake.
 ///
 /// `creation` is normally an EPMD-assigned non-zero value, but this
-/// type does not enforce non-zero. ADR 0012 establishes that
-/// creation=0 is a valid wire-format value (OTP emits it for
-/// local-encoding fast paths); erly-erldist trusts the caller to
-/// pass a sensible value for distribution context.
+/// type does not enforce non-zero. Creation=0 is a valid wire-format
+/// value (OTP emits it for local-encoding fast paths); erly-erldist
+/// trusts the caller to pass a sensible value for distribution context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeIdentity {
     /// The full node name (`name@host` format).
@@ -88,15 +87,15 @@ impl HandshakeIdentity {
 /// Distinct from [`HandshakeIdentity`] because the peer's identity is
 /// read from the wire rather than asserted locally: `name` is parsed
 /// via [`NodeName::parse`] (validated as a syntactically correct node
-/// name); `creation` is read verbatim from the wire (ADR 0012 accepts
-/// creation=0).
+/// name); `creation` is read verbatim from the wire (creation=0 is
+/// accepted; OTP emits it for local-encoding fast paths).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PeerInfo {
     /// The full node name of the remote peer.
     pub name: NodeName,
     /// The creation counter of the remote peer, as read from the wire.
-    /// ADR 0012 accepts creation=0 (OTP emits it for local-encoding fast
-    /// paths), so this field carries the value verbatim without a non-zero
-    /// guard.
+    /// Creation=0 is accepted (OTP emits it for local-encoding fast
+    /// paths), so this field carries the value verbatim without a
+    /// non-zero guard.
     pub creation: u32,
 }
