@@ -1,14 +1,14 @@
-//! [`PgHost`]: the substrate-generic pg scope participant type.
+//! [`PgHost`]: the substrate-generic `pg` scope participant.
 //!
 //! Registers the scope on a [`NodeSubstrate`], routes inbound
 //! [`SubstrateEvent`]s for the `pg` peer-broadcast protocol
 //! (`discover` / `local_data` / `update` and their v0 legacy forms),
-//! dispatches recognised events to the peer-broadcast state machine, and
-//! maintains local membership. Generic over `S: NodeSubstrate` (ADR 0034).
-//! Never bound to a concrete `erly-node`; DREAM consumes this crate directly.
+//! dispatches recognised events to the peer-broadcast state machine,
+//! and maintains local membership. Generic over any
+//! `S: NodeSubstrate<Mailbox = M>`; never bound to a concrete
+//! `erly-node`.
 //!
-//! Reference: `kernel/src/pg.erl` and `kernel/src/data_publisher.erl`
-//! (`~/github/erlang/otp/lib/kernel/src/`).
+//! Reference: `kernel/src/pg.erl` and `kernel/src/data_publisher.erl`.
 
 use std::collections::HashMap;
 
@@ -92,21 +92,20 @@ pub type ScopeSnapshot = Vec<(Term, Vec<Pid>)>;
 ///
 /// # Group keys
 ///
-/// OTP defines `group() :: term()` (`pg.erl:168`). Any `Term` value may
-/// serve as a group key: atoms, tuples (`{node, Role}` is a common
-/// pattern), integers, pids, and so on. `erly_etf::Term` derives
-/// `Hash + Eq`, so it is directly usable as a `HashMap` key.
+/// OTP defines `group() :: term()`. Any `Term` value may serve as a group
+/// key: atoms, tuples (`{node, Role}` is a common pattern), integers,
+/// pids, and so on. `erly_etf::Term` derives `Hash + Eq`, so it is
+/// directly usable as a `HashMap` key.
 ///
 /// # Cross-node peer broadcast
 ///
 /// After [`PgHost::enable_peer_broadcast`] the host registers under the
 /// scope name, sends `discover` to `initial_peers`, replies to inbound
 /// `discover` with its local snapshot, broadcasts join/leave deltas to
-/// peered scopes, maintains a per-node remote membership view, and removes
-/// a departed peer's members when `SubstrateEvent::NodeDown` fires. Both the
-/// OTP-29 `data_publisher` wire form (version 1) and the OTP 23-28 legacy
-/// form (version 0) are supported, negotiated per peer. See
-/// `docs/crates/erly-pg-host-core.md` for the protocol design.
+/// peered scopes, maintains a per-node remote membership view, and
+/// removes a departed peer's members when `SubstrateEvent::NodeDown`
+/// fires. Both the OTP-29 `data_publisher` wire form (version 1) and the
+/// OTP 23-28 legacy form (version 0) are supported, negotiated per peer.
 ///
 /// # Drive loop integration
 ///
@@ -122,28 +121,24 @@ pub type ScopeSnapshot = Vec<(Term, Vec<Pid>)>;
 ///
 /// # Why parameterized by the mailbox type `M`, not the substrate `S`
 ///
-/// The host owns a spawned pid and must hold that pid's mailbox to receive
-/// inbound events. The natural shape would be `PgHost<S: NodeSubstrate>`
-/// storing `S::Mailbox` -- but that breaks the tokio runtime:
-/// `erly-node-tokio` implements `NodeSubstrate` on a **transient**
-/// `NodeSubstrateGuard<'a>` (a lock guard re-acquired per drive iteration),
-/// so `PgHost<NodeSubstrateGuard<'a>>` would be bound to a single lock
-/// acquisition's lifetime and could never persist. Parameterizing by the
-/// mailbox type `M` (which carries no lifetime: `Mailbox` for blocking,
-/// `AsyncMailbox` for tokio, `()` for a foreign stub) keeps the host
-/// long-lived while the substrate-touching methods stay generic over any
-/// `S: NodeSubstrate<Mailbox = M>` acquired transiently at call time. This is
-/// the pattern every mailbox-owning substrate-generic host must use; see
-/// `erly_code_host_core::CodeHost`'s doc comment for the canonical
-/// explanation (that crate is not a dependency; see the code-host-core scope
-/// doc).
+/// The host owns a spawned pid and must hold that pid's mailbox to
+/// receive inbound events. The natural shape would be
+/// `PgHost<S: NodeSubstrate>` storing `S::Mailbox` -- but that breaks
+/// the tokio runtime: `erly-node-tokio` implements `NodeSubstrate` on
+/// a **transient** `NodeSubstrateGuard<'a>` (a lock guard re-acquired
+/// per drive iteration), so `PgHost<NodeSubstrateGuard<'a>>` would be
+/// bound to a single lock acquisition's lifetime and could never
+/// persist. Parameterizing by the mailbox type `M` (which carries no
+/// lifetime: `Mailbox` for blocking, `AsyncMailbox` for tokio, `()` for
+/// a foreign stub) keeps the host long-lived while the
+/// substrate-touching methods stay generic over any
+/// `S: NodeSubstrate<Mailbox = M>` acquired transiently at call time.
 ///
 /// # OTP reference
 ///
-/// `data_publisher.erl` owns peer map, sync-on-connect, disconnect-driven
-/// removal, and version-translated broadcast. `pg.erl` is the
-/// `data_publisher` callback module.
-/// Layer 8 per `crates/xtask/src/main.rs::layer_map`.
+/// `data_publisher.erl` owns the peer map, sync-on-connect,
+/// disconnect-driven removal, and version-translated broadcast.
+/// `pg.erl` is the `data_publisher` callback module.
 pub struct PgHost<M> {
     /// The scope name.
     pub(crate) scope: Atom,

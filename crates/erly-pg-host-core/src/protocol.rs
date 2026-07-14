@@ -13,12 +13,10 @@
 //!
 //! - `data_publisher.erl` -- the generic eventually-consistent broadcast
 //!   gen_server. It owns the peer map, sync-on-connect, disconnect-driven
-//!   removal, and the version-translated broadcast
-//!   (`~/github/erlang/otp/lib/kernel/src/data_publisher.erl`).
+//!   removal, and the version-translated broadcast.
 //! - `pg.erl` -- the `data_publisher` callback module. It defines the
-//!   concrete `version/0` (= 1), `data_diff/2`, `update_local_data/2`, and
-//!   the `translate_*` legacy bridges
-//!   (`~/github/erlang/otp/lib/kernel/src/pg.erl`).
+//!   concrete `version/0` (= 1), `data_diff/2`, `update_local_data/2`,
+//!   and the `translate_*` legacy bridges.
 //!
 //! # Versions
 //!
