@@ -1,15 +1,12 @@
 //! Rust implementations for the Tokenboard example's `ex_tokenize` package.
 //!
 //! `ex_tokenize` has the ordinary shape of a Hex package: an Elixir wrapper
-//! module that can also run on stock BEAM (an `@on_load` that calls
+//! module that can also run on stock BEAM (an `@on_load` callback that calls
 //! `:erlang.load_nif/2`, and function bodies that are nothing but
 //! `:erlang.nif_error/1` stubs), plus a Rust half that supplies the real
-//! implementations. On stock BEAM the Rust half is a `.so`; on DREAM it is
-//! this crate, compiled into a native assembly binary (ADR 0025: no dynamic
-//! loading). The stock `dreamvm` CLI does not carry demo code.
-//!
-//! The wrapper does not need a DREAM-specific branch. It lives at
-//! `acceptance/phoenix_app/lib/ex_tokenize.ex`.
+//! implementations. Stock BEAM loads the Rust code from a shared library;
+//! DREAM links this crate into the application binary. The Elixir wrapper does
+//! not need a DREAM-specific branch.
 //!
 //! ## How dispatch works
 //!
@@ -18,8 +15,7 @@
 //!    the [`dreamvm_code_server::register_nif_interception`] declaration below
 //!    tells the interpreter to answer `ok` for this library. Without it, `@on_load`
 //!    returns `{error, {load, not_supported}}` and the module is rolled back
-//!    (`undef`) -- exactly as C BEAM would treat a failed
-//!    on_load.
+//!    (`undef`), just as it would be after any failed `on_load` callback.
 //!
 //! 2. **The MFA dispatch.** Every function below registers as a `#[bif]` under
 //!    the module name `Elixir.ExTokenize`. The loader resolves a cross-module
@@ -130,7 +126,7 @@ fn split_tokens(doc: &[u8], token: &CancelToken) -> Option<Vec<Vec<u8>>> {
 
 /// `ExTokenize.tokenize/1` -- split a document into a list of token binaries.
 ///
-/// The package's headline call, and the one whose OUTPUT changes across the
+/// The package's main call, and the one whose output changes across the
 /// 1.2 -> 1.3 roll. Dirty-CPU because a document is however large the caller
 /// says it is.
 #[bif(
@@ -155,7 +151,7 @@ fn tokenize(doc: Bytes, token: CancelToken) -> Result<Term, Exception> {
 /// `ExTokenize.term_frequency/1` -- token -> occurrence count, case-folded.
 ///
 /// The example's large-document path. It is suitable for a heavy
-/// tokenizer job: compute scales with the document, but the RESULT is small (a
+/// tokenizer job: compute scales with the document, but the result is small (a
 /// map of distinct terms), so a multi-megabyte request does not also mint
 /// millions of terms on the caller's heap. This is the call the demo kills
 /// mid-flight.
@@ -202,10 +198,9 @@ fn version() -> Term {
 /// cancel token since boot.
 ///
 /// The demo's own instrumentation, not part of the package's real API. It exists
-/// because a cancelled body's RETURN VALUE never reaches BEAM (see
-/// [`CANCELLED_JOBS`]), so this is the only way the dashboard -- or the
-/// acceptance test -- can distinguish "the pool thread was freed because the job
-/// bailed" from "the pool thread was freed because the job finished."
+/// because a cancelled body's return value never reaches BEAM (see
+/// [`CANCELLED_JOBS`]). It lets the dashboard distinguish a job that observed
+/// cancellation from one that completed normally.
 #[bif(
     module = "Elixir.ExTokenize",
     name = "cancelled_jobs",
@@ -268,7 +263,6 @@ mod tests {
         );
     }
 
-    /// Under the 1.2 rule, a camelCase identifier is one token.
     #[test]
     fn the_1_2_rule_leaves_camel_case_as_one_token() {
         let token = CancelToken::never();
@@ -287,10 +281,6 @@ mod tests {
         assert_eq!(tokens, vec![b"a".to_vec(), b"b".to_vec()]);
     }
 
-    /// The cooperative-cancellation contract: a body whose token is ALREADY
-    /// cancelled bails at its first chunk boundary rather than tokenizing the
-    /// whole document. The doc must exceed one chunk for a boundary to exist --
-    /// which is exactly the documented limitation, not a workaround for it.
     #[test]
     fn an_already_cancelled_token_bails_at_the_first_chunk_boundary() {
         let token = CancelToken::new();
@@ -305,8 +295,6 @@ mod tests {
         );
     }
 
-    /// A document smaller than one chunk has no cancellation boundary, so it runs to
-    /// completion even under a cancelled token. Cooperative, as documented.
     #[test]
     fn a_sub_chunk_document_completes_even_when_cancelled() {
         let token = CancelToken::new();

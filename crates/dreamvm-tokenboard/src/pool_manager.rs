@@ -20,10 +20,12 @@
 //! the manager answers [`PoolReply::AtCapacity`] once `capacity` slots are
 //! taken. The capacity arrives as the init argument from the Elixir child spec.
 //!
-//! A process-global incarnation counter is bumped during initialization.
+//! A host-process-wide incarnation counter is bumped during initialization.
 //! Every start of the service -- the first one, and every supervisor restart --
-//! increments it, and [`PoolReply::Stats`] reports the value. Acceptance tests
-//! can therefore distinguish a fresh service from simple name re-registration.
+//! increments it, and [`PoolReply::Stats`] reports the value. This lets callers
+//! distinguish a fresh service from simple name re-registration. Because the
+//! counter belongs to the host process, separate VMs in one host share the
+//! sequence.
 //!
 //! ## Message types
 //!
@@ -39,26 +41,22 @@ use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, TermRef};
 use erly_etf::Term as EtfTerm;
 
-/// How many times a `pool_manager` has run [`PoolManager::init`] in this VM.
+/// How many times a `pool_manager` has started in this host process.
 ///
-/// The restart witness (see the module docs). Process-global on purpose: it has
-/// to OUTLIVE the service to say anything about the service being restarted.
+/// The counter outlives individual services so a restart is observable. It is
+/// shared by all VMs in the host process.
 static INCARNATIONS: AtomicI64 = AtomicI64::new(0);
 
 /// Concurrent tokenization jobs admitted when the child spec names no capacity.
 pub const DEFAULT_CAPACITY: i64 = 2;
 
-/// Milliseconds of silence after which the service's receive-timeout fires --
-/// the `{noreply, State, Timeout}` half of acceptance element 5.
+/// Milliseconds of silence after which the service's receive timeout fires.
 ///
-/// Armed from `handle_info` (and from an admitted `Reserve`), so a reaped slot
-/// is followed by an idle beat the acceptance test can observe. Short because
-/// the demo is watching it: OTP semantics cancel the receive-timeout on ANY
-/// other message, so a value long enough to be "production sensible" would be
-/// cancelled by the dashboard's own polling before it ever fired.
+/// It is intentionally short so the example can display it. OTP cancels a
+/// receive timeout when any other message arrives, including dashboard polls.
 pub const IDLE_TIMEOUT_MS: u64 = 100;
 
-/// The request protocol, one definition for every caller (C2b).
+/// Requests accepted by the pool manager.
 ///
 /// Wire shapes, which are what an Elixir caller actually writes:
 ///
@@ -74,9 +72,9 @@ pub enum PoolCall {
     Release,
     /// Read the counters.
     Stats,
-    /// `:timers` -- read the TIMER counters (acceptance element 5): how many
+    /// `:timers` -- read how many
     /// slots a Rust-armed reap timer reclaimed, and how many receive-timeouts
-    /// the erly-core `{noreply, State, Timeout}` sugar fired.
+    /// fired.
     Timers,
 }
 
@@ -85,22 +83,20 @@ pub enum PoolCall {
 pub enum PoolReply {
     /// `{:reserved, slots_in_use}` -- admitted; the job may start.
     Reserved(i64),
-    /// `:at_capacity` -- refused. The LiveView must NOT start the job.
+    /// `:at_capacity` -- refused. The caller must not start the job.
     AtCapacity,
     /// `{:released, slots_in_use}` -- the slot is back.
     Released(i64),
     /// `{:stats, in_use, capacity, jobs_admitted, incarnation}`.
     Stats(i64, i64, i64, i64),
-    /// `{:timers, reaped, idle_timeouts}` -- element 5's proof that BOTH timers
-    /// FIRED: `reaped` counts slots reclaimed by a Rust `Env`-armed `send_after`
-    /// (`ExTokenize.arm_reap/2`), `idle_timeouts` counts erly-core
-    /// receive-timeouts (`{noreply, State, Timeout}`). A number that only proved
-    /// a timer was ARMED would prove nothing; these only move when a timer fires.
+    /// `{:timers, reaped, idle_timeouts}` -- `reaped` counts slots reclaimed by
+    /// a Rust `Env`-armed `send_after` (`ExTokenize.arm_reap/2`), and
+    /// `idle_timeouts` counts receive timeouts. Both counters move when the
+    /// corresponding timer fires.
     Timers(i64, i64),
 }
 
-/// The cast protocol: `:reset` zeroes the counters (not the incarnation --
-/// that one is a fact about the VM's history, not the service's state).
+/// Casts accepted by the pool manager.
 #[derive(Encode, Decode, Clone)]
 pub enum PoolCast {
     /// Zero `in_use` and `jobs_admitted`.
@@ -109,19 +105,18 @@ pub enum PoolCast {
 
 /// The info protocol: the plain messages the service expects in its mailbox.
 ///
-/// Both timer arms of acceptance element 5 land HERE, which is the point --
-/// a fired timer is an ordinary message, whichever side armed it.
+/// A fired timer is an ordinary message, whichever side armed it.
 #[derive(Encode, Decode, Clone)]
 pub enum PoolInfo {
     /// A liveness poke; ignored.
     Ping,
-    /// `:reap` -- a RUST-armed `send_after` fired (`ExTokenize.arm_reap/2`).
+    /// `:reap` -- a Rust-armed `send_after` fired (`ExTokenize.arm_reap/2`).
     /// Reclaim the leaked admission slot.
     Reap,
     /// `timeout` -- the erly-core receive-timeout fired: no message reached the
     /// service for [`IDLE_TIMEOUT_MS`] after it armed `{noreply, State, Timeout}`.
     /// The atom is synthesised by the gen_server home, exactly as OTP's
-    /// `gen_server` does, so this variant is decoded from the SAME wire an
+    /// `gen_server` does, so this variant is decoded from the same wire an
     /// Elixir `handle_info(:timeout, state)` clause matches.
     Timeout,
 }
@@ -136,19 +131,17 @@ pub struct PoolManager {
     jobs_admitted: i64,
     /// Which start of the service this is (see [`INCARNATIONS`]).
     incarnation: i64,
-    /// Slots reclaimed by a Rust-armed reap timer (element 5, direction 1).
+    /// Slots reclaimed by a Rust-armed reap timer.
     reaped: i64,
-    /// Receive-timeouts fired by the `{noreply, State, Timeout}` sugar
-    /// (element 5, direction 2).
+    /// Receive timeouts fired after the service returns
+    /// `{noreply, State, Timeout}`.
     idle_timeouts: i64,
 }
 
 impl PoolManager {
     /// `args` is whatever the Elixir child spec passed as `spawn_native`'s init
     /// argument. An integer names the capacity; anything else takes the default
-    /// -- an `init` that crashed on a surprising arg would just make the demo's
-    /// supervisor thrash, and the honest OTP behaviour for a missing option is a
-    /// default, not a crash.
+    /// so an omitted option keeps the example's default behavior.
     fn from_beam_args(args: EtfTerm) -> Result<Self, EtfTerm> {
         let capacity = match args {
             EtfTerm::SmallInteger(n) => i64::from(n),
@@ -156,8 +149,7 @@ impl PoolManager {
             _ => DEFAULT_CAPACITY,
         };
 
-        // The restart witness: bump BEFORE handing back the state, so the very
-        // first start is incarnation 1.
+        // Bump before returning the state so the first start is incarnation 1.
         let incarnation = INCARNATIONS.fetch_add(1, Ordering::Relaxed) + 1;
 
         Ok(Self {
@@ -183,15 +175,12 @@ impl TypedGenServer for PoolManager {
         TypedAction::Continue
     }
 
-    /// Both arms of acceptance element 5 arrive here as ordinary messages.
     fn handle_info(&mut self, msg: PoolInfo) -> TypedAction {
         match msg {
             PoolInfo::Ping => TypedAction::Continue,
 
-            // Direction 1: a RUST-armed `Env::send_after` fired. Take the leaked
-            // slot back, and arm the receive-timeout on the way out --
-            // `TypedAction::ContinueTimeout` IS OTP's
-            // `{noreply, State, Timeout}`.
+            // A Rust-armed `Env::send_after` fired. Take the leaked slot back
+            // and arm OTP's `{noreply, State, Timeout}` receive timeout.
             PoolInfo::Reap => {
                 self.in_use = (self.in_use - 1).max(0);
                 self.reaped += 1;
@@ -200,9 +189,8 @@ impl TypedGenServer for PoolManager {
                 }
             }
 
-            // Direction 2: the receive-timeout fired. Count it and do NOT re-arm
-            // -- a self-rearming timeout would leave a 10 Hz heartbeat running in
-            // the daemon forever, which is not what the demo is showing.
+            // Count the receive timeout without re-arming it. Re-arming here
+            // would leave a 10 Hz heartbeat running while the service is idle.
             PoolInfo::Timeout => {
                 self.idle_timeouts += 1;
                 TypedAction::Continue
@@ -211,9 +199,8 @@ impl TypedGenServer for PoolManager {
     }
 
     /// The open world. A supervised service must not die because something
-    /// unexpected reached its mailbox, so absorb and continue -- BEAM-faithful,
-    /// and the same choice a `handle_info(_, state) -> {noreply, state}` catch-all
-    /// makes in Elixir.
+    /// unexpected reached its mailbox, so absorb and continue, as an Elixir
+    /// `handle_info(_, state) -> {noreply, state}` catch-all would.
     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
         TypedAction::Continue
     }
@@ -222,7 +209,7 @@ impl TypedGenServer for PoolManager {
 impl HandleCall<PoolCall> for PoolManager {
     fn handle_call(&mut self, request: PoolCall) -> TypedCallReply<PoolReply> {
         match request {
-            // The admission gate. A refusal is a REPLY, not an exception: the
+            // A refusal is a reply, not an exception: the
             // caller is not wrong to ask, and OTP services answer "no" rather
             // than killing their caller for asking at a busy moment.
             PoolCall::Reserve(_bytes) if self.in_use >= self.capacity => {
@@ -268,9 +255,6 @@ dreamvm_host_runtime::register_native_typed_gen_server!(
 mod tests {
     use super::*;
 
-    /// The admission gate is what makes element 2 load-bearing: the LiveView's
-    /// control flow depends on this answer, so a capacity of 2 must actually
-    /// refuse the third document.
     #[test]
     fn the_third_document_is_refused_at_a_capacity_of_two() {
         let mut manager = PoolManager::from_beam_args(EtfTerm::SmallInteger(2)).expect("init");
@@ -298,7 +282,7 @@ mod tests {
 
         match manager.handle_call(PoolCall::Reserve(1)) {
             TypedCallReply::Reply(PoolReply::AtCapacity) => {}
-            _ => panic!("the third document must be REFUSED -- the gate is the seam"),
+            _ => panic!("the third document must be refused at capacity"),
         }
     }
 
@@ -325,9 +309,6 @@ mod tests {
         }
     }
 
-    /// Every `init` is a new incarnation -- which is what a supervisor restart
-    /// produces, and what the acceptance test reads to prove the restart was
-    /// real rather than a re-registration of the same process.
     #[test]
     fn each_init_reports_a_fresh_incarnation() {
         let first = PoolManager::from_beam_args(EtfTerm::Nil).expect("init");
@@ -352,9 +333,6 @@ mod tests {
         assert_eq!(state.capacity, 1);
     }
 
-    /// Element 5, direction 1: the RUST-armed reap timer's message reclaims the
-    /// leaked slot -- and arms the receive-timeout on its way out, which is the
-    /// `{noreply, State, Timeout}` sugar the element's other half is.
     #[test]
     fn a_reap_reclaims_the_leaked_slot_and_arms_the_receive_timeout() {
         let mut manager = PoolManager::from_beam_args(EtfTerm::SmallInteger(1)).expect("init");
@@ -380,9 +358,6 @@ mod tests {
         }
     }
 
-    /// Element 5, direction 2: the synthesised `timeout` message is counted, and
-    /// the loop STOPS -- a re-arming timeout would leave a heartbeat running in
-    /// the daemon forever.
     #[test]
     fn a_fired_receive_timeout_is_counted_and_does_not_re_arm() {
         let mut manager = PoolManager::from_beam_args(EtfTerm::Nil).expect("init");
@@ -391,7 +366,7 @@ mod tests {
                 assert_eq!(manager.idle_timeouts, 1);
                 match manager.handle_call(PoolCall::Timers) {
                     TypedCallReply::Reply(PoolReply::Timers(reaped, idle)) => {
-                        assert_eq!((reaped, idle), (0, 1), "counters report what FIRED");
+                        assert_eq!((reaped, idle), (0, 1), "counters report fired timers");
                     }
                     _ => panic!("`:timers` must answer"),
                 }

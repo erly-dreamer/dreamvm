@@ -1,6 +1,6 @@
 //! Tokenboard's typed calls into its Elixir scoring policy.
 //!
-//! # The seam
+//! # Calling Elixir from Rust
 //!
 //! `#[beam_module]` / `#[import]` turn a body-less Rust signature into a typed
 //! call into Elixir. The scoring rule lives in Elixir
@@ -8,11 +8,10 @@
 //! reloaded on a running node; the tokenizer that applies it, thousands of times
 //! per document, is Rust.
 //!
-//! The `score` BIF uses `#[import(inline)]`: the callee executes on the caller's process, the
-//! caller's reductions, and the caller's fate -- no helper process, no message
-//! round trip. The host is [`EnvImportHost`], the in-scheduler import host, which
-//! is reachable because `score` is a `#[bif(wants_env = true)]` body
-//! holding an `Env`.
+//! The `score` BIF uses `#[import(inline)]`: the callee executes in the caller's
+//! process and is charged to the caller's reductions, without a helper process
+//! or message round trip. [`EnvImportHost`] provides that in-scheduler call path
+//! to a `#[bif(wants_env = true)]` body.
 //!
 //! # Suspended inline calls
 //!
@@ -25,7 +24,7 @@
 //!
 //! `score_suspending` deliberately calls an Elixir function that suspends
 //! (`DreamAcceptance.Rules.suspending_weight/1` blocks in a `receive`), so the
-//! acceptance test exercises this error path.
+//! example exercises this error path.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::EnvOps;
@@ -37,10 +36,10 @@ use dreamvm_term::{ReprView, Term};
 // The scoring policy, in Elixir. Its Rust face is a body-less signature; the
 // bodies live in `acceptance/phoenix_app/lib/dream_acceptance/rules.ex`.
 //
-// Both imports are declared `inline` (Rung 1): they are called from a native hot
-// loop and must not pay a process hop per token. `weight/1` is the real policy;
-// `suspending_weight/1` blocks in a `receive` and exists to fire the R6 fault
-// (see `score_suspending`).
+// Both imports are inline because they are called from a native hot loop and
+// should not pay for a process hop per token. `weight/1` is the real policy;
+// `suspending_weight/1` blocks in a `receive` so the example can demonstrate the
+// inline-suspension error (see `score_suspending`).
 #[beam_module("Elixir.DreamAcceptance.Rules")]
 mod policy {
     /// Score one token through the live Elixir policy.
@@ -54,10 +53,10 @@ mod policy {
 
 /// `ExTokenize.score/1` -- score a document by summing its tokens' weights.
 ///
-/// The hot path: tokenize natively, then call the Elixir scoring policy ONCE PER
-/// TOKEN through an `#[import(inline)]`. On a stock BEAM NIF this loop would be
-/// impossible (a NIF cannot call back into Erlang without scheduling), which is
-/// exactly the ergonomic v0.8 exists to deliver.
+/// Tokenizes natively, then calls the Elixir scoring policy once per token
+/// through an `#[import(inline)]`. A stock BEAM NIF cannot call back into Erlang
+/// this way without scheduling, while DREAM can keep the loop in the caller's
+/// process.
 ///
 /// stability: experimental (demo surface, not a `dreamvm:*` API)
 #[bif(
@@ -92,19 +91,16 @@ fn score(env: &mut dyn EnvOps, doc: Term) -> Result<Term, Exception> {
     Ok(Term::int(total))
 }
 
-/// `ExTokenize.score_suspending/1` -- the R6 FAULT PROBE.
+/// `ExTokenize.score_suspending/1` -- demonstrate an inline call that suspends.
 ///
 /// Identical to [`score`] except that it imports the Elixir weight function that
 /// blocks in a `receive`. An inline callee has nowhere to park, so the
 /// interpreter raises `error:{inline_apply_suspended, {M, F, A}}`, the host types
 /// it as [`ImportError::InlineSuspended`], and this body re-raises it as the
-/// atom `inline_apply_suspended` so BEAM code (and the acceptance test) can see
-/// the contract fire.
+/// atom `inline_apply_suspended` so BEAM code can handle the failure explicitly.
 ///
 /// It answers `{error, inline_apply_suspended}` rather than raising, because the
-/// demo's point is that the fault is CATCHABLE and NAMED -- a VM that deadlocked,
-/// or that killed the caller with an opaque reason, would be the failure this
-/// exists to rule out.
+/// example can show that the fault is catchable and named.
 ///
 /// stability: experimental (demo surface, not a `dreamvm:*` API)
 #[bif(
@@ -154,10 +150,6 @@ fn atom(name: &str) -> Term {
 mod tests {
     use dreamvm_nif::imports::registered_imports;
 
-    /// Both imports reach the `inventory` set that boot / reload validation and
-    /// `dreamvm:native_info` walk -- and both are declared INLINE, which is the
-    /// property that puts them on Rung 1 (the caller's own reductions) rather
-    /// than on an eval-backed helper.
     #[test]
     fn the_scoring_imports_are_registered_as_inline() {
         let ours: Vec<_> = registered_imports()
@@ -166,7 +158,7 @@ mod tests {
         assert_eq!(ours.len(), 2, "both scoring imports must register");
         assert!(
             ours.iter().all(|r| r.inline),
-            "the hot path is Rung 1: every scoring import is `#[import(inline)]`"
+            "every scoring import must remain `#[import(inline)]`"
         );
         assert!(ours.iter().any(|r| r.function == "weight" && r.arity == 1));
         assert!(

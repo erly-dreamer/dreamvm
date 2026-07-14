@@ -33,8 +33,10 @@ pub enum ConfigCall {
 /// The registered name of the config server the specialist calls.
 const CONFIG_SERVER: &str = "config_server";
 
-/// `ExTokenize.config_fetch/2` -- fetch a config value from the config server,
-/// synchronously, from inside the scheduler, over the native await seam.
+/// `ExTokenize.config_fetch/2` -- fetch a config value from the config server.
+///
+/// The call waits like `GenServer.call/3` from BEAM's point of view, but parks
+/// the calling process instead of blocking the scheduler thread.
 ///
 /// `key` is a binary; `timeout_ms` is a non-negative integer deadline or the
 /// atom `infinity`. Returns:
@@ -44,8 +46,7 @@ const CONFIG_SERVER: &str = "config_server";
 /// - `timeout` -- the deadline elapsed with no matching reply.
 /// - `interrupted` -- a trapped exit interrupted the wait.
 ///
-/// A missing config server is `error:noproc` -- the honest BEAM answer for a
-/// call to a name nothing is registered under, and the same one
+/// A missing config server is `error:noproc`, the same error
 /// `gen_server:call/2` raises.
 ///
 /// stability: experimental (demo surface, not a `dreamvm:*` API)
@@ -66,8 +67,8 @@ fn config_fetch(
     };
     let key = Bytes::from(bytes.to_vec());
 
-    // A deadline of `infinity` is `None` -- the seam's own spelling, and the
-    // reason a native await is not a hidden `receive..after 5000`.
+    // `None` preserves BEAM's `infinity` deadline instead of introducing an
+    // implicit timeout at the Rust boundary.
     let deadline_ms = match timeout_ms.view() {
         ReprView::Int(ms) if ms >= 0 => Some(ms as u64),
         ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
@@ -131,8 +132,8 @@ mod tests {
     use dreamvm_nif::{TermBuilder, TermRef};
 
     /// The wire the Elixir `ConfigServer` matches on is `{:get, <<"key">>}` --
-    /// a tagged tuple with a BINARY payload. `Bytes` (not `Vec<u8>`, which is a
-    /// LIST on the wire) is what makes that true, and an Elixir clause
+    /// a tagged tuple with a binary payload. `Bytes` (not `Vec<u8>`, which is a
+    /// list on the wire) is what makes that true, and an Elixir clause
     /// `handle_call({:get, key}, _, _)` with a binary key would silently never
     /// match if this drifted.
     #[test]
@@ -142,7 +143,7 @@ mod tests {
         let term = b.finish();
 
         let ReprView::Tuple(elems) = term.view() else {
-            panic!("a `Get` must be a tagged TUPLE on the wire: {term:?}");
+            panic!("a `Get` must be a tagged tuple on the wire: {term:?}");
         };
         assert_eq!(elems.len(), 2);
         let ReprView::Atom(tag) = elems[0].view() else {
@@ -151,7 +152,7 @@ mod tests {
         assert_eq!(tag.atom().as_str(), "get");
         let ReprView::Binary(key) = elems[1].view() else {
             panic!(
-                "element 1 must be a BINARY -- an Elixir `<<\"key\">>` clause \
+                "element 1 must be a binary; an Elixir `<<\"key\">>` clause \
                     would never match a list: {term:?}"
             );
         };
