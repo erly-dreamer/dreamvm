@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let answer = adder.call_blocking(Add { left: 20, right: 22 })?;
     assert_eq!(answer, 42);
 
-    dream.stop_blocking();
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
 }
 ```

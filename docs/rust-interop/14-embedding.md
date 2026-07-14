@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .eval_blocking("lists", "sum", &[vec![1_i64, 2, 3]])?;
     assert_eq!(total, 6);
 
-    let _ = dream.stop_blocking();
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
 }
 ```
@@ -154,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &["defmodule Sample do\n  def answer, do: 42\nend".to_owned()],
     )?;
     drop(modules);
-    let _ = dream.stop_blocking();
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
 }
 ```
@@ -287,8 +287,13 @@ fn main() -> ExitCode {
 
     // Run the Rust application. System.cmd("mix", ...) inside this VM now
     // starts the bundled Mix launcher even when the host has no Mix install.
-    let _ = dream.stop_blocking();
-    ExitCode::SUCCESS
+    match dream.stop_blocking() {
+        ShutdownOutcome::Drained => ExitCode::SUCCESS,
+        outcome => {
+            eprintln!("DREAM stopped without draining: {outcome:?}");
+            ExitCode::FAILURE
+        }
+    }
 }
 ```
 
@@ -395,6 +400,7 @@ let dream = Dream::start_blocking(
     DreamConfig::new().shutdown_timeout(Duration::from_secs(2)),
 )?;
 let outcome = dream.stop_blocking();
+assert_eq!(outcome, ShutdownOutcome::Drained);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
