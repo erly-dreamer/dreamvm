@@ -11,6 +11,7 @@ pub mod epmd_names;
 pub mod probe;
 pub mod tls_client;
 
+use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -420,6 +421,19 @@ fn free_port() -> u16 {
 // Daemon guard
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+struct DaemonLaunch {
+    args: Vec<OsString>,
+}
+
+impl DaemonLaunch {
+    fn command(&self, executable: &Path) -> Command {
+        let mut command = Command::new(executable);
+        command.args(&self.args);
+        command
+    }
+}
+
 /// One running `dreamvm daemon` child, SIGTERM'd (then killed) on drop.
 pub struct DaemonGuard {
     /// The node name this daemon registered.
@@ -430,6 +444,7 @@ pub struct DaemonGuard {
     /// `None` for a distribution-only cluster.
     pub endpoint_port: Option<u16>,
     child: Option<Child>,
+    launch: Option<DaemonLaunch>,
 }
 
 impl DaemonGuard {
@@ -494,6 +509,48 @@ impl DaemonGuard {
             let _ = child.wait();
         }
         self.child = None;
+    }
+
+    /// Start this stopped node from another assembled DREAM executable.
+    ///
+    /// The original public daemon arguments are reused, including the node
+    /// name, distribution and endpoint ports, TLS material, and boot config.
+    /// This models a process-level native rollout: Rust code is part of the
+    /// executable image, so replacing a node means starting the updated image
+    /// rather than dynamically loading a library into the old process.
+    pub fn restart_with(&mut self, executable: &Path) -> Result<(), String> {
+        if self.child.is_some() {
+            return Err(format!("node {} is still running", self.node));
+        }
+        let launch = self
+            .launch
+            .as_ref()
+            .ok_or_else(|| format!("node {} has no restartable launch", self.node))?;
+
+        let check = launch
+            .command(executable)
+            .arg("--check")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| format!("could not check {}: {error}", executable.display()))?;
+        if !check.success() {
+            return Err(format!(
+                "{} rejected the saved launch for {} with {check}",
+                executable.display(),
+                self.node
+            ));
+        }
+
+        let child = launch
+            .command(executable)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|error| format!("could not restart {}: {error}", self.node))?;
+        self.child = Some(child);
+        Ok(())
     }
 }
 
@@ -721,6 +778,7 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
             dist_port: 0,
             endpoint_port: Some(https_port),
             child: Some(child),
+            launch: None,
         },
         pki,
         _dir: dir,
@@ -902,6 +960,7 @@ fn start_no_dist_acceptance_daemon(
             dist_port: 0,
             endpoint_port: Some(https_port),
             child: Some(child),
+            launch: None,
         },
         pki,
         _dir: dir,
@@ -1040,6 +1099,7 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
                 dist_port: 0,
                 endpoint_port: Some(https_port),
                 child: Some(child),
+                launch: None,
             },
             pki,
             _dir: dir,
@@ -1166,10 +1226,51 @@ pub fn start_cluster_with_acceptance_app() -> Option<Cluster> {
     start_cluster_inner(Some(ebins))
 }
 
-fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
-    if !epmd_available() {
+/// Spawn three Tokenboard nodes from the assembled executable selected by the
+/// release acceptance recipe.
+///
+/// No filesystem code paths are supplied: the Phoenix application and native
+/// Rust component must both come from the copied release artifact.
+pub fn start_tokenboard_cluster() -> Option<Cluster> {
+    let (source, code_paths) = tokenboard_app_source()?;
+    if source != TokenboardAppSource::Bundle {
+        unavailable(
+            "the Tokenboard rollout requires assembled application artifacts; set DREAM_ACCEPTANCE_APP_SOURCE=bundle",
+        );
         return None;
     }
+    let executable = match dream_cli_bin() {
+        Some(executable) => executable,
+        None => {
+            unavailable("the assembled Tokenboard executable was not found");
+            return None;
+        }
+    };
+    start_cluster_with_binary(Some(code_paths), executable)
+}
+
+/// Locate the updated Tokenboard artifact used for a rolling replacement.
+pub fn updated_tokenboard_bin() -> Option<PathBuf> {
+    let path = match std::env::var_os("DREAM_ACCEPTANCE_UPDATED_BIN") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            unavailable(
+                "DREAM_ACCEPTANCE_UPDATED_BIN does not name the assembled Tokenboard update",
+            );
+            return None;
+        }
+    };
+    if !path.is_file() {
+        unavailable(format!(
+            "the updated Tokenboard executable does not exist at {}",
+            path.display()
+        ));
+        return None;
+    }
+    Some(path)
+}
+
+fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
     let bin = match dream_cli_bin() {
         Some(b) => b,
         None => {
@@ -1179,6 +1280,13 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
             return None;
         }
     };
+    start_cluster_with_binary(code_paths, bin)
+}
+
+fn start_cluster_with_binary(code_paths: Option<Vec<PathBuf>>, bin: PathBuf) -> Option<Cluster> {
+    if !epmd_available() {
+        return None;
+    }
 
     let epmd = require(EpmdGuard::start(), "could not start a private EPMD")?;
     let epmd_addr = epmd.address();
@@ -1262,8 +1370,11 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
             code_paths_slice,
             start_apps,
         );
-        let mut cmd = Command::new(&bin);
-        cmd.arg("daemon").arg("--config").arg(&toml);
+        let mut launch_args = vec![
+            OsString::from("daemon"),
+            OsString::from("--config"),
+            toml.as_os_str().to_owned(),
+        ];
 
         // Per-node sys.config carries the endpoint environment override
         // (server: true, HTTPS-only on a per-node port). It is written only for
@@ -1278,13 +1389,16 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
                 &pki.https.cert_pem,
                 &pki.https.key_pem,
             );
-            cmd.arg("--sys-config").arg(&sys_config);
+            launch_args.push(OsString::from("--sys-config"));
+            launch_args.push(sys_config.as_os_str().to_owned());
             Some(port)
         } else {
             None
         };
 
-        let child = cmd
+        let launch = DaemonLaunch { args: launch_args };
+        let child = launch
+            .command(&bin)
             .stdin(Stdio::null())
             // Inherit stdout/stderr so a failing daemon's banner/error is
             // visible in the test output (it is dev tooling; loud is good).
@@ -1297,6 +1411,7 @@ fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {
             dist_port,
             endpoint_port,
             child: Some(child),
+            launch: Some(launch),
         });
     }
 

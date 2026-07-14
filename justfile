@@ -205,6 +205,12 @@ _acceptance-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
     target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/tokenboard.dream.build.toml --locked --output "$target_dir/release/dreamvm-tokenboard"
 
+# Assemble the changed native component used by the three-node rolling
+# replacement. It embeds the same locked Phoenix application, but compiles the
+# Tokenboard crate with its rule-1.3 feature.
+_acceptance-rollout-runtime: _acceptance-runtime
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/tokenboard-v2.dream.build.toml --locked --output "$target_dir/release/dreamvm-tokenboard-v2"
+
 # Prepare the source-backed Tokenboard development runtime. Unlike the release
 # acceptance path above, this executable deliberately omits the Phoenix bundle
 # and loads the freshly compiled Mix tree from `[code].paths`.
@@ -231,7 +237,12 @@ acceptance-test test filter="": _acceptance-runtime
 acceptance-test-dev test filter="": _acceptance-dev-runtime
     target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=filesystem DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
 
-acceptance: _acceptance-runtime _acceptance-dev-runtime
+# Run the uninterrupted three-node native rollout against both assembled
+# Tokenboard artifacts.
+acceptance-tokenboard-rollout: _acceptance-rollout-runtime
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" DREAM_ACCEPTANCE_UPDATED_BIN="$target_dir/release/dreamvm-tokenboard-v2" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test tokenboard_rollout -- --test-threads=1 --nocapture
+
+acceptance: _acceptance-rollout-runtime _acceptance-dev-runtime
     DREAM_ACCEPTANCE_STRICT=1 bash scripts/strict-test.sh just _acceptance-suite
 
 # Prove that Phoenix.CodeReloader recompiles changed Elixir through the
@@ -269,6 +280,10 @@ _acceptance-suite:
     #     cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier
     #
     target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier -- --show-output --test-threads=1
+    # One uninterrupted three-node process rollout: crash a node, replace it
+    # with the separately assembled native rule, and prove survivor state plus
+    # cross-node service continuity.
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" DREAM_ACCEPTANCE_UPDATED_BIN="$target_dir/release/dreamvm-tokenboard-v2" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_rollout -- --show-output --test-threads=1
     # Daemon-spawn / OTP-oracle tests are ignored in the default Cargo run to
     # avoid parallel-load flakes. Run them serially and expose their output so
     # the strict wrapper can reject an internal skip.

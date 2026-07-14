@@ -7,8 +7,9 @@ executable.
 
 The Rust interop walkthrough is in
 [`docs/rust-interop/09-acceptance.md`](../docs/rust-interop/09-acceptance.md).
-That guide also states the complete three-node v0.8 release proposition; this
-directory currently supplies its component scenarios.
+That guide also states the complete three-node v0.8 release proposition. The
+`tokenboard_rollout` scenario exercises node loss and native process
+replacement without splitting that proposition across separate test runs.
 
 ## Layout
 
@@ -20,6 +21,10 @@ acceptance/
     mix.exs                    Mix project definition
     mix.lock                   Locked Hex dependencies
   tokenboard.dream.build.toml  Self-contained Tokenboard executable
+  tokenboard-v2.dream.build.toml
+                               Rule-1.3 rollout executable
+  tokenboard-dev.dream.build.toml
+                               Filesystem-backed development executable
 ```
 
 The Rust harness is in
@@ -77,6 +82,17 @@ Elixir module and resource, and verifies that the next HTTP request serves both
 changes. The server has no host BEAM tools on `PATH`; `Phoenix.CodeReloader`
 runs the Mix bundled with DREAM. The pinned Mix home remains available for the
 project's installed Hex archive.
+
+To run only the assembled three-node native rollout, run:
+
+```console
+just acceptance-tokenboard-rollout
+```
+
+This assembles rule-1.2 and rule-1.3 Tokenboard executables, starts a three-node
+cluster from the first, kills one node, and restarts that node from the second.
+It verifies the changed native behavior, cluster rejoin, and uninterrupted
+LiveView and Rust-service state on a survivor.
 
 The tests start their own daemon processes and temporary TLS endpoints. They do
 not provide an interactive browser session.

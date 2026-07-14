@@ -221,6 +221,9 @@ pub struct CrateEntry {
     /// A git revision to pin (only meaningful with `git`).
     #[serde(default)]
     pub rev: Option<String>,
+    /// Cargo features enabled for this native crate.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 impl CrateEntry {
@@ -238,16 +241,31 @@ impl CrateEntry {
 
     /// The generated `Cargo.toml` dependency line body (right of `name = `).
     fn cargo_dep_value(&self, manifest_dir: &Path, generated_dir: &Path) -> String {
+        let features = if self.features.is_empty() {
+            String::new()
+        } else {
+            let values = self
+                .features
+                .iter()
+                .map(|feature| toml_string(feature))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(", features = [{values}]")
+        };
         match (&self.version, &self.git, &self.path, &self.rev) {
-            (Some(v), _, _, _) => format!("{{ version = {} }}", toml_string(v)),
+            (Some(v), _, _, _) => {
+                format!("{{ version = {}{features} }}", toml_string(v))
+            }
             (None, Some(git), _, Some(rev)) => {
                 format!(
-                    "{{ git = {}, rev = {} }}",
+                    "{{ git = {}, rev = {}{features} }}",
                     toml_string(git),
                     toml_string(rev)
                 )
             }
-            (None, Some(git), _, None) => format!("{{ git = {} }}", toml_string(git)),
+            (None, Some(git), _, None) => {
+                format!("{{ git = {}{features} }}", toml_string(git))
+            }
             (None, None, Some(path), _) => {
                 let path = if path.is_absolute() {
                     path.clone()
@@ -265,7 +283,10 @@ impl CrateEntry {
                 let path = bundled_dream_workspace_path(&path)
                     .or_else(|| relative_path(generated_dir, &path))
                     .unwrap_or(path);
-                format!("{{ path = {} }}", toml_string(&path.display().to_string()))
+                format!(
+                    "{{ path = {}{features} }}",
+                    toml_string(&path.display().to_string())
+                )
             }
             (None, None, None, _) => String::new(),
         }
@@ -508,6 +529,21 @@ impl BuildManifest {
                     "{:?} has an empty `rev`",
                     entry.name
                 )));
+            }
+            let mut features = std::collections::BTreeSet::new();
+            for feature in &entry.features {
+                if feature.trim().is_empty() {
+                    return Err(BuildError::BadEntry(format!(
+                        "{:?} has an empty Cargo feature",
+                        entry.name
+                    )));
+                }
+                if !features.insert(feature) {
+                    return Err(BuildError::BadEntry(format!(
+                        "{:?} repeats Cargo feature {:?}",
+                        entry.name, feature
+                    )));
+                }
             }
         }
         Ok(manifest)
@@ -2318,7 +2354,7 @@ mod tests {
 
         [native]
         crates = [
-          { name = "ex_tokenize_native", version = "1.3.0" },
+          { name = "ex_tokenize_native", version = "1.3.0", features = ["unicode"] },
           { name = "acme_hsm", git = "https://example.com/acme_hsm.git", rev = "abc123" },
         ]
     "#;
@@ -2329,6 +2365,7 @@ mod tests {
         assert_eq!(m.runtime.profile, ManifestRuntimeProfile::Elixir);
         assert_eq!(m.native.crates.len(), 2);
         assert_eq!(m.native.crates[0].name, "ex_tokenize_native");
+        assert_eq!(m.native.crates[0].features, ["unicode"]);
         assert_eq!(m.native.crates[0].source_label(), "1.3.0");
         assert_eq!(
             m.native.crates[1].source_label(),
@@ -2793,6 +2830,18 @@ mod tests {
             BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", path = \"\" }]\n")
                 .unwrap_err();
         assert!(matches!(empty_path, BuildError::BadEntry(_)));
+
+        let empty_feature = BuildManifest::parse(
+            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", version = \"1\", features = [\"\"] }]\n",
+        )
+        .unwrap_err();
+        assert!(matches!(empty_feature, BuildError::BadEntry(_)));
+
+        let repeated_feature = BuildManifest::parse(
+            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"x\", version = \"1\", features = [\"a\", \"a\"] }]\n",
+        )
+        .unwrap_err();
+        assert!(matches!(repeated_feature, BuildError::BadEntry(_)));
     }
 
     #[test]
@@ -2853,6 +2902,24 @@ mod tests {
     }
 
     #[test]
+    fn native_crate_features_are_written_to_the_generated_dependency() {
+        let manifest = BuildManifest::parse(
+            "[runtime]\nprofile = \"elixir\"\n[native]\ncrates = [{ name = \"dreamvm-tokenboard\", path = \"../crates/dreamvm-tokenboard\", features = [\"rule-v1-3\"] }]\n",
+        )
+        .expect("native feature manifest");
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let toml = generate_cargo_toml(
+            &manifest,
+            &workspace.join("acceptance"),
+            &workspace.join("target/assembled"),
+        );
+
+        assert!(toml.contains(
+            "dreamvm-tokenboard = { path = \".dreamvm/source/dreamvm/crates/dreamvm-tokenboard\", features = [\"rule-v1-3\"] }"
+        ));
+    }
+
+    #[test]
     fn panic_abort_is_refused_in_any_spelling() {
         assert!(refuse_panic_abort("-C panic=abort").is_err());
         assert!(refuse_panic_abort("-Cpanic=\"abort\"").is_err());
@@ -2897,7 +2964,9 @@ mod tests {
             "assembled runtime binaries must not recursively carry assembly sources"
         );
         // Registry and git native entries verbatim.
-        assert!(toml.contains("ex_tokenize_native = { version = \"1.3.0\" }"));
+        assert!(
+            toml.contains("ex_tokenize_native = { version = \"1.3.0\", features = [\"unicode\"] }")
+        );
         assert!(toml.contains(
             "acme_hsm = { git = \"https://example.com/acme_hsm.git\", rev = \"abc123\" }"
         ));

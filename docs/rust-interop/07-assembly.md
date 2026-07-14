@@ -437,6 +437,19 @@ and transitive dependencies into `dream.build.lock`; use a Git `rev` when the
 source must be pinned. The generated binary links each listed crate so its
 native registrations enter the executable.
 
+Enable a native crate's opt-in Cargo features in the same entry:
+
+```toml
+[native]
+crates = [
+  { name = "document_rules", version = "1.3.0", features = ["unicode"] },
+]
+```
+
+Feature names may not be empty or repeated. The manifest hash reported by
+`dreamvm:build_info/0` distinguishes artifacts assembled with different
+feature sets.
+
 Native crates run in the same process and address space as the VM. Treat their
 entire Cargo dependency graph as trusted code. Assembly does not sandbox them.
 It also refuses `panic = "abort"` in `RUSTFLAGS` or

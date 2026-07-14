@@ -1,0 +1,44 @@
+# dreamvm-tokenboard
+
+`dreamvm-tokenboard` contains the Rust half of the Tokenboard acceptance
+application. It gives the whole-system tests a realistic native component to
+assemble with Phoenix and exercise through public DREAM interfaces.
+
+Milestone: v0.8
+
+Layer: node and application composition
+
+## Scope
+
+The crate owns the fixture's:
+
+- native implementation of the `ExTokenize` NIF-shaped API;
+- Rust services started from an Elixir supervision tree;
+- ordinary gen-server calls, timers, cancellation, and resource behavior used
+  by the Tokenboard scenarios;
+- typed calls from Rust into the fixture's Elixir policy module; and
+- rule-1.2 and rule-1.3 build variants used to prove process-level native
+  rollout behavior.
+
+These implementations should cross the same public SDK, OTP, and assembly
+boundaries available to an application. Test-only shortcuts into runtime
+internals would weaken the acceptance evidence.
+
+## Boundaries
+
+This is an acceptance fixture, not a general-purpose tokenizer or a second
+Rust SDK. Reusable interop APIs belong in `dreamvm-native`,
+`dreamvm-host-runtime`, or the relevant runtime crate. Phoenix application code
+and user-visible assertions belong under `acceptance/` and
+`dreamvm-acceptance`.
+
+The rule-1.3 feature produces a separately linked executable. It does not imply
+dynamic Rust code loading: native updates replace an operating-system process,
+as described by ADR 0032.
+
+## Validation
+
+Unit tests cover the native rule and service behavior. The Tokenboard
+acceptance tests provide the load-bearing evidence by assembling the crate into
+an application executable and driving it through HTTPS, LiveView, OTP calls,
+supervision, and distribution.

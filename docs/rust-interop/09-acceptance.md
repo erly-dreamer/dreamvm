@@ -20,10 +20,12 @@ described by
 > while ordinary OTP calls, typed Rust-to-BEAM calls, supervision, and
 > observability keep behaving as documented.
 
-This is the release target, not a claim about the current suite. The strict
-suite covers the individual Tokenboard seams and broader multi-node behavior,
-but it does not yet run node loss and a native-code rollout as one uninterrupted
-three-node Tokenboard scenario.
+The strict suite includes this as one uninterrupted scenario. It starts three
+nodes from an assembled rule-1.2 Tokenboard executable, keeps live work on a
+survivor, kills another node, and replaces that process with a separately
+assembled rule-1.3 executable. The test checks the changed native behavior,
+ordinary OTP calls, a typed Rust-to-BEAM call, build observability, survivor
+state, and cross-node PubSub delivery after the replacement rejoins.
 
 ## Prepare the fixture
 
@@ -80,6 +82,18 @@ changes an Elixir module and resource on disk, and checks that the next request
 serves the new revision. The server's `PATH` is empty; the pinned Mix home is
 provided for the installed Hex archive used by the fixture.
 
+The native process-rollout scenario builds both application executables and
+runs the three-node replacement by itself:
+
+```console
+just acceptance-tokenboard-rollout
+```
+
+It assembles the rule-1.2 and rule-1.3 variants, starts three nodes from the
+first executable, kills one node, and restarts that node from the second. The
+test keeps active LiveView and Rust-service state on a survivor while checking
+the replacement's native behavior and cluster rejoin.
+
 Useful Tokenboard test binaries are:
 
 | Test binary | What it exercises |
@@ -91,6 +105,7 @@ Useful Tokenboard test binaries are:
 | `tokenboard_timers` | A timer armed from Rust and an OTP gen-server receive timeout using the VM timer path |
 | `tokenboard_observability` | Native process, resource, blocking-pool, code-loading, and assembly information rendered by LiveView |
 | `tokenboard_fiber_tier` | A supervised Rust fiber receiving ordinary gen-server calls and resuming after mailbox timeouts |
+| `tokenboard_rollout` | Three assembled Tokenboard nodes, abrupt node loss, a rule-1.3 native executable replacement, survivor state, and post-rejoin PubSub delivery |
 
 Each test starts a real DREAM daemon and drives `/tokenboard` through HTTPS and
 the LiveView WebSocket protocol. There is no browser dependency.
@@ -118,23 +133,23 @@ an unavailable external prerequisite.
 
 ## Current assembly
 
-The build manifest selects the `elixir` runtime profile and links the
-`dreamvm-tokenboard` Rust crate. The acceptance harness then adds OTP, Elixir,
-Phoenix dependencies, and `dream_acceptance` from filesystem `ebin` directories
-and starts the application through `[boot].start_apps`.
+The release manifest selects the `elixir` runtime profile, compiles and embeds
+the Phoenix application graph, and links the `dreamvm-tokenboard` Rust crate.
+The rollout variant selects the crate's `rule-v1-3` Cargo feature, producing a
+second executable with a different assembly manifest digest and tokenizer
+behavior. The acceptance cluster starts both variants without source-tree code
+paths.
 
-That split is useful for fast source recompilation, but this particular harness
-does not package the Phoenix application into the executable. DREAM's Mix,
-rebar3, and Gleam producer acceptance tests cover self-contained mixed-language
-executables from clean directories. The supervised-counter check also compiles
-changed Elixir source and `priv` content over its bundled baseline through the
-assembled executable. The Erlang and Gleam examples cover the equivalent
-two-revision loose-output workflows using their external producer tools and the
-assembled executable's BEAM commands. The Phoenix reload scenario starts the
-framework through the assembled executable and verifies request-driven Mix
-recompilation after both source and resource changes. Its initial temporary
-build still uses the pinned host toolchain; the server itself has no host BEAM
-executable on `PATH`.
+The separate development manifest leaves the Phoenix graph on the filesystem
+for fast source recompilation. The Phoenix reload scenario starts the framework
+through that assembled executable and verifies request-driven Mix recompilation
+after source and resource changes. Its initial temporary build uses the pinned
+host toolchain; the running server has no host BEAM executable on `PATH`.
+
+DREAM's Mix, rebar3, and Gleam producer acceptance tests cover smaller
+self-contained mixed-language executables and two-revision loose-output
+workflows. The supervised-counter example also compiles changed Elixir source
+and `priv` content over its bundled baseline through the assembled executable.
 
 For a smaller example whose Mix application is embedded and run from a clean
 directory, see the

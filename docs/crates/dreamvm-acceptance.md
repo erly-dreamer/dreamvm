@@ -81,7 +81,9 @@ The main groups are:
 - `ports.rs` and `system_cmd.rs`: external programs and Elixir command
   behavior;
 - `rust_process.rs` and `native_*` tests: Rust processes interacting with BEAM
-  code; and
+  code;
+- `tokenboard_rollout.rs`: three assembled application nodes surviving node
+  loss and replacing one process with an updated native component; and
 - `perf.rs` plus `ws-load-client`: measurements used by the performance
   harnesses.
 

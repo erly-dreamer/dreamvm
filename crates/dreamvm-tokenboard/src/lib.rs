@@ -51,8 +51,8 @@ dreamvm_code_server::register_nif_interception! {
     load: already_loaded,
     verified: {
         min: "1.2.0",
-        max: "1.2.0",
-        provenance: "demo ex_tokenize 1.2.0",
+        max: "1.3.0",
+        provenance: "demo ex_tokenize 1.2.0 through 1.3.0",
     },
 }
 
@@ -69,7 +69,12 @@ pub use doc_watcher::{DocWatcher, WatchCall, WatchReply};
 pub use pool_manager::{IDLE_TIMEOUT_MS, PoolCall, PoolManager, PoolReply};
 
 /// The tokenization rule this build carries.
+#[cfg(not(feature = "rule-v1-3"))]
 pub const VERSION: &str = "1.2.0";
+
+/// The tokenization rule carried by the rollout candidate.
+#[cfg(feature = "rule-v1-3")]
+pub const VERSION: &str = "1.3.0";
 
 /// Input bytes consumed between cancel-token checks.
 ///
@@ -88,8 +93,11 @@ pub const CANCEL_CHECK_BYTES: usize = 64 * 1024;
 /// early cancellation from ordinary completion; this counter does.
 static CANCELLED_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Split `doc` into tokens under the **1.2** rule: ASCII whitespace is the only
-/// separator.
+/// Split `doc` into tokens under the rule selected for this build.
+///
+/// Version 1.2 uses ASCII whitespace only. Version 1.3 additionally splits
+/// camel-case and acronym transitions (`parseHTTPResponse` becomes `parse`,
+/// `HTTP`, `Response`).
 ///
 /// Returns `None` if `token` was cancelled at a chunk boundary, in which case
 /// the partial work is discarded -- the caller is being killed and its return
@@ -99,7 +107,7 @@ fn split_tokens(doc: &[u8], token: &CancelToken) -> Option<Vec<Vec<u8>>> {
     let mut current = Vec::new();
     let mut since_check = 0usize;
 
-    for &byte in doc {
+    for (index, &byte) in doc.iter().enumerate() {
         since_check += 1;
         if since_check >= CANCEL_CHECK_BYTES {
             if token.is_cancelled() {
@@ -114,6 +122,9 @@ fn split_tokens(doc: &[u8], token: &CancelToken) -> Option<Vec<Vec<u8>>> {
                 tokens.push(std::mem::take(&mut current));
             }
         } else {
+            if !current.is_empty() && camel_case_boundary(doc, index) {
+                tokens.push(std::mem::take(&mut current));
+            }
             current.push(byte);
         }
     }
@@ -122,6 +133,27 @@ fn split_tokens(doc: &[u8], token: &CancelToken) -> Option<Vec<Vec<u8>>> {
         tokens.push(current);
     }
     Some(tokens)
+}
+
+#[cfg(not(feature = "rule-v1-3"))]
+#[inline]
+fn camel_case_boundary(_doc: &[u8], _index: usize) -> bool {
+    false
+}
+
+#[cfg(feature = "rule-v1-3")]
+fn camel_case_boundary(doc: &[u8], index: usize) -> bool {
+    let byte = doc[index];
+    if !byte.is_ascii_uppercase() || index == 0 {
+        return false;
+    }
+    let previous = doc[index - 1];
+    previous.is_ascii_lowercase()
+        || previous.is_ascii_digit()
+        || (previous.is_ascii_uppercase()
+            && doc
+                .get(index + 1)
+                .is_some_and(|next| next.is_ascii_lowercase()))
 }
 
 /// `ExTokenize.tokenize/1` -- split a document into a list of token binaries.
@@ -249,6 +281,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "rule-v1-3"))]
     fn the_1_2_rule_splits_on_whitespace_and_nothing_else() {
         let token = CancelToken::never();
         let tokens = split_tokens(b"the quick\tbrown\nfox", &token).expect("not cancelled");
@@ -264,6 +297,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "rule-v1-3"))]
     fn the_1_2_rule_leaves_camel_case_as_one_token() {
         let token = CancelToken::never();
         let tokens = split_tokens(b"parseHTTPResponse", &token).expect("not cancelled");
@@ -271,6 +305,21 @@ mod tests {
         assert_eq!(
             VERSION, "1.2.0",
             "the camelCase rule and VERSION move together"
+        );
+    }
+
+    #[cfg(feature = "rule-v1-3")]
+    #[test]
+    fn the_1_3_rule_splits_camel_case_and_acronyms() {
+        let token = CancelToken::never();
+        let tokens = split_tokens(b"parseHTTPResponse", &token).expect("not cancelled");
+        assert_eq!(
+            tokens,
+            vec![b"parse".to_vec(), b"HTTP".to_vec(), b"Response".to_vec()]
+        );
+        assert_eq!(
+            VERSION, "1.3.0",
+            "the camel-case rule and VERSION move together"
         );
     }
 

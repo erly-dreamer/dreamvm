@@ -6,6 +6,11 @@ publish.workspace = true
 license.workspace = true
 description = "Rust services and NIF interception used by the Tokenboard acceptance application"
 
+[features]
+# The rollout acceptance assembles a second executable carrying the next
+# tokenizer rule. The default remains the version used by the walkthrough.
+rule-v1-3 = []
+
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }

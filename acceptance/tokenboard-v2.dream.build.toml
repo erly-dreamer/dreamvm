@@ -1,0 +1,12 @@
+[runtime]
+profile = "elixir"
+
+[[beam_projects]]
+kind = "mix"
+project = "phoenix_app"
+tool = "../scripts/acceptance-host-mix.sh"
+
+[native]
+crates = [
+  { name = "dreamvm-tokenboard", path = "../crates/dreamvm-tokenboard", features = ["rule-v1-3"] },
+]

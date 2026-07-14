@@ -16,11 +16,11 @@ defmodule ExTokenize do
   The wrapper contains no DREAM-specific branch. If the native registration is
   absent, module loading fails instead of silently running a different path.
 
-  ## The 1.2 tokenization rule
+  ## Tokenization rules
 
-  Tokens are separated by ASCII whitespace and nothing else. A camelCase
-  identifier remains one token: `"parseHTTPResponse"` tokenizes to
-  `["parseHTTPResponse"]`.
+  The normal Tokenboard build carries rule 1.2, where ASCII whitespace is the
+  only separator. The rolling-deployment acceptance replaces one node with a
+  rule 1.3 build, which also splits camel-case and acronym transitions.
   """
 
   @on_load :load_nif
@@ -41,7 +41,7 @@ defmodule ExTokenize do
   end
 
   @doc """
-  Split a document into a list of token binaries under the 1.2 rule.
+  Split a document into a list of token binaries under this node's native rule.
 
   Native (dirty-CPU on DREAM): a document is however large the caller says it
   is, so the body runs off the scheduler thread.
