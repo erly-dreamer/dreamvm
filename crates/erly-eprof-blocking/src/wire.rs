@@ -4,7 +4,7 @@
 //! `erly_rpc::Rpc::call`. Args follow the OTP wire convention:
 //! a proper Erlang list of the positional arguments.
 //!
-//! References (`~/github/erlang/otp/lib/tools/src/eprof.erl`):
+//! References (OTP `tools/eprof.erl`):
 //! - `start/0`           (line 93): starts the eprof gen_server;
 //!   returns `{ok, Pid}` or `{error, already_started}`.
 //! - `stop/0`            (line 98): stops the gen_server; returns `stopped`.

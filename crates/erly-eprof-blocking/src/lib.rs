@@ -1,27 +1,22 @@
-//! Typed live wrapper over OTP's call-time profiling API.
+//! Drive OTP's call-time profiler (`eprof`) against a remote BEAM node
+//! over the Erlang distribution protocol, with typed replies.
 //!
-//! A tool builder calls [`EprofClient::sample`] to run a controlled
-//! measurement window -- start the gen_server, log to file,
-//! start_profiling, sleep remotely, stop_profiling, analyze, read
-//! the file, parse -- and get back an [`EprofAnalysis`] value; or
-//! uses the fine-grained [`EprofClient::start`] /
-//! [`EprofClient::start_profiling`] / [`EprofClient::stop_profiling`] /
-//! [`EprofClient::analyze`] / [`EprofClient::stop`] controls for longer
-//! profiling passes.
-//!
-//! See `docs/crates/erly-eprof-blocking.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! [`EprofClient::sample`] runs a controlled measurement window (start
+//! the gen_server, log to file, start_profiling, sleep remotely,
+//! stop_profiling, analyze, read the file, parse) and returns an
+//! [`EprofAnalysis`]. For longer or interactive profiling passes, the
+//! fine-grained controls ([`EprofClient::start`],
+//! [`EprofClient::start_profiling`], [`EprofClient::stop_profiling`],
+//! [`EprofClient::analyze`], [`EprofClient::stop`]) are available
+//! individually.
 //!
 //! ## Quick start
 //!
 //! ```no_run
 //! use std::time::Duration;
 //! use erly_eprof_blocking::{
-//!     ConnectOptions, EprofClient, EprofPattern, EprofScope, DFlags, HandshakeIdentity,
-//!     HandshakeRole,
+//!     ConnectOptions, DFlags, EprofClient, EprofPattern, EprofScope,
+//!     HandshakeIdentity, HandshakeRole,
 //! };
 //! use erly_symbols::{Atom, NodeName};
 //!
@@ -32,14 +27,14 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = EprofClient::connect(
-//!     &local, &peer, "cookie", &ConnectOptions::default()
+//! let mut client = EprofClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).unwrap();
 //!
-//! // Sample: start gen_server, log to file, start_profiling rex with a
-//! // module-restricted pattern, sleep 200ms, stop_profiling, analyze.
-//! let rex = Atom::from_utf8(b"rex").unwrap();
-//! let analysis = live.sample(
+//! // Sample: profile the `rex` registered process, restrict tracing to
+//! // a single module so stop_profiling + analyze stay fast on the peer.
+//! let rex = Atom::known("rex");
+//! let analysis = client.sample(
 //!     &EprofScope::Named(vec![rex.clone()]),
 //!     &EprofPattern::module(rex),
 //!     Duration::from_millis(200),
@@ -47,21 +42,64 @@
 //! let (total_calls, total_us) = analysis.totals();
 //! println!("total calls: {total_calls}, total time: {total_us}us");
 //!
-//! // Fine-grained: start gen_server, log, start_profiling, let user
-//! // do work, stop_profiling, analyze, stop gen_server.
-//! live.start().unwrap();
-//! live.log().unwrap();
-//! let names = vec![Atom::from_utf8(b"my_server").unwrap()];
-//! let my_mod = Atom::from_utf8(b"my_module").unwrap();
-//! live.start_profiling(&EprofScope::Named(names), &EprofPattern::module(my_mod)).unwrap();
-//! // ... trigger work on remote ...
-//! live.stop_profiling().unwrap();
-//! let analysis2 = live.analyze().unwrap();
-//! live.stop().unwrap();
-//! println!("processes: {}", analysis2.processes().len());
-//!
-//! live.close();
+//! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! `eprof` is Erlang/OTP's call-time profiler. It instruments the
+//! runtime with `erlang:trace_pattern(_, _, [call_time])` and
+//! accumulates per-function call counts and accrued time, then formats
+//! the result as a text table via `eprof:analyze/1,2`. This crate
+//! drives the full profiling lifecycle over a dist connection: it
+//! starts the gen_server, installs traces on a rootset of processes,
+//! opens a measurement window, stops tracing, runs `analyze`, reads
+//! the resulting text back over RPC, and parses it locally via
+//! [`erly_eprof::parse`] into typed rows.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! driving `eprof:start/0`, `eprof:log/1`, `eprof:start_profiling/2`,
+//! `eprof:stop_profiling/0`, and `eprof:analyze/2` from an Erlang shell
+//! over `rpc:call/4`, except the analysis comes back as an
+//! [`EprofAnalysis`] value rather than text on stdout.
+//!
+//! ## Main entry points
+//!
+//! - [`EprofClient`] - the client handle. Construct via
+//!   [`EprofClient::connect`] (standalone TCP) or
+//!   [`EprofClient::with_adapter`] (pre-existing transport).
+//! - [`EprofClient::sample`] - the one-call measurement window.
+//! - Fine-grained controls: [`EprofClient::start`], [`EprofClient::log`],
+//!   [`EprofClient::start_profiling`], [`EprofClient::stop_profiling`],
+//!   [`EprofClient::analyze`], [`EprofClient::analyze_procs`],
+//!   [`EprofClient::stop`].
+//! - [`EprofScope`] / [`EprofPattern`] - the rootset and trace-pattern
+//!   arguments to `start_profiling`.
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`EprofAnalysis`], [`EprofProcess`], [`EprofRow`],
+//! etc.) are re-exported so you do not need a separate `erly-eprof`
+//! dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-eprof` - the sans-io parser for `eprof:analyze` text output.
+//!   Use directly if you already have the analysis text and only need
+//!   to parse it.
+//! - `erly-eprof-tokio` - async sibling with the same API shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection; each method call blocks
+//! until the reply arrives or the configured timeout expires.
+//! [`EprofClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! multiple callers need access.
+//!
+//! `stop_profiling` and `analyze` walk every traced MFA across every
+//! loaded module on the peer, so they use a longer per-call deadline
+//! ([`ANALYZE_RPC_TIMEOUT`], 30s) than the other calls. Use the
+//! `_with_timeout` variants on nodes with thousands of loaded modules.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

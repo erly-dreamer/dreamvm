@@ -31,7 +31,7 @@ use crate::wire::{
 /// modules on the peer.
 ///
 /// This constant is sized for **small-to-medium nodes** (up to ~hundreds
-/// of loaded modules). It is a per-call bound -- it covers exactly one
+/// of loaded modules). It is a per-call bound: it covers exactly one
 /// `stop_profiling` or `analyze` RPC, not the whole sample lifecycle.
 ///
 /// For **wildcard profiling on nodes with thousands of loaded modules**,
@@ -126,31 +126,18 @@ impl EprofClient<DistConnection> {
     /// peer for its `user` group pid so subsequent calls inherit a
     /// responsive group leader.
     ///
-    /// **Why the gleader bootstrap is mandatory for eprof.** The rex worker
-    /// that handles each `rpc:call` sets *its* group leader to the `Gleader`
-    /// slot of the incoming request (`rpc.erl:176`). The default in
-    /// [`erly_rpc::Rpc::call`] is the synthesised `self_pid`, which has no
-    /// real process behind it. When the worker calls `eprof:start/0` it spawns
-    /// the eprof gen_server, which inherits the worker's GL = `self_pid`
-    /// (Erlang's standard `spawn`-GL-inheritance rule). The gen_server outlives
-    /// the worker; from that point onward every `io:format(Format, Strings)` it
-    /// runs (notably the second call at `eprof.erl:791` during `print_bp_mfa`)
-    /// blocks forever waiting for an `io_reply` from our dead synthesised pid.
+    /// The group-leader bootstrap is required for eprof. Each `rpc:call`
+    /// worker sets its group leader to the `Gleader` slot of the
+    /// request envelope; the synthesised default has no real process
+    /// behind it. The eprof gen_server inherits that group leader and
+    /// calls `io:format/2` during `analyze`, so without a real io
+    /// server behind it those calls block forever waiting for an
+    /// `io_reply`. Routing them through the peer's `user` process (the
+    /// same io server `erpc:call` lands on) avoids the hang.
     ///
-    /// `erlang:whereis(user)` returns the peer-side `user` group process pid --
-    /// a real, responsive io server. Setting that as the default `Gleader` makes
-    /// the rex worker's GL real, so the gen_server inherits a real GL, so
-    /// `io:format/2` reaches an io server that replies `{io_reply, _, ok}`
-    /// promptly. This matches the semantics `erpc:call` gets for free (erpc
-    /// spawns the worker on the peer via `spawn`, inheriting the peer's `init`
-    /// proc's GL, which is also `user`).
-    ///
-    /// If `whereis(user)` returns the atom `undefined` (e.g. an embedded BEAM
-    /// without the standard io stack) the default remains `None` and the legacy
-    /// `self_pid` behaviour applies. In that environment the eprof / fprof hangs
-    /// are unavoidable without a real local io server.
-    ///
-    /// References: `rpc.erl:173-200`, `eprof.erl:789-792`.
+    /// If `erlang:whereis(user)` returns `undefined` (an embedded BEAM
+    /// without the standard io stack) the bootstrap is skipped and the
+    /// eprof gen_server may hang on `io:format/2` calls.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -168,14 +155,14 @@ impl EprofClient<DistConnection> {
 impl<A: Adapter> EprofClient<A> {
     /// Build an `EprofClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`EprofClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock::MockAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`EprofClient::connect`] when the consumer already
+    /// holds an authenticated `(adapter, rpc, peer_info)` triple: chain
+    /// several client constructors on a single connection without
+    /// re-running EPMD lookup + dist handshake. Also the entry point
+    /// tests use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
@@ -264,7 +251,7 @@ impl<A: Adapter> EprofClient<A> {
 
     /// Start the eprof gen_server via `eprof:start/0`.
     ///
-    /// Optional before `start_profiling` -- `start_profiling` calls this
+    /// Optional before `start_profiling`; `start_profiling` calls this
     /// implicitly (mirroring OTP's `start_internal()` in
     /// `eprof:start_profiling/3`).  Call it explicitly before `log` if the
     /// log path must be set before any profiling call, or as a no-op
@@ -306,7 +293,7 @@ impl<A: Adapter> EprofClient<A> {
     /// Mirrors OTP's `eprof:start_profiling/3` (eprof.erl:375-377) which calls
     /// `start_internal()` before the gen_server call.  This method does the
     /// same: `eprof:start/0` is called first and `already_started` is treated
-    /// as success, so `start_profiling` is self-healing -- callers do not need
+    /// as success, so `start_profiling` is self-healing; callers do not need
     /// a separate `start()` call.
     ///
     /// Returns `Ok(())` when profiling started (`profiling` atom).
@@ -535,15 +522,15 @@ impl<A: Adapter> EprofClient<A> {
     /// Run a controlled measurement window and return call-time data.
     ///
     /// This is the ergonomic entry point for the common profiling pattern:
-    /// 1. `eprof:start/0`                          -- ensure gen_server is running.
-    /// 2. `eprof:log(log_path())`                  -- redirect output to a temp file.
-    /// 3. `eprof:start_profiling(scope, pattern)` -- enable call-time tracing.
-    /// 4. `timer:sleep(duration_ms)`            -- let the remote accumulate data.
-    /// 5. `eprof:stop_profiling/0`              -- disable tracing (always).
-    /// 6. `eprof:analyze(total, [])`            -- write data to the log file.
-    /// 7. `file:read_file(path)`                -- retrieve the text.
+    /// 1. `eprof:start/0`                          - ensure gen_server is running.
+    /// 2. `eprof:log(log_path())`                  - redirect output to a temp file.
+    /// 3. `eprof:start_profiling(scope, pattern)`  - enable call-time tracing.
+    /// 4. `timer:sleep(duration_ms)`               - let the remote accumulate data.
+    /// 5. `eprof:stop_profiling/0`                 - disable tracing (always).
+    /// 6. `eprof:analyze(total, [])`               - write data to the log file.
+    /// 7. `file:read_file(path)`                   - retrieve the text.
     /// 8. Parse locally via `erly_eprof::parse`.
-    /// 9. `eprof:stop/0`                        -- shut down the gen_server.
+    /// 9. `eprof:stop/0`                           - shut down the gen_server.
     ///
     /// `pattern` restricts which MFAs are instrumented. Use
     /// [`EprofPattern::module`] to scope to a single module and keep
