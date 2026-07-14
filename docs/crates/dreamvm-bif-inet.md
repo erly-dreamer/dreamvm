@@ -166,10 +166,11 @@ claims that the behavior is permanently out of scope.
   `socket:which_sockets/0,1` omits live DREAM sockets. `socket:monitor/1` can
   immediately deliver a `DOWN` message with reason `nosock`, before the socket
   closes, and does not provide the expected close notification.
-- `prim_socket:open/4` currently ignores the protocol and option arguments and
-  infers a protocol from the socket type. Invalid combinations can succeed;
-  for example, OTP rejects an inet stream opened with UDP while DREAM creates
-  a TCP stream.
+- `prim_socket:open/4` validates the requested protocol through the host socket
+  call, including named, numeric, and default protocols. Its option map is
+  still only accepted: `debug`, `use_registry`, and `netns` do not change
+  DREAM's behavior. In particular, a valid `netns` path does not move the open
+  into that Linux network namespace.
 - `setopt` applies only `{socket, reuseaddr}`. Other atom-pair options can
   return `ok` without changing the host socket. `getopt` supports only
   `{otp, domain}`, `{socket, type}`, and `{socket, protocol}`. A successful

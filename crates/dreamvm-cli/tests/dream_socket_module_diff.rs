@@ -108,6 +108,39 @@ main(_) ->
     halt(0).
 "#;
 
+/// The supported inet/inet6 stream/datagram open matrix. Successful handles
+/// are closed and normalized to `ok`; failures retain OTP's public error term.
+/// The option cases lock the NIF's permissive behavior for debug,
+/// use_registry, unknown keys, and invalid values (all fall back or are
+/// ignored rather than rejecting the open).
+const OPEN_MATRIX_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Open = fun(Domain, Type, Protocol, Opts) ->
+        case socket:open(Domain, Type, Protocol, Opts) of
+            {ok, Socket} -> ok = socket:close(Socket), ok;
+            Error -> Error
+        end
+    end,
+    Protocols = [default, ip, tcp, udp, 0, 6, 17, unknown_protocol],
+    Matrix =
+        [{{Domain, Type},
+          [{Protocol, Open(Domain, Type, Protocol, #{})}
+           || Protocol <- Protocols]}
+         || Domain <- [inet, inet6], Type <- [stream, dgram]],
+    Options =
+        [{Opts, Open(inet, stream, tcp, Opts)}
+         || Opts <- [#{},
+                     #{debug => true},
+                     #{debug => invalid},
+                     #{use_registry => false},
+                     #{use_registry => invalid},
+                     #{unknown => value},
+                     #{netns => 42}]],
+    io:format("open_matrix=~0p~n", [{Matrix, Options}]),
+    halt(0).
+"#;
+
 fn write_probe(name: &str, body: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
@@ -223,6 +256,37 @@ fn dream_gen_tcp_inet_backend_socket_roundtrip_matches_otp() {
     assert_eq!(
         dream, otp,
         "DREAM gen_tcp {{inet_backend, socket}} round-trip diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// Domain, type, protocol, and ordinary option validation must match the
+/// pinned OTP host. In particular, a stream/UDP or datagram/TCP combination
+/// must report `eprotonosupport` instead of silently opening the default
+/// protocol for the type.
+#[test]
+fn dream_socket_open_matrix_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-open-matrix", OPEN_MATRIX_PROBE);
+    let otp = otp_line(&otp_root, &script, "open_matrix=");
+    let dream = dream_line(&script, "open_matrix=");
+    let _ = std::fs::remove_file(&script);
+
+    let otp_line = otp.as_deref().expect("OTP must print open matrix");
+    assert!(
+        otp_line.contains("{udp,{error,eprotonosupport}}"),
+        "sanity: OTP stream/UDP rejection changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("{unknown_protocol,{error,{invalid,{protocol,unknown_protocol}}}}"),
+        "sanity: OTP unknown-protocol rejection changed: {otp_line}"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:open/4 validation diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }

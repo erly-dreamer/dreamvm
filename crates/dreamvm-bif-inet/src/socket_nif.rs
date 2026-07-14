@@ -62,7 +62,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use dreamvm_error::{Exception, NativeOutcome};
@@ -124,6 +124,7 @@ fn io_reason(e: &io::Error) -> &'static str {
             Some(111) => "econnrefused",
             Some(101) => "enetunreach",
             Some(113) => "ehostunreach",
+            Some(code) if code == libc::EPROTONOSUPPORT => "eprotonosupport",
             _ => "einval",
         },
     }
@@ -626,20 +627,85 @@ fn make_stream_state(stream: TcpStream) -> SockState {
 // prim_socket:open/4
 // ---------------------------------------------------------------------------
 
+/// Protocol names exposed by OTP's `prim_socket` support table.
+///
+/// OTP builds this table from `getprotoent(3)` and supplies the common IP
+/// names as fallbacks. Reading `/etc/protocols` gives the same names and aliases
+/// without adding another FFI seam. The explicit entries preserve the ordinary
+/// socket protocols on hosts without that file.
+fn protocol_table() -> &'static HashMap<String, i32> {
+    static TABLE: OnceLock<HashMap<String, i32>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = HashMap::from([
+            ("ip".to_owned(), libc::IPPROTO_IP),
+            ("ipv6".to_owned(), libc::IPPROTO_IPV6),
+            ("tcp".to_owned(), libc::IPPROTO_TCP),
+            ("udp".to_owned(), libc::IPPROTO_UDP),
+        ]);
+        if let Ok(contents) = std::fs::read_to_string("/etc/protocols") {
+            for line in contents.lines() {
+                let fields: Vec<_> = line
+                    .split('#')
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .collect();
+                let Some(number) = fields.get(1).and_then(|s| s.parse::<i32>().ok()) else {
+                    continue;
+                };
+                for name in fields.iter().take(1).chain(fields.iter().skip(2)) {
+                    table.insert((*name).to_owned(), number);
+                }
+            }
+        }
+        table
+    })
+}
+
+/// Encode the public `prim_socket` protocol argument as OTP does before its
+/// `nif_open/4` call.
+fn protocol_number(protocol: &Term) -> Result<i32, Term> {
+    match protocol.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "default" => Ok(0),
+        ReprView::Atom(a) => protocol_table()
+            .get(a.atom().as_str())
+            .copied()
+            .ok_or_else(|| err_invalid(Term::tuple(vec![atom("protocol"), protocol.clone()]))),
+        ReprView::Int(number) if i32::try_from(number).is_ok() => Ok(number as i32),
+        ReprView::Tuple(parts) if parts.len() == 2 && atom_name(&parts[0]) == Some("raw") => {
+            match parts[1].view() {
+                ReprView::Int(number) if i32::try_from(number).is_ok() => Ok(number as i32),
+                _ => Err(err_invalid(Term::tuple(vec![
+                    atom("protocol"),
+                    protocol.clone(),
+                ]))),
+            }
+        }
+        _ => Err(err_invalid(Term::tuple(vec![
+            atom("protocol"),
+            protocol.clone(),
+        ]))),
+    }
+}
+
 /// `prim_socket:open(Domain, Type, Protocol, Opts) -> {ok, SockRef} | {error, _}`
 ///
-/// `socket.erl`'s `open/4` calls this cross-module with the *raw* protocol atom
-/// (encoding happens in `prim_socket.erl`'s `open/4`, which we bypass). We infer
-/// the protocol from `Type` and only validate the domain/type we support.
+/// `socket.erl` calls this cross-module with the raw protocol term because the
+/// native intercept bypasses `prim_socket.erl`'s encoder. DREAM performs that
+/// encoding here and passes the requested protocol to `socket(2)`, which owns
+/// domain/type/protocol compatibility and its POSIX error result.
 ///
 /// OTP: `erts/preloaded/src/prim_socket.erl` `open/4` -> `nif_open/4`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "open", arity = 4, cost = 30)]
 pub fn bif_ps_open_4(
     domain: Term,
     typ: Term,
-    _protocol: Term,
-    _opts: Term,
+    protocol: Term,
+    opts: Term,
 ) -> Result<Term, Exception> {
+    if !matches!(opts.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return Err(Exception::function_clause_no_interner());
+    }
     let domain = match atom_name(&domain) {
         Some("inet") => SockDomain::Inet,
         Some("inet6") => SockDomain::Inet6,
@@ -650,13 +716,18 @@ pub fn bif_ps_open_4(
         Some("dgram") => SockType::Dgram,
         _ => return Ok(err_invalid(Term::tuple(vec![atom("type"), typ]))),
     };
-
-    let (s2_type, s2_proto) = match typ {
-        SockType::Stream => (socket2::Type::STREAM, socket2::Protocol::TCP),
-        SockType::Dgram => (socket2::Type::DGRAM, socket2::Protocol::UDP),
+    let protocol = match protocol_number(&protocol) {
+        Ok(protocol) => protocol,
+        Err(error) => return Ok(error),
     };
 
-    let sock = match socket2::Socket::new(s2_domain(domain), s2_type, Some(s2_proto)) {
+    let s2_type = match typ {
+        SockType::Stream => socket2::Type::STREAM,
+        SockType::Dgram => socket2::Type::DGRAM,
+    };
+    let s2_protocol = (protocol != 0).then(|| socket2::Protocol::from(protocol));
+
+    let sock = match socket2::Socket::new(s2_domain(domain), s2_type, s2_protocol) {
         Ok(s) => s,
         Err(e) => return Ok(io_err(&e)),
     };
@@ -1663,6 +1734,20 @@ mod tests {
     }
 
     #[test]
+    fn open_protocol_encoder_matches_public_prim_socket_terms() {
+        assert_eq!(protocol_number(&atom("default")), Ok(0));
+        assert_eq!(protocol_number(&atom("ip")), Ok(libc::IPPROTO_IP));
+        assert_eq!(protocol_number(&atom("tcp")), Ok(libc::IPPROTO_TCP));
+        assert_eq!(protocol_number(&atom("udp")), Ok(libc::IPPROTO_UDP));
+        assert_eq!(protocol_number(&Term::from(17i64)), Ok(17));
+        assert_eq!(
+            protocol_number(&Term::tuple(vec![atom("raw"), Term::from(6i64)])),
+            Ok(6)
+        );
+        assert!(protocol_number(&atom("not_a_protocol")).is_err());
+    }
+
+    #[test]
     fn two_vm_prim_socket_registries_isolate_handles_and_recreation() {
         let vm_a = Arc::new(PrimSocketRegistry::new());
         let vm_b = Arc::new(PrimSocketRegistry::new());
@@ -1671,8 +1756,13 @@ mod tests {
         async_bif::set_current_pid(owner.clone());
 
         set_current_prim_socket_registry(Arc::clone(&vm_a));
-        let open_a = bif_ps_open_4_inner(atom("inet"), atom("stream"), atom("tcp"), Term::nil())
-            .expect("VM A open");
+        let open_a = bif_ps_open_4_inner(
+            atom("inet"),
+            atom("stream"),
+            atom("tcp"),
+            Term::map_from_pairs(Vec::new()),
+        )
+        .expect("VM A open");
         let socket_a = opened_ref(&open_a);
         assert!(get_slot(&socket_a).is_some());
 
@@ -1687,8 +1777,13 @@ mod tests {
         assert!(
             matches!(canceled.view(), ReprView::Tuple(elements) if atom_name(&elements[1]) == Some("closed"))
         );
-        let open_b = bif_ps_open_4_inner(atom("inet"), atom("stream"), atom("tcp"), Term::nil())
-            .expect("VM B open");
+        let open_b = bif_ps_open_4_inner(
+            atom("inet"),
+            atom("stream"),
+            atom("tcp"),
+            Term::map_from_pairs(Vec::new()),
+        )
+        .expect("VM B open");
         let socket_b = opened_ref(&open_b);
         assert_ne!(
             ref_key(&socket_a),
