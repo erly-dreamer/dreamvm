@@ -52,12 +52,12 @@ impl SystemInfoClient<DistConnection> {
 impl<A: Adapter> SystemInfoClient<A> {
     /// Build a `SystemInfoClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
+    /// Constructor for sharing an existing adapter across
     /// multiple BIF families or wiring a non-default transport (TLS,
     /// bespoke). Bypasses [`SystemInfoClient::connect`] when the
     /// consumer already holds an authenticated `(adapter, rpc,
-    /// peer_info)` triple -- chain several client constructors on a
-    /// single connection without re-running EPMD lookup + dist
+    /// peer_info)` triple, so several client constructors can chain on
+    /// a single connection without re-running EPMD lookup + dist
     /// handshake. Also the entry point tests use to drive the
     /// lifecycle through a recording `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
@@ -206,7 +206,7 @@ impl<A: Adapter> SystemInfoClient<A> {
     /// parsing. The benefit is API ergonomics, not wire-level streaming.**
     /// The full RPC round trip and decode occur before the first item is
     /// yielded. A cluster-topology tool walking the results does not need
-    /// to materialise the Vec in its own code -- it can drive the iterator
+    /// to materialise the Vec in its own code; it can drive the iterator
     /// directly and short-circuit on the first error.
     ///
     /// ## Error policy
@@ -242,9 +242,9 @@ impl<A: Adapter> SystemInfoClient<A> {
 
     /// Set a VM-wide flag and return its previous value.
     ///
-    /// Only the typed [`SystemFlag`] variants are exposed; long-tail flags
-    /// are deferred. The BIF returns the previous flag value directly (not
-    /// wrapped in `{ok, ...}`).
+    /// Only the typed [`SystemFlag`] variants are exposed. The BIF
+    /// returns the previous flag value directly (not wrapped in
+    /// `{ok, ...}`).
     ///
     /// Reference: `erts/preloaded/src/erlang.erl::system_flag/2`, lines 9912-9975.
     pub fn system_flag(
