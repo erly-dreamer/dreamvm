@@ -77,8 +77,8 @@ pub enum EpmdTokioError {
     /// A deadline elapsed before the daemon responded.
     ///
     /// OTP's `erl_epmd.erl` installs a 10-second `after` clause on every
-    /// reply-wait receive (lines 514, 563, 586, 635). This crate matches that
-    /// posture with `REPLY_TIMEOUT`.
+    /// reply-wait receive (lines 514, 563, 586, 635). This crate applies the
+    /// same per-reply deadline to the TCP connect and every reply read.
     #[error("epmd {stage} timed out")]
     Timeout {
         /// Which stage timed out.

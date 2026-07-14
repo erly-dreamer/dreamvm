@@ -1,14 +1,10 @@
 //! Async EPMD client over `tokio::net::TcpStream`.
 //!
-//! Mirrors the `erly-epmd-blocking` public surface with async I/O.
-//! The wire protocol is driven by the `erly-epmd` sans-io codec;
-//! only the I/O layer differs.
-//!
-//! Each one-shot transaction (`port_please`, `names`, `kill`) opens a fresh
-//! connection, sends the request, reads until EOF or a fixed count, decodes
-//! the reply, then closes. The `register` transaction holds the connection
-//! alive for the node's lifetime; EPMD treats connection-close as
-//! deregistration.
+//! Drives the `erly-epmd` sans-io codec with async I/O. Each one-shot
+//! transaction (`port_please`, `names`, `kill`) opens a fresh connection,
+//! sends the request, reads until EOF or a fixed count, decodes the reply,
+//! then closes. The `register` transaction holds the connection alive for
+//! the node's lifetime; EPMD treats connection-close as deregistration.
 //!
 //! Reference: `lib/kernel/src/erl_epmd.erl`.
 
@@ -30,11 +26,11 @@ use crate::error::{CloseStage, EpmdTokioError, TimeoutStage};
 
 /// Default per-reply deadline applied to all connect and read operations.
 ///
-/// For `port_please`, `kill`, and `register` this matches OTP's 10-second
-/// `after` clause: `wait_for_reg_reply` (line 514), `wait_for_port_reply`
-/// (line 563), `wait_for_port_reply_cont` (line 586). The `names` path is
-/// a defensive addition: OTP's `do_get_names`/`names_loop`
-/// (`erl_epmd.erl` ~660-689) uses bare `receive` with no `after` clause.
+/// Matches OTP's 10-second `after` clause on the `port_please`, `kill`, and
+/// `register` reply waits (`wait_for_reg_reply`, `wait_for_port_reply`,
+/// `wait_for_port_reply_cont` in `erl_epmd.erl`). The `names` path applies
+/// the same deadline even though OTP's `do_get_names`/`names_loop` uses a
+/// bare `receive` with no `after` clause.
 const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
@@ -192,9 +188,8 @@ impl EpmdRegistration {
 
     /// Consume the handle, returning the raw `TcpStream`.
     ///
-    /// **Footgun:** calling this disables `Drop`-based unregistration. The
-    /// caller is responsible for closing the socket when they are done with
-    /// the registration.
+    /// Calling this disables `Drop`-based unregistration. The caller becomes
+    /// responsible for closing the socket when done with the registration.
     pub fn into_inner(mut self) -> TcpStream {
         self.stream.take().expect("into_inner called twice")
     }
