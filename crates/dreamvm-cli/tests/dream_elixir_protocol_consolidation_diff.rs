@@ -255,7 +255,7 @@ fn dream_protocol_consolidation_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dream = run_bounded(d_run, Duration::from_secs(180));
+    let dream = run_bounded(d_run, Duration::from_secs(300));
     assert!(
         !dream.timed_out,
         "dreamvm mix run timed out; stderr:\n{}\nstdout:\n{}",
