@@ -1,22 +1,122 @@
-//! Async RPC driver wrapping the sans-io [`erly_rpc::Rpc`] state machine
-//! over a tokio [`AsyncAdapter`].
+//! Async RPC driver for [`Rpc`], the sans-io state machine that runs
+//! `rpc:call/4` round trips against a BEAM node.
 //!
-//! `erly-rpc` is the sans-io state machine; this crate adds the async driver
-//! and a thin [`AsyncClient<A, E>`](AsyncClient) standalone wrapper for the
-//! no-pool / no-node case.
+//! Drives the codec over a tokio [`AsyncAdapter`] and exposes a standalone
+//! [`AsyncClient`] for the no-pool case, plus the [`AsyncRpcDriver`] and
+//! [`drive_loop`] primitives that higher-level crates (`erly-dist-pool-tokio`,
+//! per-peer node tasks) compose into their own select loops.
 //!
-//! The primary entry point is [`AsyncRpcDriver`] with its [`AsyncRpcDriver::step`]
-//! method. A pool or node task calls `step()` in its own `tokio::select!` loop
-//! alongside command intake. The [`drive_loop`] function provides the canonical
-//! combined loop so both [`AsyncClient`] and `erly-dist-pool-tokio`'s per-peer
-//! tasks can call it without duplicating the select logic.
+//! ## Quick start
 //!
-//! For the no-pool / standalone case, [`AsyncClient::spawn`] wraps the driver
-//! in a per-client task and exposes [`AsyncClient::run_rpc`] for a single
-//! typed call round trip.
+//! Most consumers reach for this crate through a per-family async wrapper
+//! (`erly-supervisor-tokio`, `erly-net-kernel-tokio`, ...), which embeds an
+//! [`AsyncClient`] and adds typed query methods on top. Use this crate
+//! directly when you are writing a new wrapper or driving an ad-hoc RPC by
+//! hand.
 //!
-//! Layer 5 same-layer DAG above `erly-rpc` (layer 4) and `erly-erldist`
-//! (layer 4) per ADR 0009. Async per ADR 0002 (tokio only; no blocking I/O).
+//! [`AsyncClient::spawn`] takes a connected adapter and an [`Rpc`] state
+//! machine and runs the drive loop on its own tokio task. Each
+//! [`AsyncClient::run_rpc`] is one typed round trip:
+//!
+//! ```no_run
+//! use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+//! use erly_etf::Term;
+//! use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
+//! use erly_rpc_tokio::AsyncClient;
+//! use erly_symbols::{Atom, NodeName};
+//! #
+//! # // Adapter and error plumbing supplied by the consumer. A concrete
+//! # // adapter comes from e.g. erly-erldist-tokio's connect(); the error
+//! # // type wraps DriveError. Both are hidden here so the example focuses
+//! # // on the client API.
+//! # #[derive(Debug)]
+//! # struct MyError;
+//! # impl std::fmt::Display for MyError {
+//! #     fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
+//! # }
+//! # impl std::error::Error for MyError {}
+//! # impl From<erly_rpc_tokio::DriveError<erly_otp_harness::mock_async::MockAsyncError>> for MyError {
+//! #     fn from(_: erly_rpc_tokio::DriveError<erly_otp_harness::mock_async::MockAsyncError>) -> Self { Self }
+//! # }
+//! # fn make_adapter() -> erly_otp_harness::mock_async::MockAsyncAdapter {
+//! #     erly_otp_harness::mock_async::MockAsyncAdapter::new(vec![]).0
+//! # }
+//! # async fn run() -> Result<(), MyError> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let local_caller = LocalCaller::try_from(&local).unwrap();
+//!
+//! let client: AsyncClient<_, MyError> =
+//!     AsyncClient::spawn(make_adapter(), Rpc::new(local_caller, false));
+//!
+//! let env = RpcEnvelope {
+//!     module: Atom::known("erlang"),
+//!     function: Atom::known("node"),
+//!     args: Term::Nil,
+//!     label: "erlang:node",
+//! };
+//! let _reply: Term = client.run_rpc(env).await?;
+//! client.shutdown().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! This crate fills the same slot for [`erly_rpc`] that
+//! `erly-erldist-tokio` fills for [`erly_erldist`]: a sans-io state
+//! machine on one layer, the async loop that pumps it on the next.
+//! [`Rpc`] encodes call envelopes, ingests dist events, and tracks the
+//! status of each pending call, but performs no I/O. [`AsyncRpcDriver`]
+//! owns one [`Rpc`] plus a waker map and outbound queue; the host task
+//! ([`drive_loop`], or its own select loop) interleaves command intake
+//! with one [`AsyncRpcDriver::step`] per iteration.
+//!
+//! For a BEAM reader: [`AsyncClient::run_rpc`] is the async analogue of
+//! issuing `rpc:call(Node, M, F, A)` from inside a GenServer. The
+//! caller's process is free to handle other messages while the RPC is in
+//! flight; here, the caller's task is free to select over other futures.
+//!
+//! ## Main entry points
+//!
+//! - [`AsyncClient`] - the standalone client handle. Generic over the
+//!   adapter `A` (so tests substitute a mock) and the caller's error type
+//!   `E`, which must implement `From<DriveError<A::Error>>`. Construct via
+//!   [`AsyncClient::spawn`].
+//! - [`AsyncRpcDriver`] - the per-peer driver for hosts that already own a
+//!   task (a dist pool, a node supervisor). Call [`AsyncRpcDriver::step`]
+//!   in a select loop interleaved with command intake.
+//! - [`drive_loop`] - the canonical select loop shared by [`AsyncClient`]
+//!   and `erly-dist-pool-tokio`'s per-peer tasks.
+//! - [`DriverCmd`] / [`DriverEvent`] - the command and lifecycle-event
+//!   channels between a host task and the driver.
+//! - [`DriveError`] / [`ClosedReason`] - the error types threaded through
+//!   the per-call oneshot and the [`StepResult`] the loop returns.
+//!
+//! ## Related crates
+//!
+//! - `erly-rpc` - the sans-io codec this crate drives. Use it directly
+//!   with your own runtime if you are not on tokio.
+//! - `erly-rpc-blocking` - the blocking sibling, for std-only consumers.
+//! - `erly-erldist-tokio` - the default [`AsyncAdapter`] (`DistConnection`)
+//!   this crate drives over.
+//! - Per-family async wrappers (`erly-supervisor-tokio`,
+//!   `erly-net-kernel-tokio`, ...) - typed clients built on
+//!   [`AsyncClient`] for a single OTP module's BIF surface.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. [`AsyncClient::spawn`] runs the drive loop on a tokio task; the
+//! loop is one `select!` over adapter [`AsyncAdapter::poll`] and the
+//! command channel. All public async methods are cancellation-safe:
+//! dropping the future leaves the driver's waker map and [`Rpc`] state
+//! consistent. A cancellation mid-call does not retract the in-flight
+//! request from the peer; the outstanding entry is reclaimed locally and
+//! a late peer reply is discarded.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

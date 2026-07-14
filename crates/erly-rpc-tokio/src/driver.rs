@@ -74,9 +74,9 @@ pub enum ProactiveCancel {
 /// arrives delivers [`CallOutcome::Closed`] carrying the real OTP nodedown
 /// reason.
 ///
-/// `Status` alone cannot carry the close reason -- it is the sans-io
-/// `erly-rpc` correlation result, with no notion of *why* the channel went
-/// down. The driver wraps it so the per-call client
+/// `Status` alone cannot carry the close reason: it is the sans-io
+/// correlation result with no notion of *why* the channel went down. The
+/// driver wraps it so the per-call client
 /// ([`AsyncClient::run_rpc`](crate::AsyncClient::run_rpc)) can surface the
 /// granular reason (`NetTickTimeout` / `Graceful` / `SendNetTickFailed`)
 /// instead of always assuming `ConnectionClosed`.
@@ -179,21 +179,22 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// wire **before** returning.
     ///
     /// Returns the allocated [`PendingId`] so the caller can later issue a
-    /// `cancel` if needed. The request message is sent through the adapter
-    /// synchronously here rather than enqueued for a later `step()`: a
-    /// caller's per-call timeout starts the instant this returns, so OTP
-    /// faithfulness requires the message to already be on the wire (OTP starts
-    /// the `gen:call` deadline only after the request is sent). Deferring the
-    /// send behind the bounded-outbound budget could let the timer expire
-    /// while the request is still queued locally -- a false timeout.
+    /// [`cancel`](Self::cancel) if the call times out. The request is sent
+    /// through the adapter here rather than enqueued for a later
+    /// [`step`](Self::step): the caller's per-call timeout starts the
+    /// instant this returns, so the message must already be on the wire
+    /// (OTP starts the `gen:call` deadline only after the request is sent).
+    /// Deferring the send behind the bounded-outbound budget could let the
+    /// timer expire while the request is still queued locally, a false
+    /// timeout.
     ///
-    /// The allocated [`PendingId`] is always returned (so the loop can hand it
-    /// to the caller and let the registered waker carry the outcome). On a
-    /// send failure the second tuple element is `Err`: the loop resolves the
-    /// connection as node-down, which drains this call's waker with
-    /// [`CallOutcome::Closed`] -- mirroring `erly-rpc-blocking`'s issue path,
-    /// where a failed send surfaces as node-down rather than leaving an
-    /// orphaned pending entry a late reply could resurrect.
+    /// The allocated [`PendingId`] is always returned so the loop can hand
+    /// it to the caller and let the registered waker carry the outcome. On
+    /// a send failure the second tuple element is `Err`: the loop resolves
+    /// the connection as node-down, which drains this call's waker with
+    /// [`CallOutcome::Closed`]. Surfacing a failed send as node-down avoids
+    /// leaving an orphaned pending entry that a late reply could
+    /// resurrect.
     pub async fn issue_call(
         &mut self,
         module: Atom,
@@ -209,29 +210,28 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
 
     /// Run one inbound-event cycle plus bounded outbound sends, then yield.
     ///
-    /// The caller (pool / node task) calls `step()` in a loop interleaved
+    /// The caller (a pool or node task) calls `step()` in a loop interleaved
     /// with command intake via `tokio::select!`. Each call:
     ///
     /// 1. Awaits the adapter's `poll()` for inbound events.
     /// 2. Feeds each event through `Rpc::on_event`; for events that resolve a
     ///    pending id, fires the registered waker.
     /// 3. Drains up to `max_outbound_per_step` `Rpc` auto-reply messages
-    ///    (e.g. `noproc` MONITOR_P_EXIT) via the adapter's `send()`. Caller
-    ///    `rpc:call` requests are not drained here -- they go straight to the
-    ///    wire in [`issue_call`](Self::issue_call).
+    ///    (for example a `noproc` MONITOR_P_EXIT) via the adapter's `send()`.
+    ///    Caller `rpc:call` requests are not drained here; they go straight
+    ///    to the wire in [`issue_call`](Self::issue_call).
     ///
     /// On a `Closed` event (or an adapter `poll` / `send` error) the driver
     /// resolves the `Rpc` state machine via `Rpc::on_disconnect` and notifies
     /// all still-pending wakers with [`CallOutcome::Closed`] carrying the
     /// resolved nodedown reason. A reply that already arrived and raced the
-    /// close is still delivered as [`CallOutcome::Reply`] (reply-wins,
-    /// mirroring OTP `gen:call`'s reply-arm-before-`noconnection`-DOWN and
-    /// `erly-rpc-blocking`'s drive loop). The driver then returns
-    /// [`StepResult::Closed`] or [`StepResult::AdapterError`].
+    /// close is still delivered as [`CallOutcome::Reply`] (reply-wins, as in
+    /// OTP `gen:call`'s reply arm selected before a `noconnection` DOWN).
+    /// The driver then returns [`StepResult::Closed`] or
+    /// [`StepResult::AdapterError`].
     ///
-    /// Cancellation propagation: when [`ProactiveCancel::EveryNthStep`] is
-    /// configured, this method sweeps all wakers for closed receivers on the
-    /// Nth step.
+    /// When [`ProactiveCancel::EveryNthStep`] is configured, this method also
+    /// sweeps all wakers for closed receivers on the Nth step.
     pub async fn step(&mut self) -> StepResult {
         self.step_count += 1;
 

@@ -35,17 +35,17 @@ impl From<erly_erldist::NodeDownReason> for ClosedReason {
 /// [`drive_loop`](crate::drive_loop) that prevent an RPC from completing.
 ///
 /// Generic over the adapter's error type `E` so typed adapter errors are
-/// preserved (not stringified) for the caller to map into its own error type.
+/// preserved (not stringified) for the caller to map into its own error
+/// type.
 ///
 /// The `label` carried by [`Timeout`](DriveError::Timeout),
 /// [`NodeDown`](DriveError::NodeDown), and [`DriverGone`](DriveError::DriverGone)
-/// is the diagnostic call label from the [`RpcEnvelope`](erly_rpc::RpcEnvelope)
-/// (e.g. `"net_adm:ping"`). It mirrors the `erly-rpc-blocking` client's
-/// `from_node_down(label)` / `from_rpc_timeout(label)` threading so a wrapping
-/// error type's `From<DriveError<_>>` impl can name the call that failed
-/// instead of falling back to `"<unknown>"`. [`Adapter`](DriveError::Adapter)
-/// carries the typed transport source instead of a label, matching the
-/// blocking sibling.
+/// is the diagnostic call label from the
+/// [`RpcEnvelope`](erly_rpc::RpcEnvelope) (for example `"net_adm:ping"`),
+/// so a wrapping error type's `From<DriveError<_>>` impl can name the
+/// call that failed instead of falling back to a generic string.
+/// [`Adapter`](DriveError::Adapter) carries the typed transport source
+/// instead of a label.
 #[derive(Debug, thiserror::Error)]
 pub enum DriveError<E: std::error::Error + 'static> {
     /// The per-call timeout elapsed before the reply arrived.
