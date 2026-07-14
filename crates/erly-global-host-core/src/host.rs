@@ -1,5 +1,5 @@
 //! [`GlobalHost`]: the local `global` name registry, generic over the
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam (ADR 0034).
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam.
 
 use std::collections::HashMap;
 
@@ -16,10 +16,10 @@ type SubErr<S> = GlobalHostError<<S as NodeSubstrate>::Error>;
 ///
 /// `GlobalHost` maintains a local name-to-pid registry in the style of OTP's
 /// `global` module. It supports `register_name`, `unregister_name`,
-/// `whereis_name`, and `send` on the local node. The same logic serves
-/// `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own cooperative
-/// scheduler (e.g. DREAM): the host is a pure registry that queries the
-/// substrate only for pid liveness and local/remote routing.
+/// `whereis_name`, and `send` on the local node. The host is a pure registry
+/// that queries the substrate only for pid liveness and local/remote routing,
+/// so the same logic serves `erly-node-blocking`, `erly-node-tokio`, and a
+/// bring-your-own substrate.
 ///
 /// The host holds no mailbox and no self pid -- it is a pure data structure --
 /// so it is constructed with [`new`](Self::new) (no substrate); the substrate
@@ -40,9 +40,6 @@ type SubErr<S> = GlobalHostError<<S as NodeSubstrate>::Error>;
 /// `whereis_name` only returns locally-registered pids; `send` only delivers
 /// to locally-registered pids. Remote registrations are not visible.
 ///
-/// See `docs/crates/erly-global-host-core.md` Out-of-scope for the
-/// deferred trigger.
-///
 /// # OTP reference
 ///
 /// - `global:register_name/2`: `global.erl:399-466`
@@ -50,8 +47,6 @@ type SubErr<S> = GlobalHostError<<S as NodeSubstrate>::Error>;
 /// - `global:whereis_name/1`: `global.erl:380-383`
 /// - `global:send/2`: `global.erl:360-373`
 /// - `global:where/1` (liveness): `global.erl:2070-2082`
-///
-/// Layer 8 per `crates/xtask/src/main.rs::layer_map`.
 #[derive(Debug, Default)]
 pub struct GlobalHost {
     /// The local name registry: name term -> pid.
@@ -96,7 +91,7 @@ impl GlobalHost {
     ///
     /// Returns `Err(AlreadyRegistered)` if the name is already taken by a
     /// *live* pid. Mirroring OTP `where/1` (`global.erl:2070-2082`), a name
-    /// whose registered LOCAL pid has died (its mailbox is no longer
+    /// whose registered local pid has died (its mailbox is no longer
     /// subscribed) is treated as free: the new registration overwrites the
     /// stale entry. This prevents a crashed-without-unregister process from
     /// permanently leaking its name slot.
@@ -112,6 +107,15 @@ impl GlobalHost {
     ///
     /// [`new`]: Self::new
     /// [`new_allowing_multi_name`]: Self::new_allowing_multi_name
+    ///
+    /// # Errors
+    ///
+    /// - [`AlreadyRegistered`](GlobalHostError::AlreadyRegistered): the name
+    ///   is held by a live pid.
+    /// - [`PidAlreadyRegistered`](GlobalHostError::PidAlreadyRegistered): the
+    ///   pid already holds a different name and this host rejects multi-name
+    ///   registrations.
+    /// - [`Substrate`](GlobalHostError::Substrate): the liveness query failed.
     ///
     /// Reference: `global.erl:454-466`, `global.erl:468-482`,
     /// `global.erl:2070-2082`.
@@ -148,8 +152,8 @@ impl GlobalHost {
 
     /// Remove the registration for `name`.
     ///
-    /// Idempotent: returns `Ok(())` whether or not `name` was registered,
-    /// matching OTP `global:unregister_name/1`, which returns `ok` in both the
+    /// Idempotent: a no-op whether or not `name` was registered, matching
+    /// OTP `global:unregister_name/1`, which returns `ok` in both the
     /// `undefined` (unknown name) and registered branches
     /// (`global.erl:484-500`). Callers that need to distinguish "was it
     /// registered?" call [`whereis_name`](Self::whereis_name) first.
@@ -165,27 +169,22 @@ impl GlobalHost {
     /// local pids.
     ///
     /// Mirrors OTP `global:where/1` (`global.erl:2070-2082`): local pids
-    /// (creation-aware) gate on `NodeSubstrate::is_process_alive`; a dead local
-    /// pid returns `None` even though the registry still holds the entry. Remote
-    /// pids are returned as-is -- liveness of remote pids is the responsibility
-    /// of the owning node.
+    /// gate on `NodeSubstrate::is_process_alive`; a dead local pid returns
+    /// `None` even though the registry still holds the entry. Remote pids are
+    /// returned as-is -- liveness of remote pids is the responsibility of the
+    /// owning node.
     ///
-    /// # Why creation-aware local-pid identity is correct here
+    /// Local-vs-remote classification is creation-aware
+    /// (`NodeSubstrate::is_local_pid` compares both the node name and the
+    /// creation counter), so a pid from a previous incarnation of this node
+    /// reads as remote and is returned as-is rather than reported as a dead
+    /// local pid. Within a single Node instance every local pid this crate
+    /// registers shares that Node's creation, so a stale-incarnation pid
+    /// cannot arise through this crate's API.
     ///
-    /// OTP's `where/1` compares `node(Pid) == node()` -- the node name atom
-    /// only -- because OTP cannot have two incarnations of the same node alive
-    /// at once to disambiguate. erly's `is_local_pid` additionally compares the
-    /// creation counter. Within a single `Node` instance, every local pid this
-    /// crate registers shares that Node's creation; a "same node name, different
-    /// creation" pid (a previous incarnation) cannot arise through this crate's
-    /// API. The creation-aware test is therefore strictly more correct: a
-    /// stale-incarnation pid that does sneak in (e.g. a hand-fabricated pid in a
-    /// test) is treated as remote and returned as-is, exactly as OTP would treat
-    /// a pid from a genuinely remote node.
-    ///
-    /// A substrate models a live local process as one with a subscribed mailbox.
-    /// A pid that was allocated but never subscribed, or whose mailbox was
-    /// unsubscribed, reads as not alive.
+    /// A substrate models a live local process as one with a subscribed
+    /// mailbox. A pid that was allocated but never subscribed, or whose
+    /// mailbox was unsubscribed, reads as not alive.
     ///
     /// Returns `None` if the name is not registered locally.
     ///
@@ -203,21 +202,25 @@ impl GlobalHost {
     /// Send `message` to the pid registered under `name`.
     ///
     /// Returns `Err(NotRegistered)` if `name` has no live registered pid --
-    /// either the name is absent, or its registered LOCAL pid is dead. This
+    /// either the name is absent, or its registered local pid is dead. This
     /// mirrors OTP `global:send/2`, which delegates to `whereis_name/1` (and
     /// through it the `where/1` liveness check) and exits with
     /// `{badarg, {Name, Msg}}` when it returns `undefined`
-    /// (`global.erl:360-373`). We delegate to
-    /// [`whereis_name`](Self::whereis_name) for the same liveness gate and
-    /// surface a typed error rather than routing a message to a dead pid.
+    /// (`global.erl:360-373`). A typed error is surfaced rather than routing
+    /// a message to a dead pid.
     ///
-    /// Local-vs-remote routing uses `NodeSubstrate::is_local_pid`, which checks
-    /// both the node name atom AND the creation counter. See the rationale on
-    /// [`whereis_name`](Self::whereis_name) for why creation-awareness is
-    /// correct within a single Node incarnation.
+    /// Local-vs-remote routing uses `NodeSubstrate::is_local_pid`, which
+    /// checks both the node name atom and the creation counter. See the
+    /// rationale on [`whereis_name`](Self::whereis_name).
     ///
     /// OTP `global:send/2` searches the cluster-wide ETS table; this
     /// implementation is local-only.
+    ///
+    /// # Errors
+    ///
+    /// - [`NotRegistered`](GlobalHostError::NotRegistered): the name is
+    ///   absent or its local pid is dead.
+    /// - [`Substrate`](GlobalHostError::Substrate): message delivery failed.
     ///
     /// Reference: `global.erl:360-373`, `global.erl:2070-2082`.
     pub fn send<S: NodeSubstrate>(

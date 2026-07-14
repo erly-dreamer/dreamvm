@@ -9,11 +9,11 @@ use erly_symbols::Pid;
 /// [`erly_etf::Term`] -- atoms in the common case, but tuples, integers, and
 /// binaries are equally legal.
 ///
-/// Generic over the substrate's error `E` (`NodeSubstrate::Error`, ADR 0034):
-/// the blocking and tokio bridges both reach `S = Node` so each gets
+/// Generic over the substrate's error `E` (`NodeSubstrate::Error`): the
+/// blocking and tokio bridges both reach `S = Node` so each gets
 /// `GlobalHostError<NodeError>`; a foreign substrate gets
 /// `GlobalHostError<its own error>`. The typed substrate error is preserved
-/// as the source, not stringified (resilience: keep the typed source chain).
+/// as the source, not stringified.
 #[derive(Debug, thiserror::Error)]
 pub enum GlobalHostError<E> {
     /// The underlying substrate operation failed (e.g. a `send`). The typed
