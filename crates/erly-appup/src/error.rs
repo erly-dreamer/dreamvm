@@ -54,8 +54,8 @@ pub enum AppupError {
         /// The instruction tag.
         tag: String,
         /// Every arity that would make the instruction valid. Some appup
-        /// instructions accept more than one shape -- reporting only one
-        /// (the previous `expected_arity: u8` field) was misleading.
+        /// instructions accept more than one tuple shape, so all valid
+        /// arities are reported.
         expected_arities: &'static [u8],
         /// The actual tuple arity received.
         actual_arity: usize,

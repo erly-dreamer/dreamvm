@@ -1,32 +1,83 @@
-//! View over Erlang `.appup` release-upgrade term shapes.
+//! Parse and pretty-print Erlang `.appup` release-upgrade files.
 //!
-//! An `.appup` file contains one Erlang term:
-//! `{Vsn, [{UpFromVsn, Instructions}], [{DownToVsn, Instructions}]}`.
-//! This crate accepts that term (as a [`erly_etf::Term`]), validates its
-//! structure, materialises defaults, and returns a typed [`Appup`] value.
+//! An `.appup` file describes how an Erlang/OTP application moves between
+//! versions: which modules to swap, suspend, purge, or restart when
+//! upgrading from a prior version or downgrading back to one. This crate
+//! takes the term form of an `.appup` file (an [`erly_etf::Term`]),
+//! validates its structure, fills in every instruction default, and
+//! returns a typed [`Appup`]. It also renders an [`Appup`] back to
+//! source-level Erlang via [`print_appup`].
 //!
-//! # Entry points
+//! ## Quick start
 //!
-//! - [`from_term`]: parse a `Term` into an `Appup`.
-//! - [`from_source_bytes`]: parse `.appup` source bytes directly.
-//! - [`print_appup`]: pretty-print an `Appup` as source-level Erlang.
-//! - [`print_instruction`]: pretty-print a single `Instruction`.
+//! Parse a `.appup` from source text, inspect the upgrade instructions,
+//! and render the value back to Erlang:
 //!
-//! # Design notes
+//! ```
+//! use erly_appup::{from_source_bytes, print_appup, Instruction};
 //!
-//! Two input paths: callers with a parsed `Term` use [`from_term`];
-//! callers with raw `.appup` source bytes use [`from_source_bytes`],
-//! which composes `erly-erl-term`'s source parser with `from_term`.
+//! let src = br#"{"2.0",
+//!  [{"1.9", [{update, gen_server_mod, {advanced, []}},
+//!            {load_module, helper_mod}]}],
+//!  [{"1.9", [{update, gen_server_mod, {advanced, []}}]}]}.
+//! "#;
 //!
-//! Source order is preserved in `upgrades` and `downgrades`. OTP's
-//! `appup_search_for_version/2` is a linear walk; reordering would change
-//! matcher behaviour for overlapping regex entries.
+//! let appup = from_source_bytes(src).expect("valid appup source");
+//! assert_eq!(appup.current_vsn.0, "2.0");
+//! assert!(matches!(
+//!     appup.upgrades[0].instructions[1],
+//!     Instruction::LoadModule(_)
+//! ));
 //!
-//! Layer 3 per ADR 0001 (depends on `erly-symbols` and `erly-etf`).
-//! Sans-io per ADR 0002. No `unsafe`.
+//! let rendered = print_appup(&appup);
+//! assert!(rendered.starts_with("{\"2.0\""));
+//! ```
 //!
-//! See `docs/crates/erly-appup.md` for the full scope, performance
-//! budget, test strategy, and open questions.
+//! ## Background
+//!
+//! Erlang/OTP supports hot code upgrade: a running system can move from
+//! one application version to another without restarting. The
+//! `release_handler` walks an `.appup` file's instruction list to drive
+//! that transition. The file holds one Erlang term,
+//! `{Vsn, [{UpFromVsn, Instructions}], [{DownToVsn, Instructions}]}`,
+//! where the second element is the upgrade script and the third is the
+//! rollback script.
+//!
+//! If you are coming from Rust and have not worked with OTP releases:
+//! think of `.appup` as a declarative migration script, one list of
+//! instructions for the forward path and one for the rollback, executed
+//! by the VM's release handler rather than by your application code.
+//!
+//! ## Main entry points
+//!
+//! - [`from_term`] - parse an [`erly_etf::Term`] into an [`Appup`].
+//! - [`from_source_bytes`] - parse `.appup` source bytes directly
+//!   (composes `erly-erl-term`'s source parser with [`from_term`]).
+//! - [`print_appup`] / [`print_instruction`] - render an [`Appup`] or a
+//!   single [`Instruction`] back to source-level Erlang.
+//! - [`Instruction`] - every documented high- and low-level `.appup`
+//!   instruction, with defaults filled in.
+//! - [`AppupError`] - typed errors for each structural failure mode.
+//!
+//! ## Related crates
+//!
+//! - [`erly_etf`] - the [`erly_etf::Term`] type this crate parses from.
+//! - [`erly_symbols`] - the [`erly_symbols::Atom`] identity type carried
+//!   by module and application names.
+//! - `erly-erl-term` - the source-text parser [`from_source_bytes`]
+//!   composes with for the bytes path.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no I/O. Every public
+//! type is `Send + Sync + 'static` and owns its data (no borrows into
+//! the source `Term`). No `unsafe`.
+//!
+//! The parser does not execute regex version patterns: a
+//! [`VersionMatch::Regex`] carries the raw pattern bytes, and consumers
+//! pick their own regex engine. Source order is preserved in `upgrades`
+//! and `downgrades`; OTP matches versions with a linear walk, so
+//! reordering entries changes matcher behaviour for overlapping patterns.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

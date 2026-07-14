@@ -68,9 +68,8 @@ pub fn from_term(term: &Term) -> Result<Appup, AppupError> {
 /// throws `{error, {bad_lib_vsn, ...}}` for anything else, so a binary
 /// is not a valid version term.
 ///
-/// Per scope-doc Open Q2: v0.1 treats `string()` as UTF-8 (valid since
-/// semver-style version strings are ASCII). Returns `None` if the term
-/// cannot be decoded as a string.
+/// Version strings are treated as UTF-8 (semver-style version strings
+/// are ASCII). Returns `None` if the term cannot be decoded as a string.
 fn parse_version_string(term: &Term) -> Option<Version> {
     match term {
         // Erlang charlist: a proper list of SmallInteger / Integer values

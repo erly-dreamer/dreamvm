@@ -571,7 +571,7 @@ fn push_suspend_timeout(out: &mut String, t: &SuspendTimeout) {
 // ---------------------------------------------------------------------------
 
 /// Append an atom to `out`, quoting if necessary. Delegates to the
-/// canonical `erly_symbols::push_atom_name` helper (ADR 0004).
+/// `erly_symbols::push_atom_name` helper.
 fn push_atom(out: &mut String, atom: &Atom) {
     erly_symbols::push_atom_name(out, atom.as_str());
 }
