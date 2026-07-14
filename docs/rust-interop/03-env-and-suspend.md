@@ -142,7 +142,7 @@ It does not run a user predicate in the inbox and does not express a general
 Rust receive loop. A deadline resolves to `timeout`; an observable exit can
 resolve to `interrupted`.
 
-An internal specialist can attach a single-use continuation with
+Internal runtime code can attach a single-use continuation with
 `MailboxAwait::resume`. The scheduler invokes it after a watched message,
 deadline, or exit interruption resolves the await. That continuation can
 decode the owned reply, update captured Rust state, release protocol-owned

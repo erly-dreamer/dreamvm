@@ -102,11 +102,11 @@ The build manifest selects the `elixir` runtime profile and links the
 Phoenix dependencies, and `dream_acceptance` from filesystem `ebin` directories
 and starts the application through `[boot].start_apps`.
 
-That split is useful for fast source recompilation, but it means this example
-does not yet demonstrate a Phoenix application embedded in the same executable
-as its Rust code. Mixed-language assembly, development overlays, and the
-missing combined clean-copy case are tracked in the
-[interop issue register](known-issues.md) and
+That split is useful for fast source recompilation, but this particular harness
+does not package the Phoenix application into the executable. DREAM's Mix,
+rebar3, and Gleam producer acceptance tests cover self-contained mixed-language
+executables from clean directories. Development overlays and watch-based code
+reload remain tracked in the [interop issue register](known-issues.md) and
 [backlog](../process/backlog.md#1-the-interop-buildout).
 
 For a smaller example whose Mix application is embedded and run from a clean

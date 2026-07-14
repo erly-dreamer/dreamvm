@@ -167,7 +167,7 @@ service may be a better model than creating an eval helper for every operation.
 That is a design change, not a free optimization: the resident service also
 changes state ownership, failure isolation, and supervision.
 
-These benchmarks exercise the landed eval path and a BEAM gen-server path
+These benchmarks exercise the current eval path and a BEAM gen-server path
 independently:
 
 ```console
