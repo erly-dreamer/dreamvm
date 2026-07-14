@@ -91,9 +91,8 @@ bash "$repo_root/scripts/check-worktree-cargo-target.sh" "$slot_dir"
 # checkout's warm target via reflink -- metadata-only copy, near-instant,
 # extents shared until divergence. Registry-dependency artifacts (the bulk
 # of a cold build: tokio/syn/cranelift/...) are path-independent and hit
-# across worktrees; workspace-member artifacts miss (absolute-path
-# fingerprints) and rebuild -- still the right trade. A slot target that
-# already has content keeps its own (better) incremental cache.
+# across worktrees; most workspace-member artifacts miss and rebuild. A slot
+# target that already has content keeps its own (better) incremental cache.
 main_target="$repo_root/target"
 # Cargo may leave this metadata file behind after a clean. It carries no build
 # artifacts and should not prevent an otherwise empty target from being seeded.
@@ -109,6 +108,49 @@ if [[ -z "$slot_artifact" && -d "$main_target/debug" ]]; then
         echo "slot $slot: reflink seeding unavailable (non-btrfs or cross-device); cold cache" >&2
         find "$slot_target" -mindepth 1 -delete 2>/dev/null || true
     fi
+fi
+
+# Cargo build-script outputs can survive a cross-worktree reflink seed even
+# when ordinary workspace artifacts miss. Their fingerprints contain the
+# absolute `rerun-if-changed` paths printed by the build script. Reusing one
+# from main means a slot-local source edit may rebuild the crate while leaving
+# generated data stale. `dreamvm-cli` exposed this by embedding main's older
+# source archive in a slot build.
+#
+# Find run-build-script outputs that watch this repository through some
+# worktree other than the slot. The compiled build-script executable must go
+# with them: Rust's `env!("CARGO_MANIFEST_DIR")` bakes the compiling worktree
+# into that executable, so merely rerunning a copy compiled on main still reads
+# main. Registry dependency artifacts remain warm.
+declare -A foreign_build_packages=()
+for profile in debug release; do
+    fingerprint_root="$slot_target/$profile/.fingerprint"
+    [[ -d "$fingerprint_root" ]] || continue
+    while IFS= read -r -d '' fingerprint; do
+        if grep -Fq "$repo_root/" "$fingerprint" && ! grep -Fq "$slot_dir/" "$fingerprint"; then
+            fingerprint_dir="${fingerprint%/*}"
+            artifact="${fingerprint_dir##*/}"
+            package="${artifact%-*}"
+            foreign_build_packages["$profile|$package"]=1
+        fi
+    done < <(
+        find "$fingerprint_root" -mindepth 2 -maxdepth 2 \
+            -type f -name run-build-script-build-script-build.json -print0
+    )
+done
+for key in "${!foreign_build_packages[@]}"; do
+    IFS='|' read -r profile package <<<"$key"
+    for artifact_dir in \
+        "$slot_target/$profile/.fingerprint/$package-"* \
+        "$slot_target/$profile/build/$package-"*
+    do
+        [[ -d "$artifact_dir" ]] || continue
+        find "$artifact_dir" -mindepth 1 -delete
+        rmdir "$artifact_dir"
+    done
+done
+if (( ${#foreign_build_packages[@]} > 0 )); then
+    echo "slot $slot: invalidated ${#foreign_build_packages[@]} foreign build-script package cache(s)"
 fi
 
 echo "slot $slot reset to main @ $main_sha (target-dir restored)"
