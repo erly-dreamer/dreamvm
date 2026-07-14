@@ -23,9 +23,9 @@ pub use erly_rpc::RpcEnvelope;
 
 /// Encode an `erlang:process_info(Pid)` envelope (no item list).
 ///
-/// The BIF returns its default 17-item proplist. The decoder reads the
+/// The BIF returns its default proplist. The decoder reads the
 /// atom keys from each `{Key, Value}` entry and dispatches to per-item
-/// decoders -- no client-side knowledge of the 17-item set is required.
+/// decoders -- no client-side knowledge of the default-item set is required.
 pub fn encode_process_info_call(pid: &Pid) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("erlang"),

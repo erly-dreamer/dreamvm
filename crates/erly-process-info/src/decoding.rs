@@ -45,12 +45,12 @@ use crate::{Item, ProcessInfoError};
 /// - `Err(...)` on shape mismatch or per-item decode failure.
 ///
 /// `form` names the OTP arity that produced the reply (see [`QueryForm`]).
-/// It is load-bearing for the empty-list case: the default `/1` form never
+/// It distinguishes the empty-list case: the default `/1` form never
 /// returns a bare `[]` for a live process (it always includes `status`,
 /// `links`, and the rest of the default items), so a top-level `[]` there is
 /// a typed `UnexpectedReply`; the explicit `/2` list form with an empty item
 /// list legitimately returns `[]`, decoding to `Ok(Some(default))`. The reply
-/// term alone cannot distinguish the two, hence the explicit `form`.
+/// term alone cannot tell the two apart, hence the explicit `form`.
 ///
 /// `requested_items` is the slice passed to `info_items`; empty for `info`.
 /// Used to identify `DictionaryKey(K)` entries by position so their values

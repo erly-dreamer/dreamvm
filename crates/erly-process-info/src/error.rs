@@ -1,11 +1,10 @@
 //! Error type for the sans-io process-info codec.
 //!
-//! Per ADR 0017, the sans-io error captures the codec-side failure
-//! modes (decoder shape mismatches, encode-side RPC failures). The
-//! blocking drive loop's failure modes (Connect, Adapter, RpcTimeout,
-//! NodeDown) live in
-//! `erly_process_info_blocking::ProcessInfoClientError`, which wraps this
-//! type via `From<ProcessInfoError>`.
+//! The sans-io error captures the codec-side failure modes (decoder
+//! shape mismatches, encode-side RPC failures). The blocking drive
+//! loop's failure modes (Connect, Adapter, RpcTimeout, NodeDown)
+//! live in `erly_process_info_blocking::ProcessInfoClientError`,
+//! which wraps this type via `From<ProcessInfoError>`.
 
 use erly_etf::Term;
 

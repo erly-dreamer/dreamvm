@@ -70,11 +70,11 @@ pub enum MessageQueueData {
 // Mfa
 // ---------------------------------------------------------------------------
 
-/// A `{Module, Function, Arity}` triple. Re-exported from `erly-symbols`
-/// per ADR 0019. `arity` is `u32` (canonical type); OTP's enforced bound is
-/// 0..=255, but the wire decoder accepts any value that fits in `u32` and
-/// stores it as-is -- a non-OTP peer or corrupt data producing an
-/// out-of-range arity is not rejected at this layer.
+/// A `{Module, Function, Arity}` triple. Re-exported from
+/// `erly-symbols`. `arity` is `u32` (canonical type); OTP's enforced
+/// bound is 0..=255, but the wire decoder accepts any value that fits
+/// in `u32` and stores it as-is -- a non-OTP peer or corrupt data
+/// producing an out-of-range arity is not rejected at this layer.
 ///
 /// Used by `current_function`, `initial_call`, `last_calls` frames, and
 /// `current_stacktrace` MFA portions.
@@ -353,9 +353,9 @@ pub struct DictionaryEntry {
 ///
 /// Most fields are `Option<T>`. A field is `Some(v)` only when the
 /// corresponding [`Item`] was queried and the BIF returned a value for it.
-/// A field is `None` when the item was not requested OR when the BIF returned
-/// a bare `undefined` element for that item in the proplist (per-item
-/// unavailability -- see behavioural guarantee 4 in the scope doc).
+/// A field is `None` when the item was not requested OR when the BIF
+/// returned a bare `undefined` element for that item in the proplist
+/// (per-item unavailability).
 ///
 /// Exception: `parent` and `label` use `Option<Option<T>>` because the BIF
 /// wraps their `undefined` return in the normal `{key, undefined}` tuple
@@ -445,9 +445,9 @@ pub struct ProcessInfo {
     pub current_stacktrace: Option<Vec<StackFrame>>,
     /// `message_queue_data`: mailbox storage strategy.
     pub message_queue_data: Option<MessageQueueData>,
-    /// `garbage_collection_info`: raw GC info proplist (deferred typed).
+    /// `garbage_collection_info`: raw GC info proplist (opaque `Term`).
     pub garbage_collection_info: Option<Term>,
-    /// `magic_ref`: list of magic-ref binary terms (opaque, deferred typed).
+    /// `magic_ref`: list of magic-ref binary terms (opaque `Term`s).
     pub magic_ref: Option<Vec<Term>>,
     /// `fullsweep_after`: GC fullsweep threshold (also in `garbage_collection`).
     pub fullsweep_after: Option<u32>,

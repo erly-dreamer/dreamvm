@@ -1,7 +1,8 @@
-//! The `Item` enum: all 41 entries from OTP's `pi_args[]` table.
+//! The [`Item`] enum: every key accepted by `erlang:process_info/2`.
 //!
-//! Declaration order matches `erts/emulator/beam/erl_bif_info.c:813-855`.
-//! Each variant documents its wire atom and return shape.
+//! Variant order mirrors OTP's declaration order so a reader can
+//! line the enum up against OTP's documentation. Each variant
+//! documents its wire atom and the shape of its return value.
 
 use erly_etf::Term;
 
@@ -44,8 +45,8 @@ pub enum QueryForm {
 
 /// A single `process_info` query item.
 ///
-/// Covers all 41 entries in OTP's `pi_args[]` table
-/// (`erts/emulator/beam/erl_bif_info.c:813-855`), in declaration order.
+/// Covers every key OTP's `process_info/2` accepts, in OTP's
+/// declaration order.
 ///
 /// Most variants are unit variants encoded as a bare atom on the wire.
 /// `DictionaryKey(Term)` is the one parameterized variant -- it encodes as
@@ -119,10 +120,9 @@ pub enum Item {
     CurrentStacktrace,
     /// `message_queue_data` -- `off_heap | on_heap`.
     MessageQueueData,
-    /// `garbage_collection_info` -- proplist (raw `Term` in v0.1; deferred typed).
+    /// `garbage_collection_info` -- proplist (raw `Term`).
     GarbageCollectionInfo,
-    /// `magic_ref` -- `[{Val, OrigSize, RefC}]` (list of 3-tuples built by
-    /// `bld_magic_ref_bin_list` in `erl_bif_info.c:196,222`; deferred typed).
+    /// `magic_ref` -- `[{Val, OrigSize, RefC}]` (list of 3-tuples).
     MagicRef,
     /// `fullsweep_after` -- `non_neg_integer()`.
     FullsweepAfter,
