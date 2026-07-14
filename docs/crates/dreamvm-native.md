@@ -55,10 +55,11 @@ The named modules group the same API by purpose:
 - `bif`, `env`, `imports`, `config`, and `interception` are available only with
   `beam`.
 
-The `bif` module's `decode_arg` and `encode_return` helpers connect raw
-synchronous BIF signatures to the same typed codec used by the rest of the
-facade. In particular, a BIF can accept or return `Resource<T>` without
-inspecting `ResourceRef` or DREAM's packed term representation.
+Synchronous `#[bif]` signatures use the same typed codec as the rest of the
+facade. An author can accept or return `Resource<T>`, integers, strings,
+tuples, and derived protocol types directly. `Term` remains the raw escape
+hatch; `decode_arg` and `encode_return` support dynamic conversion when a body
+intentionally chooses that lower-level form.
 
 The stability tag on each module is part of the generated surface inventory.
 `candidate` means the shape is expected to remain recognizable, while

@@ -32,22 +32,28 @@ paths.
   comments, and additionally carries `#[doc(hidden)]` so the renamed
   inner does not leak into the consumer's `cargo doc` output.
 
-- **Generated cost function** -- `fn <fn_name>_cost(...)  -> u32`.
-  Evaluates the cost DSL expression at call time. Parameters are
-  `_`-prefixed to suppress unused-variable warnings for the common
-  `cost = N` (literal) case.
+- **Typed synchronous signatures** -- a normal or environment-aware BIF may
+  accept any owned `Decode` value or an immutable `DecodeRef` borrow such as
+  `&str` and `&[u8]`. It may return an owned `Encode` value, either directly or
+  as `Result<T, Exception>`. Decode failures become `error:badarg` before the
+  body runs. A parameter or return type ending in `Term` bypasses the codec and
+  preserves the raw-term authoring form. Dirty BIFs retain their distinct
+  owned-argument and raw-term return contract.
+
+- **Generated cost function** -- `fn <fn_name>_cost(&Term, ...) -> u32`.
+  Evaluates the cost DSL against the raw arguments before typed decoding.
+  Parameters are `_`-prefixed to suppress unused-variable warnings for the
+  common `cost = N` case.
 
 - **Generated per-pool wrapper** -- `pub fn <fn_name>_bif<P: SchedulingPolicy>`.
   Extracts arguments from `&[Term]`, applies reduction cost scaled by
-  `P::COST_MULTIPLIER_NUMERATOR / COST_MULTIPLIER_DENOMINATOR`, calls the
-  inner function, isolates Rust panics (converting them to `error:rust_panic`
-  exceptions), and returns `Term::NON_VALUE` with the exception recorded on
-  the process if the inner function raises or panics. The FULL-entry shim
-  return type is `NativeOutcome` (NIF-1, ADR 0025): the inner `#[bif]` body
-  still returns `Result<Term, Exception>` (or `Result<NativeOutcome, Exception>`
-  for trapping/HO bodies) unchanged, and the shim folds it at the boundary
-  (`Ok(t)` -> `Return(t)`, `Err(e)` -> `Except(e)`). See `dreamvm-error` for the
-  `NativeOutcome` enum. The two-entry selection is static at macro-expansion: a
+  `P::COST_MULTIPLIER_NUMERATOR / COST_MULTIPLIER_DENOMINATOR`, decodes typed
+  arguments, calls the inner function, encodes typed returns, and isolates Rust
+  panics as `error:rust_panic`. A conversion failure records `badarg` and
+  returns `Term::NON_VALUE`. The FULL-entry shim returns `NativeOutcome` (ADR
+  0025), folding a successful value to `Return` and an exception to `Except`.
+  Trapping and higher-order bodies still return
+  `Result<NativeOutcome, Exception>`. The two-entry selection is static: a
   pure BIF gets both the FULL shim and the FAST `bif_X_bif` pool wrapper (bare
   `Term`, byte-identical to the pre-NIF-1 codegen); a trapping/HO BIF
   (`is_native_outcome`) gets the FULL shim ONLY -- no fast entry, which is what
@@ -55,11 +61,11 @@ paths.
 
 - **Generated registry shim** -- `pub fn <fn_name>_shim`. A thin
   registry-adapter wrapper distinct from the per-pool wrapper above:
-  it asserts arity (`debug_assert_eq!`), clones the args out of the
-  `&[Term]` slice, and calls the inner function. It does NOT charge
+  it asserts arity (`debug_assert_eq!`), decodes the declared arguments, and
+  calls the inner function. It does NOT charge
   reductions or catch panics (those live on the per-pool wrapper). Its
-  signature depends on the BIF kind -- `fn(&[Term]) -> Result<BifReturn,
-  Exception>` for a normal BIF, and a `(caller, args, table)` triple for
+  signature depends on the BIF kind -- `fn(&[Term]) -> NativeOutcome` for a
+  normal BIF, and a `(caller, args, table)` triple for
   a `wants_process = true` BIF. The shim is what `BIF_REGISTRY` /
   `PROCESS_BIF_REGISTRY` store as their `func` field. Carries
   `#[doc(hidden)]`.
@@ -148,9 +154,10 @@ paths.
   work at v0.3+. Attempting to use `trapping = true` at v0.2 is a compile
   error (unknown key).
 
-- **Type-specialized signatures** (v0.4). `fn bif_add_typed(a: i64, b: i64) -> ...`
-  generates both a Term entry and a native-typed entry for JIT use. Deferred
-  with the Cranelift JIT at v0.4.
+- **A second native-typed JIT entry.** Typed author signatures still decode
+  through the ordinary term entry. Generating an additional ABI that a JIT can
+  call without term conversion requires a separate calling convention and
+  optimizer contract; no current JIT call site consumes one.
 
 - **`spec` annotation** (v0.5+). Erlang-spec string attached to the BIF for
   module-load-time type checking and JIT call-site verification. Deferred with
@@ -202,8 +209,8 @@ paths.
   The wrapper is generic over `BifProcess` / `SchedulingPolicy`, so it
   compiles and runs against stub impls (`tests/compile_pass/non_process.rs`)
   as well as the live `dreamvm-interp::ProcessImpl<P>`.
-- 17 DSL unit tests + 8 compile-fail trybuild tests + 1 non-process
-  compile-pass trybuild test green.
+- DSL unit tests, compile-fail UI tests, compile-pass fixtures, and typed
+  synchronous runtime tests green.
 - `cargo xtask check-layers` green (crate in excluded set as proc-macro).
 - `just preflight` green (fmt + build + clippy + test + check-layers).
 - [x] Scope doc at `Status: ready`; ADR 0005 7-item release-readiness checklist (Z3 walk: clean).
@@ -242,11 +249,12 @@ paths.
   identifiers, overflow, whitespace variants). These run under `cargo test`
   with no external deps.
 
-- **Compile-fail trybuild tests** (8 in `tests/compile_fail/`): verify that
+- **Compile-fail trybuild tests** in `tests/compile_fail/` verify that
   invalid `#[bif]` invocations produce the expected compile errors. Error
   messages are captured in committed `.stderr` sidecar files and diffed on each
   run. Cover: missing `module`, `name`, `arity`, `cost`; arity mismatch;
-  unknown key; `arg0` in cost DSL; out-of-range `argN` in cost DSL.
+  unknown key; `arg0` in cost DSL; out-of-range `argN`; mutable borrowed
+  synchronous arguments; and borrowed typed returns.
 
 - **Compile-pass trybuild tests** (2 in `tests/compile_pass/`): exercise
   the generated wrapper end-to-end with stub `BifProcess` /
@@ -257,6 +265,12 @@ paths.
     list/binary length walk that no shipping BIF exercises). The
     `inventory` dev-dependency is required precisely because the default
     expansion emits `::inventory::submit!`.
+
+- **Typed synchronous runtime tests** (`tests/typed_sync.rs`) call both the
+  registry shim and fast wrapper. They cover owned and borrowed decode, typed
+  return encoding, `badarg`, reduction charging on conversion failure, and the
+  raw `Term` escape hatch. The assembled native-extension example covers the
+  same path through the one-dependency SDK facade with a real BEAM caller.
 
 - The B3 rewrite of `dreamvm-bif-erlang` is the real integration test:
   every shipped BIF compiles and dispatches through the live
@@ -328,9 +342,8 @@ release but need v0.4 attention.
   interpreter bugs faster; deferred as a hardening item (trigger: production
   hardening sweep or a real interpreter mis-dispatch surfaces).
 
-- **`is_result_return` is a name-only heuristic**. The macro recognises
-  `Result<Term, _>` returns by matching the outermost path segment `Result`.
-  Type aliases (`type MyResult<T> = Result<T, Exception>`) and qualified paths
-  (`std::result::Result`) are treated as bare `Term` returns, not
-  `Result`-returns. BIF authors must use the unqualified `Result` ident for
-  the heuristic to fire correctly.
+- **`is_result_return` is a syntax heuristic.** The macro recognises a return
+  whose final path segment is `Result`, including `std::result::Result`.
+  Opaque type aliases cannot be resolved by a proc macro and are treated as
+  bare return values. BIF authors should spell `Result<T, Exception>` at this
+  boundary.

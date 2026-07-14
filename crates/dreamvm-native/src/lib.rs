@@ -218,19 +218,29 @@ pub mod bif {
     //! Add [`register_nif_interception`](crate::register_nif_interception) when
     //! keeping an unchanged NIF wrapper module.
     //!
-    //! A regular BIF receives [`Term`] values. Set `wants_env = true` and take
-    //! `&mut dyn `[`EnvOps`] as the first argument when the body needs
-    //! non-suspending VM effects such as send, monitor, or timers. Long blocking
-    //! work uses `schedule = "dirty_cpu"` or `"dirty_io"` and takes owned codec
-    //! arguments plus a trailing [`CancelToken`].
+    //! A regular BIF names ordinary codec types in its signature. Owned
+    //! arguments implement [`Decode`](crate::codec::Decode), borrowed `&str`
+    //! and `&[u8]` arguments use [`DecodeRef`](crate::codec::DecodeRef), and the
+    //! return value implements [`Encode`](crate::codec::Encode). A conversion
+    //! failure raises BEAM's ordinary `badarg` before the body runs.
     //!
-    //! Use [`decode_arg`] to convert a raw argument through the public codec
-    //! and [`encode_return`] to return an encodable Rust value. This is useful
-    //! for types such as [`Resource`](crate::resources::Resource), whose BEAM
-    //! representation should stay opaque to the BIF body.
+    //! Use [`Term`] for an argument or return value when the body deliberately
+    //! needs the raw representation. [`decode_arg`] and [`encode_return`] remain
+    //! available for dynamic conversions inside that escape hatch.
+    //!
+    //! Set `wants_env = true` and take `&mut dyn `[`EnvOps`] as the first
+    //! argument when the body needs non-suspending VM effects such as send,
+    //! monitor, or timers. Long blocking work uses `schedule = "dirty_cpu"` or
+    //! `"dirty_io"`; dirty arguments must be owned and the function takes a
+    //! trailing [`CancelToken`].
     //!
     //! ```
     //! use dreamvm_native::prelude::*;
+    //!
+    //! #[bif(module = "Elixir.MyApp.Native", name = "increment", arity = 1, cost = 1)]
+    //! fn increment(value: u64) -> u64 {
+    //!     value + 1
+    //! }
     //!
     //! #[bif(
     //!     module = "Elixir.MyApp.Native",
@@ -252,7 +262,8 @@ pub mod bif {
     //!
     //! `#[bif]` keeps the function body as a hidden inner function and adds a
     //! dispatch shim, reduction-cost function, metadata constants, panic
-    //! isolation, and link-time registration. Dirty functions additionally
+    //! isolation, and link-time registration. Synchronous functions decode
+    //! just before the call and encode their result on return. Dirty functions
     //! decode owned arguments before handing the body to the blocking pool.
     //!
     //! ## Cancellation
@@ -490,13 +501,12 @@ pub mod config {
     //!     cost = 1,
     //!     wants_env = true
     //! )]
-    //! fn pool_size(env: &mut dyn EnvOps) -> Term {
-    //!     match config::pool_size(env) {
-    //!         Ok(size) => Term::int(size as i64),
-    //!         Err(AppEnvError::Undefined { .. }) => Term::atom(Atom::known("undefined")),
-    //!         Err(AppEnvError::Decode { .. }) => Term::atom(Atom::known("bad_config")),
-    //!         Err(AppEnvError::Lookup { .. }) => Term::atom(Atom::known("config_unavailable")),
-    //!     }
+    //! fn pool_size(env: &mut dyn EnvOps) -> Result<u64, Exception> {
+    //!     config::pool_size(env).map_err(|error| match error {
+    //!         AppEnvError::Undefined { .. } => Exception::error(Term::atom(Atom::known("undefined"))),
+    //!         AppEnvError::Decode { .. } => Exception::error(Term::atom(Atom::known("bad_config"))),
+    //!         AppEnvError::Lookup { .. } => Exception::error(Term::atom(Atom::known("config_unavailable"))),
+    //!     })
     //! }
     //! ```
     //!

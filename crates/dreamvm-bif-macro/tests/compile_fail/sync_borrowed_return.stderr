@@ -1,0 +1,5 @@
+error: a typed BIF return value must be owned and implement `Encode`; return `String` or `Bytes` instead of a borrowed value
+ --> tests/compile_fail/sync_borrowed_return.rs:4:16
+  |
+4 | fn borrow() -> &'static str {
+  |                ^^^^^^^^^^^^

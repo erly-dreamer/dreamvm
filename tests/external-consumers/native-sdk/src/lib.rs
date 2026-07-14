@@ -24,6 +24,16 @@ fn echo(value: Term) -> Result<Term, Exception> {
 
 #[bif(
     module = "Elixir.NativeSdkConsumer.Nif",
+    name = "increment",
+    arity = 1,
+    cost = 1
+)]
+fn increment(value: u64) -> u64 {
+    value + 1
+}
+
+#[bif(
+    module = "Elixir.NativeSdkConsumer.Nif",
     name = "self",
     arity = 0,
     cost = 1,
@@ -195,13 +205,18 @@ pub mod config {
     cost = 1,
     wants_env = true
 )]
-fn configured_pool_size(env: &mut dyn EnvOps) -> Term {
-    match config::pool_size(env) {
-        Ok(size) => Term::int(size as i64),
-        Err(AppEnvError::Undefined { .. }) => Term::atom(Atom::known("undefined")),
-        Err(AppEnvError::Decode { .. }) => Term::atom(Atom::known("bad_config")),
-        Err(AppEnvError::Lookup { .. }) => Term::atom(Atom::known("config_unavailable")),
-    }
+fn configured_pool_size(env: &mut dyn EnvOps) -> Result<u64, Exception> {
+    config::pool_size(env).map_err(|error| match error {
+        AppEnvError::Undefined { .. } => {
+            Exception::error(Term::atom(Atom::known("undefined")))
+        }
+        AppEnvError::Decode { .. } => {
+            Exception::error(Term::atom(Atom::known("bad_config")))
+        }
+        AppEnvError::Lookup { .. } => {
+            Exception::error(Term::atom(Atom::known("config_unavailable")))
+        }
+    })
 }
 
 #[resource(name = "native_sdk_consumer_cache")]

@@ -283,8 +283,9 @@ Resources are local handles, not serialized values. ETF encoding and Erlang
 distribution reject resource terms. Send portable data or a pid/reference
 protocol when another node needs to interact with the resource.
 
-Inside a synchronous `#[bif]`, use `decode_arg` to recover a typed resource
-from its raw argument and `encode_return` when creating one. The
+A synchronous `#[bif]` can name `Resource<T>` directly in its arguments and
+return type. The macro decodes and encodes the opaque handle without exposing
+its raw term representation. The
 [native extension example](../../examples/native-extension/) passes one
 resource through several BEAM calls and reads the shared Rust state each time.
 

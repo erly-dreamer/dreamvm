@@ -40,20 +40,19 @@ A DREAM component BIF that needs process effects opts into an environment:
 fn notify_later(
     env: &mut dyn EnvOps,
     destination: Term,
-    delay_ms: Term,
+    delay_ms: u64,
     message: Term,
 ) -> Result<Term, Exception> {
-    let ReprView::Int(delay_ms) = delay_ms.view() else {
-        return Err(Exception::badarg_no_interner());
-    };
-    if delay_ms < 0 {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    let timer = env.send_after(&destination, delay_ms as u64, message)?;
+    let timer = env.send_after(&destination, delay_ms, message)?;
     Ok(Term::reference(dreamvm_term::Ref::new(timer)))
 }
 ```
+
+The macro decodes the typed `u64` before entering the body. A negative or
+non-integer BEAM argument raises `badarg`. The two `Term` arguments are
+intentional escape hatches because this BIF forwards arbitrary BEAM values.
+Typed synchronous arguments may also borrow `&str` or `&[u8]`; those views
+cannot escape the call. Return values must be owned and implement `Encode`.
 
 `EnvOps` exposes non-suspending effects such as process identity, sending,
 links and monitors, timers, local registration, process flags, reduction

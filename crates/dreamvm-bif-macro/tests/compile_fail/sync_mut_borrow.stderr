@@ -1,0 +1,5 @@
+error: a synchronous typed BIF argument may borrow immutably (`&str` or `&[u8]`) or own its decoded value, but it cannot borrow a BEAM term mutably
+ --> tests/compile_fail/sync_mut_borrow.rs:4:18
+  |
+4 | fn mutate(value: &mut str) -> usize {
+  |                  ^^^^^^^^

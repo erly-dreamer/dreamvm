@@ -1,0 +1,130 @@
+//! Runtime coverage for typed synchronous `#[bif]` signatures.
+
+use dreamvm_bif_macro::bif;
+use dreamvm_bif_traits::{BifProcess, EnvOps, SchedulingPolicy};
+use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_term::Term;
+
+#[bif(module = "typed_sync_test", name = "add", arity = 2, cost = 1)]
+fn typed_add(left: u64, right: u64) -> u64 {
+    left + right
+}
+
+#[bif(module = "typed_sync_test", name = "describe", arity = 1, cost = 1)]
+fn typed_describe(value: &str) -> Result<(String, u64), Exception> {
+    Ok((value.to_owned(), value.len() as u64))
+}
+
+#[bif(module = "typed_sync_test", name = "raw_echo", arity = 1, cost = 1)]
+fn raw_echo(value: Term) -> Term {
+    value
+}
+
+#[bif(
+    module = "typed_sync_test",
+    name = "with_env",
+    arity = 1,
+    cost = 1,
+    wants_env = true
+)]
+fn typed_with_env(_env: &mut dyn EnvOps, value: u64) -> u64 {
+    value + 1
+}
+
+struct TestPolicy;
+
+impl SchedulingPolicy for TestPolicy {
+    const COST_MULTIPLIER_NUMERATOR: u32 = 1;
+    const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
+}
+
+#[derive(Default)]
+struct TestProcess {
+    exception: Option<Exception>,
+    charged: u32,
+}
+
+impl BifProcess for TestProcess {
+    type Ctx<'a> = ();
+
+    fn set_exception(&mut self, exc: Exception) {
+        self.exception = Some(exc);
+    }
+
+    fn charge_reductions(&mut self, cost: u32) {
+        self.charged += cost;
+    }
+
+    fn apply_fun(
+        &mut self,
+        _fun_term: &Term,
+        _args: &[Term],
+        _ctx: Option<&mut Self::Ctx<'_>>,
+    ) -> Result<Term, Exception> {
+        unreachable!("the typed signature tests do not call a BEAM fun")
+    }
+}
+
+fn returned(outcome: NativeOutcome) -> Term {
+    match outcome {
+        NativeOutcome::Return(term) => term,
+        _ => panic!("expected a synchronous return"),
+    }
+}
+
+#[test]
+fn shim_decodes_owned_and_borrowed_arguments_and_encodes_returns() {
+    assert_eq!(
+        returned(typed_add_shim(&[Term::int(20), Term::int(22)])),
+        Term::int(42)
+    );
+
+    let result = returned(typed_describe_shim(&[Term::binary(b"hello".to_vec())]));
+    let fields = result.as_tuple().expect("typed tuple return");
+    assert_eq!(fields[0].as_binary().expect("string binary"), b"hello");
+    assert_eq!(fields[1].as_int(), Some(5));
+}
+
+#[test]
+fn decode_failure_becomes_badarg_before_the_body_runs() {
+    let outcome = typed_add_shim(&[Term::nil(), Term::int(1)]);
+    let NativeOutcome::Except(exception) = outcome else {
+        panic!("expected decode failure");
+    };
+    assert_eq!(
+        exception
+            .value
+            .as_atom()
+            .expect("badarg atom")
+            .atom()
+            .as_str(),
+        "badarg"
+    );
+}
+
+#[test]
+fn fast_wrapper_preserves_costs_and_records_decode_errors() {
+    let mut process = TestProcess::default();
+    let result = typed_add_bif::<TestPolicy, _>(&mut process, &[Term::int(20), Term::int(22)]);
+    assert_eq!(result, Term::int(42));
+    assert_eq!(process.charged, 1);
+    assert!(process.exception.is_none());
+
+    let result = typed_add_bif::<TestPolicy, _>(&mut process, &[Term::nil(), Term::int(1)]);
+    assert_eq!(result, Term::NON_VALUE);
+    assert_eq!(process.charged, 2);
+    assert_eq!(
+        process
+            .exception
+            .as_ref()
+            .and_then(|exception| exception.value.as_atom())
+            .map(|atom| atom.atom().as_str()),
+        Some("badarg"),
+    );
+}
+
+#[test]
+fn raw_terms_remain_an_escape_hatch() {
+    let value = Term::tuple(vec![Term::int(1), Term::int(2)]);
+    assert_eq!(returned(raw_echo_shim(std::slice::from_ref(&value))), value);
+}

@@ -14,6 +14,10 @@ fit together like this:
 - `#[resource]` gives a Rust type an opaque, reference-counted BEAM handle.
 - `#[app_env]` generates typed readers for the live application environment.
 
+The BIF signatures name `u64` and `Resource<Counter>` directly. DREAM applies
+the same term codec used by messages and imports, so the body does not unpack
+raw terms or type-erased resource handles.
+
 Read [`native/extension/src/lib.rs`](native/extension/src/lib.rs) first. The
 small Erlang caller in
 [`src/native_extension_demo.erl`](src/native_extension_demo.erl) shows the

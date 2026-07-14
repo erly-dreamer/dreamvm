@@ -31,17 +31,19 @@ not.
 runs in the calling BEAM process, using that process's reductions and failure
 context. It is not a new process.
 
-A normal BIF receives raw `Term` values and returns a term or exception. Add
-`wants_env = true` and an `&mut dyn EnvOps` argument when the function needs
-non-suspending effects such as sending a message, reading its pid, or arming a
-timer. This environment cannot wait. A normal BIF must not perform blocking
-I/O, wait on a lock or condition variable, or call `Handle::block_on`.
+A normal BIF accepts `Decode` values and returns an `Encode` value or
+`Result<T, Exception>`. Borrowed `&str` and `&[u8]` arguments use `DecodeRef`
+and remain valid only until the BIF returns. A decode failure becomes BEAM's
+ordinary `badarg` before the body runs. Use raw `Term` arguments or returns
+only when the function genuinely needs to inspect or construct a dynamic term;
+`decode_arg` and `encode_return` remain available inside that escape hatch.
 
-Use `decode_arg` to decode a raw argument through the ordinary codec and
-`encode_return` to return an encodable value. They keep resources and other
-typed values out of the raw term representation. The checked
-[native extension example](../../examples/native-extension/) combines those
-helpers with `#[resource]` and a typed `#[app_env]` reader.
+Add `wants_env = true` and an `&mut dyn EnvOps` argument when the function
+needs non-suspending effects such as sending a message, reading its pid, or
+arming a timer. This environment cannot wait. A normal BIF must not perform
+blocking I/O, wait on a lock or condition variable, or call `Handle::block_on`.
+The checked [native extension example](../../examples/native-extension/)
+combines typed signatures with `#[resource]` and a typed `#[app_env]` reader.
 
 For longer native work tied to one BIF call, use `schedule = "dirty_cpu"` or
 `schedule = "dirty_io"`. During normal VM dispatch, the generated wrapper

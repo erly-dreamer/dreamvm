@@ -7,11 +7,17 @@
 //! ## Usage
 //!
 //! ```text
-//! #[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 2, cost = 1)]
-//! fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
-//!     // body
+//! #[dreamvm_bif_macro::bif(module = "math", name = "add", arity = 2, cost = 1)]
+//! fn add(a: i64, b: i64) -> i64 {
+//!     a + b
 //! }
 //! ```
+//!
+//! Synchronous functions may accept owned `Decode` values or immutable
+//! `DecodeRef` borrows such as `&str` and `&[u8]`. Their owned return value is
+//! encoded automatically. A conversion failure becomes `error:badarg` before
+//! the body runs. Spell an argument or return as `Term` to use the raw
+//! representation deliberately.
 //!
 //! ## `_inner` / `_shim` suffix convention
 //!
@@ -52,9 +58,9 @@
 //! ) -> NativeOutcome
 //! ```
 //!
-//! The shim asserts arity (`debug_assert_eq!`), clones args out of the slice,
-//! and calls `_inner`. It does NOT charge reductions or catch panics; those
-//! live on the `_bif` wrapper used by the pool/JIT dispatch path.
+//! The shim asserts arity (`debug_assert_eq!`), decodes typed arguments, calls
+//! `_inner`, and encodes typed returns. It does NOT charge reductions or catch
+//! panics; those live on the `_bif` wrapper used by the pool/JIT dispatch path.
 //!
 //! **Intended callers**: `BIF_REGISTRY` and `PROCESS_BIF_REGISTRY` field
 //! initialisers (`func: bif_X_shim`). That is the only sanctioned call site.
@@ -91,7 +97,8 @@
 //!
 //! ## Generated code shape (normal BIF)
 //!
-//! For the example above the macro emits approximately:
+//! For a raw `fn bif_add(a: Term, b: Term) -> Result<Term, Exception>` body,
+//! the macro emits approximately:
 //!
 //! ```text
 //! // 1. Inner function -- user body unchanged, renamed.
@@ -263,21 +270,26 @@ use cost::CostExpr;
 ///
 /// - `module = "<erlang-module>"` -- the BEAM module name (e.g. `"erlang"`).
 /// - `name = "<function-name>"` -- the BEAM function name (e.g. `"+"`).
-/// - `arity = <N>` -- the BEAM arity; must match the Rust parameter count.
+/// - `arity = <N>` -- the BEAM arity; must match the Rust parameter count after
+///   excluding an environment, process context, or dirty cancel token.
 /// - `cost = <expr>` -- reduction cost; literal integer or DSL string.
 ///
 /// ## Optional attributes
 ///
-/// None at v0.2. Deferred extensions are documented in the crate scope doc.
+/// - `wants_env = true` -- prepend `&mut dyn EnvOps` for non-suspending VM
+///   effects.
+/// - `wants_process = true` -- use the lower component process/table form.
+/// - `schedule = "dirty_cpu" | "dirty_io"` -- decode owned arguments and run
+///   blocking work through the dirty scheduler contract.
 ///
 /// ## Consumer requirements
 ///
-/// The consumer crate must have `dreamvm-bif-traits`, `dreamvm-term`,
-/// `dreamvm-error`, `erly-symbols`, and -- for normal (non-process) BIFs that
-/// emit an `inventory::submit!` registration -- `inventory` as dependencies.
-/// The macro generates code that references types from those crates by
-/// absolute path; the `inventory` reference is macro-generated only, so it
-/// will not show up in a source grep of the consumer crate.
+/// Application crates should depend on `dreamvm-native`; generated paths then
+/// route through its hidden implementation facade, including the typed codec.
+/// Lower component crates instead provide the component dependencies named by
+/// the expansion (`dreamvm-bif-traits`, `dreamvm-term`, `dreamvm-error`,
+/// `erly-symbols`, `dreamvm-nif` when typed signatures are used, and
+/// `inventory` for registration).
 #[proc_macro_attribute]
 pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attr2 = TokenStream2::from(attr);
@@ -790,6 +802,17 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         all_param_types.clone()
     };
 
+    if !args.schedule.is_dirty() {
+        for ty in &erlang_param_types {
+            if matches!(ty, Type::Reference(reference) if reference.mutability.is_some()) {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "a synchronous typed BIF argument may borrow immutably (`&str` or `&[u8]`) or own its decoded value, but it cannot borrow a BEAM term mutably",
+                ));
+            }
+        }
+    }
+
     let orig_name = &user_fn.sig.ident;
     let inner_name = format_ident!("{}_inner", orig_name);
     let wrapper_name = format_ident!("{}_bif", orig_name);
@@ -797,19 +820,27 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     let shim_name = format_ident!("{}_shim", orig_name);
 
     let inner_fn = build_inner_fn(&user_fn, &inner_name);
-    let cost_fn = build_cost_fn(
-        &cost_fn_name,
-        &erlang_param_names,
-        &erlang_param_types,
-        &args.cost,
-    )?;
+    let cost_fn = build_cost_fn(&cost_fn_name, &erlang_param_names, &args.cost)?;
 
     let is_result = is_result_return(&user_fn.sig.output);
     // `is_bif_return` is true when the inner function already returns
-    // `Result<NativeOutcome, Exception>` (chunk 5 of the trap-state-on-process
-    // refactor, task #4). In that case the shim must NOT apply
-    // `.map(NativeOutcome::Term)` -- the result is already the correct type.
+    // `Result<NativeOutcome, Exception>`. In that case the shim must not wrap
+    // the success value again: it is already the complete return/trap outcome.
     let is_native_outcome = is_native_outcome_result(&user_fn.sig.output);
+    // Synchronous BIFs may expose codec values directly. Raw `Term` remains
+    // the explicit escape hatch. Dirty BIFs keep their separate owned-argument,
+    // raw-return contract because their body crosses a thread boundary.
+    let typed_sync_return = !args.schedule.is_dirty()
+        && !is_native_outcome
+        && return_value_type(&user_fn.sig.output).is_some_and(|ty| !is_raw_term_type(ty));
+    if typed_sync_return
+        && let Some(ty @ Type::Reference(_)) = return_value_type(&user_fn.sig.output)
+    {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "a typed BIF return value must be owned and implement `Encode`; return `String` or `Bytes` instead of a borrowed value",
+        ));
+    }
     // The FAST entry (`bif_X_bif`, the monomorphized pool/JIT wrapper returning
     // a bare `Term`) is emitted ONLY for pure/non-trapping BIFs -- selected
     // statically here at macro-expansion, no runtime branch. A trapping/HO BIF
@@ -846,10 +877,12 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             &cost_fn_name,
             &caller,
             &erlang_param_names,
+            &erlang_param_types,
             &table,
             table_type,
             args.arity,
             is_result,
+            typed_sync_return,
         )
     } else {
         build_wrapper_fn(
@@ -857,8 +890,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             &inner_name,
             &cost_fn_name,
             &erlang_param_names,
+            &erlang_param_types,
             args.arity,
             is_result,
+            typed_sync_return,
         )
     };
 
@@ -896,9 +931,12 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             caller_name
                 .as_ref()
                 .expect("wants_env implies an env param"),
+            &erlang_param_names,
+            &erlang_param_types,
             args.arity,
             is_result,
             is_native_outcome,
+            typed_sync_return,
         )
     } else if args.schedule.is_dirty() {
         build_dirty_shim_fn(
@@ -917,12 +955,14 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             args.wants_process,
             caller_name.as_ref(),
             &erlang_param_names,
+            &erlang_param_types,
             table_name.as_ref(),
             all_param_types.last().map(|v| &**v),
             all_param_types.first().map(|v| &**v),
             args.arity,
             is_result,
             is_native_outcome,
+            typed_sync_return,
         )
     };
 
@@ -1089,6 +1129,47 @@ fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
 // on the policy-aware `bif_X_bif` wrapper for the dispatch-loop path.
 // ---------------------------------------------------------------------------
 
+/// Decode synchronous BIF arguments according to their declared Rust types.
+///
+/// A raw `Term` is cloned unchanged. Borrowed types use `DecodeRef` and remain
+/// valid only for the inner call. Every other type uses `Decode`. `on_error`
+/// is emitted inside the conversion failure arm and may refer to `__e`.
+fn build_sync_arg_decodes(
+    param_names: &[Ident],
+    param_types: &[&Type],
+    on_error: &TokenStream2,
+) -> Vec<TokenStream2> {
+    param_names
+        .iter()
+        .zip(param_types.iter())
+        .enumerate()
+        .map(|(index, (name, ty))| {
+            if is_raw_term_type(ty) {
+                return quote! { let #name = args[#index].clone(); };
+            }
+            let decode = if matches!(ty, Type::Reference(_)) {
+                quote! {
+                    ::dreamvm_nif::DecodeRef::decode_ref(
+                        ::dreamvm_nif::TermRef::new(&args[#index]),
+                    )
+                }
+            } else {
+                quote! {
+                    ::dreamvm_nif::Decode::decode(
+                        ::dreamvm_nif::TermRef::new(&args[#index]),
+                    )
+                }
+            };
+            quote! {
+                let #name: #ty = match #decode {
+                    ::std::result::Result::Ok(__value) => __value,
+                    ::std::result::Result::Err(__e) => { #on_error }
+                };
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_shim_fn(
     shim_name: &Ident,
@@ -1096,30 +1177,32 @@ fn build_shim_fn(
     wants_process: bool,
     caller_name: Option<&Ident>,
     erlang_param_names: &[Ident],
+    erlang_param_types: &[&Type],
     table_name: Option<&Ident>,
     table_type: Option<&Type>,
     caller_type: Option<&Type>,
     arity: u32,
     is_result: bool,
     is_native_outcome: bool,
+    typed_return: bool,
 ) -> TokenStream2 {
-    let _ = erlang_param_names; // names only matter inside build_inner_fn's body
-    let arg_indices: Vec<usize> = (0..arity as usize).collect();
+    let decode_error = quote! {
+        return ::dreamvm_error::NativeOutcome::Except(::core::convert::Into::into(__e));
+    };
+    let arg_decodes = build_sync_arg_decodes(erlang_param_names, erlang_param_types, &decode_error);
     let raw_call = if wants_process {
         let caller = caller_name.expect("wants_process implies caller_name");
         let table = table_name.expect("wants_process implies table_name");
         quote! {
             #inner_name(
                 #caller,
-                #( args[#arg_indices].clone(), )*
+                #( #erlang_param_names, )*
                 #table,
             )
         }
     } else {
         quote! {
-            #inner_name(
-                #( args[#arg_indices].clone(), )*
-            )
+            #inner_name( #( #erlang_param_names, )* )
         }
     };
     // The shim (FULL entry) returns `NativeOutcome` directly -- the outcome
@@ -1139,11 +1222,28 @@ fn build_shim_fn(
             }
         }
     } else if is_result {
-        quote! {
-            match #raw_call {
-                ::std::result::Result::Ok(__t) => ::dreamvm_error::NativeOutcome::Return(__t),
-                ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+        if typed_return {
+            quote! {
+                match #raw_call {
+                    ::std::result::Result::Ok(__value) => ::dreamvm_error::NativeOutcome::Return(
+                        ::dreamvm_nif::encode_owned_to_term(__value),
+                    ),
+                    ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+                }
             }
+        } else {
+            quote! {
+                match #raw_call {
+                    ::std::result::Result::Ok(__term) => ::dreamvm_error::NativeOutcome::Return(__term),
+                    ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+                }
+            }
+        }
+    } else if typed_return {
+        quote! {
+            ::dreamvm_error::NativeOutcome::Return(
+                ::dreamvm_nif::encode_owned_to_term(#raw_call),
+            )
         }
     } else {
         quote! { ::dreamvm_error::NativeOutcome::Return(#raw_call) }
@@ -1179,6 +1279,7 @@ fn build_shim_fn(
                     "BIF {} called with wrong argument count",
                     stringify!(#shim_name),
                 );
+                #(#arg_decodes)*
                 #inner_call
             }
         }
@@ -1205,6 +1306,7 @@ fn build_shim_fn(
                     "BIF {} called with wrong argument count",
                     stringify!(#shim_name),
                 );
+                #(#arg_decodes)*
                 #inner_call
             }
         }
@@ -1221,19 +1323,26 @@ fn build_shim_fn(
 // holds `&mut` of the process the register file lives in.
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn build_env_shim_fn(
     shim_name: &Ident,
     inner_name: &Ident,
     env_name: &Ident,
+    erlang_param_names: &[Ident],
+    erlang_param_types: &[&Type],
     arity: u32,
     is_result: bool,
     is_native_outcome: bool,
+    typed_return: bool,
 ) -> TokenStream2 {
-    let arg_indices: Vec<usize> = (0..arity as usize).collect();
+    let decode_error = quote! {
+        return ::dreamvm_error::NativeOutcome::Except(::core::convert::Into::into(__e));
+    };
+    let arg_decodes = build_sync_arg_decodes(erlang_param_names, erlang_param_types, &decode_error);
     let raw_call = quote! {
         #inner_name(
             #env_name,
-            #( args[#arg_indices].clone(), )*
+            #( #erlang_param_names, )*
         )
     };
     let inner_call = if is_native_outcome {
@@ -1244,11 +1353,28 @@ fn build_env_shim_fn(
             }
         }
     } else if is_result {
-        quote! {
-            match #raw_call {
-                ::std::result::Result::Ok(__t) => ::dreamvm_error::NativeOutcome::Return(__t),
-                ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+        if typed_return {
+            quote! {
+                match #raw_call {
+                    ::std::result::Result::Ok(__value) => ::dreamvm_error::NativeOutcome::Return(
+                        ::dreamvm_nif::encode_owned_to_term(__value),
+                    ),
+                    ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+                }
             }
+        } else {
+            quote! {
+                match #raw_call {
+                    ::std::result::Result::Ok(__term) => ::dreamvm_error::NativeOutcome::Return(__term),
+                    ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+                }
+            }
+        }
+    } else if typed_return {
+        quote! {
+            ::dreamvm_error::NativeOutcome::Return(
+                ::dreamvm_nif::encode_owned_to_term(#raw_call),
+            )
         }
     } else {
         quote! { ::dreamvm_error::NativeOutcome::Return(#raw_call) }
@@ -1276,6 +1402,7 @@ fn build_env_shim_fn(
                 "BIF {} called with wrong argument count",
                 stringify!(#shim_name),
             );
+            #(#arg_decodes)*
             #inner_call
         }
     }
@@ -1501,7 +1628,6 @@ fn build_dirty_shim_fn(
 fn build_cost_fn(
     cost_fn_name: &Ident,
     param_names: &[Ident],
-    param_types: &[&Type],
     cost: &CostExpr,
 ) -> syn::Result<TokenStream2> {
     // Prefix each parameter name with `_` to suppress unused-variable warnings
@@ -1509,10 +1635,9 @@ fn build_cost_fn(
     // referenced in the body.
     let params: Vec<TokenStream2> = param_names
         .iter()
-        .zip(param_types.iter())
-        .map(|(name, ty)| {
+        .map(|name| {
             let prefixed = format_ident!("_{}", name);
-            quote! { #prefixed: &#ty }
+            quote! { #prefixed: &::dreamvm_term::Term }
         })
         .collect();
 
@@ -1531,25 +1656,25 @@ fn build_cost_fn(
 // Wrapper function
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn build_wrapper_fn(
     wrapper_name: &Ident,
     inner_name: &Ident,
     cost_fn_name: &Ident,
     param_names: &[Ident],
+    param_types: &[&Type],
     arity: u32,
     is_result: bool,
+    typed_return: bool,
 ) -> TokenStream2 {
-    // Extract each argument from the `args` slice.
-    // Term: !Copy -- must clone out of &[Term].
-    let arg_extractions: Vec<TokenStream2> = (0..arity as usize)
-        .map(|i| {
-            let name = &param_names[i];
-            quote! { let #name = args[#i].clone(); }
-        })
+    let decode_error = quote! {
+        process.set_exception(::core::convert::Into::into(__e));
+        return ::dreamvm_term::Term::NON_VALUE;
+    };
+    let arg_decodes = build_sync_arg_decodes(param_names, param_types, &decode_error);
+    let cost_args: Vec<TokenStream2> = (0..arity as usize)
+        .map(|index| quote! { &args[#index] })
         .collect();
-
-    // References passed to the cost function (matching `_name` parameter names).
-    let cost_args: Vec<TokenStream2> = param_names.iter().map(|n| quote! { &#n }).collect();
 
     // Panic-to-exception conversion, emitted inline.
     //
@@ -1580,12 +1705,20 @@ fn build_wrapper_fn(
     };
 
     let call_and_convert = if is_result {
+        let call = if typed_return {
+            quote! {
+                #inner_name(#(#param_names),*)
+                    .map(::dreamvm_nif::encode_owned_to_term)
+            }
+        } else {
+            quote! { #inner_name(#(#param_names),*) }
+        };
         quote! {
             let __result = ::std::panic::catch_unwind(
-                ::std::panic::AssertUnwindSafe(|| #inner_name(#(#param_names),*))
+                ::std::panic::AssertUnwindSafe(|| #call)
             );
             match __result {
-                Ok(Ok(t)) => t,
+                Ok(Ok(__term)) => __term,
                 Ok(Err(exc)) => {
                     process.set_exception(exc);
                     ::dreamvm_term::Term::NON_VALUE
@@ -1597,12 +1730,19 @@ fn build_wrapper_fn(
             }
         }
     } else {
+        let call = if typed_return {
+            quote! {
+                ::dreamvm_nif::encode_owned_to_term(#inner_name(#(#param_names),*))
+            }
+        } else {
+            quote! { #inner_name(#(#param_names),*) }
+        };
         quote! {
             let __result = ::std::panic::catch_unwind(
-                ::std::panic::AssertUnwindSafe(|| #inner_name(#(#param_names),*))
+                ::std::panic::AssertUnwindSafe(|| #call)
             );
             match __result {
-                Ok(t) => t,
+                Ok(__term) => __term,
                 Err(_payload) => {
                     process.set_exception(#panic_to_exc);
                     ::dreamvm_term::Term::NON_VALUE
@@ -1639,8 +1779,6 @@ fn build_wrapper_fn(
                 "BIF {} called with wrong argument count",
                 stringify!(#wrapper_name),
             );
-            #(#arg_extractions)*
-
             let __raw_cost: u32 = #cost_fn_name(#(#cost_args),*);
             // Scale the raw cost by the pool's multiplier constants. For
             // LatencyPolicy (1/1) this folds to a no-op; for ThroughputPolicy
@@ -1653,6 +1791,7 @@ fn build_wrapper_fn(
                 .unwrap_or(0);
             process.charge_reductions(__cost);
 
+            #(#arg_decodes)*
             #call_and_convert
         }
     }
@@ -1702,21 +1841,21 @@ fn build_process_wrapper_fn(
     cost_fn_name: &Ident,
     caller_name: &Ident,
     erlang_param_names: &[Ident],
+    erlang_param_types: &[&Type],
     table_name: &Ident,
     table_type: &Type,
     arity: u32,
     is_result: bool,
+    typed_return: bool,
 ) -> TokenStream2 {
-    // Extract each Erlang argument from the `args` slice.
-    let arg_extractions: Vec<TokenStream2> = (0..arity as usize)
-        .map(|i| {
-            let name = &erlang_param_names[i];
-            quote! { let #name = args[#i].clone(); }
-        })
+    let decode_error = quote! {
+        process.set_exception(::core::convert::Into::into(__e));
+        return ::dreamvm_term::Term::NON_VALUE;
+    };
+    let arg_decodes = build_sync_arg_decodes(erlang_param_names, erlang_param_types, &decode_error);
+    let cost_args: Vec<TokenStream2> = (0..arity as usize)
+        .map(|index| quote! { &args[#index] })
         .collect();
-
-    // References passed to the cost function.
-    let cost_args: Vec<TokenStream2> = erlang_param_names.iter().map(|n| quote! { &#n }).collect();
 
     // Inline panic-to-exception conversion (same as the normal wrapper).
     let panic_to_exc = quote! {
@@ -1746,12 +1885,20 @@ fn build_process_wrapper_fn(
     };
 
     let call_and_convert = if is_result {
+        let call = if typed_return {
+            quote! {
+                #inner_name(#(#inner_call_args),*)
+                    .map(::dreamvm_nif::encode_owned_to_term)
+            }
+        } else {
+            quote! { #inner_name(#(#inner_call_args),*) }
+        };
         quote! {
             let __result = ::std::panic::catch_unwind(
-                ::std::panic::AssertUnwindSafe(|| #inner_name(#(#inner_call_args),*))
+                ::std::panic::AssertUnwindSafe(|| #call)
             );
             match __result {
-                Ok(Ok(t)) => t,
+                Ok(Ok(__term)) => __term,
                 Ok(Err(exc)) => {
                     process.set_exception(exc);
                     ::dreamvm_term::Term::NON_VALUE
@@ -1763,12 +1910,19 @@ fn build_process_wrapper_fn(
             }
         }
     } else {
+        let call = if typed_return {
+            quote! {
+                ::dreamvm_nif::encode_owned_to_term(#inner_name(#(#inner_call_args),*))
+            }
+        } else {
+            quote! { #inner_name(#(#inner_call_args),*) }
+        };
         quote! {
             let __result = ::std::panic::catch_unwind(
-                ::std::panic::AssertUnwindSafe(|| #inner_name(#(#inner_call_args),*))
+                ::std::panic::AssertUnwindSafe(|| #call)
             );
             match __result {
-                Ok(t) => t,
+                Ok(__term) => __term,
                 Err(_payload) => {
                     process.set_exception(#panic_to_exc);
                     ::dreamvm_term::Term::NON_VALUE
@@ -1807,8 +1961,6 @@ fn build_process_wrapper_fn(
                 "process-aware BIF {} called with wrong argument count",
                 stringify!(#wrapper_name),
             );
-            #(#arg_extractions)*
-
             let __raw_cost: u32 = #cost_fn_name(#(#cost_args),*);
             let __cost: u32 = __raw_cost
                 .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
@@ -1816,6 +1968,7 @@ fn build_process_wrapper_fn(
                 .unwrap_or(0);
             process.charge_reductions(__cost);
 
+            #(#arg_decodes)*
             #call_and_convert
         }
     }
@@ -1824,6 +1977,51 @@ fn build_process_wrapper_fn(
 // ---------------------------------------------------------------------------
 // Return type introspection
 // ---------------------------------------------------------------------------
+
+/// Return the value produced on the success path.
+///
+/// For `Result<T, E>` this is `T`; for a bare return it is that type. An
+/// omitted return type keeps the legacy compile-time mismatch instead of
+/// silently assigning a BEAM representation to Rust's unit value.
+fn return_value_type(ret: &ReturnType) -> Option<&Type> {
+    let ReturnType::Type(_, ty) = ret else {
+        return None;
+    };
+    let Type::Path(path) = ty.as_ref() else {
+        return Some(ty);
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return Some(ty);
+    };
+    if segment.ident != "Result" {
+        return Some(ty);
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return Some(ty);
+    };
+    arguments.args.iter().find_map(|argument| match argument {
+        syn::GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    })
+}
+
+/// Whether a declared type is the raw VM `Term` escape hatch.
+///
+/// The macro runs before type resolution, so the final path segment is the
+/// strongest information available. This accepts `Term`,
+/// `dreamvm_term::Term`, and the SDK prelude's `Term` uniformly.
+fn is_raw_term_type(ty: &Type) -> bool {
+    match ty {
+        Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "Term"),
+        Type::Group(group) => is_raw_term_type(&group.elem),
+        Type::Paren(paren) => is_raw_term_type(&paren.elem),
+        _ => false,
+    }
+}
 
 /// Returns `true` if the return type is `Result<_, _>`.
 ///
@@ -1848,10 +2046,9 @@ fn is_result_return(ret: &ReturnType) -> bool {
 /// Returns `true` if the return type is `Result<NativeOutcome, _>`.
 ///
 /// Heuristic: checks that the outermost path segment is `Result` and the
-/// first generic argument's path ends with `NativeOutcome`. Used in chunk 5 of
-/// the trap-state-on-process refactor (task #4) to detect inner functions that
-/// already produce the full `NativeOutcome` variant (including `Trap`) so the
-/// shim does not double-wrap them with `.map(NativeOutcome::Term)`.
+/// first generic argument's path ends with `NativeOutcome`. This identifies
+/// inner functions that already produce the full outcome (including `Trap`),
+/// so the shim does not wrap them as a plain returned term.
 fn is_native_outcome_result(ret: &ReturnType) -> bool {
     use syn::PathArguments;
     let ReturnType::Type(_, ty) = ret else {
