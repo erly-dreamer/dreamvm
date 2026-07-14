@@ -4,11 +4,9 @@
 //! error) and adds the blocking-tier failure modes the codec cannot
 //! express: the drive-loop modes `Connect`, `Adapter`, `RpcTimeout`,
 //! and `NodeDown`, plus the identity-validation mode `ZeroCreation`
-//! (caller `creation == 0`, ADR 0012). Per ADR 0017's
-//! API-stability commitment, the variant set is the same as the
-//! pre-split `ProcessInfoClientError`; `From<ProcessInfoError>`
-//! flattens decoder errors into the matching variants so call sites
-//! can `?`-propagate without explicit conversion.
+//! (caller `creation == 0`). `From<ProcessInfoError>` flattens
+//! decoder errors into the matching variants so call sites can
+//! `?`-propagate without explicit conversion.
 
 use std::error::Error as StdError;
 
@@ -59,7 +57,7 @@ pub enum ProcessInfoClientError {
         term: Box<Term>,
     },
 
-    /// Per-item decoder rejected the value -- the proplist arrived but a
+    /// Per-item decoder rejected the value: the proplist arrived but a
     /// specific item's value did not match its declared shape.
     #[error("decode failed for item {item:?} in {call}: {got}")]
     DecodeItem {
@@ -85,7 +83,7 @@ pub enum ProcessInfoClientError {
         call: &'static str,
     },
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]

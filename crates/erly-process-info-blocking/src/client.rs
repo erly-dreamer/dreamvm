@@ -48,17 +48,18 @@ impl ProcessInfoClient<DistConnection> {
 impl<A: Adapter> ProcessInfoClient<A> {
     /// Build a `ProcessInfoClient` from caller-supplied parts.
     ///
-    /// Used in two specific scenarios:
+    /// Used in two scenarios:
     /// 1. Tests drive the lifecycle through a recording mock adapter.
-    /// 2. Multi-family adapter sharing per ADR 0024 -- a consumer that
-    ///    already holds an authenticated `(adapter, rpc, peer_info)`
-    ///    triple chains several client constructors on a single
-    ///    connection, bypassing the per-family `connect` round-trip.
+    /// 2. Sharing an existing adapter across BIF families. A consumer
+    ///    that already holds an authenticated `(adapter, rpc,
+    ///    peer_info)` triple chains several client constructors on a
+    ///    single connection without re-running EPMD lookup and the dist
+    ///    handshake.
     ///
     /// Ordinary production callers use [`ProcessInfoClient::connect`]
     /// (standalone construction with EPMD lookup + handshake) or
     /// `erly_node_blocking::Node::start_process_info_blocking` (the
-    /// Node-bound entry point per ADR 0025).
+    /// Node-bound entry point).
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
@@ -88,7 +89,7 @@ impl<A: Adapter> ProcessInfoClient<A> {
         self.0.close();
     }
 
-    /// Query `erlang:process_info(Pid)` -- the default 17-item set.
+    /// Query `erlang:process_info(Pid)`, the default 17-item set.
     ///
     /// Returns `Ok(None)` if the process has exited (BIF returns `undefined`).
     /// The reply proplist is decoded by reading atom keys from each entry;
