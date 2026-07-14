@@ -2,16 +2,16 @@
 //!
 //! Each arm mirrors the corresponding `case` in OTP's
 //! `lib/erl_interface/src/misc/ei_printterm.c` `print_term`. Where a
-//! `Term` variant has no `ei_print_term` arm (native records), the
-//! divergence is documented in the scope doc; everything `erl_call`
-//! realistically prints is covered.
+//! `Term` variant has no `ei_print_term` arm (native records), this
+//! crate renders a structural fallback shape; everything `erl_call`
+//! realistically prints has a direct `ei` counterpart.
 
 use std::fmt::{self, Write};
 
 use erly_etf::{BigInt, BitBinary, Export, NativeRecord, NewFun, Sign, Term};
 use erly_symbols::{Pid, Port, Ref};
 
-/// `BINPRINTSIZE` from `ei_printterm.c` -- binaries and bitstrings
+/// `BINPRINTSIZE` from `ei_printterm.c`. Binaries and bitstrings
 /// print at most this many leading bytes before truncating with
 /// `,...`.
 const BINPRINTSIZE: usize = 30;
@@ -201,21 +201,20 @@ fn write_list<W: Write>(out: &mut W, elements: &[Term], tail: &Term) -> fmt::Res
     out.write_char(']')
 }
 
-/// Port of `print_string` (`ei_printterm.c`): `"`, then each byte --
-/// printable verbatim, the named C escapes (`\n \r \t \v \b \f`) as
-/// backslash pairs, anything else as `\xHH` (lowercase hex), then a
-/// closing `"`.
+/// Port of `print_string` (`ei_printterm.c`): `"`, then each byte,
+/// printable verbatim or as one of the named C escapes
+/// (`\n \r \t \v \b \f`), anything else as `\xHH` (lowercase hex),
+/// then a closing `"`.
 ///
-/// The high-byte quirk is load-bearing: `print_string` does
-/// `int c = *s;` where `s` is `char*`. On a signed-char platform (the
-/// pinned 64-bit reference host -- x86-64 / aarch64 Linux), a byte
-/// `>= 0x80` sign-extends to a NEGATIVE `int`, so `c >= ' '` is false
-/// and it falls into the escape arm. `xprintf("\\x%x", c)` then formats
-/// the sign-extended 32-bit two's-complement, e.g. byte `0xFF` prints
-/// as `\xffffffff`, byte `0x80` as `\xffffff80`. We reproduce that
-/// exactly: only bytes in `0x20..=0x7F` are emitted verbatim; bytes
-/// `0x80..=0xFF` take the `\xffffffNN` form. (This is effectively an
-/// `ei` signed-char bug, but `erl_call` fidelity means reproducing it.)
+/// `print_string` does `int c = *s;` where `s` is `char*`. On a
+/// signed-char platform (the pinned 64-bit reference host: x86-64 and
+/// aarch64 Linux), a byte `>= 0x80` sign-extends to a NEGATIVE `int`,
+/// so `c >= ' '` is false and it falls into the escape arm.
+/// `xprintf("\\x%x", c)` then formats the sign-extended 32-bit
+/// two's-complement: byte `0xFF` prints as `\xffffffff`, byte `0x80`
+/// as `\xffffff80`. This crate reproduces that exactly: only bytes in
+/// `0x20..=0x7F` are emitted verbatim; bytes `0x80..=0xFF` take the
+/// `\xffffffNN` form.
 fn write_string<W: Write>(out: &mut W, elements: &[Term]) -> fmt::Result {
     out.write_char('"')?;
     for e in elements {
@@ -359,11 +358,11 @@ fn write_pid<W: Write>(out: &mut W, p: &Pid) -> fmt::Result {
 }
 
 /// `ei`'s `#Port<%d.%d>` over `port.id`, `port.creation`
-/// (`ei_printterm.c:211`). `ei` prints the id and creation -- NOT the
+/// (`ei_printterm.c:211`). `ei` prints the id and creation, NOT the
 /// node atom. Both are printed with SIGNED `%d`; `port.id` is a 64-bit
 /// `EI_ULONGLONG` (`ei.h:252`) passed to a 32-bit `%d`, so `ei` reads
-/// only its low 32 bits and reinterprets them signed -- e.g.
-/// `0x1FFFFFFFF -> -1`. Reproduce both quirks.
+/// only its low 32 bits and reinterprets them signed (e.g.
+/// `0x1FFFFFFFF -> -1`). Reproduce both quirks.
 fn write_port<W: Write>(out: &mut W, p: &Port) -> fmt::Result {
     write!(
         out,
@@ -413,10 +412,9 @@ fn write_export<W: Write>(out: &mut W, e: &Export) -> fmt::Result {
 ///
 /// `ei` prints `closure.uniq` with `%lu` over a C `long`. For the
 /// realistic positive-hash `old_uniq` the `i32 as u32` cast is exact.
-/// A NEGATIVE `old_uniq` would sign-extend into the `long` and print as
-/// a large 64-bit unsigned value -- that 64-bit `%lu` path is the
-/// deferred item in the scope doc (`docs/crates/erly-ei-print.md`,
-/// *Deferred*: "Negative `old_uniq` closure `#Fun{}` rendering").
+/// A NEGATIVE `old_uniq` would sign-extend into the `long` and print
+/// as a large 64-bit unsigned value; that path is not reproduced here,
+/// so the rendering diverges from `ei` for negative-`old_uniq` funs.
 fn write_newfun<W: Write>(out: &mut W, nf: &NewFun) -> fmt::Result {
     write!(
         out,
@@ -436,8 +434,8 @@ fn write_newfun<W: Write>(out: &mut W, nf: &NewFun) -> fmt::Result {
 /// nothing / failing). `erl_call` RPC results do not carry native
 /// records in practice. To avoid emitting empty output for a value
 /// that did reach us, render the structural shape as a tuple-flavoured
-/// `#Record{...}` -- a best-effort, documented additive rendering, not
-/// an `ei` reproduction. See the scope doc.
+/// `#Record{...}`. This is an additive rendering, not an `ei`
+/// reproduction.
 fn write_native_record<W: Write>(out: &mut W, rec: &NativeRecord) -> fmt::Result {
     out.write_str("#Record{")?;
     write_atom(out, rec.module.as_str())?;

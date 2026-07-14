@@ -1,78 +1,97 @@
-//! Formatter for the `ei_print_term` text dialect -- the exact text
-//! OTP's `erl_call` tool prints for an RPC RESULT term.
+//! Format an [`erly_etf::Term`] as the text OTP's `erl_call` tool
+//! prints for an RPC result term. The output matches what `erl_call`
+//! emits by calling `ei_print_term` on the reply buffer, so a Rust
+//! client that wants its log lines to read like `erl_call`'s can drop
+//! a [`Term`] straight into [`print_term`].
 //!
-//! Converts one [`erly_etf::Term`] value into the human-readable text
-//! `erl_call` emits via `ei_print_term(stdout, reply.buff, &i)`,
-//! reproducing OTP's `ei`-side formatter (`ei_printterm.c`) arm for
-//! arm: atom quoting, integer / bignum / float rendering, the
-//! string-vs-integer-list distinction, tuples, lists (incl. improper
-//! tails), maps, binaries, bitstrings, pids / ports / refs, and funs.
+//! ## Quick start
 //!
-//! ## This is NOT the Erlang shell / `io:format("~p")` printer
+//! ```
+//! use erly_ei_print::{print_term, Term};
+//! use erly_symbols::Atom;
 //!
-//! `ei_print_term` is `ei`'s own poorer formatter, not OTP's
-//! `io_lib:print`. It differs in several deliberate ways that a
-//! consumer aiming for `erl_call` fidelity must reproduce, not
-//! "improve":
+//! let reply = Term::Tuple(vec![
+//!     Term::Atom(Atom::known("ok")),
+//!     Term::List {
+//!         elements: b"hi".iter().map(|&b| Term::SmallInteger(b)).collect(),
+//!         tail: Box::new(Term::Nil),
+//!     },
+//! ]);
 //!
-//! - Floats render through C `printf("%f")` -- always six fractional
+//! // The byte list prints as a quoted string: see Background below.
+//! assert_eq!(print_term(&reply), "{ok, \"hi\"}");
+//! ```
+//!
+//! ## Background
+//!
+//! `ei_print_term` is OTP's `ei` C library's own text formatter, not
+//! the richer `io_lib:print` the Erlang shell uses
+//! (`io:format("~p")`). A consumer that wants the same text `erl_call`
+//! prints must reproduce its quirks rather than "improve" them:
+//!
+//! - Floats render through C `printf("%f")`: always six fractional
 //!   digits (`1.0` -> `1.000000`), never the shortest round-trip form.
-//! - Binaries print as `#Bin<1,2,3>` (decimal bytes, truncated past
-//!   30 bytes with a trailing `,...`), not `<<1,2,3>>`.
+//! - Binaries print as `#Bin<1,2,3>` (decimal bytes, truncated past 30
+//!   bytes with a trailing `,...`), not `<<1,2,3>>`.
 //! - Bitstrings print as `#Bits<...>` with the trailing partial byte
 //!   as `value:bits`.
 //! - Pids print as `<node.num.serial>`, ports as `#Port<id.creation>`,
-//!   refs as `#Ref<n0.n1...>` -- `ei`'s shapes, not the shell's.
+//!   refs as `#Ref<n0.n1...>`: `ei`'s shapes, not the shell's.
 //! - Funs print as `fun M:F/A` (export) or `#Fun{M.index.uniq}`
 //!   (closure).
-//! - Atoms are single-quoted iff the first char is not lowercase or
-//!   any char is not `[A-Za-z0-9_@]` -- `ei`'s rule (`!islower` +
-//!   `isalnum || _ || @`), which is narrower than the Erlang lexer's.
+//! - Atoms single-quote iff the first char is not lowercase or any
+//!   char is not `[A-Za-z0-9_@]`: `ei`'s rule (`!islower` plus
+//!   `isalnum || _ || @`), narrower than the Erlang lexer's.
+//! - Identity words (`pid.num`, `pid.serial`, `port.id`,
+//!   `port.creation`, ref words) print with C's signed `%d`, so a
+//!   32-bit word with bit 31 set renders negative. Distributed pids
+//!   and refs hit this path on roughly half their values.
 //!
-//! See `docs/crates/erly-ei-print.md` for the full scope doc, the
-//! per-type fidelity table, the string-vs-list tag-dispatch model, and
-//! the deferred items.
-//!
-//! ## Primary entry points
-//!
-//! ```text
-//! pub fn print_term(term: &erly_etf::Term) -> String;
-//! pub fn write_term<W: fmt::Write>(out: &mut W, term: &Term) -> fmt::Result;
-//! ```
-//!
-//! `print_term` is the convenience that allocates and returns a
-//! `String` -- the exact text `erl_call` would print for `term` (no
-//! trailing newline; `erl_call` adds its own). `write_term` is the
-//! allocation-light variant for callers writing into an existing sink.
-//!
-//! ## The string-vs-list dispatch model
+//! ## The string-vs-list dispatch
 //!
 //! `ei_print_term` walks ENCODED ETF bytes and dispatches on the wire
-//! TAG: a `STRING_EXT` prints as `"..."`, a `LIST_EXT` of the same
-//! bytes prints as `[...]`. `erly_etf::Term` loses that tag (both
+//! tag: a `STRING_EXT` prints as `"..."`, a `LIST_EXT` of the same
+//! bytes prints as `[...]`. [`erly_etf::Term`] loses that tag (both
 //! decode to `Term::List` of `Term::SmallInteger`). This crate
-//! reproduces the tag dispatch by applying `erly-etf`'s own encoder
+//! reproduces the dispatch by applying `erly-etf`'s own encoder
 //! heuristic: a non-empty proper list whose elements are all
 //! `SmallInteger` and whose length fits in `u16` is exactly what would
 //! round-trip through `STRING_EXT`, so it prints as a quoted string;
-//! everything else prints as a bracketed list. The identity
-//! `print_term(t) == ei_print_term(encode_term(t))` holds by
-//! construction, and the differential oracle pins it.
+//! everything else prints as a bracketed list.
 //!
-//! ## Layer
+//! ## Main entry points
 //!
-//! Layer 2 (same layer as `erly-etf`, `erly-ei-term`). Depends on
-//! `erly-symbols` (layer 1) and `erly-etf` (layer 2). Per ADR 0009
-//! same-layer DAGs are allowed.
+//! - [`print_term`] - allocate a `String` with the exact text
+//!   `erl_call` would print (no trailing newline; `erl_call` adds its
+//!   own).
+//! - [`write_term`] - the allocation-light variant for callers writing
+//!   into an existing `fmt::Write` sink.
 //!
-//! ## Oracle discipline
+//! ## Related crates
 //!
-//! This is a format crate in the ADR 0008 sense (it renders a
-//! canonical OTP-defined text format). The differential oracle lives
-//! in `crates/erly-ei-print/tests/fixtures/ei_print_oracle.toml`,
-//! generated by `cargo xtask gen-ei-print-oracle`, which compiles a C
-//! harness against the pinned OTP `libei` and drives the real
-//! `ei_print_term`. See ADR 0008.
+//! - [`erly_etf`] - provides the [`erly_etf::Term`] value type this
+//!   crate formats, plus the encoder whose `STRING_EXT` heuristic
+//!   drives the string-vs-list dispatch. Re-exported here so consumers
+//!   need not depend on `erly-etf` directly.
+//! - [`erly_symbols`] - provides the identity types
+//!   ([`Pid`](erly_symbols::Pid), [`Port`](erly_symbols::Port),
+//!   [`Ref`](erly_symbols::Ref)) carried by [`erly_etf::Term`].
+//! - `erly-ei-term` - the inverse direction: parses the `ei_format`
+//!   text dialect that `erl_call` reads on its `-a` argument back into
+//!   a [`erly_etf::Term`].
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. [`print_term`]
+//! owns its own allocation; [`write_term`] writes into a caller-supplied
+//! sink and fails only when that sink returns an error.
+//!
+//! The output for every shape above is pinned by a differential oracle:
+//! a C harness compiled against the pinned OTP `libei` drives the real
+//! `ei_print_term` over a battery of inputs, and this crate's output is
+//! compared byte-for-byte. The signed-char `\xffffffNN` string escapes
+//! and the signed-`%d` identity-word renderings come from that oracle,
+//! not from a re-derivation of the C source.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
