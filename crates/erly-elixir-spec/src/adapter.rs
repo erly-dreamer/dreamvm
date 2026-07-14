@@ -18,7 +18,7 @@
 //! `TypeDef.vars` carries the type-variable declaration list (the
 //! `[Vars]` third element of `{Name, Body, [Vars]}`) in declaration order,
 //! including phantom params and annotation-LHS vars. `TypeDecl::params`
-//! is sourced directly from it -- no body-walk reconstruction.
+//! is sourced directly from it; no body-walk reconstruction is performed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,7 +92,7 @@ pub fn parse(dbgi: &ElixirDbgi) -> Result<SpecDb, ElixirSpecError> {
 
 /// Parse a single `dbgi::Spec` entry into a `(FunctionRef, erly_spec::Spec)`.
 ///
-/// `Spec.spec` is the `Exprs` list from `{{Name,Arity}, Exprs}` -- a proper
+/// `Spec.spec` is the `Exprs` list from `{{Name,Arity}, Exprs}`, a proper
 /// Erlang list of `{type,ANNO,fun|bounded_fun,...}` terms. Each element is
 /// fed to `parse_function_type` in order.
 fn parse_spec(

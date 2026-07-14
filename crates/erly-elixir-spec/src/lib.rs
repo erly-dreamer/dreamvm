@@ -1,35 +1,79 @@
-//! Typed view over an Elixir module's `@spec` / `@type` / `@typep` /
-//! `@opaque` / `@callback` / `@macrocallback` declarations.
+//! Build a typed index of an Elixir module's `@spec`, `@type`,
+//! `@typep`, `@opaque`, `@callback`, and `@macrocallback` declarations.
 //!
-//! This is a thin adapter: it consumes the raw `Term` spec/type/callback
-//! bodies that `erly-elixir-dbgi` surfaces and produces a typed
-//! `erly_spec::SpecDb` by routing every type expression through
-//! `erly-erl-ast`'s existing typespec parser. No grammar is
-//! reimplemented here.
+//! ## Quick start
 //!
-//! The decisive fact enabling the reuse: Elixir compiles
-//! `@spec`/`@type`/`@callback` to the same Erlang abstract-form
-//! typespec grammar that `-spec`/`-type`/`-callback` produce. The Elixir
-//! compiler's `:elixir_erl` backend emits standard
-//! `{attribute, Anno, spec|type|callback, ...}` forms; the grammar is
-//! shared, so the parser is shared.
+//! Pass an [`erly_elixir_dbgi::ElixirDbgi`] (produced by
+//! [`erly_elixir_dbgi::parse_module`]) to [`parse`] and get back a
+//! typed [`erly_spec::SpecDb`]:
 //!
-//! # Entry point
-//!
-//! ```ignore
+//! ```
+//! use erly_elixir_dbgi::parse_module;
 //! use erly_elixir_spec::parse;
-//! let db = parse(&dbgi)?;
+//! use erly_etf::Term;
+//! use erly_symbols::Atom;
+//!
+//! // Minimal Elixir Dbgi metadata: a module with no definitions,
+//! // attributes, or compile options.
+//! let metadata = Term::Map(vec![
+//!     (Term::Atom(Atom::known("module")), Term::Atom(Atom::known("Elixir.MyApp"))),
+//!     (Term::Atom(Atom::known("definitions")), Term::Nil),
+//!     (Term::Atom(Atom::known("attributes")), Term::Nil),
+//!     (Term::Atom(Atom::known("compile_opts")), Term::Nil),
+//! ]);
+//!
+//! let dbgi = parse_module(metadata, Term::Nil, Atom::known("elixir_v1")).unwrap();
+//! let db = parse(&dbgi).unwrap();
+//!
+//! assert!(db.specs.is_empty());
+//! assert!(db.types.is_empty());
+//! assert!(db.callbacks.is_empty());
 //! ```
 //!
-//! # Error handling
+//! ## Background
 //!
-//! [`parse`] fails loud: an unparseable form returns a typed
-//! [`ElixirSpecError`]. No `any()`/`nil` fabrication occurs; that is the
-//! "infallible-by-design" brittleness the resilience discipline rejects.
+//! Elixir compiles `@spec`, `@type`, `@opaque`, and `@callback`
+//! declarations to the same Erlang abstract-form typespec grammar that
+//! `-spec`, `-type`, `-opaque`, and `-callback` produce. The grammar is
+//! shared, so a single parser (in `erly-erl-ast`) handles both. This
+//! crate is the bridge: it takes the raw type-expression terms surfaced
+//! by `erly-elixir-dbgi`, hands each to `erly-erl-ast`, and assembles
+//! the results into the same [`erly_spec::SpecDb`] shape `erly-spec`
+//! builds from an Erlang module's abstract code.
 //!
-//! Layer 3 per ADR 0001. Sans-io per ADR 0002. See
-//! `docs/crates/erly-elixir-spec.md` for the full scope, performance
-//! budget, and test strategy.
+//! ## Main entry points
+//!
+//! - [`parse`] - walk an [`erly_elixir_dbgi::ElixirDbgi`] and build a
+//!   typed [`erly_spec::SpecDb`] from its `specs`, `types`, and
+//!   `callbacks`.
+//! - [`ElixirSpecError`] - typed error returned when a body fails to
+//!   parse or does not match an expected shape.
+//! - [`TermDescription`] - structural description of the term that
+//!   caused an [`ElixirSpecError::UnexpectedShape`]; re-exported from
+//!   `erly-etf` so consumers can pattern-match without adding it as a
+//!   direct dependency.
+//!
+//! ## Related crates
+//!
+//! - `erly-elixir-dbgi` - decodes the `Dbgi` chunk of an Elixir `.beam`
+//!   file into the [`erly_elixir_dbgi::ElixirDbgi`] this crate consumes.
+//! - `erly-spec` - owns the output [`erly_spec::SpecDb`] type and builds
+//!   the same shape from an Erlang module's abstract code.
+//! - `erly-erl-ast` - the shared typespec parser (`parse_function_type`,
+//!   `parse_type_expr`) that every type expression is routed through.
+//! - `erly-etf` - the [`erly_etf::Term`] values `erly-elixir-dbgi`
+//!   surfaces and that this crate inspects.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads. [`parse`] borrows the
+//! input [`erly_elixir_dbgi::ElixirDbgi`] and returns an owned
+//! [`erly_spec::SpecDb`].
+//!
+//! The decoder fails loud: an unparseable type expression or unexpected
+//! list shape surfaces as a typed [`ElixirSpecError`] carrying a
+//! [`TermDescription`] of the offending term. There is no fallback to
+//! `any()` or `nil` for forms the parser does not recognise.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
