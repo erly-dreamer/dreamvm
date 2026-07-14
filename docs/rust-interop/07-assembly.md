@@ -162,6 +162,30 @@ temporary producer input and is normalized into application archives. This
 prevents stale project-local build output from entering the executable; it is
 not an offline package cache.
 
+### Package downloads
+
+Use one persistent package-object cache when builds should not depend on each
+developer's default package cache:
+
+```console
+dreamvm build \
+  --manifest dream.build.toml \
+  --package-cache /var/cache/my_app/beam-packages \
+  --output build/bin/my_app
+```
+
+`DREAM_BUILD_PACKAGE_CACHE` provides the same setting for scripts and CI; the
+command-line option takes precedence. Mix stores Hex package objects below
+`hex/`, rebar3 uses `rebar3/`, and Gleam derives its package cache from the
+selected root. Projects in one build may reuse those objects while retaining
+separate build and dependency directories.
+
+DREAM does not copy credentials or packages from the user's existing caches.
+The first build may therefore need registry credentials and network access.
+This setting controls cache placement and reuse; it is not an offline or
+network-sandbox mode. Git dependencies, producer hooks, native compilers, and
+other project tools remain explicit build-host inputs.
+
 The Mix producer runs these commands with `MIX_ENV=prod`:
 
 ```console

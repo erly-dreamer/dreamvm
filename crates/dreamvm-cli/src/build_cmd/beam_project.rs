@@ -33,6 +33,72 @@ struct ResolvedMixTool {
     prefix_args: Vec<std::ffi::OsString>,
 }
 
+const PRODUCER_PACKAGE_CACHE_ENV: &str = "DREAM_BUILD_PACKAGE_CACHE";
+
+/// Optional package-object cache shared by all producers in one build.
+///
+/// This deliberately does not replace Mix, rebar3, or Gleam's package
+/// managers. It gives each one a stable, application-independent location for
+/// downloaded package objects instead of requiring the user's default cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProducerPackageCache {
+    root: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProducerPackageManager {
+    Mix,
+    Rebar3,
+    Gleam,
+}
+
+impl ProducerPackageCache {
+    fn configured(override_path: Option<&Path>) -> Result<Option<Self>, BuildError> {
+        let environment = std::env::var_os(PRODUCER_PACKAGE_CACHE_ENV);
+        let Some(root) = select_producer_package_cache(override_path, environment.as_deref())
+            .map_err(BuildError::BadProducer)?
+        else {
+            return Ok(None);
+        };
+        std::fs::create_dir_all(&root).map_err(|error| {
+            BuildError::BadProducer(format!(
+                "cannot create package cache {}: {error}",
+                root.display()
+            ))
+        })?;
+        Ok(Some(Self { root }))
+    }
+
+    fn apply(&self, command: &mut ProducerCommand, manager: ProducerPackageManager) {
+        let (name, value) = match manager {
+            ProducerPackageManager::Mix => ("HEX_HOME", self.root.join("hex")),
+            ProducerPackageManager::Rebar3 => ("REBAR_CACHE_DIR", self.root.join("rebar3")),
+            // Gleam derives `<XDG_CACHE_HOME>/gleam/hex/hexpm/packages`.
+            ProducerPackageManager::Gleam => ("XDG_CACHE_HOME", self.root.clone()),
+        };
+        command.env.insert(name.into(), value.into_os_string());
+    }
+}
+
+fn select_producer_package_cache(
+    override_path: Option<&Path>,
+    environment: Option<&std::ffi::OsStr>,
+) -> Result<Option<PathBuf>, String> {
+    let configured = override_path.map(Path::as_os_str).or(environment);
+    let Some(configured) = configured else {
+        return Ok(None);
+    };
+    if configured.is_empty() {
+        return Err(format!("{PRODUCER_PACKAGE_CACHE_ENV} must not be empty"));
+    }
+    std::path::absolute(configured).map(Some).map_err(|error| {
+        format!(
+            "cannot resolve package cache {}: {error}",
+            Path::new(configured).display()
+        )
+    })
+}
+
 /// Keeps DREAM's standard language-tool names available to external producers.
 ///
 /// rebar3 is an escript and Gleam starts `escript` while compiling Erlang
@@ -301,6 +367,17 @@ impl ProducerCommand {
         self
     }
 
+    fn with_package_cache(
+        mut self,
+        cache: Option<&ProducerPackageCache>,
+        manager: ProducerPackageManager,
+    ) -> Self {
+        if let Some(cache) = cache {
+            cache.apply(&mut self, manager);
+        }
+        self
+    }
+
     fn label(&self) -> String {
         let args = self
             .args
@@ -316,6 +393,7 @@ pub(super) fn produce(
     projects: &[BeamProjectSection],
     manifest_dir: &Path,
     build_workspace: &Path,
+    package_cache_override: Option<&Path>,
 ) -> Result<ProducedApplications, BuildError> {
     let tool_environment = (!projects.is_empty())
         .then(ProducerToolEnvironment::install)
@@ -333,6 +411,10 @@ pub(super) fn produce(
                 build_workspace.display()
             ))
         })?;
+    let package_cache = (!projects.is_empty())
+        .then(|| ProducerPackageCache::configured(package_cache_override))
+        .transpose()?
+        .flatten();
     let mut applications = Vec::new();
     for (index, producer) in projects.iter().enumerate() {
         let producer_path = tool_environment
@@ -358,6 +440,7 @@ pub(super) fn produce(
                     &staging,
                     host_path,
                     producer_path,
+                    package_cache.as_ref(),
                 )?);
             }
             BeamProjectSection::Rebar3(producer) => {
@@ -367,6 +450,7 @@ pub(super) fn produce(
                     &staging,
                     host_path,
                     producer_path,
+                    package_cache.as_ref(),
                 )?);
             }
             BeamProjectSection::Gleam(producer) => {
@@ -376,6 +460,7 @@ pub(super) fn produce(
                     &staging,
                     host_path,
                     producer_path,
+                    package_cache.as_ref(),
                 )?);
             }
         }
@@ -392,6 +477,7 @@ fn run_rebar3_producer(
     normalized_root: &Path,
     host_path: &std::ffi::OsStr,
     producer_path: &std::ffi::OsStr,
+    package_cache: Option<&ProducerPackageCache>,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "rebar3", "rebar.config")?;
     let tool = resolve_external_tool(
@@ -403,8 +489,9 @@ fn run_rebar3_producer(
     )?;
     let lock_path = project.join("rebar.lock");
     let lock_before = read_lock(&lock_path, "rebar3")?;
-    let command =
-        ProducerCommand::rebar3(tool, &project, &producer.profile).with_path(producer_path);
+    let command = ProducerCommand::rebar3(tool, &project, &producer.profile)
+        .with_package_cache(package_cache, ProducerPackageManager::Rebar3)
+        .with_path(producer_path);
     let result = run_producer_command(&command, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "rebar3")?;
     result?;
@@ -424,6 +511,7 @@ fn run_gleam_producer(
     normalized_root: &Path,
     host_path: &std::ffi::OsStr,
     producer_path: &std::ffi::OsStr,
+    package_cache: Option<&ProducerPackageCache>,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Gleam", "gleam.toml")?;
     let tool = resolve_external_tool(
@@ -442,7 +530,9 @@ fn run_gleam_producer(
             lock_path.display()
         )));
     }
-    let command = ProducerCommand::gleam(tool, &project).with_path(producer_path);
+    let command = ProducerCommand::gleam(tool, &project)
+        .with_package_cache(package_cache, ProducerPackageManager::Gleam)
+        .with_path(producer_path);
     let result = run_producer_command(&command, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Gleam")?;
     result?;
@@ -462,6 +552,7 @@ fn run_mix_producer(
     normalized_root: &Path,
     host_path: &std::ffi::OsStr,
     producer_path: &std::ffi::OsStr,
+    package_cache: Option<&ProducerPackageCache>,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Mix", "mix.exs")?;
     let tool = resolve_mix_tool(manifest_dir, producer.tool.as_deref(), host_path)?;
@@ -474,6 +565,7 @@ fn run_mix_producer(
         &workspace,
         producer.timeout_seconds,
         producer_path,
+        package_cache,
     )?;
     if lock_before.is_none() && has_dependencies {
         return Err(BuildError::BadProducer(format!(
@@ -486,14 +578,16 @@ fn run_mix_producer(
     if has_dependencies {
         let deps =
             ProducerCommand::mix(&tool, &project, &workspace, &["deps.get", "--check-locked"])
+                .with_package_cache(package_cache, ProducerPackageManager::Mix)
                 .with_path(producer_path);
         let deps_result = run_producer_command(&deps, producer.timeout_seconds);
         ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
         deps_result?;
     }
 
-    let compile =
-        ProducerCommand::mix(&tool, &project, &workspace, &["compile"]).with_path(producer_path);
+    let compile = ProducerCommand::mix(&tool, &project, &workspace, &["compile"])
+        .with_package_cache(package_cache, ProducerPackageManager::Mix)
+        .with_path(producer_path);
     let compile_result = run_producer_command(&compile, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
     compile_result?;
@@ -1504,9 +1598,11 @@ fn mix_project_has_dependencies(
     workspace: &MixProducerWorkspace,
     timeout_seconds: u64,
     producer_path: &std::ffi::OsStr,
+    package_cache: Option<&ProducerPackageCache>,
 ) -> Result<bool, BuildError> {
-    let command =
-        ProducerCommand::mix(tool, project, workspace, &["deps", "--all"]).with_path(producer_path);
+    let command = ProducerCommand::mix(tool, project, workspace, &["deps", "--all"])
+        .with_package_cache(package_cache, ProducerPackageManager::Mix)
+        .with_path(producer_path);
     let output = execute_producer_command(
         &command,
         ProducerExecution::from_timeout_seconds(timeout_seconds),
@@ -2042,6 +2138,18 @@ mod tests {
             [std::ffi::OsString::from("MIX_BUILD_ROOT")]
         );
 
+        let cache_root = tempfile::tempdir().unwrap();
+        let cache = ProducerPackageCache {
+            root: cache_root.path().to_path_buf(),
+        };
+        let cached = command
+            .clone()
+            .with_package_cache(Some(&cache), ProducerPackageManager::Mix);
+        assert_eq!(
+            cached.env.get(std::ffi::OsStr::new("HEX_HOME")),
+            Some(&cache_root.path().join("hex").into_os_string())
+        );
+
         let compile =
             ProducerCommand::mix(&tool, Path::new("/srv/ledger"), &workspace, &["compile"]);
         assert_eq!(compile.args, ["compile"].map(std::ffi::OsString::from));
@@ -2142,6 +2250,29 @@ mod tests {
         );
         let error = select_producer_tool_cache(None, None, None).unwrap_err();
         assert!(error.contains(PRODUCER_TOOL_CACHE_ENV));
+    }
+
+    #[test]
+    fn producer_package_cache_is_explicit_and_cli_override_wins() {
+        assert_eq!(select_producer_package_cache(None, None).unwrap(), None);
+
+        let environment = std::ffi::OsStr::new("environment-cache");
+        let selected = select_producer_package_cache(None, Some(environment))
+            .unwrap()
+            .unwrap();
+        assert!(selected.is_absolute());
+        assert!(selected.ends_with("environment-cache"));
+
+        let selected =
+            select_producer_package_cache(Some(Path::new("cli-cache")), Some(environment))
+                .unwrap()
+                .unwrap();
+        assert!(selected.ends_with("cli-cache"));
+        assert!(!selected.ends_with("environment-cache"));
+
+        let error =
+            select_producer_package_cache(None, Some(std::ffi::OsStr::new(""))).unwrap_err();
+        assert!(error.contains(PRODUCER_PACKAGE_CACHE_ENV));
     }
 
     #[cfg(unix)]
@@ -2307,6 +2438,10 @@ mod tests {
 
     #[test]
     fn rebar3_and_gleam_command_plans_are_structured() {
+        let cache_root = tempfile::tempdir().unwrap();
+        let cache = ProducerPackageCache {
+            root: cache_root.path().to_path_buf(),
+        };
         let rebar = ProducerCommand::rebar3(
             PathBuf::from("/opt/rebar3"),
             Path::new("/srv/ledger"),
@@ -2318,6 +2453,15 @@ mod tests {
         assert_eq!(
             rebar.env_remove,
             [std::ffi::OsString::from("REBAR_BASE_DIR")]
+        );
+        let cached_rebar = rebar
+            .clone()
+            .with_package_cache(Some(&cache), ProducerPackageManager::Rebar3);
+        assert_eq!(
+            cached_rebar
+                .env
+                .get(std::ffi::OsStr::new("REBAR_CACHE_DIR")),
+            Some(&cache_root.path().join("rebar3").into_os_string())
         );
 
         let prod =
@@ -2334,6 +2478,11 @@ mod tests {
         );
         assert_eq!(gleam.current_dir, Path::new("/srv/rules"));
         assert!(gleam.env.is_empty());
+        let cached_gleam = gleam.with_package_cache(Some(&cache), ProducerPackageManager::Gleam);
+        assert_eq!(
+            cached_gleam.env.get(std::ffi::OsStr::new("XDG_CACHE_HOME")),
+            Some(&cache_root.path().as_os_str().to_owned())
+        );
     }
 
     #[cfg(unix)]
@@ -2361,6 +2510,7 @@ mod tests {
             normalized.path(),
             &std::env::var_os("PATH").unwrap_or_default(),
             &std::env::var_os("PATH").unwrap_or_default(),
+            None,
         )
         .unwrap();
 
@@ -2409,6 +2559,7 @@ mod tests {
             normalized.path(),
             &std::env::var_os("PATH").unwrap_or_default(),
             &std::env::var_os("PATH").unwrap_or_default(),
+            None,
         )
         .unwrap();
 
@@ -2475,9 +2626,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn mix_producer_does_not_read_project_build_or_dependency_directories() {
+    fn mix_producer_isolates_build_dependencies_and_package_objects() {
         let project = tempfile::tempdir().unwrap();
         let normalized = tempfile::tempdir().unwrap();
+        let package_root = tempfile::tempdir().unwrap();
+        let package_cache = ProducerPackageCache {
+            root: package_root.path().to_path_buf(),
+        };
         std::fs::write(
             project.path().join("mix.exs"),
             "defmodule Probe.MixProject do\nend\n",
@@ -2497,6 +2652,10 @@ if [ "$1" = "compile" ]; then
   if [ -z "$MIX_BUILD_PATH" ] || [ -z "$MIX_DEPS_PATH" ]; then
     printf 'DREAM did not provide isolated Mix paths\n' >&2
     exit 41
+  fi
+  if [ -z "$HEX_HOME" ]; then
+    printf 'DREAM did not provide an isolated Hex package cache\n' >&2
+    exit 43
   fi
   case "$MIX_BUILD_PATH:$MIX_DEPS_PATH" in
     *"$PWD"*)
@@ -2521,6 +2680,7 @@ fi
             normalized.path(),
             &std::env::var_os("PATH").unwrap_or_default(),
             &std::env::var_os("PATH").unwrap_or_default(),
+            Some(&package_cache),
         )
         .unwrap();
 
@@ -2576,6 +2736,7 @@ fi
             normalized.path(),
             &std::env::var_os("PATH").unwrap_or_default(),
             &std::env::var_os("PATH").unwrap_or_default(),
+            None,
         )
         .unwrap();
 
@@ -2605,6 +2766,7 @@ fi
             &workspace,
             crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
             &std::env::var_os("PATH").unwrap_or_default(),
+            None,
         )
         .unwrap_err();
 

@@ -325,9 +325,14 @@ before the private prefix is added, so a requested host `mix` is not shadowed
 by DREAM's recursive `mix` entry.
 Each Mix producer receives
 private absolute `MIX_BUILD_PATH` and `MIX_DEPS_PATH` directories in the build
-workspace; project-local `_build` and `deps` trees are ignored. Package caches,
-external commands, and network access still follow the build process's
-environment. Already-built OTP application trees can be embedded directly.
+workspace; project-local `_build` and `deps` trees are ignored.
+`--package-cache` or `DREAM_BUILD_PACKAGE_CACHE` supplies one persistent
+package-object root without changing artifact identity: Mix receives a private
+`HEX_HOME`, rebar3 receives `REBAR_CACHE_DIR`, and Gleam receives the root as
+`XDG_CACHE_HOME`. No setting leaves each producer's normal user cache in place.
+The cache placement does not disable network access, copy credentials, or
+control arbitrary producer hooks. Already-built OTP application trees can be
+embedded directly.
 Assembly recursively carries the regular files below each application's `ebin`
 and optional `priv` tree; it does not sweep in other source-tree directories.
 Bundled resources support whole-file reads, read-only opens, directory

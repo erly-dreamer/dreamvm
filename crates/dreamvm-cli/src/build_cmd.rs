@@ -1078,6 +1078,12 @@ pub struct BuildArgs {
     /// Overrides DREAM_BUILD_SCRATCH_DIR and the user cache directory.
     #[arg(long = "scratch-dir", value_name = "DIR", conflicts_with = "eject")]
     scratch_dir: Option<PathBuf>,
+    /// Persistent package-object cache shared by BEAM project producers.
+    /// Overrides DREAM_BUILD_PACKAGE_CACHE. Mix stores Hex objects here,
+    /// rebar3 uses its package cache here, and Gleam receives this as its XDG
+    /// cache root. The directory is a build-host input, not artifact content.
+    #[arg(long = "package-cache", value_name = "DIR")]
+    package_cache: Option<PathBuf>,
     /// Copy the assembled release binary to FILE. By default DREAM uses the
     /// name `dreamvm` with the target's executable suffix, beside the manifest.
     #[arg(long = "output", value_name = "FILE")]
@@ -1152,6 +1158,7 @@ pub fn run(args: BuildArgs) -> ExitCode {
     let options = BuildOptions {
         eject: args.eject.as_deref(),
         scratch_dir: args.scratch_dir.as_deref(),
+        package_cache: args.package_cache.as_deref(),
         output: args.output.as_deref(),
         target: args.target.as_deref(),
         locked: args.locked,
@@ -1167,6 +1174,7 @@ pub fn run(args: BuildArgs) -> ExitCode {
 struct BuildOptions<'a> {
     eject: Option<&'a Path>,
     scratch_dir: Option<&'a Path>,
+    package_cache: Option<&'a Path>,
     output: Option<&'a Path>,
     target: Option<&'a str>,
     locked: bool,
@@ -1222,11 +1230,16 @@ fn generate_and_build(
     };
 
     let mut effective_manifest = manifest.clone();
-    let produced = beam_project::produce(&manifest.beam_projects, &manifest_dir, crate_dir.path())
-        .map_err(|error| {
-            eprintln!("dreamvm build: {error}");
-            EXIT_BUILD_FAILED
-        })?;
+    let produced = beam_project::produce(
+        &manifest.beam_projects,
+        &manifest_dir,
+        crate_dir.path(),
+        options.package_cache,
+    )
+    .map_err(|error| {
+        eprintln!("dreamvm build: {error}");
+        EXIT_BUILD_FAILED
+    })?;
     effective_manifest
         .applications
         .extend(produced.applications().iter().cloned());

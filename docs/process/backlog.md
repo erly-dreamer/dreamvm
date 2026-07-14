@@ -210,8 +210,10 @@ Current quality-of-life candidates:
   reconnect timing above host-runtime before adding named distributed
   `DreamConfig` or an in-process local-cluster facade.
 - **Mixed-language assembly completion.** Add remote pinned acquisition for the
-  remaining toolchain, isolated package-object reuse, and complete development
-  workflows. Generated crates already carry the distribution's exact OTP and
+  remaining toolchain and complete development workflows. An explicit
+  package-cache root now isolates and reuses Hex, rebar3, and Gleam package
+  objects without claiming to disable network access. Generated crates already
+  carry the distribution's exact OTP and
   Elixir archives, and the default Mix producer runs through that distribution.
   The checked Mix loop recompiles loose source and `priv` content over the
   bundled baseline; add Phoenix-specific reload coverage and equivalent rebar3

@@ -22,10 +22,12 @@ rebar3 and Gleam tools are version-checked against `mise.toml`, acquired from a
 matching host executable or a checked official release, and kept in a
 content-addressed cache. External producers use the DREAM executable for
 standard Erlang and Elixir subprocesses. Mix build and dependency trees are
-isolated per producer, but package-manager homes, downloaded package objects,
-other external tools, and network policy still come from the build host. DREAM
-does not acquire Rust or full BEAM toolchains remotely or replay those broader
-inputs without network access.
+isolated per producer. `--package-cache` gives Hex, rebar3, and Gleam one
+explicit persistent package-object root instead of their default user caches.
+DREAM does not seed that cache, acquire Rust or full BEAM toolchains remotely,
+or replay those broader inputs without network access. Registry credentials,
+Git dependencies, other external tools, and network policy still come from the
+build host.
 `dreamvm build --locked` refuses changes to the generated Cargo graph, but it
 is not an offline producer sandbox. `dream.build.lock` still records only that
 Cargo graph; each BEAM producer keeps its own native lock.
