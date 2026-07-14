@@ -1,16 +1,78 @@
-//! Async tokio client for the OTP `persistent_term` query surface.
+//! Async tokio client for querying OTP `persistent_term` state.
 //!
 //! The async counterpart of `erly-persistent-term-blocking`. Wraps the same
-//! sans-io codec (`erly-persistent-term`) via `AsyncClient` from
-//! `erly-rpc-tokio`. A tool builder calls [`PersistentTermTokioClient::connect`]
-//! and gets typed values back without hand-assembling RPC envelopes or
-//! per-reply term decoding.
+//! sans-io codec ([`erly_persistent_term`]) and exposes the same typed API,
+//! but each method is `async fn` driven over a tokio dist adapter.
 //!
-//! See `docs/crates/erly-persistent-term-tokio.md` for full scope,
-//! behavioural guarantees, and design notes.
+//! ## Quick start
 //!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! ```no_run
+//! use erly_persistent_term_tokio::{
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     PersistentTermTokioClient,
+//! };
+//! use erly_symbols::NodeName;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
+//! let client = PersistentTermTokioClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).await?;
+//!
+//! let info = client.info().await?;
+//! eprintln!("count={} memory={}", info.count, info.memory);
+//!
+//! for (key, _value) in client.get_all().await? {
+//!     eprintln!("key: {:?}", key);
+//! }
+//!
+//! client.close().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! This crate mirrors `erly-persistent-term-blocking` method-for-method.
+//! The difference is runtime: the blocking client owns a thread and blocks
+//! on each call; this client drives the same codec over a tokio task and
+//! awaits each call. Use this when your application is already tokio-based
+//! and you want non-blocking access to `persistent_term`.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call/4` from inside a GenServer, where the caller's process is
+//! free to handle other messages while the RPC is in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`PersistentTermTokioClient`] - the async client handle. Construct via
+//!   [`PersistentTermTokioClient::connect`] (standalone) or
+//!   [`PersistentTermTokioClient::with_adapter`] (pre-existing transport).
+//! - **Query methods** (all `async`): `get_all`, `get`, `get_with_default`,
+//!   `info`.
+//! - `close` - async shutdown.
+//!
+//! The codec types are re-exported from [`erly_persistent_term`] so you do
+//! not need a separate dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-persistent-term-blocking` - blocking sibling with the same API.
+//! - `erly-persistent-term` - the sans-io codec shared by both clients.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public async
+//! methods are cancellation-safe: dropping the future leaves the client
+//! state consistent, though a cancellation mid-call may leave the peer-side
+//! node with an in-flight request that will eventually time out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

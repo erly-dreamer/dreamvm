@@ -59,14 +59,14 @@ impl PersistentTermTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
     /// Build a `PersistentTermTokioClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`PersistentTermTokioClient::connect`] when the
-    /// consumer already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`PersistentTermTokioClient::connect`] when the consumer
+    /// already holds an authenticated `(adapter, rpc, peer_info)` triple:
+    /// chain several client constructors on a single connection without
+    /// re-running EPMD lookup + dist handshake. Also the entry point tests
+    /// use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(AsyncClient::spawn(adapter, rpc), peer_info)
     }
@@ -143,7 +143,7 @@ impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
     ///
     /// Caveat: as with the codec, a stored (or default) value structurally
     /// shaped like an RPC-error envelope (`{badrpc, _}`) is misclassified as
-    /// an RPC error rather than returned as data -- the reply path cannot
+    /// an RPC error rather than returned as data. The reply path cannot
     /// tell a user value apart from `rpc:call`'s own `{badrpc, _}` wrapper.
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
