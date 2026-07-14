@@ -3,9 +3,12 @@
 //! Entry points:
 //! - [`parse_which_applications_reply`]: decodes `which_applications()` list.
 //! - [`parse_get_all_env_reply`]: decodes `get_all_env(App)` proplist.
-//! - [`parse_get_all_key_reply`]: decodes `get_all_key(App)` -- `undefined | {ok, [...]}`
-//! - [`parse_get_application_reply`]: decodes `get_application(Pid)` -- `undefined | {ok, Atom}`
-//! - [`parse_get_key_reply`]: decodes `get_key(App, Key)` -- `undefined | {ok, Value}`
+//! - [`parse_get_all_key_reply`]: decodes the `undefined | {ok, [...]}` reply
+//!   from `get_all_key(App)`.
+//! - [`parse_get_application_reply`]: decodes the `undefined | {ok, Atom}` reply
+//!   from `get_application(Pid)`.
+//! - [`parse_get_key_reply`]: decodes the `undefined | {ok, Value}` reply from
+//!   `get_key(App, Key)`.
 
 use erly_etf::{
     Term, decode_string, describe_term, expect_atom, expect_list_ref, expect_tuple_ref, term_to_u64,

@@ -1,8 +1,8 @@
 //! Key enum for the application BIF family.
 //!
 //! `ApplicationKey` is the closed set of well-known application-spec keys.
-//! Closed at v0.1; a `Custom(Atom)` escape hatch is deferred per the scope
-//! doc -- vendor / long-tail keys land in `AppKeys::other` from `get_all_key`.
+//! Vendor and long-tail keys land in `AppKeys::other` from `get_all_key`,
+//! not in this enum.
 
 // ---------------------------------------------------------------------------
 // ApplicationKey
@@ -22,42 +22,39 @@
 /// `lib/kernel/doc/references/app.md:51-52`). Variant names CamelCase
 /// the wire form regardless.
 ///
-/// Long-tail / vendor keys (`runtime_dependencies` and other non-catalogue
-/// keys) are not exposed via `ApplicationKey` at v0.1. They land in
-/// `AppKeys::other` from
-/// `get_all_key`. *Engineering reason:* their value shapes drift across OTP
-/// versions and tool ecosystems; closed-typing them is premature without a
-/// consumer profile that needs them strongly typed.
+/// Long-tail and vendor keys (`runtime_dependencies` and other
+/// non-catalogue keys) are not in this enum. They land in
+/// `AppKeys::other` from `get_all_key`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplicationKey {
-    /// `description` -- `string()`.
+    /// `description`: `string()`.
     Description,
-    /// `vsn` -- `string()`.
+    /// `vsn`: `string()`.
     Vsn,
-    /// `id` -- `string()`.
+    /// `id`: `string()`.
     Id,
-    /// `modules` -- `[atom()]`.
+    /// `modules`: `[atom()]`.
     Modules,
-    /// `maxP` -- `integer() | infinity`. Maximum processes (deprecated;
+    /// `maxP`: `integer() | infinity`. Maximum processes (deprecated;
     /// the BIF still accepts the key but the value is ignored).
     MaxP,
-    /// `maxT` -- `integer() | infinity`. Maximum time the application is
+    /// `maxT`: `integer() | infinity`. Maximum time the application is
     /// allowed to spend stopping (milliseconds).
     MaxT,
-    /// `registered` -- `[atom()]`. Registered names.
+    /// `registered`: `[atom()]`. Registered names.
     Registered,
-    /// `included_applications` -- `[atom()]`.
+    /// `included_applications`: `[atom()]`.
     IncludedApplications,
-    /// `optional_applications` -- `[atom()]`. OTP-26+; absent on older peers
+    /// `optional_applications`: `[atom()]`. OTP-26+; absent on older peers
     /// surfaces as a missing key, not an error.
     OptionalApplications,
-    /// `applications` -- `[atom()]`. Applications this one depends on.
+    /// `applications`: `[atom()]`. Applications this one depends on.
     Applications,
-    /// `env` -- `[{atom(), term()}]`. The application environment.
+    /// `env`: `[{atom(), term()}]`. The application environment.
     Env,
-    /// `mod` -- `[] | {atom(), [term()]}`. The application callback module.
+    /// `mod`: `[] | {atom(), [term()]}`. The application callback module.
     Mod,
-    /// `start_phases` -- `undefined | [{atom(), [term()]}]`.
+    /// `start_phases`: `undefined | [{atom(), [term()]}]`.
     StartPhases,
 }
 

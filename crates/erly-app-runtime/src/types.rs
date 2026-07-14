@@ -1,8 +1,8 @@
 //! Typed value shapes for the application BIF family.
 //!
 //! All public types derive `Debug + Clone`. `AppKeys` also derives `Default`
-//! (all fields are `Option` or `Vec`, so the default is meaningful -- a fully
-//! absent key set).
+//! (all fields are `Option` or `Vec`, so the default is a fully absent key
+//! set).
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::{Atom, Pid};
@@ -23,7 +23,7 @@ use erly_symbols::{Atom, Pid};
 pub enum AppTimeout {
     /// A finite timeout in milliseconds (non-negative integer on the wire).
     Millis(u32),
-    /// The atom `infinity` -- no internal AC deadline.
+    /// The atom `infinity` (no internal AC deadline).
     Infinity,
 }
 
@@ -195,27 +195,27 @@ pub enum ApplicationKeyValue {
 /// - `start_phases`: literal atom `undefined` -> `Some(None)`.
 #[derive(Debug, Clone, Default)]
 pub struct AppKeys {
-    /// `description` -- `string()`.
+    /// `description`: `string()`.
     pub description: Option<String>,
-    /// `vsn` -- `string()`.
+    /// `vsn`: `string()`.
     pub vsn: Option<String>,
-    /// `id` -- `string()`.
+    /// `id`: `string()`.
     pub id: Option<String>,
-    /// `modules` -- `[atom()]`.
+    /// `modules`: `[atom()]`.
     pub modules: Option<Vec<Atom>>,
-    /// `max_p` -- `integer() | infinity`.
+    /// `max_p`: `integer() | infinity`.
     pub max_p: Option<IntegerOrInfinity>,
-    /// `max_t` -- `integer() | infinity`.
+    /// `max_t`: `integer() | infinity`.
     pub max_t: Option<IntegerOrInfinity>,
-    /// `registered` -- `[atom()]`.
+    /// `registered`: `[atom()]`.
     pub registered: Option<Vec<Atom>>,
-    /// `included_applications` -- `[atom()]`.
+    /// `included_applications`: `[atom()]`.
     pub included_applications: Option<Vec<Atom>>,
-    /// `optional_applications` -- `[atom()]` (OTP-24+).
+    /// `optional_applications`: `[atom()]` (OTP-24+).
     pub optional_applications: Option<Vec<Atom>>,
-    /// `applications` -- `[atom()]`.
+    /// `applications`: `[atom()]`.
     pub applications: Option<Vec<Atom>>,
-    /// `env` -- `[{atom(), term()}]`.
+    /// `env`: `[{atom(), term()}]`.
     pub env: Option<Vec<(Atom, Term)>>,
     /// `mod` callback. `Some(None)` = library application; `Some(Some(_))` = active.
     pub mod_callback: Option<Option<ModCallback>>,

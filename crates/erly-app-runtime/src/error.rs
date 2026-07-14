@@ -1,9 +1,8 @@
 //! Error type for the sans-io application-runtime codec.
 //!
-//! Per ADR 0017, the sans-io error captures the codec-side failure
-//! modes (decoder shape mismatches, encode-side RPC failures). The
-//! live drive loop's failure modes (Connect, Adapter, RpcTimeout,
-//! NodeDown) live in
+//! The sans-io error captures the codec-side failure modes (decoder shape
+//! mismatches, encode-side RPC failures). The blocking drive loop's
+//! failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
 //! `erly_app_runtime_blocking::AppRuntimeClientError`, which wraps this
 //! type via `From<AppRuntimeError>`.
 
@@ -47,7 +46,7 @@ pub enum ErrorKey {
 ///
 /// Covers the failure modes that surface without I/O:
 /// decoder-shape mismatches (`UnexpectedReply`, `DecodeKey`, `BadRpc`).
-/// The live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
+/// The blocking-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
 /// live in `erly_app_runtime_blocking::AppRuntimeClientError`, which wraps
 /// this type.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -77,7 +76,7 @@ pub enum AppRuntimeError {
         term: Box<Term>,
     },
 
-    /// Per-key decoder rejected the value -- the reply arrived but a specific
+    /// Per-key decoder rejected the value: the reply arrived, but a specific
     /// key's value did not match its declared shape.
     #[error("decode failed for key {key:?} in {call}: {got}")]
     DecodeKey {

@@ -2,13 +2,13 @@
 //!
 //! One public encoder per covered `application` BIF:
 //!
-//! - [`encode_which_applications_call`] -- `application:which_applications()`
-//! - [`encode_which_applications_with_timeout_call`] -- `application:which_applications(Timeout)`
-//! - [`encode_loaded_applications_call`] -- `application:loaded_applications()`
-//! - [`encode_get_all_env_call`] -- `application:get_all_env(App)`
-//! - [`encode_get_all_key_call`] -- `application:get_all_key(App)`
-//! - [`encode_get_application_call`] -- `application:get_application(PidOrModule)`
-//! - [`encode_get_key_call`] -- `application:get_key(App, Key)`
+//! - [`encode_which_applications_call`] for `application:which_applications()`
+//! - [`encode_which_applications_with_timeout_call`] for `application:which_applications(Timeout)`
+//! - [`encode_loaded_applications_call`] for `application:loaded_applications()`
+//! - [`encode_get_all_env_call`] for `application:get_all_env(App)`
+//! - [`encode_get_all_key_call`] for `application:get_all_key(App)`
+//! - [`encode_get_application_call`] for `application:get_application(PidOrModule)`
+//! - [`encode_get_key_call`] for `application:get_key(App, Key)`
 
 use erly_etf::Term;
 use erly_symbols::Atom;
