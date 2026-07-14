@@ -73,14 +73,14 @@ impl CprofTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// Build a `CprofTokioClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`CprofTokioClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`CprofTokioClient::connect`] when the consumer already
+    /// holds an authenticated `(adapter, rpc, peer_info)` triple, letting
+    /// several client constructors share a single connection without
+    /// re-running EPMD lookup and dist handshake. Also the entry point
+    /// tests use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(AsyncClient::spawn(adapter, rpc), peer_info)
     }
@@ -213,10 +213,10 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// Run a controlled measurement window and return call-count data.
     ///
     /// This is the ergonomic entry point for the common profiling pattern:
-    /// 1. `cprof:start(scope)` -- enable breakpoints.
-    /// 2. `timer:sleep(duration_ms)` -- let the remote accumulate counts.
-    /// 3. `cprof:analyse/0` -- collect the data.
-    /// 4. `cprof:stop/0` -- remove breakpoints.
+    /// 1. `cprof:start(scope)`: enable breakpoints.
+    /// 2. `timer:sleep(duration_ms)`: let the remote accumulate counts.
+    /// 3. `cprof:analyse/0`: collect the data.
+    /// 4. `cprof:stop/0`: remove breakpoints.
     ///
     /// The remote BEAM blocks for `duration` during the sleep step; the
     /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +

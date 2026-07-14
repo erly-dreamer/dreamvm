@@ -75,7 +75,7 @@ pub enum CprofTokioClientError {
     InvalidWindow(&'static str),
 
     /// Spawn was not negotiated for this connection but an erpc call
-    /// was attempted (ADR 0012).
+    /// was attempted.
     #[error("rpc encode failed: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
@@ -107,7 +107,7 @@ pub enum CprofTokioClientError {
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]

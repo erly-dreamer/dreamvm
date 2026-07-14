@@ -1,21 +1,12 @@
-//! Async tokio wrapper over OTP's call-count profiling API.
+//! Async tokio client for OTP's call-count profiling API (`cprof`).
 //!
-//! A tool builder calls [`CprofTokioClient::sample`] to run a controlled
-//! measurement window -- start breakpoints, sleep remotely, analyse,
-//! stop -- and get back a [`CprofAnalysis`] value; or uses the
-//! fine-grained [`CprofTokioClient::start`] / [`CprofTokioClient::analyse`] /
-//! [`CprofTokioClient::stop`] / [`CprofTokioClient::restart`] controls for
-//! longer profiling passes.
-//!
-//! The async counterpart of `erly-cprof-blocking`. Wire encoding is
-//! shared via `erly-cprof-blocking::_internals`; only the drive loop
-//! differs (`AsyncClient` instead of `BlockingClient`).
-//!
-//! See `docs/crates/erly-cprof-tokio.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! Drive a controlled measurement window against a remote BEAM node:
+//! call [`CprofTokioClient::sample`] to start breakpoints, sleep on the
+//! remote, analyse, and stop in a single round-trip sequence, returning
+//! a typed [`CprofAnalysis`]. For longer profiling passes, use the
+//! fine-grained [`CprofTokioClient::start`], [`CprofTokioClient::analyse`],
+//! [`CprofTokioClient::stop`], and [`CprofTokioClient::restart`] controls
+//! directly.
 //!
 //! ## Quick start
 //!
@@ -27,8 +18,7 @@
 //! };
 //! use erly_symbols::NodeName;
 //!
-//! # #[tokio::main]
-//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
 //!     1,
@@ -51,6 +41,52 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Background
+//!
+//! `cprof` is OTP's call-count profiler. It instruments selected modules
+//! or functions with cheap breakpoints that count calls and returns the
+//! counts on demand. Unlike `fprof` or `eprof` it adds near-zero overhead
+//! and does not capture timing, so it suits "which functions are called
+//! most often" workloads rather than "where is time spent."
+//!
+//! This crate is the async sibling of [`erly_cprof_blocking`]; both wrap
+//! the same codec and differ only in runtime. Use this crate when your
+//! application is already tokio-based and you want non-blocking profiling
+//! calls. If you are coming from the BEAM side: this is like calling
+//! `rpc:call/4` from inside a GenServer, where the caller's process is
+//! free to handle other messages while the RPC is in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`CprofTokioClient`] - the async client handle. Construct via
+//!   [`CprofTokioClient::connect`] (standalone TCP) or
+//!   [`CprofTokioClient::with_adapter`] (pre-existing transport).
+//! - [`CprofTokioClient::sample`] - one-shot measurement window: start,
+//!   remote sleep, analyse, stop.
+//! - Fine-grained controls (all `async`): [`CprofTokioClient::start`],
+//!   [`CprofTokioClient::analyse`], [`CprofTokioClient::analyse_limit`],
+//!   [`CprofTokioClient::analyse_module`], [`CprofTokioClient::stop`],
+//!   [`CprofTokioClient::restart`].
+//! - `close` - async shutdown.
+//!
+//! The typed reply types ([`CprofAnalysis`], [`CprofModule`],
+//! [`CprofFunction`]) are re-exported from `erly-cprof` so consumers do
+//! not need a separate dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-cprof-blocking` - blocking sibling with the same API.
+//! - `erly-cprof` - the sans-io codec shared by both clients.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public async
+//! methods are cancellation-safe: dropping the future leaves the client
+//! state consistent. A cancellation mid-`sample` may leave the remote
+//! `cprof` with breakpoints still installed; callers who need guaranteed
+//! cleanup should let the future run to completion or follow up with an
+//! explicit [`CprofTokioClient::stop`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
