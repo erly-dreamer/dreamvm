@@ -1,8 +1,8 @@
 //! Error type for the sans-io `global` codec.
 //!
-//! Per ADR 0017, the sans-io error captures the codec-side failure modes
-//! (decoder shape mismatches, encode-side RPC failures). The blocking drive
-//! loop's failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
+//! The sans-io error captures the codec-side failure modes (decoder shape
+//! mismatches, encode-side RPC failures). The blocking drive loop's
+//! failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
 //! `erly_global_blocking::GlobalClientError`, which wraps this type via
 //! `From<GlobalError>`.
 

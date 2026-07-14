@@ -1,29 +1,83 @@
-//! Sans-io codec for the OTP `global` name-registration module.
+//! Typed request and reply shapes for the OTP `global` name-registration
+//! module.
 //!
-//! Covers the query-only surface:
-//! - `global:registered_names/0` -- list of all globally-registered names
-//!   in the cluster.
-//! - `global:whereis_name/1` -- the pid currently registered under a given
-//!   name, or `undefined`.
+//! Encodes the two query BIFs of OTP's `global` module as Erlang terms
+//! and decodes the typed replies. Pure functions over [`erly_etf::Term`];
+//! no I/O, no connection management, no `Adapter`. If you want to call a
+//! live `global` registry from Rust, use `erly-global-blocking` or
+//! `erly-global-tokio` instead, which drive this codec over a dist
+//! connection.
 //!
-//! This crate owns the wire encoders, reply decoders, typed reply shapes,
-//! and the codec error type. Pure functions over `erly_etf::Term`; no I/O,
-//! no connection management, no `Adapter`.
+//! ## Quick start
 //!
-//! Consumers compose the codec with their own I/O strategy:
+//! ```
+//! use erly_etf::Term;
+//! use erly_global::{encode_registered_names_call, encode_whereis_name_call};
+//! use erly_symbols::Atom;
 //!
-//! - The blocking consumer: `erly-global-blocking` calls the encoder, drives the
-//!   round trip through a `erly-erldist-blocking` adapter, and feeds the
-//!   reply back through the decoder.
-//! - The sans-io consumer: `erly-cluster` may delegate to these encoders
-//!   when the cluster session earns global-name verbs.
+//! // Encode `global:registered_names()` (no arguments).
+//! let call = encode_registered_names_call();
+//! assert_eq!(call.module, Atom::known("global"));
+//! assert_eq!(call.function, Atom::known("registered_names"));
 //!
-//! See `docs/crates/erly-global.md` for full scope, behavioural guarantees,
-//! performance budget, and test strategy.
+//! // Encode `global:whereis_name(my_service)`.
+//! let name = Term::Atom(Atom::known("my_service"));
+//! let call = encode_whereis_name_call(name);
 //!
-//! Layer 4 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-rpc` per ADR 0009. Sans-io per ADR 0002 (this crate is
-//! foundation-tier for the global codec).
+//! assert_eq!(call.function, Atom::known("whereis_name"));
+//! ```
+//!
+//! ## Background
+//!
+//! OTP's `global` module is a cluster-wide name registry: a process
+//! registers a name on any node, and any other node in the connected
+//! cluster can look up the pid registered under that name. The registry
+//! serialises registration across a fully-connected node mesh and
+//! guarantees that at most one pid holds a given name cluster-wide at
+//! any time.
+//!
+//! If you are coming from Rust and have not worked with OTP: `global`
+//! behaves like a distributed `HashMap<Name, Pid>` with strong
+//! cluster-wide uniqueness. The two queries this codec covers:
+//!
+//! - `registered_names/0` lists every name currently registered
+//!   cluster-wide.
+//! - `whereis_name/1` returns the pid currently holding a given name,
+//!   or the atom `undefined` when no process is registered under it.
+//!
+//! **Sans-io** means these are pure encode/decode functions. You call
+//! `encode_*` to build the wire term, send it through whatever transport
+//! you use, and pass the reply term to `parse_*` for a typed result. The
+//! codec does not own a socket or a runtime.
+//!
+//! ## Main entry points
+//!
+//! **Encoding** (build call terms):
+//! - [`encode_registered_names_call`] -- list all globally-registered
+//!   names.
+//! - [`encode_whereis_name_call`] -- look up the pid for a given name.
+//!
+//! **Decoding** (parse reply terms):
+//! - [`parse_registered_names_reply`] -- decode the name list into
+//!   `Vec<Term>`.
+//! - [`parse_whereis_name_reply`] -- decode a pid-or-`undefined` reply
+//!   into `Option<Pid>`.
+//!
+//! **Errors**: [`GlobalError`] carries typed failures: `BadRpc` (the
+//! peer's RPC layer returned a `{badrpc, Reason}` envelope) and
+//! `UnexpectedReply` (the reply did not match the expected shape).
+//!
+//! ## Related crates
+//!
+//! - `erly-global-blocking` - blocking client that owns the dist
+//!   connection and drives this codec. Start here if you want to query a
+//!   live `global` registry.
+//! - `erly-global-tokio` - async tokio sibling.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
+//! connection management, no threads, no logging.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
