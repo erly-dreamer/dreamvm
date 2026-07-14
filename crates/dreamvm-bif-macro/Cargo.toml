@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The #[bif] proc-macro: generates per-pool monomorphized BIF wrappers with reduction accounting, panic isolation, and inventory registration"
+description = "Attribute macro for declaring DREAM BIFs"
 
 [lib]
 proc-macro = true
@@ -23,22 +23,22 @@ dreamvm-error = { path = "../dreamvm-error" }
 erly-symbols = { workspace = true }
 # Required because the default (non-process) `#[bif]` expansion emits
 # `::inventory::submit!`; the non_process.rs compile-pass test depends on it
-# the same way a real consumer crate must.
+# the same way a component consumer that bypasses `dreamvm-native` must.
 inventory = { workspace = true }
 # The `wants_process` expansion emits a
 # `::dreamvm_process::ProcessBifRegistration` submit whose `func` is typed
 # against the real `ProcessTable`; the wants_process.rs compile-pass fixture
 # needs both (and `dreamvm-atom-table` to build a `ProcessTable`) to typecheck
-# the generated registration -- the same way a real consumer crate does.
+# the generated registration.
 # Dev-only (test fixtures); acyclic (dreamvm-process does not depend on this
 # proc-macro crate).
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 # The dirty-scheduler (`schedule = "dirty_*"`) expansion references
-# `dreamvm_nif::FromTerm` (owned-arg decode), `dreamvm_resources::cancel`
+# `dreamvm_nif::Decode` (owned-argument conversion), `dreamvm_resources::cancel`
 # (CancelToken/CancelOnDrop + owning_pid_attribution), and `tokio`
 # (spawn_blocking / Handle) by absolute path, so the dirty compile_pass fixture
-# needs them the same way a real dirty-BIF consumer crate does.
+# needs them the same way a component consumer that bypasses the facade does.
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 tokio = { workspace = true }

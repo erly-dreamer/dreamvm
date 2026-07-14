@@ -90,9 +90,9 @@ fn bif_zip(_a: Term, _b: Term) -> Result<Term, Exception> {
     Ok(Term::nil())
 }
 
-/// Size-proportional `len(argN) / D` -- the K3 Gap B shape (`length/1`,
-/// `++/2`, etc.). Exercises the `Div` lowering and the generated cost-slice
-/// adapter + `cost_fn: Some(...)` registration end to end.
+/// Size-proportional `len(argN) / D` (`length/1`, `++/2`, etc.). Exercises the
+/// `Div` lowering and generated cost-slice adapter with a `cost_fn`
+/// registration end to end.
 #[bif(module = "lists", name = "flatlen", arity = 1, cost = "len(arg1) / 16")]
 fn bif_flatlen(list: Term) -> Result<Term, Exception> {
     Ok(list)
@@ -120,7 +120,7 @@ fn main() {
     let bin = Term::binary(vec![1, 2, 3, 4]);
     let _r = bif_zip_bif::<TestPolicy, _>(&mut proc, &[bin.clone(), bin]);
 
-    // Size-proportional `len(argN) / D` (the K3 Gap B shape).
+    // Size-proportional `len(argN) / D`.
     let _r = bif_flatlen_bif::<TestPolicy, _>(&mut proc, &[list3()]);
 
     // The shims are part of the generated surface; reference them so the

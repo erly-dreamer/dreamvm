@@ -1,242 +1,87 @@
-//! `dreamvm-bif-macro`: the `#[bif]` attribute macro for DREAM.
+//! Declare Rust functions that the DREAM runtime can call as BEAM BIFs.
 //!
-//! Provides the canonical BIF authoring surface from v0.2 onward (ADR 0003).
-//! Annotate a Rust function with `#[bif(...)]` to generate the BIF
-//! dispatch wiring, reduction accounting, and panic isolation automatically.
+//! `#[bif]` generates typed argument conversion, return encoding, reduction
+//! accounting, dispatch wrappers, metadata, and inventory registration. The
+//! annotated body remains ordinary Rust and owns the BIF's behavior.
 //!
-//! ## Usage
+//! # Example
 //!
 //! ```text
-//! #[dreamvm_bif_macro::bif(module = "math", name = "add", arity = 2, cost = 1)]
-//! fn add(a: i64, b: i64) -> i64 {
-//!     a + b
+//! use dreamvm_native::prelude::*;
+//!
+//! #[bif(module = "Elixir.Counter.Native", name = "add", arity = 2, cost = 1)]
+//! fn add(left: u64, right: u64) -> u64 {
+//!     left + right
 //! }
 //! ```
 //!
-//! Synchronous functions may accept owned `Decode` values or immutable
-//! `DecodeRef` borrows such as `&str` and `&[u8]`. Their owned return value is
-//! encoded automatically. A conversion failure becomes `error:badarg` before
-//! the body runs. Spell an argument as `Term` or `&Term`, or a return as
-//! `Term`, to use the raw representation deliberately.
+//! Synchronous arguments use `Decode` for owned values and `DecodeRef` for
+//! immutable borrows such as `&str` and `&[u8]`. Owned returns use `Encode`.
+//! Conversion failures become `error:badarg` before the body runs.
 //!
-//! ## `_inner` / `_shim` suffix convention
+//! Use `Term` to clone a raw argument, `&Term` to borrow one for the call, or
+//! `Term` as the return type to bypass typed encoding.
 //!
-//! Every `#[bif(...)]` invocation generates two callables beyond the per-pool
-//! monomorphized wrapper (`bif_X_bif`):
+//! # Execution forms
 //!
-//! ### `bif_X_inner`
+//! - A normal BIF has one Rust parameter per BEAM argument.
+//! - `wants_env = true` prepends `&mut dyn EnvOps` for non-suspending effects.
+//! - `wants_process = true` takes `&Pid`, the BEAM arguments, and a final
+//!   concrete process-table borrow.
+//! - `schedule = "dirty_cpu"` or `"dirty_io"` takes owned arguments plus a
+//!   trailing `CancelToken`, and returns `Term` or `Result<Term, Exception>`.
+//! - `Result<NativeOutcome, Exception>` is the full trapping or higher-order
+//!   form.
 //!
-//! The user's original function body, renamed. Carries the user's exact
-//! parameter list and return type (`Result<Term, Exception>` for normal BIFs,
-//! `Result<NativeOutcome, Exception>` for trapping BIFs, etc.).
+//! Environment-aware, process-aware, and dirty forms are mutually exclusive.
+//! Dirty arguments must be owned because the body may cross a thread boundary.
 //!
-//! **Intended callers**: unit tests and cross-BIF chaining (one BIF
-//! delegating to another's logic directly, without going through the
-//! registry). Using `_inner` from another BIF is the correct pattern for
-//! intra-crate delegation -- it calls the raw function without arity
-//! assertion overhead and gives back the original return type.
+//! # What this generates
 //!
-//! **Not intended for**: interp dispatch code. The interpreter must go
-//! through `BifTable::dispatch` so reduction accounting and `NativeOutcome`
-//! wrapping are applied uniformly.
+//! For a function named `add`, the macro introduces:
 //!
-//! ### `bif_X_shim`
+//! - `add_inner`, the original body and signature;
+//! - `add_cost`, which evaluates cost from raw `&Term` arguments;
+//! - `add_bif`, the fast `-> Term` wrapper when that entry shape applies;
+//! - `add_shim`, the `NativeOutcome` registry adapter;
+//! - `ADD_MODULE`, `ADD_NAME`, and `ADD_ARITY` metadata;
+//! - an `inventory::submit!` registration.
 //!
-//! A thin registry-adapter wrapper. Its signature depends on the BIF kind:
+//! A dynamic cost also generates `add_cost_slice` for registries that accept a
+//! cost callback. All implementation items are hidden from generated docs.
 //!
-//! Normal BIF (`wants_process = false`):
-//! ```text
-//! pub fn bif_X_shim(args: &[Term]) -> NativeOutcome
-//! ```
+//! Call `_inner` when BIFs in the same crate share an implementation. `_shim`
+//! is reserved for registry dispatch; direct calls skip the fast wrapper's
+//! reduction and panic handling. `cargo xtask check-shim-callers` enforces that
+//! boundary.
 //!
-//! Process-aware BIF (`wants_process = true`):
-//! ```text
-//! pub fn bif_X_shim(
-//!     caller: <caller_type>,
-//!     args: &[Term],
-//!     table: <table_type>,
-//! ) -> NativeOutcome
-//! ```
+//! The fast wrapper is generated for non-trapping normal and process-aware
+//! BIFs. Environment-aware, dirty, and full-outcome functions dispatch through
+//! their shim because their context or result cannot fit `-> Term`.
 //!
-//! The shim asserts arity (`debug_assert_eq!`), decodes typed arguments, calls
-//! `_inner`, and encodes typed returns. It does NOT charge reductions or catch
-//! panics; those live on the `_bif` wrapper used by the pool/JIT dispatch path.
+//! # Reductions and failures
 //!
-//! **Intended callers**: `BIF_REGISTRY` and `PROCESS_BIF_REGISTRY` field
-//! initialisers (`func: bif_X_shim`). That is the only sanctioned call site.
-//! The BIF table resolves a shim at dispatch time; the interp never calls a
-//! shim directly by name.
+//! Fast wrappers compute and charge cost from the raw BEAM arguments before
+//! decoding. Malformed arguments therefore still consume the declared cost,
+//! and `len(argN)` observes the original term. Fast wrappers turn a caught
+//! panic into `error:rust_panic`.
 //!
-//! **PITFALL -- do not call `_shim` from interp dispatch code or from another
-//! BIF body.** Doing so couples two BIFs through the registry adapter layer,
-//! bypasses the intended call path, and silently skips reduction accounting.
-//! If one BIF needs to invoke another's logic:
-//! - Use `bif_X_inner(...)` directly (correct for intra-crate chaining).
-//! - Or restructure the shared logic into a plain helper function that both
-//!   BIFs call (preferred when the shared path is non-trivial).
+//! Registry shims prepare arguments and normalize returns, but do not
+//! themselves charge reductions or catch panics. The surrounding registry
+//! dispatch owns that part of the full call path.
 //!
-//! `cargo xtask check-shim-callers` enforces this rule: it reports every
-//! source file outside `BIF_REGISTRY`/`PROCESS_BIF_REGISTRY` declarations,
-//! the macro crate itself, and test files that contains a direct `_shim(`
-//! call expression.
+//! # Consumer dependencies
 //!
-//! ### Neither suffix -- `bif_X_bif`
+//! Application crates should depend on `dreamvm-native`. The macro detects the
+//! facade, including a renamed Cargo dependency, and rewrites generated runtime
+//! paths through its hidden implementation reexports. First-party component
+//! crates with a direct `dreamvm-bif-traits` dependency keep direct component
+//! paths.
 //!
-//! The per-pool monomorphized wrapper (generic over `P: SchedulingPolicy`)
-//! is the dispatch-loop entry point. The pool calls `bif_X_bif` directly;
-//! it charges reductions and catches panics. Do not call this from BIF body
-//! code; it is generated for the pool/JIT path only.
-//!
-//! ### Summary table
-//!
-//! | Callable      | Signature shape            | Intended caller             |
-//! |---------------|----------------------------|-----------------------------|
-//! | `bif_X_inner` | user's original signature  | unit tests, cross-BIF chain |
-//! | `bif_X_shim`  | `&[Term] -> NativeOutcome`     | BIF_REGISTRY field only     |
-//! | `bif_X_bif`   | `<P, Proc>(...) -> Term`   | pool / JIT dispatch path    |
-//!
-//! ## Generated code shape (normal BIF)
-//!
-//! For a raw `fn bif_add(a: Term, b: Term) -> Result<Term, Exception>` body,
-//! the macro emits approximately:
-//!
-//! ```text
-//! // 1. Inner function -- user body unchanged, renamed.
-//! fn bif_add_inner(a: Term, b: Term) -> Result<Term, Exception> { ... }
-//!
-//! // 2. Cost function -- evaluated per call.
-//! fn bif_add_cost(_a: &Term, _b: &Term) -> u32 { 1u32 }
-//!
-//! // 3. Per-pool monomorphized wrapper.
-//! pub fn bif_add_bif<P, Proc>(
-//!     process: &mut Proc,
-//!     args: &[::dreamvm_term::Term],
-//! ) -> ::dreamvm_term::Term
-//! where
-//!     P: ::dreamvm_bif_traits::SchedulingPolicy,
-//!     Proc: ::dreamvm_bif_traits::BifProcess,
-//! {
-//!     let a = args[0].clone();
-//!     let b = args[1].clone();
-//!     let __raw_cost: u32 = bif_add_cost(&a, &b);
-//!     let __cost = __raw_cost
-//!         .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-//!         .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-//!         .unwrap_or(0);
-//!     process.charge_reductions(__cost);
-//!     match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| bif_add_inner(a, b))) {
-//!         Ok(Ok(t)) => t,
-//!         Ok(Err(exc)) => {
-//!             process.set_exception(exc);
-//!             ::dreamvm_term::Term::NON_VALUE
-//!         }
-//!         Err(_payload) => {
-//!             // OnceLock-cached atom; Term::atom wraps it at index=0.
-//!             process.set_exception(::dreamvm_error::Exception::error(
-//!                 ::dreamvm_term::Term::atom(/* "rust_panic" atom */),
-//!             ));
-//!             ::dreamvm_term::Term::NON_VALUE
-//!         }
-//!     }
-//! }
-//! ```
-//!
-//! ## Generated code shape (`wants_process = true`)
-//!
-//! When `wants_process = true` is set, the user writes an inner function with
-//! `caller: &Pid` as the first parameter and `table: &mut ConcreteType` as the
-//! last, sandwiching the normal Erlang-arity arguments:
-//!
-//! ```text
-//! #[bif(module = "erlang", name = "self", arity = 0, cost = 1, wants_process = true)]
-//! fn bif_self(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
-//!     Ok(Term(Repr::Pid(caller.clone())))
-//! }
-//! ```
-//!
-//! The generated wrapper adds `caller` and `table` as extra parameters. The
-//! table type is taken directly from the user's last parameter type (concrete,
-//! not generic), so the inner call type-checks without a generic bound:
-//!
-//! ```text
-//! pub fn bif_self_bif<P, Proc>(
-//!     process: &mut Proc,
-//!     caller: &::dreamvm_term::Pid,
-//!     table: &mut ProcessTable,   // concrete -- from user's fn signature
-//!     args: &[::dreamvm_term::Term],
-//! ) -> ::dreamvm_term::Term
-//! where
-//!     P: ::dreamvm_bif_traits::SchedulingPolicy,
-//!     Proc: ::dreamvm_bif_traits::BifProcess,
-//! { ... }
-//! ```
-//!
-//! The inner fn is renamed to `bif_self_inner`; the cost fn sees only the
-//! middle `arity` params (empty for arity=0). This matches the v0.2
-//! hand-written `ProcessBifFn` signature shape exactly.
-//!
-//! ## Arity validation (`wants_process = true`)
-//!
-//! When `wants_process = true`, the Rust function must have exactly
-//! `arity + 2` parameters: the first is `caller` and the last is `table`.
-//! The middle `arity` parameters are the Erlang arguments extracted from
-//! `args`. For example, `erlang:spawn/3` with `wants_process = true` expects
-//! a Rust function with 5 parameters: `caller`, 3 Erlang args, `table`.
-//!
-//! ## Inventory registration
-//!
-//! For a normal (`wants_process = false`) BIF the macro emits an
-//! `inventory::submit!` registration so the runtime can collect every BIF
-//! into its dispatch table at startup:
-//!
-//! ```text
-//! ::inventory::submit! {
-//!     ::dreamvm_error::BifRegistration {
-//!         module: "erlang", function: "+", arity: 2, cost: ..., func: bif_X_shim,
-//!     }
-//! }
-//! ```
-//!
-//! The `BifRegistration` type lives in `dreamvm-error` (a non-proc-macro
-//! crate -- a proc-macro crate cannot export runtime types). For
-//! `wants_process = true` BIFs, whose shim has a different signature
-//! (`caller` + `table`), the generated `inventory::submit!` targets
-//! `dreamvm_process::ProcessBifRegistration` instead -- the shared
-//! process-aware type `ProcessBifTable::new` collects.
-//!
-//! Because the expansion emits `::inventory::submit!`, **a consumer crate
-//! defining normal `#[bif]`s must depend directly on `inventory`** (in
-//! addition to `dreamvm-bif-traits`, `dreamvm-term`, `dreamvm-error`, and
-//! `erly-symbols`). The reference is purely macro-generated, so a plain
-//! source grep will not surface it; omitting the dependency fails to compile.
-//!
-//! ## Cost DSL
-//!
-//! `cost` accepts a literal integer or a quoted DSL string:
-//! - `cost = 1` -- constant cost.
-//! - `cost = "len(arg1) / 16"` -- proportional to list length.
-//! - `cost = "len(arg1) * len(arg2)"` -- cross-product cost.
-//!
-//! Phase 1 (v0.2) scope: literal integers and `len(argN)` calls combined
-//! with `+`, `-`, `*`, `/`. See `cost` module for the grammar.
-//!
-//! ## SchedulingPolicy path
-//!
-//! The generated wrapper references `::dreamvm_bif_traits::SchedulingPolicy`
-//! and `::dreamvm_bif_traits::BifProcess` as trait bounds. These are resolved
-//! in the **consumer crate's** compile context; the macro crate itself does NOT
-//! depend on `dreamvm-bif-traits` at compile time. B3 (the `dreamvm-bif-erlang`
-//! rewrite) is the first real consumer; `dreamvm-interp::ProcessImpl<P>`
-//! implements both traits via blanket impl.
-//!
-//! ## Layer
-//!
-//! Proc-macro crates sit outside the runtime layer graph (ADR 0001).
-//! `dreamvm-bif-macro` appears in the `excluded` set in
-//! `crates/xtask/src/main.rs`. Runtime types (`dreamvm-term`,
-//! `dreamvm-error`, `dreamvm-bif-traits`, `erly-symbols`, `inventory`) are
-//! referenced only in generated token streams, not as Cargo dependencies of
-//! this crate.
+//! The macro recognizes `Term`, `Result`, and `NativeOutcome` by their final
+//! path segment because proc macros run before type resolution. Qualified paths
+//! work; opaque aliases do not. See `docs/crates/dreamvm-bif-macro.md` for the
+//! complete generated contract and current limitations.
 
 extern crate proc_macro;
 
@@ -261,10 +106,10 @@ use cost::CostExpr;
 
 /// The `#[bif]` attribute macro.
 ///
-/// Annotates a Rust function to declare it as a BEAM BIF. Generates:
-/// - A renamed inner function carrying the user's body.
-/// - A cost-compute function from the `cost` DSL expression.
-/// - A per-pool monomorphized wrapper `fn <name>_bif<P: SchedulingPolicy>`.
+/// Annotates a Rust function to declare it as a BEAM BIF. The expansion
+/// introduces the renamed body (`<name>_inner`), cost function, registry shim,
+/// MFA metadata, inventory registration, and, where applicable, the
+/// monomorphized fast wrapper `<name>_bif<P: SchedulingPolicy>`.
 ///
 /// ## Required attributes
 ///
@@ -272,7 +117,8 @@ use cost::CostExpr;
 /// - `name = "<function-name>"` -- the BEAM function name (e.g. `"+"`).
 /// - `arity = <N>` -- the BEAM arity; must match the Rust parameter count after
 ///   excluding an environment, process context, or dirty cancel token.
-/// - `cost = <expr>` -- reduction cost; literal integer or DSL string.
+/// - `cost = <expr>` -- reduction cost; integer, `u32` constant path, or DSL
+///   string.
 ///
 /// ## Optional attributes
 ///
@@ -282,14 +128,18 @@ use cost::CostExpr;
 /// - `schedule = "dirty_cpu" | "dirty_io"` -- decode owned arguments and run
 ///   blocking work through the dirty scheduler contract.
 ///
+/// Synchronous arguments may be owned codec values, immutable codec borrows,
+/// `Term`, or `&Term`. Owned returns are encoded automatically; `Term` remains
+/// the raw return form. Dirty arguments must be owned and dirty returns remain
+/// raw terms. Conversion failures become `error:badarg`.
+///
 /// ## Consumer requirements
 ///
 /// Application crates should depend on `dreamvm-native`; generated paths then
 /// route through its hidden implementation facade, including the typed codec.
-/// Lower component crates instead provide the component dependencies named by
-/// the expansion (`dreamvm-bif-traits`, `dreamvm-term`, `dreamvm-error`,
-/// `erly-symbols`, `dreamvm-nif` when typed signatures are used, and
-/// `inventory` for registration).
+/// Lower component crates instead provide whichever component dependencies
+/// their selected form names in the expansion. The compile-pass fixtures in
+/// this crate pin those direct dependency requirements.
 #[proc_macro_attribute]
 pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
     let attr2 = TokenStream2::from(attr);
@@ -418,11 +268,10 @@ struct BifArgs {
     /// generated shape.
     wants_process: bool,
     /// When `true`, the user function's first parameter is
-    /// `env: &mut dyn dreamvm_bif_traits::EnvOps` -- the erased `Env` facade
-    /// (v0.8 B3 / the reachability unblock). The remaining `arity` parameters
-    /// are the Erlang-level arguments. This is the Env-holding BIF form: the
-    /// body reaches send / monitor / timers / registry / the messaging
-    /// vocabulary through one handle instead of driving `ProcessTable` by hand.
+    /// `env: &mut dyn dreamvm_bif_traits::EnvOps`. The remaining `arity`
+    /// parameters are the Erlang-level arguments. The body reaches messaging,
+    /// monitoring, timers, and registration through this handle instead of
+    /// driving `ProcessTable` directly.
     ///
     /// The pole is `NoSuspend` by construction: `EnvOps` carries no suspend
     /// verb, so a `#[bif]` body cannot park (`03-env-and-suspend.md`).
@@ -430,17 +279,16 @@ struct BifArgs {
     /// is the same borrow the `Env` already holds) and with `dirty` (a dirty
     /// body crosses a thread boundary and can borrow neither).
     wants_env: bool,
-    /// Dirty-scheduler class (NIF-4). `Normal` is the default in-scheduler BIF;
+    /// Dirty-scheduler class. `Normal` is the default in-scheduler BIF;
     /// `DirtyCpu` / `DirtyIo` offload the body to the tokio blocking pool behind
     /// a cancellable trap (see the crate-level "dirty BIF" doc). Currently the
-    /// codegen is identical for cpu vs io -- both `spawn_blocking` -- but the
-    /// class is carried so a future split (dedicated CPU vs IO pools) needs no
-    /// authoring change.
+    /// codegen is identical for cpu vs io: both use `spawn_blocking` on the
+    /// tracked blocking pool.
     schedule: Schedule,
 }
 
 /// The scheduling class of a `#[bif]`, selected by the optional
-/// `schedule = "dirty_cpu" | "dirty_io"` attribute (NIF-4).
+/// `schedule = "dirty_cpu" | "dirty_io"` attribute.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Schedule {
     /// Default: runs on the scheduler thread in the dispatch loop.
@@ -709,7 +557,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         return Err(syn::Error::new_spanned(&user_fn.sig, msg));
     }
 
-    // Dirty type discipline: the Erlang argument parameters must be OWNED. The
+    // Dirty type discipline: the Erlang argument parameters must be owned. The
     // closure captures them and moves them to the blocking pool, so a borrowed
     // parameter (`&[u8]`, `&str`, `&T`) -- which aliases the input `Term`'s heap
     // backing -- cannot cross the thread boundary (not `Send + 'static`, and a
@@ -725,10 +573,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             {
                 return Err(syn::Error::new_spanned(
                     &pat_type.ty,
-                    "a dirty BIF (schedule = \"dirty_*\") argument must be an OWNED type \
-                     (e.g. `Vec<u8>`, `String`, `i64`): the value is decoded via \
-                     `dreamvm_nif::Decode` and moved onto the blocking pool, so a borrowed \
-                     parameter cannot cross the thread boundary. Take the owned type instead.",
+                    "a dirty BIF argument must be owned, such as `Bytes`, `String`, or `i64`; \
+                     the decoded value moves to the blocking pool and cannot borrow the input term",
                 ));
             }
         }
@@ -841,12 +687,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             "a typed BIF return value must be owned and implement `Encode`; return `String` or `Bytes` instead of a borrowed value",
         ));
     }
-    // The FAST entry (`bif_X_bif`, the monomorphized pool/JIT wrapper returning
-    // a bare `Term`) is emitted ONLY for pure/non-trapping BIFs -- selected
-    // statically here at macro-expansion, no runtime branch. A trapping/HO BIF
+    // The fast entry (`bif_X_bif`, the monomorphized pool/JIT wrapper returning
+    // a bare `Term`) is emitted only for pure/non-trapping BIFs. A trapping/HO BIF
     // (`is_bif_return`) cannot carry `Trap`/`ApplyFunCall` through a `-> Term`
-    // signature, so it gets NO fast entry (it dispatches through the full shim);
-    // this is what removes the old pool-wrapper panic-on-Trap/ApplyFunCall arms.
+    // signature, so it dispatches through the full shim without a fast entry.
     let wrapper_fn = if is_native_outcome || args.schedule.is_dirty() || args.wants_env {
         // A dirty BIF returns `Trap` from its shim (like a trapping BIF), so it
         // cannot carry the outcome through a bare-`Term` fast wrapper. No fast
@@ -919,9 +763,8 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
 
     // Per-registry shim: a thin `&[Term] -> NativeOutcome` (normal / dirty) or
     // `(&Pid, &[Term], &mut TABLE) -> NativeOutcome` (wants_process) wrapper.
-    // Used by `BIF_REGISTRY` / `PROCESS_BIF_REGISTRY` so each entry no longer
-    // needs a hand-written sibling -- the `#[bif]` macro is the single authoring
-    // surface for the whole MFA wiring. A dirty BIF gets a distinct shim that
+    // Used by the BIF registries so declarations and registry entries cannot
+    // drift apart. A dirty BIF gets a distinct shim that
     // decodes owned args, offloads to the blocking pool, and returns a
     // cancellable `Trap`.
     let shim_fn = if args.wants_env {
@@ -979,9 +822,9 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // and path costs this is a compile-time constant. For DSL expressions
     // (e.g. `len(arg1) / 16`) -- none exist in current BIF crates; they are
     // doc/test-only -- the static cost falls back to 0u32.
-    // K3 Gap B: a *dynamic* cost (one referencing `len(argN)`) needs a
-    // runtime `BifCostFn` so the production dispatch path can charge
-    // proportional to the live input size. A constant cost (`Literal`/`Path`)
+    // A dynamic cost (one referencing `len(argN)`) needs a runtime `BifCostFn`
+    // so the production dispatch path can charge in proportion to the live
+    // input size. A constant cost (`Literal`/`Path`)
     // folds to a `u32` and registers `cost_fn: None`. The slice adapter
     // bridges the per-arg `<name>_cost(&arg1, ...)` signature to the
     // `fn(&[Term]) -> u32` shape the registry stores.
@@ -1209,9 +1052,9 @@ fn build_shim_fn(
             #inner_name( #( #erlang_param_names, )* )
         }
     };
-    // The shim (FULL entry) returns `NativeOutcome` directly -- the outcome
-    // protocol folds the synchronous-raise path into `NativeOutcome::Except`
-    // (NIF-1), so there is no outer `Result`. Fold the inner body here:
+    // The shim returns `NativeOutcome` directly. The outcome protocol folds
+    // the synchronous-raise path into `NativeOutcome::Except`, so there is no
+    // outer `Result`. Fold the inner body here:
     //   - `Result<NativeOutcome, Exception>` (is_bif_return = true, trapping/HO
     //     BIFs): the Ok payload is already a `NativeOutcome`; map `Err` to
     //     `Except`.
@@ -1413,7 +1256,7 @@ fn build_env_shim_fn(
 }
 
 // ---------------------------------------------------------------------------
-// Dirty-scheduler shim (`schedule = "dirty_cpu" | "dirty_io"`, NIF-4)
+// Dirty-scheduler shim (`schedule = "dirty_cpu" | "dirty_io"`)
 // ---------------------------------------------------------------------------
 
 /// Build the registry shim for a dirty BIF.
@@ -1421,7 +1264,7 @@ fn build_env_shim_fn(
 /// A dirty BIF offloads its body to the tokio blocking pool behind a
 /// cancellable trap. The generated shim:
 ///
-/// 1. Decodes each Erlang argument to its declared OWNED type via
+/// 1. Decodes each Erlang argument to its declared owned type via
 ///    [`dreamvm_nif::Decode`] **on the scheduler thread**, before any thread
 ///    handoff. A decode failure short-circuits to `error:badarg`. Owned values
 ///    (`Vec<u8>`, `String`, `i64`, ...) are `Send + 'static`, so they can cross
@@ -1455,9 +1298,9 @@ fn build_dirty_shim_fn(
 ) -> TokenStream2 {
     // Typed-arg decode, on the scheduler thread. The `#ty` annotation drives
     // impl selection; `ConvError` folds to `error:badarg` via
-    // `From<ConvError> for Exception`. Trait dispatch is SYNTACTIC on the
-    // declared type (v0.8 B1's Decode/DecodeRef split): a reference type
-    // (`&[u8]`, `&str`) IS the zero-copy borrowed set and decodes via
+    // `From<ConvError> for Exception`. Trait dispatch follows the declared
+    // syntax: a reference type (`&[u8]`, `&str`) is the zero-copy borrowed set
+    // and decodes via
     // `DecodeRef`; every other type is owned and decodes via `Decode`.
     let arg_decodes: Vec<TokenStream2> = erlang_param_names
         .iter()
@@ -1555,7 +1398,7 @@ fn build_dirty_shim_fn(
 
             #(#arg_decodes)*
 
-            // Offload to the blocking pool ONLY under the multi-thread daemon
+            // Offload to the blocking pool only under the multi-thread daemon
             // runtime AND a scheduler slot. Three drive modes:
             //   - no runtime (escript / dream_erl / epp): run inline (no reactor;
             //     `Handle::current()` would panic).
@@ -1687,10 +1530,8 @@ fn build_wrapper_fn(
     // crate's context which has the runtime deps. Emitting inline keeps the
     // macro crate dep-free.
     //
-    // Reason shape: fixed atom `rust_panic`. A richer `{rust_panic, Msg}`
-    // shape lands at v0.3 when the process has an allocator for the message
-    // string. Using a OnceLock-cached atom avoids repeated allocation while
-    // not relying on a non-existent `Atom::from_static` constructor.
+    // Reason shape: fixed atom `rust_panic`. Using a OnceLock-cached atom
+    // avoids repeated allocation without requiring a static atom constructor.
     //
     // `erly_symbols::Atom::from_utf8` takes `&[u8]`; "rust_panic" is ASCII
     // so this never fails.
@@ -1826,18 +1667,17 @@ fn build_wrapper_fn(
 /// that would prevent the inner function (which uses the concrete type) from
 /// being called -- Rust cannot unify a generic `ProcTable` at the wrapper's
 /// call boundary with a concrete type in the inner function's signature. The
-/// concrete type is typically `dreamvm_process::ProcessTable` for v0.3 BIFs;
-/// any type works at v0.2 (e.g. stub types in compile-pass tests).
+/// concrete type is typically `dreamvm_process::ProcessTable`; a stub concrete
+/// type is useful in compile-pass tests.
 ///
 /// This also avoids introducing a `dreamvm-process` dependency into
 /// `dreamvm-bif-traits` (layer 5; `dreamvm-process` is layer 6): the macro
 /// emits the type name as a token, not as a trait bound, so no import is
 /// needed in the traits crate.
 ///
-/// The inner function is called with `(caller, arg0, ..., argN, table)`,
-/// matching the v0.2 hand-written `ProcessBifFn` shape exactly. The Erlang
-/// arguments are extracted from `args[0..arity]`; `caller` and `table` are
-/// passed through from the wrapper's own parameters.
+/// The inner function is called with `(caller, arg0, ..., argN, table)`. The
+/// Erlang arguments come from `args[0..arity]`; `caller` and `table` pass
+/// through from the wrapper's own parameters.
 #[allow(clippy::too_many_arguments)]
 fn build_process_wrapper_fn(
     wrapper_name: &Ident,

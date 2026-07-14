@@ -3,14 +3,13 @@
 //! the blocking pool behind a cancellable trap, and registers via
 //! `inventory::submit! { BifRegistration }`.
 //!
-//! This exercises the load-bearing parts of the dirty expansion that no other
-//! fixture covers:
+//! This exercises the dirty expansion details that no other fixture covers:
 //!
-//!   1. Owned-arg decode via `dreamvm_nif::Decode` (`Bytes`, `i64`).
-//!   2. The trailing `token: CancelToken` parameter threaded into the inner fn.
-//!   3. No fast `_bif` wrapper is emitted (a dirty BIF returns `Trap`).
-//!   4. The shim's `fn(&[Term]) -> NativeOutcome` signature.
-//!   5. The off-scheduler synchronous path runs the body directly (no runtime).
+//! - owned-argument decode via `dreamvm_nif::Decode` (`Bytes`, `i64`);
+//! - the trailing `token: CancelToken` passed into the inner function;
+//! - omission of the fast `_bif` wrapper because a dirty BIF may trap;
+//! - the shim's `fn(&[Term]) -> NativeOutcome` signature;
+//! - direct execution on the off-scheduler path without a Tokio runtime.
 //!
 //! The consumer-crate dependency set the dirty expansion requires
 //! (`dreamvm-nif`, `dreamvm-resources`, `tokio`, `dreamvm-error`) is declared in
@@ -28,9 +27,9 @@ use dreamvm_term::Term;
 
 /// A dirty-CPU BIF: one owned `Bytes` argument + the trailing cancel token.
 /// The body checkpoints on the token (the whole point of the dirty class) and
-/// returns an owned binary. `Bytes` is the owned-binary decode target since
-/// the B2 wire convention (`Vec<u8>` decodes a LIST -- a binary argument
-/// typed `Vec<u8>` would be `badarg`).
+/// returns an owned binary. `Bytes` is the owned-binary decode target;
+/// `Vec<u8>` represents a BEAM list, so a binary decoded as `Vec<u8>` would be
+/// `badarg`.
 #[bif(module = "zstd", name = "compress", arity = 1, cost = 1, schedule = "dirty_cpu")]
 fn bif_compress(data: Bytes, token: CancelToken) -> Result<Term, Exception> {
     if token.is_cancelled() {

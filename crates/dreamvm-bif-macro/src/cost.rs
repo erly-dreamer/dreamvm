@@ -1,6 +1,6 @@
 //! Cost expression DSL for `#[bif(cost = "...")]`.
 //!
-//! ## Grammar (v0.2 Phase 1 scope)
+//! ## Grammar
 //!
 //! ```text
 //! expr    := term (('+' | '-') term)*
@@ -19,25 +19,8 @@
 //! A `cost = "..."` expression that references `len(argN)` is *dynamic*: the
 //! `#[bif]` macro emits a `BifCostFn` (`fn(&[Term]) -> u32`) registered
 //! alongside the BIF so the dispatch path charges reductions proportional to
-//! the live input size (K3 Gap B, `docs/design/reduction-cost-model.md`). A
-//! constant expression (`Literal`/`Path` and arithmetic over them) stays a
-//! compile-time `cost` constant with no cost function.
-//!
-//! ## Deferred (with engineering reason)
-//!
-//! - `size(argN)` and `depth(argN)`: in-domain but absent. The one set of BIFs
-//!   that needs a deep-term size charge (`phash2/1,2`, `binary_to_term/1,2` --
-//!   reduction-cost-model Gap B residual 2) is served *not* by a `size(argN)`
-//!   DSL primitive but by a post-hoc body-computed charge
-//!   (`dreamvm_error::extra_reductions`): a pre-dispatch deep `size` walk would
-//!   double the traversal the BIF body already does. So `size(argN)` stays
-//!   deferred -- adding it would re-introduce that double-walk for the only
-//!   consumer it would have. `depth(argN)` has no consumer at all.
-//! - Operator precedence beyond left-to-right binary chains: unnecessary at
-//!   v0.2; the existing grammar is sufficient for all v0.2 BIF cost
-//!   expressions.
-//! - Symbolic variable references without `arg` prefix (e.g. just `N`):
-//!   deferred to v0.3 when cost expressions may reference non-arg variables.
+//! the live input size. A constant expression (`Literal`/`Path` and arithmetic
+//! over them) stays a compile-time `cost` constant with no cost function.
 
 use proc_macro2::{Literal, Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
@@ -123,8 +106,8 @@ impl CostExpr {
     /// Whether this expression references any `len(argN)` term, i.e. its value
     /// depends on the live arguments and cannot be folded to a compile-time
     /// constant. Such expressions need a runtime [`BifCostFn`] so the dispatch
-    /// path can charge proportional to input size (K3 Gap B); constant
-    /// expressions (`Literal`/`Path` and arithmetic over them) do not.
+    /// path can charge in proportion to input size; constant expressions
+    /// (`Literal`/`Path` and arithmetic over them) do not.
     pub(crate) fn is_dynamic(&self) -> bool {
         match self {
             CostExpr::Literal(_) | CostExpr::Path(_) => false,
