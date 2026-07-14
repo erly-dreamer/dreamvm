@@ -1,23 +1,19 @@
-//! Live client for the OTP `supervisor` query surface.
+//! Blocking client for OTP supervisor queries and mutations.
 //!
-//! Pairs with the sans-io codec in `erly-supervisor` per ADR 0017: the
-//! codec owns the wire shapes and decoders; this crate owns the
-//! connection-driving client. A tool builder calls
-//! [`SupervisorClient::connect`] and gets typed values back without
-//! hand-assembling RPC envelopes or per-reply term decoding.
-//!
-//! See `docs/crates/erly-supervisor-blocking.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connects to a BEAM node over the Erlang distribution protocol and
+//! calls supervisor BIFs with typed results. Owns the dist connection;
+//! each method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! use erly_supervisor_blocking::{SupervisorClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use erly_supervisor_blocking::{
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     SupervisorClient,
+//! };
 //! use erly_supervisor::sup_local;
-//! use erly_symbols::{Atom, NodeName};
+//! use erly_symbols::Atom;
+//! use erly_symbols::NodeName;
 //!
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
@@ -26,19 +22,72 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = SupervisorClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
 //!
-//! let sup_ref = sup_local(Atom::from_utf8(b"my_sup").unwrap());
-//! let children = live.which_children(sup_ref.clone()).unwrap();
+//! let mut client = SupervisorClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).unwrap();
+//!
+//! let sup_ref = sup_local(Atom::known("my_sup"));
+//!
+//! let children = client.which_children(sup_ref.clone()).unwrap();
 //! for child in &children {
 //!     eprintln!("child: {:?}", child.id);
 //! }
 //!
-//! let counts = live.count_children(sup_ref).unwrap();
+//! let counts = client.count_children(sup_ref).unwrap();
 //! eprintln!("specs={} active={}", counts.specs, counts.active);
 //!
-//! live.close();
+//! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! This crate is the blocking sibling in the supervisor family. The
+//! sans-io codec ([`erly_supervisor`]) owns the wire shapes and reply
+//! parsers; this crate owns the connection lifecycle and the
+//! request/reply round-trip. You call [`SupervisorClient::connect`],
+//! invoke methods, and get typed values back without hand-assembling
+//! RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, supervisor, which_children, [Sup])` from an
+//! Erlang shell, except the reply is typed (`Vec<ChildInfo>` rather
+//! than a raw proplist).
+//!
+//! If you need async rather than blocking, use
+//! `erly-supervisor-tokio`. If you need full protocol control (custom
+//! transport, pooling, etc.), use the [`erly_supervisor`] codec
+//! directly.
+//!
+//! ## Main entry points
+//!
+//! - [`SupervisorClient`] - the client handle. Construct via
+//!   [`SupervisorClient::connect`] (standalone) or
+//!   [`SupervisorClient::with_adapter`] (pre-existing transport).
+//! - **Query methods**: `which_children`, `count_children`,
+//!   `get_childspec`, `get_callback_module`.
+//! - **Mutation methods**: `start_child`, `start_child_typed`,
+//!   `restart_child`, `terminate_child`, `delete_child`.
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`erly_supervisor::ChildSpec`], [`ChildCounts`],
+//! [`ChildInfo`], etc.) are re-exported so you do not need a separate
+//! `erly-supervisor` dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-supervisor` - the sans-io codec. Use directly if you drive
+//!   your own transport.
+//! - `erly-supervisor-tokio` - async tokio sibling with the same API
+//!   shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`SupervisorClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! multiple callers need access.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

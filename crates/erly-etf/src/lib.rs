@@ -1,14 +1,104 @@
-//! Erlang external term format (ETF) encode and decode.
+//! Decode and encode Erlang's external term format (ETF).
 //!
-//! See `docs/crates/erly-etf.md` for scope, performance budget,
-//! test strategy, and the open questions whose resolution will be
-//! reflected in the type bodies below.
+//! ETF is the binary serialization Erlang uses for `term_to_binary/1`
+//! and `binary_to_term/1`. Every BEAM file chunk that carries a term
+//! payload, every Erlang distribution message, and every
+//! `erlang:term_to_binary/1` capture passes through this format. This
+//! crate reads those bytes into a typed [`Term`] and writes typed
+//! values back out to bytes that Erlang accepts.
 //!
-//! This crate is layer 2 per ADR 0001 and depends on
-//! [`erly_symbols`] for identity types per ADR 0004. Per ADR 0008
-//! the differential oracle for ETF lives in
-//! `crates/erly-etf/tests/fixtures/etf_oracle.toml`, regenerated
-//! by `cargo xtask gen-etf-oracle`.
+//! ## Quick start
+//!
+//! ```
+//! use erly_etf::{decode_with_prefix, encode_with_prefix, Term};
+//! use erly_symbols::Atom;
+//!
+//! let original = Term::Tuple(vec![
+//!     Term::Atom(Atom::known("ok")),
+//!     Term::SmallInteger(42),
+//! ]);
+//! let bytes = encode_with_prefix(&original);
+//! let decoded = decode_with_prefix(&bytes).unwrap();
+//! assert_eq!(decoded, original);
+//! ```
+//!
+//! ## Background
+//!
+//! ETF is a tagged binary format: each value starts with a tag byte
+//! that identifies its type (atom, integer, tuple, list, binary, pid,
+//! ...), followed by the payload. Every Erlang value can be serialized
+//! to ETF. The format is self-describing and platform-independent.
+//!
+//! If you are coming from Rust and have not worked with Erlang before:
+//! ETF plays the role that serde + bincode or msgpack might in a
+//! Rust-only project, but the tag set is Erlang-specific. Atoms
+//! (named constants), pids, ports, and references are first-class
+//! value types because they are first-class in Erlang.
+//!
+//! If you are coming from the BEAM side: this crate is
+//! `binary_to_term` and `term_to_binary` in Rust. The [`Term`] enum
+//! covers the OTP-29 tag set. Legacy tags (pre-OTP-26 identity types,
+//! latin-1 atoms, ASCII-string-encoded floats) are widened to
+//! canonical modern shapes during decode, so the type you receive is
+//! always the canonical form regardless of which OTP version or
+//! `minor_version` produced the bytes.
+//!
+//! ## Main entry points
+//!
+//! - [`Term`] - the enum holding every Erlang value type. Pattern-match
+//!   on its variants to inspect a decoded value.
+//! - [`decode_with_prefix`] / [`encode_with_prefix`] - standalone
+//!   decode and encode with the leading `131` version byte. This is
+//!   what `term_to_binary/1` produces and what most consumers need.
+//! - [`decode_term`] / [`encode_term`] - decode and encode without the
+//!   version byte, returning the unread tail on decode and appending to
+//!   a caller-owned buffer on encode. Used by the distribution layer
+//!   and by chained encoders.
+//! - [`DecodeError`] - typed errors for each failure mode (truncated
+//!   input, unknown tag, invalid UTF-8 in an atom, non-finite float,
+//!   duplicate map key, etc.).
+//! - [`probe`] - cheap check for whether a byte slice starts with an
+//!   ETF version byte and tag. Useful when a tool reads several BEAM
+//!   formats and needs to route bytes to the right parser.
+//!
+//! ## Shape helpers
+//!
+//! When decoding typed replies from a BEAM peer (for example an RPC
+//! result), pattern-matching raw [`Term`] variants gets verbose. The
+//! [`TermDescription`] type and the `expect_*` helpers
+//! ([`expect_atom`], [`expect_bool`], [`expect_tuple_ref`],
+//! [`expect_list_ref`], [`expect_nonneg_integer`], [`expect_pid`])
+//! plus [`decode_string`] and [`term_to_u64`] / [`term_to_i64`]
+//! give you a `Result<T, TermDescription>` that surfaces "wrong shape"
+//! as a typed error rather than a silent fallback.
+//!
+//! ## Related crates
+//!
+//! - [`erly_symbols`] - the identity types ([`erly_symbols::Atom`],
+//!   [`erly_symbols::Pid`], [`erly_symbols::Port`],
+//!   [`erly_symbols::Ref`]) carried by [`Term`].
+//! - `erly-erldist` - wraps this crate with an atom-cache-resolving
+//!   layer for the Erlang distribution protocol.
+//! - `erly-beam-format` - reads the BEAM IFF container; several chunk
+//!   types carry ETF-encoded payloads decoded here.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. [`Term`]
+//! is `Send + Sync + 'static` and cheap to clone (atoms and compound
+//! types share via `Arc`).
+//!
+//! `flate2` is a default dependency for compressed-term decoding (tag
+//! 80). The `serde` feature (off by default) adds `Serialize` and
+//! `Deserialize` derives on public types; types with construction
+//! invariants deserialize through their validating constructors.
+//!
+//! The decoder rejects distribution-only tags (`ATOM_CACHE_REF`,
+//! `LOCAL_EXT`, removed `FUN_EXT`) with typed errors rather than
+//! fabricating values. The encoder always emits canonical OTP-26+
+//! shapes; use [`EncodeOpts`] with [`MinorVersion::V0`] or
+//! [`MinorVersion::V1`] to produce legacy-compatible bytes that match
+//! `erlang:term_to_binary/2`'s `{minor_version, 0 | 1}` option.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -1,15 +1,104 @@
-//! Erlang distribution protocol sans-io state machine.
+//! Sans-io state machine for the Erlang distribution protocol.
 //!
-//! A two-stage state machine for the Erlang node distribution protocol:
-//! a [`Handshake`] driver that owns the `send_name` / `recv_status` /
-//! `recv_challenge` / `send_challenge_reply` / `recv_challenge_ack`
-//! exchange, and a [`Connection`] driver that takes over once the
-//! handshake completes and parses the post-handshake message stream.
+//! Drives the two phases of Erlang node-to-node communication: a
+//! [`Handshake`] that negotiates identity, flags, and a shared secret,
+//! and a [`Connection`] that parses the post-handshake message stream
+//! and encodes outbound messages.
 //!
-//! See `docs/crates/erly-erldist.md` for full scope, performance budget,
-//! test strategy, wire-format references, and open questions.
+//! ## Quick start
 //!
-//! Layer 4 per ADR 0001 / 0009; sans-io per ADR 0002.
+//! The codec is driven in a pull-based loop. Feed bytes in; get events
+//! out. Send by handing a [`DistMessage`] to [`Connection::send`] and
+//! writing the returned bytes to your transport.
+//!
+//! ```no_run
+//! use erly_erldist::{
+//!     DFlags, Framing, Handshake, HandshakeIdentity, HandshakeRole,
+//! };
+//! use erly_symbols::NodeName;
+//!
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
+//! let (mut hs, initial_out) = Handshake::initiate(
+//!     local, peer, "cookie", 1, Framing::Packet2,
+//! );
+//!
+//! // Write `initial_out` to the peer socket, then drive the exchange:
+//! //
+//! //   hs.feed_bytes(&peer_bytes);
+//! //   let conn = hs.into_connection().unwrap();
+//! //
+//! // On the established connection:
+//! //
+//! //   for event in conn.feed_bytes(&peer_bytes) { /* match on DistEvent */ }
+//! //   let out = conn.send(message).unwrap();   // write `out` to the socket
+//! ```
+//!
+//! ## Background
+//!
+//! The Erlang distribution protocol (called "dist") lets two Erlang
+//! nodes exchange messages over a TCP connection. Each node has a name
+//! (`name@host`), a cookie (shared secret for authentication), and a
+//! set of distribution flags negotiated during the handshake.
+//!
+//! If you are coming from Rust and have not worked with BEAM
+//! distribution: the protocol has two phases. The handshake
+//! authenticates both nodes via a challenge-response keyed by the
+//! cookie and negotiates capabilities (which message formats, atom
+//! caching, fragmentation). After the handshake, both sides exchange
+//! messages encoded as Erlang external term format with a distribution
+//! header (atom-cache references, fragmentation markers).
+//!
+//! **Sans-io** means this crate does not own a socket or a runtime.
+//! You call [`Handshake::feed_bytes`] / [`Connection::feed_bytes`] when
+//! bytes arrive from your transport, and you write the bytes returned
+//! by [`Connection::send`] to that transport yourself. The benefit is
+//! runtime neutrality: the same codec works under blocking I/O, tokio,
+//! or any custom transport.
+//!
+//! If you do not need direct protocol control, use `erly-erldist-blocking`
+//! (blocking) or `erly-erldist-tokio` (async), which own the transport
+//! and drive the codec for you.
+//!
+//! ## Main types
+//!
+//! - [`Handshake`] - the handshake driver. Produces [`HandshakeEvent`]s
+//!   and outgoing bytes. Transitions into a [`Connection`] via
+//!   [`Handshake::into_connection`].
+//! - [`Connection`] - the post-handshake driver. Parses inbound
+//!   [`DistEvent`]s and encodes outbound [`DistMessage`]s.
+//! - [`DistMessage`] - outbound message type (`SEND`, `LINK`,
+//!   `MONITOR`, `SPAWN_REQUEST`, ...).
+//! - [`DistEvent`] - inbound event type.
+//! - [`DFlags`] / [`DFlag`] - the capability flags negotiated during
+//!   handshake (atom caching, UTF-8 atoms, fragmentation, etc.).
+//! - [`HandshakeIdentity`] / [`HandshakeRole`] - local node name,
+//!   creation counter, and whether you are initiating or accepting.
+//! - [`Adapter`] / [`AsyncAdapter`] - the transport traits that the
+//!   `-blocking` and `-tokio` sibling crates implement.
+//!
+//! ## Related crates
+//!
+//! - `erly-erldist-blocking` - blocking dist adapter over TCP.
+//! - `erly-erldist-tokio` - async dist adapter over tokio TCP.
+//! - `erly-erldist-tls-blocking` / `erly-erldist-tls-tokio` - TLS
+//!   variants.
+//! - `erly-etf` - the term format used inside dist messages.
+//! - `erly-rpc` - higher-level `rpc:call` / `erpc:call` state machine
+//!   layered on top of a established dist connection.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. The state
+//! machines are `!Send` by design (they borrow internal buffers across
+//! calls); move the whole machine between threads rather than sharing
+//! it.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -1,11 +1,86 @@
-//! Async tokio client for the `supervisor` BIF family.
+//! Async tokio client for OTP supervisor queries and mutations.
 //!
 //! The async counterpart of `erly-supervisor-blocking`. Wraps the same
-//! sans-io codec (`erly-supervisor`) via `AsyncClient` from
-//! `erly-rpc-tokio`.
+//! sans-io codec ([`erly_supervisor`]) and exposes the same typed API,
+//! but each method is `async fn` driven over a tokio dist adapter.
 //!
-//! The primary entry point is [`SupervisorClient`]. See the crate's scope doc
-//! at `docs/crates/erly-supervisor-tokio.md`.
+//! ## Quick start
+//!
+//! ```no_run
+//! use erly_supervisor_tokio::{
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     SupervisorClient,
+//! };
+//! use erly_supervisor::sup_local;
+//! use erly_symbols::{Atom, NodeName};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
+//! let mut client = SupervisorClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).await?;
+//!
+//! let sup_ref = sup_local(Atom::known("my_sup"));
+//!
+//! let children = client.which_children(sup_ref.clone()).await?;
+//! for child in &children {
+//!     eprintln!("child: {:?}", child.id);
+//! }
+//!
+//! let counts = client.count_children(sup_ref).await?;
+//! eprintln!("specs={} active={}", counts.specs, counts.active);
+//!
+//! client.close().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! This crate mirrors [`erly_supervisor_blocking`] method-for-method.
+//! The difference is runtime: the blocking client owns a thread and
+//! blocks on each call; this client drives the same codec over a tokio
+//! task and awaits each call. Use this when your application is already
+//! tokio-based and you want non-blocking BEAM introspection.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call/4` from inside a GenServer, where the caller's process is
+//! free to handle other messages while the RPC is in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`SupervisorClient`] - the async client handle. Construct via
+//!   [`SupervisorClient::connect`] (standalone) or
+//!   [`SupervisorClient::with_adapter`] (pre-existing transport).
+//! - **Query methods** (all `async`): `which_children`, `count_children`,
+//!   `get_childspec`, `get_callback_module`.
+//! - **Mutation methods** (all `async`): `start_child`,
+//!   `start_child_typed`, `restart_child`, `terminate_child`,
+//!   `delete_child`.
+//! - `close` - async shutdown.
+//!
+//! The codec types are re-exported from [`erly_supervisor`] so you do
+//! not need a separate dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-supervisor-blocking` - blocking sibling with the same API.
+//! - `erly-supervisor` - the sans-io codec shared by both clients.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public
+//! async methods are cancellation-safe: dropping the future leaves the
+//! client state consistent, though a cancellation mid-call may leave
+//! the peer-side supervisor with an in-flight request that will
+//! eventually time out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -27,3 +102,8 @@ pub use erly_supervisor::{
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+
+// Re-export dist / connection types consumers compose with, matching the
+// blocking sibling's pattern.
+pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
+pub use erly_erldist_tokio::ConnectOptions;

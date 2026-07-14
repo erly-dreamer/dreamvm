@@ -1,36 +1,90 @@
-//! Sans-io codec for the OTP `supervisor` BIF surface.
+//! Typed request and reply shapes for the OTP `supervisor` module.
 //!
-//! Query BIFs:
-//! - `supervisor:which_children/1` -- list of all child specs and current
-//!   process state for a given supervisor.
-//! - `supervisor:count_children/1` -- four-counter summary of child specs
-//!   and process states.
-//! - `supervisor:get_childspec/2` -- retrieve a single child spec by id.
-//! - `supervisor:get_callback_module/1` -- the supervisor's callback module.
+//! Encodes supervisor BIF calls as Erlang terms and decodes the typed
+//! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
+//! connection management. If you want to call a live supervisor from
+//! Rust, use [`erly_supervisor_blocking`] or
+//! [`erly_supervisor_tokio`] instead, which drive this codec over a
+//! dist connection.
 //!
-//! Mutating BIFs:
-//! - `supervisor:start_child/2` -- add (and start) a child.
-//! - `supervisor:restart_child/2`, `terminate_child/2`, `delete_child/2` --
-//!   restart, stop, and remove a child by id.
+//! ## Quick start
 //!
-//! This crate owns the wire encoders, reply decoders, typed reply shapes,
-//! and the codec error type. Pure functions over `erly_etf::Term`; no I/O,
-//! no connection management, no `Adapter`.
+//! ```
+//! use erly_supervisor::{encode_count_children_call, sup_local};
+//! use erly_symbols::Atom;
 //!
-//! Consumers compose the codec with their own I/O strategy:
+//! let sup_ref = sup_local(Atom::known("my_sup"));
+//! let call = encode_count_children_call(sup_ref);
 //!
-//! - The blocking consumer: `erly-supervisor-blocking` calls the encoder, drives
-//!   the round trip through a `erly-erldist-blocking` adapter, and feeds
-//!   the reply back through the decoder.
-//! - The sans-io consumer: `erly-cluster` may delegate to these encoders
-//!   when the cluster session earns supervisor verbs.
+//! // `call` is an `RpcEnvelope` with module=supervisor, function=count_children.
+//! // Hand it to your RPC driver; feed the reply back through
+//! // `parse_count_children_reply`.
+//! assert_eq!(call.module, Atom::known("supervisor"));
+//! assert_eq!(call.function, Atom::known("count_children"));
+//! ```
 //!
-//! See `docs/crates/erly-supervisor.md` for full scope, behavioural
-//! guarantees, performance budget, and test strategy.
+//! ## Background
 //!
-//! Layer 4 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-rpc` per ADR 0009. Sans-io per ADR 0002 (this crate is
-//! foundation-tier for the supervisor codec).
+//! OTP's `supervisor` behaviour manages a tree of child processes. A
+//! supervisor holds child specs (how to start each child, what restart
+//! policy applies, what type the child is) and tracks each child's
+//! current state (running, stopped, restarting).
+//!
+//! If you are coming from Rust and have not worked with OTP: the
+//! `supervisor` module is roughly Erlang's process manager. The four
+//! key queries this codec covers:
+//!
+//! - `which_children/1` lists every child with its id, pid, type, and
+//!   modules.
+//! - `count_children/1` returns four counters (specs, active, running,
+//!   supervisors).
+//! - `get_childspec/2` retrieves a single child spec by id.
+//! - `get_callback_module/1` returns the supervisor's callback module.
+//!
+//! The codec also covers the mutating BIFs (`start_child/2`,
+//! `restart_child/2`, `terminate_child/2`, `delete_child/2`).
+//!
+//! **Sans-io** means these are pure encode/decode functions. You call
+//! `encode_*` to build the wire term, send it through whatever
+//! transport you use, and pass the reply term to `parse_*` for a typed
+//! result. The codec does not own a socket or a runtime.
+//!
+//! ## Main entry points
+//!
+//! **Encoding** (build call terms):
+//! - [`encode_which_children_call`], [`encode_count_children_call`],
+//!   [`encode_get_childspec_call`], [`encode_get_callback_module_call`].
+//! - Mutating: [`encode_start_child_call`] (typed via
+//!   [`encode_start_child_call_typed`]), [`encode_restart_child_call`],
+//!   [`encode_terminate_child_call`], [`encode_delete_child_call`].
+//! - [`sup_local`] / [`sup_pid`] build the supervisor reference (a
+//!   registered name or a pid) that the BIFs operate on.
+//!
+//! **Decoding** (parse reply terms):
+//! - [`parse_which_children_reply`], [`parse_count_children_reply`],
+//!   [`parse_get_childspec_reply`], [`parse_get_callback_module_reply`].
+//! - Mutating: [`parse_start_child_reply`], [`parse_restart_child_reply`],
+//!   [`parse_terminate_child_reply`], [`parse_delete_child_reply`].
+//!
+//! **Types**: [`ChildSpec`] (the builder for `start_child`), [`ChildCounts`],
+//! [`ChildInfo`], [`ChildState`], [`RestartChildOk`], [`StartChildResult`].
+//!
+//! **Errors**: [`SupervisorError`] carries typed failures including
+//! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
+//! (the reply did not match the expected shape), and `DecodeX` variants
+//! for specific field mismatches.
+//!
+//! ## Related crates
+//!
+//! - `erly-supervisor-blocking` - blocking client that owns the dist
+//!   connection and drives this codec. Start here if you want to call a
+//!   live supervisor.
+//! - `erly-supervisor-tokio` - async tokio sibling.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
+//! connection management, no threads, no logging.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
