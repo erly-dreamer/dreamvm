@@ -1,9 +1,9 @@
 /// Returns `true` if `bytes` look like a `disk_log` internal-format segment
 /// file (halt-log or wrap-log segment).
 ///
-/// # Structural check (per ADR 0018)
+/// # Structural check
 ///
-/// The segment file header (`disk_log.hrl:47`):
+/// The segment file header (`disk_log.hrl`):
 ///
 /// ```text
 /// bytes[0..4]  -- ?LOGMAGIC = <<1,2,3,4>> = 0x0102_0304
@@ -16,9 +16,9 @@
 /// Note: `erly-ets-snapshot` files are also disk_log segment files (the ETS
 /// snapshot format wraps disk_log for its outer framing). Both
 /// `erly-disk-log::probe` and `erly-ets-snapshot::probe` return `true` for
-/// ETS snapshot bytes. Per ADR 0018, the disk_log magic is sufficient for the
-/// probe; distinguishing between raw disk_log and ETS snapshot is parse
-/// territory (the ETS header is the first disk_log entry).
+/// ETS snapshot bytes. The disk_log magic is sufficient for the probe;
+/// distinguishing between raw disk_log and ETS snapshot is parse territory
+/// (the ETS header is the first disk_log entry).
 ///
 /// # False positives and negatives
 ///

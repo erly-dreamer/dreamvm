@@ -1,10 +1,98 @@
-//! Read-only parser for OTP `disk_log` internal-format files,
-//! including mnesia `.DCL` transaction-log files (which are
-//! standard internal-format halt-logs).
+//! Parse and write OTP `disk_log` internal-format files.
 //!
-//! Reference: `~/github/erlang/otp/lib/kernel/src/disk_log.hrl`
-//! and `~/github/erlang/otp/lib/kernel/src/disk_log_1.erl`.
-//! Public surface declared in `docs/crates/erly-disk-log.md`.
+//! `disk_log` is OTP's durable append-only log. Mnesia writes its
+//! transaction commit log (`.DCL` files) in this format, ETS
+//! `tab2file/1` snapshots wrap a `disk_log` segment as their outer
+//! container, and SASL uses it for some crash reports. This crate
+//! reads those files into typed values and writes cleanly-closed
+//! halt-logs back out as bytes OTP accepts.
+//!
+//! ## Quick start
+//!
+//! ```
+//! use erly_disk_log::{encode_halt_log, parse_segment};
+//! use erly_etf::Term;
+//!
+//! // Frame one ETF-encoded term as a cleanly-closed halt-log, then
+//! // parse it back.
+//! let payload = erly_etf::encode_with_prefix(&Term::SmallInteger(42));
+//! let bytes = encode_halt_log([payload.as_slice()]);
+//!
+//! let segment = parse_segment(&bytes).unwrap();
+//! let entries: Vec<_> = segment.entries().collect::<Result<_, _>>().unwrap();
+//! assert_eq!(entries.len(), 1);
+//! assert_eq!(entries[0].term, Term::SmallInteger(42));
+//! ```
+//!
+//! ## Background
+//!
+//! `disk_log` ships two flavours. A *halt* log is a single file that
+//! grows until the writer halts it. A *wrap* log is a fixed set of
+//! equal-size segment files that rotate. Every entry is framed by a
+//! small header (`[size:32, magic:32]`) and the payload is an ETF
+//! blob (Erlang external term format, decoded by [`erly_etf`]). Large
+//! entries (declared size >= 65528 bytes) carry an additional 16-byte
+//! MD5 of the size word, which the parser verifies inline before
+//! trusting the declared length.
+//!
+//! If you are coming from Rust and have not worked with Erlang before:
+//! `disk_log` is a durable append-only journal in OTP's standard
+//! library, comparable to a write-ahead log. The two OTP entry points
+//! a Rust consumer usually reimplements are `disk_log:open/1` (start
+//! a log) and `disk_log:chunk/2` (iterate entries); this crate gives
+//! you the iteration directly over a byte slice, no Erlang process
+//! required.
+//!
+//! ## Main entry points
+//!
+//! Reading:
+//! - [`parse_segment`] - parse one halt-log file or one wrap-log
+//!   segment file. Returns a [`DiskLogSegment`] you iterate for
+//!   entries.
+//! - [`DiskLogSegment::entries`] - lazy iterator yielding one
+//!   [`DiskLogEntry`] per logged term, with on-disk byte offsets.
+//!   Errors (bad magic, MD5 mismatch, ETF decode failure) surface as
+//!   `Err` items without halting, matching OTP's `read_only` chunker.
+//! - [`parse_index`] - parse a wrap-log `.idx` sidecar (current
+//!   segment plus per-segment counters).
+//! - [`parse_size`] - parse a wrap-log `.siz` sidecar (max segment
+//!   size and count).
+//! - [`probe`] - cheap magic check for routing bytes to the right
+//!   parser when a tool reads several BEAM formats.
+//!
+//! Writing:
+//! - [`encode_halt_log`] - frame a sequence of already-encoded item
+//!   payloads into a cleanly-closed internal-format halt-log (sans-io:
+//!   bytes in, bytes out). The byte-exact inverse of [`parse_segment`].
+//! - [`write_halt_log`] - the same encoder plus a whole-file
+//!   `std::fs::write`.
+//!
+//! ## Related crates
+//!
+//! - [`erly_etf`] - the external term format decoder used for each
+//!   entry's payload.
+//! - `erly-ets-snapshot` - reads ETS `tab2file/1` snapshots, whose
+//!   outer container is a `disk_log` segment. Bytes that probe as
+//!   `disk_log` may be ETS snapshots; disambiguation happens at parse.
+//! - `erly-dets` - sibling format parser for OTP DETS on-disk tables.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io: no sockets, no runtime, no threads, no logging. The
+//! parsers take a byte slice and return typed values; the writer
+//! takes bytes and returns bytes (with [`write_halt_log`] as a thin
+//! `std::fs::write` wrapper).
+//!
+//! Wrap-log multi-segment orchestration (which segment is oldest,
+//! walking segments in arrival order) is composed on top of
+//! [`parse_index`] by consumers. The crate does not take a directory
+//! or open files on its own.
+//!
+//! Only internal-format files are handled. OTP's external-format
+//! `disk_log` files share the 8-byte file header but carry no
+//! per-entry framing; consumers that know they have one should slice
+//! off the header themselves. Repair (`{repair, force}`) and live
+//! append-mode writing are out of scope.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

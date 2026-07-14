@@ -1,34 +1,34 @@
 //! Segment file (halt-log or one wrap-log segment) parser plus
-//! per-entry iterator. Internal-format only at v0.1.
+//! per-entry iterator. Internal-format only.
 //!
-//! Reference: `disk_log.hrl:31-49` (constants), `disk_log_1.erl:230-310`
-//! (the `handle_chunk_ro` scanner this iterator follows).
+//! Reference: the `disk_log.hrl` constants and OTP's `handle_chunk_ro`
+//! scanner in `disk_log_1.erl`, which this iterator follows.
 
 use md5::{Digest as _, Md5};
 
 use crate::entry::DiskLogEntry;
 use crate::error::DiskLogError;
 
-/// `?LOGMAGIC = <<1,2,3,4>>` (`disk_log.hrl:47`).
+/// `?LOGMAGIC = <<1,2,3,4>>` (`disk_log.hrl`).
 const LOGMAGIC: u32 = 0x0102_0304;
-/// `?CLOSED = <<99,88,77,11>>` (`disk_log.hrl:49`).
+/// `?CLOSED = <<99,88,77,11>>` (`disk_log.hrl`).
 const CLOSED: u32 = 0x6358_4d0b;
-/// `?OPENED = <<6,7,8,9>>` (`disk_log.hrl:48`).
+/// `?OPENED = <<6,7,8,9>>` (`disk_log.hrl`).
 const OPENED: u32 = 0x0607_0809;
 
 /// Current frame magic, `?BIGMAGICINT = 1649888321`
-/// (`disk_log.hrl:38`).
+/// (`disk_log.hrl`).
 const BIGMAGIC: u32 = 1_649_888_321;
-/// Legacy frame magic, `?MAGICINT = 203500599` (`disk_log.hrl:36`).
+/// Legacy frame magic, `?MAGICINT = 203500599` (`disk_log.hrl`).
 /// Recognised on read for files written by pre-2a OTP.
 const LEGACY_MAGIC: u32 = 203_500_599;
-/// `?MIN_MD5_TERM = 65528` (`disk_log.hrl:39`). Entries with
+/// `?MIN_MD5_TERM = 65528` (`disk_log.hrl`). Entries with
 /// declared size at or above this threshold carry an additional
 /// 16-byte MD5 of the size word between the entry header and the
 /// payload.
 const MIN_MD5_TERM: u32 = 65_528;
 
-/// Eight-byte file header, `?HEADSZ = 8` (`disk_log.hrl:31`).
+/// Eight-byte file header, `?HEADSZ = 8` (`disk_log.hrl`).
 const HEADER_LEN: usize = 8;
 /// Eight-byte per-entry frame header, `?HEADERSZ = 8`.
 const FRAME_HEADER_LEN: usize = 8;
@@ -191,9 +191,9 @@ impl EntryIter<'_> {
     /// (`md5(<<Size:32>>)`); we read it and verify it against the size
     /// word inline before trusting the declared payload length.
     ///
-    /// OTP's `handle_chunk_ro` (`disk_log_1.erl:276-290`) verifies the
-    /// stored MD5 against `md5(<<Size:32>>)` *before* trusting the size
-    /// word. We follow the same clause order:
+    /// OTP's `handle_chunk_ro` verifies the stored MD5 against
+    /// `md5(<<Size:32>>)` *before* trusting the size word. We follow
+    /// the same clause order:
     ///
     /// - MD5 matches and the full payload is present -> consume it.
     /// - MD5 matches but the payload is incomplete -> `EntrySizeOverflow`
@@ -201,9 +201,9 @@ impl EntryIter<'_> {
     ///   a truncated final entry).
     /// - MD5 does NOT match -> the size word is untrustworthy, so we do
     ///   NOT consume `size` bytes. Per OTP's
-    ///   `<<_BadMD5:16/binary, _:1/unit:8, Tail2/binary>>` clause
-    ///   (`disk_log_1.erl:286`), count the entry Bad and resume scanning
-    ///   25 bytes past the entry start (8 header + 16 MD5 + 1).
+    ///   `<<_BadMD5:16/binary, _:1/unit:8, Tail2/binary>>` clause, count
+    ///   the entry Bad and resume scanning 25 bytes past the entry start
+    ///   (8 header + 16 MD5 + 1).
     fn consume_large(&mut self, size: u32) -> Result<DiskLogEntry, DiskLogError> {
         let entry_offset = self.cursor;
         let total = self.bytes.len() as u64;
@@ -277,8 +277,9 @@ impl EntryIter<'_> {
 
 /// Read a 4-byte big-endian u32 at `offset`. The caller has
 /// already bounds-checked the slice (`bytes.len() >= offset + 4`);
-/// we re-assert to keep the trust-model claim "all bounds-checked"
-/// honest under future refactors.
+/// the `try_into` re-asserts that invariant so a future refactor
+/// that touches one caller without checking it panics here rather
+/// than reading out of bounds.
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     let slice: [u8; 4] = bytes[offset..offset + 4]
         .try_into()

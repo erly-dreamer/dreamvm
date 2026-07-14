@@ -1,12 +1,12 @@
 //! Wrap-log `.siz` sidecar parser.
 //!
-//! Reference: `disk_log_1.erl:1423-1462` (the canonical
-//! decoder). Only two on-disk versions exist; length is the
-//! discriminator.
+//! Reference: OTP's `read_size_file_version/1` in `disk_log_1.erl`
+//! (the canonical decoder). Only two on-disk versions exist; length
+//! is the discriminator.
 
 use crate::error::DiskLogError;
 
-/// `?VERSION = 2` (`disk_log.hrl:27`). The current `.siz` shape.
+/// `?VERSION = 2` (`disk_log.hrl`). The current `.siz` shape.
 const VERSION_TWO: u8 = 2;
 
 /// Parsed `.siz` content.
@@ -22,12 +22,12 @@ pub struct DiskLogSize {
 
 /// Parse a wrap-log `.siz` sidecar.
 ///
-/// Matches OTP's `read_size_file_version/1` (`disk_log_1.erl:1453-1462`):
-/// recognised shapes are v2 (13 bytes, leading `?VERSION` byte) and v1
-/// (8 bytes). Any other content -- including empty, wrong-length, or
-/// 13 bytes with a non-`?VERSION` leading byte -- returns the OTP catch-
-/// all default `{{0, 0}, ?VERSION}` (`max_size=0, max_files=0, version=2`)
-/// rather than an error.
+/// Matches OTP's `read_size_file_version/1`: recognised shapes are
+/// v2 (13 bytes, leading `?VERSION` byte) and v1 (8 bytes). Any other
+/// content -- including empty, wrong-length, or 13 bytes with a
+/// non-`?VERSION` leading byte -- returns the OTP catch-all default
+/// `{{0, 0}, ?VERSION}` (`max_size=0, max_files=0, version=2`) rather
+/// than an error.
 pub fn parse_size(bytes: &[u8]) -> Result<DiskLogSize, DiskLogError> {
     match bytes.len() {
         // v2: <<Version:8, MaxSize:64, MaxFiles:32>>. The leading
@@ -58,7 +58,7 @@ pub fn parse_size(bytes: &[u8]) -> Result<DiskLogSize, DiskLogError> {
 
 /// OTP's canonical "no usable size" result: `{{0, 0}, ?VERSION}`.
 /// Returned for empty, wrong-length, or otherwise unrecognised `.siz`
-/// content (`disk_log_1.erl:1459-1462`).
+/// content.
 fn default_size() -> DiskLogSize {
     DiskLogSize {
         version: 2,

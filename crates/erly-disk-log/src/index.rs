@@ -1,25 +1,23 @@
 //! Wrap-log `.idx` sidecar parser.
 //!
-//! Reference: `disk_log_1.erl:1248-1268` (`read_index_file/1`, the
-//! canonical decoder and its fallback).
-//! Three on-disk versions exist; the leading bytes discriminate.
+//! Reference: OTP's `read_index_file/1` in `disk_log_1.erl` (the
+//! canonical decoder and its fallback). Three on-disk versions exist;
+//! the leading bytes discriminate.
 
 use crate::error::DiskLogError;
 
-/// `?VERSION = 2` (`disk_log.hrl:27`). The current `.idx` shape.
+/// `?VERSION = 2` (`disk_log.hrl`). The current `.idx` shape.
 const VERSION_TWO: u8 = 2;
 
-/// OTP's per-instance file cap, per
-/// `lib/kernel/src/disk_log.hrl:41` (`?MAX_FILES = 65000`).
-/// Applies to v1 and v2 `.idx` formats; v0 has no such bound
-/// (per `disk_log_1.erl:1248-1269`).
+/// OTP's per-instance file cap, `?MAX_FILES = 65000` in
+/// `disk_log.hrl`. Applies to v1 and v2 `.idx` formats; v0 has no
+/// such bound.
 const MAX_FILES: u32 = 65000;
 
-/// Parsed `.idx` content. The `cur_file` field names the currently
-/// being-written segment; the oldest segment to read from is
-/// `(cur_file mod max_files) + 1` per
-/// `disk_log_1::find_first_file/1` (which is consumer-side
-/// orchestration).
+/// Parsed `.idx` content. The `cur_file` field names the segment
+/// currently being written; the oldest segment to read from is
+/// `(cur_file mod max_files) + 1` per OTP's `find_first_file/1`
+/// (which is consumer-side orchestration).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskLogIndex {
     /// On-disk format version (0, 1, or 2).
@@ -138,8 +136,8 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
 
 /// OTP's canonical "no usable index" result: `{1, 0, 0, 0}` --
 /// `CurFileNo = 1` with zero counters. Returned for an empty or
-/// unrecognised `.idx` (`disk_log_1.erl:1262-1268`) and for any torn
-/// write that leaves a partial trailing counter (`disk_log_1.erl:1290`).
+/// unrecognised `.idx` and for any torn write that leaves a partial
+/// trailing counter.
 fn default_index() -> DiskLogIndex {
     DiskLogIndex {
         version: 0,
