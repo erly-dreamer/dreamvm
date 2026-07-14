@@ -58,13 +58,12 @@
 //! covers the identical VM apply through the realistic request -- so the
 //! scaffolding test was retired.)
 //!
-//! ## Skips when the pinned toolchain is not installed
+//! ## Skips when OTP is unavailable
 //!
-//! Needs OTP 29.0.1 (provisioned by `mise install`) on the code path so the
-//! transient applier can autoload `io_lib` / `erl_scan`; without it the test
-//! prints a skip line and exits clean.
+//! The transient applier needs OTP on the code path to autoload `io_lib` and
+//! `erl_scan`. Set `DREAM_OTP_ROOT` or put `erl` on `PATH`; without either, the
+//! test prints a skip line and exits clean.
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -73,6 +72,7 @@ use dreamvm_mailbox::RecvResult;
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term as DreamTerm};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_file_host_core::{FileHostConfig, FileRoot};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Runtime;
@@ -82,25 +82,6 @@ const NODE: &str = "dream@127.0.0.1";
 // ---------------------------------------------------------------------------
 // Helpers (term builders + scheduler driving; mirror file_open_device_read_line)
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(otp_root.join("lib")) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
@@ -220,13 +201,10 @@ fn io_reply_payload(reply: &DreamTerm, expect_reply_as: &ErlRef) -> DreamTerm {
 /// through the host, drive ONE `get_until` whose tokenizer step is
 /// `mod:func(S, Data1, Enc, xtra)`, and return the io_reply `Reply` payload.
 ///
-/// Returns `None` if the pinned OTP toolchain is absent (the caller skips).
+/// Returns `None` if an OTP code path is unavailable (the caller skips).
 fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTerm> {
-    let otp_root = mise_otp_root()?;
-    let ebins = otp_ebin_dirs(&otp_root);
-    if ebins.is_empty() {
-        return None;
-    }
+    let otp = OtpInstallation::discover().ok()?;
+    let ebins = otp.ebin_dirs().ok()?;
 
     let rt = runtime();
     let dir = tempfile::TempDir::new().expect("tempdir");
@@ -350,7 +328,7 @@ fn native_get_until_io_read_shape_matches_otp() {
     // Xtra = [1] -- the io:read start-location, passed as the bare 4th arg.
     let xtra = DreamTerm::cons(DreamTerm::int(1), DreamTerm::nil());
     let Some(payload) = drive_get_until("erl_scan", "tokens", xtra) else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+        eprintln!("SKIP: no OTP installation available");
         return;
     };
     assert_first_term_tokens(&payload);

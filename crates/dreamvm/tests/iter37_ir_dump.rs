@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, lower};
+use dreamvm_test_toolchain::OtpInstallation;
 
 struct SchedAtomLowerer<'a>(&'a AtomTable);
 
@@ -19,15 +20,13 @@ impl AtomLowerer for SchedAtomLowerer<'_> {
 }
 
 fn module_path(module: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = PathBuf::from(home).join(".local/share/mise/installs/erlang/29.0.1/lib");
-    for entry in std::fs::read_dir(&root).ok()?.flatten() {
-        let p = entry.path().join("ebin").join(format!("{module}.beam"));
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    OtpInstallation::discover()
+        .ok()?
+        .ebin_dirs()
+        .ok()?
+        .into_iter()
+        .map(|ebin| ebin.join(format!("{module}.beam")))
+        .find(|path| path.is_file())
 }
 
 #[test]
@@ -44,8 +43,9 @@ fn dump_ip_in_function() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(10);
 
-    let path = module_path(&module_name)
-        .unwrap_or_else(|| panic!("module {module_name}.beam not found in mise OTP install"));
+    let path = module_path(&module_name).unwrap_or_else(|| {
+        panic!("module {module_name}.beam not found in the selected OTP install")
+    });
     let bytes = std::fs::read(&path).expect("read beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse beam");
     let atom_table = AtomTable::default();

@@ -39,9 +39,8 @@
 //! invoked, the wrong status-tuple shape, an unscrubbed secret) crashes the
 //! driver with a `badmatch` naming the failed step.
 //!
-//! ## Skips cleanly when OTP 29.0.1 is not installed.
+//! ## Skips cleanly when `DREAM_OTP_ROOT` and `erl` on `PATH` are unavailable
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -50,26 +49,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
+use dreamvm_test_toolchain::OtpInstallation;
 
 fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
     struct L<'a>(&'a AtomTable);
@@ -124,20 +104,15 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 /// `format_status/2`-customized `sys:get_status`, so the driver returns `pass`.
 #[test]
 fn gen_server_legacy_format_status_2_customizes_get_status() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Ok(otp) = OtpInstallation::discover() else {
         eprintln!(
-            "skipping gen_server_format_status_2_probe: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
+            "skipping gen_server_format_status_2_probe: no OTP installation available. \
+             Set DREAM_OTP_ROOT or run `mise install`."
         );
         return;
     };
 
-    let otp_ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !otp_ebins.is_empty(),
-        "expected ebin dirs under {}/lib",
-        otp_root.display()
-    );
+    let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &otp_ebins {

@@ -33,7 +33,6 @@
 //!
 //! `docs/process/dets-readiness-investigation.md`
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -44,6 +43,7 @@ use dreamvm_sched::{
     BEAM_INTERP_STACK_SIZE, BootExecutor, Scheduler, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -59,26 +59,6 @@ use tokio::runtime::Builder as TokioBuilder;
 // ---------------------------------------------------------------------------
 // Helpers (shared pattern with gen_event_probe.rs)
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -139,20 +119,15 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 ///   foldl / traverse / select / match_object (scan path).
 #[test]
 fn dets_open_insert_lookup_close() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Ok(otp) = OtpInstallation::discover() else {
         eprintln!(
-            "skipping dets_probe: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
+            "skipping dets_probe: no OTP installation available. \
+             Set DREAM_OTP_ROOT or run `mise install`."
         );
         return;
     };
 
-    let otp_ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !otp_ebins.is_empty(),
-        "expected ebin dirs under {}/lib",
-        otp_root.display()
-    );
+    let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &otp_ebins {

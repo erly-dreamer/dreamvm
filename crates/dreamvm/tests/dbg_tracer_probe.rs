@@ -39,13 +39,10 @@
 //!   - `get_trace_session/1` -- reads session from dbg server's pdict via
 //!     `process_info(ensure(), [{dictionary, Node}])`
 //!
-//! ## Skipped (not failed) when `mise` OTP 29.0.1 is not installed
+//! ## Skipped when OTP is unavailable
 //!
-//! `mise install` provisions the pinned OTP. CI provisions mise (per
-//! `docs/process/bootstrap.md`); locally a developer without `mise` sees a
-//! "skip notice" line and the test exits clean.
-
-use std::path::{Path, PathBuf};
+//! Set `DREAM_OTP_ROOT` or put `erl` on `PATH`. `mise install` provisions the
+//! workspace-pinned version.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
@@ -53,34 +50,9 @@ use dreamvm_process::RegName;
 use dreamvm_sched::{
     BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
-
-// ---------------------------------------------------------------------------
-// OTP install helpers (shared pattern with phase3 probes)
-// ---------------------------------------------------------------------------
-
-/// The `mise`-pinned OTP install root. Returns `None` when not installed --
-/// the calling test prints a skip notice and returns cleanly.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -121,17 +93,12 @@ fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
 /// OTP source: `lib/runtime_tools/src/dbg.erl` (Ericsson AB 1996-2026).
 #[test]
 fn dbg_tracer_and_p_work() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping dbg_tracer_and_p_work: mise OTP 29.0.1 not installed");
+    let Ok(otp) = OtpInstallation::discover() else {
+        eprintln!("skipping dbg_tracer_and_p_work: no OTP installation available");
         return;
     };
 
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {
@@ -242,17 +209,12 @@ fn dbg_tracer_and_p_work() {
 /// (ERTS_PI_FLAG_KEY_TUPLE2).
 #[test]
 fn dbg_tracer_tpl_and_traced_call() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skipping dbg_tracer_tpl_and_traced_call: mise OTP 29.0.1 not installed");
+    let Ok(otp) = OtpInstallation::discover() else {
+        eprintln!("skipping dbg_tracer_tpl_and_traced_call: no OTP installation available");
         return;
     };
 
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {

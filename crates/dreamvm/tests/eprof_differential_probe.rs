@@ -46,7 +46,6 @@
 //! executing when `start_profiling` installs the breakpoints -- matching C BEAM
 //! exactly (the same `run/0`-is-uncounted property the cprof probe relies on).
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -59,32 +58,13 @@ use dreamvm_sched::{
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // OTP install helpers (shared shape from cprof_differential_probe.rs)
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -170,20 +150,15 @@ fn tuple_to_vec(t: &Term) -> Option<Vec<Term>> {
 /// deterministic counts are asserted (per the eprof differential discipline).
 #[test]
 fn eprof_call_time_counts_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
+    let Ok(otp) = OtpInstallation::discover() else {
         eprintln!(
-            "skipping eprof differential probe: mise OTP 29.0.1 not installed. \
-             Run `mise install` to provision the pinned toolchain."
+            "skipping eprof differential probe: no OTP installation available. \
+             Set DREAM_OTP_ROOT or run `mise install`."
         );
         return;
     };
 
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {

@@ -32,10 +32,8 @@
 //! | `supervisor_bridge_     | supervisor_bridge:start_link/2; bridge child    |
 //!    driver`               | in which_children; bridge process alive          |
 //!
-//! Skips cleanly when OTP 29.0.1 is not installed (the same convention as the
-//! sibling probes).
+//! Skips cleanly when `DREAM_OTP_ROOT` and `erl` on `PATH` are both unavailable.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -44,30 +42,11 @@ use dreamvm_ir::{AtomLowerer, DreamModule};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 
 // ---------------------------------------------------------------------------
 // Helpers (same shape as gen_event_probe.rs / r2_sys_chain_probe.rs)
 // ---------------------------------------------------------------------------
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 /// Load a module from raw bytes and register it; return the lowered module so
 /// the caller can spawn its entry point.
@@ -141,13 +120,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
 /// it to exit. `fixtures` lists `(label, register_entry?)` -- only the first is
 /// spawned; the rest are preloaded so they autoload by module name.
 fn run_driver(driver: &str, extra_fixtures: &[&str]) -> Result<Term, String> {
-    let otp_root = mise_otp_root().ok_or("skip")?;
-    let otp_ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !otp_ebins.is_empty(),
-        "expected ebin dirs under {}/lib",
-        otp_root.display()
-    );
+    let otp = OtpInstallation::discover().map_err(|_| "skip")?;
+    let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &otp_ebins {
@@ -219,7 +193,7 @@ fn assert_ok(driver: &str, result: Result<Term, String>, surface: &str) {
 fn gen_event_sup_handler_crash_isolation() {
     match run_driver("ge_sup_driver", &[]) {
         Err(e) if e == "skip" => {
-            eprintln!("skipping ge_sup_driver: mise OTP 29.0.1 not installed.");
+            eprintln!("skipping ge_sup_driver: no OTP installation available.");
         }
         r => assert_ok(
             "ge_sup_driver",
@@ -237,7 +211,7 @@ fn gen_event_sup_handler_crash_isolation() {
 fn proc_lib_ancestors_initial_call_crash_report() {
     match run_driver("proc_lib_adv_driver", &["sys_adv_srv"]) {
         Err(e) if e == "skip" => {
-            eprintln!("skipping proc_lib_adv_driver: mise OTP 29.0.1 not installed.");
+            eprintln!("skipping proc_lib_adv_driver: no OTP installation available.");
         }
         r => assert_ok(
             "proc_lib_adv_driver",
@@ -254,7 +228,7 @@ fn proc_lib_ancestors_initial_call_crash_report() {
 fn sys_advanced_introspection_round_trip() {
     match run_driver("sys_adv_driver", &["sys_adv_srv"]) {
         Err(e) if e == "skip" => {
-            eprintln!("skipping sys_adv_driver: mise OTP 29.0.1 not installed.");
+            eprintln!("skipping sys_adv_driver: no OTP installation available.");
         }
         r => assert_ok(
             "sys_adv_driver",
@@ -272,7 +246,7 @@ fn sys_advanced_introspection_round_trip() {
 fn proc_lib_extended_surfaces() {
     match run_driver("proc_lib_ext_driver", &["proc_lib_ext_gs"]) {
         Err(e) if e == "skip" => {
-            eprintln!("skipping proc_lib_ext_driver: mise OTP 29.0.1 not installed.");
+            eprintln!("skipping proc_lib_ext_driver: no OTP installation available.");
         }
         r => assert_ok(
             "proc_lib_ext_driver",
@@ -291,7 +265,7 @@ fn proc_lib_extended_surfaces() {
 fn gen_call_error_shapes() {
     match run_driver("gen_call_error_driver", &[]) {
         Err(e) if e == "skip" => {
-            eprintln!("skipping gen_call_error_driver: mise OTP 29.0.1 not installed.");
+            eprintln!("skipping gen_call_error_driver: no OTP installation available.");
         }
         r => assert_ok(
             "gen_call_error_driver",
@@ -310,7 +284,7 @@ fn gen_call_error_shapes() {
 fn supervisor_bridge_plain_process() {
     match run_driver("supervisor_bridge_driver", &["sb_bridge_cb"]) {
         Err(e) if e == "skip" => {
-            eprintln!("skipping supervisor_bridge_driver: mise OTP 29.0.1 not installed.");
+            eprintln!("skipping supervisor_bridge_driver: no OTP installation available.");
         }
         r => assert_ok(
             "supervisor_bridge_driver",
