@@ -1,22 +1,28 @@
-//! [`ErpcCall`]: decoded inbound `erpc:call` request (tokio variant).
+//! The decoded inbound `erpc:call` request handed to a host handler.
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid, Ref};
 
 /// A decoded inbound `erpc:call` request.
 ///
-/// See `erly-erpc-host-blocking::ErpcCall` for protocol details.
-/// This type is identical in both runtimes; only the host machinery differs.
+/// Produced by the host from a `SpawnRequest` whose MFA is
+/// `erpc:execute_call/4`. The argument list `[Ref, Module, Function, Args]`
+/// is unpacked into typed fields; your handler receives the ready-made value
+/// and returns a [`Term`] that becomes the caller's `erpc:call` result.
+///
+/// This type is shared with `erly-erpc-host-blocking`; only the host machinery
+/// that produces and consumes it differs between runtimes.
 #[derive(Debug, Clone)]
 pub struct ErpcCall {
-    /// erpc correlation reference.
+    /// The erpc correlation reference. Echoed in the exit-reason tuple so the
+    /// caller can match the reply to its request.
     pub ref_: Ref,
-    /// Module to call.
+    /// The module the caller asked to invoke.
     pub module: Atom,
-    /// Function to call.
+    /// The function the caller asked to invoke.
     pub function: Atom,
-    /// Argument list term.
+    /// The argument list the caller supplied, as an opaque term.
     pub args: Term,
-    /// The requesting process's pid.
+    /// The pid of the requesting (remote) process.
     pub from: Pid,
 }

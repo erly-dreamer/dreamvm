@@ -1,18 +1,95 @@
-//! erpc spawn-request handler hosted by `erly-node-tokio`.
+//! Answer inbound `erpc:call` requests from a tokio-driven Rust node.
 //!
-//! See `docs/crates/erly-erpc-host-tokio.md` for full scope.
+//! [`ErpcHost`] reacts to inbound spawn-request events whose MFA is
+//! `erpc:execute_call/4`, runs the consumer's async future on the tokio
+//! runtime, and replies over the OTP erpc wire protocol: a local pid is
+//! allocated and reported as `Accepted`, then the call result is delivered as
+//! `exit(pid, {Ref, return, ReturnValue})` for the caller's `erpc:call` to
+//! unwrap.
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends on
-//! `erly-node-tokio` (layer 7).
+//! ## Quick start
 //!
-//! # Status
+//! ```no_run
+//! use erly_erpc_host_tokio::ErpcHost;
+//! use erly_etf::Term;
+//! use erly_symbols::Atom;
 //!
-//! Handles `erpc:execute_call/4` spawn requests via the event-based spawn
-//! model (ADR 0034/0035): `NodeEvent::SpawnRequest` events are fed to
-//! `ErpcHost::handle_node_events` over a `NodeSubstrateGuard`; valid erpc
-//! calls are accepted and dispatched as tokio tasks; results are drained back
-//! via `drain_results`. There is no `SpawnDecision::Defer` or synchronous
-//! `SpawnHandler` callback.
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut config = erly_node_tokio::NodeConfig::default();
+//! config.cookie = "secret".into();
+//! let node = erly_node_tokio::Node::new(config)?;
+//!
+//! // Each inbound erpc:call runs this closure; its `Term` return value
+//! // becomes the caller's erpc:call result.
+//! let mut host = ErpcHost::build(|call| async move {
+//!     let _ = (call.module, call.function, call.args);
+//!     Term::Atom(Atom::known("ok"))
+//! });
+//!
+//! loop {
+//!     // Arm before drain so an event arriving between arm and drain
+//!     // wakes the next iteration.
+//!     let notified = node.pending_events_notified();
+//!     let events = node.take_pending_events().await;
+//!     {
+//!         let mut sub = node.substrate().await;
+//!         host.handle_node_events(&events, &mut sub)?;
+//!         host.drain_results(&mut sub)?;
+//!     }
+//!     notified.await;
+//! }
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! OTP's `erpc:call/4` (introduced in OTP 23 as the stricter successor to the
+//! older `rpc` module) spawns a process on the peer node via the dist
+//! `SPAWN_REQUEST` / `SPAWN_REPLY` pair and reads the return value out of the
+//! spawned process's exit reason. A Rust-side node that wants to *answer*
+//! `erpc:call` must allocate a pid for each request, run the user's code, and
+//! deliver the result as a monitor-down exit signal.
+//!
+//! If you are coming from Rust: in Erlang, a remote function call is not an
+//! HTTP-style request/response. The caller spawns a process on the peer node,
+//! monitors it, and reads the return value from the process's exit reason.
+//! This host implements the peer (server) side of that exchange.
+//!
+//! Substrate-driven means the host owns no socket and no worker pool of its
+//! own. It reacts to events fed in by your drive loop; the tokio runtime
+//! supplies the task scheduling via `tokio::spawn`.
+//!
+//! ## Main entry points
+//!
+//! - [`ErpcHost`] - the host handle. Construct via [`ErpcHost::build`], or
+//!   [`ErpcHost::build_with_reply_channel_capacity`] to tune back-pressure.
+//! - [`ErpcHost::handle_node_events`] - feed drained `NodeEvent`s from the
+//!   tokio [`Node`](erly_node_tokio::Node) into the host.
+//! - [`ErpcHost::drain_results`] - deliver completed call results as exit
+//!   signals via the substrate.
+//! - [`ErpcCall`] - the decoded inbound request handed to your handler.
+//! - [`ErpcHostError`] - typed errors from substrate operations.
+//!
+//! ## Related crates
+//!
+//! - `erly-erpc-host-blocking` - the blocking sibling, which dispatches
+//!   handlers on a crossbeam thread pool instead of tokio.
+//! - `erly-node-tokio` - the tokio node whose substrate and event stream
+//!   this host binds to.
+//! - `erly-node-substrate` - the runtime abstraction the host logic is
+//!   generic over.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The host runs inside your tokio task; handler futures are dispatched
+//! with `tokio::spawn` and polled by the runtime alongside your drive loop.
+//! The host-facing methods (`handle_event`, `handle_node_events`,
+//! `drain_results`) are synchronous because they execute inside the substrate
+//! guard your drive loop already holds.
+//!
+//! Requires OTP 23+ on the peer (`erpc` and the `DFLAG_SPAWN` capability).
+//! The host emits only the `return` and `error` exit-reason shapes; a
+//! panicking handler is reported as `{Ref, error, erpc_panic, [...]}`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

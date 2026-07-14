@@ -1,6 +1,6 @@
-//! [`ErpcHost`]: handles inbound `erpc:call` spawn requests via the
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam (tokio variant,
-//! ADR 0034/0035).
+//! The [`ErpcHost`] handle: answers inbound `erpc:call` spawn requests by
+//! dispatching consumer futures on the tokio runtime and replying through the
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -31,8 +31,7 @@ pub const DEFAULT_REPLY_CHANNEL_CAPACITY: usize = 1024;
 // ErpcHost
 // ---------------------------------------------------------------------------
 
-/// Handles inbound `erpc:call` requests, generic over the substrate (tokio
-/// variant).
+/// Answers inbound `erpc:call` requests, generic over the substrate.
 ///
 /// `ErpcHost` reacts to [`SubstrateEvent::SpawnRequest`] events whose MFA is
 /// `erpc:execute_call/4`, dispatches the consumer's async future via
@@ -50,43 +49,22 @@ pub const DEFAULT_REPLY_CHANNEL_CAPACITY: usize = 1024;
 /// # Event-driven, no installed handler
 ///
 /// Every inbound `SPAWN_REQUEST` surfaces to the host as a
-/// `SubstrateEvent::SpawnRequest`; there is no synchronous spawn-handler
-/// callback. The host decides accept / refuse in the consumer's event loop and
-/// replies by request ref (ADR 0034/0035).
+/// [`SubstrateEvent::SpawnRequest`]; there is no synchronous spawn-handler
+/// callback to install. The host decides accept or refuse inside the
+/// consumer's event loop and replies by request ref.
 ///
-/// # Drive loop integration (tokio Node)
+/// # Drive loop
 ///
-/// Use `Node::pending_events_notified` (arm before drain) so the loop wakes
-/// promptly on an inbound `SpawnRequest` without a polling tick:
-///
-/// ```ignore
-/// let mut host = ErpcHost::build(|call| async move {
-///     Term::Atom(Atom::known("ok"))
-/// });
-///
-/// loop {
-///     // Arm BEFORE drain so a push between arm and drain wakes us next.
-///     let notified = node.pending_events_notified();
-///
-///     let events = node.take_pending_events().await;
-///     {
-///         let mut sub = node.substrate().await;
-///         host.handle_node_events(&events, &mut sub).expect("handle");
-///     }
-///     {
-///         let mut sub = node.substrate().await;
-///         host.drain_results(&mut sub).expect("drain");
-///     }
-///
-///     // Wait for a new NodeEvent (SpawnRequest, etc.) without polling.
-///     notified.await;
-/// }
-/// ```
+/// See the crate-root quick start for a complete tokio drive loop. The
+/// short shape: drain pending events from the [`Node`](erly_node_tokio::Node),
+/// feed them in with [`handle_node_events`](Self::handle_node_events), then
+/// flush completed results with [`drain_results`](Self::drain_results) on
+/// every iteration. Arm the node's `pending_events_notified` future before
+/// draining so an event arriving between arm and drain wakes the next pass.
 ///
 /// # OTP version compatibility
 ///
-/// `erpc:call` requires OTP 23+ (`DFLAG_SPAWN`). See
-/// `docs/crates/erly-erpc-host-tokio.md`.
+/// `erpc:call` requires OTP 23+ (the `DFLAG_SPAWN` capability).
 pub struct ErpcHost {
     results_rx: mpsc::Receiver<(Pid, Term)>,
     results_tx: mpsc::Sender<(Pid, Term)>,
@@ -94,30 +72,29 @@ pub struct ErpcHost {
 }
 
 impl ErpcHost {
-    /// Build an `ErpcHost` with the default reply-channel capacity
+    /// Build an [`ErpcHost`] with the default reply-channel capacity
     /// ([`DEFAULT_REPLY_CHANNEL_CAPACITY`]).
     ///
-    /// - `handler_fn`: the async call handler; receives a decoded [`ErpcCall`]
-    ///   and returns a `Future<Output = Term>`. Panics (at the closure or
-    ///   future level) are caught and translated to an erpc error reply.
+    /// `handler_fn` is the async call handler: it receives a decoded
+    /// [`ErpcCall`] and returns a `Future<Output = Term>`. Panics raised at
+    /// the closure or future level are caught and translated to an erpc error
+    /// reply.
     ///
-    /// Unlike the pre-seam design, this returns just the host -- there is no
-    /// `SpawnHandler` to install in `NodeConfig`. The host is driven entirely by
-    /// `SubstrateEvent::SpawnRequest` events: feed them via
-    /// [`handle_event`](Self::handle_event) (generic) or
-    /// [`handle_node_events`](Self::handle_node_events) (concrete tokio `Node`
-    /// bridge).
+    /// The host is driven entirely by [`SubstrateEvent::SpawnRequest`] events:
+    /// feed them via [`handle_event`](Self::handle_event) (generic) or
+    /// [`handle_node_events`](Self::handle_node_events) (concrete tokio
+    /// [`Node`](erly_node_tokio::Node) bridge).
     ///
     /// # Back-pressure
     ///
     /// The internal results channel is bounded. A handler task that has
     /// completed its async work awaits delivery of the result into the channel
     /// when the channel is full. The channel fills when the drive loop's
-    /// `drain_results` call is not keeping pace with completed tasks. In
-    /// practice, `drain_results` empties the channel on every loop iteration, so
-    /// back-pressure only engages when the drive loop is stalled. This is the
-    /// correct behaviour: it prevents unbounded result queuing when the consumer
-    /// is slow. For deployments with unusually high call rates or stricter memory
+    /// [`drain_results`](Self::drain_results) call is not keeping pace with
+    /// completed tasks. In practice, `drain_results` empties the channel on
+    /// every loop iteration, so back-pressure only engages when the drive loop
+    /// is stalled. This prevents unbounded result queuing when the consumer is
+    /// slow. For deployments with unusually high call rates or stricter memory
     /// bounds, pass a custom capacity to
     /// [`build_with_reply_channel_capacity`](Self::build_with_reply_channel_capacity).
     pub fn build<F, Fut>(handler_fn: F) -> Self
@@ -128,17 +105,19 @@ impl ErpcHost {
         Self::build_with_reply_channel_capacity(handler_fn, DEFAULT_REPLY_CHANNEL_CAPACITY)
     }
 
-    /// Build an `ErpcHost` with a custom reply-channel capacity.
+    /// Build an [`ErpcHost`] with a custom reply-channel capacity.
     ///
     /// Identical to [`build`](Self::build) except the internal results channel
     /// is created with `capacity` slots instead of
     /// [`DEFAULT_REPLY_CHANNEL_CAPACITY`]. A handler task that has completed
     /// its work awaits delivery into the channel when it is full; `capacity`
-    /// therefore bounds how many completed-but-undelivered results can accumulate
-    /// before back-pressure engages.
+    /// therefore bounds how many completed-but-undelivered results can
+    /// accumulate before back-pressure engages.
     ///
-    /// Panics if `capacity` is 0 (a zero-capacity `mpsc::channel` is unusable
-    /// as a results buffer).
+    /// # Panics
+    ///
+    /// Panics if `capacity` is 0. A zero-capacity `mpsc::channel` cannot hold
+    /// any value, so it is unusable as a results buffer.
     pub fn build_with_reply_channel_capacity<F, Fut>(handler_fn: F, capacity: usize) -> Self
     where
         F: Fn(ErpcCall) -> Fut + Send + Sync + 'static,
@@ -164,8 +143,6 @@ impl ErpcHost {
     /// runtime (which the drive loop always is), there is no pool-shutdown
     /// path; all valid erpc calls are `Accepted`. All other event variants are
     /// ignored.
-    ///
-    /// SYNC: `tokio::spawn` is callable from synchronous code inside a runtime.
     pub fn handle_event<S: NodeSubstrate>(
         &mut self,
         substrate: &mut S,
@@ -210,7 +187,7 @@ impl ErpcHost {
     /// panic). The OTP caller's `erpc:call` unpackages the result from the
     /// monitor-down reason.
     ///
-    /// Returns the number of results drained. SYNC.
+    /// Returns the number of results drained.
     pub fn drain_results<S: NodeSubstrate>(
         &mut self,
         substrate: &mut S,
