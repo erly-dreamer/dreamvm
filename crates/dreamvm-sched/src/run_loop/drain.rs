@@ -2050,6 +2050,8 @@ impl Scheduler {
     /// - [`HostOp::Monitor`] / [`HostOp::Demonitor`] -> the local monitor
     ///   primitives / the remote dist-monitor queues.
     /// - [`HostOp::Link`] / [`HostOp::Unlink`] -> `link` / `unlink`.
+    /// - [`HostOp::MonitorNodes`] -> the full-info topology subscription and
+    ///   connected-node snapshot.
     /// - [`HostOp::Exit`] -> a `Signal::Exit` into the target's queue.
     /// - [`HostOp::SpawnReply`] -> the `pending_dist_spawn_req_replies` queue.
     ///
@@ -2600,6 +2602,24 @@ impl Scheduler {
                 let outcome = self.apply_process_unlink(&from, &to);
                 if let Some(ack) = ack {
                     ack.complete(outcome);
+                }
+            }
+
+            HostOp::MonitorNodes { subscriber, ack } => {
+                if let Some(process) = self.table.get_mut(&subscriber) {
+                    process.flags.monitor_nodes_subscribe(
+                        dreamvm_process::MonitorNodesOpts::NATIVE_FULL,
+                    );
+                    process
+                        .flags
+                        .arm_kernel(dreamvm_process::KernelMask::NODES);
+                    let nodes = dreamvm_bif_erlang::lifecycle::connected_node_names()
+                        .iter()
+                        .filter_map(|name| erly_symbols::NodeName::parse(name).ok())
+                        .collect();
+                    ack.complete(Ok(ProcessEffectOutcome::NodeSnapshot(nodes)));
+                } else {
+                    ack.complete(Err(ProcessEffectError::ProcessGone));
                 }
             }
 
@@ -5192,6 +5212,7 @@ impl Scheduler {
                 FiberDeliver::EffectRemoteUnsupported => Resume::EffectRemoteUnsupported,
                 FiberDeliver::Demonitored(active) => Resume::Demonitored(active),
                 FiberDeliver::TimerAccess(remaining) => Resume::TimerAccess(remaining),
+                FiberDeliver::NodeSnapshot(nodes) => Resume::NodeSnapshot(nodes),
                 FiberDeliver::SelfPid(pid) => Resume::SelfPid(DreamPid::new(pid)),
                 FiberDeliver::CallNoProc => Resume::CallFailed(Term::atom(
                     erly_symbols::Atom::from_utf8(b"noproc").expect("static ascii atom"),
@@ -5346,6 +5367,21 @@ impl Scheduler {
                 if let Some(proc) = self.table.get_mut(pid) {
                     proc.flags.arm_kernel(dreamvm_process::KernelMask::PG);
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                }
+            }
+            Desire::MonitorNodes => {
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.flags.monitor_nodes_subscribe(
+                        dreamvm_process::MonitorNodesOpts::NATIVE_FULL,
+                    );
+                    proc.flags.arm_kernel(dreamvm_process::KernelMask::NODES);
+                }
+                let nodes = dreamvm_bif_erlang::lifecycle::connected_node_names()
+                    .iter()
+                    .filter_map(|name| erly_symbols::NodeName::parse(name).ok())
+                    .collect();
+                if let Some(proc) = self.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::NodeSnapshot(nodes)));
                 }
             }
             Desire::Send { dest, msg } => {

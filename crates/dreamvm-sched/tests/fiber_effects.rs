@@ -445,6 +445,57 @@ fn fiber_remote_lifecycle_effects_require_distribution() {
 }
 
 #[test]
+fn fiber_monitors_nodes_with_a_snapshot_and_typed_deliveries() {
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("local@host"));
+    let _guard = DistributedVmGuard::install(&sched, "peer@host");
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+
+    let observer = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("monitor-nodes"), move |fiber| {
+            let nodes = fiber.monitor_nodes();
+            assert!(nodes.iter().any(|node| node.as_str() == "peer@host"));
+            match fiber.recv::<i64>() {
+                Delivery::NodeUp { node, info } => {
+                    assert_eq!(node.as_str(), "new-peer@host");
+                    assert_eq!(info.connection_id, Some(9));
+                }
+                _ => panic!("node monitor must classify nodeup deliveries"),
+            }
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if sched
+            .process_table()
+            .get(&observer)
+            .is_some_and(|process| !process.flags.monitor_nodes.is_empty())
+        {
+            break;
+        }
+    }
+    assert!(
+        sched
+            .process_table()
+            .get(&observer)
+            .is_some_and(|process| !process.flags.monitor_nodes.is_empty()),
+        "fiber must arm node monitoring before the topology event"
+    );
+
+    sched.apply_dist_events(vec![dreamvm_resources::DistEvent::NodeUp {
+        is_hidden: false,
+        node: "new-peer@host".to_owned(),
+        connection_id: Some(9),
+    }]);
+    let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
+        .expect("fiber receives a typed nodeup delivery");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
 fn fiber_remote_send_uses_the_distribution_queue() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);

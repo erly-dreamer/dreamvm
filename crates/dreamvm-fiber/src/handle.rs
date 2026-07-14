@@ -18,10 +18,10 @@
 //! [`monitor`](Fiber::monitor), [`demonitor`](Fiber::demonitor),
 //! [`start_timer`](Fiber::start_timer), [`send_after`](Fiber::send_after),
 //! [`read_timer`](Fiber::read_timer), [`cancel_timer`](Fiber::cancel_timer),
-//! [`call`](Fiber::call), [`multi_call`](Fiber::multi_call), and
-//! [`pg_monitor`](Fiber::pg_monitor).
-//! Eval and node monitoring are not implemented yet;
-//! `docs/rust-interop/known-issues.md` tracks those gaps.
+//! [`call`](Fiber::call), [`multi_call`](Fiber::multi_call),
+//! [`monitor_nodes`](Fiber::monitor_nodes), and [`pg_monitor`](Fiber::pg_monitor).
+//! Eval is not implemented yet; `docs/rust-interop/known-issues.md` tracks that
+//! gap.
 //!
 //! Receive methods classify with this fiber's kernel-event mask. Once
 //! [`pg_monitor`](Fiber::pg_monitor) arms
@@ -42,7 +42,7 @@ use dreamvm_messaging::{
 };
 use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-use erly_symbols::{Pid, Ref};
+use erly_symbols::{NodeName, Pid, Ref};
 use std::time::Duration;
 
 use crate::channel::{self, Desire, Resume};
@@ -671,6 +671,23 @@ impl<'y> Fiber<'y> {
                 (good, bad)
             }
             other => unreachable!("multi_call resumed with {other:?}, expected MultiCallDone"),
+        }
+    }
+
+    /// Subscribe to typed node-up and node-down deliveries.
+    ///
+    /// The returned connected-node snapshot is taken after the subscription is
+    /// armed. A node that connects during the operation may therefore appear
+    /// both in the snapshot and as [`Delivery::NodeUp`], but it is not missed.
+    pub fn monitor_nodes(&mut self) -> Vec<NodeName> {
+        channel::record_desire(Desire::MonitorNodes);
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::NodeSnapshot(nodes) => {
+                self.kernel_mask = self.kernel_mask.with(KernelMask::NODES);
+                nodes
+            }
+            other => unreachable!("monitor_nodes resumed with {other:?}"),
         }
     }
 

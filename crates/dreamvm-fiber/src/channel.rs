@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 
 use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 /// The result the scheduler provides when resuming a parked fiber operation.
 #[derive(Debug)]
@@ -43,6 +43,8 @@ pub enum Resume {
     Demonitored(bool),
     /// A timer read or cancel completed with its remaining milliseconds.
     TimerAccess(Option<u64>),
+    /// Node monitoring was armed, with the subscribe-then-snapshot view.
+    NodeSnapshot(Vec<NodeName>),
     /// A `self_pid` query resolved: the fiber's own pid, which the poller knows
     /// (it polls by pid). Cached on the `Fiber` after the first query.
     SelfPid(Pid),
@@ -111,6 +113,9 @@ pub enum Desire {
     /// [`GenCall`](Self::GenCall) after it (so deltas from subscription onward
     /// are already recognised).
     ArmPgMask,
+    /// Subscribe this process to node-up and node-down deliveries and return
+    /// the connected-node snapshot observed after subscription.
+    MonitorNodes,
     /// `send`: hand a fire-and-forget message out. The poller routes `dest` (a
     /// pid, process alias, local registered-name atom, or `{Name, Node}` term) through the
     /// process table and delivers `msg` under its `&mut Scheduler`, then resumes
@@ -134,20 +139,20 @@ pub enum Desire {
         /// The already-encoded message retained while the callback runs.
         msg: OffHeapTerm,
     },
-    /// Establish a bidirectional link to a local pid.
+    /// Establish a bidirectional link to a pid.
     Link {
-        /// The local peer pid.
+        /// The peer pid.
         target: ErlPid,
     },
-    /// Remove a link to a local pid. This is idempotent when the link or peer
+    /// Remove a link to a pid. This is idempotent when the link or peer
     /// no longer exists.
     Unlink {
-        /// The local peer pid.
+        /// The peer pid.
         target: ErlPid,
     },
     /// Establish a process monitor under an already-minted ref.
     Monitor {
-        /// The local target pid.
+        /// The target pid.
         target: ErlPid,
         /// The monitor ref minted by the fiber.
         ref_: ErlRef,

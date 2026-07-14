@@ -31,7 +31,8 @@ use dreamvm_fiber::{
 
 use crate::node::SpawnProcessError;
 use dreamvm_messaging::{
-    Delivery, Dest, IntoDest, ProcessEffectError, ProcessMonitor, ReplyTo, classify,
+    Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo,
+    classify_with_kernel,
 };
 use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
 use dreamvm_node_substrate::{
@@ -41,7 +42,7 @@ use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term, next_ref_counter, ref_counter_words};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -306,6 +307,7 @@ pub struct AsyncCtx {
     inbound: UnboundedReceiver<OffHeapTerm>,
     ack: AckLatch,
     host_op_tx: HostOpSender,
+    kernel_mask: KernelMask,
 }
 
 impl AsyncCtx {
@@ -511,6 +513,28 @@ impl AsyncCtx {
         }
     }
 
+    /// Subscribe to typed node-up and node-down deliveries.
+    ///
+    /// The returned connected-node snapshot is taken after the subscription is
+    /// armed. A concurrent connection may appear in both the snapshot and a
+    /// later [`Delivery::NodeUp`], but it is not missed.
+    pub async fn monitor_nodes(&mut self) -> Result<Vec<NodeName>, ProcessEffectError> {
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::MonitorNodes {
+                subscriber: self.pid.clone(),
+                ack,
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            ProcessEffectOutcome::NodeSnapshot(nodes) => {
+                self.kernel_mask = self.kernel_mask.with(KernelMask::NODES);
+                Ok(nodes)
+            }
+            other => unreachable!("monitor nodes returned {other:?}"),
+        }
+    }
+
     /// Await the next message, classified into a typed [`Delivery`]. The first
     /// call acknowledges successful initialization. Returns `None` when the mailbox channel
     /// closes -- the pid was torn down VM-side (a non-trapping exit, or VM
@@ -522,7 +546,7 @@ impl AsyncCtx {
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().await?;
-        Some(classify::<T>(raw))
+        Some(classify_with_kernel::<T>(raw, self.kernel_mask))
     }
 
     /// Take the next queued message without waiting for a new one.
@@ -534,7 +558,7 @@ impl AsyncCtx {
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
-            Ok(raw) => Ok(classify::<T>(raw)),
+            Ok(raw) => Ok(classify_with_kernel::<T>(raw, self.kernel_mask)),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Err(TryRecvError::Empty),
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
         }
@@ -599,6 +623,7 @@ pub struct ThreadCtx {
     inbound: StdReceiver<OffHeapTerm>,
     ack: AckLatch,
     host_op_tx: HostOpSender,
+    kernel_mask: KernelMask,
 }
 
 impl ThreadCtx {
@@ -810,6 +835,31 @@ impl ThreadCtx {
         }
     }
 
+    /// Subscribe to typed node-up and node-down deliveries.
+    ///
+    /// The returned connected-node snapshot is taken after the subscription is
+    /// armed. A concurrent connection may appear in both the snapshot and a
+    /// later [`Delivery::NodeUp`], but it is not missed.
+    pub fn monitor_nodes(&mut self) -> Result<Vec<NodeName>, ProcessEffectError> {
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::MonitorNodes {
+                subscriber: self.pid.clone(),
+                ack,
+            })
+            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        match rx
+            .blocking_recv()
+            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+        {
+            ProcessEffectOutcome::NodeSnapshot(nodes) => {
+                self.kernel_mask = self.kernel_mask.with(KernelMask::NODES);
+                Ok(nodes)
+            }
+            other => unreachable!("monitor nodes returned {other:?}"),
+        }
+    }
+
     /// Block until the next message, classified into a typed [`Delivery`]. The
     /// first call acknowledges successful initialization. Returns `None` when the mailbox
     /// channel closes -- the pid was torn down VM-side; the body must return
@@ -817,7 +867,7 @@ impl ThreadCtx {
     pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().ok()?;
-        Some(classify::<T>(raw))
+        Some(classify_with_kernel::<T>(raw, self.kernel_mask))
     }
 
     /// Take the next queued message without waiting for a new one.
@@ -829,7 +879,7 @@ impl ThreadCtx {
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
-            Ok(raw) => Ok(classify::<T>(raw)),
+            Ok(raw) => Ok(classify_with_kernel::<T>(raw, self.kernel_mask)),
             Err(std::sync::mpsc::TryRecvError::Empty) => Err(TryRecvError::Empty),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
         }
@@ -845,7 +895,7 @@ impl ThreadCtx {
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
         match self.inbound.recv_timeout(timeout) {
-            Ok(raw) => Ok(classify::<T>(raw)),
+            Ok(raw) => Ok(classify_with_kernel::<T>(raw, self.kernel_mask)),
             Err(RecvTimeoutError::Timeout) => Err(RecvTimeout::Timeout),
             Err(RecvTimeoutError::Disconnected) => Err(RecvTimeout::Closed),
         }
@@ -1275,6 +1325,7 @@ pub(crate) fn async_spawn_factory(
                 inbound: inbound_rx,
                 ack: latch.clone(),
                 host_op_tx: host_op_tx.clone(),
+                kernel_mask: KernelMask::EMPTY,
             };
             let fut = body(ctx);
             // The drive task rides the VM's own runtime (Handle::current() resolves
@@ -1353,6 +1404,7 @@ pub(crate) fn thread_spawn_factory(
                 inbound: inbound_rx,
                 ack: latch.clone(),
                 host_op_tx: host_op_tx.clone(),
+                kernel_mask: KernelMask::EMPTY,
             };
             let service = name.as_str().to_owned();
             let thread_pid = pid.clone();

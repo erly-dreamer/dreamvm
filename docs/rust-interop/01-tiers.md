@@ -198,6 +198,11 @@ Each context also exposes the same one-shot timer quartet: `start_timer`,
 wheel; async and thread bodies never receive direct access to scheduler state.
 Use a Rust `Duration` for the delay and remaining time.
 
+Each context also provides `monitor_nodes`. It arms typed
+`Delivery::NodeUp` and `Delivery::NodeDown` classification before returning a
+connected-node snapshot, so a connection racing the subscription may be
+reported twice but cannot fall through the gap.
+
 Fibers are experimental. Each fiber is pinned to the scheduler thread that
 first polls it and uses a finite stack, which defaults to 1 MiB. The stack
 cannot migrate for load balancing. Size it for recursion and large frames, and

@@ -68,6 +68,7 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - typed `call` to local or remote pids, local names, and local or remote
   `{Name, Node}`, `global`, and `via` destinations;
 - typed local `multi_call`;
+- `monitor_nodes`, with typed node-up and node-down deliveries;
 - `pg_monitor`, including typed membership updates through `Delivery`.
 
 `send` uses the process table's normal routing. Remote pids become distributed
@@ -96,9 +97,10 @@ has already exited succeeds. A dead local monitor target returns a
 use Erlang distribution on a named BEAM runtime, including `noconnection`
 delivery when the peer is unreachable. A native-only runtime returns
 `ProcessEffectError::RemoteUnsupported`. `demonitor` reports whether its
-monitor was still active. Eval and node monitoring remain missing. A fiber
-answers a received call with `Fiber::reply`, preserving the fiber pid as the
-sender for tracing and sequential-trace propagation.
+monitor was still active. `monitor_nodes` arms typed topology deliveries and
+returns the connected-node snapshot taken after subscription. Eval remains
+missing. A fiber answers a received call with `Fiber::reply`, preserving the
+fiber pid as the sender for tracing and sequential-trace propagation.
 `ReplyTo::reply_via` remains available after a reply capability moves into
 detached work.
 

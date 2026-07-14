@@ -253,6 +253,12 @@ message. Both accept a local pid or registered name and return the timer ref.
 the timer is inactive. Async operations are awaited, thread operations block
 their admitted thread, and fiber operations park cooperatively.
 
+Each context can call `monitor_nodes` to subscribe to typed
+`Delivery::NodeUp` and `Delivery::NodeDown` events. The operation returns the
+connected-node snapshot after arming the subscription, so callers can seed
+their current view without a gap. A concurrent connection may also arrive as a
+node-up event; consumers should treat that duplicate as idempotent.
+
 Process bodies return `Result<(), ExitReason>`. Panics are caught at native
 process boundaries and become abnormal exits. Thread homes fail with
 `PoolSaturated` when the configured ceiling is full; they do not queue an

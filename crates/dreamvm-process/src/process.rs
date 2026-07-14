@@ -299,6 +299,8 @@ pub enum FiberDeliver {
     Demonitored(bool),
     /// A timer read or cancel completed with its remaining milliseconds.
     TimerAccess(Option<u64>),
+    /// Node monitoring was armed, with the subscribe-then-snapshot view.
+    NodeSnapshot(Vec<erly_symbols::NodeName>),
     /// A `self_pid` query resolved to this pid (`Resume::SelfPid`).
     SelfPid(ErlPid),
     /// A `call`'s server was not a monitorable local process

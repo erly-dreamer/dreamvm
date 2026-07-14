@@ -344,6 +344,14 @@ native-only runtime has no distribution driver and returns
 `ProcessEffectError::RemoteUnsupported`. Fiber calls continue to own and clean
 up their private call monitor.
 
+## Monitor node topology
+
+`AsyncCtx`, `ThreadCtx`, and `Fiber` provide `monitor_nodes`. The operation
+arms typed `Delivery::NodeUp` and `Delivery::NodeDown` messages, then returns
+the currently connected nodes. This subscribe-then-snapshot order avoids a
+missed connection. A node that connects during the operation may appear in
+both places, so update topology state idempotently.
+
 ## Schedule process messages
 
 `AsyncCtx`, `ThreadCtx`, and `Fiber` share four one-shot timer methods:

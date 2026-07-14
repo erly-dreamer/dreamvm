@@ -18,7 +18,7 @@
 
 use dreamvm_messaging::ProcessEffectError;
 use dreamvm_term::OffHeapTerm;
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 /// A trusted host-effect sender that wakes the scheduler after queueing work.
 ///
@@ -163,7 +163,7 @@ impl PartialEq for QuiescenceAck {
 impl Eq for QuiescenceAck {}
 
 /// Result of applying a process-owned effect on the scheduler thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessEffectOutcome {
     /// A link or monitor was applied.
     Done,
@@ -171,6 +171,9 @@ pub enum ProcessEffectOutcome {
     Demonitored(bool),
     /// A timer read or cancel completed with its remaining milliseconds.
     TimerAccess(Option<u64>),
+    /// Node monitoring was armed, with the connected-node snapshot observed
+    /// after subscription.
+    NodeSnapshot(Vec<NodeName>),
 }
 
 type ProcessEffectResult = Result<ProcessEffectOutcome, ProcessEffectError>;
@@ -414,6 +417,14 @@ pub enum HostOp {
         to: Pid,
         /// Optional result channel for a public process-home call.
         ack: Option<ProcessEffectAck>,
+    },
+
+    /// Subscribe a native process to typed node-up and node-down deliveries.
+    MonitorNodes {
+        /// The subscribing process.
+        subscriber: Pid,
+        /// Result channel carrying the subscribe-then-snapshot view.
+        ack: ProcessEffectAck,
     },
 
     /// Deliver an exit signal to `to` with `reason` (the `Signal::Exit` path).

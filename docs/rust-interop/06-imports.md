@@ -140,7 +140,7 @@ let reply = node
 
 An async process home can capture its `Node` and await `Node::eval`. A thread
 home can use `eval_blocking`. Fibers do not yet expose eval; see
-[Known issues](known-issues.md#the-process-home-effect-surfaces-are-incomplete).
+[Known issues](known-issues.md#fibers-cannot-evaluate-arbitrary-beam-functions-yet).
 
 ### Await a typed import from async application code
 

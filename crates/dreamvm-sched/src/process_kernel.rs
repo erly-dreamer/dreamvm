@@ -470,6 +470,17 @@ impl ProcessKernel {
                     ack.complete(outcome);
                 }
             }
+            HostOp::MonitorNodes { subscriber, ack } => {
+                if let Some(process) = self.table.get_mut(&subscriber) {
+                    process
+                        .flags
+                        .monitor_nodes_subscribe(dreamvm_process::MonitorNodesOpts::NATIVE_FULL);
+                    process.flags.arm_kernel(dreamvm_process::KernelMask::NODES);
+                    ack.complete(Ok(ProcessEffectOutcome::NodeSnapshot(Vec::new())));
+                } else {
+                    ack.complete(Err(ProcessEffectError::ProcessGone));
+                }
+            }
             HostOp::Exit { from, to, reason } => {
                 if let Some(process) = self.table.get_mut(&to) {
                     process.push_signal(Signal::Exit {
@@ -794,6 +805,17 @@ impl ProcessKernel {
                             }
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::EffectDone;
+                            NativeFiberPark::Ready
+                        }
+                        Desire::MonitorNodes => {
+                            if let Some(process) = self.table.get_mut(&pid) {
+                                process.flags.monitor_nodes_subscribe(
+                                    dreamvm_process::MonitorNodesOpts::NATIVE_FULL,
+                                );
+                                process.flags.arm_kernel(dreamvm_process::KernelMask::NODES);
+                            }
+                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
+                            fiber.resume = Resume::NodeSnapshot(Vec::new());
                             NativeFiberPark::Ready
                         }
                         Desire::Send { dest, msg } => {

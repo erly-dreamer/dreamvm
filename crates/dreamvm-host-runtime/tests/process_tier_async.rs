@@ -163,6 +163,32 @@ fn async_context_routes_remote_lifecycle_effects() {
 }
 
 #[test]
+fn async_context_subscribes_to_node_events() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+
+    node.spawn_process_blocking(ProcessSpec::async_task(
+        atom("async_node_monitor"),
+        move |mut ctx| async move {
+            let snapshot = ctx.monitor_nodes().await.expect("monitor nodes");
+            seen_tx.send(snapshot).expect("report node snapshot");
+            Ok(())
+        },
+    ))
+    .expect("spawn node monitor");
+
+    assert!(
+        seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("node snapshot arrives")
+            .is_empty(),
+        "a fresh runtime has no connected peers"
+    );
+    drop(vm);
+}
+
+#[test]
 fn async_context_try_recv_distinguishes_empty_and_queued_messages() {
     let vm = booted_vm();
     let node = vm.node().clone();
