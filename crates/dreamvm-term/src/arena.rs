@@ -131,23 +131,14 @@ impl Arena<'_> {
 }
 
 thread_local! {
-    /// The arena `Term::cons` will allocate into once the C4 ownership flip
-    /// (S3b) lands. Holds a type-erased pointer to the running process's young
-    /// `Region` (the GC owns the concrete type; `dreamvm-term` is layer 4 and
-    /// cannot name it, so the pointer is opaque here). Null when no process slot
-    /// is active and outside any [`Term::copy_into`](crate::Term::copy_into)
-    /// scope -- the default RAII pool path.
+    /// Type-erased pointer to the running process's young `Region`. The GC owns
+    /// the concrete type, which this lower-layer crate cannot name. Cons
+    /// constructors allocate into this region while a process owns the
+    /// scheduler slot. The pointer is null outside a process slot and outside a
+    /// scoped [`Term::copy_into`](crate::Term::copy_into), selecting the
+    /// heap-independent fallback representation.
     ///
-    /// # Inert with the flip OFF (S3a)
-    ///
-    /// `cons_alloc` does NOT consult this pointer yet (`tagged.rs` routes every
-    /// cons allocation through the thread-local slab pool). So setting it on
-    /// context-in via [`set_current_arena`] is **inert** -- it changes nothing
-    /// observable about where cons cells land. It exists so that WHEN S3b wires
-    /// `Term::cons` to consult it, the running process's arena is already
-    /// installed at every cons site in the interpreter hot path. This is the
-    /// scheduler arena seam `docs/design/c4-copying-collector.md` section 5
-    /// specifies and the S3-BLOCKED analysis (section 8) found was never built.
+    /// See the scheduler arena contract in `docs/crates/dreamvm-gc.md`.
     static CURRENT_ARENA: Cell<*mut ()> = const { Cell::new(std::ptr::null_mut()) };
 
     /// Allocation-pressure soft cap on the running process's young cons
@@ -243,10 +234,9 @@ pub fn young_alloc_pressure() -> bool {
 }
 
 /// A non-null sentinel used by the [`Term::copy_into`](crate::Term::copy_into)
-/// scope guard when there is no real `Region` to install (the RAII era / a
-/// copy with no scheduler-set arena in scope). It marks "inside a copy-into
-/// scope" for the presence check without pointing at any real arena -- it is
-/// never dereferenced (the flip is OFF; `cons_alloc` ignores the arena).
+/// scope guard when there is no real `Region` to install. It marks a
+/// heap-independent copy destination without pointing at a process arena.
+/// Allocation code recognizes the sentinel and never dereferences it.
 #[inline]
 pub(crate) fn copy_into_sentinel() -> *mut () {
     NonNull::<()>::dangling().as_ptr()
@@ -254,17 +244,11 @@ pub(crate) fn copy_into_sentinel() -> *mut () {
 
 /// Install `arena` as the calling scheduler thread's current process arena.
 ///
-/// Called by the scheduler at context-IN (`dreamvm-sched`'s run loop) with the
+/// Called by the scheduler at context-in (`dreamvm-sched`'s run loop) with the
 /// running process's young `Region` pointer, so that every `Term::cons` during
-/// the slot lands in that process's arena once the S3b flip wires
-/// `cons_alloc` to consult it. Paired with [`clear_current_arena`] at
-/// context-OUT.
-///
-/// # Inert with the flip OFF
-///
-/// In the S3a state the cons path does not read this, so the call is a pure
-/// thread-local write with no behavioural effect -- the seam is in place,
-/// dormant, exactly as the S1 `copy_into` marker is.
+/// the slot lands in that process's arena. Paired with
+/// [`clear_current_arena`] at context-out. The call is inert when the arena
+/// collector feature is disabled.
 ///
 /// # Pointer discipline
 ///
@@ -272,9 +256,9 @@ pub(crate) fn copy_into_sentinel() -> *mut () {
 /// duration of the slot (it lives on the process's `ProcessHeap`, borrowed
 /// `&mut` exclusively by this scheduler thread -- `ProcessHeap` is `Send +
 /// !Sync`). The thread-local borrows it for the slot; the scheduler MUST
-/// [`clear_current_arena`] before the borrow ends. The pointer is never
-/// dereferenced here (the flip is OFF); S3b adds the deref behind the same
-/// `Send + !Sync` exclusivity.
+/// [`clear_current_arena`] before the borrow ends. Allocation dereferences the
+/// pointer only on the same thread and while that exclusive slot ownership is
+/// active.
 #[inline]
 pub fn set_current_arena(arena: *mut ()) {
     CURRENT_ARENA.with(|c| c.set(arena));
@@ -283,9 +267,8 @@ pub fn set_current_arena(arena: *mut ()) {
 /// Clear the calling scheduler thread's current process arena (context-OUT).
 ///
 /// Restores the null / no-arena state so a `Term::cons` outside a process slot
-/// (BIF setup, loader literals, the test harness) sees no arena -- the
-/// no-arena `Box`-RAII fallback the design (section 5) specifies for S3b. In
-/// the S3a state this is inert (nothing reads the arena).
+/// (BIF setup, loader literals, and test harnesses) uses heap-independent
+/// storage. This is inert when the arena collector feature is disabled.
 #[inline]
 pub fn clear_current_arena() {
     CURRENT_ARENA.with(|c| c.set(std::ptr::null_mut()));
@@ -293,8 +276,8 @@ pub fn clear_current_arena() {
 
 /// The calling thread's current process arena pointer, or null if none is set.
 ///
-/// Exposed for the scheduler-seam survival test (S3a) and for S3b's
-/// `cons_alloc` to consult. Returns the exact pointer [`set_current_arena`]
+/// Exposed for scheduler integration tests and for `cons_alloc` to consult.
+/// Returns the exact pointer [`set_current_arena`]
 /// installed (or the copy-into sentinel inside a `copy_into` scope, or null).
 #[inline]
 pub fn current_arena_ptr() -> *mut () {
@@ -530,23 +513,21 @@ impl CurrentArena {
     /// Enter a copy-into scope targeting `_dest`. Returns a guard that restores
     /// the prior arena state on drop.
     ///
-    /// `_dest` is unused in the RAII era (the destination is the thread's one
-    /// pool); it is threaded through so the signature is the S3b-ready shape --
-    /// when `Arena` carries a real heap, this guard installs its `Region`
-    /// pointer instead of the sentinel. For now it installs a non-null sentinel
-    /// so the presence check is satisfied without naming a real arena.
+    /// A region destination temporarily replaces the scheduler's current arena.
+    /// A current destination preserves the installed process region, while the
+    /// feature-off path uses a non-null sentinel to mark the nested scope.
     #[inline]
     fn enter(dest: &mut Arena<'_>) -> CurrentArena {
         // Decide what to install for the copy's duration:
         //
         // - A real destination region ([`Arena::for_region`], non-null `dest`):
-        //   install it -- the C4 copy-into-the-RECEIVER seam, so `cons_alloc`
+        //   install it so `cons_alloc`
         //   inside `deep_copy_word` bumps the target process's `Region`.
         // - No explicit destination (`Arena::current`, null `dest`): under the
         //   flip, KEEP whatever arena is currently installed (the running
         //   process's region, or null -> the `Box` fallback for an out-of-slot
-        //   copy); under flip-OFF, install the non-null sentinel to mark "inside
-        //   a copy scope" (the S1 marker the RAII-era tests assert on).
+        //   copy). Without the arena collector, install the non-null sentinel
+        //   used by the scope-restoration tests.
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
         let to_install = if dest.dest.is_null() {
             current_arena_ptr()
@@ -596,12 +577,12 @@ impl Term {
         // immediate message (gen_server reply tokens, counters, the ring token),
         // which the message path pays per send. The bare-word result is
         // independent by construction (no heap payload to share), so this is
-        // byte-identical to the full path for immediates under BOTH flip states.
+        // identical to the full path for immediates in both collector modes.
         if !crate::tagged::is_heap_word(self.raw_word()) {
             return Term::from_raw_word(self.raw_word());
         }
         let _scope = CurrentArena::enter(dest);
-        // Under RAII (default / safe-cons-box) the clone routes cons allocation
+        // In the safe-cons representation the clone routes cons allocation
         // through the thread-local pool (== `dest`'s arena, there being one per
         // thread); boxed payloads clone in place. Behaviour-identical to
         // `self.clone()`.
@@ -609,13 +590,13 @@ impl Term {
         {
             self.clone()
         }
-        // Under the C4 copying-collector flip (C2, SE-5) cons `Clone` is a word
+        // With the arena collector, cons `Clone` is a word
         // copy (sharing), so `copy_into` can NOT be `self.clone()` -- that would
         // share cells across the process/arena boundary (a cross-process pointer
-        // into a collectable heap, the exact hazard design section 3 forbids).
+        // into a collectable heap).
         // It must DEEP-COPY the cons spine into the destination arena. The
         // `CurrentArena::enter(dest)` scope installs `dest`'s `Region` pointer
-        // (S3b), so `cons_alloc` inside `deep_copy_word` bumps `dest`.
+        // so `cons_alloc` inside `deep_copy_word` bumps `dest`.
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
         {
             // arc A: a copy INTO the off-heap form is shared cross-thread, so its
@@ -691,10 +672,10 @@ mod tests {
             let inner_copy = inner_list.copy_into(&mut inner_arena);
             assert_eq!(inner_copy, inner_list);
             // After the inner scope drops, the outer marker is still set.
-            // Flip-OFF: `Arena::current()` installs the non-null sentinel, so the
-            // marker is set. Flip-ON: `Arena::current()` keeps the (here null,
-            // no-scheduler-arena) installed pointer, so it is null -- the
-            // Box-fallback path, which still produces a correct independent copy.
+            // The feature-off path installs the non-null sentinel. The arena
+            // path keeps the current pointer, which is null here because this
+            // test is outside a scheduler slot; the fallback still produces an
+            // independent copy.
             #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
             assert!(!current_arena_ptr().is_null());
             outer_list.clone()
@@ -704,12 +685,12 @@ mod tests {
         assert_eq!(outer_copy, outer_list);
     }
 
-    /// The scheduler arena seam (S3a): `set_current_arena` installs a pointer
+    /// `set_current_arena` installs a pointer
     /// that `current_arena_ptr` reads back, and `clear_current_arena` restores
     /// the no-arena (null) state. This is the context-IN / context-OUT contract
     /// the scheduler relies on. The pointer is opaque and never dereferenced
-    /// here (the flip is OFF), so a dangling sentinel is a valid stand-in for a
-    /// real `Region` address.
+    /// here, so this feature-off test can use a dangling sentinel as an opaque
+    /// stand-in for a real `Region` address.
     #[test]
     fn set_and_clear_current_arena_round_trips() {
         // No arena to start.
@@ -728,10 +709,8 @@ mod tests {
     /// A `copy_into` nested inside a scheduler slot restores the slot's arena
     /// on exit -- the context arena survives a copy-into scope.
     ///
-    /// Flip-OFF: a dangling stand-in arena is fine (cons never derefs it).
-    /// Flip-ON: `copy_into(Arena::current())` KEEPS the installed arena and
-    /// `cons_alloc` bumps it, so the installed arena must be a REAL `Region` (a
-    /// dangling pointer would be a UAF). Either way the scope must restore the
+    /// In the feature-off configuration a dangling stand-in is safe because
+    /// cons allocation never dereferences it. The scope must still restore the
     /// installed pointer on exit.
     #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
     #[test]
@@ -750,13 +729,13 @@ mod tests {
         assert!(current_arena_ptr().is_null());
     }
 
-    /// Flip-ON counterpart: a real young `Region` is installed as the slot
+    /// Arena-collector counterpart: a real young `Region` is installed as the slot
     /// arena; `copy_into(Arena::current())` keeps it installed and bumps it, and
     /// restores it on exit. Proves the save/restore composes with a live arena.
     ///
     /// `#[cfg_attr(miri, ignore)]`: under the flip cons `Drop` is a TOTAL no-op
-    /// (SE-6), so the `Box`-RAII fallback cells this test allocates leak by
-    /// design (the bounded, documented test-transient leak, section 9.3.2). Miri
+    /// so the heap-independent fallback cells this test allocates leak for the
+    /// duration of the test. Miri
     /// validates the UB-freedom of the live-flip paths via the `dreamvm-gc`
     /// collector suite (leak-clean there); this test's intentional bounded leak
     /// is not a Miri concern, so we skip it under Miri's strict leak check.

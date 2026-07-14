@@ -7,21 +7,13 @@ license.workspace = true
 description = "Top-level DREAM library -- the embeddable Vm API"
 
 [features]
-# C4 copying-collector flip is DEFAULT-ON as of C15 (the v0.6 GC-spine perf
-# milestone). The sole remaining default-ON gate -- the intermittent arena UAF
-# in `dialyzer_debug_info_probe` (C14's residual) -- was root-caused (the SE-3
-# post-GC arena re-install left `current_arena` dangling across process exit,
-# NOT the HamtMap interior C14 hypothesised) and CLOSED in C15; ASan confirms the
-# use-after-free is gone (0/10 release + debug, 0/8 poison, was ~25%), the
-# differential is 54/54, Miri is UB-clean. See
-# `docs/design/c4-copying-collector.md` (9.11.18 / C15).
+# The Cheney arena collector is enabled by default. See ADR 0009 and
+# `docs/crates/dreamvm-gc.md` for its ownership and verification contracts.
 #
-# The flip-OFF path stays buildable for the ADR-0008 differential oracle: build
-# any flip crate with `--no-default-features` (or run a flip crate's tests with
-# the feature absent) to exercise the `Box`-RAII reference collector.
+# The feature-off path stays buildable as the safe snapshot reference collector.
 default = ["unsafe-arena"]
 # Forwards to `dreamvm-sched/unsafe-arena` so a flip crate's whole differential
-# runs under the live copying collector.
+# runs under the arena collector.
 unsafe-arena = ["dreamvm-sched/unsafe-arena"]
 # TEST-ONLY leaf-JIT wiring. The VM library (layer 7) must NOT depend on
 # `dreamvm-jit-cranelift` (layer 8) in its RUNTIME graph -- the production factory

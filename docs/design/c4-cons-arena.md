@@ -384,17 +384,9 @@ When the collector chunk is scheduled it gets its own ADR amendment (it
 changes the GC's correctness model, an ADR-0008-differential-gated
 change) and consumes this slab pool as the allocation substrate.
 
-**That design is now written: `docs/design/c4-copying-collector.md`.** It
-specifies the four bullets above -- the cons-ownership flip (RAII ->
-GC-owned: `Term::Drop` for cons becomes a no-op, `Term::Clone` a word
-copy), the Cheney-scan reachability trace replacing the `=:=` HashSet
-liveness, the pointer-relocation discipline (forwarding mark in the
-reserved `0b111` primary tag, re-tagged to-space words synthesized via
-`expose_provenance`), the cross-boundary copy-into-arena decisions
-(message send / ETS / persistent_term / pdict), and the incremental
-sequencing (S0-S5) that keeps the tree green. It consumes this slab pool
-as its young-gen substrate: bump-allocate stays, the free-list and
-per-cell `free_cell` are replaced by bulk from-space discard.
+The copying collector now ships behind `dreamvm-gc/unsafe-arena`; the
+`dreamvm` facade and CLI enable it by default. Its current ownership, root,
+copying, and verification contracts live in `docs/crates/dreamvm-gc.md`.
 
 ---
 

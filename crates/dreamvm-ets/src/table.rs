@@ -416,8 +416,8 @@ pub struct Stored(OffHeapTerm);
 impl Stored {
     /// Detach `obj` into the table-owned off-heap arena and wrap it. The ONLY
     /// constructor: every term entering table storage passes through
-    /// [`OffHeapTerm::detach`] (`copy_into(Arena::off_heap())`, byte-identical to
-    /// `clone` under flip-OFF).
+    /// [`OffHeapTerm::detach`] (`copy_into(Arena::off_heap())`). With the
+    /// snapshot collector this is behaviorally a clone.
     #[inline]
     pub(crate) fn detach(obj: &Term) -> Stored {
         Stored(OffHeapTerm::detach(obj))
@@ -1378,13 +1378,11 @@ impl Table {
     /// - `erl_db_hash.c::db_put_hash` (hash backend, lines 900-1000).
     /// - `erl_db_tree.c::db_put_tree` (AVL backend, lines 700-800).
     pub(crate) fn insert_one(&self, obj: Term) -> Result<i64, EtsError> {
-        // C4 copying-collector S1 seam: an ETS table is off-heap w.r.t. any
-        // process's collectable arena, so an inserted object is copied into a
-        // TABLE-OWNED, GC-independent arena -- OTP's `erts_db_alloc` +
-        // `copy_struct` on insert. Under RAII the destination is the calling
-        // thread's one cons pool, so `copy_into` is behaviourally `clone`; when
-        // the C4 flip lands this becomes the table-owned `Box`-RAII copy. See
-        // `docs/design/c4-copying-collector.md` section 3.3.
+        // An ETS table is outside every process heap, so insertion copies the
+        // object into table-owned storage. This is DREAM's equivalent of OTP's
+        // `erts_db_alloc` plus `copy_struct`; it prevents a later collection in
+        // the caller from relocating or reclaiming the table value. See the
+        // ownership boundary in `docs/crates/dreamvm-gc.md`.
         // `Stored::detach` copies the object into the table-owned off-heap arena
         // (and asserts the invariant under the diagnostic). The `Stored` type is
         // the only thing the backend `Vec` accepts, so the off-heap detach cannot
@@ -1463,11 +1461,9 @@ impl Table {
     /// - `erl_db_hash.c::db_get_hash` (lines 800-850).
     /// - `erl_db_tree.c::db_get_tree` (lines 600-650).
     pub(crate) fn lookup(&self, key: &Term) -> Vec<Term> {
-        // C4 copying-collector S1 seam: a lookup copies the table-owned objects
-        // back into the LOOKING-UP process's arena -- OTP's `copy_struct` out
-        // on `ets:lookup`, so the reader can GC them as its own. Under RAII the
-        // destination is the calling thread's one cons pool, so `copy_into` is
-        // behaviourally `clone`. See `c4-copying-collector.md` section 3.3.
+        // A lookup copies table-owned objects into the reader's current arena,
+        // mirroring OTP's `copy_struct` on `ets:lookup`. The reader then owns
+        // ordinary process-heap values that its collector can rewrite.
         let mut arena = Arena::current();
         let copy_out = |objs: &Vec<Stored>| objs.iter().map(|o| o.copy_into(&mut arena)).collect();
         if self.storage.is_hash() {
@@ -1893,8 +1889,7 @@ impl Table {
     /// OTP source: `erl_db.c::ets_tab2list_1` delegates to per-backend
     /// `db_select_chunk` with a match-all pattern.
     pub(crate) fn tab2list(&self) -> Vec<Term> {
-        // C4 copying-collector S1 seam (design section 3.3): every ETS READ
-        // copies the table-owned objects OUT into the reading process's arena,
+        // Every ETS read copies table-owned objects into the reading process's arena,
         // exactly as `lookup` does -- OTP's `copy_struct` out on `ets:select` /
         // `ets:tab2list` / the whole scan family, matching the per-op copy-out
         // `erl_db.c` performs in `db_match_traverse`. A plain `.clone()` under
@@ -1904,7 +1899,7 @@ impl Table {
         // scan reads the table EMPTY while a `lookup`-by-key (which copies out)
         // still finds the row. `copy_into` severs the share -- the independent
         // copy lives in the reader's arena, the table keeps its off-heap form.
-        // Under flip-OFF `copy_into` == `clone`, so this is byte-identical.
+        // With the snapshot collector, `copy_into` is behaviorally a clone.
         let mut arena = Arena::current();
         // Copy each object OUT into the reader's arena under each per-shard/map
         // read lock. The borrow of the stored object cannot outlive the guard,
@@ -2287,8 +2282,8 @@ impl Table {
     /// For `ordered_set`: returns objects in descending key order.
     /// For hash-backed tables: arbitrary (HashMap) reversed iteration order.
     pub(crate) fn all_objects_foldr(&self) -> Vec<Term> {
-        // Copy table-owned objects OUT into the reader's arena (design section
-        // 3.3) -- see `tab2list` for why a plain share corrupts the table under
+        // Copy table-owned objects into the reader's arena. See `tab2list` for
+        // why a plain share corrupts the table under
         // the GC. `tab2list` already copies out, so reverse its result.
         let mut objs = self.tab2list();
         objs.reverse();
@@ -2335,13 +2330,13 @@ impl Table {
         &self,
         slot_idx: u64,
     ) -> Result<Option<Vec<Term>>, crate::error::EtsError> {
-        // Copy the slot's objects OUT into the reader's arena (design section
-        // 3.3): an ETS read must not hand a process a shared reference into the
+        // Copy the slot's objects into the reader's arena: an ETS read must not
+        // hand a process a shared reference into the
         // table's off-heap storage. See `tab2list` for the corruption a plain
         // share causes under the copying collector.
         let mut arena = Arena::current();
         // Pick the slot's stored objects, then copy them OUT into the reader's
-        // arena (design section 3.3 -- see `tab2list`). For ShardedHash every
+        // arena (see `tab2list`). For ShardedHash every
         // shard is read-locked up front so the `key_count` bound check and the
         // `nth` pick see the SAME snapshot (a per-shard walk would be torn by a
         // concurrent insert); this is a rare full-table op, so locking all
@@ -2758,7 +2753,7 @@ fn apply_update_element(
     // mutate a `Stored`, so a value cannot be stored by a sharing `clone`
     // that would leave the off-heap ETS row pointing into the updating
     // process's heap and dangle after its next GC (the ASan-confirmed UAF
-    // class). Under flip-OFF the detach is `clone`, so this is byte-identical.
+    // class). With the snapshot collector the detach is behaviorally a clone.
     for (pos, val) in updates {
         obj.set_tuple_element(*pos, val);
     }

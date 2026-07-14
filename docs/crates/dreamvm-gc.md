@@ -274,7 +274,6 @@ Relevant reference material:
 - `docs/decisions/0008-differential-testing.md`
 - `docs/decisions/0009-feature-gated-unsafe-performance.md`
 - `docs/decisions/0013-narrow-term-representation.md`
-- `docs/design/c4-copying-collector.md`
 - `docs/stewardship/test-discipline.md`
 - OTP `erts/emulator/beam/erl_gc.c`, `erl_vm.h`, and `erl_init.c` in the
   pinned source tree

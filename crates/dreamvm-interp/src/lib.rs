@@ -7869,24 +7869,7 @@ pub const X_REG_COUNT: usize = 1024;
 /// write to any such index succeeds (growing the bank if needed).
 pub const X_REG_INITIAL: usize = 16;
 
-/// The precise live-X-register bound implied by a *resume* opcode -- the op the
-/// process is ABOUT to run when a reduction-exhaustion yield surrenders the slot.
-///
-/// This is the exact-rootset half of the C4 copying collector (design section
-/// 9.10.1 / 9.11.15): the slot-boundary GC must scan only the X registers that
-/// are live at the collection point, matching OTP's `setup_rootset`, which
-/// roots `objv[0..p->arity)` -- and OTP sets `p->arity` at the context switch
-/// from the MFA the process is about to enter (`process_main.cpp`'s
-/// `context_switch`: `c_p->arity = mfa->arity`). DREAM's reduction-exhaustion
-/// yield is that context switch: it fires BEFORE dispatching the op at
-/// `resume_ip`, so the live X set is whatever that op reads.
-///
-/// The bound is sound ONLY because it comes from the NEXT op, never a stale
-/// recorded hint. The earlier `gc_live_hint` approach failed under the trace
-/// (9.10.1) precisely because the recorded hint was from a PAST op: the process
-/// may have laid live values into higher registers since. The resume op cannot
-/// be stale -- it has not run yet, and the BEAM calling convention guarantees
-/// the registers it does not name are dead:
+/// A live-X-register hint derived from the opcode a yielded process will resume.
 ///
 /// - At a `call`-family op the args occupy `X[0..arity)`; anything the caller
 ///   still needs across the call was spilled to a Y-slot by the preceding
@@ -7900,15 +7883,11 @@ pub const X_REG_INITIAL: usize = 16;
 ///   the compiler's at-this-program-point live annotation, which is exactly the
 ///   number OTP's `garbage_collect` is handed when GC fires AT that op.
 ///
-/// Returns `None` for every other op: there is no compiler-guaranteed live
-/// bound to read, so the caller falls back to the conservative full-register
-/// scan -- over-tracing dead slots but never dropping a live root (the C6
-/// soundness invariant). The narrowing cuts the per-GC root-Vec build+scan to
-/// the live handful; measured ~19% off sieve N=5000 under the flip on the
-/// GC-heavy scheduler path. (It does NOT move fib: fib allocates no cons, so its
-/// young heap stays empty and the slot-boundary GC never fires -- its regression
-/// is a flip-wide dispatch codegen cost on the no-GC path, not the rootset.
-/// See design 9.11.15.)
+/// Returns `None` when the opcode has no compiler-supplied bound. The snapshot
+/// collector may use this hint; the arena collector deliberately roots the full
+/// allocated X bank because a prior resume-op approximation omitted live values
+/// at some suspension points. See the root contract in
+/// `docs/crates/dreamvm-gc.md`.
 #[inline]
 pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
     let x_index_plus_one = |r: &Register| match r {
@@ -8289,8 +8268,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// `copy_struct` of the spawn args into the new process
     /// (`erl_create_process`, `erts/emulator/beam/erl_process.c`).
     ///
-    /// Why `clone` is wrong under the C4 copying collector (`unsafe-arena`):
-    /// cons `Clone` is a verbatim WORD COPY (design section 9.3.3) -- it does
+    /// Why `clone` is wrong under the arena collector: cons `Clone` is a word
+    /// copy. It does
     /// NOT recurse into the cons spine or bump the `Arc<Boxed>` of a boxed
     /// interior (e.g. a `Boxed::Fun` in the list head). `clone`ing an arg that
     /// is a list-containing-a-fun therefore hands the child a word ALIASING the
@@ -8300,12 +8279,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// interior the `Arc` frees while the other still references it, and the
     /// next GC scan of the survivor's off-heap cons reaches the freed box via
     /// `visit_boxed_interior_slots` -> `boxed_mut` -- the GAP-9 use-after-free
-    /// (`docs/process/backlog.md`, `docs/crates/dreamvm-term.md`). `copy_into`
+    /// (`docs/crates/dreamvm-term.md`). `copy_into`
     /// rebuilds the spine into a fresh off-heap graph and `deep_copy_word`s
     /// each boxed interior into its own allocation, so the child's count is
     /// independent and the word-ownership invariant (one live boxed word slot
-    /// owns exactly one `Arc` strong-ref) holds. Under flip-OFF `copy_into` is
-    /// behaviourally `clone`, so the shipped default build is byte-identical.
+    /// owns exactly one `Arc` strong-ref) holds. With the snapshot collector,
+    /// `copy_into` is behaviorally a clone.
     pub fn set_args(&mut self, args: &[Term]) {
         if !args.is_empty() {
             self.ensure_x(args.len() - 1);
@@ -12718,18 +12697,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// without growing the dispatcher itself.
     /// Hot-path instruction dispatch.
     ///
-    /// C14 dispatch split: this function handles ONLY the small set of opcodes
-    /// that dominate the compute-bound workloads (fib + sieve dynamic profile --
-    /// see `docs/design/c4-copying-collector.md` 9.11.17). Everything else falls
+    /// This function handles only the small set of opcodes that dominate the
+    /// compute-bound fib and sieve profiles. Everything else falls
     /// through the `_` arm to [`Self::dispatch_cold`], a `#[cold] #[inline(never)]`
     /// sibling that holds the ~105 rare opcode arms.
     ///
     /// WHY the split exists: `Dispatcher::run` inlines this match into one ~70KB
     /// function. The `unsafe-arena` copying-collector flip grows the term
     /// Drop/Clone glue, which lands in the COLD opcode arms and nudged the whole
-    /// monolith +2.7% larger -- perturbing the HOT loop's code layout and costing
-    /// fib ~20-31% (C12/C13 proved this is an irreducible layout effect, not a
-    /// rootset/clone cost). Hoisting the cold arms into a separate function keeps
+    /// monolith larger, perturbing the hot loop's code layout and regressing fib.
+    /// Hoisting the cold arms into a separate function keeps
     /// the hot dispatcher small and its codegen INSULATED from cold-arm growth:
     /// the flip can no longer perturb the hot loop's layout.
     ///
@@ -27579,8 +27556,8 @@ fn drain_signals(
 /// path -- fib's clause selection compiles to `select_val`, executed millions of
 /// times -- so a per-call `std::env::var_os` (which locks the env table and scans
 /// it) is a real hot-path cost. Under `unsafe-arena` that per-call lookup was the
-/// dominant share of fib's flip-ON regression (C14, `docs/design/
-/// c4-copying-collector.md` 9.11.17): it tripled `op_select_val`'s code size
+/// dominant share of an earlier arena-build fib regression: it tripled
+/// `op_select_val`'s code size
 /// (3 -> 14 calls) and ran on every selection. Caching it to a single relaxed
 /// atomic load keeps the diagnostic fully functional (the env var is read once at
 /// startup, the standard pattern for a launch-time debug toggle) while removing
@@ -28053,7 +28030,7 @@ fn find_function_entry_ip(
 /// the oracle pins is "a non-empty binary containing the live frames' MFA
 /// names" (the backtrace text is a debug dump, allocator/layout-flavoured, so
 /// it is matched by content not byte-for-byte -- the same normalisation O4b
-/// applies, design section 8).
+/// applies; see `docs/design/observability-o4-introspection.md`).
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c` `ERTS_PI_IX_BACKTRACE`
 /// (`erts_print_stack`) and `erts/emulator/beam/erl_db_util.c:2756`

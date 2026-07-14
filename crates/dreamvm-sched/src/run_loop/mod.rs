@@ -1316,17 +1316,11 @@ impl Scheduler {
                 );
             }
 
-            // C4 copying-collector S3a -- context-IN: install the running process's
-            // young cons `Region` as this scheduler thread's `current_arena`, so
-            // that every `Term::cons` during the slot bumps the process's arena once
-            // the S3b ownership flip wires `cons_alloc` to consult it (design
-            // section 5; the seam the S3-BLOCKED analysis found was never built).
-            // Set here -- before `proc_ctx` takes the `&mut self.table` borrow --
-            // and cleared on context-OUT after the dispatch block releases it,
-            // bracketing the slot exactly as `set_current_pid`/`clear_current_pid`
-            // do. Inert with the flip OFF (`cons_alloc` ignores the arena; with the
-            // `unsafe-arena` feature OFF in the default build, `install_arena` is a
-            // no-op) -- the live VM is byte-identical.
+            // Install the running process's young cons Region as this scheduler
+            // thread's current arena. Every Term::cons built during the slot then
+            // belongs to that process. Install before proc_ctx borrows the table
+            // and clear after dispatch releases it, mirroring the current-pid
+            // context. This is a no-op when the arena collector is disabled.
             if let Some(proc) = self.table.get_mut(&erl_pid) {
                 proc.heap.install_arena();
                 // K3 alloc-pressure: arm the young-generation soft cap for this slot
@@ -1549,20 +1543,11 @@ impl Scheduler {
                 (post_slot_trace_flags & SCHED_TRACE_FLAGS != 0).then(|| Arc::clone(&task.module));
             let post_long_schedule_module = long_schedule_timing_on
                 .then(|| Arc::clone(task.interp.dispatch_module.as_ref().unwrap_or(&task.module)));
-            // C4 copying-collector S3a -- context-OUT: clear `current_arena` now the
-            // dispatch block has released its `&mut self.table` borrow. The
-            // process's `Region` pointer must not outlive the slot; the no-arena
-            // state is the design's `Box`-RAII fallback for a `Term::cons` outside
-            // any process slot. Inert with the flip OFF / a no-op with the feature
-            // OFF.
-            //
-            // S3b BLOCKER: the installed pointer is NOT even slot-stable. A mid-slot
-            // `spawn` inserts into `self.table` (`HashMap<ErlPid, Process>`) and can
-            // rehash, MOVING the running `Process` and its embedded young `Region`
-            // between this context-IN install and here. So the S3b flip cannot deref
-            // the installed pointer until the young `Region` gets a slot-stable home
-            // (a `Box<Region>`, or the arena moved onto the scheduler-stable `Task`).
-            // See `docs/design/c4-copying-collector.md` section 8.1.
+            // Clear the process arena after dispatch releases its table borrow.
+            // The installed Region pointer is valid only while this process owns
+            // the scheduler slot. ProcessHeap boxes the Region so a mid-slot
+            // process-table rehash cannot move it; the regression test lives in
+            // dreamvm-process. See `docs/crates/dreamvm-gc.md` under Arena access.
             dreamvm_gc::exit_arena();
             // A module reloaded THIS slot wins over a delete this slot, so register
             // the loads first, then remove only the deleted modules that were not
@@ -2203,8 +2188,7 @@ impl Scheduler {
             // can read it and drive the exit cascade with reason `killed`.
             let mut max_heap_killed = false;
 
-            // C4 copying-collector flip (9.10 gap 1, the dominant fix): DETACH a
-            // terminating slot's escaping value off-heap BEFORE the slot-boundary
+            // Detach a terminating slot's escaping value off-heap before the slot-boundary
             // collection runs. A normal return (`Ok(value)`) or an uncaught
             // exception (`Err(Exception)`) has already word-copied its term out of
             // `x_regs[0]` into `result` (under the flip, cons `Clone` is a word copy
@@ -2278,10 +2262,10 @@ impl Scheduler {
                     .get_task_mut(&erl_pid)
                     .map(|task| {
                         let live_hint = task.interp.take_gc_live_hint();
-                        // C4 copying-collector flip: root the FULL allocated X register
-                        // file under the flip (GAP-9 fix -- C12 narrowing REVERTED).
+                        // The arena collector roots the full allocated X register
+                        // file. An earlier narrowed-root experiment was unsound.
                         //
-                        // C12 (design 9.10.1 / 9.11.15) narrowed the X rootset to
+                        // That experiment narrowed the X rootset to
                         // `resume_live_x_extent(resume_op)` on a reduction-exhaustion
                         // yield, on the premise that OTP's `p->arity`-at-context-switch
                         // invariant holds at DREAM's yield point: the resume op's
@@ -2312,8 +2296,7 @@ impl Scheduler {
                         // follow-on). `live_hint` is still drained for state hygiene but
                         // not used as the bound under the flip.
                         //
-                        // The flip-OFF path (`--no-default-features`, the ADR-0008 oracle
-                        // reference) keeps the recorded-hint model below, unchanged.
+                        // The snapshot collector keeps the recorded-hint model below.
                         #[cfg(feature = "unsafe-arena")]
                         let effective_hint: Option<u16> = {
                             let _ = live_hint;
@@ -2342,8 +2325,8 @@ impl Scheduler {
                             .unwrap_or(0);
                         #[cfg_attr(feature = "unsafe-arena", allow(unused_variables))]
                         let extent = task.interp.y_top.max(catch_depth);
-                        // C4 copying-collector flip (C6): root the ENTIRE allocated
-                        // y_stack, not just `[..max(y_top, catch_depth)]`. The `y_top`
+                        // The arena collector roots the entire allocated y_stack,
+                        // not just `[..max(y_top, catch_depth)]`. The `y_top`
                         // watermark tracks the CURRENT frame, but a deep call chain
                         // (proc_lib / gen_server / supervisor -- the inets boot)
                         // leaves live values in LATENT slots ABOVE `y_top`: a `Return`
@@ -2357,14 +2340,13 @@ impl Scheduler {
                         // was harmless (RAII owned the cell); under the copying trace
                         // it is a use-after-free -- the cell is bulk-reclaimed and the
                         // post-return / post-unwind read dereferences a freed slot.
-                        // OTP roots the whole stack region `[p->stop, STACK_START)`
-                        // (design section 2.1 rootset); DREAM does the same here.
+                        // OTP roots the whole stack region `[p->stop, STACK_START)`;
+                        // DREAM does the same here.
                         // Conservatively keeping a latent-but-dead cell alive (a minor
                         // memory over-approximation, like the X-register full-file
-                        // scan, 9.10.1) is correct against a silent UAF. Paired with
-                        // NOT truncating y_stack under the flip (below). Flip-OFF
-                        // keeps the original `max(y_top, catch_depth)` extent, so the
-                        // shipped default build is byte-identical.
+                        // scan) is correct against a silent UAF. This pairs with not
+                        // truncating y_stack under the arena collector below. The
+                        // snapshot collector keeps the original extent.
                         #[cfg(feature = "unsafe-arena")]
                         let extent = task.interp.y_stack.len();
                         let y_gc_extent = extent.min(task.interp.y_stack.len());
@@ -2410,7 +2392,7 @@ impl Scheduler {
                     .unwrap_or_default();
                 // Table-global outbound-dist queue terms parked across this GC (the
                 // dist-churn UAF fix). Counted so `with_capacity` and the `will_gc`
-                // young-fullness prediction stay exact -- under the flip-OFF
+                // young-fullness prediction stay exact -- under the snapshot collector
                 // snapshot model these roots are pushed into the young gen like every
                 // other root, so the post-push occupancy `will_gc` mirrors must
                 // include them.
@@ -2611,8 +2593,7 @@ impl Scheduler {
                         roots.push(&mut task.interp.caught_stacktrace);
                         roots.extend(proc.inbox.roots_mut());
 
-                        // C4 rootset completion (design section 2.1 / 9.10 gap 1):
-                        // process-resident `Term` state BEYOND the historical
+                        // Include process-resident `Term` state beyond the historical
                         // x_regs/y_stack/pdict/mailbox/caught_stacktrace set. Under
                         // the snapshot model an incomplete rootset was masked by
                         // structural-`=:=` coincidence; under the copying trace an
@@ -3025,7 +3006,7 @@ impl Scheduler {
                 // shrink.  The y_stack.len() >= y_top invariant is preserved
                 // because y_gc_extent >= y_top by construction.
                 //
-                // C4 copying-collector flip: do NOT truncate. Under the flip
+                // Do not truncate under the arena collector.
                 // `y_gc_extent == y_stack.len()` (the full stack is rooted, since a
                 // latent slot above `y_top` can hold a live cell a later return /
                 // catch brings back -- the C6 fix above), so the latent slots are
@@ -3051,18 +3032,16 @@ impl Scheduler {
                 }
             }
 
-            // C4 copying-collector S3a -- context-OUT (post-GC). The slot-boundary GC
-            // above re-installs `current_arena` after every collection (SE-3,
-            // `gc_minor_arena` -> `install_arena`), so the earlier context-OUT clear
-            // (before the GC block) is UNDONE by any collection that ran this slot.
+            // A slot-boundary collection re-installs current_arena after swapping
+            // regions, so it can undo the earlier context-out clear.
             // No BEAM code runs after this point in the slot, so a live arena here is
             // pure hazard: the exit arms below (`match result`) free this process's
             // `Region` via `exit_process`, leaving `current_arena` dangling at freed
             // memory -- a UAF the next out-of-slot `Term::cons` (test harness, next
             // process before its own context-IN install) trips by bumping a freed
-            // `Region`. Re-clear here so the slot ALWAYS ends arena-null regardless of
+            // `Region`. Re-clear here so the slot always ends arena-null regardless of
             // whether the GC re-installed. Idempotent when no GC ran (line ~768
-            // already cleared). Inert with the feature OFF (`exit_arena` is a no-op).
+            // already cleared). This is a no-op when the feature is disabled.
             dreamvm_gc::exit_arena();
 
             // Drain spawn intents: create Tasks for all newly-spawned processes.
@@ -3115,9 +3094,9 @@ impl Scheduler {
                 Ok(return_value) => {
                     // Process returned normally. Capture X[0] before removing the
                     // task so callers (e.g. `Vm::run_scheduled`) can read the result.
-                    // C4 flip: the return value ESCAPES the dying process, but its
+                    // The return value escapes the dying process, but its
                     // cons cells are arena-resident in the heap `exit_process` drops
-                    // below -- detach into the off-heap form first (design section 3).
+                    // below, so detach it into the off-heap form first.
                     #[cfg(feature = "unsafe-arena")]
                     let return_value = return_value.copy_into(&mut dreamvm_term::Arena::off_heap());
                     // KA-3 get_until trampoline: if this is a transient file-device
@@ -3439,8 +3418,8 @@ impl Scheduler {
                     // drops (bulk-reclaiming the cells). Copy them into the
                     // heap-independent off-heap `Box`-RAII form BEFORE the heap dies,
                     // or the escaped term dangles (a cross-boundary escape the same
-                    // way message send / ETS are, design section 3). Flip-OFF this
-                    // is `clone` (the terms are already independent RAII spines).
+                    // way as message sends and ETS. With the snapshot collector this
+                    // is a clone because the terms already have independent RAII spines.
                     #[cfg(feature = "unsafe-arena")]
                     let mut exc = exc;
                     #[cfg(feature = "unsafe-arena")]

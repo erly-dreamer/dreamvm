@@ -423,8 +423,8 @@ pub enum SendError {
 /// resulting [`dreamvm_term::OffHeapTerm`] is not a process GC root: it owns
 /// heap-independent storage and can outlive both the slot and the sender.
 ///
-/// Under flip-OFF `copy_into` is behaviourally `clone`, so this is a deep copy
-/// of an already-heap-independent term: correct and behaviour-identical.
+/// With the snapshot collector, `copy_into` is behaviorally a clone of the
+/// already heap-independent term.
 #[inline]
 fn detach_remote_msg(msg: &Term) -> dreamvm_term::OffHeapTerm {
     dreamvm_term::OffHeapTerm::detach(msg)
@@ -5019,8 +5019,7 @@ impl ProcessTable {
                     .rare_opt_mut()
                     .and_then(|r| r.io_reply_waiters.remove(&erl_ref))
                 {
-                    // C4 term-escape detach (design section 3 / 9.10 gap 2):
-                    // the reply's cons spine is arena-resident in the SENDER's
+                    // The reply's cons spine is arena-resident in the sender's
                     // (io-server's) collectable heap, but it is now handed to a
                     // long-lived `Arc<Mutex>` the caller's trap future drains on
                     // a later slot. Both heaps may collect between store and
@@ -7545,11 +7544,10 @@ mod tests {
         );
     }
 
-    /// C4 copying-collector S3a' -- the slot-stable-arena precondition the S3b
-    /// flip rests on (`docs/design/c4-copying-collector.md` section 8.1).
+    /// The current process arena remains stable across a process-table rehash.
     ///
-    /// The flip will make `cons_alloc` deref the `*mut Region` installed at
-    /// context-IN for every cons allocation in the running process's slot. That
+    /// `cons_alloc` dereferences the `*mut Region` installed at context-in for
+    /// every cons allocation in the running process's slot. That
     /// pointer comes from `ProcessHeap::young_region_ptr`, and `Process` lives
     /// by value, inline, in `ProcessTable.processes: HashMap<ErlPid, Process>`
     /// (ADR 0014). A mid-slot `spawn` inserts into that `HashMap` synchronously
@@ -7557,12 +7555,12 @@ mod tests {
     /// an insert that crosses the load-factor threshold rehashes and *relocates
     /// every entry* -- including the running `Process`.
     ///
-    /// The original S3a stored the young `Region` INLINE, so a rehash would
+    /// Storing the young `Region` inline would let a rehash
     /// dangle the installed pointer -- a use-after-move the very next
-    /// `Term::cons` would hit (the blocker section 8.1 recorded). S3a' boxes the
+    /// `Term::cons` would hit. `ProcessHeap` instead boxes the
     /// `Region` (`Box<Region>` on `ProcessHeap`): the heap allocation is
     /// move-stable, so relocating the `Process` memcpies the `Box`'s pointer but
-    /// leaves the boxed `Region` exactly where it was. This test PROVES that:
+    /// leaves the boxed `Region` exactly where it was. This test checks that:
     /// capture a process's `young_region_ptr`, force the table to rehash by
     /// spawning enough siblings to cross the load factor, then assert the
     /// pointer is unchanged AND still derefs to the same (still-empty) region.
@@ -7604,12 +7602,10 @@ mod tests {
             .young_region_ptr();
         assert_eq!(
             pinned_ptr, after_ptr,
-            "the boxed young Region's address must survive a ProcessTable rehash \
-             (the slot-stable-arena precondition for the S3b flip)"
+            "the boxed young Region's address must survive a ProcessTable rehash"
         );
 
-        // The pointer still derefs to a live, empty region (inert with the flip
-        // OFF). We round-trip it through the gc crate's typed deref, proving the
+        // Round-trip through the GC crate's typed dereference to prove the
         // address names a usable `Region`, not a dangling box.
         assert!(
             dreamvm_gc::region_is_empty_via_ptr(after_ptr),
@@ -9988,12 +9984,12 @@ mod tests {
     // Three distinct resume-arg terms are passed; after hibernate the heap
     // must hold exactly those 3 terms (50 dead terms were collected).
     //
-    // C4 flip: asserts the SNAPSHOT-MODEL mechanism (`alloc` -> `young` Vec).
+    // This test covers the snapshot collector's `alloc` -> `young` Vec model.
     // Hibernate full-sweeps then DISCARDS the old heap like OTP (erl_gc.c
     // major_collection), so survivors compact back into `young` and `old_len()`
-    // is 0. Under the copying flip the counters read the cons `Region` and these
+    // is 0. Under the arena collector the counters read the cons `Region` and these
     // immediate-int args are never heap cells, so it is ignored. Gated to
-    // flip-OFF; hibernate-survival under the flip is covered by the integration
+    // feature-off; hibernate survival under the arena collector is covered by the integration
     // boot differential. See the twin `signals::tests::hibernate_resume_args_survive_gc`.
     #[cfg_attr(feature = "unsafe-arena", ignore)]
     #[test]

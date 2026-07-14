@@ -35,7 +35,8 @@ over-allocation. That is the model this task asks whether DREAM should adopt.
 ### The scope boundary (read before estimating)
 
 The cons axis is DONE and out of scope here: cons cells already bump into the
-per-process young `Region` (the copying collector, `c4-copying-collector.md`).
+per-process young `Region` (the copying collector described in
+`docs/crates/dreamvm-gc.md`).
 The `Region` is CONS-ONLY -- it bumps fixed 16-byte `ConsCell`s. Boxed payloads
 are `Rc<Boxed>`/`Arc<Boxed>` RAII, NOT arena-resident (the GC2 lane's "Notes for
 #59", `gc-micro-leads-2026-07-11.md`). So a term-build arena for BOXED nodes is a
@@ -171,8 +172,8 @@ model, one variant wider than today's cons-only arena.
 ### 4.1 Ownership model -- the fork's option B
 
 Today `Boxed` is a Rust enum behind `Rc`/`Arc` (RAII, non-moving; the collector
-treats boxed as off-heap roots via `visit_boxed_interior_slots`,
-`c4-copying-collector.md` 4.4). Option B changes the REPRESENTATION of the
+treats boxed as off-heap roots via `visit_boxed_interior_slots`, as described in
+`docs/crates/dreamvm-gc.md`). Option B changes the representation of the
 fixed-size, all-`Term`-interior variants to a header word + inline element words
 in the young `Region` (widened from cons-only to a variable-size bump heap):
 
@@ -192,9 +193,7 @@ model -- unchanged from today):
 - **HAMT Map (`imbl::HashMap`), Fun, MagicRef, NativeRecord, Ref, Pid, Port** --
   variable/large/identity payloads that do not fit a flat word array cheaply.
   Keep them `Rc<Boxed>` off-heap (a boxed header pointing at the `Rc`). The arena
-  holds the pointer word, not the payload. (This is the same call
-  `c4-copying-collector.md` 9.9 already made for the HamtMap interior: always
-  off-heap `Box`-RAII.)
+  holds the pointer word, not the payload.
 
 So option B is NOT "arena holds every box". It is: the flat, all-`Term`-interior,
 fixed-shape variants (tuple, flat map, float, small bignum) become arena-resident
@@ -232,9 +231,10 @@ unchanged in kind, wider in reach.
 
 ### 4.3 The allocation seam
 
-Identical to the cons Region seam (`c4-copying-collector.md` 5): `Term::tuple`
-etc. bump the running process's young arena via the `current_arena` thread-local
-the scheduler installs at context-IN. No constructor signature changes. The
+Like the cons Region seam described in `docs/crates/dreamvm-gc.md`,
+`Term::tuple` and similar constructors would bump the running process's young
+arena through the `current_arena` thread-local installed at context-in. No
+constructor signature changes. The
 out-of-slot fallback (loader literals, BIF setup, tests -- no arena installed) is
 the heap-independent `Rc<Boxed>` form, exactly as cons falls back to `Box`-RAII
 (SE-6); a literal tuple is GC-independent + immortal, OTP's separate literal area.

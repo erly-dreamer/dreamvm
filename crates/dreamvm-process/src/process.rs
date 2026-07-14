@@ -432,7 +432,7 @@ pub struct PendingApplyFun {
 }
 
 impl PendingApplyFun {
-    /// C4 copying-collector flip: mutable references to every collectable
+    /// Mutable references to every collectable
     /// `Term` slot the parked HO-BIF continuation holds, so a copying GC can
     /// trace + rewrite them in place. A parked continuation outlives the slot
     /// that installed it; its accumulator / input-snapshot cons spines would be
@@ -1333,13 +1333,12 @@ impl SeqTraceToken {
     /// (`ProcessTable::spawn_impl`) and the exit-signal capture out of a dying
     /// process (`ProcessTable::exit_process`) -- a bare `clone` word-copies the
     /// source-heap label cells, which dangle once that arena is freed. This is
-    /// the same C4 escape a *sent* token's label takes in
+    /// the same ownership escape a sent token's label takes in
     /// `Process::copy_message_home`; here the destination is the heap-
     /// independent off-heap arena because the captured token outlives its source.
     /// Serial / flag / sender fields are immediates and need no copy.
     ///
-    /// Under flip-OFF `copy_into` is behaviourally `clone`, so the shipped
-    /// default build is byte-identical.
+    /// With the snapshot collector, `copy_into` is behaviorally a clone.
     pub fn detach_label_off_heap(&mut self) {
         self.label = self.label.copy_into(&mut dreamvm_term::Arena::off_heap());
     }
@@ -2306,20 +2305,18 @@ impl SpawnIntent {
     /// This is a cross-process boundary (the args are built in the SPAWNING
     /// process's young arena, but the intent outlives the spawner's slot and
     /// is installed into the CHILD's registers later by `drain_spawn_intents`).
-    /// Under the C4 copying collector (`unsafe-arena`) the spawner's
+    /// With the arena collector, the spawner's
     /// slot-boundary GC runs BEFORE the spawn-intent drain, so an arg left
     /// pointing into the spawner's young `Region` is relocated / bulk-reclaimed
     /// out from under the still-pending intent -- a use-after-free the child
-    /// then reads as a dangling / forwarded (`TAG_MOVED`) word. Detaching
+    /// then reads as a dangling or forwarded (`TAG_MOVED`) word. Detaching
     /// off-heap at construction makes the args immortal `Box`-RAII cons cells
     /// that no process GC ever relocates, exactly the boundary discipline ETS /
-    /// persistent_term / message-send follow (design section 3 in
-    /// `docs/design/c4-copying-collector.md`). This mirrors OTP's
+    /// `persistent_term` and message sends follow. This mirrors OTP's
     /// `erl_create_process`, which `copy_struct`s the spawn args into the new
     /// process rather than aliasing the spawner's heap (`erl_process.c`).
     ///
-    /// Under flip-OFF `copy_into` is behaviourally `clone`, so this is a plain
-    /// arg clone and the shipped default build is byte-identical.
+    /// With the snapshot collector, `copy_into` is behaviorally a clone.
     pub fn mfa(
         module: dreamvm_term::AtomIndex,
         function: dreamvm_term::AtomIndex,
@@ -3335,9 +3332,9 @@ impl Process {
     /// OTP: signal enqueue corresponds to `erts_proc_sig_send_*` family
     /// in `erl_proc_sig_queue.c` (outer-queue insertion path).
     pub fn push_signal(&mut self, signal: Signal) {
-        // C4 flip: detach the signal's reason / request-id term off-heap so it
+        // Detach the signal's reason or request-id term off-heap so it
         // survives in the receiver's queue independent of either process's GC
-        // (design section 3 / 9.10 gap 2; see `Signal::detach_terms`).
+        // (see `Signal::detach_terms`).
         #[cfg(feature = "unsafe-arena")]
         let signal = {
             let mut signal = signal;
@@ -3513,11 +3510,11 @@ impl Process {
     /// Whether a message delivered to this process right now is stored in an
     /// off-heap fragment rather than the young `Region` -- i.e. this process is
     /// in `message_queue_data => off_heap` mode AND the copying collector is
-    /// live (the flip is on). This is exactly the residency
+    /// live. This is exactly the residency
     /// [`Process::copy_message_home`] gives the term, so it is the marker the
     /// inbox records per message for the GC-rootset exclusion ([`Inbox::roots_mut`]).
     ///
-    /// Under the flip-OFF reference collector there is no moving young region,
+    /// Under the snapshot collector there is no moving young region,
     /// so every message is `Box`/pool-RAII regardless of the flag; the marker is
     /// forced `false` there to keep the rootset byte-identical.
     #[inline]
@@ -3566,15 +3563,10 @@ impl Process {
     /// fold): a converted signal-message must take the same C4 copy path a sent
     /// message does, or it would dangle once the producer GCs.
     ///
-    /// C4 copying send (S1 seam): a message crossing into this process's
-    /// mailbox is copied into the RECEIVER's arena -- OTP's `copy_struct`
-    /// (`erl_message.c`), so the sender can GC its own heap independently.
-    /// Under RAII the receiver arena is the calling scheduler thread's one
-    /// cons pool, so `copy_into` is behaviourally `clone` (it lands green);
-    /// when the C4 flip lands, the body of `copy_into` targets this
-    /// process's young heap and this site is already correct. See
-    /// `docs/design/c4-copying-collector.md` section 3.1.
-    /// Under the C4 flip the destination depends on the mailbox mode:
+    /// A message crossing into this process's mailbox is copied into the
+    /// receiver's ownership domain, mirroring OTP's `copy_struct`
+    /// (`erl_message.c`). The sender can then collect its heap independently.
+    /// The destination depends on the mailbox mode:
     ///
     /// - ON-HEAP msgq (default): copy into THIS (receiver) process's young
     ///   `Region` -- we hold `&mut self`, so the receiver is parked and
@@ -3588,8 +3580,8 @@ impl Process {
     ///   off-heap messages must NOT have them inflate its `Region` (which
     ///   would wrongly trip `max_heap_size`).
     ///
-    /// Under flip-OFF `Arena` is inert and `copy_into` is `clone`, so all arms
-    /// are behaviour-identical there.
+    /// With the snapshot collector, `Arena` is inert and `copy_into` clones the
+    /// value, preserving the same ownership boundary.
     #[inline]
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn copy_message_home(
@@ -3613,10 +3605,10 @@ impl Process {
         // Only a live token tuple carries a heap term: its `label` is an
         // arbitrary term (OTP 21+); when it is a heap term it lives in the
         // SENDER's arena, so it must be copied into the same `dest` as the
-        // message or it would dangle once the sender GCs (the C4 escape every
+        // message or it would dangle once the sender GCs (the escape every
         // other cross-process term takes). The serial / flag / sender fields are
         // immediates and need no copy. The `Undefined` / `Nil` states carry no
-        // term. Under flip-OFF `copy_into` is `clone`, so this is inert there.
+        // term. With the snapshot collector, `copy_into` is a clone.
         let token = match token {
             MsgToken::Token(mut t) => {
                 t.label = t.label.copy_into(&mut dest);

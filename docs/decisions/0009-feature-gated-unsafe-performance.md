@@ -215,79 +215,21 @@ through v0.5; the safe path remains canonical in each case. If
 the v0.6 performance bar requires it, the criterion-evidence gate
 applies to each:
 
-1. **`dreamvm-gc/unsafe-arena`** -- raw-pointer arena copy phase.
-   **Now specified** (design pending measurement). The full C4
-   cons-cell copying collector -- the Cheney-scan reachability trace
-   replacing `ProcessHeap`'s structural-`=:=` liveness, owning the
-   per-process young cons heap, consuming the landed slab pool as its
-   allocation substrate -- is designed in
-   `docs/design/c4-copying-collector.md`. It lands behind this feature
-   per this ADR; its measurement gate (section 5) is the sieve/ring
-   delta over the slab-pool baseline, entered with the measured
-   residual the design's S2 isolated-kernel benchmark produces (the
-   ADR-0013-section-4 "enter the unsafe with measured evidence"
-   discipline). It is *additionally* an ADR-0008 differential change
-   (the GC's correctness model becomes a reachability trace), so its
-   gate is the full differential pass on top of this ADR's >=20%
-   criterion bar. The collector is the GC-spine perf lever the slab
-   pool's malloc-elimination win could not reach.
-
-   **S2 (the isolated Cheney kernel) LANDED behind `unsafe-arena`,
-   default OFF, ISOLATED + Miri-gated, NOT wired to the live GC.** The
-   feature now exists and compiles two audited `#[allow(unsafe_code)]`
-   modules: `dreamvm-term::arena_kernel` (the third audited module in
-   that crate -- the `ConsPtr` raw-cons primitives, the `TAG_MOVED` =
-   `0b111` forwarding mark, the region-private bump `Slab`, the
-   word<->`Term` boundary; `dreamvm-term/unsafe-arena`) and
-   `dreamvm-gc::collector` (the first audited module in `dreamvm-gc`,
-   which relaxes its inlined `[lints.rust] unsafe_code` to "deny" + the
-   one allow-module under the feature -- `Region`, `evacuate`, the
-   two-cursor `cheney_collect` scan, `bulk_reclaim`). `dreamvm-gc/
-   unsafe-arena` enables `dreamvm-term/unsafe-arena` transitively.
-   Soundness (section 6): `cargo +nightly miri test -p dreamvm-gc
-   --features unsafe-arena collector` GREEN (8/8 -- copy-once forwarding
-   dedup on shared/cyclic graphs, improper lists, a 50k-deep iterative
-   spine with no overflow, multi-slab roll-over, dead-cells-never-
-   visited; no UB/UAF/provenance violation) plus the `-p dreamvm-term
-   arena_kernel` primitive tests. The kernel is NOT yet called by the
-   live GC (the S3 ownership flip wires `copy_into` -> `evacuate`, cons
-   `Drop` -> no-op, cons `Clone` -> word copy, `gc_minor`/`gc_major` ->
-   the Cheney scan), so with the feature OFF (the default) the live VM
-   is behaviour-identical and `cargo test --workspace` is unchanged. The
-   ADR-0008 differential pass + the section-5 >=20% measurement gate are
-   the S3 gates, not S2's -- S2's gate is Miri + the copy-once /
-   forwarding property tests (the ADR-0013-section-4 "enter the unsafe
-   with measured evidence" discipline produces the isolated-kernel
-   benchmark before S3 ships).
-
-   **S3 (the ownership flip) attempt 1 BLOCKED (2026-06-13); the flip was
-   NOT landed -- correctness over the perf win, the collector stays gated
-   default OFF.** A focused S3 pass found the design's "swap three cons
-   primitives + the GC entry points" framing understated S3 by a whole
-   prerequisite: the `current_arena` context-switch seam
-   (`c4-copying-collector.md` section 5) was never wired into
-   `dreamvm-sched` (the S1 thread-local is set only inside `copy_into`
-   scopes), so the global cons-`Drop`-no-op flip would leak every
-   hot-path interp cons cell (owned by no `Region`) and strand boxed-
-   payload `ResourceDropHook` closes + Arc decrements (cons `Drop` is the
-   only path that reaches a list's boxed heads). The flip is therefore
-   NOT a two-crate `dreamvm-term`+`dreamvm-gc` commit: it needs S3a (the
-   scheduler arena seam, `dreamvm-sched`+`dreamvm-gc`) first, then S3b
-   (the cons flip AND the boxed-trace reclamation together -- the no-op
-   `Drop` makes the boxed pass a correctness requirement, coupling
-   roadmap S3+S4). Full findings + the S3a/S3b sequencing in
-   `c4-copying-collector.md` section 8 ("S3 attempt 1: BLOCKED"). The
-   >=20% sieve/ring criterion measurement is therefore still pending S3a;
-   no perf delta was measured this pass (the flip the win depends on did
-   not land).
-2. **`dreamvm-interp/unsafe-threaded-dispatch`** -- raw-pointer
+- **`dreamvm-gc/unsafe-arena`** -- the shipped Cheney collector for
+  process-owned cons regions. `dreamvm-gc` keeps the feature disabled by
+  default, while the `dreamvm` facade and CLI enable it in their default
+  feature sets. Disabling it selects the safe snapshot collector behind the
+  same `ProcessHeap` API. The live design, root contract, Miri command, and
+  feature-matrix checks live in `docs/crates/dreamvm-gc.md`; ADR 0013 owns the
+  tagged-word and pointer-provenance rules it relies on.
+- **`dreamvm-interp/unsafe-threaded-dispatch`** -- raw-pointer
    instruction-pointer walking.
-3. **`dreamvm-mailbox/unsafe-linked-list`** -- O(1) selective-
+- **`dreamvm-mailbox/unsafe-linked-list`** -- O(1) selective-
    receive removal via raw-pointer linked list.
 
-Each lands as a separate chunk with its own measurement evidence
-and the per-crate feature gate. Until then, the safe path is
-canonical.
+Each applicant keeps its own measurement evidence and per-crate feature gate.
+The safe implementation remains buildable as the reference path even when a
+measured unsafe implementation is enabled by a higher-level facade.
 
 ### Landed applicant: the cons-cell slab pool (C4, the sieve lever) -- DEFAULT ON
 

@@ -136,11 +136,9 @@ mimalloc = { version = "0.1", optional = true }
 tikv-jemallocator = { version = "0.6", optional = true }
 
 [features]
-# C4 copying-collector flip is DEFAULT-ON as of C15 (the v0.6 GC-spine perf
-# milestone -- ~25x sieve, fib parity per C14). The shipped `dream` binary runs
-# the live copying collector. Build with `--no-default-features` for the
-# `Box`-RAII reference collector (the ADR-0008 differential oracle / a
-# flip-OFF comparison). See `docs/design/c4-copying-collector.md` (9.11.18).
+# The shipped binary uses the Cheney arena collector. Build without default
+# features to select the safe snapshot reference collector. See ADR 0009 and
+# `docs/crates/dreamvm-gc.md`.
 #
 # unsafe-jit is DEFAULT-ON as of the v0.7 perf program (ADR 0024): the shipped
 # `dream` binary runs the type-specializing Cranelift JIT. The evidence gate

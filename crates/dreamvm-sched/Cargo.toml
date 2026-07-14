@@ -45,11 +45,10 @@ fault-inject = [
     "dreamvm-resources/fault-inject",
     "dreamvm-process/fault-inject",
 ]
-# C4 copying-collector flip (C2, ADR 0009 perf gate). Forwards to the GC +
-# process arena features so the scheduler's GC point drives the Cheney scan over
-# the per-process `Region` and the message-copy path targets the receiver arena.
-# Default OFF; the live VM is byte-identical with it off (the snapshot-`Vec`-
-# `=:=` GC model runs). See `docs/design/c4-copying-collector.md` (C2).
+# Forwards the arena collector through the scheduler stack. The feature is off
+# by default in this internal crate and enabled by the top-level facade. Without
+# it, the scheduler uses the safe snapshot collector behind the same API. See
+# ADR 0009 and `docs/crates/dreamvm-gc.md`.
 unsafe-arena = [
     "beam",
     "dreamvm-gc/unsafe-arena",
