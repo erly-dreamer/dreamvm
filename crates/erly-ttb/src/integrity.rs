@@ -1,10 +1,10 @@
 //! Directory-aware integrity inspection for TTB session directories.
 //!
-//! Provides `inspect` (diagnostic walker), `probe` (quick plausibility
-//! check), and `open_best_effort` (permissive open that returns
-//! whatever is readable). The strict `open` in `session.rs` shares
-//! the same walker -- it converts the first per-node issue to a typed
-//! `TtbError` instead of accumulating.
+//! Provides [`inspect`] (diagnostic walker), [`probe`] (quick
+//! plausibility check), and [`open_best_effort`] (permissive open
+//! that returns whatever is readable). The strict `open` shares the
+//! same walker; it converts the first per-node issue to a typed
+//! [`TtbError`] instead of accumulating.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,7 +30,8 @@ pub struct SessionIntegrity {
     pub nodes: Vec<NodeIntegrity>,
     /// Files that have no matching `.ti` sidecar.
     pub orphan_trace_files: Vec<PathBuf>,
-    /// `.wrp` / `.idx` wrap-log segment files (enumeration deferred).
+    /// `.wrp` / `.idx` wrap-log segment files. Listed but not
+    /// parsed by this crate.
     pub wrap_segment_files: Vec<PathBuf>,
     /// Root-level issues: `NoMetadataFiles`, `OrphanTraceFile`,
     /// `UnsupportedWrapSegment`. Per-node issues live on
@@ -69,15 +70,15 @@ impl SessionIntegrity {
     }
 
     /// Nodes whose trace file was present at `inspect()` time.
-    /// Cached at walk time -- no per-call filesystem stat.
+    /// Cached at walk time; no per-call filesystem stat.
     pub fn trace_roots(&self) -> usize {
         self.nodes.iter().filter(|n| n.trace_present).count()
     }
 
     /// True if there is at least one `.ti` file and at least one
     /// readable node or readable metadata file. A directory whose
-    /// `.ti` files are all malformed returns `false` -- ADR 0018
-    /// allows false negatives on edge inputs.
+    /// `.ti` files are all malformed returns `false`. This check
+    /// favors false negatives over false positives on edge inputs.
     pub fn is_ttb_session(&self) -> bool {
         !self.nodes.is_empty() && (self.readable_nodes() > 0 || self.readable_metadata_files() > 0)
     }
@@ -121,8 +122,8 @@ pub enum IntegrityIssue {
     TraceFileMissing { path: PathBuf },
     /// A file has no matching `.ti` sidecar.
     OrphanTraceFile { path: PathBuf },
-    /// A `.wrp` / `.idx` wrap-log segment; multi-segment enumeration
-    /// is deferred.
+    /// A `.wrp` / `.idx` wrap-log segment. Multi-segment wrap logs
+    /// are detected and reported here but not parsed.
     UnsupportedWrapSegment { path: PathBuf },
 }
 
@@ -188,11 +189,10 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<SessionIntegrity, TtbError> {
     })
 }
 
-/// Directory-level counterpart to ADR 0018's bytes-level `probe()`.
-/// Returns `true` if the directory is plausibly a TTB session.
-/// False positives are bugs; false negatives on edge inputs are
-/// acceptable. Returns `Result` because filesystem reads can fail.
-/// Does not call `open`.
+/// Quick plausibility check at the directory level. Returns `true`
+/// if the directory looks like a TTB session. False positives are
+/// bugs; false negatives on edge inputs are accepted. Returns
+/// `Result` because filesystem reads can fail. Does not call `open`.
 pub fn probe(path: impl AsRef<Path>) -> Result<bool, TtbError> {
     Ok(inspect(path)?.is_ttb_session())
 }

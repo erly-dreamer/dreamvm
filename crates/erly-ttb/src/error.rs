@@ -2,6 +2,9 @@ use std::path::PathBuf;
 
 use erly_symbols::Atom;
 
+/// Typed failures from reading a TTB session: filesystem reads,
+/// `.ti` metadata decode failures, missing config keys, and per-node
+/// trace decode failures.
 #[derive(Debug, thiserror::Error)]
 pub enum TtbError {
     #[error("filesystem read of {path:?} failed: {source}")]

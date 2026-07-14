@@ -23,10 +23,8 @@ pub struct NodeEntry {
 
 /// One trace event tagged with its source node.
 ///
-/// `PartialEq`/`Eq` are not derived because [`TraceEvent`]
-/// (`erly_trace_events::TraceEvent`) does not derive them. When
-/// erly-trace-events upstream gains those derives, this struct
-/// inherits them.
+/// `PartialEq` and `Eq` are not derived because the underlying
+/// [`TraceEvent`] does not derive them.
 #[derive(Debug, Clone)]
 pub struct NodeTraceEvent {
     pub node: Atom,
@@ -50,7 +48,7 @@ impl TtbSession {
         &self.nodes
     }
 
-    /// The full integrity report for this session. Always present --
+    /// The full integrity report for this session. Always present:
     /// strict `open` and `open_best_effort` both walk the directory
     /// once and attach the report.
     pub fn integrity(&self) -> &SessionIntegrity {
@@ -71,7 +69,7 @@ impl TtbSession {
     ///
     /// The lookup is by exact [`Pid`] match (no node-name fuzzing or
     /// partial-field comparison). Returns the *last* recorded entry
-    /// for that pid across all nodes -- matching OTP's last-wins
+    /// for that pid across all nodes, matching OTP's last-wins
     /// semantics from `ttb:prepare/1` (`ttb.erl:1645`): "The last
     /// definition for a Pid will overwrite any previous definitions."
     ///
@@ -200,14 +198,13 @@ fn event_timestamp(ev: &TraceEvent) -> (i128, i128) {
 
 /// Open a TTB session directory (strict).
 ///
-/// Equivalent to `inspect()` followed by failing on the first
-/// per-node metadata-shape issue. Trace-file absence is observational
-/// here: strict `open` succeeds if every `.ti` parses and names a
-/// node, regardless of whether the trace files exist -- trace I/O
-/// errors surface at `read_node()` time. Root-level orphan /
-/// wrap-segment issues also do not block (the strict walker on main
-/// silently ignored non-`.ti` files). Returns `TtbError::NoNodes`
-/// when the directory has no `.ti` files.
+/// Equivalent to [`inspect`] followed by failing on the first
+/// per-node metadata-shape issue. Trace-file absence is
+/// observational: strict `open` succeeds if every `.ti` parses and
+/// names a node, regardless of whether the trace files exist; trace
+/// I/O errors surface at `read_node()` time. Root-level orphan and
+/// wrap-segment issues do not block the open. Returns
+/// [`TtbError::NoNodes`] when the directory has no `.ti` files.
 pub fn open(path: impl AsRef<Path>) -> Result<TtbSession, TtbError> {
     let mut integrity = inspect(path)?;
     if integrity.nodes.is_empty() {
@@ -256,8 +253,8 @@ pub fn open(path: impl AsRef<Path>) -> Result<TtbSession, TtbError> {
 /// `MetadataParseFailed`, `NodeKeyMissing`, and `TraceFileMissing`.
 /// Root-level variants (`NoMetadataFiles`, `OrphanTraceFile`,
 /// `UnsupportedWrapSegment`) are constructed directly on
-/// `SessionIntegrity` and never enter per-node issue lists -- they
-/// are structurally absent from the input, not filtered away by the
+/// `SessionIntegrity` and never enter per-node issue lists; they are
+/// structurally absent from the input, not filtered away by the
 /// caller. The caller's filter (`!matches!(i, IntegrityIssue::
 /// TraceFileMissing { .. })`) additionally excludes `TraceFileMissing`
 /// because a missing trace file is non-blocking at open time (trace

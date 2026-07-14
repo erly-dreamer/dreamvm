@@ -1,28 +1,105 @@
-//! Read-only reader for OTP Trace Tool Builder (TTB) sessions.
+//! Read OTP Trace Tool Builder (TTB) session directories into typed
+//! trace events.
 //!
-//! Composes [`erly_trace_events`] (per-node binary trace files)
-//! with a small `.ti` metadata-file parser and a timestamp-merge
-//! pass.
+//! Combines a `.ti` metadata-file parser ([`parse_metadata`]) with
+//! [`erly_trace_events`] (the per-node binary trace decoder) and a
+//! timestamp-merge pass. Per-file decoding is sans-io; the directory
+//! walkers use `std::fs` synchronously.
 //!
-//! Two open paths are provided:
+//! ## Quick start
 //!
-//! - **Strict** ([`open`]): returns a clean `TtbSession` or a typed
-//!   error. The right shape for programmatic readers of known-good
-//!   recordings.
-//! - **Best-effort** ([`open_best_effort`]): returns a `TtbSession`
-//!   with only the readable nodes; the full [`SessionIntegrity`]
-//!   report (including broken nodes) is attached via
-//!   [`TtbSession::integrity`]. The right shape for forensic tools
-//!   that need to surface what's wrong rather than fail before
-//!   analysis starts.
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use erly_ttb::open;
 //!
-//! Both paths share one walker ([`inspect`]). See
-//! `docs/crates/erly-ttb.md` for the full scope, format details,
-//! and trust model.
+//! // A directory written by `ttb:stop/0`, e.g. "ttb_upload_node@host".
+//! let session = open("ttb_upload_node@host")?;
 //!
-//! Layer 4 composition crate. Per-file parsers ([`parse_metadata`])
-//! are sans-io. The session walker ([`open`]) uses `std::fs`
-//! synchronously.
+//! // Every node's events, merged in timestamp order:
+//! for event in session.read_merged()? {
+//!     println!("{:?}", event);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! OTP's Trace Tool Builder (`ttb`) records distributed traces from a
+//! live BEAM cluster. A tracer is started with `ttb:start_trace/2`,
+//! runs against one or more nodes, and on `ttb:stop/0` writes a
+//! session directory holding one `.ti` metadata sidecar and one
+//! binary trace file per traced node. OTP's own tooling formats these
+//! with `ttb:format/1`; this crate is the Rust reader for the same
+//! artifacts.
+//!
+//! The `.ti` sidecar is a stream of self-framed Erlang external terms
+//! carrying session config (notably the `node` name) and
+//! pid-to-process-info records. The per-node trace file is the binary
+//! item stream produced by `erlang:trace/3`. This crate decodes both
+//! and joins the pid info captured at tracer setup to the events
+//! emitted at runtime.
+//!
+//! If you are coming from Rust and have not worked with OTP: a TTB
+//! session is to tracing what a combined pcap plus metadata file is
+//! to network capture. The `.ti` file names the source node and
+//! records which pid is which process; the trace file holds the
+//! events in the order they fired.
+//!
+//! ## Opening a session
+//!
+//! Two entry points cover the common cases:
+//!
+//! - **Strict** ([`open`]): returns a clean [`TtbSession`] or a typed
+//!   [`TtbError`]. Use when the recording is known-good and any
+//!   metadata-shape problem should fail fast.
+//! - **Best-effort** ([`open_best_effort`]): returns a [`TtbSession`]
+//!   holding only the readable nodes and attaches the full
+//!   [`SessionIntegrity`] report (including broken nodes) via
+//!   [`TtbSession::integrity`]. Use for forensic reads that must
+//!   surface what is wrong rather than stop before analysis starts.
+//!
+//! Both share one walker ([`inspect`]), which visits every `.ti` file
+//! without short-circuiting and is also the diagnostic entry point.
+//!
+//! ## Main entry points
+//!
+//! - [`open`] / [`open_best_effort`] / [`inspect`] / [`probe`]:
+//!   directory-level entry points.
+//! - [`TtbSession`]: the parsed session. Per-node reads
+//!   ([`TtbSession::read_node`]), a timestamp-merged stream
+//!   ([`TtbSession::read_merged`]), and pid-info lookup
+//!   ([`TtbSession::resolve_pid`]).
+//! - [`parse_metadata`]: pure decoder for a `.ti` byte slice, no I/O.
+//!   Use directly when the sidecar bytes are already in hand.
+//! - [`TtbMetadata`] / [`PidInfo`]: the typed `.ti` content.
+//! - [`TraceEvent`]: re-exported from [`erly_trace_events`]; the
+//!   per-event type returned by the readers.
+//! - [`TtbError`]: typed failures (I/O, metadata decode, trace decode).
+//! - [`SessionIntegrity`] / [`NodeIntegrity`] / [`IntegrityIssue`]:
+//!   the diagnostic report from [`inspect`].
+//!
+//! ## Related crates
+//!
+//! - [`erly_trace_events`]: decodes the per-node binary trace files
+//!   this crate reads. [`TraceEvent`] is re-exported so most consumers
+//!   do not need a direct dependency.
+//! - `erly-etf`: decodes the Erlang external terms inside `.ti`
+//!   frames.
+//! - [`erly_symbols::Atom`] / [`erly_symbols::Pid`]: the identity
+//!   types carried in metadata and events.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Per-file decoding ([`parse_metadata`]) is sans-io: no sockets, no
+//! runtime, no threads. The directory walkers ([`open`], [`inspect`],
+//! [`probe`], [`open_best_effort`]) use `std::fs` synchronously, so
+//! wrap them in your own threads for concurrent reads. There are no
+//! async variants.
+//!
+//! Wrap-log (`.wrp` / `.idx`) multi-segment traces are detected and
+//! reported via [`IntegrityIssue::UnsupportedWrapSegment`] but not
+//! parsed; single-file traces are fully decoded.
 
 #![forbid(unsafe_code)]
 

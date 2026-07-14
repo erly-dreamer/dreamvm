@@ -6,7 +6,7 @@
 //! - Short form (term ETF <= 255 bytes):
 //!   `<<Size:8, ETF/binary>>`
 //! - Long form (term ETF > 255 bytes):
-//!   `<<SzFieldSize:8, ETF({'$size', N}), ETF(Term)>>` -- the 1-byte
+//!   `<<SzFieldSize:8, ETF({'$size', N}), ETF(Term)>>`. The 1-byte
 //!   `SzFieldSize` is the length of a `term_to_binary({'$size', N})`
 //!   blob; decoding that blob yields the actual size `N` of the term
 //!   that follows.
