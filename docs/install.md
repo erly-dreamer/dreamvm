@@ -10,9 +10,11 @@ A source checkout needs:
 - the Rust toolchain pinned in `mise.toml` and `rust-toolchain.toml` (currently
   Rust 1.94);
 - the DREAM repository and its sibling erly checkout at `../erly/`;
-- `mise` for the Rust, Erlang, Elixir, and Gleam versions pinned in
-  `mise.toml`;
+- `mise` for the Erlang and Elixir versions pinned in `mise.toml`;
 - a C toolchain and the normal native build dependencies used by Cargo crates.
+
+The pinned Gleam toolchain is needed for Gleam examples and Gleam application
+producers, not for the default DREAM binary.
 
 The default CLI build packages the pinned OTP and Elixir module trees into the
 binary. OTP and Elixir are therefore build-time requirements. The resulting
@@ -88,11 +90,16 @@ cp -a . /another/workspace/my-app
 cargo check --manifest-path /another/workspace/my-app/build/dreamvm/Cargo.toml
 ```
 
-Assembly runs Cargo and currently recompiles the CLI, including its embedded
-OTP and Elixir archives. Install the toolchains pinned in `mise.toml` on the
-build host. Missing source packaging or toolchains fail with an explicit build
-error. The assembled application is runtime-only and does not carry another
-copy of the source bundle; use the installed distribution binary for subsequent
+Assembly runs Cargo against the source and runtime archives carried by the
+distribution executable. An ordinary application build, or a rebuild of an
+ejected project, therefore needs the Rust and native build toolchains but not a
+separate OTP or Elixir installation. Install rebar3 or Gleam when the manifest
+selects those external producers, along with any programs invoked by project
+tasks. Building the DREAM distribution itself still uses the language versions
+pinned in `mise.toml`.
+
+The assembled application is runtime-only and does not carry another copy of
+the source bundle; use the installed distribution binary for subsequent
 assembly.
 
 These compatibility names do not constitute every file in a conventional OTP
