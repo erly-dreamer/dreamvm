@@ -1,32 +1,76 @@
-//! Sans-io codec for the OTP `net_kernel` query surface.
+//! Typed request and reply shapes for the OTP `net_kernel` module.
 //!
-//! Covers four query BIFs:
-//! - `net_kernel:nodename/0` -- returns the remote node's atom name.
-//! - `net_kernel:get_state/0` -- returns the distribution state map
-//!   (available since OTP 25.0).
-//! - `net_kernel:get_net_ticktime/0` -- returns the current net tick
-//!   time in seconds, or whether a change is in progress.
-//! - `net_kernel:allowed/0` -- returns the list of explicitly allowed
-//!   nodes (exported since OTP 26.0, documented since OTP 28.0).
+//! Encodes `net_kernel` query BIF calls as Erlang terms and decodes the
+//! typed replies. Pure functions over [`erly_etf::Term`]; no I/O, no
+//! connection management. If you want to query a live node from Rust, use
+//! `erly-net-kernel-blocking` or `erly-net-kernel-tokio` instead, which
+//! drive this codec over a dist connection.
 //!
-//! This crate owns the wire encoders, reply decoders, typed reply shapes,
-//! and the codec error type. Pure functions over `erly_etf::Term`; no I/O,
-//! no connection management, no `Adapter`.
+//! ## Quick start
 //!
-//! Consumers compose the codec with their own I/O strategy:
+//! ```
+//! use erly_net_kernel::encode_get_state_call;
+//! use erly_symbols::Atom;
 //!
-//! - The blocking consumer: `erly-net-kernel-blocking` calls the encoder, drives
-//!   the round trip through a `erly-erldist-blocking` adapter, and feeds
-//!   the reply back through the decoder.
-//! - The sans-io consumer: `erly-cluster` or similar, when its session
-//!   surface widens to include `net_kernel` queries.
+//! let call = encode_get_state_call();
 //!
-//! See `docs/crates/erly-net-kernel.md` for full scope, behavioural
-//! guarantees, performance budget, and test strategy.
+//! // `call` is an `RpcEnvelope` with module=net_kernel, function=get_state.
+//! // Hand it to your RPC driver; feed the reply back through
+//! // `parse_get_state_reply`.
+//! assert_eq!(call.module, Atom::known("net_kernel"));
+//! assert_eq!(call.function, Atom::known("get_state"));
+//! ```
 //!
-//! Layer 4 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-rpc` per ADR 0009. Sans-io per ADR 0002 (this crate is
-//! foundation-tier for the `net_kernel` codec).
+//! ## Background
+//!
+//! OTP's `net_kernel` is the process that owns a node's distribution
+//! channel: it tracks whether distribution is started, under what name,
+//! the net tick time, and which remote nodes are allowed to connect.
+//!
+//! If you are coming from Rust and have not worked with OTP: the four
+//! queries this codec covers are read-only introspection of a remote
+//! node's distribution state, asked over an RPC call:
+//!
+//! - `nodename/0` returns the node's own atom name.
+//! - `get_state/0` returns a map describing how distribution was started.
+//! - `get_net_ticktime/0` returns the current net tick time in seconds.
+//! - `allowed/0` returns the list of explicitly allowed node names.
+//!
+//! **Sans-io** means these are pure encode/decode functions. You call
+//! `encode_*` to build the wire term, send it through whatever transport
+//! you use, and pass the reply term to `parse_*` for a typed result. The
+//! codec does not own a socket or a runtime.
+//!
+//! ## Main entry points
+//!
+//! **Encoding** (build call terms, all zero-arity):
+//! - [`encode_nodename_call`], [`encode_get_state_call`],
+//!   [`encode_get_net_ticktime_call`], [`encode_allowed_call`].
+//!
+//! **Decoding** (parse reply terms):
+//! - [`parse_nodename_reply`], [`parse_get_state_reply`],
+//!   [`parse_get_net_ticktime_reply`], [`parse_allowed_reply`].
+//!
+//! **Types**: [`NodeName`], [`AllowedNodes`], [`DistState`], [`StartedKind`],
+//! [`NameType`], [`NameDomain`], [`NetTicktime`].
+//!
+//! **Errors**: [`NetKernelError`] carries typed failures including
+//! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
+//! (the reply did not match the expected shape), `MissingStateKey` (a
+//! required key was absent from the `get_state` map), and `DecodeState`
+//! (an unrecognised enum atom in the `get_state` map).
+//!
+//! ## Related crates
+//!
+//! - `erly-net-kernel-blocking` - blocking client that owns the dist
+//!   connection and drives this codec. Start here if you want to query a
+//!   live node.
+//! - `erly-net-kernel-tokio` - async tokio sibling.
+//!
+//! ## Runtime stance
+//!
+//! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
+//! connection management, no threads, no logging.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

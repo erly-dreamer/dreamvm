@@ -26,11 +26,11 @@ use erly_symbols::Atom;
 /// (`net_kernel.erl` lines 760-771). This passes through `request/1` and
 /// becomes the reply to `nodename/0`.
 ///
-/// The wire ambiguity is OTP-faithful: a real Erlang node literally named
-/// `ignored` is indistinguishable from the sentinel on the wire at this
-/// layer. OTP itself collapses both cases, so the typed surface reflects
-/// that ambiguity. Callers that need to distinguish should treat
-/// `NodeName::Ignored` as a transient condition and retry.
+/// The wire ambiguity mirrors OTP's own behavior: a real Erlang node
+/// literally named `ignored` is indistinguishable from the sentinel at this
+/// layer, and OTP itself collapses both cases. Callers that need to
+/// distinguish should treat `NodeName::Ignored` as a transient condition
+/// and retry.
 ///
 /// Reference: `lib/kernel/src/net_kernel.erl`:
 /// - `nodename/0` line 282
@@ -111,8 +111,7 @@ pub struct DistState {
     /// `None` only when `started = No` (the key is absent from the reply
     /// map). When `name_type = Dynamic` and no peer has assigned a name
     /// yet, OTP puts the atom `undefined` in the map; this surfaces as
-    /// `Some(atom("undefined"))`, not `None`. Behavioural guarantee #4 in
-    /// the scope doc.
+    /// `Some(atom("undefined"))`, not `None`.
     pub name: Option<Atom>,
     /// Whether the node name is static or dynamic.
     ///

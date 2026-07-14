@@ -1,10 +1,10 @@
 //! Error type for the sans-io `net_kernel` codec.
 //!
-//! Per ADR 0017, the sans-io error captures the codec-side failure modes
-//! (decoder shape mismatches, missing required map keys). The blocking drive
-//! loop's failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
-//! `erly_net_kernel_blocking::NetKernelClientError`, which wraps this type via
-//! `From<NetKernelError>`.
+//! The sans-io error captures the codec-side failure modes
+//! (decoder shape mismatches, missing required map keys). The blocking
+//! drive loop's failure modes (Connect, Adapter, RpcTimeout, NodeDown)
+//! live in `erly_net_kernel_blocking::NetKernelClientError`, which wraps
+//! this type via `From<NetKernelError>`.
 
 use erly_etf::Term;
 
