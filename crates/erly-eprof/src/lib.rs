@@ -1,28 +1,90 @@
-//! Read-only parser for OTP eprof analysis text files.
+//! Parse OTP eprof analysis text into typed per-process and aggregate
+//! timing rows.
 //!
-//! `eprof` is OTP's call-time profiler. It instruments the runtime
-//! via `erlang:trace_pattern(_, _, [call_time])` and accumulates
-//! per-MFA call counts and total time spent inside each function.
-//! The `analyze/1,2` API formats the accumulated data as a
-//! human-readable text table (per-process or total-aggregated) to
-//! stdout and, when an `eprof:log/1` file is open, to that file.
-//! This crate parses the file shape.
-//!
-//! Layer 3 composition crate. [`parse`] is sans-io; [`open`] uses
-//! `std::fs` synchronously. No tokio, no async-std, no salsa.
-//!
-//! See `docs/crates/erly-eprof.md` for the full scope, format
-//! details, and trust model.
+//! `eprof` is Erlang/OTP's call-time profiler. It instruments the
+//! runtime with `erlang:trace_pattern(_, _, [call_time])` and
+//! accumulates per-function call counts and accrued time. The
+//! `eprof:analyze/1,2` API formats the accumulated data as a text
+//! table (one block per process, or a single aggregated block) to
+//! stdout or to a log file opened with `eprof:log/1`. This crate
+//! reads that text back into typed rows.
 //!
 //! ## Quick start
 //!
-//! ```no_run
-//! let analysis = erly_eprof::open("eprof.log").unwrap();
-//! println!("mode: {:?}", analysis.mode());
-//! for proc in analysis.processes() {
-//!     println!("pid: {:?}, calls: {}", proc.pid(), proc.total().calls);
-//! }
 //! ```
+//! let text = "\
+//! ****** Process <0.10.0> -- 100.00 % of profiled time ***
+//! FUNCTION         CALLS        %   TIME  [uS / CALLS]
+//! --------         -----   -------    ----  [----------]
+//! lists:seq/2          1       0.00       0  [      0.00]
+//! lists:foldl/3        1       0.00       0  [      0.00]
+//! --------         -----   -------    ----  [----------]
+//! Total:               2     100.00%       0  [      0.00]
+//! ";
+//!
+//! let analysis = erly_eprof::parse(text).unwrap();
+//! assert_eq!(analysis.processes().len(), 1);
+//!
+//! let proc = &analysis.processes()[0];
+//! assert_eq!(proc.rows().len(), 2);
+//! assert_eq!(proc.rows()[0].calls, 1);
+//! assert_eq!(proc.total().calls, 2);
+//! ```
+//!
+//! ## Background
+//!
+//! If you are coming from Rust and have not used eprof: it is one of
+//! Erlang's three built-in profilers. `fprof` writes a binary trace
+//! file, `cprof` only bumps per-function counters, and `eprof` records
+//! both call counts and accrued time per function and then prints a
+//! text report. The report has two modes: `procs` (one block per
+//! process, each prefixed with `****** Process <pid> -- <pct> % of
+//! profiled time ***`) and `total` (a single aggregated block with no
+//! per-process headers). This crate parses both.
+//!
+//! ## Main entry points
+//!
+//! - [`parse`] - decode eprof analysis text (sans-io). The core entry
+//!   point; takes the file contents as a `&str`.
+//! - [`open`] - convenience wrapper that reads a file via `std::fs`
+//!   and then calls [`parse`].
+//! - [`probe`] - cheap byte-level check for whether a slice looks like
+//!   eprof output. Useful when routing bytes between several erly
+//!   format decoders.
+//! - [`EprofAnalysis`] - the typed result: the detected mode plus one
+//!   [`EprofProcess`] per block.
+//! - [`EprofError`] - typed errors for each failure mode (I/O read
+//!   failure, malformed block, bad number, bad MFA, bad pid).
+//!
+//! ## Related crates
+//!
+//! - [`erly_symbols`] - the [`Atom`](erly_symbols::Atom) and
+//!   [`Pid`](erly_symbols::Pid) identity types embedded in the parsed
+//!   result. [`EprofMfa`] is a re-export of
+//!   [`Mfa`](erly_symbols::Mfa).
+//! - `erly-eprof-blocking`, `erly-eprof-tokio` - runtime clients that
+//!   drive `eprof:start_profiling/2`, `stop_profiling/0`, `analyze/2`,
+//!   and `log/1` over a dist connection, then feed the captured log
+//!   text through this parser.
+//! - `erly-fprof`, `erly-cprof` - sibling decoders for the other two
+//!   Erlang profilers' output formats.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Read-only and pure: no sockets, no runtime, no threads, no logging.
+//! [`parse`] is sans-io; [`open`] uses `std::fs` synchronously. The
+//! parser is line-oriented and tail-anchored, so it handles any column
+//! width and any amount of internal padding without column-position
+//! math.
+//!
+//! The parser decodes single-quoted atom escapes the way OTP's
+//! `io_lib` writes them, so quoted module or function atoms
+//! (including Unicode) round-trip correctly. Pids in eprof text lose
+//! the node atom; use [`EprofPid::with_node`] to attach one when
+//! assembling a full [`erly_symbols::Pid`].
+//!
+//! The `serde` feature (off by default) adds `Serialize` and
+//! `Deserialize` derives on the public types.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -42,19 +104,15 @@ use std::path::Path;
 ///
 /// Checks two conditions:
 ///
-/// 1. `bytes` is valid UTF-8 (eprof always writes UTF-8 per
-///    `eprof.erl:497`).
+/// 1. `bytes` is valid UTF-8 (eprof always writes UTF-8).
 /// 2. The first non-blank line starts with `"****** Process "` (Procs
 ///    mode) or `"FUNCTION"` (Total mode).
 ///
-/// These are the two mode sentinels from `eprof`'s text output
-/// (`eprof.erl:706` and `eprof.erl:773`). The check is bounded: it
-/// reads only as many bytes as needed to find the first non-blank line
-/// prefix and makes no heap allocations for the structural check.
+/// The check is bounded: it reads only as far as the first non-blank
+/// line and makes no heap allocations for the structural check.
 ///
-/// Per ADR 0018, false positives are bugs. False negatives on edge
-/// inputs (e.g. a truncated file with no column header yet) are
-/// acceptable.
+/// False positives are treated as bugs. False negatives on edge inputs
+/// (such as a truncated file with no column header yet) are acceptable.
 ///
 /// This function never panics, even on empty input.
 pub fn probe(bytes: &[u8]) -> bool {
@@ -88,12 +146,12 @@ pub fn open(path: impl AsRef<Path>) -> Result<EprofAnalysis, EprofError> {
     Ok(analysis)
 }
 
-/// Parse eprof analysis text (sans-io). Same parse path [`open`]
-/// uses.
+/// Parse eprof analysis text (sans-io). Same parse path as [`open`].
 ///
-/// ## Mode detection
+/// # Mode detection
 ///
-/// - Empty input -> `EprofAnalysis { mode: Procs, processes: [] }`.
+/// - Empty input yields an [`EprofAnalysis`] in Procs mode with no
+///   processes.
 /// - First non-blank line starts with `****** Process ` -> Procs mode.
 /// - First non-blank line starts with `FUNCTION` -> Total mode.
 /// - Otherwise -> [`EprofError::Malformed`].

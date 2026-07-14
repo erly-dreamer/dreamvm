@@ -154,12 +154,9 @@ pub struct EprofTotalRow {
     pub us_per_call: f64,
 }
 
-/// MFA as eprof renders it: `module:function/arity`. Source-compatible
-/// alias for [`erly_symbols::Mfa`] per ADR 0019. The canonical type
-/// carries `Display` formatting as `module:function/arity` with
-/// Erlang-convention atom quoting, matching eprof's `"~w:~tw/~w"` format.
-/// `to_mfa_string()` is no longer available; use `mfa.to_string()` instead.
-/// Consumers can migrate to `erly_symbols::Mfa` directly.
+/// MFA as eprof renders it: `module:function/arity`. A re-export of
+/// [`erly_symbols::Mfa`], whose `Display` writes `module:function/arity`
+/// with Erlang-convention atom quoting, matching eprof's output.
 pub use erly_symbols::Mfa as EprofMfa;
 
 /// Pid as eprof prints it: `<NodeIndex.Id.Serial>` via `~w`.
@@ -179,9 +176,9 @@ pub struct EprofPid {
 }
 
 impl EprofPid {
-    /// Build a [`erly_symbols::Pid`] using the supplied node
-    /// atom. `creation` is set to `0` (eprof has no creation
-    /// info; ADR 0012 permits creation==0).
+    /// Build a [`erly_symbols::Pid`] using the supplied node atom.
+    /// `creation` is set to `0`, since eprof text carries no creation
+    /// value.
     pub fn with_node(self, node: Atom) -> Pid {
         Pid::new(node, self.id, self.serial, 0u32)
     }
