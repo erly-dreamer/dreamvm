@@ -1,0 +1,317 @@
+//! VM-local service composition through the `Dream` facade.
+
+#![cfg(feature = "beam")]
+
+use std::convert::Infallible;
+use std::error::Error;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use dreamvm_host_runtime::{
+    BootError, Dream, DreamConfig, ProcessSpec, SchedulerRuntimeService, ShutdownOutcome,
+    SpawnProcessError,
+};
+use dreamvm_sched::Scheduler;
+use erly_symbols::Atom;
+
+type Events = Arc<Mutex<Vec<&'static str>>>;
+
+fn serial_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn record(events: &Events, event: &'static str) {
+    events.lock().expect("events lock").push(event);
+}
+
+fn wait_for(events: &Events, event: &'static str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !events.lock().expect("events lock").contains(&event) {
+        assert!(Instant::now() < deadline, "timed out waiting for {event}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn expect_boot_error(result: Result<Dream, BootError>) -> BootError {
+    match result {
+        Ok(dream) => {
+            drop(dream);
+            panic!("service factory unexpectedly booted a Dream");
+        }
+        Err(error) => error,
+    }
+}
+
+fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("valid atom")
+}
+
+struct RecordingService {
+    events: Events,
+}
+
+impl Drop for RecordingService {
+    fn drop(&mut self) {
+        record(&self.events, "drop");
+    }
+}
+
+impl SchedulerRuntimeService for RecordingService {
+    fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        let mut events = self.events.lock().expect("events lock");
+        if events.last() != Some(&"drive") {
+            events.push("drive");
+        }
+    }
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        record(&self.events, "begin");
+    }
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+        record(&self.events, "finish");
+    }
+
+    fn abort(self: Box<Self>, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        record(&self.events, "abort");
+    }
+}
+
+fn configured_service(handle: Option<tokio::runtime::Handle>, events: Events) -> DreamConfig {
+    let config = DreamConfig::new()
+        .thread_ceiling(1)
+        .with_runtime_service_factory(move |_, _| {
+            record(&events, "factory");
+            Ok::<_, Infallible>(RecordingService {
+                events: Arc::clone(&events),
+            })
+        });
+    match handle {
+        Some(handle) => config.tokio_handle(handle),
+        None => config,
+    }
+}
+
+fn assert_thread_ceiling(dream: &Dream) {
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    dream
+        .node()
+        .spawn_process_blocking(ProcessSpec::thread(atom("first"), move |mut ctx| {
+            ctx.ready();
+            let _ = release_rx.recv();
+            Ok(())
+        }))
+        .expect("first thread-home process starts");
+
+    let overflow =
+        dream
+            .node()
+            .spawn_process_blocking(ProcessSpec::thread(atom("overflow"), |mut ctx| {
+                ctx.ready();
+                Ok(())
+            }));
+    assert!(matches!(overflow, Err(SpawnProcessError::PoolSaturated)));
+    release_tx.send(()).expect("release first thread home");
+}
+
+fn assert_graceful(config: DreamConfig, events: &Events) {
+    let dream = Dream::start_blocking(config).expect("service-backed Dream boots");
+    wait_for(events, "drive");
+    assert_thread_ceiling(&dream);
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+
+    let events = events.lock().expect("events lock");
+    let begin = events.iter().position(|event| *event == "begin").unwrap();
+    let drain_drive = events
+        .iter()
+        .enumerate()
+        .skip(begin + 1)
+        .find_map(|(index, event)| (*event == "drive").then_some(index))
+        .expect("service is driven during graceful drain");
+    let finish = events.iter().position(|event| *event == "finish").unwrap();
+    let drop = events.iter().position(|event| *event == "drop").unwrap();
+    assert!(begin < drain_drive && drain_drive < finish && finish < drop);
+    assert!(!events.contains(&"abort"));
+}
+
+fn assert_drop(config: DreamConfig, events: &Events) {
+    let dream = Dream::start_blocking(config).expect("service-backed Dream boots");
+    wait_for(events, "drive");
+    drop(dream);
+
+    let events = events.lock().expect("events lock");
+    let abort = events.iter().position(|event| *event == "abort").unwrap();
+    let drop = events.iter().position(|event| *event == "drop").unwrap();
+    assert!(abort < drop);
+    assert!(!events.contains(&"begin"));
+    assert!(!events.contains(&"finish"));
+}
+
+#[test]
+fn service_factory_composes_owned_and_lent_runtime_lifecycles() {
+    let _serial = serial_test();
+
+    let owned_graceful = Arc::new(Mutex::new(Vec::new()));
+    assert_graceful(
+        configured_service(None, Arc::clone(&owned_graceful)),
+        &owned_graceful,
+    );
+
+    let owned_drop = Arc::new(Mutex::new(Vec::new()));
+    assert_drop(
+        configured_service(None, Arc::clone(&owned_drop)),
+        &owned_drop,
+    );
+
+    let host_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("host runtime");
+
+    let lent_graceful = Arc::new(Mutex::new(Vec::new()));
+    assert_graceful(
+        configured_service(
+            Some(host_runtime.handle().clone()),
+            Arc::clone(&lent_graceful),
+        ),
+        &lent_graceful,
+    );
+
+    let lent_drop = Arc::new(Mutex::new(Vec::new()));
+    assert_drop(
+        configured_service(Some(host_runtime.handle().clone()), Arc::clone(&lent_drop)),
+        &lent_drop,
+    );
+
+    assert_eq!(
+        host_runtime.block_on(async { tokio::spawn(async { 42 }).await.unwrap() }),
+        42,
+        "Dream never shuts down a lent runtime"
+    );
+}
+
+#[derive(Debug)]
+struct FactoryFailure;
+
+impl fmt::Display for FactoryFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("factory failed")
+    }
+}
+
+impl Error for FactoryFailure {}
+
+struct DropEvent {
+    events: Events,
+    event: &'static str,
+}
+
+impl Drop for DropEvent {
+    fn drop(&mut self) {
+        record(&self.events, self.event);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn scheduler_threads() -> usize {
+    const COMM: &str = "dreamvm-schedul";
+    std::fs::read_dir("/proc/self/task")
+        .expect("Linux task directory")
+        .flatten()
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .map(|name| name.trim() == COMM)
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+#[test]
+fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
+    let _serial = serial_test();
+    #[cfg(target_os = "linux")]
+    let scheduler_baseline = scheduler_threads();
+
+    let owned_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&owned_events);
+    let error = expect_boot_error(Dream::start_blocking(
+        DreamConfig::new().with_runtime_service_factory(
+            move |_, _| -> Result<RecordingService, FactoryFailure> {
+                record(&factory_events, "factory");
+                let _factory_resource = DropEvent {
+                    events: Arc::clone(&factory_events),
+                    event: "factory-resource-drop",
+                };
+                let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+                let task_events = Arc::clone(&factory_events);
+                tokio::runtime::Handle::current().spawn(async move {
+                    let _task_resource = DropEvent {
+                        events: task_events,
+                        event: "runtime-task-drop",
+                    };
+                    started_tx.send(()).expect("factory awaits task start");
+                    std::future::pending::<()>().await;
+                });
+                started_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("owned runtime task starts");
+                Err(FactoryFailure)
+            },
+        ),
+    ));
+    match error {
+        BootError::RuntimeService { source } => {
+            assert!(source.downcast_ref::<FactoryFailure>().is_some());
+        }
+        other => panic!("expected runtime-service boot error, got {other}"),
+    }
+    wait_for(&owned_events, "factory-resource-drop");
+    wait_for(&owned_events, "runtime-task-drop");
+
+    #[cfg(target_os = "linux")]
+    assert_eq!(scheduler_threads(), scheduler_baseline);
+
+    let host_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("host runtime");
+    let lent_events = Arc::new(Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&lent_events);
+    let error = expect_boot_error(Dream::start_blocking(
+        DreamConfig::new()
+            .tokio_handle(host_runtime.handle().clone())
+            .with_runtime_service_factory(
+                move |_, _| -> Result<RecordingService, FactoryFailure> {
+                    record(&factory_events, "factory");
+                    let _factory_resource = DropEvent {
+                        events: Arc::clone(&factory_events),
+                        event: "factory-resource-drop",
+                    };
+                    Err(FactoryFailure)
+                },
+            ),
+    ));
+    match error {
+        BootError::RuntimeService { source } => {
+            assert!(source.downcast_ref::<FactoryFailure>().is_some());
+        }
+        other => panic!("expected runtime-service boot error, got {other}"),
+    }
+    wait_for(&lent_events, "factory-resource-drop");
+
+    #[cfg(target_os = "linux")]
+    assert_eq!(scheduler_threads(), scheduler_baseline);
+    assert_eq!(
+        host_runtime.block_on(async { tokio::spawn(async { 42 }).await.unwrap() }),
+        42,
+        "failed Dream boot never shuts down a lent runtime"
+    );
+}

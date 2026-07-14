@@ -51,8 +51,8 @@ use std::time::Duration;
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
 use crate::node::Node;
 use crate::process_tier::DEFAULT_THREAD_CEILING;
-use crate::scheduler_runtime::SchedulerRuntime;
 pub use crate::scheduler_runtime::ShutdownOutcome;
+use crate::scheduler_runtime::{RuntimeService, SchedulerRuntime, SchedulerRuntimeService};
 
 /// An immutable set of already-built OTP applications for one embedded VM.
 pub use dreamvm_code_server::ApplicationBundle;
@@ -264,7 +264,24 @@ pub enum BootError {
         #[source]
         source: crate::ChildCommandInstallError,
     },
+
+    /// A VM-local runtime service could not acquire its boot resources.
+    #[error("DREAM could not start a VM-local runtime service: {source}")]
+    RuntimeService {
+        /// The higher runtime layer's service-construction failure.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
+
+type RuntimeServiceFactory = Arc<
+    dyn Fn(
+            &mut dreamvm_sched::Scheduler,
+            &tokio::runtime::Handle,
+        ) -> Result<RuntimeService, Box<dyn std::error::Error + Send + Sync>>
+        + Send
+        + Sync,
+>;
 
 /// Programmatic boot configuration for [`Dream::start`].
 ///
@@ -299,6 +316,8 @@ pub struct DreamConfig {
     /// Explicit overall shutdown deadline. `None` lets the kernel
     /// `shutdown_timeout` environment value win, then falls back to five seconds.
     shutdown_timeout: Option<Duration>,
+    /// Higher-layer VM service construction, kept out of the application facade.
+    runtime_service_factory: Option<RuntimeServiceFactory>,
 }
 
 impl DreamConfig {
@@ -319,6 +338,7 @@ impl DreamConfig {
             child_commands: None,
             strict_imports: None,
             shutdown_timeout: None,
+            runtime_service_factory: None,
         }
     }
 
@@ -519,6 +539,34 @@ impl DreamConfig {
         self.shutdown_timeout = Some(timeout);
         self
     }
+
+    /// Attach a VM-local service factory for a higher runtime assembly layer.
+    ///
+    /// The factory runs once on the scheduler thread after ordinary VM boot.
+    /// Applications should use a subsystem-specific configuration API rather
+    /// than this type-erased hook.
+    ///
+    /// # Errors
+    ///
+    /// A factory error becomes [`BootError::RuntimeService`]. The factory owns
+    /// cleanup of resources created before it returns an error.
+    #[doc(hidden)]
+    pub fn with_runtime_service_factory<F, S, E>(mut self, factory: F) -> Self
+    where
+        F: Fn(&mut dreamvm_sched::Scheduler, &tokio::runtime::Handle) -> Result<S, E>
+            + Send
+            + Sync
+            + 'static,
+        S: SchedulerRuntimeService,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.runtime_service_factory = Some(Arc::new(move |scheduler, runtime| {
+            factory(scheduler, runtime)
+                .map(|service| Box::new(service) as RuntimeService)
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        }));
+        self
+    }
 }
 
 impl Default for DreamConfig {
@@ -553,6 +601,8 @@ impl Dream {
     ///   cannot be installed for this VM.
     /// - [`BootError::MissingNativeImports`] if a typed import names an export
     ///   that is absent from the installed code.
+    /// - [`BootError::RuntimeService`] if a higher runtime layer cannot acquire
+    ///   its VM-local resources.
     /// - [`BootError::BootPanicked`] if runtime construction panics before the
     ///   scheduler starts.
     ///
@@ -582,19 +632,14 @@ impl Dream {
     fn boot(
         config: &DreamConfig,
     ) -> Result<(SchedulerRuntime, Option<ChildCommandGuard>), BootError> {
-        // Seed the scheduler on a dedicated thread. The transient `dreamvm::Vm`
-        // owns a current-thread tokio runtime it does NOT use for this path
-        // (`build_persistent_scheduler` only reads the code path + modules), but
-        // dropping a tokio `Runtime` inside an async context panics -- and
-        // `Dream::start` is a first-class call from an embedder's async `main`
-        // (the lent-runtime mode). Constructing AND dropping the `Vm` on its own
-        // thread keeps that drop off any caller's async context. `Scheduler` is
-        // `Send` (SchedulerRuntime already moves it onto its drive thread), so it
-        // returns across the join.
+        // The transient `dreamvm::Vm` owns a current-thread Tokio runtime.
+        // Construct and drop it on a helper thread because an async host cannot
+        // synchronously drop that runtime. The resulting scheduler is `Send`.
         let library_dirs = config.library_dirs.clone();
         let runtime_bundle = config.runtime_bundle.clone();
         let runtime_profile = runtime_bundle.profile();
         let start_applications = config.start_applications.clone();
+        let runtime_service_factory = config.runtime_service_factory.clone();
         let environment = config.beam_environment.store();
         let child_commands = config
             .child_commands
@@ -647,20 +692,27 @@ impl Dream {
                          handle: &tokio::runtime::Handle| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::install_native_spawner(scheduler, handle);
-                boot_applications(scheduler, runtime_profile, start_applications)
+                boot_applications(scheduler, runtime_profile, start_applications)?;
+                runtime_service_factory
+                    .as_ref()
+                    .map(|factory| {
+                        factory(scheduler, handle)
+                            .map_err(|source| BootError::RuntimeService { source })
+                    })
+                    .transpose()
             }))
             .map_err(|_| BootError::BootPanicked)?
         };
         let runtime = match &config.tokio_handle {
             // Host lends a runtime: DREAM's tasks ride the host's handle.
-            Some(handle) => SchedulerRuntime::try_spawn_with_handle_and_thread_ceiling(
+            Some(handle) => SchedulerRuntime::try_spawn_with_handle_and_thread_ceiling_and_service(
                 scheduler,
                 handle.clone(),
                 config.thread_ceiling,
                 boot,
             ),
             // DREAM owns a runtime (default).
-            None => SchedulerRuntime::try_spawn_with_thread_ceiling(
+            None => SchedulerRuntime::try_spawn_with_thread_ceiling_and_service(
                 scheduler,
                 config.thread_ceiling,
                 boot,

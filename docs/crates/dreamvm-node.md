@@ -219,9 +219,9 @@ There is no static oracle for nonces, sockets, and assigned ports.
   scheduler-facing routing/poll step are reusable through `EpmdLease` and
   `DreamNode::drive_scheduler_once`; `DistributionRuntime` owns inbound tasks,
   peer teardown, and listener/EPMD shutdown ordering. Node identity
-  configuration, reconnect timing, and attachment of the available
-  `SchedulerRuntimeService` factory are not yet part of the public `Dream`
-  lifecycle.
+  configuration and reconnect timing are not yet part of the public `Dream`
+  lifecycle. Host-runtime already carries the type-erased service factory
+  through owned and borrowed VM boot.
 - Multiple `DreamNode` values do not by themselves form an in-process cluster;
   each still needs a complete runtime driver and independent process state.
 - This is not a hostile-tenant boundary. Erlang distribution assumes a trusted

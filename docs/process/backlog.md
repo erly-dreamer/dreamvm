@@ -215,9 +215,10 @@ Current quality-of-life candidates:
   `DistributionRuntime` now owns off-scheduler handshakes and the two-phase
   listener/peer/EPMD shutdown sequence around the scheduler drain, and
   implements the cycle-free `SchedulerRuntimeService` hook on the VM's owning
-  thread. Move node identity configuration, reconnect timing, and the private
-  service factory behind `Dream` before adding named distributed `DreamConfig`
-  or an in-process local-cluster facade.
+  thread. `DreamConfig` now carries a private type-erased service factory across
+  owned and borrowed runtime boot. Define node identity configuration and
+  reconnect timing above host-runtime before adding named distributed
+  `DreamConfig` or an in-process local-cluster facade.
 - **Mixed-language assembly completion.** Add remote pinned toolchain
   acquisition, isolated package-object reuse, and filesystem development overlays
   with defined precedence and reload invalidation. Generated crates already

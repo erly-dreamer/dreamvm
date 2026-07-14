@@ -12,13 +12,13 @@ not keep resolved items.
 
 ### Embedded distribution lifecycle is incomplete
 
-`DreamConfig` starts local VMs. EPMD ownership and the scheduler-facing
-distribution step are reusable at the lower-level `dreamvm-node` boundary. Its
-listener driver also owns off-scheduler inbound handshakes and bounded listener
-close. Node naming, reconnect timing, peer teardown, and the complete
-distributed shutdown remain composed in the CLI daemon. Until that
-orchestration moves behind the embedding lifecycle, an application cannot
-create a named embedded node or a local in-process cluster through the SDK.
+`dreamvm-node::DistributionRuntime` owns EPMD, inbound handshakes, peers, and
+ordered distributed shutdown as one VM-local scheduler service. `DreamConfig`
+can carry that type-erased service through owned or borrowed runtime boot.
+Node-specific configuration and reconnect cadence remain composed in the CLI
+daemon. Until those policies move above host-runtime into the embedding
+facade, an application cannot create a named embedded node or a local
+in-process cluster through the SDK.
 
 Owner: host-runtime composition; tracked in the
 [interop backlog](../process/backlog.md#1-the-interop-buildout).

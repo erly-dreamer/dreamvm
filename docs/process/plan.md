@@ -51,10 +51,11 @@ Embedded distribution can reuse `EpmdLease` and the scheduler-facing
 `DreamNode::drive_scheduler_once` cycle. `DistributionRuntime` owns the inbound
 handshake task and orders listener close, scheduler drain, peer teardown, and
 EPMD shutdown. It now implements the VM-local `SchedulerRuntimeService`, with
-live isolation coverage for two same-named embedded runtimes. Node identity
-configuration, reconnect timing, and a private service-factory attachment in
-`DreamConfig` still need an SDK-facing lifecycle before embedded applications
-can configure named nodes or local clusters.
+live isolation coverage for two same-named embedded runtimes. `DreamConfig`
+carries its private service factory through owned and borrowed runtime boot,
+including failure and shutdown coverage. Node identity configuration and
+reconnect timing still need an SDK-facing lifecycle before embedded
+applications can configure named nodes or local clusters.
 
 `just gate` now applies strict rustdoc warnings to every workspace library and
 proc macro. Shared OTP test discovery lives in `dreamvm-test-toolchain`; the

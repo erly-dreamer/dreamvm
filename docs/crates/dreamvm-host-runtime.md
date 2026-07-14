@@ -153,6 +153,12 @@ continues driving during the drain, and finishes afterward. Dropping the
 runtime invokes its immediate abort path instead. The service is owned by one
 `SchedulerRuntime`; two embedded VMs never share one accidentally.
 
+The BEAM `DreamConfig` carries one type-erased service factory through both
+owned and borrowed Tokio runtime boot. The factory runs after ordinary VM and
+application boot, and a failure joins the scheduler before returning a typed
+boot error. The hook is hidden runtime assembly plumbing; public configuration
+should describe the subsystem being assembled instead.
+
 ### Services and supervision
 
 `spawn_gen_server` hosts an `erly_genserver_core::GenServer` with ordinary
@@ -309,14 +315,13 @@ runtime remains the embedder's responsibility.
 
 ## Current limitations
 
-- Embedded configuration is local-only. Lower-level EPMD ownership and the
-  scheduler-facing node drive step live in `dreamvm-node`, whose listener driver
-  also owns inbound handshake tasks and bounded listener close. This crate does
-  not yet compose node identity, reconnects, peer teardown, or the complete
-  distributed shutdown into `Dream`. It also does not configure an arbitrary
-  release boot script. Runtime-profile and explicitly requested applications
-  use the real OTP application controller. Multiple `Dream` instances are
-  independent local VMs, not a cluster.
+- Embedded configuration is local-only. `Dream` can own a higher-layer runtime
+  service, but it does not yet expose node identity or reconnect policy.
+  `dreamvm-node` owns EPMD, listeners, peers, and distributed shutdown. This
+  crate also does not configure an arbitrary release boot script.
+  Runtime-profile and explicitly requested applications use the real OTP
+  application controller. Multiple `Dream` instances are independent local
+  VMs, not a cluster.
 - Coexisting VMs share one OS process, allocator, native code, tracing
   subscriber, CPU topology, and other process-wide facilities. This is not a
   hostile-tenant or crash-isolation boundary.
@@ -379,10 +384,10 @@ cargo test --manifest-path examples/process-homes/Cargo.toml
 
 The integration tests are grouped by responsibility:
 
-- embedding and `Node`: `embed_gateway.rs`, `embed_runtime_compile.rs`,
-  `embedded_application_boot.rs`, `environment_config.rs`, `node_eval.rs`,
-  `node_call.rs`, `node_imports.rs`, `node_introspection.rs`, and
-  `process_handle_isolation.rs`;
+- embedding and `Node`: `embed_gateway.rs`, `embed_runtime_service.rs`,
+  `embed_runtime_compile.rs`, `embedded_application_boot.rs`,
+  `environment_config.rs`, `node_eval.rs`, `node_call.rs`, `node_imports.rs`,
+  `node_introspection.rs`, and `process_handle_isolation.rs`;
 - services and supervision: `gen_server_roundtrip.rs`,
   `typed_gen_server_roundtrip.rs`, `gen_server_hibernate.rs`,
   `gen_supervisor_restart.rs`, `supervisor_spec.rs`, and

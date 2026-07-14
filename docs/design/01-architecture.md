@@ -154,8 +154,9 @@ task, optional EPMD lease, and two-phase peer/listener/EPMD teardown around the
 scheduler drain. It implements host-runtime's downward-defined
 `SchedulerRuntimeService`, whose factory and callbacks run on the owning
 scheduler thread. This avoids a host-runtime -> node dependency cycle while
-preserving per-VM ownership. Node naming, reconnect timing, and attaching that
-service through the application-facing `DreamConfig` are still outside the
+preserving per-VM ownership. `DreamConfig` carries the type-erased service
+factory through owned and borrowed runtime boot, but keeps it out of the
+application-facing API. Node naming and reconnect timing are still outside the
 SDK. This limitation is tracked in the
 [Rust interop issue register](../rust-interop/known-issues.md).
 

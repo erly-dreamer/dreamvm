@@ -80,7 +80,7 @@ pub trait SchedulerRuntimeService: Send + 'static {
     }
 }
 
-type RuntimeService = Box<dyn SchedulerRuntimeService>;
+pub(crate) type RuntimeService = Box<dyn SchedulerRuntimeService>;
 
 struct ShutdownRequest {
     started: Instant,
@@ -116,11 +116,9 @@ pub struct SchedulerRuntime {
     quiescence_tx: Sender<QuiescenceRequest>,
     ingress_tx: tokio::sync::mpsc::Sender<HostOp>,
     thread: Option<JoinHandle<()>>,
-    /// The runtime the scheduler thread is entered into (async BIF offload +
-    /// gen_server drive tasks). Kept alive for the VM's lifetime; torn down AFTER
-    /// the scheduler thread is joined, via `shutdown_background` so the teardown
-    /// never blocks (a blocking `Runtime` drop is forbidden inside an async
-    /// context -- an embedder may well drop the VM from a tokio task).
+    /// The owned runtime used for async BIFs and native drive tasks. It is
+    /// released after the scheduler joins. `shutdown_background` keeps that
+    /// release safe when an async host drops the VM.
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -128,8 +126,8 @@ impl SchedulerRuntime {
     /// Run a seeded scheduler on a dedicated thread with a DREAM-owned Tokio
     /// runtime.
     ///
-    /// The `Node`'s senders are cloned off the scheduler BEFORE it moves onto its
-    /// thread; the thread then owns it for the VM's lifetime.
+    /// The `Node` senders are cloned before the scheduler moves onto its owning
+    /// thread.
     pub fn spawn(scheduler: Scheduler) -> Self {
         Self::spawn_with_thread_ceiling(scheduler, DEFAULT_THREAD_CEILING)
     }
@@ -155,6 +153,24 @@ impl SchedulerRuntime {
         E: Send + 'static,
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
     {
+        Self::try_spawn_with_thread_ceiling_and_service(
+            scheduler,
+            thread_ceiling,
+            move |scheduler, runtime| boot(scheduler, runtime).map(|()| None),
+        )
+    }
+
+    pub(crate) fn try_spawn_with_thread_ceiling_and_service<E, F>(
+        scheduler: Scheduler,
+        thread_ceiling: usize,
+        boot: F,
+    ) -> Result<Self, E>
+    where
+        E: Send + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
+            + Send
+            + 'static,
+    {
         // A multi-thread runtime the scheduler thread enters: async BIFs offload
         // onto it, and a spawned gen_server's drive task rides it.
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -165,13 +181,7 @@ impl SchedulerRuntime {
             .expect("scheduler tokio runtime builds");
         let handle = runtime.handle().clone();
         scheduler.configure_blocking_pool_size(Some(OWNED_BLOCKING_POOL_SIZE));
-        Self::try_spawn_inner(
-            scheduler,
-            handle,
-            Some(runtime),
-            thread_ceiling,
-            move |scheduler, runtime| boot(scheduler, runtime).map(|()| None),
-        )
+        Self::try_spawn_inner(scheduler, handle, Some(runtime), thread_ceiling, boot)
     }
 
     /// Spawn with one higher-layer VM-local service on a DREAM-owned runtime.
@@ -191,18 +201,8 @@ impl SchedulerRuntime {
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<S, E> + Send + 'static,
         S: SchedulerRuntimeService,
     {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(OWNED_BLOCKING_POOL_SIZE)
-            .enable_all()
-            .build()
-            .expect("scheduler tokio runtime builds");
-        let handle = runtime.handle().clone();
-        scheduler.configure_blocking_pool_size(Some(OWNED_BLOCKING_POOL_SIZE));
-        Self::try_spawn_inner(
+        Self::try_spawn_with_thread_ceiling_and_service(
             scheduler,
-            handle,
-            Some(runtime),
             DEFAULT_THREAD_CEILING,
             move |scheduler, runtime| {
                 factory(scheduler, runtime).map(|service| Some(Box::new(service) as RuntimeService))
@@ -237,14 +237,28 @@ impl SchedulerRuntime {
         E: Send + 'static,
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
     {
-        scheduler.configure_blocking_pool_size(None);
-        Self::try_spawn_inner(
+        Self::try_spawn_with_handle_and_thread_ceiling_and_service(
             scheduler,
             handle,
-            None,
             thread_ceiling,
             move |scheduler, runtime| boot(scheduler, runtime).map(|()| None),
         )
+    }
+
+    pub(crate) fn try_spawn_with_handle_and_thread_ceiling_and_service<E, F>(
+        scheduler: Scheduler,
+        handle: tokio::runtime::Handle,
+        thread_ceiling: usize,
+        boot: F,
+    ) -> Result<Self, E>
+    where
+        E: Send + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
+            + Send
+            + 'static,
+    {
+        scheduler.configure_blocking_pool_size(None);
+        Self::try_spawn_inner(scheduler, handle, None, thread_ceiling, boot)
     }
 
     /// [`try_spawn_with_service`](Self::try_spawn_with_service) using a
@@ -261,11 +275,9 @@ impl SchedulerRuntime {
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<S, E> + Send + 'static,
         S: SchedulerRuntimeService,
     {
-        scheduler.configure_blocking_pool_size(None);
-        Self::try_spawn_inner(
+        Self::try_spawn_with_handle_and_thread_ceiling_and_service(
             scheduler,
             handle,
-            None,
             DEFAULT_THREAD_CEILING,
             move |scheduler, runtime| {
                 factory(scheduler, runtime).map(|service| Some(Box::new(service) as RuntimeService))
@@ -533,10 +545,8 @@ impl SchedulerRuntime {
     }
 
     fn release_runtime(&mut self) {
-        // Tear the runtime down AFTER the scheduler thread is joined (no drive
-        // task references the scheduler now). `shutdown_background` is
-        // non-blocking, so this is safe even when the VM is dropped from inside a
-        // tokio task (a blocking `Runtime` drop would panic there).
+        // A blocking `Runtime` drop can panic in an async host. The scheduler is
+        // already joined, so background shutdown can release the owned runtime.
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
