@@ -348,6 +348,20 @@ expensive mistakes.
   regression in your code; check `cat /sys/fs/cgroup/pids.current`
   before assuming so.
 
+- **Splitting mutation BIFs out of a codec into a ghost `-control`
+  crate.** A sans-io codec wrapping OTP module M must include all
+  public BIFs of M that share the codec's I/O model (encode args,
+  send RPC, parse reply). The query/mutation split is not valid
+  when both sides have the same codec shape. `erly-supervisor`
+  ships `start_child` / `terminate_child`; `erly-sys` ships
+  `suspend` / `resume`; `erly-system-info` ships `system_flag`.
+  These are the precedent. Routing mutation to a hypothetical
+  `erly-X-control` that does not exist, is not in the roadmap,
+  and has no scope doc is the recurring failure mode. See
+  `docs/stewardship/scope-and-completeness.md` "BIF codec
+  completeness" and the "BIF codec mutation gap" entry in
+  `docs/process/backlog.md`.
+
 ## Surfacing new ecosystem footguns
 
 When OTP or ecosystem behaviour genuinely surprises you -- the

@@ -259,6 +259,47 @@ Edge cases:
   the ambiguity as the reason; capture the OTP question in
   the crate's open-questions section.
 
+## BIF codec completeness
+
+A sans-io codec that wraps OTP module M must include all public
+BIFs of M that share the codec's I/O model (encode args, send
+RPC, parse typed reply). The query/mutation split is not a
+valid scope cut when both sides have the same codec shape.
+Mutation BIFs (`register_name`, `join`, `put`, `start_child`,
+`suspend`) are encode-parse round-trips, same as query BIFs.
+
+Four codecs got this right and are the precedent:
+
+- `erly-supervisor` ships `start_child`, `terminate_child`,
+  `delete_child`, `restart_child`.
+- `erly-sys` ships `suspend`, `resume`, `change_code`,
+  `replace`, `terminate`.
+- `erly-system-info` ships `system_flag`.
+- `erly-code` explicitly decided mutation belongs in the codec.
+
+Seven codecs got it wrong by routing mutation BIFs to
+hypothetical `-control` siblings that do not exist, are not in
+the roadmap, and have no scope docs. See the "BIF codec mutation
+gap" entry in `docs/process/backlog.md` for the full list.
+
+The only valid reason to split mutation into a separate crate is
+when the mutation side has a fundamentally different architecture.
+`erly-app-control` is the legitimate case: it is a Layer 8 local
+host (application controller on a `NodeSubstrate`), not a
+remote-RPC codec. Even there, the remote-RPC mutation BIFs
+(calling `application:start/1` on a peer) still belong in the
+codec, not in the host.
+
+The recurring failure mode: an agent writes a codec for the
+query subset, marks the mutation BIFs "out of domain, belongs
+to `erly-X-control`," and the ghost routing target is never
+questioned because the language reads as a principled cut. It
+is not. If the BIF is in the same OTP module and has the same
+codec shape, it belongs in the codec. If it has not been
+implemented yet, the scope doc says so honestly under "Known
+gaps" and the crate's `Status: ready` is in tension with the
+gap.
+
 ## What this means for the release-readiness walk
 
 ADR 0005's release-readiness checklist gets a mandatory
