@@ -129,8 +129,22 @@ const INTERP_DISPATCH_BIFS: &[(&str, &str, u32)] = &[
     ("erlang", "hibernate", 3),
 ];
 
+/// Imports in the pinned OTP release that OTP itself cannot resolve.
+///
+/// OTP's generated `gl:copyImageSubData/15` calls
+/// `wxe_util:queue_cmd/16`, but `wxe_util.erl` exports and declares NIFs only
+/// for arities 1 through 15. The `nif_funcs` table in `wxe_nif.c` has the same
+/// limit, and calling the 16-argument function in the pinned runtime raises
+/// `undef`. This is an inconsistency in the reference release, not a missing
+/// DREAM implementation, so keep it separate from the list of DREAM BIFs.
+const REFERENCE_OTP_UNRESOLVED_IMPORTS: &[(&str, &str, u32)] = &[("wxe_util", "queue_cmd", 16)];
+
 /// `(callee_function, arity) -> set of caller module names`.
 type ModuleMfaCallers = Vec<((String, u32), BTreeSet<String>)>;
+
+fn is_reference_otp_unresolved_import(module: &str, function: &str, arity: u32) -> bool {
+    REFERENCE_OTP_UNRESOLVED_IMPORTS.contains(&(module, function, arity))
+}
 
 /// Entry point for the `bif-gap-sweep` xtask subcommand.
 pub fn cmd_bif_gap_sweep() -> Result<(), String> {
@@ -226,6 +240,9 @@ pub fn cmd_bif_gap_sweep() -> Result<(), String> {
                 if known.contains(&(m.clone(), f.clone(), a)) {
                     continue;
                 }
+                if is_reference_otp_unresolved_import(&m, &f, a) {
+                    continue;
+                }
                 // Skip self-references: `mod:fn/n` listed inside `mod.beam`
                 // is in ImpT when called via an `apply`-style site; not a
                 // DREAM gap because the loaded module already has it.
@@ -294,6 +311,11 @@ pub fn cmd_bif_gap_sweep() -> Result<(), String> {
          BIF and falls through to the `erlang.beam` `nif_error(undefined)` stub, crashing\n  \
          where OTP returns a value. Confirm a survivor with a live `-noshell -eval` call\n  \
          before treating it as real (it should raise `error:undefined`, not `badarg`)."
+    );
+    println!(
+        "- Imports that the pinned OTP release cannot resolve itself are excluded through\n  \
+         `REFERENCE_OTP_UNRESOLVED_IMPORTS`; each entry requires source and live-runtime\n  \
+         confirmation."
     );
     println!();
     println!("## Gaps grouped by called module");
@@ -438,6 +460,26 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_otp_unresolved_import_excludes_only_known_wx_mismatch() {
+        assert_eq!(REFERENCE_OTP_UNRESOLVED_IMPORTS.len(), 1);
+        assert!(is_reference_otp_unresolved_import(
+            "wxe_util",
+            "queue_cmd",
+            16
+        ));
+        assert!(!is_reference_otp_unresolved_import(
+            "wxe_util",
+            "queue_cmd",
+            15
+        ));
+        assert!(!is_reference_otp_unresolved_import(
+            "wxe_util",
+            "another_function",
+            16
+        ));
+    }
 
     /// `unique_callers` unions the caller sets across every MFA of a module and
     /// deduplicates. The blocker-score sort depends on this count being the
