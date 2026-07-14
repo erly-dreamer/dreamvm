@@ -38,8 +38,11 @@ The root module is the supported import path:
 - `DreamNode`: coordinator and peer pool;
 - `EpmdLease`, `EpmdStrategy`, and `EpmdOwnership`: explicit ownership of an
   embedded or external EPMD service;
+- `InboundListenerTask`: lifecycle owner for the off-scheduler inbound
+  handshake task, including bounded shutdown;
+- `InboundListenerEvent`: accepted peers and recoverable listener outcomes;
 - `InboundAcceptor`: an owned listener that can complete one handshake on a
-  separate Tokio task;
+  caller-managed task when a lower-level integration needs it;
 - `PeerDirection`: whether DREAM accepted or dialed a peer;
 - `SeedDialOutcome`: newly connected and failed peers from a dial sweep; and
 - `NodeCoordError`: configuration, lifecycle, callback, and transport errors.
@@ -94,17 +97,21 @@ scheduler, and the drive loop described below.
 identity. The default path registers the port with EPMD. Fixed-port mode skips
 EPMD. A custom `epmd_module` supplies registration and port-selection callbacks.
 
-Inbound connections can be handled in three ways:
+Inbound connections can be handled in four ways:
 
+- `InboundListenerTask` is the normal runtime driver: it starts one handshake,
+  returns completed listeners to the node, and cancels pending accepts during
+  shutdown;
 - `accept_one` completes one handshake inline;
 - `accept_loop` accepts a bounded or idle-timeout-bounded batch; or
 - `detach_acceptor`, `InboundAcceptor::accept`, `reattach_acceptor`, and
   `register_inbound_peer` move a handshake onto its own task.
 
-The detached form is the normal fit for a drive loop that must keep running
-BEAM reductions and distribution polling while a TLS handshake is in progress.
-The registered identity remains cached while the listener is detached, so
-outbound terms retain the correct node name and creation.
+`InboundListenerTask` uses the detached form internally. The registered
+identity remains cached while the listener is detached, so outbound terms
+retain the correct node name and creation. Its `shutdown` operation aborts and
+joins an idle accept before returning, then leaves existing peers and the
+cached identity available for a graceful scheduler drain.
 
 `close_dist_listener` stops new inbound connections while retaining the
 registered identity for existing peers during drain. `stop_listening` also
@@ -186,8 +193,10 @@ There is no static oracle for nonces, sockets, and assigned ports.
 
 - `DreamConfig` does not yet expose this coordinator. EPMD hosting and the
   scheduler-facing routing/poll step are reusable through `EpmdLease` and
-  `DreamNode::drive_scheduler_once`; node identity, listener tasks, reconnect
-  timing, and distributed shutdown are not yet part of the `Dream` lifecycle.
+  `DreamNode::drive_scheduler_once`; `InboundListenerTask` also owns inbound
+  handshake tasks and their listener-close boundary. Node identity, reconnect
+  timing, peer teardown, and complete distributed shutdown are not yet part of
+  the `Dream` lifecycle.
 - Multiple `DreamNode` values do not by themselves form an in-process cluster;
   each still needs a complete runtime driver and independent process state.
 - This is not a hostile-tenant boundary. Erlang distribution assumes a trusted
@@ -206,6 +215,7 @@ Integration tests cover:
 - two local nodes sharing one runtime-owned private EPMD service;
 - fixed-port EPMD bypass;
 - custom `epmd_module` callbacks;
+- listener-task acceptance and bounded listener shutdown;
 - scheduler-facing connect request draining;
 - simultaneous inbound and outbound peers;
 - concurrent polling with quiet peers;

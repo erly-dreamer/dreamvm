@@ -48,9 +48,11 @@ development overlays, and measured minimal-build capability boundaries remain
 active assembly work.
 
 Embedded distribution can reuse `EpmdLease` and the scheduler-facing
-`DreamNode::drive_scheduler_once` cycle. Node identity, listener tasks,
-reconnect timing, and distributed shutdown still need one SDK-facing lifecycle
-before embedded applications can configure named nodes or local clusters.
+`DreamNode::drive_scheduler_once` cycle. `InboundListenerTask` owns the inbound
+handshake task and releases an idle listener without blocking shutdown. Node
+identity, reconnect timing, peer teardown, and the complete distributed
+shutdown still need one SDK-facing lifecycle before embedded applications can
+configure named nodes or local clusters.
 
 `just gate` now applies strict rustdoc warnings to every workspace library and
 proc macro. Shared OTP test discovery lives in `dreamvm-test-toolchain`; the

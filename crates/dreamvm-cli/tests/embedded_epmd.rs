@@ -69,6 +69,32 @@ fn write_toml(
 /// assertion never leaks a daemon.
 struct DaemonChild(Option<Child>);
 
+impl DaemonChild {
+    #[cfg(unix)]
+    fn terminate(mut self, timeout: Duration) -> std::process::ExitStatus {
+        let mut child = self.0.take().expect("daemon child is present");
+        let sent = Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status()
+            .expect("send SIGTERM to daemon");
+        assert!(sent.success(), "kill -TERM must succeed");
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().expect("poll daemon status") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("distributed daemon did not stop after SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 impl Drop for DaemonChild {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
@@ -144,7 +170,9 @@ fn wait_tcp(port: u16, timeout: Duration) -> bool {
 /// Boot a DREAM daemon in the default `auto` EPMD mode with NO external epmd
 /// running. The daemon must bind its own in-process EPMD, register, and be
 /// discoverable over the real wire: PORT_PLEASE2 returns the node's dist port
-/// and NAMES lists its short name.
+/// and NAMES lists its short name. SIGTERM must then stop the idle listener and
+/// exit cleanly without waiting for an inbound peer.
+#[cfg(unix)]
 #[test]
 fn daemon_self_hosts_epmd_and_node_is_discoverable() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -175,7 +203,7 @@ fn daemon_self_hosts_epmd_and_node_is_discoverable() {
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn daemon");
-    let _guard = DaemonChild(Some(child));
+    let guard = DaemonChild(Some(child));
 
     // The embedded epmd must come up and the node must register against it.
     assert!(
@@ -206,6 +234,12 @@ fn daemon_self_hosts_epmd_and_node_is_discoverable() {
             panic!("PORT_PLEASE2 returned NotFound (result={result}) for a registered node {node}")
         }
     }
+
+    let status = guard.terminate(Duration::from_secs(5));
+    assert!(
+        status.success(),
+        "distributed daemon must shut down cleanly"
+    );
 }
 
 // ---------------------------------------------------------------------------

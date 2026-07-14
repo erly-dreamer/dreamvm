@@ -60,7 +60,9 @@ use dreamvm_config::{
     collect_env_tuples_from_sys_config, extract_kernel_sync_nodes, resolve, validate_mode_flag,
 };
 use dreamvm_distribution::DistTlsConfig;
-use dreamvm_node::{DreamNode, EpmdLease, EpmdOwnership, EpmdStrategy};
+use dreamvm_node::{
+    DreamNode, EpmdLease, EpmdOwnership, EpmdStrategy, InboundListenerEvent, InboundListenerTask,
+};
 use dreamvm_sched::Scheduler;
 
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
@@ -8523,8 +8525,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
     }
 }
 
-/// Drive the unified single-scheduler node loop until a shutdown signal fires
-/// (K1: the combined node drive loop; C8/C9 extend it).
+/// Drive the unified single-scheduler node loop until a shutdown signal fires.
 ///
 /// This is the event-driven node loop, not a polled tick: it interleaves BEAM
 /// reductions (`scheduler.run_one`) with tokio dist accept/poll and the async-IO
@@ -8536,21 +8537,15 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
 ///     progress (run reductions while runnable). `run_one` drains completed
 ///     blocking-BIF traps (K1), socket deliveries (A7), and fires timers (A4)
 ///     at the top of every slot, so async-IO completions are picked up here.
-///  2. **Off-tick inbound accept (C8).** If no handshake is in flight and the
-///     node is listening, it detaches the acceptor and spawns ONE accept on its
-///     own task. The handshake -- including a multi-round-trip **TLS** handshake
-///     -- runs to completion on that task, bounded only by the transport's own
-///     `handshake_timeout` (~30s), NOT by this loop's per-iteration budget. The
-///     prior K1 code wrapped the whole handshake in a 1ms accept window, which a
-///     TLS handshake could never finish inside, so inbound TLS dist links never
-///     formed (the peer saw a TLS EOF). The completed connection folds back into
-///     the single-threaded pool here.
+///  2. Drives one [`InboundListenerTask`]. A handshake, including TLS, runs to
+///     completion outside the scheduler budget and then folds back into the
+///     single-threaded peer pool.
 ///  3. Polls every peer once, routing incoming dist traffic into the scheduler's
 ///     `ProcessTable`. **This is also where the dist net-tick fires** (erly's
 ///     `poll_events` services ticks + the dead-peer deadline every call), so it
 ///     runs every iteration regardless of inbound traffic -- see the idle-wait
 ///     note below.
-///  4. **Periodic seed reconnect (C9).** On a coarse timer, re-dials any
+///  4. On a coarse timer, re-dials any
 ///     configured seed not currently in the pool, so a dropped mesh link heals
 ///     (the distributed-Elixir reconnect pattern). The boot dial happens once
 ///     before the loop.
@@ -8584,10 +8579,8 @@ async fn run_until_signal(
     shutdown_time_ms: Option<u64>,
     mut shutdown_signals: ShutdownSignals,
 ) -> u8 {
-    use dreamvm_node::InboundAcceptor;
     use dreamvm_sched::RunResult;
     use std::time::{Duration, Instant};
-    use tokio::task::JoinHandle;
 
     // Bound the number of reduction slots driven per loop iteration so the dist
     // poll + shutdown check stay responsive even under a busy BEAM workload. A
@@ -8642,11 +8635,8 @@ async fn run_until_signal(
     // distinct error.
     let mut last_dist_warning: Option<String> = None;
 
-    // C9: dial the configured seeds once on boot, announcing both the seeds we
-    // reached and the ones still unreachable (so the operator sees the boot
-    // mesh state once). Thereafter the periodic sweep re-dials dropped seeds
-    // quietly. An unreachable seed at boot (it is still starting) is expected,
-    // not an error -- the sweep heals it.
+    // Dial configured seeds once on boot, announcing both the seeds reached and
+    // those still unavailable. The periodic sweep retries them quietly.
     if !seeds.is_empty() {
         // Custom-`epmd_module` seeds resolve via BEAM callbacks; pump the
         // scheduler around the dial (see `maybe_pump_dial`). Default dials await
@@ -8662,10 +8652,10 @@ async fn run_until_signal(
     }
     let mut next_reconnect = Instant::now() + reconnect_interval;
 
-    // C8: the in-flight inbound handshake task, if one is running. `None` means
-    // the acceptor is attached to the node and idle; `Some` means it is detached
-    // and a handshake is running off the tick budget.
-    let mut accept_task: Option<JoinHandle<(InboundAcceptor, AcceptResult)>> = None;
+    // A distribution handshake runs off the scheduler tick. The node-owned
+    // driver keeps exactly one task in flight and returns its listener after
+    // completion.
+    let mut listener = InboundListenerTask::new();
 
     // Exit code to propagate when the loop exits for a reason other than
     // clean SIGTERM/SIGINT. `None` = clean signal (exit 0).
@@ -8744,14 +8734,8 @@ async fn run_until_signal(
             break;
         }
 
-        // 2. Off-tick accept (C8): if no handshake is running and we are
-        //    listening, detach the acceptor and spawn ONE accept on its own
-        //    task. The handshake completes there, off this loop's budget.
-        if accept_task.is_none()
-            && let Some(acceptor) = node.detach_acceptor()
-        {
-            accept_task = Some(tokio::spawn(acceptor.accept()));
-        }
+        settle_inbound_listener(&mut listener, node).await;
+        listener.start(node);
 
         // Route scheduler-owned distribution work through the reusable node
         // drive step. Transport errors are non-fatal: one failed peer must not
@@ -8771,7 +8755,11 @@ async fn run_until_signal(
                 }
             }
         }
-        // 4. Periodic seed reconnect (C9): re-dial any seed not in the pool.
+        // A BEAM-side `Listen(false)` request is applied by the node drive
+        // step. Reconcile it before waiting so a detached listener task cannot
+        // keep accepting after the node has stopped.
+        settle_inbound_listener(&mut listener, node).await;
+        // Periodically re-dial any seed not in the pool.
         //    Also re-dial any previously-connected non-seed peer that dropped
         //    (auto-reconnect after `net_tick_timeout` or clean disconnect).
         //    Newly-connected peers are announced; failed dials stay quiet (an
@@ -8821,10 +8809,7 @@ async fn run_until_signal(
             tokio::select! {
                 biased;
                 _ = shutdown_signals.recv() => break,
-                joined = async { accept_task.as_mut().unwrap().await }, if accept_task.is_some() => {
-                    accept_task = None;
-                    handle_accept_join(node, joined).await;
-                }
+                _ = listener.wait_ready(), if listener.is_running() => {}
                 _ = tokio::time::sleep(Duration::from_millis(1)) => {}
             }
         } else {
@@ -8869,10 +8854,7 @@ async fn run_until_signal(
             tokio::select! {
                 biased;
                 _ = shutdown_signals.recv() => break,
-                joined = async { accept_task.as_mut().unwrap().await }, if accept_task.is_some() => {
-                    accept_task = None;
-                    handle_accept_join(node, joined).await;
-                }
+                _ = listener.wait_ready(), if listener.is_running() => {}
                 _ = dist_notify.notified() => {}
                 _ = socket_notify.notified() => {}
                 _ = tokio::time::sleep(idle_wait) => {}
@@ -8887,50 +8869,15 @@ async fn run_until_signal(
         arm_forced_shutdown_signal(shutdown_signals);
     }
 
-    // Settle the in-flight off-tick accept task (if any). On a clean signal we
-    // drain it so its acceptor + EPMD-registered listener are reattached before
-    // the shutdown teardown unregisters EPMD; on a forced exit we abort it (see
-    // below) because awaiting a never-arriving accept would hang the halt.
-    if let Some(task) = accept_task.take() {
-        if forced_exit_code.is_some() {
-            // Forced-exit path (HaltRequested / NodeTerminated): the node is
-            // hard-exiting and every teardown step that needs the acceptor
-            // reattached (close_dist_listener, EPMD unregister, the
-            // -shutdown_time drain) is skipped below (all guarded by
-            // `forced_exit_code.is_none()`). The off-tick accept future is
-            // parked on an inbound dist connection that, on an idle node, will
-            // never arrive, so awaiting it here would hang the halt forever --
-            // the exact failure that lets a `peer:start(standard_io)` child
-            // survive its origin's death (origin death -> child stdin EOF ->
-            // io_server `erlang:halt(1)` -> HaltRequested, then this await
-            // blocks the process exit indefinitely). Abort the task instead;
-            // its acceptor + EPMD registration die with the process.
-            task.abort();
-        } else {
-            // Clean-signal path: drain the in-flight accept so its acceptor +
-            // EPMD-registered listener are reattached before the shutdown
-            // teardown unregisters EPMD.
-            handle_accept_join(node, task.await).await;
-        }
-    }
-
-    // Drain pre-step 1: close the dist listener to stop accepting new inbound
-    // TLS dist connections.  Existing peer connections in the pool are unaffected
-    // -- their PeerConnections stay live so in-flight dist traffic can complete
-    // during the -shutdown_time grace period.  EPMD is deregistered (the
-    // registration socket closes with the listener), so new peers cannot discover
-    // us after this point.
-    //
-    // This runs BEFORE the -shutdown_time grace period so a supervisor that holds
-    // a BEAM process monitoring the dist connection observes the listener drop
-    // before the application teardown begins.
-    //
-    // We only do this on the clean-signal path (forced_exit_code.is_none()):
-    // HaltRequested / NodeTerminated already ran their own teardown or are about
-    // to hard-exit; closing the listener mid-halt is a no-op but adds no value.
+    // Stop the listener before the scheduler drain. A pending accept is
+    // cancelled and joined, so an idle node cannot hang here waiting for a peer
+    // that may never arrive. Existing peer connections retain the registered
+    // node identity through the grace period.
     if forced_exit_code.is_none() {
-        node.close_dist_listener();
+        listener.shutdown(node).await;
         tracing::info!("drain: dist listener closed; refusing new inbound connections");
+    } else {
+        listener.abort();
     }
 
     // Drain pre-step 2: emit STOPPING=1 on $NOTIFY_SOCKET so systemd records
@@ -8962,38 +8909,22 @@ async fn run_until_signal(
     forced_exit_code.unwrap_or(EXIT_SUCCESS)
 }
 
-/// The result an inbound-accept task yields: the established peer, or a
-/// handshake error. Aliased so the [`run_until_signal`] join-handle type stays
-/// readable.
-type AcceptResult =
-    Result<(String, dreamvm_distribution::PeerConnection), dreamvm_node::NodeCoordError>;
-
-/// Reattach the acceptor from a completed inbound-accept task and, on success,
-/// fold the peer into the pool. A handshake error is logged, not fatal: a
-/// bad-cookie / TLS-verify-failed / hung peer must not down the node.
-async fn handle_accept_join(
-    node: &mut DreamNode,
-    joined: Result<(dreamvm_node::InboundAcceptor, AcceptResult), tokio::task::JoinError>,
-) {
-    match joined {
-        Ok((acceptor, result)) => {
-            node.reattach_acceptor(acceptor);
-            match result {
-                Ok((peer_node, conn)) => {
-                    if let Err(e) = node.register_inbound_peer(peer_node.clone(), conn).await {
-                        eprintln!("warning: failed to register inbound peer {peer_node}: {e}");
-                    } else {
-                        daemon_note!("dreamvm daemon: accepted inbound peer {peer_node}");
-                    }
-                }
-                Err(e) => eprintln!("warning: inbound handshake failed: {e}"),
-            }
+/// Settle a completed inbound handshake without blocking on an active one.
+async fn settle_inbound_listener(listener: &mut InboundListenerTask, node: &mut DreamNode) {
+    if listener.is_ready() {
+        listener.wait_ready().await;
+    }
+    match listener.settle_ready(node).await {
+        Some(InboundListenerEvent::Accepted(peer)) => {
+            daemon_note!("dreamvm daemon: accepted inbound peer {peer}");
         }
-        // The accept task panicked or was cancelled. The acceptor + its EPMD
-        // registration are lost with the task; the node will not accept further
-        // inbound peers, but it keeps polling existing ones. Loud, since a
-        // panicking handshake task is a bug, not an expected peer error.
-        Err(e) => eprintln!("error: inbound-accept task did not complete cleanly: {e}"),
+        Some(InboundListenerEvent::Rejected(error)) => {
+            eprintln!("warning: inbound handshake failed: {error}");
+        }
+        Some(InboundListenerEvent::TaskFailed(error)) => {
+            eprintln!("error: inbound-accept task did not complete cleanly: {error}");
+        }
+        Some(InboundListenerEvent::Stopped) | None => {}
     }
 }
 
@@ -9006,13 +8937,13 @@ async fn handle_accept_join(
 /// Held by `drive_scheduler_until_signal` for the rest of the process lifetime
 /// once a `net_kernel:start` activates it. Bundles the live `DreamNode` with the
 /// embedded EPMD daemon (kept alive so the node stays registered) and the
-/// in-flight inbound-accept task.
+/// inbound listener-task owner.
 struct OnDemandDist {
     node: DreamNode,
     /// The EPMD lease kept alive for this node's lifetime.
     _epmd: EpmdLease,
-    /// The in-flight inbound-accept task (C8), if a handshake is running.
-    accept_task: Option<tokio::task::JoinHandle<(dreamvm_node::InboundAcceptor, AcceptResult)>>,
+    /// Owns the off-scheduler inbound handshake task.
+    listener: InboundListenerTask,
 }
 
 /// Resolve the cookie for an on-demand `net_kernel:start` (no daemon config to
@@ -9128,7 +9059,7 @@ async fn bring_up_on_demand_dist(
         OnDemandDist {
             node,
             _epmd: epmd,
-            accept_task: None,
+            listener: InboundListenerTask::new(),
         },
         supervisor_pid,
     ))
@@ -9191,28 +9122,17 @@ fn pump_on_demand_dist_boot(
 
 /// Drive one distribution serving step for a node started by `net_kernel`.
 ///
-/// The reusable node step owns scheduler routing and peer polling. This wrapper
-/// retains the CLI's off-tick accept task until listener ownership moves into
-/// the runtime composition.
+/// The reusable node step owns scheduler routing and peer polling. The listener
+/// driver owns the off-scheduler handshake task for this node.
 async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Scheduler) {
-    if dist.accept_task.is_none()
-        && let Some(acceptor) = dist.node.detach_acceptor()
-    {
-        dist.accept_task = Some(tokio::spawn(acceptor.accept()));
-    }
+    settle_inbound_listener(&mut dist.listener, &mut dist.node).await;
+    dist.listener.start(&mut dist.node);
 
     if let Err(error) = dist.node.drive_scheduler_once(scheduler).await {
         tracing::debug!(%error, "on-demand distribution poll failed");
     }
 
-    if dist
-        .accept_task
-        .as_ref()
-        .is_some_and(|task| task.is_finished())
-    {
-        let task = dist.accept_task.take().expect("accept task is present");
-        handle_accept_join(&mut dist.node, task.await).await;
-    }
+    settle_inbound_listener(&mut dist.listener, &mut dist.node).await;
 }
 
 /// Persistent SIGTERM/SIGINT receivers for the orderly-shutdown trigger.

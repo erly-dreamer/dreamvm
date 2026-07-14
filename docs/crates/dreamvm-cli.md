@@ -174,9 +174,10 @@ bypasses EPMD. The CLI chooses the policy; `dreamvm-node::EpmdLease` owns the
 resulting service lifecycle without depending on Clap or process-global state.
 Both the configured-node and on-demand paths call
 `DreamNode::drive_scheduler_once` for ordered scheduler queue drains, peer
-polling, backpressure events, and BEAM-visible node-state updates. The CLI
-still supplies the surrounding scheduler batches, accept task, reconnect
-cadence, and shutdown policy.
+polling, backpressure events, and BEAM-visible node-state updates. Both paths
+also use `InboundListenerTask` for one off-scheduler handshake and bounded
+listener close. The CLI still supplies the surrounding scheduler batches,
+reconnect cadence, peer teardown, and process shutdown policy.
 
 ### On-demand distribution
 

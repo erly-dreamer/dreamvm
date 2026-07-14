@@ -52,8 +52,8 @@
 //!
 //! A runtime integration is responsible for:
 //!
-//! - calling [`DreamNode::listen`] and driving inbound accepts when the node
-//!   should be discoverable;
+//! - calling [`DreamNode::listen`] and driving an [`InboundListenerTask`] while
+//!   the node should accept inbound peers;
 //! - calling [`DreamNode::drive_scheduler_once`] between scheduler batches to
 //!   route outbound work, service peer traffic and ticks, and publish inbound
 //!   work to the scheduler;
@@ -68,8 +68,10 @@ mod driver;
 mod epmd;
 mod epmd_dispatch;
 mod error;
+mod listener;
 mod node;
 
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use error::NodeCoordError;
+pub use listener::{InboundListenerEvent, InboundListenerTask};
 pub use node::{DreamNode, InboundAcceptor, PeerDirection, SeedDialOutcome};

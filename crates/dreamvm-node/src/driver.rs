@@ -21,8 +21,9 @@ impl DreamNode {
     /// scheduler inbox, applies requested disconnects and node flags, and
     /// refreshes the BIF-visible peer snapshot.
     ///
-    /// The surrounding runtime still owns scheduler reduction batches, inbound
-    /// accept tasks, reconnect timing, and shutdown ordering.
+    /// The surrounding runtime still owns scheduler reduction batches,
+    /// [`crate::InboundListenerTask`] drive calls, reconnect timing, and
+    /// shutdown ordering.
     ///
     /// # Errors
     ///

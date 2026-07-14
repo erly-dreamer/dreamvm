@@ -1,0 +1,193 @@
+//! Runtime ownership for one inbound distribution handshake task.
+
+use dreamvm_distribution::PeerConnection;
+use tokio::task::{JoinError, JoinHandle};
+
+use crate::{DreamNode, InboundAcceptor, NodeCoordError};
+
+type AcceptResult = Result<(String, PeerConnection), NodeCoordError>;
+type AcceptJoin = Result<(InboundAcceptor, AcceptResult), JoinError>;
+
+/// The result of settling a completed inbound handshake task.
+#[derive(Debug)]
+pub enum InboundListenerEvent {
+    /// A peer completed the distribution handshake and entered the node's pool.
+    Accepted(String),
+    /// The peer or node operation failed without stopping the listener.
+    Rejected(NodeCoordError),
+    /// The task panicked or was cancelled outside [`InboundListenerTask`].
+    TaskFailed(JoinError),
+    /// The node stopped listening while the handshake task was in flight.
+    Stopped,
+}
+
+/// Owns the off-scheduler task that accepts inbound distribution peers.
+///
+/// A distribution handshake can include several network round trips and a TLS
+/// handshake. Running it inline with scheduler work can stall the VM or tempt a
+/// caller to cancel it on a short polling deadline. This driver keeps at most
+/// one handshake on a Tokio task, restores the listener after completion, and
+/// folds successful peers into the node's connection pool.
+///
+/// Call [`start`](Self::start) after the node begins listening. A runtime can
+/// await [`wait_ready`](Self::wait_ready) alongside its other wake sources,
+/// then call [`settle_ready`](Self::settle_ready) outside that selection. On
+/// graceful shutdown, [`shutdown`](Self::shutdown) cancels and joins a pending
+/// accept instead of waiting for a peer that may never arrive.
+///
+/// Dropping this value aborts an active task so listener ownership cannot leak
+/// into a detached Tokio task. Use [`shutdown`](Self::shutdown) when the caller
+/// must wait until the listening socket and EPMD registration are released.
+pub struct InboundListenerTask {
+    task: Option<JoinHandle<(InboundAcceptor, AcceptResult)>>,
+    completed: Option<AcceptJoin>,
+}
+
+impl InboundListenerTask {
+    /// Create an idle listener-task driver.
+    pub const fn new() -> Self {
+        Self {
+            task: None,
+            completed: None,
+        }
+    }
+
+    /// Start one inbound handshake when the node has an attached listener.
+    ///
+    /// Returns `true` when a task was started. Returns `false` while another
+    /// handshake awaits completion or settlement, or when the node is not
+    /// listening.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a listener is available but the caller is not running inside
+    /// a Tokio runtime.
+    pub fn start(&mut self, node: &mut DreamNode) -> bool {
+        if self.task.is_some() || self.completed.is_some() {
+            return false;
+        }
+        let Some(acceptor) = node.detach_acceptor() else {
+            return false;
+        };
+        self.task = Some(tokio::spawn(acceptor.accept()));
+        true
+    }
+
+    /// Whether an inbound handshake task is active.
+    pub fn is_running(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// Whether a task result can be collected without blocking.
+    pub fn is_ready(&self) -> bool {
+        self.completed.is_some() || self.task.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    /// Wait until the active task finishes and retain its result for settlement.
+    ///
+    /// Returns `false` immediately when no task is active. Call
+    /// [`settle_ready`](Self::settle_ready) afterward to restore the listener
+    /// and register any accepted peer.
+    ///
+    /// # Cancellation
+    ///
+    /// This wait is cancellation-safe. Until the join completes, the handle
+    /// remains owned by this driver.
+    pub async fn wait_ready(&mut self) -> bool {
+        if self.completed.is_some() {
+            return true;
+        }
+        let Some(task) = self.task.as_mut() else {
+            return false;
+        };
+        let joined = task.await;
+        self.task = None;
+        self.completed = Some(joined);
+        true
+    }
+
+    /// Restore a completed acceptor and fold its peer into the node.
+    ///
+    /// Returns `None` when no result is ready and the node is still listening.
+    /// Handshake and registration errors are ordinary rejected peer events;
+    /// the listener is restored first so later peers can connect.
+    /// If the node stopped listening while the task was active, this operation
+    /// aborts and joins the task, drops its acceptor, and returns
+    /// [`InboundListenerEvent::Stopped`].
+    ///
+    /// # Cancellation
+    ///
+    /// Once a completed listener is restored, settlement must run to
+    /// completion. Cancelling while peer registration flushes its host events
+    /// can leave the peer in the pool without completing that flush. Runtime
+    /// loops should call this outside `select!`, as shown in the type contract.
+    pub async fn settle_ready(&mut self, node: &mut DreamNode) -> Option<InboundListenerEvent> {
+        if !node.should_restore_listener() && (self.task.is_some() || self.completed.is_some()) {
+            self.cancel_active().await;
+            return Some(InboundListenerEvent::Stopped);
+        }
+
+        let joined = self.completed.take()?;
+        let (acceptor, result) = match joined {
+            Ok(output) => output,
+            Err(error) => return Some(InboundListenerEvent::TaskFailed(error)),
+        };
+        node.reattach_acceptor(acceptor);
+
+        let (peer, connection) = match result {
+            Ok(accepted) => accepted,
+            Err(error) => return Some(InboundListenerEvent::Rejected(error)),
+        };
+        match node.register_inbound_peer(peer.clone(), connection).await {
+            Ok(()) => Some(InboundListenerEvent::Accepted(peer)),
+            Err(error) => Some(InboundListenerEvent::Rejected(error)),
+        }
+    }
+
+    /// Stop accepting new peers and wait for the active task to release its socket.
+    ///
+    /// Existing peer connections remain live. The node retains its registered
+    /// identity so they can continue sending during a graceful scheduler drain.
+    /// Call [`DreamNode::stop_listening`] after that drain to clear the identity.
+    ///
+    /// # Cancellation
+    ///
+    /// Once polled, this method aborts the active handshake before its first
+    /// await. Cancelling the shutdown future can stop the join wait, but cannot
+    /// leave the accept task running.
+    pub async fn shutdown(&mut self, node: &mut DreamNode) {
+        node.close_dist_listener();
+        self.cancel_active().await;
+    }
+
+    async fn cancel_active(&mut self) {
+        self.completed = None;
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    /// Abort an active handshake without waiting for task teardown.
+    ///
+    /// This is for hard-exit paths that deliberately skip graceful drain. Use
+    /// [`shutdown`](Self::shutdown) for normal lifecycle cleanup.
+    pub fn abort(&mut self) {
+        self.completed = None;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Default for InboundListenerTask {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for InboundListenerTask {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}

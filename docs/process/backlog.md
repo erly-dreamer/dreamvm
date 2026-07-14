@@ -211,10 +211,12 @@ Current quality-of-life candidates:
   registers and connects two local nodes through one private lease.
   `DreamNode::drive_scheduler_once` now owns the ordered scheduler queue drains,
   peer poll, disconnect requests, backpressure reconciliation, and node-state
-  publication shared by the daemon and on-demand distribution paths. Move node
-  identity, listener-task ownership, reconnect timing, and shutdown behind the
-  runtime composition before adding named distributed `DreamConfig` or an
-  in-process local-cluster facade.
+  publication shared by the daemon and on-demand distribution paths.
+  `InboundListenerTask` owns off-scheduler handshakes and closes an idle
+  listener without waiting for a peer. Move node identity, reconnect timing,
+  peer teardown, and the complete shutdown sequence behind the runtime
+  composition before adding named distributed `DreamConfig` or an in-process
+  local-cluster facade.
 - **Mixed-language assembly completion.** Add remote pinned toolchain
   acquisition, isolated package-object reuse, and filesystem development overlays
   with defined precedence and reload invalidation. Generated crates already

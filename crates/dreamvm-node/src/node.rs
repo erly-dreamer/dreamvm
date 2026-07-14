@@ -1547,6 +1547,11 @@ impl DreamNode {
     ///
     /// No-op if the node is not currently listening.
     ///
+    /// This method cannot close a listener previously moved out with
+    /// [`detach_acceptor`](Self::detach_acceptor). Runtime integrations should
+    /// use [`crate::InboundListenerTask::shutdown`] to cancel and join that
+    /// task before the scheduler drain.
+    ///
     /// # OTP correspondence
     ///
     /// `net_kernel:do_terminate/2` -> `stop_dist/1` calls
@@ -1561,44 +1566,28 @@ impl DreamNode {
     }
 
     // -----------------------------------------------------------------------
-    // Off-tick inbound accept (v0.5 C8 -- TLS handshake completion)
+    // Low-level inbound listener transfer
     // -----------------------------------------------------------------------
 
     /// Detach the bound acceptor + listener into a self-contained
     /// [`InboundAcceptor`] the caller can drive on its own task.
     ///
-    /// # Runtime behavior
+    /// Most runtime integrations should use [`crate::InboundListenerTask`],
+    /// which owns the task and its shutdown path. This lower-level operation is
+    /// available when a caller needs to supply a different executor or accept
+    /// policy. The returned value is `'static` and
+    /// [`InboundAcceptor::accept`] runs the full handshake without applying a
+    /// scheduler-loop polling deadline.
     ///
-    /// A runtime drive loop typically interleaves BEAM reductions, distribution
-    /// polling, and inbound accepts. [`accept_loop`](Self::accept_loop) bounds the whole acceptor handshake
-    /// with the loop's short per-iteration timeout (`accept_peer_with_timeout`
-    /// wraps `accept().complete()` in `time::timeout`). A plaintext dist
-    /// handshake squeaks through a 1ms window on loopback, but a multi-round-trip
-    /// **TLS** handshake never finishes inside it, so the acceptor cancels the
-    /// future and the peer sees a TLS EOF -- no TLS dist link ever forms via
-    /// inbound connect.
-    ///
-    /// `detach_acceptor` hands the acceptor + listener to the caller as an owned,
-    /// `'static` value it can `tokio::spawn`. The spawned [`InboundAcceptor::accept`]
-    /// runs the full handshake to completion (bounded only by the transport's own
-    /// `handshake_timeout`, ~30s, not the loop tick), and the drive loop keeps
-    /// driving reductions + the dist tick meanwhile. On completion the loop calls
-    /// [`reattach_acceptor`](Self::reattach_acceptor) to restore the parts and
-    /// [`register_inbound_peer`](Self::register_inbound_peer) to fold the peer in.
-    ///
-    /// Returns `None` if the node is not listening (or the acceptor is already
-    /// detached). The node's registered identity stays cached (see
-    /// the cached registered identity, so send paths keep working while
-    /// the acceptor is out.
+    /// Returns `None` if the node is not listening or the acceptor is already
+    /// detached. The registered identity stays cached, so send paths keep
+    /// working while the listener is out of the coordinator.
     ///
     /// # OTP citation
     ///
     /// `lib/kernel/src/inet_tcp_dist.erl` runs the acceptor in its own process so
-    /// a slow handshake never blocks the node; `erly-node-tokio`'s
-    /// `spawn_accept_loop` mirrors this (accept the socket, then spawn
-    /// `handshake.complete()`). This is DREAM's single-scheduler-friendly take:
-    /// the handshake I/O runs on a task, the established connection folds back
-    /// into the single-threaded pool.
+    /// a slow handshake never blocks the node. DREAM runs the handshake I/O on a
+    /// task and folds the established connection back into the coordinator.
     pub fn detach_acceptor(&mut self) -> Option<InboundAcceptor> {
         match (self.acceptor.take(), self.listener.take()) {
             (Some(acceptor), Some(listener)) => Some(InboundAcceptor { acceptor, listener }),
@@ -1613,12 +1602,18 @@ impl DreamNode {
 
     /// Restore the acceptor + listener detached by [`detach_acceptor`](Self::detach_acceptor).
     ///
-    /// Returns the parts to the node so the next iteration can detach + accept
-    /// again. A no-op-safe pairing with `detach_acceptor`: the loop always
-    /// reattaches before the next detach.
+    /// Returns the parts to the node so the next iteration can accept again.
+    /// The caller must not restore a listener after it has independently called
+    /// [`stop_listening`](Self::stop_listening). [`crate::InboundListenerTask`]
+    /// enforces that ordering for the standard runtime path.
     pub fn reattach_acceptor(&mut self, acceptor: InboundAcceptor) {
         self.acceptor = Some(acceptor.acceptor);
         self.listener = Some(acceptor.listener);
+    }
+
+    /// Whether a detached listener still belongs to this node incarnation.
+    pub(crate) fn should_restore_listener(&self) -> bool {
+        self.registered_identity.is_some()
     }
 
     /// Fold an inbound-accepted peer (from [`InboundAcceptor::accept`]) into the

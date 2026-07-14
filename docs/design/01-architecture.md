@@ -149,9 +149,11 @@ The reusable embedded distribution driver is not yet exposed through
 embedded or external EPMD services, including private ephemeral instances for
 local nodes. `DreamNode::drive_scheduler_once` now owns the ordered scheduler
 queue drains, peer poll, and BIF-visible node-state publication used by both CLI
-distribution paths. Node naming, listener tasks, reconnect timing, and
-distributed shutdown are still composed in the CLI daemon. This limitation is
-tracked in the [Rust interop issue register](../rust-interop/known-issues.md).
+distribution paths. `InboundListenerTask` owns the off-scheduler handshake and
+bounded listener close. Node naming, reconnect timing, peer teardown, and the
+complete distributed shutdown are still composed in the CLI daemon. This
+limitation is tracked in the
+[Rust interop issue register](../rust-interop/known-issues.md).
 
 ## Test structure
 
