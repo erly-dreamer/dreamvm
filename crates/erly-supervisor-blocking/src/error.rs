@@ -2,8 +2,8 @@
 //!
 //! Wraps `erly_supervisor::SupervisorError` (the sans-io codec error)
 //! and adds the four live-drive-loop failure modes: `Connect`, `Adapter`,
-//! `RpcTimeout`, `NodeDown`. Per ADR 0017's API-stability commitment, the
-//! variant set mirrors the pre-split shape; `From<SupervisorError>` flattens
+//! `RpcTimeout`, `NodeDown`. The variant set mirrors the pre-split
+//! shape; `From<SupervisorError>` flattens
 //! decoder errors into the matching variants so call sites can
 //! `?`-propagate naturally.
 
@@ -114,7 +114,7 @@ pub enum SupervisorClientError {
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]

@@ -55,7 +55,7 @@ impl SupervisorClient<DistConnection> {
 impl<A: Adapter> SupervisorClient<A> {
     /// Build a `SupervisorClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
+    /// Constructor for sharing an existing adapter across
     /// multiple BIF families or wiring a non-default transport (TLS,
     /// bespoke). Bypasses [`SupervisorClient::connect`] when the
     /// consumer already holds an authenticated `(adapter, rpc,

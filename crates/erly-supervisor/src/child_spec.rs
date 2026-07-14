@@ -3,7 +3,7 @@
 //! Emits the canonical OTP map form `#{id => Id, start => {M,F,A}, ...}`
 //! introduced in OTP-18. Map-form only for v0.1; the legacy 6-tuple path
 //! is deferred with engineering reason (speculative ergonomics; the raw-Term
-//! encoder remains available). See *Deferred* in `docs/crates/erly-supervisor.md`.
+//! encoder remains available).
 //!
 //! ## Field semantics
 //!
