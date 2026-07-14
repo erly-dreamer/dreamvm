@@ -1,15 +1,86 @@
-//! Async tokio client for `erlang:system_info/1`, `erlang:statistics/1`,
-//! `erlang:memory/0,1`, `erlang:nodes/0,1,2`, and `erlang:system_flag/2`.
+//! Async tokio client for OTP VM-wide introspection BIFs.
 //!
-//! The async counterpart of `erly-system-info-blocking`. Wraps the same
-//! sans-io codec (`erly-system-info`) via `AsyncClient` from
-//! `erly-rpc-tokio`.
+//! Connects to a BEAM node over the Erlang distribution protocol and
+//! calls `erlang:system_info/1`, `erlang:statistics/1`,
+//! `erlang:memory/0,1`, `erlang:nodes/0,1,2`, and
+//! `erlang:system_flag/2` with typed results. Each method is an
+//! `async fn` driven over a tokio dist adapter.
 //!
-//! The primary entry point is [`SystemInfoTokioClient`]. See the crate's
-//! scope doc at `docs/crates/erly-system-info-tokio.md`.
+//! ## Quick start
 //!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! ```no_run
+//! use erly_system_info_tokio::{
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     SystemInfoTokioClient, SystemInfoKey,
+//! };
+//! use erly_symbols::NodeName;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
+//! let mut client = SystemInfoTokioClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).await?;
+//!
+//! let value = client.system_info(SystemInfoKey::SchedulersOnline).await?;
+//! eprintln!("schedulers online: {:?}", value);
+//!
+//! let mem = client.memory().await?;
+//! eprintln!("total memory: {:?}", mem.total);
+//!
+//! let nodes = client.nodes().await?;
+//! eprintln!("connected nodes: {:?}", nodes);
+//!
+//! client.close().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! This crate mirrors `erly-system-info-blocking` method-for-method.
+//! The difference is runtime: the blocking client owns a thread and
+//! blocks on each call; this client drives the same codec over a tokio
+//! task and awaits each call. Use this when your application is already
+//! tokio-based and you want non-blocking VM introspection.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call(Node, erlang, system_info, [schedulers_online])` from
+//! inside a GenServer, where the caller's process is free to handle
+//! other messages while the RPC is in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`SystemInfoTokioClient`] - the async client handle. Construct via
+//!   [`SystemInfoTokioClient::connect`] (standalone) or
+//!   [`SystemInfoTokioClient::with_adapter`] (pre-existing transport).
+//! - **Query methods** (all `async`): `system_info`, `system_info_many`,
+//!   `statistics`, `memory`, `memory_one`, `nodes`, `nodes_filtered`,
+//!   `nodes_with_info`.
+//! - **Mutation methods** (all `async`): `system_flag`.
+//! - **Convenience**: `schedulers_online`.
+//! - `close` - async shutdown.
+//!
+//! The codec types are re-exported from [`erly_system_info`] so you do
+//! not need a separate dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-system-info-blocking` - blocking sibling with the same API.
+//! - `erly-system-info` - the sans-io codec shared by both clients.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public
+//! async methods are cancellation-safe: dropping the future leaves the
+//! client state consistent, though a cancellation mid-call may leave
+//! the peer with an in-flight request that will eventually time out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

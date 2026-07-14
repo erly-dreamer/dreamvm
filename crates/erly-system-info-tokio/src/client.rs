@@ -61,11 +61,11 @@ impl SystemInfoTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> SystemInfoTokioClient<A> {
     /// Build a `SystemInfoTokioClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`SystemInfoTokioClient::connect`] when the
-    /// consumer already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`SystemInfoTokioClient::connect`] when the consumer
+    /// already holds an authenticated `(adapter, rpc, peer_info)`
+    /// triple, chaining several client constructors on a single
     /// connection without re-running EPMD lookup + dist handshake.
     /// Also the entry point tests use to drive the lifecycle through
     /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
@@ -212,9 +212,9 @@ impl<A: AsyncAdapter + Send + 'static> SystemInfoTokioClient<A> {
 
     /// Set a VM-wide flag and return its previous value.
     ///
-    /// Only the typed [`SystemFlag`] variants are exposed; long-tail flags
-    /// are deferred. The BIF returns the previous flag value directly (not
-    /// wrapped in `{ok, ...}`).
+    /// Only the typed [`SystemFlag`] variants are exposed. The BIF
+    /// returns the previous flag value directly (not wrapped in
+    /// `{ok, ...}`).
     ///
     /// Reference: `erts/preloaded/src/erlang.erl::system_flag/2`, lines 9912-9975.
     pub async fn system_flag(
