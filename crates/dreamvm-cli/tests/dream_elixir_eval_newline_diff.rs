@@ -9,27 +9,13 @@
 //! user-visible contract: DREAM must evaluate both expressions and match the
 //! system Elixir's stdout byte-for-byte.
 
-use std::path::{Path, PathBuf};
+mod support;
+
+use support::{elixir_root, otp_root};
+
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// The `mise`-pinned Elixir install root.
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.join("lib")
-        .join("elixir")
-        .join("ebin")
-        .is_dir()
-        .then_some(root)
-}
 
 /// The DREAM binary under test.
 fn dream_bin() -> PathBuf {
@@ -82,11 +68,10 @@ const EVAL_WITH_NEWLINE: &str = "IO.puts(:a)\nIO.puts(:b)";
 
 #[test]
 fn dream_elixir_eval_embedded_newline_matches_system() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!(
-            "skip: dream_elixir_eval_embedded_newline_matches_system requires mise OTP 29.0.1 + \
-             Elixir 1.20.0-rc.6-otp-29"
-        );
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 

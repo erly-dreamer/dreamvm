@@ -29,27 +29,13 @@
 //! cargo test -p dreamvm-cli --test dream_elixir_mix_project_diff -- --ignored
 //! ```
 
+mod support;
+
+use support::{elixir_root, otp_root};
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// The `mise`-pinned Elixir install root.
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.join("lib")
-        .join("elixir")
-        .join("ebin")
-        .is_dir()
-        .then_some(root)
-}
 
 /// The DREAM binary under test.
 fn dream_bin() -> PathBuf {
@@ -142,11 +128,10 @@ fn ex_unit_result_line(stdout: &str) -> Option<String> {
 
 #[test]
 fn dream_mix_test_otp_zoo_matches_oracle() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!(
-            "skip: dream_mix_test_otp_zoo_matches_oracle requires mise OTP 29.0.1 + \
-             Elixir 1.20.0-rc.6-otp-29"
-        );
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 
@@ -248,11 +233,10 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
 /// `mix release` parity is exercised by the heavier oracle tests above.
 #[test]
 fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!(
-            "skip: dream_mix_keeps_eex_on_code_path_matching_oracle requires mise OTP 29.0.1 + \
-             Elixir 1.20.0-rc.6-otp-29"
-        );
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 
@@ -413,8 +397,10 @@ fn dream_mix_test_fleet_matches_oracle() {
 /// and DREAM, and assert the ExUnit summary lines match exactly. Each side runs
 /// in its own scratch dir so `_build`/`deps` never collide.
 fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str) {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!("skip: {scratch_prefix} requires mise OTP 29.0.1 + Elixir 1.20.0-rc.6-otp-29");
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 
