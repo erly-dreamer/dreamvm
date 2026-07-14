@@ -1,23 +1,17 @@
 //! DREAM-Term <-> `erly_etf::Term` conversion, delegated to `dreamvm-etf`.
 //!
-//! The canonical conversion lived here through v0.4 but has moved down to
-//! `dreamvm-etf` (layer 5) so the `erlang:term_to_binary/1,2` /
+//! The canonical conversion lives in `dreamvm-etf` (layer 5) so the
+//! `erlang:term_to_binary/1,2` /
 //! `binary_to_term/1,2` BIFs in `dreamvm-bif-erlang` (layer 6) can reach it
-//! without an upward dependency (B.5).
+//! without an upward dependency.
 //!
 //! This module is now a thin wrapper that delegates to `dreamvm_etf` and maps
 //! its [`dreamvm_etf::EtfError`] into [`DistError`], keeping the distribution
-//! call sites (`client.rs`, `router.rs`) and the
-//! `etf_cross_version_roundtrip` test unchanged. The wrapper preserves the
+//! call sites (`client.rs`, `router.rs`). The wrapper preserves the
 //! `&AtomTable` signature: decoded atoms are interned into the node atom table
 //! exactly as before, which the distribution mailbox path relies on.
 //!
-//! The map shapes this module previously rejected (`UnsupportedTermShape`) now
-//! convert through `dreamvm-etf` -- a strictly additive widening, since OTP
-//! treats maps as distributable. No distribution test asserted the old reject
-//! behaviour.
-//!
-//! # Atom-cap error handling (Item 3)
+//! # Atom-cap error handling
 //!
 //! When `etf_to_dream` fails because the atom table cap was exceeded during
 //! distribution frame decoding, the error surfaces as
@@ -91,8 +85,7 @@ pub fn dream_to_etf(term: &Term, atom_table: &AtomTable) -> Result<EtfTerm, Dist
 // Exhaustive shape coverage lives in `dreamvm-etf`. These tests pin the
 // distribution-facing behaviour the delegating wrapper must preserve: the
 // `&AtomTable` interning contract (decoded atoms are resolvable via
-// `AtomTable::by_index`) and the `small_integer_canonicalizes` DRIFT-1 fix
-// the cross-version round-trip test depends on.
+// `AtomTable::by_index`) and OTP's canonical small-integer wire shape.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -107,7 +100,7 @@ mod tests {
     #[test]
     fn small_integer_canonicalizes() {
         // dream_to_etf must emit SmallInteger (-> SMALL_INTEGER_EXT) for
-        // 0..=255 to match OTP's canonical wire shape (DRIFT 1 fix).
+        // 0..=255 to match OTP's canonical wire shape.
         let at = atom_table();
         for v in [0i64, 7, 255] {
             let back = dream_to_etf(&Term::from(v), &at).unwrap();
@@ -125,8 +118,8 @@ mod tests {
     #[test]
     fn atom_decode_carries_the_canonical_name() {
         // A decoded atom's identity is its canonical `erly_symbols::Atom` name
-        // (ADR 0004), read directly off the projected `AtomIndex`. Post the
-        // immediate-atom flip (task #40) the Term's packed index is a
+        // (ADR 0004), read directly off the projected `AtomIndex`. The Term's
+        // packed index is a
         // process-global registry index, not this `AtomTable`'s index, so a
         // `by_index` lookup no longer resolves it -- the name is the observable.
         let at = atom_table();

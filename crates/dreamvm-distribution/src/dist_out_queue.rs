@@ -3,7 +3,7 @@
 //! # What this is
 //!
 //! The distribution-send analogue of `dreamvm-port`'s local-port output-queue
-//! busy watermark (chunks 1-3). When a peer's outbound distribution queue
+//! busy watermark. When a peer's outbound distribution queue
 //! exceeds the `+zdbbl` busy limit (`erlang:system_info(dist_buf_busy_limit)`),
 //! OTP marks the distribution entry busy, suspends the sending process, and --
 //! if `system_monitor` has the `busy_dist_port` flag -- fires a

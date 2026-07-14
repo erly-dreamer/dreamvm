@@ -14,7 +14,7 @@ pub enum DistError {
     #[error("distribution connection error: {0}")]
     Connection(#[from] erly_erldist_tokio::DistTokioError),
 
-    /// A TLS distribution connection or handshake failed (v0.5 C5).
+    /// A TLS distribution connection or handshake failed.
     ///
     /// Wraps `erly_erldist_tls_tokio::TlsDistTokioError`. A peer presenting no
     /// certificate, or one not chaining to the configured CA, surfaces here as
@@ -66,8 +66,8 @@ pub enum DistError {
     /// The decoded control message carries a `to` pid that references a
     /// remote node; DREAM cannot route it locally.
     ///
-    /// In a full cluster this would go through the node coordinator; at v0.3
-    /// (single outbound connection, no relay) it surfaces as an error.
+    /// Relaying belongs to the node coordinator; a single connection cannot
+    /// route this target locally, so it surfaces as an error.
     #[error("cannot route message to remote pid on node '{node}'")]
     RemoteRoutingNotSupported {
         /// The node the pid belongs to.

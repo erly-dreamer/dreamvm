@@ -1,22 +1,19 @@
-//! TLS material for node-to-node distribution (v0.5 C5 + v0.6 CN/SAN pin).
+//! TLS material for node-to-node distribution.
 //!
 //! DREAM's `-proto_dist inet_tls` equivalent: the inter-node handshake and the
 //! dist frames run over a TLS-wrapped socket with mutual-TLS node
-//! authentication. This module is the DREAM-facing *config seam* -- a
+//! authentication. A
 //! [`DistTlsConfig`] carries the PEM paths and verify posture, and builds the
 //! `erly-erldist-tls-tokio` initiator ([`TlsConfig`]) and acceptor
 //! ([`TlsServerConfig`]) configs the transport consumes.
 //!
-//! # The B2 seam
+//! # Configuration ownership
 //!
-//! At C5 the cert/key/CA material reaches the node via a TLS-config *API*
-//! ([`DistTlsConfig::mutual_auth`] / [`DistTlsConfig::server_auth`]): the caller
-//! supplies PEM paths and a verify posture. When B2 (the `dream.toml` `[dist]`
-//! TLS section -> `VmConfig`) merges, it constructs exactly this `DistTlsConfig`
-//! from the parsed config and threads it into `DistServer::with_tls` /
-//! `DistClient::with_tls`. This module is therefore the single place B2 plugs
-//! into -- the transport below never sees raw PEM paths, only the built rustls
-//! configs.
+//! [`DistTlsConfig::mutual_auth`] and [`DistTlsConfig::server_auth`] accept PEM
+//! paths and a verification posture. The configuration and node layers build
+//! this value from `dream.toml` and pass it to `DistServer::with_tls` and
+//! `DistClient::with_tls`. The transport receives built rustls configurations,
+//! not raw configuration-file values.
 //!
 //! # Why DREAM builds the rustls configs itself
 //!
@@ -39,7 +36,7 @@
 //! chain validation -- the equivalent of the additional verifier callbacks
 //! `erly-erldist-tls-tokio` exposes.
 //!
-//! # CN/SAN pinning (v0.6)
+//! # CN/SAN pinning
 //!
 //! CA verification alone proves "this cert was issued by our CA". It does
 //! *not* prove "this cert was issued for the specific node I am connecting
@@ -84,12 +81,12 @@ pub enum PeerVerifyMode {
 
 /// TLS material + verify posture for node-to-node distribution.
 ///
-/// Built from on-disk PEM files (the B2 seam: `dream.toml`'s `[dist]` TLS
-/// section produces this). Each node uses the *same* `DistTlsConfig` for both
+/// Built from on-disk PEM files. `dream.toml`'s `[dist]` TLS section produces
+/// this value. Each node uses the *same* `DistTlsConfig` for both
 /// its acceptor (`DistServer`) and its initiator (`DistClient`) sides, so the
 /// CA / cert / key are configured once per node.
 ///
-/// # CN/SAN pinning (v0.6)
+/// # CN/SAN pinning
 ///
 /// [`node_name_pin`](Self::node_name_pin) controls whether the peer's cert
 /// Common Name (CN) or Subject Alternative Name (SAN) DNS entries are checked
