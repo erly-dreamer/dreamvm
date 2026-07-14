@@ -95,6 +95,11 @@ fn create_native_project(path: &Path, name: &str) -> Result<(), String> {
             .map_err(|error| format!("cannot create tests directory: {error}"))?;
         crate::build_cmd::materialize_runtime_source(path)
             .map_err(|error| format!("cannot prepare the DREAM SDK: {error}"))?;
+        std::fs::copy(
+            path.join(".dreamvm/source/dreamvm/Cargo.lock"),
+            path.join("Cargo.lock"),
+        )
+        .map_err(|error| format!("cannot seed the project lockfile: {error}"))?;
 
         write(path.join("Cargo.toml"), &cargo_toml(name))?;
         write(path.join("src/lib.rs"), LIB_RS)?;

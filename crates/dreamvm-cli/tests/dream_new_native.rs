@@ -54,6 +54,12 @@ fn native_starter_tests_as_an_external_project() {
     assert!(project.join("src/lib.rs").is_file());
     assert!(project.join("tests/calculator.rs").is_file());
     assert!(project.join("README.md").is_file());
+    assert_eq!(
+        std::fs::read(project.join("Cargo.lock")).expect("generated lockfile is readable"),
+        std::fs::read(project.join(".dreamvm/source/dreamvm/Cargo.lock"))
+            .expect("bundled lockfile is readable"),
+        "the starter must begin with the dependency graph bundled by its dreamvm binary"
+    );
     assert!(
         project
             .join(".dreamvm/source/dreamvm/crates/dreamvm-native/Cargo.toml")
