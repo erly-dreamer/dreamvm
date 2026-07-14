@@ -986,6 +986,16 @@ impl Inbox {
         self.message_count == 0
     }
 
+    /// Whether the current receive has a message left to scan.
+    ///
+    /// This differs from [`Self::message_is_empty`]: a selective receive may
+    /// be parked with older messages still in the inbox after rejecting every
+    /// one of them. A message appended after that scan sits at or beyond the
+    /// save pointer and makes this return `true`; the rejected prefix does not.
+    pub fn has_unscanned_message(&self) -> bool {
+        self.first_message_index_from(self.save_ptr).is_some()
+    }
+
     /// The current selective-receive save-pointer position (a physical index
     /// into the entry deque). Primarily for testing / diagnostics.
     pub fn save_ptr(&self) -> usize {

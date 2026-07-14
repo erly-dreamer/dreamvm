@@ -64,19 +64,33 @@ fn build_sched() -> (Scheduler, DreamModule) {
 /// Spawn a process that parks immediately (an infinite `receive`), so its
 /// mailbox accumulates the profile messages without being consumed.
 fn spawn_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
-    use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Register};
+    use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, Operand, Register};
 
     let at = sched.atom_table();
     let mod_name = at.intern("parked_profiler").expect("intern");
     let func_name = at.intern("run").expect("intern");
+    let never = at.intern("never").expect("intern");
 
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::LoopRec {
-            fail: Label(2),
+            fail: Label(3),
             dst: Register::X(0),
         },
+        // Reject every scheduler profile tuple, advancing the selective-receive
+        // save pointer before parking. The messages remain available for the
+        // assertion below without making this process runnable forever.
+        Instruction::IsEqExact {
+            fail: Label(2),
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::atom_indexed(
+                never,
+            ))),
+        },
+        Instruction::RemoveMessage,
         Instruction::Label { n: 2 },
+        Instruction::LoopRecEnd { start: Label(1) },
+        Instruction::Label { n: 3 },
         Instruction::Wait { start: Label(1) },
     ];
     let mut label_offsets = LabelOffsets::new();

@@ -4463,6 +4463,31 @@ mod same_process_continuation_tests {
         assert!(sched.pool.is_in_queue(&pid));
     }
 
+    /// A selective receive may sleep with messages which it has already
+    /// rejected. Those messages are not new work and must not create a
+    /// scheduler spin at the park boundary.
+    #[test]
+    fn receive_park_does_not_requeue_an_already_scanned_message() {
+        let mut sched = new_scheduler();
+        let pid = spawn_spinner(&mut sched, "selective_receive");
+
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&pid));
+        let process = sched.table.get_mut(&pid).expect("process is live");
+        process.status = ProcessStatus::Running;
+        process.push_with_token(Term::from(42i64), None);
+        process.inbox.advance_save();
+
+        process.status = ProcessStatus::Waiting;
+        sched.pool.park(&pid);
+
+        assert!(
+            !sched.unpark_if_pending_inbox(&pid),
+            "an already-rejected message must leave selective receive parked"
+        );
+        assert_eq!(status_of(&sched, &pid), Some(ProcessStatus::Waiting));
+        assert!(!sched.pool.is_in_queue(&pid));
+    }
+
     /// A receiver that blocks on `receive`, consumes the first message, then
     /// returns `ok` (exits normally). Parks on `Wait` while the mailbox is
     /// empty.

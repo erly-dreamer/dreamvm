@@ -245,8 +245,7 @@ impl Scheduler {
         self.table.restore_wakeups_buffer(pending);
     }
 
-    /// Un-park a just-parked process iff inbox work landed during the slot it
-    /// ran (the `erts_proc_notify_new_sig` race).
+    /// Un-park a just-parked process iff inbox work remains to be examined.
     ///
     /// Called from the `WaitingForMessage` / `WaitingForTimeout` arms right
     /// after `pool.park`. A message or signal can be enqueued while the receiver
@@ -255,16 +254,15 @@ impl Scheduler {
     /// re-enqueues `Waiting` ones), so without this check the process can sleep
     /// over work that is already in its inbox.
     ///
-    /// If the process has pending work, flip it back to `Runnable`, restore it
-    /// to the run queue (the resume IP at the LoopRec was already set by the
-    /// park arm), and return `true`. The caller then yields the slot so the
-    /// process is re-dispatched at its next LoopRec. Returns `false` when the
-    /// inbox is genuinely empty, leaving the process parked.
+    /// For messages this consults the selective-receive save pointer, not just
+    /// mailbox length. Older messages which this receive already rejected must
+    /// remain parked; only an unscanned message can make the receive runnable.
+    /// Pending signals always require another dispatch.
     pub(super) fn unpark_if_pending_inbox(&mut self, pid: &ErlPid) -> bool {
         let has_work = self
             .table
             .get(pid)
-            .map(|p| !p.inbox.message_is_empty() || p.has_pending_signals())
+            .map(|p| p.inbox.has_unscanned_message() || p.has_pending_signals())
             .unwrap_or(false);
         if !has_work {
             return false;
