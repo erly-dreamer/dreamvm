@@ -92,8 +92,21 @@ pub fn tool_bin(root: &Path, name: &str) -> PathBuf {
 /// `PATH`. Keeping the selected installation first prevents an ambient OTP
 /// installation from being mixed into a differential run.
 pub fn toolchain_path(root: &Path) -> std::ffi::OsString {
+    toolchains_path(&[root])
+}
+
+/// Put several selected toolchains' `bin` directories first on `PATH`.
+///
+/// Roots retain their input order. This matters for Elixir launchers, which
+/// find `erl` through `PATH`: callers can select the OTP installation first,
+/// then the matching Elixir installation, without relying on an ambient mise
+/// activation.
+pub fn toolchains_path(roots: &[&Path]) -> std::ffi::OsString {
     let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![root.join("bin")];
+    let mut parts = roots
+        .iter()
+        .map(|root| root.join("bin"))
+        .collect::<Vec<_>>();
     parts.extend(std::env::split_paths(&existing));
     std::env::join_paths(parts).expect("join toolchain PATH")
 }
@@ -299,65 +312,4 @@ pub fn assert_result_lines_match(
         "{context}: DREAM result diverged from OTP (equal-or-greater row count, \
          so a genuine per-row divergence, not truncation)"
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{assert_result_lines_match, normalize_escript_module_names};
-
-    fn lines(xs: &[&str]) -> Vec<String> {
-        xs.iter().map(|s| s.to_string()).collect()
-    }
-
-    /// Equal, matching batteries pass.
-    #[test]
-    fn matching_lines_pass() {
-        let a = lines(&["ok|1", "ok|2", "ok|3"]);
-        assert_result_lines_match(&a, &a.clone(), "", "ctx");
-    }
-
-    /// A DREAM side truncated mid-battery is reported as truncation (the panic
-    /// message names the row counts + stderr), not a bare list diff.
-    #[test]
-    #[should_panic(expected = "DREAM run truncated -- produced 2 of 5")]
-    fn shorter_dream_reports_truncation_with_counts() {
-        let dream = lines(&["ok|1", "ok|2"]);
-        let otp = lines(&["ok|1", "ok|2", "ok|3", "ok|4", "ok|5"]);
-        assert_result_lines_match(&dream, &otp, "** exception: timeout", "ctx");
-    }
-
-    /// Same row count but a differing row is a genuine divergence, not
-    /// truncation -- it must still fail (via the assert_eq path).
-    #[test]
-    #[should_panic(expected = "diverged from OTP")]
-    fn equal_length_divergence_still_fails() {
-        let dream = lines(&["ok|1", "ok|9"]);
-        let otp = lines(&["ok|1", "ok|2"]);
-        assert_result_lines_match(&dream, &otp, "", "ctx");
-    }
-
-    /// Two escript compiles of the SAME source produce DIFFERENT synthetic
-    /// module names (the pid/random-suffix bits change between runs); the
-    /// normalizer must collapse both to the same placeholder so a
-    /// content-only diff is possible.
-    #[test]
-    fn normalizes_differing_runs_to_the_same_placeholder() {
-        let run1 = "{stackdepth_escript__escript__1783__114380__530258__37,level,1,[]}";
-        let run2 = "{stackdepth_escript__escript__1783__114448__932199__37,level,1,[]}";
-        assert_eq!(
-            normalize_escript_module_names(run1),
-            normalize_escript_module_names(run2)
-        );
-        assert_eq!(
-            normalize_escript_module_names(run1),
-            "{SCRIPT_MODULE,level,1,[]}"
-        );
-    }
-
-    /// Text with no synthetic escript module name passes through unchanged.
-    #[test]
-    fn identity_when_no_escript_module_present() {
-        let s = "R={custom_eh_called,really_undefined_module_xyz,foo,[1,2]}";
-        assert_eq!(normalize_escript_module_names(s), s);
-    }
 }

@@ -251,6 +251,8 @@ cargo test --workspace --doc
 cargo xtask check-sdk-consumer
 cargo test -p dreamvm-cli --test integration \
   compatibility_ -- --ignored
+cargo test -p dreamvm-cli --test dream_iex_ctrlc_break_diff \
+  iex_ctrlc_raises_break_menu_and_a_halts -- --ignored --exact
 cargo xtask check-layers
 ```
 

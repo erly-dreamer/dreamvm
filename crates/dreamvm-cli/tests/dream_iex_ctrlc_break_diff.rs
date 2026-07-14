@@ -1,15 +1,15 @@
 //! Differential regression for the interactive `iex` Ctrl+C ERTS BREAK menu.
 //!
-//! Symptom (filed top-priority in `docs/process/backlog.md`): pressing Ctrl+C
-//! at the `iex` prompt should raise the ERTS break handler menu --
+//! Pressing Ctrl+C at the `iex` prompt should raise the ERTS break handler
+//! menu:
 //!
 //! ```text
 //! BREAK: (a)bort (A)bort with dump (c)ontinue (p)roc info (i)nfo
 //!        (l)oaded (v)ersion (k)ill (D)b-tables (d)istribution
 //! ```
 //!
-//! -- where `a` HALTS the VM and `c` continues. OTP routes SIGINT to the ERTS
-//! break handler (`erts/emulator/beam/break.c::do_break`), NOT to the shell
+//! Here `a` halts the VM and `c` continues. OTP routes SIGINT to the ERTS
+//! break handler (`erts/emulator/beam/break.c::do_break`), not to the shell
 //! process. DREAM instead delivered an `interrupted` EXIT to the shell evaluator
 //! (`** (EXIT) interrupted`), left the VM running, and read subsequent keys as
 //! code -- so the user could not abort/exit the shell.
@@ -18,7 +18,7 @@
 //! `ISIG`. With `ISIG` off, the kernel never generates SIGINT for Ctrl+C; the
 //! `0x03` byte flowed to OTP's `user_drv` as ordinary data, whose
 //! `contains_ctrl_g_or_ctrl_c/1` clause fired `exit(current_group, interrupt)`.
-//! OTP's `tty_set_nif` (`prim_tty_nif.c`) does NOT `cfmakeraw`: it clears only
+//! OTP's `tty_set_nif` (`prim_tty_nif.c`) does not `cfmakeraw`: it clears only
 //! `ISTRIP`/`ICRNL`/`ICANON`/`ECHO`/`OPOST` and leaves `ISIG` ON, so the kernel
 //! delivers SIGINT and the ERTS C-level handler renders the break menu.
 //!
@@ -28,86 +28,39 @@
 //! / the info keys.
 //!
 //! This is a BYTE-LEVEL differential over a real PTY. The PTY plumbing lives in
-//! an embedded Python `pty` driver -- forking with a controlling terminal needs
-//! `unsafe` in Rust, which this crate forbids (ADR 0009); Python is pinned in
-//! `mise.toml` alongside the OTP reference. Hard wall-clock caps wrap every
+//! an embedded Python `pty` driver. Forking with a controlling terminal needs
+//! `unsafe` in Rust, which this crate forbids (ADR 0009), so the test uses the
+//! Python 3 selected by `PYTHON3` or `PATH`. Hard wall-clock caps wrap every
 //! spawn so a hung shell cannot wedge the test.
 
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
+mod support;
+
+use support::{dream_bin, elixir_root, otp_root, python3, tempdir, tool_bin, toolchains_path};
+
+struct PtyDependencies {
+    otp_root: PathBuf,
+    iex: PathBuf,
+    python: PathBuf,
+    reference_path: OsString,
 }
 
-/// The mise-pinned Elixir `iex` launcher (OTP reference). `None` when the
-/// pinned Elixir is not installed -- the test then skips.
-fn otp_iex() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let p = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29/bin/iex");
-    p.is_file().then_some(p)
-}
-
-/// PATH front-loaded with the pinned OTP 29.0.1 + Elixir 1.20.0-rc.6 bins.
-///
-/// The pinned `bin/iex` resolves `erl` from PATH (ERL_EXEC="erl"), so the
-/// oracle must front-load the pinned `erl`. Without this it silently inherits
-/// whatever `erl` the ambient mise context resolves -- and `mise exec elixir`
-/// from outside the project tree falls back to a GLOBAL default (Elixir 1.19.4
-/// / OTP 28), the WRONG oracle. Pin explicitly so no ambient-PATH drift can
-/// swap the reference version under us.
-fn pinned_path() -> std::ffi::OsString {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    let base = Path::new(&home).join(".local/share/mise/installs");
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![
-        base.join("erlang/29.0.1/bin"),
-        base.join("elixir/1.20.0-rc.6-otp-29/bin"),
-    ];
-    parts.extend(std::env::split_paths(&existing));
-    std::env::join_paths(parts).expect("join pinned PATH")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
-fn python3() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("PYTHON3") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg("command -v python3")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
-
-fn tempdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-iex-ctrlc-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn dependencies() -> Option<PtyDependencies> {
+    let otp_root = otp_root()?;
+    let elixir_root = elixir_root()?;
+    let python = python3()?;
+    let iex = tool_bin(&elixir_root, "iex");
+    let reference_path = toolchains_path(&[&otp_root, &elixir_root]);
+    Some(PtyDependencies {
+        otp_root,
+        iex,
+        python,
+        reference_path,
+    })
 }
 
 /// A self-contained PTY driver: boot `iex` over a pty, wait for the first
@@ -194,6 +147,7 @@ fn capture_ctrlc(
     bin: &Path,
     via_argv0: bool,
     dir: &Path,
+    reference_path: &OsStr,
 ) -> Option<CtrlcResult> {
     let target: PathBuf = if via_argv0 {
         let link = dir.join("iex");
@@ -210,11 +164,10 @@ fn capture_ctrlc(
         .arg(py)
         .arg(driver)
         .arg(&target)
-        .env("PATH", pinned_path())
+        .env("PATH", reference_path)
         .env("RUST_LOG", "off")
-        // K-A chunk 6: byte-exact iex PTY diff -- pin the dream VM to a single
-        // scheduler so the N=cores default does not perturb redraw timing or
-        // ordering (DREAM_SCHEDULERS outranks the debug test-pin; OTP ignores it).
+        // Keep signal delivery and output ordering deterministic. OTP ignores
+        // DREAM_SCHEDULERS.
         .env("DREAM_SCHEDULERS", "1")
         .output()
         .expect("spawn pty driver");
@@ -230,48 +183,18 @@ fn capture_ctrlc(
 }
 
 /// The break-menu fix, end to end. After Ctrl+C at the `iex` prompt, DREAM must
-/// render the ERTS BREAK menu (the exact OTP text) and `a` must HALT the VM --
+/// render the ERTS BREAK menu (the exact OTP text) and `a` must halt the VM,
 /// matching OTP. Pre-fix DREAM emitted `** (EXIT) interrupted` and stayed alive.
 ///
-/// ## Parallel-load singleton (B2-flakes escape hatch)
-///
-/// This test is `#[ignore]`'d because it is the genuine controlling-tty
-/// singleton the B2-flakes brief anticipates. It boots TWO interactive BEAM VMs
-/// sequentially over a controlling pty (OTP oracle + DREAM), and the DREAM
-/// capture drives the full Elixir stdlib load + SIGINT delivery + ERTS
-/// break-menu render. Under full-workspace parallel load the DREAM boot +
-/// render path exceeds even the generously-sized PTY-driver budgets in this
-/// file (HARD_CAP=120, PROMPT_WAIT=60, capture drain=10s), failing ~25-30% of
-/// the time. Increasing the budgets further would mask real failures without
-/// removing the flake (the DREAM iex boot path under CPU starvation is
-/// inherently nondeterministic).
-///
-/// The five sibling break-menu tests (v-key, l-key, ctrl-D, second-ctrl-C,
-/// tty-restore) continue to run: each does ONE DREAM capture (no OTP oracle),
-/// so its wall-clock budget is half of this test's, and none has flaked.
-///
-/// This is NOT a silent re-ignore: the test is kept compile-checked and is
-/// documented for a runtime-side fix. The root cause is that DREAM's
-/// interpreted iex boot is CPU-bound (loading the Elixir stdlib on the
-/// interpreter); under host contention the wall-clock for the boot + signal
-/// delivery + menu render exceeds the python PTY driver's `select()`-driven
-/// capture windows. A proper fix needs either (a) a runtime-side faster iex
-/// boot (the v0.7 JIT for the Elixir stdlib load path), or (b) a real
-/// test-group/serial mechanism (nextest 0.9.138 in this workspace does not
-/// support `[[profile.default.test-groups]]`). Routed to orchestrator.
+/// This test boots both the OTP oracle and DREAM over controlling PTYs. DREAM's
+/// interpreted IEx startup is CPU-heavy enough that full-workspace contention
+/// can exhaust the driver's wall-clock budget. Keep it out of parallel nextest;
+/// `just compat-cli` and preflight run it serially so the release gate remains
+/// mandatory. The five single-DREAM sibling tests stay in the ordinary suite.
 #[test]
-#[ignore = "B2-flakes singleton: the controlling-tty iex boot + break-menu \
-            render is CPU-bound and exceeds the PTY driver's wall-clock budgets \
-            ~25-30% of the time under full-workspace parallel load. The five \
-            sibling break-menu tests (v/l/ctrl-D/2nd-ctrl-C/tty-restore) \
-            continue to run. See the test docstring for the full root-cause \
-            writeup and the orchestrator routing."]
+#[ignore = "serial compatibility gate: two CPU-heavy controlling-PTY IEx boots"]
 fn iex_ctrlc_raises_break_menu_and_a_halts() {
-    let (Some(_otp_root), Some(otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3()) else {
-        eprintln!(
-            "skip: iex_ctrlc_raises_break_menu_and_a_halts needs the mise-pinned OTP 29.0.1 + \
-             Elixir + python3 (run `mise install`)"
-        );
+    let Some(deps) = dependencies() else {
         return;
     };
 
@@ -283,8 +206,15 @@ fn iex_ctrlc_raises_break_menu_and_a_halts() {
     drop(f);
 
     // OTP oracle: render the menu, halt on `a`.
-    let otp = capture_ctrlc(&py, &driver, &otp_iex, false, &dir)
-        .expect("OTP iex produced no MENU_HEX/HALTED lines (oracle failed to reach a prompt)");
+    let otp = capture_ctrlc(
+        &deps.python,
+        &driver,
+        &deps.iex,
+        false,
+        &dir,
+        &deps.reference_path,
+    )
+    .expect("OTP iex produced no MENU_HEX/HALTED lines (oracle failed to reach a prompt)");
 
     // The break menu text is the load-bearing contract. OTP renders it via
     // break.c::do_break. Confirm the oracle really did so (not an empty stream).
@@ -309,8 +239,15 @@ fn iex_ctrlc_raises_break_menu_and_a_halts() {
     );
 
     // DREAM under test.
-    let dream = capture_ctrlc(&py, &driver, &dream_bin(), true, &dir)
-        .expect("DREAM iex produced no MENU_HEX/HALTED lines (failed to reach a prompt)");
+    let dream = capture_ctrlc(
+        &deps.python,
+        &driver,
+        &dream_bin(),
+        true,
+        &dir,
+        &deps.reference_path,
+    )
+    .expect("DREAM iex produced no MENU_HEX/HALTED lines (failed to reach a prompt)");
 
     assert!(
         dream.menu_hex.contains(&menu_marker),
@@ -390,6 +327,7 @@ fn capture_vkey(
     bin: &Path,
     via_argv0: bool,
     dir: &Path,
+    reference_path: &OsStr,
 ) -> Option<Vec<u8>> {
     let target: PathBuf = if via_argv0 {
         let link = dir.join("iex");
@@ -406,7 +344,7 @@ fn capture_vkey(
         .arg(py)
         .arg(driver)
         .arg(&target)
-        .env("PATH", pinned_path())
+        .env("PATH", reference_path)
         .env("RUST_LOG", "off")
         .env("DREAM_SCHEDULERS", "1")
         .output()
@@ -419,16 +357,16 @@ fn capture_vkey(
 }
 
 /// OTP's authoritative ERTS version (`erlang:system_info(version)`), captured
-/// from the pinned `erl` non-interactively. This is the exact `ERLANG_VERSION`
+/// from the reference `erl` non-interactively. This is the exact `ERLANG_VERSION`
 /// that `break.c::do_break`'s `case 'v'` prints, so it is the oracle for the
 /// version DREAM's BREAK-menu `v` key must render.
-fn otp_system_info_version() -> Option<String> {
-    let erl = mise_otp_root()?.join("bin/erl");
+fn otp_system_info_version(otp_root: &Path, reference_path: &OsStr) -> Option<String> {
+    let erl = tool_bin(otp_root, "erl");
     let out = Command::new(&erl)
         .arg("-noshell")
         .arg("-eval")
         .arg("io:format(\"~s\", [erlang:system_info(version)]), halt().")
-        .env("PATH", pinned_path())
+        .env("PATH", reference_path)
         .output()
         .ok()?;
     out.status
@@ -452,16 +390,11 @@ fn otp_system_info_version() -> Option<String> {
 /// it carries exactly the version OTP reports.
 #[test]
 fn break_menu_v_prints_emulator_version() {
-    let (Some(_otp_root), Some(_otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3())
-    else {
-        eprintln!(
-            "skip: break_menu_v_prints_emulator_version needs the mise-pinned OTP 29.0.1 + \
-             Elixir + python3 (run `mise install`)"
-        );
+    let Some(deps) = dependencies() else {
         return;
     };
 
-    let otp_version = otp_system_info_version()
+    let otp_version = otp_system_info_version(&deps.otp_root, &deps.reference_path)
         .expect("OTP erl did not report system_info(version) (oracle failed)");
     let expected_line = format!("Erlang (BEAM) emulator version {otp_version}");
 
@@ -472,8 +405,15 @@ fn break_menu_v_prints_emulator_version() {
         .expect("write v driver body");
     drop(f);
 
-    let vout = capture_vkey(&py, &driver, &dream_bin(), true, &dir)
-        .expect("DREAM iex produced no VOUT_HEX line (failed to reach a prompt)");
+    let vout = capture_vkey(
+        &deps.python,
+        &driver,
+        &dream_bin(),
+        true,
+        &dir,
+        &deps.reference_path,
+    )
+    .expect("DREAM iex produced no VOUT_HEX line (failed to reach a prompt)");
     let vout_str = String::from_utf8_lossy(&vout);
 
     assert!(
@@ -541,7 +481,13 @@ sys.stdout.write("LOUT_HEX=" + lout.hex() + "\n")
 "#;
 
 /// Run the `l`-key PTY driver and return the bytes the handler wrote.
-fn capture_lkey(py: &Path, driver: &Path, bin: &Path, dir: &Path) -> Option<Vec<u8>> {
+fn capture_lkey(
+    py: &Path,
+    driver: &Path,
+    bin: &Path,
+    dir: &Path,
+    reference_path: &OsStr,
+) -> Option<Vec<u8>> {
     let link = dir.join("iex");
     let _ = std::fs::remove_file(&link);
     #[cfg(unix)]
@@ -552,7 +498,7 @@ fn capture_lkey(py: &Path, driver: &Path, bin: &Path, dir: &Path) -> Option<Vec<
         .arg(py)
         .arg(driver)
         .arg(&link)
-        .env("PATH", pinned_path())
+        .env("PATH", reference_path)
         .env("RUST_LOG", "off")
         .env("DREAM_SCHEDULERS", "1")
         .output()
@@ -582,12 +528,7 @@ fn capture_lkey(py: &Path, driver: &Path, bin: &Path, dir: &Path) -> Option<Vec<
 /// tty reader for the break and renders deterministically.
 #[test]
 fn break_menu_l_dumps_loaded_modules() {
-    let (Some(_otp_root), Some(_otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3())
-    else {
-        eprintln!(
-            "skip: break_menu_l_dumps_loaded_modules needs the mise-pinned OTP 29.0.1 + \
-             Elixir + python3 (run `mise install`)"
-        );
+    let Some(deps) = dependencies() else {
         return;
     };
 
@@ -598,8 +539,14 @@ fn break_menu_l_dumps_loaded_modules() {
         .expect("write l driver body");
     drop(f);
 
-    let lout = capture_lkey(&py, &driver, &dream_bin(), &dir)
-        .expect("DREAM iex produced no LOUT_HEX line (failed to reach a prompt)");
+    let lout = capture_lkey(
+        &deps.python,
+        &driver,
+        &dream_bin(),
+        &dir,
+        &deps.reference_path,
+    )
+    .expect("DREAM iex produced no LOUT_HEX line (failed to reach a prompt)");
     let lout_str = String::from_utf8_lossy(&lout);
 
     assert!(
@@ -678,6 +625,7 @@ fn capture_exit_probe(
     bin: &Path,
     dir: &Path,
     after_hex: &str,
+    reference_path: &OsStr,
 ) -> Option<bool> {
     let link = dir.join("iex");
     let _ = std::fs::remove_file(&link);
@@ -690,7 +638,7 @@ fn capture_exit_probe(
         .arg(driver)
         .arg(after_hex)
         .arg(&link)
-        .env("PATH", pinned_path())
+        .env("PATH", reference_path)
         .env("RUST_LOG", "off")
         .env("DREAM_SCHEDULERS", "1")
         .output()
@@ -722,15 +670,20 @@ fn write_exit_driver(dir: &Path) -> PathBuf {
 /// same exit, so the user-visible behaviour matches OTP.
 #[test]
 fn break_menu_ctrl_d_exits() {
-    let (Some(_otp_root), Some(_otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3())
-    else {
-        eprintln!("skip: break_menu_ctrl_d_exits needs the mise-pinned OTP + Elixir + python3");
+    let Some(deps) = dependencies() else {
         return;
     };
     let dir = tempdir("ctrld");
     let driver = write_exit_driver(&dir);
-    let halted = capture_exit_probe(&py, &driver, &dream_bin(), &dir, "04")
-        .expect("DREAM iex produced no HALTED line (failed to reach a prompt)");
+    let halted = capture_exit_probe(
+        &deps.python,
+        &driver,
+        &dream_bin(),
+        &dir,
+        "04",
+        &deps.reference_path,
+    )
+    .expect("DREAM iex produced no HALTED line (failed to reach a prompt)");
     assert!(
         halted,
         "DREAM did not exit on Ctrl+D at the BREAK menu (OTP treats it as EOF -> exit)"
@@ -747,17 +700,20 @@ fn break_menu_ctrl_d_exits() {
 /// the next Ctrl+C while the menu is up.
 #[test]
 fn break_menu_second_ctrl_c_exits() {
-    let (Some(_otp_root), Some(_otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3())
-    else {
-        eprintln!(
-            "skip: break_menu_second_ctrl_c_exits needs the mise-pinned OTP + Elixir + python3"
-        );
+    let Some(deps) = dependencies() else {
         return;
     };
     let dir = tempdir("ctrlc2");
     let driver = write_exit_driver(&dir);
-    let halted = capture_exit_probe(&py, &driver, &dream_bin(), &dir, "03")
-        .expect("DREAM iex produced no HALTED line (failed to reach a prompt)");
+    let halted = capture_exit_probe(
+        &deps.python,
+        &driver,
+        &dream_bin(),
+        &dir,
+        "03",
+        &deps.reference_path,
+    )
+    .expect("DREAM iex produced no HALTED line (failed to reach a prompt)");
     assert!(
         halted,
         "DREAM did not exit on a second Ctrl+C at the BREAK menu (OTP re-entrant break exits)"
@@ -870,6 +826,7 @@ fn capture_tty_restore(
     dir: &Path,
     raise_hex: &str,
     exit_hex: &str,
+    reference_path: &OsStr,
 ) -> Option<TtyRestoreResult> {
     let link = dir.join("iex");
     let _ = std::fs::remove_file(&link);
@@ -883,7 +840,7 @@ fn capture_tty_restore(
         .arg(raise_hex)
         .arg(exit_hex)
         .arg(&link)
-        .env("PATH", pinned_path())
+        .env("PATH", reference_path)
         .env("RUST_LOG", "off")
         .env("DREAM_SCHEDULERS", "1")
         .output()
@@ -955,12 +912,7 @@ fn assert_cooked_after_exit(label: &str, r: &TtyRestoreResult) {
 /// (the `erlang:halt` BIF path). Each must return the tty to ECHO + ICANON.
 #[test]
 fn exit_paths_restore_cooked_tty() {
-    let (Some(_otp_root), Some(_otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3())
-    else {
-        eprintln!(
-            "skip: exit_paths_restore_cooked_tty needs the mise-pinned OTP 29.0.1 + Elixir + \
-             python3 (run `mise install`)"
-        );
+    let Some(deps) = dependencies() else {
         return;
     };
 
@@ -968,13 +920,29 @@ fn exit_paths_restore_cooked_tty() {
     let driver = write_tty_restore_driver(&dir);
 
     // Break menu `a` (abort): Ctrl+C raises the menu, `a` halts the VM.
-    let break_a = capture_tty_restore(&py, &driver, &dream_bin(), &dir, "03", "61")
-        .expect("DREAM iex produced no tty-restore lines for break-`a` (no prompt?)");
+    let break_a = capture_tty_restore(
+        &deps.python,
+        &driver,
+        &dream_bin(),
+        &dir,
+        "03",
+        "61",
+        &deps.reference_path,
+    )
+    .expect("DREAM iex produced no tty-restore lines for break-`a` (no prompt?)");
     assert_cooked_after_exit("break a-abort", &break_a);
 
     // Ctrl+D at the break menu: EOF-style exit.
-    let ctrl_d = capture_tty_restore(&py, &driver, &dream_bin(), &dir, "03", "04")
-        .expect("DREAM iex produced no tty-restore lines for Ctrl+D (no prompt?)");
+    let ctrl_d = capture_tty_restore(
+        &deps.python,
+        &driver,
+        &dream_bin(),
+        &dir,
+        "03",
+        "04",
+        &deps.reference_path,
+    )
+    .expect("DREAM iex produced no tty-restore lines for Ctrl+D (no prompt?)");
     assert_cooked_after_exit("break ctrl-D", &ctrl_d);
 
     // In-shell `System.halt()` -- the `erlang:halt` BIF exit path (no break menu).
@@ -982,8 +950,16 @@ fn exit_paths_restore_cooked_tty() {
         .bytes()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let halt = capture_tty_restore(&py, &driver, &dream_bin(), &dir, "", &halt_hex)
-        .expect("DREAM iex produced no tty-restore lines for System.halt() (no prompt?)");
+    let halt = capture_tty_restore(
+        &deps.python,
+        &driver,
+        &dream_bin(),
+        &dir,
+        "",
+        &halt_hex,
+        &deps.reference_path,
+    )
+    .expect("DREAM iex produced no tty-restore lines for System.halt() (no prompt?)");
     assert_cooked_after_exit("System.halt()", &halt);
 }
 

@@ -1,71 +1,20 @@
 //! Real-PTY differential for IEx's `--remsh` startup path.
 //!
-//! Both the pinned Elixir launcher and DREAM connect to the same pinned Elixir
-//! target. The PTY driver requires the target node in the prompt, evaluates on
+//! Both the reference Elixir launcher and DREAM connect to the same reference
+//! Elixir target. The PTY driver requires the target node in the prompt, evaluates on
 //! that node, and recalls the prior expression from line history. This covers
 //! IEx's `-user elixir` path, which reads `--remsh` from the plain arguments;
 //! Erlang's pre-`-extra` `-remsh` path is covered separately.
 
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const OTP_VERSION: &str = "29.0.1";
-const ELIXIR_VERSION: &str = "1.20.0-rc.6-otp-29";
+mod support;
 
-fn install_root(tool: &str, version: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home)
-        .join(".local/share/mise/installs")
-        .join(tool)
-        .join(version);
-    root.is_dir().then_some(root)
-}
-
-fn pinned_executable(tool: &str, version: &str, executable: &str) -> Option<PathBuf> {
-    let path = install_root(tool, version)?.join("bin").join(executable);
-    path.is_file().then_some(path)
-}
-
-fn pinned_path() -> std::ffi::OsString {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    let base = Path::new(&home).join(".local/share/mise/installs");
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![
-        base.join(format!("erlang/{OTP_VERSION}/bin")),
-        base.join(format!("elixir/{ELIXIR_VERSION}/bin")),
-    ];
-    parts.extend(std::env::split_paths(&existing));
-    std::env::join_paths(parts).expect("join pinned PATH")
-}
-
-fn dream_bin() -> PathBuf {
-    let binary = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(binary.exists(), "CARGO_BIN_EXE_dreamvm missing: {binary:?}");
-    binary
-}
-
-fn python3() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("PYTHON3") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg("command -v python3")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
+use support::{dream_bin, elixir_root, otp_root, python3, tempdir, tool_bin, toolchains_path};
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -73,16 +22,6 @@ fn free_port() -> u16 {
         .local_addr()
         .expect("read ephemeral port")
         .port()
-}
-
-fn tempdir() -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("dream-iex-remsh-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&path).expect("create temp directory");
-    path
 }
 
 struct ChildGuard(Option<Child>);
@@ -215,25 +154,21 @@ fn shell_result(stdout: &str) -> [Option<&str>; 4] {
 }
 
 #[test]
-fn dream_iex_remsh_matches_pinned_iex_against_the_same_target() {
-    let (Some(iex), Some(elixir), Some(epmd), Some(python)) = (
-        pinned_executable("elixir", ELIXIR_VERSION, "iex"),
-        pinned_executable("elixir", ELIXIR_VERSION, "elixir"),
-        pinned_executable("erlang", OTP_VERSION, "epmd"),
-        python3(),
-    ) else {
-        eprintln!(
-            "skip: IEx remsh differential needs mise-pinned OTP {OTP_VERSION}, Elixir \
-             {ELIXIR_VERSION}, and python3"
-        );
+fn dream_iex_remsh_matches_reference_iex_against_the_same_target() {
+    let (Some(otp_root), Some(elixir_root), Some(python)) = (otp_root(), elixir_root(), python3())
+    else {
         return;
     };
+    let iex = tool_bin(&elixir_root, "iex");
+    let elixir = tool_bin(&elixir_root, "elixir");
+    let epmd = tool_bin(&otp_root, "epmd");
+    let reference_path = toolchains_path(&[&otp_root, &elixir_root]);
     if !Path::new("/dev/ptmx").exists() {
         eprintln!("skip: IEx remsh differential needs /dev/ptmx");
         return;
     }
 
-    let directory = tempdir();
+    let directory = tempdir("iex-remsh");
     let epmd_port = free_port();
     let cookie = "dream_iex_remsh_cookie";
     let unique = std::process::id();
@@ -261,13 +196,13 @@ fn dream_iex_remsh_matches_pinned_iex_against_the_same_target() {
             .arg("--cookie")
             .arg(cookie)
             .arg("--no-halt")
-            .env("PATH", pinned_path())
+            .env("PATH", &reference_path)
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("start pinned Elixir target"),
+            .expect("start reference Elixir target"),
     ));
 
     let target_short_name = target_node.split('@').next().expect("target short name");
@@ -275,7 +210,7 @@ fn dream_iex_remsh_matches_pinned_iex_against_the_same_target() {
     while !epmd_names(&epmd, epmd_port).contains(target_short_name) {
         assert!(
             Instant::now() < registration_deadline,
-            "pinned Elixir target {target_node} never registered with epmd"
+            "reference Elixir target {target_node} never registered with epmd"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -292,7 +227,7 @@ fn dream_iex_remsh_matches_pinned_iex_against_the_same_target() {
             .arg(&python)
             .arg(&driver)
             .args(argv)
-            .env("PATH", pinned_path())
+            .env("PATH", &reference_path)
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("REM_SH_EXPECTED_NODE", &target_node)
             .env("DREAM_SCHEDULERS", "1")
@@ -336,11 +271,11 @@ fn dream_iex_remsh_matches_pinned_iex_against_the_same_target() {
     let oracle_result = shell_result(&oracle_stdout);
     assert_eq!(
         oracle_result, expected,
-        "pinned IEx remsh oracle failed:\n{oracle_stdout}"
+        "reference IEx remsh oracle failed:\n{oracle_stdout}"
     );
     assert_eq!(
         shell_result(&dream_stdout),
         oracle_result,
-        "DREAM IEx remsh differs from pinned IEx\nORACLE:\n{oracle_stdout}\nDREAM:\n{dream_stdout}"
+        "DREAM IEx remsh differs from reference IEx\nORACLE:\n{oracle_stdout}\nDREAM:\n{dream_stdout}"
     );
 }

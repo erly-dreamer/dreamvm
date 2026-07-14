@@ -13,8 +13,8 @@
 //! This is a BEHAVIOURAL test, not a byte-differential: the break `k` killer
 //! walks the whole live process table, which is legitimately different between
 //! DREAM and C BEAM (different system processes, pids, current-functions). So a
-//! byte-for-byte diff against OTP would be meaningless; the faithful proof is
-//! that the interactive protocol WORKS -- the operator can navigate the list
+//! byte-for-byte diff against OTP would be meaningless; the useful proof is
+//! that the interactive protocol works: the operator can navigate the list
 //! and kill a specific process, and that process is dead afterwards.
 //!
 //! Flow, all over a real PTY:
@@ -28,84 +28,33 @@
 //!      returned to a usable shell).
 //!
 //! The PTY plumbing is an embedded Python `pty` driver (forking with a
-//! controlling terminal needs `unsafe` in Rust, forbidden by ADR 0009; Python is
-//! mise-pinned). The driver parses the tty stream and emits plain status tokens
+//! controlling terminal needs `unsafe` in Rust, forbidden by ADR 0009). The
+//! driver uses the Python 3 selected by `PYTHON3` or `PATH` and emits status tokens
 //! so the Rust side asserts on words, not raw bytes. Hard wall-clock caps wrap
 //! every step so a wedged shell cannot hang the test. Skips cleanly where
-//! `/dev/ptmx`, python3, or the pinned OTP is unavailable.
+//! `/dev/ptmx`, Python 3, or the reference OTP is unavailable.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
+mod support;
 
-fn pinned_path() -> std::ffi::OsString {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    let base = Path::new(&home).join(".local/share/mise/installs");
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![base.join("erlang/29.0.1/bin")];
-    parts.extend(std::env::split_paths(&existing));
-    std::env::join_paths(parts).expect("join pinned PATH")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
-fn python3() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("PYTHON3") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg("command -v python3")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
+use support::{dream_bin, otp_root, python3, tempdir, toolchain_path};
 
 fn have_ptmx() -> bool {
     Path::new("/dev/ptmx").exists()
 }
 
-fn tempdir() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("dream-break-kill-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
-}
-
-fn deps() -> Option<PathBuf> {
-    let (Some(_root), Some(py)) = (mise_otp_root(), python3()) else {
-        eprintln!(
-            "skip: break-kill pty test needs the mise-pinned OTP 29.0.1 + python3 \
-             (run `mise install`)"
-        );
+fn deps() -> Option<(PathBuf, PathBuf)> {
+    let (Some(otp_root), Some(py)) = (otp_root(), python3()) else {
         return None;
     };
     if !have_ptmx() {
         eprintln!("skip: break-kill pty test needs /dev/ptmx (no PTY in this sandbox)");
         return None;
     }
-    Some(py)
+    Some((otp_root, py))
 }
 
 /// Pull a `KEY=<value>` line out of the driver's stdout.
@@ -205,7 +154,7 @@ except OSError:
 kill_child()
 "#;
 
-fn run_driver(py: &Path, dir: &Path) -> String {
+fn run_driver(py: &Path, dir: &Path, reference_path: &std::ffi::OsStr) -> String {
     let driver = dir.join("break_kill_driver.py");
     let mut f = std::fs::File::create(&driver).expect("write pty driver");
     f.write_all(PTY_DRIVER.as_bytes())
@@ -222,7 +171,7 @@ fn run_driver(py: &Path, dir: &Path) -> String {
         // deterministic and the process listing is stable across the walk.
         .arg("+S")
         .arg("1")
-        .env("PATH", pinned_path())
+        .env("PATH", reference_path)
         .env("RUST_LOG", "off")
         .env("DREAM_SCHEDULERS", "1")
         .output()
@@ -235,11 +184,12 @@ fn run_driver(py: &Path, dir: &Path) -> String {
 /// confirm it is dead and the shell is usable again.
 #[test]
 fn break_menu_k_kills_a_navigated_process() {
-    let Some(py) = deps() else {
+    let Some((otp_root, py)) = deps() else {
         return;
     };
-    let dir = tempdir();
-    let out = run_driver(&py, &dir);
+    let reference_path = toolchain_path(&otp_root);
+    let dir = tempdir("break-kill");
+    let out = run_driver(&py, &dir, &reference_path);
 
     let victim = line_value(&out, "VICTIM")
         .filter(|v| v != "?")

@@ -122,10 +122,13 @@ native-extension: _guard-cargo-target
 gleam-interop: _guard-cargo-target
     cargo xtask check-gleam-interop
 
-# Strict launcher differential. Unlike the embedded-runtime tests, this needs
+# Strict launcher differentials. Unlike the embedded-runtime tests, these need
 # the pinned OTP, Elixir, and Gleam development tools installed through mise.
+# The controlling-PTY IEx test runs here instead of parallel nextest because it
+# boots both the reference VM and DREAM and is sensitive to host contention.
 compat-cli: _guard-cargo-target
     cargo test -p dreamvm-cli --test integration compatibility_ -- --ignored --nocapture --test-threads=1
+    cargo test -p dreamvm-cli --test dream_iex_ctrlc_break_diff iex_ctrlc_raises_break_menu_and_a_halts -- --ignored --exact --nocapture --test-threads=1
 
 # Measure the maintained Rust/BEAM boundary matrix. Criterion builds with the
 # optimized bench profile. VM boot and service spawn are outside timed regions;

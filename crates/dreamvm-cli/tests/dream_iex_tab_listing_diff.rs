@@ -1,8 +1,8 @@
 //! Differential regression for the interactive `iex` double-TAB completion
 //! LISTING.
 //!
-//! Symptom (filed top-priority in `docs/process/backlog.md`): pressing TAB
-//! twice on a non-empty prefix (`Enum.`) at the `iex` prompt should print the
+//! Pressing TAB twice on a non-empty prefix (`Enum.`) at the `iex` prompt
+//! should print the
 //! paged multi-column completion listing -- e.g.
 //! `all?/1  all?/2  ...` followed by a `rows 1 to 7 of 35` pager line. OTP
 //! renders it; DREAM rendered NOTHING (only the prompt redraw), and a follow-up
@@ -37,86 +37,18 @@
 //! against OTP's. Hard wall-clock caps wrap every `iex` spawn so a hung shell
 //! cannot wedge the test (a missing timeout wedged an earlier lane).
 //!
-//! The PTY plumbing lives in an embedded Python `pty` driver -- forking with a
+//! The PTY plumbing lives in an embedded Python `pty` driver. Forking with a
 //! controlling terminal needs `unsafe` in Rust, which this crate forbids
-//! (ADR 0009); Python is pinned in `mise.toml` alongside the OTP reference.
+//! (ADR 0009), so the test uses the Python 3 selected by `PYTHON3` or `PATH`.
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
+mod support;
 
-/// The mise-pinned Elixir `iex` launcher (OTP reference). `None` when the
-/// pinned Elixir is not installed -- the test then skips.
-fn otp_iex() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let p = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29/bin/iex");
-    p.is_file().then_some(p)
-}
-
-/// PATH front-loaded with the pinned OTP 29.0.1 + Elixir 1.20.0-rc.6 bins.
-///
-/// The pinned `bin/iex` resolves `erl` from PATH (ERL_EXEC="erl"), so the
-/// oracle must front-load the pinned `erl`. Without this it silently inherits
-/// whatever `erl` the ambient mise context resolves -- and `mise exec elixir`
-/// from outside the project tree falls back to a GLOBAL default (Elixir 1.19.4
-/// / OTP 28), the WRONG oracle. Pin explicitly so no ambient-PATH drift can
-/// swap the reference version under us.
-fn pinned_path() -> std::ffi::OsString {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    let base = Path::new(&home).join(".local/share/mise/installs");
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![
-        base.join("erlang/29.0.1/bin"),
-        base.join("elixir/1.20.0-rc.6-otp-29/bin"),
-    ];
-    parts.extend(std::env::split_paths(&existing));
-    std::env::join_paths(parts).expect("join pinned PATH")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
-fn python3() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("PYTHON3") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg("command -v python3")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
-
-fn tempdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-iex-tab-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
-}
+use support::{dream_bin, elixir_root, otp_root, python3, tempdir, tool_bin, toolchains_path};
 
 /// A self-contained PTY driver: boot `iex` over a pty (no window size set --
 /// `pty.fork()` leaves the winsize at 0x0), wait for the first prompt, type
@@ -180,6 +112,7 @@ fn capture_listing_hex(
     bin: &Path,
     via_argv0: bool,
     dir: &Path,
+    reference_path: &OsStr,
 ) -> Option<String> {
     let target: PathBuf = if via_argv0 {
         let link = dir.join("iex");
@@ -196,11 +129,10 @@ fn capture_listing_hex(
         .arg(py)
         .arg(driver)
         .arg(&target)
-        .env("PATH", pinned_path())
+        .env("PATH", reference_path)
         .env("RUST_LOG", "off")
-        // K-A chunk 6: byte-exact iex PTY diff -- pin the dream VM to a single
-        // scheduler so the N=cores default does not perturb redraw timing or
-        // ordering (DREAM_SCHEDULERS outranks the debug test-pin; OTP ignores it).
+        // Keep redraw timing and output ordering deterministic. OTP ignores
+        // DREAM_SCHEDULERS.
         .env("DREAM_SCHEDULERS", "1")
         .output()
         .expect("spawn pty driver");
@@ -218,13 +150,12 @@ fn capture_listing_hex(
 /// `unicode:characters_to_binary` badarg-vs-error-tuple divergence.
 #[test]
 fn iex_double_tab_listing_bytes_match_otp() {
-    let (Some(_otp_root), Some(otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3()) else {
-        eprintln!(
-            "skip: iex_double_tab_listing_bytes_match_otp needs the mise-pinned OTP 29.0.1 + \
-             Elixir + python3 (run `mise install`)"
-        );
+    let (Some(otp_root), Some(elixir_root), Some(py)) = (otp_root(), elixir_root(), python3())
+    else {
         return;
     };
+    let otp_iex = tool_bin(&elixir_root, "iex");
+    let reference_path = toolchains_path(&[&otp_root, &elixir_root]);
 
     let dir = tempdir("list");
     let driver = dir.join("pty_driver.py");
@@ -233,9 +164,9 @@ fn iex_double_tab_listing_bytes_match_otp() {
         .expect("write driver body");
     drop(f);
 
-    let otp_hex = capture_listing_hex(&py, &driver, &otp_iex, false, &dir)
+    let otp_hex = capture_listing_hex(&py, &driver, &otp_iex, false, &dir, &reference_path)
         .expect("OTP iex produced no HEX= line (oracle failed to reach a prompt)");
-    let dream_hex = capture_listing_hex(&py, &driver, &dream_bin(), true, &dir)
+    let dream_hex = capture_listing_hex(&py, &driver, &dream_bin(), true, &dir, &reference_path)
         .expect("DREAM iex produced no HEX= line (failed to reach a prompt)");
 
     // Sanity: the OTP oracle really did render a listing (the first completion

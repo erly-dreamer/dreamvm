@@ -650,9 +650,28 @@ fn cmd_preflight() -> Result<(), String> {
         None,
     )?;
 
+    #[cfg(unix)]
+    run_preflight_stage(
+        "interactive IEx Ctrl+C compatibility differential",
+        &[
+            "test",
+            "-p",
+            "dreamvm-cli",
+            "--test",
+            "dream_iex_ctrlc_break_diff",
+            "iex_ctrlc_raises_break_menu_and_a_halts",
+            "--",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ],
+        None,
+    )?;
+
     #[cfg(not(unix))]
     eprintln!(
-        "preflight: pinned launcher compatibility differential not applicable on {}; \
+        "preflight: pinned launcher and interactive IEx differentials not applicable on {}; \
          Unix-only coverage excluded",
         std::env::consts::OS
     );

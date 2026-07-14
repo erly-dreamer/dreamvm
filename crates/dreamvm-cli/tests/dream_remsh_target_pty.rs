@@ -17,63 +17,17 @@
 //! fork-and-controlling-terminal setup outside the Rust test crate. The driver
 //! parses the terminal stream and emits plain status tokens.
 //! Hard wall-clock caps wrap every step. Skips cleanly where `/dev/ptmx`,
-//! python3, or the pinned OTP is unavailable.
+//! Python 3, or the reference OTP is unavailable.
 
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
+mod support;
 
-fn otp_erl() -> Option<PathBuf> {
-    let p = mise_otp_root()?.join("bin/erl");
-    p.is_file().then_some(p)
-}
-
-fn otp_epmd() -> Option<PathBuf> {
-    let p = mise_otp_root()?.join("bin/epmd");
-    p.is_file().then_some(p)
-}
-
-fn pinned_path() -> std::ffi::OsString {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    let base = Path::new(&home).join(".local/share/mise/installs");
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![base.join("erlang/29.0.1/bin")];
-    parts.extend(std::env::split_paths(&existing));
-    std::env::join_paths(parts).expect("join pinned PATH")
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
-
-fn python3() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("PYTHON3") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg("command -v python3")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
+use support::{dream_bin, otp_root, python3, tempdir, tool_bin, toolchain_path};
 
 fn have_ptmx() -> bool {
     Path::new("/dev/ptmx").exists()
@@ -85,17 +39,6 @@ fn free_port() -> u16 {
         .local_addr()
         .expect("local_addr")
         .port()
-}
-
-fn tempdir() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("dream-remsh-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
 }
 
 /// A child process killed (SIGTERM, then SIGKILL) on drop.
@@ -200,18 +143,18 @@ kill_child()
 /// evaluation and history recall.
 #[test]
 fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
-    let (Some(_root), Some(erl), Some(epmd), Some(py)) =
-        (mise_otp_root(), otp_erl(), otp_epmd(), python3())
-    else {
-        eprintln!("skip: remsh pty test needs the mise-pinned OTP 29.0.1 + python3");
+    let (Some(otp_root), Some(py)) = (otp_root(), python3()) else {
         return;
     };
+    let erl = tool_bin(&otp_root, "erl");
+    let epmd = tool_bin(&otp_root, "epmd");
+    let reference_path = toolchain_path(&otp_root);
     if !have_ptmx() {
         eprintln!("skip: remsh pty test needs /dev/ptmx (no PTY in this sandbox)");
         return;
     }
 
-    let dir = tempdir();
+    let dir = tempdir("remsh-target");
     let epmd_port = free_port();
     let cookie = "dream_remsh_probe_cookie";
     let unique = std::process::id();
@@ -241,7 +184,7 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
             .arg("-setcookie")
             .arg(cookie)
             .arg("-noshell")
-            .env("PATH", pinned_path())
+            .env("PATH", &reference_path)
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_SCHEDULERS", "1")
             .env("RUST_LOG", "off")
@@ -286,7 +229,7 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
         .arg(cookie)
         .arg("-remsh")
         .arg(&target_node)
-        .env("PATH", pinned_path())
+        .env("PATH", &reference_path)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("REM_SH_EXPECTED_NODE", &target_node)
         .env("RUST_LOG", "off")
@@ -331,19 +274,21 @@ fn shell_result(stdout: &str) -> [Option<String>; 4] {
 }
 
 /// DREAM as the connecting `erl -remsh` client, compared with OTP's client
-/// against the same pinned OTP target over real PTYs.
+/// against the same reference OTP target over real PTYs.
 #[test]
 fn dream_remsh_client_matches_otp_against_an_otp_target() {
-    let (Some(erl), Some(epmd), Some(py)) = (otp_erl(), otp_epmd(), python3()) else {
-        eprintln!("skip: remsh client differential needs pinned OTP 29.0.1 + python3");
+    let (Some(otp_root), Some(py)) = (otp_root(), python3()) else {
         return;
     };
+    let erl = tool_bin(&otp_root, "erl");
+    let epmd = tool_bin(&otp_root, "epmd");
+    let reference_path = toolchain_path(&otp_root);
     if !have_ptmx() {
         eprintln!("skip: remsh client differential needs /dev/ptmx");
         return;
     }
 
-    let dir = tempdir();
+    let dir = tempdir("remsh-client");
     let epmd_port = free_port();
     let cookie = "dream_remsh_client_probe_cookie";
     let unique = std::process::id();
@@ -371,7 +316,7 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
             .arg("-setcookie")
             .arg(cookie)
             .arg("-noshell")
-            .env("PATH", pinned_path())
+            .env("PATH", &reference_path)
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -402,7 +347,7 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
             .arg(&py)
             .arg(&driver)
             .args(argv)
-            .env("PATH", pinned_path())
+            .env("PATH", &reference_path)
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("REM_SH_EXPECTED_NODE", &target_node)
             .env("DREAM_SCHEDULERS", "1")
