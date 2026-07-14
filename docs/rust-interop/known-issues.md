@@ -29,12 +29,13 @@ or external BEAM tools. The remaining issue is on the production side:
 
 `dreamvm build` drives host-installed Cargo and any selected external rebar3,
 Gleam, or Mix override. Its default Mix producer uses the current DREAM
-executable. Mix build and dependency trees are isolated per producer, but
-package-manager homes, downloaded objects, external tools, and network policy
-still come from the build host. DREAM does not acquire pinned external tools,
-replay those inputs, or offer a locked offline mode. It can select an explicit
-Rust target, but `dream.build.lock` still records only the generated Cargo
-graph; each BEAM producer keeps its own native lock.
+executable, and external producers use that executable for standard Erlang and
+Elixir subprocesses. Mix build and dependency trees are isolated per producer,
+but package-manager homes, downloaded objects, other external tools, and
+network policy still come from the build host. DREAM does not acquire pinned
+external tools, replay those inputs, or offer a locked offline mode. It can
+select an explicit Rust target, but `dream.build.lock` still records only the
+generated Cargo graph; each BEAM producer keeps its own native lock.
 
 The carried runtime archives solve reconstruction of an ordinary assembled
 application. Creating a distribution with a different OTP or Elixir version

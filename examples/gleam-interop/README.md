@@ -16,8 +16,11 @@ The project keeps the boundary small:
 
 ## Run it
 
-You need a distribution build of `dreamvm` on `PATH` and the Rust, Erlang, and
-Gleam toolchains pinned by DREAM's `mise.toml`.
+You need a distribution build of `dreamvm` on `PATH`, Rust, and the Gleam
+version pinned by DREAM's `mise.toml`. During assembly, Gleam's Erlang compiler
+subprocesses run through the distribution executable, so a separate Erlang
+installation is not required. Building that distribution executable from the
+DREAM checkout has its own toolchain requirements.
 
 From this directory:
 

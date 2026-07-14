@@ -27,16 +27,21 @@ Assembly currently requires:
 The distribution executable supplies the exact OTP and Elixir archives selected
 by the runtime profile. Rebuilding an ejected project does not need OTP or
 Elixir installed. A Mix producer uses the distribution executable's own `mix`
-command unless `tool` overrides it.
+command unless `tool` overrides it. rebar3 and Gleam remain external
+producers, but their standard Erlang and Elixir subprocesses resolve through
+the distribution executable first. Selecting either producer therefore does
+not add a separate host OTP installation to the assembly requirements.
 
 Each Mix producer gets private build and dependency directories inside the
 generated workspace. Existing `_build` and `deps` directories in the source
 project are not inputs to assembly. Package-manager state is a separate build
-input: producer commands currently inherit the build process's `PATH`, `HOME`,
-`MIX_HOME`, and `HEX_HOME`, and may use the network when a locked package is
-missing. A project task that invokes `git`, `make`, a native compiler, or
-another external program needs that tool on the build host. Producer failures
-include the command and its captured output.
+input: producer commands inherit the build process's `HOME`, `MIX_HOME`, and
+`HEX_HOME`, and may use the network when a locked package is missing. Their
+`PATH` starts with private entries for the distribution executable's Erlang and
+Elixir commands, followed by the build host's `PATH`. A project task that
+invokes `git`, `make`, a native compiler, or another external program still
+needs that tool on the build host. Producer failures include the command and
+its captured output.
 
 This is the application-assembly path. Building a DREAM distribution with a
 different OTP or Elixir version still needs those inputs on the build host.
@@ -259,11 +264,16 @@ The producer runs `gleam export erlang-shipment` and consumes
 `manifest.toml`; the build fails if that file changes. `tool` defaults to
 `gleam`. The checked [Gleam interop example](../../examples/gleam-interop/)
 uses this producer to bundle a Gleam caller and a typed Rust `gen_server` in
-one executable.
+one executable. Gleam's compiler subprocesses use DREAM's `escript` and `erlc`
+commands during assembly; the Gleam executable itself remains a build-host
+input.
 
 Each producer must yield complete OTP application directories with one
 `ebin/*.app` resource and at least one `.beam` file. DREAM embeds the whole
 resolved application graph, not only the top-level project.
+The generated application exposes DREAM's documented Erlang and Elixir
+compatibility commands. It does not gain `rebar3` or `gleam` commands merely
+because those tools produced its application archives.
 
 ## Embed already-built applications
 

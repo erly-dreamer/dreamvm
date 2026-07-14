@@ -30,6 +30,41 @@ struct ResolvedMixTool {
     prefix_args: Vec<std::ffi::OsString>,
 }
 
+/// Keeps DREAM's standard language-tool names available to external producers.
+///
+/// rebar3 is an escript and Gleam starts `escript` while compiling Erlang
+/// targets. Their selected executables are build-host inputs, but those
+/// recursive Erlang commands can run through the distribution executable
+/// which is already performing assembly.
+struct ProducerToolEnvironment {
+    _guard: dreamvm_host_runtime::ChildCommandGuard,
+    path: std::ffi::OsString,
+}
+
+impl ProducerToolEnvironment {
+    fn install() -> Result<Self, BuildError> {
+        let environment = dreamvm_resources::env_store::EnvStore::from_host();
+        let guard = dreamvm_host_runtime::install_child_commands(
+            &environment,
+            &dreamvm_host_runtime::ChildCommandPolicy::current_executable(),
+            false,
+        )
+        .map_err(|error| {
+            BuildError::BadProducer(format!(
+                "cannot prepare DREAM's Erlang tools for BEAM project producers: {error}"
+            ))
+        })?
+        .expect("the standard DREAM child-command policy is not empty");
+        let path = environment
+            .get("PATH")
+            .expect("installing child commands always supplies PATH");
+        Ok(Self {
+            _guard: guard,
+            path,
+        })
+    }
+}
+
 /// Per-producer paths for mutable Mix output.
 ///
 /// Mix still owns dependency resolution and may read its configured package
@@ -248,6 +283,11 @@ impl ProducerCommand {
         }
     }
 
+    fn with_path(mut self, path: &std::ffi::OsStr) -> Self {
+        self.env.insert("PATH".into(), path.to_owned());
+        self
+    }
+
     fn label(&self) -> String {
         let args = self
             .args
@@ -264,6 +304,9 @@ pub(super) fn produce(
     manifest_dir: &Path,
     build_workspace: &Path,
 ) -> Result<ProducedApplications, BuildError> {
+    let tool_environment = (!projects.is_empty())
+        .then(ProducerToolEnvironment::install)
+        .transpose()?;
     let normalized_roots = (!projects.is_empty())
         .then(|| {
             tempfile::Builder::new()
@@ -279,6 +322,11 @@ pub(super) fn produce(
         })?;
     let mut applications = Vec::new();
     for (index, producer) in projects.iter().enumerate() {
+        let producer_path = tool_environment
+            .as_ref()
+            .expect("non-empty producer list has a tool environment")
+            .path
+            .as_os_str();
         let staging = normalized_roots
             .as_ref()
             .expect("non-empty producer list has staging")
@@ -286,13 +334,28 @@ pub(super) fn produce(
             .join(index.to_string());
         match producer {
             BeamProjectSection::Mix(producer) => {
-                applications.extend(run_mix_producer(producer, manifest_dir, &staging)?);
+                applications.extend(run_mix_producer(
+                    producer,
+                    manifest_dir,
+                    &staging,
+                    producer_path,
+                )?);
             }
             BeamProjectSection::Rebar3(producer) => {
-                applications.extend(run_rebar3_producer(producer, manifest_dir, &staging)?);
+                applications.extend(run_rebar3_producer(
+                    producer,
+                    manifest_dir,
+                    &staging,
+                    producer_path,
+                )?);
             }
             BeamProjectSection::Gleam(producer) => {
-                applications.extend(run_gleam_producer(producer, manifest_dir, &staging)?);
+                applications.extend(run_gleam_producer(
+                    producer,
+                    manifest_dir,
+                    &staging,
+                    producer_path,
+                )?);
             }
         }
     }
@@ -306,12 +369,14 @@ fn run_rebar3_producer(
     producer: &Rebar3ProjectSection,
     manifest_dir: &Path,
     normalized_root: &Path,
+    producer_path: &std::ffi::OsStr,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "rebar3", "rebar.config")?;
     let tool = resolve_tool(manifest_dir, &producer.tool);
     let lock_path = project.join("rebar.lock");
     let lock_before = read_lock(&lock_path, "rebar3")?;
-    let command = ProducerCommand::rebar3(tool, &project, &producer.profile);
+    let command =
+        ProducerCommand::rebar3(tool, &project, &producer.profile).with_path(producer_path);
     let result = run_producer_command(&command, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "rebar3")?;
     result?;
@@ -329,6 +394,7 @@ fn run_gleam_producer(
     producer: &GleamProjectSection,
     manifest_dir: &Path,
     normalized_root: &Path,
+    producer_path: &std::ffi::OsStr,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Gleam", "gleam.toml")?;
     let tool = resolve_tool(manifest_dir, &producer.tool);
@@ -341,7 +407,7 @@ fn run_gleam_producer(
             lock_path.display()
         )));
     }
-    let command = ProducerCommand::gleam(tool, &project);
+    let command = ProducerCommand::gleam(tool, &project).with_path(producer_path);
     let result = run_producer_command(&command, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Gleam")?;
     result?;
@@ -359,14 +425,20 @@ fn run_mix_producer(
     producer: &MixProjectSection,
     manifest_dir: &Path,
     normalized_root: &Path,
+    producer_path: &std::ffi::OsStr,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Mix", "mix.exs")?;
     let tool = resolve_mix_tool(manifest_dir, producer.tool.as_deref())?;
     let workspace = MixProducerWorkspace::create_beside(normalized_root)?;
     let lock_path = project.join("mix.lock");
     let lock_before = read_lock(&lock_path, "Mix")?;
-    let has_dependencies =
-        mix_project_has_dependencies(&tool, &project, &workspace, producer.timeout_seconds)?;
+    let has_dependencies = mix_project_has_dependencies(
+        &tool,
+        &project,
+        &workspace,
+        producer.timeout_seconds,
+        producer_path,
+    )?;
     if lock_before.is_none() && has_dependencies {
         return Err(BuildError::BadProducer(format!(
             "Mix project {} declares dependencies but has no {}; run `mix deps.get`, review the resulting lock, and rebuild",
@@ -377,13 +449,15 @@ fn run_mix_producer(
 
     if has_dependencies {
         let deps =
-            ProducerCommand::mix(&tool, &project, &workspace, &["deps.get", "--check-locked"]);
+            ProducerCommand::mix(&tool, &project, &workspace, &["deps.get", "--check-locked"])
+                .with_path(producer_path);
         let deps_result = run_producer_command(&deps, producer.timeout_seconds);
         ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
         deps_result?;
     }
 
-    let compile = ProducerCommand::mix(&tool, &project, &workspace, &["compile"]);
+    let compile =
+        ProducerCommand::mix(&tool, &project, &workspace, &["compile"]).with_path(producer_path);
     let compile_result = run_producer_command(&compile, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
     compile_result?;
@@ -709,8 +783,10 @@ fn mix_project_has_dependencies(
     project: &Path,
     workspace: &MixProducerWorkspace,
     timeout_seconds: u64,
+    producer_path: &std::ffi::OsStr,
 ) -> Result<bool, BuildError> {
-    let command = ProducerCommand::mix(tool, project, workspace, &["deps", "--all"]);
+    let command =
+        ProducerCommand::mix(tool, project, workspace, &["deps", "--all"]).with_path(producer_path);
     let output = execute_producer_command(
         &command,
         ProducerExecution::from_timeout_seconds(timeout_seconds),
@@ -1333,6 +1409,7 @@ mod tests {
             },
             Path::new("/unused"),
             normalized.path(),
+            &std::env::var_os("PATH").unwrap_or_default(),
         )
         .unwrap();
 
@@ -1379,6 +1456,7 @@ mod tests {
             },
             Path::new("/unused"),
             normalized.path(),
+            &std::env::var_os("PATH").unwrap_or_default(),
         )
         .unwrap();
 
@@ -1489,6 +1567,7 @@ fi
             },
             Path::new("/unused"),
             normalized.path(),
+            &std::env::var_os("PATH").unwrap_or_default(),
         )
         .unwrap();
 
@@ -1542,6 +1621,7 @@ fi
             },
             Path::new("/unused"),
             normalized.path(),
+            &std::env::var_os("PATH").unwrap_or_default(),
         )
         .unwrap();
 
@@ -1570,6 +1650,7 @@ fi
             project.path(),
             &workspace,
             crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
+            &std::env::var_os("PATH").unwrap_or_default(),
         )
         .unwrap_err();
 

@@ -1085,8 +1085,10 @@ fn option_string(value: Option<&str>) -> String {
 
 An omitted Mix tool uses this executable's `mix` command. Explicit Mix tools,
 rebar3, and Gleam must be installed while assembling the executable. The
-resulting executable contains the produced OTP applications and does not need
-those build tools at runtime."#)]
+distribution executable supplies standard Erlang and Elixir commands used by
+those producers. Other programs started by project tasks must be on the build
+host PATH. The resulting executable contains the produced OTP applications,
+not the producer tools."#)]
 pub struct BuildArgs {
     /// The build manifest. Default: `dream.build.toml` in the current
     /// directory.

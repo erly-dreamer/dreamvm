@@ -100,6 +100,27 @@ fn copy_tool(source: &Path, destination: &Path) {
     std::fs::set_permissions(destination, permissions).expect("preserve build tool permissions");
 }
 
+fn host_path_without_beam_tools() -> std::ffi::OsString {
+    // Cargo and native linkers remain on the build-host PATH. The manifest
+    // names external producers by absolute path, while their recursive Erlang
+    // and Elixir commands must return to DREAM.
+    let language_tools = ["erl", "erlc", "escript", "elixir", "mix", "rebar3", "gleam"];
+    let directories = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|directory| {
+            !language_tools
+                .iter()
+                .any(|tool| directory.join(tool).is_file())
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        directories
+            .iter()
+            .any(|directory| directory.join("cargo").is_file()),
+        "the producer acceptance test still needs Cargo on its build-only PATH"
+    );
+    std::env::join_paths(directories).expect("build-only PATH must be representable")
+}
+
 #[test]
 #[ignore = "builds one release executable with the pinned BEAM toolchains and Hex cache"]
 fn every_application_source_builds_one_executable_without_build_inputs() {
@@ -117,6 +138,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
     let mix = pinned_mix();
     copy_tool(&pinned_rebar3(), &rebar3);
     copy_tool(&pinned_gleam(), &gleam);
+    let build_host_path = host_path_without_beam_tools();
 
     let manifest = workspace.join("dream.build.toml");
     let output = workspace.join("dist/dreamvm");
@@ -137,6 +159,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
         .arg(&manifest)
         .args(["--output"])
         .arg(&output)
+        .env("PATH", build_host_path)
         .timeout(Duration::from_secs(1800));
     let built = build.output().expect("assemble release executable");
     assert!(
@@ -151,7 +174,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
     std::fs::copy(&output, &binary).expect("copy only assembled executable");
     std::fs::remove_dir_all(&workspace).expect("remove every source, tool, and build input");
 
-    let eval = "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), Names=[binary_to_list(maps:get(name,A))||A<-Apps], Natives=maps:get(natives,Info), {ok,_}=dreamvm:spawn_native(supervised_counter,[],counter), io:format(\"APPS=~s~nNATIVES=~p~nEXPLICIT=~p~nREBAR=~p~nGLEAM=~p~nMIX=~p~nRUST=~p~n\",[lists:join($,,Names),Natives,bundle_probe:probe(),dream_rebar_fixture:probe(),dream_gleam_fixture:probe(),'Elixir.MixProducerProbe':full_probe(),gen_server:call(counter,{increment,7})]), halt(0).";
+    let eval = "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), Names=[binary_to_list(maps:get(name,A))||A<-Apps], Natives=maps:get(natives,Info), {ok,_}=dreamvm:spawn_native(supervised_counter,[],counter), io:format(\"APPS=~s~nNATIVES=~p~nEXPLICIT=~p~nREBAR=~p~nGLEAM=~p~nMIX=~p~nRUST=~p~nEXTERNAL_TOOLS=~p~n\",[lists:join($,,Names),Natives,bundle_probe:probe(),dream_rebar_fixture:probe(),dream_gleam_fixture:probe(),'Elixir.MixProducerProbe':full_probe(),gen_server:call(counter,{increment,7}),{os:find_executable(\"rebar3\"),os:find_executable(\"gleam\")}]), halt(0).";
     let mut runtime = assert_cmd::Command::new(&binary);
     runtime
         .args(["erl", "-noshell", "-eval", eval])
@@ -176,8 +199,8 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
         "dream_rebar_fixture",
         "dream_gleam_dep",
         "dream_gleam_fixture",
+        "mix_producer_dependency",
         "mix_producer_probe",
-        "telemetry",
     ] {
         assert!(
             stdout.contains(application),
@@ -207,6 +230,10 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
     assert!(
         stdout.contains("RUST={count,7}"),
         "BEAM code did not call the linked Rust gen_server: {stdout}"
+    );
+    assert!(
+        stdout.contains("EXTERNAL_TOOLS={false,false}"),
+        "build-time rebar3 or Gleam leaked into the runtime command set: {stdout}"
     );
     assert_eq!(
         std::fs::read_dir(&clean)
