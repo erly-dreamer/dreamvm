@@ -55,9 +55,10 @@ the arity.
 
 Every item inside the module needs `#[import]` or `#[import(inline)]`. The
 body-less declarations cannot be async, take `self`, or be generic. Plain
-imports generate both `quote` and `quote_async`; the declaration remains an
-ordinary function signature because the macro owns both implementations.
-Visibility and rustdoc comments on the module and functions are preserved.
+imports generate `quote`, `quote_async`, and `quote_fiber`; the declaration
+remains an ordinary function signature because the macro owns all three
+implementations. Visibility and rustdoc comments on the module and functions
+are preserved.
 
 The checked [embedded-rules example](../../examples/embedded-rules/) uses this
 declaration against an Erlang module compiled into a live DREAM VM. That module
@@ -182,6 +183,24 @@ future is dropped, DREAM cancels the isolated helper process. The timeout begins
 after Rust arguments have been encoded and bounds VM execution plus the reply
 wait.
 
+### Call a typed import from a fiber
+
+Use the generated `_fiber` wrapper from a scheduler fiber:
+
+```rust
+let quote = pricing::quote_fiber(
+    fiber,
+    sku,
+    quantity,
+    std::time::Duration::from_secs(2),
+)?;
+```
+
+The wrapper parks the fiber while the isolated BEAM process runs. It preserves
+the same typed arguments, decoded return value, timeout, cancellation, and
+`ImportError` contract as the async wrapper. Use `Fiber::eval` instead when the
+MFA is dynamic or its argument shapes are not worth declaring as an import.
+
 ### Call from synchronous host code
 
 The wrapper without the `_async` suffix uses the blocking isolated runner:
@@ -258,13 +277,15 @@ The variants are:
   stacktrace;
 - `InlineSuspended`: inline code attempted to suspend;
 - `Timeout`: the host's timeout elapsed;
+- `Unavailable`: the selected process context has no BEAM engine;
 - `Decode`: the success term did not decode as the declared Rust type;
 - `Dispatch`: the call could not be submitted to the VM;
 - `Closed`: the VM stopped before replying; and
 - `InvalidReply`: the runtime returned an invalid transport envelope.
 
-`Timeout` is returned by generated `_async` wrappers when their supplied
-deadline elapses. Blocking and inline wrappers have no timeout parameter.
+`Timeout` is returned by generated `_async` and `_fiber` wrappers when their
+supplied deadline elapses. Blocking and inline wrappers have no timeout
+parameter.
 
 An `undef` raised deeper inside an existing import is `Raised`, not `Undef`.
 DREAM checks that the first stack frame names the declared target before using

@@ -37,7 +37,7 @@ use dreamvm_messaging::{ReplyHost, Request};
 use dreamvm_nif::BeamException;
 #[cfg(feature = "beam")]
 use dreamvm_nif::imports::{
-    AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportError,
+    AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportError, raised_import_error,
 };
 use dreamvm_nif::{
     ConvError, Decode, Encode, OwnedTerm, TermBuilder, TermRef, encode_owned_to_term,
@@ -2553,12 +2553,7 @@ impl AsyncImportHost for Node {
 fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportError {
     match e {
         EvalError::Timeout => ImportError::Timeout,
-        EvalError::Raised(exception) if undef_names_target(&exception, reg) => ImportError::Undef {
-            module: reg.module.to_string(),
-            function: reg.function.to_string(),
-            arity: reg.arity,
-        },
-        EvalError::Raised(exception) => ImportError::Raised(exception),
+        EvalError::Raised(exception) => raised_import_error(exception, reg),
         EvalError::Dispatch(source) => ImportError::Dispatch {
             source: Box::new(source),
         },
@@ -2566,27 +2561,6 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
         EvalError::Decode(error) => ImportError::Decode(error),
         EvalError::InvalidReply(detail) => ImportError::InvalidReply { detail },
     }
-}
-
-/// Whether an exception is `error:undef` with a first stacktrace frame naming
-/// the import's own target `M:F`.
-#[cfg(feature = "beam")]
-fn undef_names_target(exception: &BeamException, reg: &BeamImportRegistration) -> bool {
-    if exception.class != ExceptionClass::Error
-        || !matches!(exception.reason.borrow().raw().view(), ReprView::Atom(a)
-            if a.atom().as_str() == "undef")
-    {
-        return false;
-    }
-    let ReprView::Cons(head, _tail) = exception.stacktrace.borrow().raw().view() else {
-        return false;
-    };
-    let ReprView::Tuple(entry) = head.view() else {
-        return false;
-    };
-    entry.len() >= 3
-        && matches!(entry[0].view(), ReprView::Atom(m) if m.atom().as_str() == reg.module)
-        && matches!(entry[1].view(), ReprView::Atom(f) if f.atom().as_str() == reg.function)
 }
 
 /// Encode each arg through the codec and DETACH it off-heap, so the resulting

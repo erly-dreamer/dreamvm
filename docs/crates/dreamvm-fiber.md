@@ -70,6 +70,7 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - typed local `multi_call`;
 - `monitor_nodes`, with typed node-up and node-down deliveries;
 - crash-isolated `eval` and `eval_terms` with a finite deadline;
+- generated typed BEAM imports through each import's `_fiber` wrapper;
 - `pg_monitor`, including typed membership updates through `Delivery`.
 
 `send` uses the process table's normal routing. Remote pids become distributed
@@ -94,6 +95,11 @@ reason, and stacktrace. Timeout or fiber exit kills the runner, so abandoned
 work does not survive its owner. `eval_terms` accepts heterogeneous
 `OwnedTerm` arguments and returns an owned term. A native-only runtime returns
 `FiberEvalError::Unavailable`.
+
+A generated `_fiber` import uses that same runner while preserving the
+import's declared argument and return types. Missing targets, raised
+exceptions, timeouts, and reply decode failures use the same `ImportError`
+contract as the generated async and blocking wrappers.
 
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
 sender-side `erlang:trace/3` event before delivery.

@@ -39,6 +39,9 @@ use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
     classify_with_kernel,
 };
+use dreamvm_nif::imports::{
+    BeamImportRegistration, FiberImportHost, ImportError, raised_import_error,
+};
 use dreamvm_nif::{
     BeamException, Decode, Encode, OwnedTerm, TermRef, encode_owned_to_term, encode_to_term,
 };
@@ -877,6 +880,23 @@ impl<'y> Fiber<'y> {
             Dest::NameOnNode(name, node) => Ok(Term::tuple2(Term::atom(name), Term::atom(node))),
             Dest::Global(_) | Dest::Via(..) => unreachable!("resolver destinations split above"),
         }
+    }
+}
+
+impl FiberImportHost for Fiber<'_> {
+    fn invoke_import_fiber(
+        &mut self,
+        reg: &BeamImportRegistration,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, ImportError> {
+        self.eval_terms(reg.module, reg.function, args, timeout)
+            .map_err(|error| match error {
+                EvalError::Unavailable => ImportError::Unavailable,
+                EvalError::Timeout => ImportError::Timeout,
+                EvalError::Raised(exception) => raised_import_error(exception, reg),
+                EvalError::Decode(error) => ImportError::Decode(error),
+            })
     }
 }
 

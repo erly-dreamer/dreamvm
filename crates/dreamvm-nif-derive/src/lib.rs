@@ -1395,8 +1395,9 @@ fn import_return_type(ret: &ReturnType) -> syn::Result<TokenStream2> {
 /// Generate typed Rust calls for a BEAM module.
 ///
 /// Each plain `#[import]` declaration generates a blocking function with the
-/// declared name and an asynchronous `<name>_async` function whose last
-/// argument is a timeout. Both run on an isolated BEAM process through `Node`.
+/// declared name, an asynchronous `<name>_async` function, and a
+/// `<name>_fiber` function. The latter two take a timeout. All three run on an
+/// isolated BEAM process through their respective host context.
 /// An `#[import(inline)]` declaration generates only the declared function and
 /// requires an `EnvImportHost`, so it can run on the calling BEAM process.
 /// Every generated function returns `Result<DeclaredType, ImportError>`.
@@ -1457,14 +1458,19 @@ fn expand_beam_module(
 
         let fn_name = &f.sig.ident;
         let async_fn_name = format_ident!("{}_async", fn_name);
-        if !inline && declared_names.contains(&async_fn_name.to_string()) {
-            return Err(syn::Error::new_spanned(
-                fn_name,
-                format!(
-                    "cannot generate `{async_fn_name}` for `{fn_name}` because the module already \
-                     declares that name"
-                ),
-            ));
+        let fiber_fn_name = format_ident!("{}_fiber", fn_name);
+        if !inline {
+            for generated_name in [&async_fn_name, &fiber_fn_name] {
+                if declared_names.contains(&generated_name.to_string()) {
+                    return Err(syn::Error::new_spanned(
+                        fn_name,
+                        format!(
+                            "cannot generate `{generated_name}` for `{fn_name}` because the module \
+                             already declares that name"
+                        ),
+                    ));
+                }
+            }
         }
         let fn_vis = &f.vis;
         let fn_docs = f.attrs.iter().filter(|attr| attr.path().is_ident("doc"));
@@ -1528,6 +1534,8 @@ fn expand_beam_module(
         } else {
             let async_arg_decls = arg_decls.clone();
             let async_arg_encodes = arg_encodes.clone();
+            let fiber_arg_decls = arg_decls.clone();
+            let fiber_arg_encodes = arg_encodes.clone();
             quote! {
                 #(#fn_docs)*
                 #fn_vis fn #fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
@@ -1558,6 +1566,27 @@ fn expand_beam_module(
                         __args,
                         __timeout,
                     ).await
+                }
+
+                #[doc = concat!("Call [`", stringify!(#fn_name),
+                    "`] from a scheduler fiber on an isolated BEAM process.")]
+                #[doc = ""]
+                #[doc = "The fiber parks until the call returns or its timeout expires. Exiting the fiber cancels the helper process."]
+                #fn_vis fn #fiber_fn_name<__H: dreamvm_nif::imports::FiberImportHost>(
+                    host: &mut __H,
+                    #(#fiber_arg_decls,)*
+                    __timeout: ::core::time::Duration,
+                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
+                    let __args: ::std::vec::Vec<dreamvm_nif::OwnedTerm> =
+                        ::std::vec![ #(
+                            dreamvm_nif::OwnedTerm::from_raw(&#fiber_arg_encodes)
+                        ),* ];
+                    dreamvm_nif::imports::invoke_and_decode_fiber(
+                        host,
+                        &#reg_name,
+                        __args,
+                        __timeout,
+                    )
                 }
             }
         };

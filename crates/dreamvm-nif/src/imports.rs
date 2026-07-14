@@ -12,10 +12,10 @@
 //!   each import emits as a `static` and submits to an [`inventory`] set, so the
 //!   whole registered import surface is walkable at boot without a global mutex
 //!   or an init call.
-//! - [`BlockingImportHost`], [`AsyncImportHost`], and [`InlineImportHost`] are
-//!   the execution-specific seams used by generated wrappers. Applications
-//!   pass a public host such as `Node` or `EnvImportHost`; they do not implement
-//!   these term-level traits.
+//! - [`BlockingImportHost`], [`AsyncImportHost`], [`FiberImportHost`], and
+//!   [`InlineImportHost`] are the execution-specific seams used by generated
+//!   wrappers. Applications pass a public host such as `Node`, `Fiber`, or
+//!   `EnvImportHost`; they do not implement these term-level traits.
 //! - [`NativeImportState`] -- one VM's boot/reload diagnostics and strict-mode
 //!   posture. The link-time registration inventory remains process-wide and
 //!   immutable; mutable validation results never do.
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::__private::Term;
-use crate::{BeamException, ConvError, OwnedTerm};
+use crate::{BeamException, ConvError, ExceptionClass, OwnedTerm};
 
 /// Why a typed import did not produce its value.
 ///
@@ -60,6 +60,9 @@ pub enum ImportError {
     },
     /// The caller-supplied timeout elapsed before a reply arrived.
     Timeout,
+    /// The selected process context belongs to a runtime without a BEAM
+    /// engine, so it cannot execute an imported MFA.
+    Unavailable,
     /// The reply arrived but did not decode into the requested Rust type.
     Decode(ConvError),
     /// The call could not be dispatched onto the VM.
@@ -95,6 +98,7 @@ impl std::fmt::Display for ImportError {
                  the caller's stack (demote it off `inline`)"
             ),
             Self::Timeout => f.write_str("import timed out"),
+            Self::Unavailable => f.write_str("import requires a BEAM-enabled runtime"),
             Self::Decode(e) => write!(f, "import reply decode failed: {e}"),
             Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
             Self::Closed => f.write_str("import reply channel closed with no value"),
@@ -184,6 +188,19 @@ pub trait AsyncImportHost {
     ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_;
 }
 
+/// The scheduler-fiber isolated-eval seam used by generated `*_fiber`
+/// wrappers.
+#[doc(hidden)]
+pub trait FiberImportHost {
+    /// Run the MFA on a crash-isolated helper while parking this fiber.
+    fn invoke_import_fiber(
+        &mut self,
+        reg: &BeamImportRegistration,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, ImportError>;
+}
+
 /// The in-scheduler apply seam used only by `#[import(inline)]` wrappers.
 #[doc(hidden)]
 pub trait InlineImportHost {
@@ -220,6 +237,19 @@ pub async fn invoke_and_decode_async<T: crate::Decode, H: AsyncImportHost>(
     outcome.decode::<T>().map_err(ImportError::Decode)
 }
 
+/// Invoke an import from a scheduler fiber and decode its result.
+/// Generated-code seam.
+#[doc(hidden)]
+pub fn invoke_and_decode_fiber<T: crate::Decode, H: FiberImportHost>(
+    host: &mut H,
+    reg: &BeamImportRegistration,
+    args: Vec<OwnedTerm>,
+    timeout: Duration,
+) -> Result<T, ImportError> {
+    let outcome = host.invoke_import_fiber(reg, args, timeout)?;
+    outcome.decode::<T>().map_err(ImportError::Decode)
+}
+
 /// Invoke an inline import and decode its result. Generated-code seam.
 #[doc(hidden)]
 pub fn invoke_inline_and_decode<T: crate::Decode, H: InlineImportHost>(
@@ -231,6 +261,45 @@ pub fn invoke_inline_and_decode<T: crate::Decode, H: InlineImportHost>(
     crate::TermRef::new(&outcome)
         .decode::<T>()
         .map_err(ImportError::Decode)
+}
+
+/// Classify a raised isolated import.
+///
+/// An `error:undef` whose first stack frame names the registered target is a
+/// stale import. An `undef` raised deeper in the callee remains the callee's
+/// exception. Node and fiber hosts share this classifier so their generated
+/// wrappers cannot disagree.
+#[doc(hidden)]
+pub fn raised_import_error(exception: BeamException, reg: &BeamImportRegistration) -> ImportError {
+    if undef_names_target(&exception, reg) {
+        ImportError::Undef {
+            module: reg.module.to_string(),
+            function: reg.function.to_string(),
+            arity: reg.arity,
+        }
+    } else {
+        ImportError::Raised(exception)
+    }
+}
+
+fn undef_names_target(exception: &BeamException, reg: &BeamImportRegistration) -> bool {
+    use dreamvm_term::ReprView;
+
+    if exception.class != ExceptionClass::Error
+        || !matches!(exception.reason.borrow().raw().view(), ReprView::Atom(a)
+            if a.atom().as_str() == "undef")
+    {
+        return false;
+    }
+    let ReprView::Cons(head, _tail) = exception.stacktrace.borrow().raw().view() else {
+        return false;
+    };
+    let ReprView::Tuple(entry) = head.view() else {
+        return false;
+    };
+    entry.len() >= 3
+        && matches!(entry[0].view(), ReprView::Atom(m) if m.atom().as_str() == reg.module)
+        && matches!(entry[1].view(), ReprView::Atom(f) if f.atom().as_str() == reg.function)
 }
 
 // ---------------------------------------------------------------------------

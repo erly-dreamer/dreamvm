@@ -7,11 +7,12 @@
 
 #![cfg(feature = "beam")]
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc::channel};
+use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::SchedulerRuntime;
+use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_nif::{ImportError, beam_module};
 use dreamvm_sched::Scheduler;
@@ -87,6 +88,50 @@ fn generated_async_import_round_trips_and_honors_its_timeout() {
         let timed_out = probe::slow_async(vm.node(), std::time::Duration::from_millis(25)).await;
         assert!(matches!(timed_out, Err(ImportError::Timeout)));
     });
+
+    drop(vm);
+}
+
+#[test]
+fn generated_fiber_import_parks_and_preserves_the_import_error_contract() {
+    let vm = boot();
+    let (tx, rx) = channel();
+
+    vm.node()
+        .spawn_process_blocking(ProcessSpec::fiber(
+            erly_symbols::Atom::from_utf8(b"typed_import_fiber").expect("valid atom"),
+            move |fiber| {
+                // Complete the spawn handshake before the body parks in its
+                // first outbound import.
+                let _ = fiber.try_recv::<u8>();
+
+                let sum = probe::add_fiber(fiber, 7, 35, Duration::from_secs(1))
+                    .expect("fiber import add/2");
+                let missing = matches!(
+                    probe::gone_fiber(fiber, 1, Duration::from_secs(1)),
+                    Err(ImportError::Undef { .. })
+                );
+                let deep_undef = matches!(
+                    probe::deep_undef_fiber(fiber, Duration::from_secs(1)),
+                    Err(ImportError::Raised(_))
+                );
+                let timed_out = matches!(
+                    probe::slow_fiber(fiber, Duration::from_millis(25)),
+                    Err(ImportError::Timeout)
+                );
+
+                tx.send((sum, missing, deep_undef, timed_out))
+                    .expect("test receiver remains alive");
+                Ok(())
+            },
+        ))
+        .expect("spawn fiber import caller");
+
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("fiber import caller reports its outcomes"),
+        (42, true, true, true)
+    );
 
     drop(vm);
 }

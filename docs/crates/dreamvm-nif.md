@@ -104,9 +104,9 @@ link time. Runtime hosts implement separate doc-hidden seams for blocking
 isolated calls, asynchronous isolated calls, inline apply, and component-level
 application environment reads. Through `dreamvm-native`, generated application
 environment accessors instead accept the same `&mut dyn EnvOps` as an
-environment-aware BIF. Generated plain imports provide blocking and `_async`
-wrappers; generated inline imports accept only an in-scheduler host. The
-immutable import inventory is process-wide; every VM owns a separate
+environment-aware BIF. Generated plain imports provide blocking, `_async`, and
+`_fiber` wrappers; generated inline imports accept only an in-scheduler host.
+The immutable import inventory is process-wide; every VM owns a separate
 `NativeImportState` for strict posture and dangling-import diagnostics. Boot
 validates through the target scheduler, and every module visibility path
 (explicit load, autoload, atomic load, and reload) revalidates that VM's state.

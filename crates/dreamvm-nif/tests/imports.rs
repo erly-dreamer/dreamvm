@@ -16,8 +16,8 @@
 
 use dreamvm_nif::__private::Term;
 use dreamvm_nif::imports::{
-    AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportTargetStatus,
-    InlineImportHost, NativeImportState, registered_imports,
+    AsyncImportHost, BeamImportRegistration, BlockingImportHost, FiberImportHost,
+    ImportTargetStatus, InlineImportHost, NativeImportState, registered_imports,
 };
 use dreamvm_nif::{ImportError, OwnedTerm, TermRef, beam_module, encode_to_term};
 
@@ -75,6 +75,19 @@ impl AsyncImportHost for MockHost {
     }
 }
 
+impl FiberImportHost for MockHost {
+    fn invoke_import_fiber(
+        &mut self,
+        reg: &BeamImportRegistration,
+        args: Vec<OwnedTerm>,
+        _timeout: std::time::Duration,
+    ) -> Result<OwnedTerm, ImportError> {
+        let args: Vec<Term> = args.into_iter().map(OwnedTerm::into_raw).collect();
+        self.invoke_import(reg, &args)
+            .map(|term| OwnedTerm::from_raw(&term))
+    }
+}
+
 struct InlineHost;
 
 impl InlineImportHost for InlineHost {
@@ -124,6 +137,15 @@ fn eval_import_generates_an_async_wrapper_with_a_timeout() {
         3,
         std::time::Duration::from_secs(1),
     ));
+}
+
+#[test]
+fn eval_import_generates_a_fiber_wrapper_with_a_timeout() {
+    let mut host = MockHost;
+    assert_eq!(
+        arith::add_fiber(&mut host, 2, 3, std::time::Duration::from_secs(1),).unwrap(),
+        5
+    );
 }
 
 #[test]

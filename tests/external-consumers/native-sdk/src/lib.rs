@@ -202,6 +202,15 @@ pub async fn beam_length(
     beam::length_async(node, values, timeout).await
 }
 
+/// Call the same generated import while parking a scheduler fiber.
+pub fn beam_length_from_fiber(
+    fiber: &mut Fiber<'_>,
+    values: Vec<u64>,
+    timeout: std::time::Duration,
+) -> Result<u64, ImportError> {
+    beam::length_fiber(fiber, values, timeout)
+}
+
 /// Evaluate a dynamic MFA whose argument and reply shapes are not fixed by a
 /// Rust protocol type.
 pub async fn eval_open_terms(
