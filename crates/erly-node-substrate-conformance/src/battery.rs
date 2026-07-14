@@ -1,26 +1,29 @@
 //! The cross-substrate conformance battery: the executable spec of
 //! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate).
 //!
-//! Each scenario drives a fixed op sequence through a [`ConformanceSubject`] and
-//! asserts the OTP-faithful observable outcome. Running the *same* battery
-//! against every substrate is what guards the independently-implemented OTP
-//! process semantics against drift (`erly-node-blocking`, `erly-node-tokio`, and
-//! -- post-v0.5 -- DREAM each hand-roll the rules; the rules cannot be shared,
-//! see `docs/by-design.md`). Because each scenario pins the OTP-correct value
-//! (cited to OTP source) rather than merely asserting two substrates *agree*, a
-//! shared regression fails the battery too, not only a divergence.
+//! Each scenario drives a fixed op sequence through a
+//! [`ConformanceSubject`] and asserts the OTP-correct observable
+//! outcome. Running the same battery against every substrate guards
+//! the independently-implemented OTP process semantics against drift
+//! (`erly-node-blocking` and `erly-node-tokio` each hand-roll the
+//! rules; the rules cannot be shared). Because each scenario pins the
+//! OTP-correct value (cited to OTP source) rather than merely
+//! asserting two substrates agree, a shared regression fails the
+//! battery too, not only a divergence.
 //!
 //! The battery is split into three tiers:
 //!
-//! - [`run_identity`] -- identity / liveness / registry ops, observed through
-//!   return values. Every substrate runs it, including the no-delivery
-//!   [`StubSubstrate`](crate::StubSubstrate).
-//! - the signal tier (exit / link / monitor / terminate), observed through
-//!   mailbox delivery -- real substrates only.
-//! - [`run_timers`] -- the timer contract, observed through return values (like
-//!   the identity tier). Every substrate runs it: the real nodes report
-//!   [`TimerError::Unsupported`], the timer-capable stub proves the supported
-//!   path. Delivery / cancel-timing semantics live in `tests/timer_delivery.rs`.
+//! - [`run_identity`]: identity, liveness, and registry ops, observed
+//!   through return values. Every substrate runs it, including the
+//!   no-delivery [`StubSubstrate`](crate::StubSubstrate).
+//! - the signal tier ([`run_signals`]): exit, link, monitor, and
+//!   terminate semantics, observed through mailbox delivery. Real
+//!   substrates only.
+//! - [`run_timers`]: the timer contract, observed through return
+//!   values like the identity tier. Every substrate runs it: the real
+//!   nodes report [`TimerError::Unsupported`], the timer-capable stub
+//!   proves the supported path. Delivery and cancel-timing semantics
+//!   live in `tests/timer_delivery.rs`.
 
 use erly_etf::Term;
 use erly_node_substrate::{
@@ -42,13 +45,14 @@ fn trapping() -> SpawnOptions {
     SpawnOptions { trap_exit: true }
 }
 
-/// Identity / liveness / registry conformance.
+/// Identity, liveness, and registry conformance.
 ///
-/// These scenarios observe through the substrate's *return values*
-/// (`is_local_pid`, `is_process_alive`, `whereis`), never through mailbox
-/// delivery, so every `NodeSubstrate` impl runs them -- including the
-/// [`StubSubstrate`](crate::StubSubstrate), whose signal ops are recorded
-/// no-ops but whose identity / registry table is faithful.
+/// These scenarios observe through the substrate's return values
+/// (`is_local_pid`, `is_process_alive`, `whereis`), never through
+/// mailbox delivery, so every `NodeSubstrate` impl runs them,
+/// including the [`StubSubstrate`](crate::StubSubstrate), whose
+/// signal ops are recorded no-ops but whose identity and registry
+/// table mirrors the OTP contract.
 pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
     fresh_spawn_classifies_local_and_alive(subject);
     remote_pid_classifies_not_local_but_alive(subject);
@@ -76,9 +80,10 @@ pub fn fresh_spawn_classifies_local_and_alive<C: ConformanceSubject>(subject: &m
     );
 }
 
-/// A pid on a deliberately-different node: not local, but reads as alive -- the
-/// owning node is authoritative for remote liveness, so the substrate does not
-/// claim a remote process is dead (matching `global:where/1`).
+/// A pid on a deliberately different node: not local, but reads as
+/// alive. The owning node is authoritative for remote liveness, so
+/// the substrate does not claim a remote process is dead (matching
+/// `global:where/1`).
 pub fn remote_pid_classifies_not_local_but_alive<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let own_creation = own_creation_of(s);
@@ -152,9 +157,10 @@ pub fn spawn_local_named_atomically_registers<C: ConformanceSubject>(subject: &m
     );
 }
 
-/// `register(undefined, _)` is rejected: OTP `register.c::erts_register_name`
-/// rejects the `undefined` atom specifically -- it is OTP's "no name"
-/// sentinel that `whereis/1` returns to signal absence.
+/// `register(undefined, _)` is rejected: OTP
+/// `register.c::erts_register_name` rejects the `undefined` atom
+/// specifically. It is OTP's "no name" sentinel that `whereis/1`
+/// returns to signal absence.
 pub fn register_undefined_name_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (pid, _mb) = s.spawn_local(SpawnOptions::default()).expect("spawn_local");
@@ -219,24 +225,26 @@ fn own_creation_of<S: NodeSubstrate>(s: &mut S) -> u32 {
     probe.creation()
 }
 
-/// Exit / link / monitor / terminate conformance, observed through mailbox
-/// delivery.
+/// Exit, link, monitor, and terminate conformance, observed through
+/// mailbox delivery.
 ///
-/// Each scenario asserts the OTP-faithful observation a watching / linked /
-/// trapping process makes when another process terminates. Subjects must deliver
-/// real signals (the [`StubSubstrate`](crate::StubSubstrate)'s signal ops are
-/// recorded no-ops, so it does **not** run this tier).
+/// Each scenario asserts the OTP-correct observation a watching,
+/// linked, or trapping process makes when another process
+/// terminates. Subjects must deliver real signals (the
+/// [`StubSubstrate`](crate::StubSubstrate)'s signal ops are recorded
+/// no-ops, so it does not run this tier).
 ///
 /// # Coverage boundary
 ///
-/// The signal tier covers the full OTP exit-signal rule set -- `normal`
-/// (ignored by a non-trapping target), `kill` (untrappable, rewritten to
-/// `killed`), and arbitrary reasons -- across both direct `exit` and link
-/// propagation, plus link target resolution, plus monitor `DOWN` (by pid and
-/// by local registered name) and the trap-exit message path, plus the basic
-/// `send` round-trip in both pid-targeted and name-targeted forms, plus the
-/// reply-tier round-trips (`reply_gen_call` and `reply_spawn_request`), which
-/// pin that both ops are infallible across all conforming substrates.
+/// The signal tier covers the full OTP exit-signal rule set: `normal`
+/// (ignored by a non-trapping target), `kill` (untrappable, rewritten
+/// to `killed`), and arbitrary reasons, across both direct `exit` and
+/// link propagation, plus link target resolution, plus monitor `DOWN`
+/// (by pid and by local registered name) and the trap-exit message
+/// path, plus the basic `send` round-trip in both pid-targeted and
+/// name-targeted forms, plus the reply-tier round-trips
+/// (`reply_gen_call` and `reply_spawn_request`), which pin that both
+/// ops are infallible across all conforming substrates.
 pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     monitor_down_on_terminate(subject);
     monitor_down_on_exit(subject);
@@ -264,26 +272,29 @@ pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     reply_spawn_request_returns_ok(subject);
 }
 
-/// Timer-contract conformance, observed through **return values** so every
-/// substrate runs it regardless of its delivery model -- like [`run_identity`],
-/// and for the same reason: the one erly substrate that hosts a timer engine is
-/// the [`StubSubstrate`](crate::StubSubstrate) (op-log delivery), while the real
-/// nodes host no wheel and report [`TimerError::Unsupported`]. Full delivery /
-/// cancel / cancel-after-fire semantics -- which need to advance a clock and
-/// read a mailbox -- are exercised against the stub reference directly in
-/// `tests/timer_delivery.rs`.
+/// Timer-contract conformance, observed through return values so every
+/// substrate runs it regardless of its delivery model (like
+/// [`run_identity`], and for the same reason: the one erly substrate
+/// that hosts a timer engine is the
+/// [`StubSubstrate`](crate::StubSubstrate), while the real nodes host
+/// no wheel and report [`TimerError::Unsupported`]). Full delivery,
+/// cancel, and cancel-after-fire semantics, which need to advance a
+/// clock and read a mailbox, are exercised against the stub reference
+/// directly in `tests/timer_delivery.rs`.
 pub fn run_timers<C: ConformanceSubject>(subject: &mut C) {
     timer_ops_report_support_consistently(subject);
 }
 
-/// A substrate is timer-capable on **both** ops or **neither** -- never half.
+/// A substrate is timer-capable on both ops or neither, never half.
 ///
-/// Tolerant of unsupported substrates (the required conformance property): a
-/// node with no wheel reports [`TimerError::Unsupported`] on `start_timer` and
-/// on `cancel_timer` alike, and the scenario asserts exactly that. A substrate
-/// that *does* arm a timer must then cancel it (still-armed -> `Some(remaining)`)
-/// and answer `None` -- never `Unsupported` -- for an unknown ref (OTP
-/// `cancel_timer` `false`), proving support is not partial.
+/// Tolerant of unsupported substrates (the required conformance
+/// property): a node with no wheel reports
+/// [`TimerError::Unsupported`] on `start_timer` and on `cancel_timer`
+/// alike, and the scenario asserts exactly that. A substrate that
+/// arms a timer must then cancel it (still-armed returns
+/// `Some(remaining)`) and answer `None`, never `Unsupported`, for an
+/// unknown ref (OTP `cancel_timer` `false`), proving support is not
+/// partial.
 pub fn timer_ops_report_support_consistently<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (owner, _ob) = s.spawn_local(SpawnOptions::default()).expect("spawn owner");
@@ -401,11 +412,12 @@ pub fn trap_exit_delivers_signal<C: ConformanceSubject>(subject: &mut C) {
     );
 }
 
-/// `exit(Pid, normal)` to a NON-trapping process is a no-op: the target
-/// survives and its monitors fire no `DOWN`. The substrate `exit` op is always a
-/// signal to *another* process (self-termination is `terminate_local`), so the
-/// OTP `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag is never set -- `normal` has no
-/// effect on a non-trapping target (`erlang.erl exit_signal/2` docs 2520-2534;
+/// `exit(Pid, normal)` to a non-trapping process is a no-op: the
+/// target survives and its monitors fire no `DOWN`. The substrate
+/// `exit` op is always a signal to another process (self-termination
+/// is `terminate_local`), so the OTP `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS`
+/// flag is never set: `normal` has no effect on a non-trapping
+/// target (`erlang.erl exit_signal/2` docs 2520-2534;
 /// `erl_proc_sig_queue.c:4758-4762`).
 pub fn exit_normal_to_non_trapping_is_ignored<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
@@ -471,10 +483,10 @@ pub fn kill_is_untrappable<C: ConformanceSubject>(subject: &mut C) {
     );
 }
 
-/// The forcing-function scenario. A non-trapping process linked to one that
-/// exits `normal` must **survive** -- `normal` does not propagate through a link
-/// to a non-trapping process (`erl_proc_sig_queue.c`: no `NORMAL_KILLS` flag).
-/// The drift on this exact rule shipped and was caught only by review.
+/// A non-trapping process linked to one that exits `normal` must
+/// survive: `normal` does not propagate through a link to a
+/// non-trapping process (`erl_proc_sig_queue.c`: no `NORMAL_KILLS`
+/// flag).
 pub fn link_normal_does_not_propagate<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (linked, mut lb) = s
@@ -626,12 +638,13 @@ pub fn monitor_by_unregistered_name_fires_noproc<C: ConformanceSubject>(subject:
     );
 }
 
-/// `monitor(self, Name(registered_pid))` records the monitor indexed by the
-/// resolved pid, so a subsequent exit on that pid fires `DOWN(Reason)` to the
-/// watcher: OTP captures the pid at monitor creation and the DOWN object
-/// stays `{Name, node()}` (not the resolved pid) even if the name later
-/// re-registers -- the monitor is conceptually on the name. `DownTarget::Name`
-/// pins the structural shape (atom-stable across substrates).
+/// `monitor(self, Name(registered_pid))` records the monitor indexed by
+/// the resolved pid, so a subsequent exit on that pid fires
+/// `DOWN(Reason)` to the watcher: OTP captures the pid at monitor
+/// creation and the DOWN object stays `{Name, node()}` (not the
+/// resolved pid) even if the name later re-registers; the monitor is
+/// conceptually on the name. `DownTarget::Name` pins the structural
+/// shape (atom-stable across substrates).
 pub fn monitor_by_registered_name_fires_down_on_target_exit<C: ConformanceSubject>(
     subject: &mut C,
 ) {
@@ -707,8 +720,8 @@ pub fn demonitor_stops_down<C: ConformanceSubject>(subject: &mut C) {
     );
 }
 
-/// `send(LocalPid, Msg)` delivers `Msg` to the target's mailbox -- the OTP `Pid
-/// ! Msg` operator's most basic shape (`bif.c` `send_2`).
+/// `send(LocalPid, Msg)` delivers `Msg` to the target's mailbox: the
+/// OTP `Pid ! Msg` operator's most basic shape (`bif.c` `send_2`).
 pub fn send_to_local_pid_delivers_message<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, mut tb) = s
@@ -724,9 +737,9 @@ pub fn send_to_local_pid_delivers_message<C: ConformanceSubject>(subject: &mut C
     );
 }
 
-/// `send(LocalName, Msg)` resolves the name to a pid and delivers `Msg` to
-/// that pid's mailbox -- the OTP `Name ! Msg` form (`bif.c` `send_2` via
-/// `erts_whereis_name`).
+/// `send(LocalName, Msg)` resolves the name to a pid and delivers
+/// `Msg` to that pid's mailbox: the OTP `Name ! Msg` form (`bif.c`
+/// `send_2` via `erts_whereis_name`).
 pub fn send_to_registered_name_delivers_to_pid<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, mut tb) = s
@@ -744,11 +757,12 @@ pub fn send_to_registered_name_delivers_to_pid<C: ConformanceSubject>(subject: &
     );
 }
 
-/// `send(LocalName, Msg)` to an unregistered name surfaces a typed error --
-/// the substrate-level analogue of OTP's `badarg` when `whereis(Name) =:=
-/// undefined` (`bif.c` `send_2` resolution). The exact error variant is
-/// substrate-defined; the observable contract pinned here is that the send
-/// FAILS rather than silently dropping the message.
+/// `send(LocalName, Msg)` to an unregistered name surfaces a typed
+/// error, the substrate-level analogue of OTP's `badarg` when
+/// `whereis(Name) =:= undefined` (`bif.c` `send_2` resolution). The
+/// exact error variant is substrate-defined; the observable contract
+/// pinned here is that the send fails rather than silently dropping
+/// the message.
 pub fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let result = s.send(
@@ -762,15 +776,16 @@ pub fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
 }
 
 /// `send(RemotePid, Msg)` is accepted by the substrate: OTP routes
-/// `Pid ! Msg` to the peer's distribution connection regardless of whether it
-/// is currently up (`bif.c` `send_2` exits via `erts_send_message` /
-/// `dist.c` `erts_dsig_send`). If no connection exists the message is
-/// silently dropped and `Ok(())` is returned. The substrate-level contract is
-/// that the op itself does not fail -- only local name resolution can return
-/// an error from `send`.
+/// `Pid ! Msg` to the peer's distribution connection regardless of
+/// whether it is currently up (`bif.c` `send_2` exits via
+/// `erts_send_message` / `dist.c` `erts_dsig_send`). If no connection
+/// exists the message is silently dropped and `Ok(())` is returned.
+/// The substrate-level contract is that the op itself does not fail;
+/// only local name resolution can return an error from `send`.
 ///
-/// The stub records the attempt and returns `Ok`; a real node routes it to
-/// the peer's dist connection (which drops silently if the peer is absent).
+/// The stub records the attempt and returns `Ok`; a real node routes
+/// it to the peer's dist connection (which drops silently if the
+/// peer is absent).
 pub fn send_to_remote_pid_records_attempt<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let remote_node = NodeName::parse("remote@127.0.0.1").expect("valid node name");
@@ -869,20 +884,22 @@ pub fn spawn_local_named_name_collision_returns_error<C: ConformanceSubject>(sub
     );
 }
 
-/// `reply_gen_call` is infallible across all substrates: sending the reply to
-/// an absent / non-connected caller is a fire-and-forget no-op, not an error.
+/// `reply_gen_call` is infallible across all substrates: sending the
+/// reply to an absent or non-connected caller is a fire-and-forget
+/// no-op, not an error.
 ///
-/// The OTP contract is that `gen_server:reply/2` sends `{Tag, Reply}` and
-/// returns immediately: whether the caller receives it is the network's
-/// concern, not the server's (`gen.erl:240-282` reply path). The substrate
-/// mirrors this: it routes via `DOP_SEND` or `DOP_ALIAS_SEND` to the caller's
-/// peer connection; if no connection exists the message is silently dropped and
-/// `Ok(())` is returned. An error would be misleading -- the reply was
-/// dispatched faithfully; the caller's reachability is the caller's problem.
+/// The OTP contract is that `gen_server:reply/2` sends `{Tag, Reply}`
+/// and returns immediately: whether the caller receives it is the
+/// network's concern, not the server's (`gen.erl:240-282` reply
+/// path). The substrate mirrors this: it routes via `DOP_SEND` or
+/// `DOP_ALIAS_SEND` to the caller's peer connection; if no connection
+/// exists the message is silently dropped and `Ok(())` is returned.
+/// An error would be misleading: the reply was dispatched; the
+/// caller's reachability is the caller's concern.
 ///
-/// This scenario pins the bare-Mref (local) path and the Alias (OTP 24+
-/// remote) path. Both must succeed regardless of whether the caller node is
-/// connected.
+/// This scenario pins the bare-Mref (local) path and the Alias (OTP
+/// 24+ remote) path. Both must succeed regardless of whether the
+/// caller node is connected.
 pub fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let caller_node = Atom::known("caller@127.0.0.1");
@@ -920,19 +937,20 @@ pub fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     );
 }
 
-/// `reply_spawn_request` is infallible: replying to a ref that is not in the
-/// substrate's stash (unknown ref, or already replied) is a no-op returning
-/// `Ok(())`.
+/// `reply_spawn_request` is infallible: replying to a ref that is not
+/// in the substrate's stash (unknown ref, or already replied) is a
+/// no-op returning `Ok(())`.
 ///
 /// The blocking node's `reply_spawn_request` removes the entry from
-/// `pending_spawn_requests`; if the ref is absent it dispatches nothing and
-/// returns `Ok(())`. The trait's docstring captures this: "Replying to an
-/// unknown ref (already replied, or never requested) is a no-op." This
-/// scenario pins both the `Accepted` and `Refused` paths.
+/// `pending_spawn_requests`; if the ref is absent it dispatches
+/// nothing and returns `Ok(())`. The trait's docstring captures this:
+/// "Replying to an unknown ref (already replied, or never requested)
+/// is a no-op." This scenario pins both the `Accepted` and `Refused`
+/// paths.
 ///
-/// The substrate pinned here is OTP-faithful: an `erpc:call`-driven
+/// The substrate contract mirrors OTP: an `erpc:call`-driven
 /// `SPAWN_REQUEST` that arrives after the requesting peer disconnects
-/// (peer gone, ref stash pruned) must not surface as an error -- it is
+/// (peer gone, ref stash pruned) must not surface as an error; it is
 /// simply dropped.
 pub fn reply_spawn_request_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();

@@ -1,22 +1,94 @@
-//! NodeSubstrate conformance / test-double crate (ADR 0034): one trivial
-//! gen_server-style host generic over
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate), proving the seam
-//! abstracts the same host code over both a real `erly-node-blocking` `Node`
-//! and a foreign-scheduler stub.
+//! Conformance battery and reference test double for the
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) trait.
 //!
-//! This is **permanent test-only conformance infrastructure, not a shipped
-//! capability**. The [`StubSubstrate`] it houses is the reference test-double
-//! consumed across the host-crate test suites. Its job is to make the seam's
-//! central claim executable: the host code below is byte-identical regardless
-//! of which substrate drives it, and the `tests/cross_substrate.rs` harness
-//! runs that one host loop against both `Node` and [`StubSubstrate`].
+//! Run the same OTP process-semantics scenarios against every substrate
+//! implementation and the rules cannot drift silently. Each scenario
+//! pins the OTP-correct outcome, cited to OTP source where the rule is
+//! subtle, not merely that two substrates agree, so a shared regression
+//! fails the suite too.
 //!
-//! The minimal host -- [`EchoHost`] -- models the shape of a real OTP-service
-//! host (init, one `handle_call`, reply): on a `'$gen_call'` carrying
-//! `{echo, X}` it replies `X`. The [`StubSubstrate`] is a hand-rolled
-//! `NodeSubstrate` impl with an in-memory process table and a recorded outbound
-//! queue -- the DREAM shape in miniature -- so a test can assert the host
-//! called the substrate's reply op without any real I/O.
+//! [`StubSubstrate`] is the in-memory reference substrate: a
+//! `NodeSubstrate` impl with no real I/O, used as a test double by
+//! host-crate test suites. It records every outbound op in a queue so
+//! a test can assert the host called the right substrate method
+//! without spinning up a real node.
+//!
+//! ## Quick start
+//!
+//! [`StubSubstrate`] conforms to the identity and timer tiers of the
+//! battery and is itself a [`ConformanceSubject`], so the suite runs
+//! against it directly:
+//!
+//! ```
+//! use erly_node_substrate_conformance::{StubSubstrate, run_identity};
+//!
+//! let mut stub = StubSubstrate::new("conformance@stub");
+//! run_identity(&mut stub);
+//! ```
+//!
+//! To validate your own substrate, implement [`ConformanceSubject`] on
+//! a local newtype around your node handle (the orphan rule blocks an
+//! impl on a foreign node type) and call [`run_all`] or one of the
+//! tier-specific entry points.
+//!
+//! ## Background
+//!
+//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) lifts OTP
+//! process operations (spawn, send, monitor, link, register, reply)
+//! into a single trait so host logic can be generic over the runtime.
+//! The blocking and tokio node crates each implement it with their
+//! own hand-rolled OTP process semantics; a third runtime would do
+//! the same. The rules cannot be shared in one implementation because
+//! they live at the runtime boundary, so the guard against drift is
+//! an executable spec every implementation must satisfy. That spec is
+//! this battery.
+//!
+//! If you are coming from Rust and have not worked with BEAM: OTP
+//! process semantics cover how exit signals propagate between linked
+//! processes, when a monitor fires `DOWN`, what reasons rewrite on
+//! the way to a watcher (`kill` becomes `killed`), and the registry
+//! rules for `register` / `whereis`. The battery pins each rule to
+//! the OTP source clause it mirrors.
+//!
+//! ## Main entry points
+//!
+//! - [`ConformanceSubject`] - the seam: a substrate paired with the
+//!   ability to drain and normalize one of its mailboxes. Implement
+//!   this on a newtype around your node type.
+//! - [`StubSubstrate`] - the reference test double. In-memory process
+//!   table, recorded outbound op queue, deterministic timer wheel.
+//! - [`run_all`] / [`run_identity`] / [`run_signals`] / [`run_timers`]
+//!   - the battery entry points, one per tier plus the umbrella.
+//! - [`EchoHost`] - a minimal gen_server-style host, generic over the
+//!   substrate, used by the cross-substrate harness to prove one host
+//!   code path runs over both a real node and the stub.
+//! - [`Observed`] / [`DownTarget`] - the identity-free vocabulary the
+//!   signal tier asserts on.
+//!
+//! ## Related crates
+//!
+//! - `erly-node-substrate` - the trait this crate exercises.
+//! - `erly-node-blocking`, `erly-node-tokio` - real substrate
+//!   implementations; their `tests/conformance.rs` invoke this battery.
+//! - Host crates (`erly-file-host-core`, `erly-genserver-host-core`,
+//!   and siblings) - depend on this crate as a dev-dependency to drive
+//!   their cross-substrate suites against [`StubSubstrate`].
+//! - `erly-symbols` - identity types (`Pid`, `Ref`, `Atom`, `NodeName`).
+//! - `erly-etf` - the `Term` type carried in messages and reasons.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Test-only. Add this crate under `[dev-dependencies]`; it is not
+//! part of any shipped runtime surface. Sans-io throughout: the stub
+//! performs no real I/O, and the battery drives the substrate through
+//! synchronous trait methods only.
+//!
+//! The signal tier ([`run_signals`]) observes through mailbox
+//! delivery, so it requires a substrate that actually delivers
+//! signals. The [`StubSubstrate`]'s exit, link, and monitor ops are
+//! recorded no-ops, so it runs only [`run_identity`] and
+//! [`run_timers`]; signal delivery is exercised by the real node
+//! crates' own test suites.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

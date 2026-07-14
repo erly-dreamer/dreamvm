@@ -1,26 +1,29 @@
-//! The [`ConformanceSubject`] seam: a substrate paired with the ability to
-//! drain + normalize one of its mailboxes.
+//! The [`ConformanceSubject`] seam: a substrate paired with the
+//! ability to drain and normalize one of its mailboxes.
 //!
-//! The conformance battery is generic over `ConformanceSubject`. Each substrate
-//! implementor (the two erly nodes, the [`StubSubstrate`](crate::StubSubstrate),
-//! and -- post-v0.5 -- DREAM) provides one, wiring its own mailbox read API into
-//! the normalized [`Observed`] vocabulary. Because the orphan rule forbids a
-//! foreign crate's test from implementing this trait for a foreign node type,
-//! consumers wrap their node in a local newtype and implement it there (see each
+//! The conformance battery is generic over [`ConformanceSubject`]. Each
+//! substrate implementor (the erly nodes and the
+//! [`StubSubstrate`](crate::StubSubstrate)) provides one, wiring its
+//! own mailbox read API into the normalized [`Observed`] vocabulary.
+//! Because the orphan rule forbids a foreign crate's test from
+//! implementing this trait for a foreign node type, consumers wrap
+//! their node in a local newtype and implement it there (see each
 //! node crate's `tests/conformance.rs`).
 
 use erly_node_substrate::NodeSubstrate;
 
 use crate::Observed;
 
-/// A [`NodeSubstrate`] under conformance test, plus the substrate-specific
-/// knowledge of how to read one of its mailboxes.
+/// A [`NodeSubstrate`] under conformance test, plus the
+/// substrate-specific knowledge of how to read one of its mailboxes.
 ///
-/// `substrate` borrows the substrate to drive ops against; [`observe`] drains a
-/// mailbox the battery is holding. The two are separate so the battery can keep
-/// the substrate borrowed for a whole scenario while still draining the
-/// mailboxes it owns -- `observe` is an associated function (no `self`) so it
-/// never aliases the live `substrate` borrow.
+/// [`substrate`](ConformanceSubject::substrate) borrows the substrate
+/// to drive ops against; [`observe`](ConformanceSubject::observe)
+/// drains a mailbox the battery is holding. The two are separate so
+/// the battery can keep the substrate borrowed for a whole scenario
+/// while still draining the mailboxes it owns: `observe` is an
+/// associated function (no `self`) so it never aliases the live
+/// substrate borrow.
 ///
 /// [`observe`]: ConformanceSubject::observe
 pub trait ConformanceSubject {

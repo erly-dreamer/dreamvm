@@ -1,12 +1,13 @@
-//! A minimal foreign-scheduler `NodeSubstrate` impl -- the DREAM shape in
-//! miniature.
+//! [`StubSubstrate`]: an in-memory `NodeSubstrate` impl with no real
+//! I/O, used as the reference test double.
 //!
-//! It does **no** real I/O. It keeps an in-memory process table (a pid
-//! allocator counter, a live-pid set, and a name -> pid map) and records every
-//! outbound operation (sends, gen_call replies, terminations) in a queue the
-//! test can assert on. That is enough to prove the host called the substrate's
-//! ops and that `terminate_local` actually frees the process slot; faithful
-//! delivery is `erly-node-blocking`'s job, exercised elsewhere.
+//! It keeps an in-memory process table (a pid allocator counter, a
+//! live-pid set, and a name-to-pid map) and records every outbound
+//! operation (sends, gen_call replies, terminations) in a queue the
+//! test can assert on. That is enough to prove the host called the
+//! substrate's ops and that `terminate_local` actually frees the
+//! process slot; real delivery is exercised by the node crates' own
+//! test suites.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -20,7 +21,10 @@ use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::{ConformanceSubject, Observed};
 
-/// The stub's typed error. Only name collisions can fail in this toy table.
+/// The stub's typed error.
+///
+/// Every variant is a registry rule mirror; the stub's other ops are
+/// recorded no-ops that never fail.
 #[derive(Debug)]
 pub enum StubError {
     /// A name was already registered to another pid.
@@ -98,11 +102,11 @@ pub enum StubSubstrateOp {
     },
     /// A `request_apply` call (a `get_until` VM-apply yield).
     ///
-    /// The stub does not host a VM, so it cannot evaluate the MFA itself; it
-    /// records the request so a test driver can resolve it inline (apply its own
-    /// tokenizer closure to `args`) and feed the apply-result message back via
-    /// `FileHost::handle_device_event`. This is the DREAM apply-trampoline in
-    /// miniature: the substrate records the yield, the driver supplies the VM.
+    /// The stub does not host a VM, so it cannot evaluate the MFA itself.
+    /// It records the request so a test driver can resolve it inline
+    /// (apply its own tokenizer closure to `args`) and feed the
+    /// apply-result message back to the device's mailbox. The substrate
+    /// records the yield; the driver supplies the VM.
     RequestApply {
         /// The device pid the apply-result must be re-delivered to.
         device: Pid,
@@ -136,37 +140,41 @@ impl StubOpLog {
     }
 }
 
-/// An in-memory foreign-scheduler substrate. Spawned pids have no real
-/// mailbox; the unit type stands in for the opaque `Mailbox` handle since the
-/// spike feeds synthetic events directly.
+/// An in-memory `NodeSubstrate` impl used as a test double.
 ///
-/// `live` is the toy process table: a pid joins it on spawn and leaves it on
-/// `terminate_local`. It is what lets a test prove `terminate_local` actually
-/// frees the process slot (the DREAM-shaped analogue of `erly-node-blocking`'s
-/// mailbox-slot bookkeeping), rather than the trait method being a silent
-/// no-op.
+/// Spawned pids have no real mailbox; the unit type stands in for the
+/// opaque `Mailbox` handle because tests feed synthetic events directly
+/// through [`handle_event`](crate::EchoHost::handle_event).
+///
+/// The `live` field is the in-memory process table: a pid joins it on
+/// spawn and leaves it on `terminate_local`. It lets a test prove
+/// `terminate_local` actually frees the process slot rather than being
+/// a silent no-op.
 pub struct StubSubstrate {
     node: Atom,
-    /// This node incarnation's creation counter. Every pid this stub allocates
-    /// carries it, and `is_local_pid` compares it -- matching `Node`, whose
-    /// `is_local_pid` rejects a same-node-name pid from a different incarnation.
+    /// This node incarnation's creation counter. Every pid this stub
+    /// allocates carries it, and `is_local_pid` compares it, matching
+    /// `Node`, whose `is_local_pid` rejects a same-node-name pid from
+    /// a different incarnation.
     creation: u32,
     next_id: u32,
     names: HashMap<Atom, Pid>,
     live: HashSet<Pid>,
     /// The latest monitor ref assigned to each monitored target pid. Lets a
-    /// foreign-driver test feed a ref-precise `MonitorDown` for a pid it did not
-    /// allocate the ref for (the host allocates the ref internally via
-    /// `monitor`). Keyed by target pid; the most recent `monitor` call wins.
+    /// test driver feed a ref-precise `MonitorDown` for a pid whose ref it
+    /// did not allocate (the host allocates the ref internally via
+    /// `monitor`). Keyed by target pid; the most recent `monitor` call
+    /// wins.
     monitors: HashMap<Pid, Ref>,
     log: StubOpLog,
-    /// The deterministic timer engine: a monotonic millisecond clock and the
-    /// set of armed timers. A no-wall-clock stand-in for DREAM's per-scheduler
-    /// wheel, driven by [`advance_clock`](StubSubstrate::advance_clock) so timer
-    /// conformance is a fast, deterministic unit test (no sleeps -- slow tests =
-    /// slow code). The stub is the erly-side *reference* substrate for the timer
-    /// contract: the real nodes host no wheel and inherit the trait's
-    /// unsupported default.
+    /// The deterministic timer engine: a monotonic millisecond clock and
+    /// the set of armed timers. Driven by
+    /// [`advance_clock`](StubSubstrate::advance_clock) so timer
+    /// conformance is a fast, deterministic unit test with no sleeps.
+    ///
+    /// The stub is the reference substrate for the timer contract: the
+    /// real nodes host no wheel and inherit the trait's unsupported
+    /// default.
     clock_ms: u64,
     timers: Vec<ArmedTimer>,
 }
@@ -199,13 +207,15 @@ impl StubSubstrate {
         }
     }
 
-    /// Advance the stub's monotonic clock by `ms` and fire every timer whose
-    /// deadline has now passed, delivering each as an **ordinary message** (a
-    /// recorded `send`) -- proving the "no new event variant" contract: a fired
-    /// timer travels the same delivery seam as `!`. Fires in deadline order
-    /// (arm order breaks ties), matching a real wheel. The DREAM-shaped analogue
-    /// of a scheduler tick draining the wheel; here it is explicit so timer
-    /// conformance stays deterministic without wall-clock sleeps.
+    /// Advance the stub's monotonic clock by `ms` and fire every timer
+    /// whose deadline has now passed, delivering each as an ordinary
+    /// message (a recorded `send`). A fired timer travels the same
+    /// delivery path as the `!` operator: no new event variant is
+    /// introduced.
+    ///
+    /// Fires in deadline order (arm order breaks ties), matching a real
+    /// timer wheel. Made explicit here so timer conformance stays
+    /// deterministic without wall-clock sleeps.
     pub fn advance_clock(&mut self, ms: u64) {
         self.clock_ms = self.clock_ms.saturating_add(ms);
         let now = self.clock_ms;
@@ -239,11 +249,13 @@ impl StubSubstrate {
         }
     }
 
-    /// The latest monitor ref the host assigned when monitoring `pid`, if any.
+    /// The latest monitor ref the host assigned when monitoring `pid`, if
+    /// any.
     ///
-    /// A foreign-driver test uses this to synthesise a `MonitorDown` carrying the
-    /// exact ref the host expects -- the host allocates the ref inside `monitor`,
-    /// so without this the test cannot feed the precise DOWN for a given child.
+    /// A test driver uses this to synthesise a `MonitorDown` carrying the
+    /// exact ref the host expects. The host allocates the ref inside
+    /// `monitor`, so without this accessor the test cannot feed the
+    /// precise DOWN for a given child.
     pub fn monitor_ref(&self, pid: &Pid) -> Option<Ref> {
         self.monitors.get(pid).cloned()
     }
@@ -253,13 +265,13 @@ impl StubSubstrate {
         self.log.ops()
     }
 
-    /// Whether `pid` is still in the toy process table (spawned, not yet
-    /// terminated).
+    /// Whether `pid` is still in the in-memory process table (spawned,
+    /// not yet terminated).
     pub fn is_live(&self, pid: &Pid) -> bool {
         self.live.contains(pid)
     }
 
-    /// The number of live processes in the toy process table.
+    /// The number of live processes in the in-memory process table.
     pub fn live_count(&self) -> usize {
         self.live.len()
     }
@@ -521,9 +533,11 @@ impl ConformanceSubject for StubSubstrate {
         self
     }
 
-    /// The stub delivers no mailbox events (its mailbox handle is `()` and its
-    /// exit / link / monitor ops are recorded no-ops), so it runs only the
-    /// identity tier and never observes. This returns empty for completeness.
+    /// The stub delivers no mailbox events.
+    ///
+    /// Its mailbox handle is `()` and its exit, link, and monitor ops
+    /// are recorded no-ops, so it runs only the identity tier and never
+    /// observes. Returns an empty vector.
     fn observe(_mailbox: &mut ()) -> Vec<Observed> {
         Vec::new()
     }

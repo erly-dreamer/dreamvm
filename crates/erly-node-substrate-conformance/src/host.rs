@@ -1,4 +1,9 @@
-//! The minimal gen_server-style host, generic over the substrate.
+//! [`EchoHost`]: a minimal gen_server-style host, generic over the
+//! substrate.
+//!
+//! The host is the fixture for cross-substrate tests: the same code
+//! runs unchanged over a real node (`erly-node-blocking` or
+//! `erly-node-tokio`) and over [`StubSubstrate`](crate::StubSubstrate).
 
 use erly_etf::Term;
 use erly_node_substrate::{
@@ -8,11 +13,11 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 /// A recorded observation from `EchoHost::handle_event`.
 ///
-/// The cross-substrate tests feed synthetic events into `EchoHost` and assert
-/// that the same event shape is observed regardless of which substrate drives
-/// the host. Identity fields (pids, refs) that are substrate-minted and
-/// legitimately differ between implementations are stripped; only the
-/// content the host observes is retained.
+/// Cross-substrate tests feed synthetic events into [`EchoHost`] and
+/// assert that the same event shape is observed regardless of which
+/// substrate drives the host. Identity fields (pids, refs) that differ
+/// between implementations are stripped; only the content the host
+/// observes is retained.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EchoObservation {
     /// A plain message was delivered to the mailbox.
@@ -69,20 +74,20 @@ pub enum EchoObservation {
     },
 }
 
-/// A trivial gen_server-style host: init, one `handle_call`, reply.
+/// A minimal gen_server-style host: init, one `handle_call`, reply.
 ///
-/// It registers itself under a name at [`start`](Self::start), then on each
-/// fed-in [`SubstrateEvent::GenCall`] whose request is `{echo, X}` it replies
-/// `X` via [`NodeSubstrate::reply_gen_call`].
+/// Registers itself under a name at [`start`](Self::start), then on each
+/// fed-in [`SubstrateEvent::GenCall`] whose request is `{echo, X}` it
+/// replies `X` via [`NodeSubstrate::reply_gen_call`].
 ///
-/// Beyond `GenCall`, the host also records `Message`, `Exit`, and
-/// `MonitorDown` events in an observation log so the cross-substrate tests
-/// can assert the same event shape lands regardless of which substrate drives
-/// the host.
+/// Beyond `GenCall`, the host records `Message`, `Cast`, `Exit`,
+/// `MonitorDown`, `SysCall`, `SpawnRequest`, `NodeUp`, and `NodeDown`
+/// events in an observation log so cross-substrate tests can assert the
+/// same event shape lands regardless of which substrate drives the host.
 ///
-/// The host is the whole point of the spike: this code is generic over
-/// `S: NodeSubstrate` and compiles + runs identically against a real
-/// `erly-node-blocking` `Node` and the foreign-scheduler `StubSubstrate`.
+/// Generic over `S: NodeSubstrate`: the same code runs unchanged over a
+/// real node (`erly-node-blocking`, `erly-node-tokio`) and over
+/// [`StubSubstrate`](crate::StubSubstrate).
 pub struct EchoHost<S: NodeSubstrate> {
     pid: Pid,
     mailbox: S::Mailbox,
@@ -106,10 +111,12 @@ impl<S: NodeSubstrate> EchoHost<S> {
         &self.pid
     }
 
-    /// The mailbox the host owns. A real driver reads this to produce the
-    /// [`SubstrateEvent`]s it feeds back into [`handle_event`](Self::handle_event);
-    /// the spike feeds synthetic events directly, so the handle is exposed only
-    /// for completeness.
+    /// The mailbox the host owns.
+    ///
+    /// A real driver reads the mailbox to produce the [`SubstrateEvent`]s
+    /// it feeds back into [`handle_event`](Self::handle_event). The
+    /// cross-substrate tests feed synthetic events directly and do not
+    /// read the mailbox.
     pub fn mailbox(&self) -> &S::Mailbox {
         &self.mailbox
     }
@@ -127,13 +134,17 @@ impl<S: NodeSubstrate> EchoHost<S> {
 
     /// Handle one driver-fed event.
     ///
-    /// On `GenCall { {echo, X} }` it replies `X` and records a
-    /// [`EchoObservation::GenCallReplied`]. `Message`, `Exit`, and
-    /// `MonitorDown` events are recorded directly. A `SysCall` is answered via
-    /// [`NodeSubstrate::reply_gen_call`] (the sys reply tag shares the gen_call
-    /// reply shape); a `SpawnRequest` is accepted with a freshly-spawned local
-    /// pid; `NodeUp` / `NodeDown` are recorded. `Cast` is the one shape the host
-    /// does not exercise -- see the match arm.
+    /// On `GenCall { {echo, X} }` the host replies `X` and records an
+    /// [`EchoObservation::GenCallReplied`]. `Message`, `Cast`, `Exit`,
+    /// and `MonitorDown` events are recorded directly. A `SysCall` is
+    /// answered via [`NodeSubstrate::reply_gen_call`] (the sys reply
+    /// shares the gen_call reply shape); a `SpawnRequest` is accepted
+    /// with a freshly-spawned local pid; `NodeUp` / `NodeDown` are
+    /// recorded.
+    ///
+    /// `Cast` is the one inbound shape that produces no reply: OTP casts
+    /// are fire-and-forget, so the host records the payload and replies
+    /// nothing.
     pub fn handle_event(
         &mut self,
         substrate: &mut S,
@@ -215,11 +226,13 @@ impl<S: NodeSubstrate> EchoHost<S> {
     }
 }
 
-/// The reply payload a `'$gen_call'`-style sys host returns for a system
-/// message. `get_state` / `get_status` carry a state term in a real OTP host;
-/// the spike answers with a fixed `ok` for the no-payload control messages and
-/// echoes the requested-reason term for `terminate`, which is enough to pin
-/// that the reply lands on the caller through the shared reply seam.
+/// The reply payload the host returns for a `sys`-protocol message.
+///
+/// `get_state` / `get_status` carry a state term in a real OTP host; this
+/// fixture answers a fixed `ok` for the no-payload control messages and
+/// echoes the requested-reason term for `terminate`, which is enough to
+/// prove the reply lands on the caller through
+/// [`NodeSubstrate::reply_gen_call`].
 fn sys_reply_payload(message: &SystemMessage) -> Term {
     match message {
         SystemMessage::Terminate { reason } => reason.clone(),
