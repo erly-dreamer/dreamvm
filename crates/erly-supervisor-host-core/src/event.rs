@@ -2,9 +2,8 @@
 //!
 //! OTP's supervisor emits progress/error reports at a fixed set of call sites
 //! in `supervisor.erl` via `report_progress` / `?report_error`. Host crates
-//! do not log (resilience discipline: foundations return data). Instead,
-//! events are accumulated on [`SupervisorHost`][crate::SupervisorHost] and
-//! drained by the consumer via
+//! do not log; they return events as data. Events are accumulated on
+//! [`SupervisorHost`][crate::SupervisorHost] and drained by the consumer via
 //! [`SupervisorHost::take_events`][crate::SupervisorHost::take_events].
 //!
 //! ## OTP call sites

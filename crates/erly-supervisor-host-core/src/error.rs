@@ -10,11 +10,11 @@ pub type StartError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// Errors returned by [`SupervisorHost`][crate::SupervisorHost] operations.
 ///
-/// Generic over the substrate's error `E` (`NodeSubstrate::Error`, ADR 0034):
-/// the blocking bridge specialises this to `SupervisorHostError<NodeError>`;
-/// a foreign substrate gets `SupervisorHostError<its own error>`. The typed
-/// substrate error is preserved as the source, not stringified (resilience:
-/// keep the typed source chain).
+/// Generic over the substrate's error `E` (`NodeSubstrate::Error`): the
+/// blocking bridge specialises this to `SupervisorHostError<NodeError>`; a
+/// foreign substrate gets `SupervisorHostError<its own error>`. The typed
+/// substrate error is preserved as the source, not stringified, so consumers
+/// can downcast through the standard error source chain.
 #[derive(Debug, Error)]
 pub enum SupervisorHostError<E> {
     /// The underlying substrate operation failed (spawn / monitor / exit /
@@ -116,15 +116,17 @@ pub enum SupervisorHostError<E> {
     ///
     /// `start_child` / `start_dynamic_child` / `request_terminate_child` /
     /// `drive_retries` require the supervisor to be idle
-    /// (`!has_pending_termination()`): a termination in progress holds the
-    /// in-flight state whose `children` indices and deferred completion would
-    /// be corrupted by a concurrent spawn / restart, and
-    /// `request_terminate_child` would silently clobber the in-flight sequence.
-    /// A bridge's blocking driver upholds this automatically (its
-    /// `terminate_child` / `handle_mailbox_event` pump each sequence to
-    /// completion before returning); a foreign driver must drive the in-flight
-    /// termination to completion (feed the awaited DOWNs into `handle_event`
-    /// and drain `next_pending_start`) before issuing the next mutating call.
+    /// ([`has_pending_termination` == false][crate::SupervisorHost::has_pending_termination]):
+    /// a termination in progress holds in-flight state whose child indices and
+    /// deferred completion would be corrupted by a concurrent spawn or
+    /// restart, and `request_terminate_child` would silently clobber the
+    /// in-flight sequence. A runtime bridge upholds this automatically by
+    /// pumping each termination sequence to completion before returning; a
+    /// custom driver must drive the in-flight termination to completion (feed
+    /// the awaited `MonitorDown` events into
+    /// [`handle_event`][crate::SupervisorHost::handle_event] and drain
+    /// [`next_pending_start`][crate::SupervisorHost::next_pending_start])
+    /// before issuing the next mutating call.
     #[error("operation rejected: a child-termination sequence is in flight")]
     TerminationInProgress,
 
@@ -138,16 +140,14 @@ pub enum SupervisorHostError<E> {
     #[error("auto_shutdown triggered: a significant child terminated")]
     AutoShutdownTriggered,
 
-    /// A restart was queued for a child whose start closure is no longer in the
-    /// bridge's starter map.
+    /// A restart was queued for a child whose starter is no longer registered
+    /// by the driver.
     ///
-    /// This is an invariant violation: the bridge inserts a starter entry on
-    /// every successful `start_child` / `start_dynamic_child` call and removes
-    /// entries only during `reconcile_starters` (after a child is removed from
-    /// core). If the invariant holds, `drain_pending_starts` always finds a
-    /// starter for every pending restart; if the entry is absent the state
-    /// machine cannot safely continue, so the supervisor surfaces this error
-    /// instead of panicking.
+    /// An invariant violation: the driver is expected to keep a starter entry
+    /// for every live child spec, removing it only after the child is removed
+    /// from the host. When the invariant holds, every pending restart finds a
+    /// starter; if one is missing the host cannot safely continue, so it
+    /// surfaces this error instead of panicking.
     #[error(
         "erly-supervisor-host bridge invariant violated: core queued a restart \
          for child '{child_id}' but no starter is registered. This indicates \
@@ -161,21 +161,16 @@ pub enum SupervisorHostError<E> {
     },
 
     /// The supervisor's own mailbox died (the supervisor pid received a
-    /// non-trapped exit signal, or its subscription was otherwise torn down).
+    /// non-trapped exit signal, or its mailbox was otherwise torn down).
     ///
     /// OTP semantics: a supervisor that receives a kill signal stops, and its
-    /// children become orphans of *its* supervisor (or of the application
-    /// master) -- since this host runs as a single supervisor on a user-owned
-    /// substrate, "orphan" means "the children's pids are still alive but no
-    /// longer monitored by this host." On this error the consumer should
-    /// inspect [`SupervisorHost::which_children`](crate::SupervisorHost::which_children)
+    /// children are no longer monitored by this host. Their pids may still be
+    /// alive. On this error the consumer should inspect
+    /// [`SupervisorHost::which_children`](crate::SupervisorHost::which_children)
     /// for the surviving pids and decide whether to terminate them.
     ///
-    /// Surfaced by the bridges when a `MailboxEvent::Killed` arrives via
-    /// `handle_mailbox_event` (the by-design.md "Killed-vs-Exit on the
-    /// substrate seam" rule prevents the event from being misrouted as
-    /// `Exit`), or when the bridge's blocking `drive_pending` / async drive
-    /// loop hits a Killed / Closed mailbox mid-await.
+    /// Surfaced by the runtime bridges when the supervisor's mailbox reports
+    /// a `Killed` or closed state during a drive step.
     #[error("supervisor terminated: own mailbox died")]
     SupervisorTerminated {
         /// The exit reason carried by the kill signal (or a synthetic

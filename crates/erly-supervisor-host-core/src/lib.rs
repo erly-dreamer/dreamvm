@@ -1,66 +1,109 @@
-//! Substrate-generic local supervisor tree.
+//! Run an OTP supervisor tree on a Rust-side BEAM node.
 //!
-//! `erly-supervisor-host-core` is the runtime-neutral, sans-io core of the
-//! `erly-supervisor-host` family. It provides [`SupervisorHost<M>`] -- a local
-//! OTP-supervisor over any
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) -- the OTP-faithful
-//! restart strategies (`OneForOne`, `OneForAll`, `RestForOne`,
-//! `SimpleOneForOne`), restart types (`Permanent`, `Transient`, `Temporary`),
-//! shutdown semantics (`BrutalKill`, `Timeout`, `Infinity` with `kill`
-//! escalation), `auto_shutdown` (OTP 24+ significant children), restart
-//! intensity, deferred retry on start failure, and observability events.
+//! [`SupervisorHost`] tracks child processes over any
+//! [`NodeSubstrate`][erly_node_substrate::NodeSubstrate] and reacts to their
+//! failures with OTP's restart strategies (`OneForOne`, `OneForAll`,
+//! `RestForOne`, `SimpleOneForOne`), restart types (`Permanent`, `Transient`,
+//! `Temporary`), shutdown semantics (`BrutalKill`, `Timeout`, `Infinity`),
+//! the `auto_shutdown` significant-children policy, restart-intensity
+//! limiting, deferred retry on start failure, and an observability event
+//! stream.
 //!
-//! BYO-substrate consumers (DREAM) link here directly. The thin runtime
-//! bridges (`erly-supervisor-host-blocking`, `erly-supervisor-host-tokio`)
-//! wrap this crate, adding the user-facing `start_fn` closure storage (the
-//! sync/async shapes differ across runtimes, so the closure lives in the
-//! bridge, not in the core).
+//! ## Quick start
 //!
-//! ## Closure call-points
+//! The host is generic over [`NodeSubstrate`][erly_node_substrate::NodeSubstrate]:
+//! construct it with your concrete substrate (blocking or tokio) and drive it
+//! from your event loop.
 //!
-//! The supervisor needs to start children on (re-)start. The core does not
-//! invoke user closures; it instead emits **pending starts** that the bridge
-//! drains:
+//! ```ignore
+//! use erly_supervisor_host_core::{
+//!     ChildSpec, RestartStrategy, SupervisorHost,
+//! };
 //!
-//! 1. The bridge calls [`SupervisorHost::handle_event`] /
-//!    [`SupervisorHost::request_terminate_child`] /
-//!    [`SupervisorHost::drive_retries`].
-//! 2. The bridge then drains pending starts in a loop:
-//!    ```ignore
-//!    while let Some(idx) = host.next_pending_start() {
-//!        let spec = host.spec_at(idx).clone();
-//!        let pid_result = bridge_invoke_closure(&spec);
-//!        host.apply_start_result(sub, idx, pid_result)?;
-//!    }
-//!    ```
+//! // `substrate` is any value implementing NodeSubstrate.
+//! let mut host = SupervisorHost::with_substrate(
+//!     &mut substrate,
+//!     RestartStrategy::OneForOne,
+//!     3,   // max_restarts
+//!     60,  // max_seconds
+//! )?;
 //!
-//! Initial named starts go through
-//! [`validate_for_start`](SupervisorHost::validate_for_start) (bridge calls
-//! closure first, gets the pid) +
-//! [`register_started_child`](SupervisorHost::register_started_child) (core
-//! installs the monitor + emits `ChildStarted`). The same pair for dynamic
-//! children under `SimpleOneForOne` is
-//! [`validate_for_dynamic_start`](SupervisorHost::validate_for_dynamic_start)
-//! +
-//! [`register_dynamic_started_child`](SupervisorHost::register_dynamic_started_child).
+//! // Validate a spec, start the child, register the resulting pid.
+//! host.validate_for_start(&spec)?;
+//! let pid = /* start the child via your substrate */;
+//! host.register_started_child(&mut substrate, spec, pid)?;
 //!
-//! ## Synchronous shutdown is a resumable state machine
+//! // In the drive loop, feed mailbox events back in:
+//! while let Some(event) = next_event(&mut substrate) {
+//!     host.handle_event(&mut substrate, event)?;
+//! }
+//! ```
 //!
-//! OTP's `supervisor` blocks in a selective receive inside its `gen_server`
-//! callback while a child is shutting down. `NodeSubstrate` has no `recv` by
-//! design, so the host cannot block inside its generic logic. Instead, a
-//! termination is modelled as a `PendingTermination`: the generic logic sends
-//! the exit signal and records the awaited child, then returns. When the
-//! awaited `MonitorDown` is fed back in via [`SupervisorHost::handle_event`]
-//! the state machine advances. The bridge owns the `Mailbox::recv` wait + the
-//! shutdown deadline clock; the core ships
-//! [`escalate_in_flight`](SupervisorHost::escalate_in_flight) and
-//! [`pending_await`](SupervisorHost::pending_await) so the bridge can drive
-//! the `Timeout -> kill` escalation.
+//! The `blocking` and `tokio` sibling crates provide ready-made drive loops
+//! that own the user `start_fn` closures. Use this core crate directly only
+//! when you have a custom substrate.
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Generic over
-//! `erly-node-substrate` (layer 6); **never bound to a concrete Node**. See
-//! `docs/crates/erly-supervisor-host-core.md` for full scope.
+//! ## Background
+//!
+//! An OTP supervisor is a process that starts, monitors, and restarts child
+//! processes according to a restart strategy. When a child exits, the
+//! supervisor decides whether to restart it (from its restart type and exit
+//! reason) and whether to restart siblings (from the strategy). Restart
+//! frequency is bounded by an intensity window: more than `max_restarts`
+//! within `max_seconds` tears the supervisor down.
+//!
+//! If you are coming from Rust and have not worked with BEAM: in Erlang, a
+//! supervisor is a regular process (a `gen_server`) that links to its
+//! children and receives their exit signals as messages. It does not call
+//! `wait` on a thread; it reacts to mailbox messages. This crate implements
+//! the reaction logic, with the mailbox driven by the substrate.
+//!
+//! **Substrate-generic** means the supervisor logic does not depend on a
+//! runtime. The [`NodeSubstrate`][erly_node_substrate::NodeSubstrate] trait
+//! supplies the primitives the host needs (spawn, monitor, deliver exit
+//! signals). The blocking and tokio crates provide concrete substrates; a
+//! bring-your-own-runtime consumer implements the trait once and reuses the
+//! host with no porting effort.
+//!
+//! The user-facing `start_fn` closure that starts each child lives in the
+//! runtime bridges, not in this crate: the closure shape differs between
+//! blocking (synchronous) and tokio (asynchronous), so the core stores only
+//! [`ChildSpec`] metadata and asks the driver to start children via the
+//! [`SupervisorHost::next_pending_start`] /
+//! [`SupervisorHost::apply_start_result`] protocol.
+//!
+//! ## Main types
+//!
+//! - [`SupervisorHost`] - the host handle. Construct via
+//!   [`SupervisorHost::with_substrate`] (substrate spawns the supervisor pid)
+//!   or [`SupervisorHost::with_pid`] (wrap a pre-minted pid). Drive via
+//!   [`SupervisorHost::handle_event`] in your event loop.
+//! - [`ChildSpec`] - child specification metadata (id, restart type,
+//!   shutdown, modules, significant flag).
+//! - [`RestartStrategy`] / [`RestartType`] / [`Shutdown`] /
+//!   [`AutoShutdown`] - the policy enums mirroring OTP's `supervisor` flags.
+//! - [`SupervisorEvent`] - the observability stream, drained via
+//!   [`SupervisorHost::take_events`].
+//! - [`SupervisorHostError`] - typed errors from host operations.
+//! - [`WhichChild`] / [`ChildStatus`] / [`ChildCounts`] - snapshot types
+//!   matching OTP's `which_children/1` and `count_children/1`.
+//!
+//! ## Related crates
+//!
+//! - `erly-supervisor-host-blocking` - blocking drive loop over
+//!   `erly-node-blocking`.
+//! - `erly-supervisor-host-tokio` - async drive loop over `erly-node-tokio`.
+//! - `erly-supervisor` - the client-side codec (queries a *remote* BEAM
+//!   node's supervisor).
+//! - `erly-node-substrate` - the runtime abstraction this host is generic
+//!   over.
+//!
+//! ## Runtime stance
+//!
+//! Substrate-generic. No direct runtime dependency; all substrate operations
+//! (spawn, monitor, exit, demonitor, register) go through the
+//! [`NodeSubstrate`][erly_node_substrate::NodeSubstrate] trait. The crate is
+//! `forbid(unsafe_code)`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

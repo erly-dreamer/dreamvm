@@ -1,13 +1,11 @@
 //! [`SupervisorHost`]: the substrate-generic supervisor tree state machine.
 //!
-//! The host logic is **generic over [`NodeSubstrate`]** (ADR 0034) and
-//! **parameterized by the mailbox type `M`** (per the by-design rule for
-//! mailbox-owning hosts -- the supervisor owns the registered pid's mailbox,
-//! and a transient tokio `NodeSubstrateGuard` can't be threaded through the
-//! struct). Every substrate operation (spawn / monitor / demonitor / exit /
-//! register) goes through the trait, so the same supervisor serves
-//! `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own cooperative
-//! scheduler (DREAM).
+//! The host logic is generic over [`NodeSubstrate`] and parameterized by the
+//! mailbox type `M` (the supervisor owns the registered pid's mailbox, which
+//! a substrate guard cannot always thread through the struct). Every
+//! substrate operation (spawn / monitor / demonitor / exit / register) goes
+//! through the trait, so the same supervisor serves `erly-node-blocking`,
+//! `erly-node-tokio`, and a bring-your-own cooperative scheduler.
 //!
 //! ## Closures live in the bridges
 //!
@@ -228,23 +226,24 @@ impl<M> SupervisorHost<M> {
     /// rather than spawning one via the substrate.
     ///
     /// The counterpart of [`with_substrate`](Self::with_substrate) for a
-    /// consumer whose supervisor process is created OUTSIDE the substrate seam
-    /// and whose mailbox is driven by the consumer's own runtime -- e.g. DREAM,
-    /// where the supervisor is a `RustProcess` spawned on the scheduler (so it
-    /// has a real, driven trap-exit mailbox) and the `NodeSubstrate::spawn_local`
-    /// op only mints a bare pid with no process-table slot. The child monitors
-    /// this host installs are established FROM `self_pid`
+    /// consumer whose supervisor process is created outside the substrate and
+    /// whose mailbox is driven by the consumer's own runtime -- for example,
+    /// when the supervisor is a real scheduled process with a driven
+    /// trap-exit mailbox and `NodeSubstrate::spawn_local` only mints a bare
+    /// pid with no process-table slot. The child monitors this host installs
+    /// are established from `self_pid`
     /// ([`register_started_child`](Self::register_started_child) calls
-    /// `substrate.monitor(self_pid, child)`), so `self_pid` MUST be the pid whose
-    /// mailbox actually receives the resulting `MonitorDown` signals -- here, the
-    /// consumer's own supervisor-process pid, not a substrate-minted placeholder.
+    /// `substrate.monitor(self_pid, child)`), so `self_pid` must be the pid
+    /// whose mailbox actually receives the resulting `MonitorDown` signals:
+    /// the consumer's own supervisor-process pid, not a substrate-minted
+    /// placeholder.
     ///
     /// `mailbox` is the associated `NodeSubstrate::Mailbox`; a consumer that
-    /// drives its supervisor mailbox out-of-band (DREAM reads it via its
-    /// RustProcess forwarding, not this handle) passes its placeholder mailbox
-    /// type. The supervisor traps exits by construction (OTP `supervisor` sets
-    /// `process_flag(trap_exit, true)`); the consumer is responsible for having
-    /// spawned `self_pid` with that flag set.
+    /// drives its supervisor mailbox out-of-band (not through this handle)
+    /// passes its placeholder mailbox type. The supervisor traps exits by
+    /// construction (OTP `supervisor` sets `process_flag(trap_exit, true)`);
+    /// the consumer is responsible for having spawned `self_pid` with that
+    /// flag set.
     pub fn with_pid(
         self_pid: Pid,
         mailbox: M,
@@ -1495,7 +1494,7 @@ fn is_bare_shutdown(reason: &Term) -> bool {
 /// Whether a child's DOWN reason during synchronous shutdown is in OTP's
 /// clean-exit set, i.e. should NOT raise `shutdown_error`.
 ///
-/// Faithful to OTP `shutdown/1` (`supervisor.erl:1609-1657`).
+/// Matches OTP `shutdown/1` (`supervisor.erl:1609-1657`).
 fn is_clean_shutdown(reason: &Term, shutdown: Shutdown, is_permanent: bool) -> bool {
     match shutdown {
         Shutdown::BrutalKill => {

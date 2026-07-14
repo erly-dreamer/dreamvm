@@ -76,8 +76,8 @@ pub enum Shutdown {
 /// **Choosing the right variant for closure children:**
 ///
 /// - Use [`Modules::Dynamic`] when the child's module set is not statically
-///   known -- this is the OTP-faithful choice for any closure-started child
-///   whose implementation modules cannot be named at spec construction time.
+///   known -- this is what OTP uses for any closure-started child whose
+///   implementation modules cannot be named at spec construction time.
 ///   If you are unsure, `Dynamic` is the correct default.
 /// - Use [`Modules::List`] only when you know the exact module(s) the child
 ///   uses and want the release-handler to be able to suspend/resume it during
@@ -87,7 +87,7 @@ pub enum Modules {
     /// The explicit list of modules the child uses.
     List(Vec<Atom>),
     /// The child has a dynamic or opaque set of callback modules (OTP atom
-    /// `dynamic`). The OTP-faithful default for closure-started children.
+    /// `dynamic`). The default for closure-started children, matching OTP.
     Dynamic,
 }
 
