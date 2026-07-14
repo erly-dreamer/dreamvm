@@ -12,8 +12,8 @@ pub use erly_etf::TermDescription;
 /// when the input does not conform to the expected lock-file grammar.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LockfileError {
-    /// rebar.lock: the top-level term is not the canonical
-    /// `{Vsn, [Deps]}` 2-tuple. The `got` field describes what was
+    /// rebar.lock: the top-level term is neither the `{Vsn, [Deps]}`
+    /// 2-tuple nor a bare dep-list. The `got` field describes what was
     /// found instead.
     #[error("rebar.lock: top-level term is not the canonical {{Vsn, [Deps]}} 2-tuple; got {got}")]
     NotLockfileTuple {

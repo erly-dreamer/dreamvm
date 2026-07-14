@@ -1,8 +1,7 @@
 //! Core types: `Lockfile`, `LockedPackage`, `PackageSource`.
 //!
-//! Both parsers (`rebar.rs` and `mix.rs`) produce these shared types.
-//! Fields are documented in the scope doc; this module carries only
-//! the Rust-side doc comments.
+//! Both parsers produce these shared types. Field-level docs live on
+//! each field; this module header gives only the overview.
 
 /// A parsed project lock file (rebar.lock or mix.lock).
 ///
@@ -30,10 +29,10 @@ pub struct Lockfile {
 pub struct LockedPackage {
     /// Package name as it appears in the lock file (e.g. `"phoenix"`).
     ///
-    /// Stored as a `String` rather than `erly_symbols::Atom` because
-    /// package names are user-facing identifiers and atom interning costs
-    /// without benefit at this tier. See the scope doc notes on design
-    /// choices.
+    /// Stored as a `String` because package names are arbitrary
+    /// user-supplied identifiers; interning them as atoms would add
+    /// cost without benefit in a parser that does not maintain an atom
+    /// table.
     pub name: String,
 
     /// Where the package comes from.
@@ -48,9 +47,8 @@ pub struct LockedPackage {
     /// SHA-256 checksum of the package archive (the "outer" hash).
     ///
     /// rebar3 writes these uppercase; mix writes them lowercase. This
-    /// crate preserves the source-file casing without normalising.
-    /// Consumers needing a uniform form uppercase / lowercase before
-    /// comparing.
+    /// crate preserves the source-file casing. Normalise before
+    /// comparing values across formats.
     ///
     /// `None` when the rebar.lock second term (`pkg_hash` / `pkg_hash_ext`)
     /// is absent or malformed, and for git-sourced entries in both formats.
@@ -80,8 +78,9 @@ pub enum PackageSource {
         /// mix only: build-tool identifiers (e.g. `["mix"]`, `["rebar3"]`).
         ///
         /// Parsed from the `[:mix]` / `[:rebar3]` list in the mix.lock
-        /// tuple. Stored as strings (atom names). `None` for rebar3 (rebar3
-        /// stores this information in rebar.config, not the lock file).
+        /// tuple, stored as strings (atom names). Empty for rebar3
+        /// entries, which record build tools in `rebar.config` rather
+        /// than the lock file.
         build_tools: Vec<String>,
 
         /// mix only: the repository identifier (typically `"hexpm"`).
@@ -100,8 +99,8 @@ pub enum PackageSource {
 
         /// Optional sub-directory within the cloned repository.
         ///
-        /// Set for rebar3 `git_subdir` entries; `None` for plain `git`
-        /// and for mix git entries (mix has no analogue at v0.1).
+        /// Set for rebar3 `git_subdir` entries. `None` for plain `git`
+        /// entries and for mix git entries (mix has no analogue).
         sub_dir: Option<String>,
     },
 
