@@ -2787,6 +2787,7 @@ mod tests {
         let bundled_dream = generated.join(".dreamvm/source/dreamvm");
         assert!(bundled_dream.join("LICENSE").is_file());
         assert!(bundled_dream.join("NOTICE").is_file());
+        assert!(bundled_dream.join("Cargo.lock").is_file());
         assert!(bundled_dream.join("rust-toolchain.toml").is_file());
         assert!(bundled_dream.join("crates/dreamvm-cli/build.rs").is_file());
         assert!(
@@ -2816,6 +2817,11 @@ mod tests {
             ),
         )
         .expect("generated main.rs");
+        std::fs::copy(
+            bundled_dream.join("Cargo.lock"),
+            generated.join("Cargo.lock"),
+        )
+        .expect("seed generated project lockfile");
 
         copy_dir(&original_app, &copied_app);
         std::fs::remove_dir_all(&original_app).expect("remove generator-side application");
