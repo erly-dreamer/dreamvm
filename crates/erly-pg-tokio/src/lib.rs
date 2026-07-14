@@ -1,10 +1,90 @@
-//! Async tokio client for the `pg` BIF family.
+//! Async tokio client for OTP `pg` process-groups queries.
 //!
 //! The async counterpart of `erly-pg-blocking`. Wraps the same
-//! sans-io codec (`erly-pg`) via `AsyncClient` from `erly-rpc-tokio`.
+//! sans-io codec ([`erly_pg`]) and exposes the same typed API,
+//! but each method is `async fn` driven over a tokio dist adapter.
 //!
-//! The primary entry point is [`PgClient`]. See the crate's scope doc
-//! at `docs/crates/erly-pg-tokio.md`.
+//! ## Quick start
+//!
+//! ```no_run
+//! use erly_pg_tokio::{
+//!     PgClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//! };
+//! use erly_symbols::NodeName;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
+//! let mut client = PgClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).await?;
+//!
+//! let scope = erly_pg_tokio::default_scope();
+//! let groups = client.which_groups(scope.clone()).await?;
+//! for g in &groups {
+//!     let members = client.get_local_members(scope.clone(), g.clone()).await?;
+//!     eprintln!("group {g:?}: {} local member(s)", members.len());
+//! }
+//!
+//! client.close().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! `pg` is OTP's dynamic process-groups module (the successor to the
+//! older `pg2`), shipped in `lib/kernel/src/pg.erl`. A *scope* is a
+//! named registry instance identified by an atom; each scope owns its
+//! own ETS table and holds zero or more *groups*, each identified by an
+//! arbitrary term. Processes join a group on the local node, and `pg`
+//! replicates the membership across the cluster so any node can list
+//! all pids in a group (`get_members`) or only the local-node members
+//! (`get_local_members`).
+//!
+//! This crate mirrors `erly-pg-blocking` method-for-method. The
+//! difference is runtime: the blocking client owns a thread and blocks
+//! on each call; this client drives the same codec over a tokio task
+//! and awaits each call. Use this when your application is already
+//! tokio-based and you want non-blocking `pg` introspection.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call(Node, pg, which_groups, [Scope])` from inside a GenServer,
+//! where the caller's process is free to handle other messages while
+//! the RPC is in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`PgClient`] - the async client handle. Construct via
+//!   [`PgClient::connect`] (standalone) or [`PgClient::with_adapter`]
+//!   (pre-existing transport).
+//! - **Query methods** (all `async`): `which_groups`, `get_members`,
+//!   `get_local_members`.
+//! - `close` - async shutdown.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec helpers ([`erly_pg::default_scope`] and the `encode_*` /
+//! `parse_*` functions) are re-exported so you do not need a separate
+//! `erly-pg` dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-pg-blocking` - blocking sibling with the same API shape.
+//! - `erly-pg` - the sans-io codec shared by both clients.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public
+//! async methods are cancellation-safe: dropping the future leaves the
+//! client state consistent, though a cancellation mid-call may leave
+//! the peer-side `pg` scope with an in-flight request that will
+//! eventually time out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -13,5 +93,24 @@ pub mod client;
 pub mod error;
 
 pub use client::PgClient;
-pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 pub use error::PgClientError;
+
+// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
+// as a direct dep.
+pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+
+// Re-export the sans-io sibling's public surface so tokio-client consumers
+// do not need a second dep just to name `PgError`, `RpcEnvelope`, or
+// `default_scope`.
+pub use erly_pg::{
+    PgError, RpcEnvelope, default_scope, encode_get_local_members_call, encode_get_members_call,
+    encode_which_groups_call, parse_get_local_members_reply, parse_get_members_reply,
+    parse_which_groups_reply,
+};
+
+// Re-export dist / connection types consumers compose with, matching the
+// blocking sibling's pattern.
+pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
+pub use erly_erldist_tokio::ConnectOptions;
+pub use erly_symbols::Pid;
