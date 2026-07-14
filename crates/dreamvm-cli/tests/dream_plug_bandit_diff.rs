@@ -47,29 +47,15 @@
 //! mise exec -- bash scripts/seed-hex-fixtures.sh
 //! ```
 //!
-//! Self-skips green when the mise-pinned OTP/Elixir toolchain is absent.
+//! Self-skips when the reference OTP or Elixir installation is unavailable.
+
+mod support;
+
+use support::{elixir_root, otp_root};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// The `mise`-pinned Elixir install root (verified down to `elixir/ebin`).
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.join("lib")
-        .join("elixir")
-        .join("ebin")
-        .is_dir()
-        .then_some(root)
-}
 
 /// The DREAM binary under test.
 fn dream_bin() -> PathBuf {
@@ -173,11 +159,10 @@ fn probe_lines(stdout: &str) -> Vec<&str> {
 
 #[test]
 fn dream_plug_bandit_http_cycle_matches_oracle() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!(
-            "skip: dream_plug_bandit_http_cycle_matches_oracle requires mise OTP 29.0.1 + \
-             Elixir 1.20.0-rc.6-otp-29"
-        );
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 

@@ -15,7 +15,7 @@
 //!
 //! The fixture app (`tests/fixtures/release_probe`) emits each observation as a
 //! `RELBOOT:key=term` line from `Relprobe.Application.start/2`. The SAME release
-//! is booted on the `mise`-pinned OTP-29 `erl` and on DREAM; the lines must
+//! is booted on the selected reference `erl` and on DREAM; the lines must
 //! match -- OTP is the oracle (ADR 0008).
 //!
 //! ## The gap this lane closed
@@ -33,26 +33,16 @@
 //! boot-var) in addition to `$ROOT`.
 //!
 //! The test builds a real release and spawns both runtimes. It skips cleanly
-//! when the mise-pinned OTP 29.0.1 or Elixir is not installed.
+//! when the reference OTP or Elixir installation is unavailable.
+
+mod support;
+
+use support::{elixir_root, otp_root};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// The `mise`-pinned Elixir install root. `None` when not installed.
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.join("bin").join("mix").is_file().then_some(root)
-}
 
 /// The DREAM binary under test.
 fn dream_bin() -> PathBuf {
@@ -281,8 +271,10 @@ fn run_bounded(mut cmd: Command, label: &str) -> Vec<u8> {
 /// `init:stop/0` shutdown.
 #[test]
 fn mix_release_embedded_boots_on_dream() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!("skip: mix_release_embedded_boots_on_dream needs mise OTP 29.0.1 + Elixir");
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 
@@ -340,8 +332,10 @@ fn mix_release_embedded_boots_on_dream() {
 #[cfg(unix)]
 #[test]
 fn mix_release_runtime_config_uses_a_writable_copy() {
-    let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
-        eprintln!("skip: mix_release_runtime_config_uses_a_writable_copy needs mise OTP + Elixir");
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let Some(elixir_root) = elixir_root() else {
         return;
     };
 

@@ -37,34 +37,21 @@
 //! The `plug_crypto`, `phoenix`, and `phoenix_pubsub` ebins come from the
 //! committed `acceptance/phoenix_app` fixture's `_build/prod/lib` tree (built by
 //! `just acceptance-fixtures` per ADR 0010; gitignored, not in VCS). Absent the
-//! built tree or the mise toolchain, the test skips.
+//! built tree or reference toolchain, the test skips.
 //!
-//! ## Why `#[ignore]`
+//! ## Runtime
 //!
 //! Each run boots the full Elixir runtime on DREAM (~1.5s cold) plus the OTP
-//! reference, several times for the cross-VM legs. Too heavy for the default
-//! `cargo test` inner loop; run with
-//! `cargo test -p dreamvm-cli --test dream_plug_crypto_pubsub_diff -- --ignored`.
+//! reference several times for the cross-VM legs, so it is slower than the
+//! small launcher checks.
+
+mod support;
+
+use support::{elixir_root, otp_root};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn mise_elixir_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
-    root.join("lib")
-        .join("elixir")
-        .join("ebin")
-        .is_dir()
-        .then_some(root)
-}
 
 /// Locate `plug_crypto`, `phoenix`, and `phoenix_pubsub` ebins under the
 /// acceptance Phoenix app's `_build/prod/lib/` tree. Returns `None` if any of
@@ -82,10 +69,12 @@ fn crypto_ebins() -> Option<Vec<PathBuf>> {
     ebins.iter().all(|e| e.is_dir()).then_some(ebins)
 }
 
-/// PATH pinned to the explicit OTP 29.0.1 + Elixir 1.20.0-rc.6 install bins so
-/// no ambient mise drift can swap the reference version under us (a bare
-/// `mise exec elixir` outside the project tree falls back to the GLOBAL default,
-/// a different and WRONG Elixir/OTP pair).
+/// PATH front-loaded with the selected OTP and Elixir installations.
+///
+/// `bin/elixir` resolves `erl` from PATH, so the matching OTP bin directory
+/// must come first. Release preflight verifies both selected versions against
+/// `mise.toml`; this helper prevents the child process from switching to an
+/// unrelated ambient installation.
 fn oracle_path(otp_root: &Path, elixir_root: &Path) -> std::ffi::OsString {
     let existing = std::env::var_os("PATH").unwrap_or_default();
     let mut parts = vec![otp_root.join("bin"), elixir_root.join("bin")];
@@ -351,17 +340,11 @@ fn write_oracle() -> PathBuf {
     path
 }
 
-/// Skip-guard: returns the resolved toolchain + ebins, or `None` (prints the
-/// skip reason) when fixtures are unavailable.
+/// Skip-guard: returns the resolved toolchain + ebins, or `None` when a
+/// prerequisite is unavailable.
 fn fixtures() -> Option<(PathBuf, PathBuf, Vec<PathBuf>)> {
-    let Some(otp) = mise_otp_root() else {
-        eprintln!("skip: mise OTP 29.0.1 not installed");
-        return None;
-    };
-    let Some(elixir) = mise_elixir_root() else {
-        eprintln!("skip: mise Elixir 1.20.0-rc.6-otp-29 not installed");
-        return None;
-    };
+    let otp = otp_root()?;
+    let elixir = elixir_root()?;
     let Some(ebins) = crypto_ebins() else {
         eprintln!(
             "skip: plug_crypto/phoenix/phoenix_pubsub ebins not built. \
