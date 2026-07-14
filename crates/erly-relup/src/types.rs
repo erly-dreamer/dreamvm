@@ -65,8 +65,8 @@ pub struct Version(pub String);
 /// in a relup (they are translated by `systools:make_relup`) and surface as
 /// [`crate::error::RelupError::HighLevelInstructionInRelup`].
 ///
-/// Per-variant struct types are re-exported from `erly-appup` via `lib.rs`
-/// (ADR 0009 same-layer DAG).
+/// Per-variant struct types are re-exported from `erly-appup` (via the
+/// crate root) so the two crates share one definition of each shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LowLevelInstruction {
     /// `{load_object_code, {App, Vsn, [Mod]}}`.
