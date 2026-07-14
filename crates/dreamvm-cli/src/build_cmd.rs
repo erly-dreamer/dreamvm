@@ -224,6 +224,13 @@ pub struct CrateEntry {
     /// Cargo features enabled for this native crate.
     #[serde(default)]
     pub features: Vec<String>,
+    /// Whether Cargo enables the crate's default feature set.
+    #[serde(default = "default_cargo_features_enabled")]
+    pub default_features: bool,
+}
+
+const fn default_cargo_features_enabled() -> bool {
+    true
 }
 
 impl CrateEntry {
@@ -241,6 +248,11 @@ impl CrateEntry {
 
     /// The generated `Cargo.toml` dependency line body (right of `name = `).
     fn cargo_dep_value(&self, manifest_dir: &Path, generated_dir: &Path) -> String {
+        let default_features = if self.default_features {
+            String::new()
+        } else {
+            ", default-features = false".to_string()
+        };
         let features = if self.features.is_empty() {
             String::new()
         } else {
@@ -254,17 +266,23 @@ impl CrateEntry {
         };
         match (&self.version, &self.git, &self.path, &self.rev) {
             (Some(v), _, _, _) => {
-                format!("{{ version = {}{features} }}", toml_string(v))
+                format!(
+                    "{{ version = {}{default_features}{features} }}",
+                    toml_string(v)
+                )
             }
             (None, Some(git), _, Some(rev)) => {
                 format!(
-                    "{{ git = {}, rev = {}{features} }}",
+                    "{{ git = {}, rev = {}{default_features}{features} }}",
                     toml_string(git),
                     toml_string(rev)
                 )
             }
             (None, Some(git), _, None) => {
-                format!("{{ git = {}{features} }}", toml_string(git))
+                format!(
+                    "{{ git = {}{default_features}{features} }}",
+                    toml_string(git)
+                )
             }
             (None, None, Some(path), _) => {
                 let path = if path.is_absolute() {
@@ -284,7 +302,7 @@ impl CrateEntry {
                     .or_else(|| relative_path(generated_dir, &path))
                     .unwrap_or(path);
                 format!(
-                    "{{ path = {}{features} }}",
+                    "{{ path = {}{default_features}{features} }}",
                     toml_string(&path.display().to_string())
                 )
             }
@@ -2354,7 +2372,7 @@ mod tests {
 
         [native]
         crates = [
-          { name = "ex_tokenize_native", version = "1.3.0", features = ["unicode"] },
+          { name = "ex_tokenize_native", version = "1.3.0", default_features = false, features = ["unicode"] },
           { name = "acme_hsm", git = "https://example.com/acme_hsm.git", rev = "abc123" },
         ]
     "#;
@@ -2366,6 +2384,7 @@ mod tests {
         assert_eq!(m.native.crates.len(), 2);
         assert_eq!(m.native.crates[0].name, "ex_tokenize_native");
         assert_eq!(m.native.crates[0].features, ["unicode"]);
+        assert!(!m.native.crates[0].default_features);
         assert_eq!(m.native.crates[0].source_label(), "1.3.0");
         assert_eq!(
             m.native.crates[1].source_label(),
@@ -2920,6 +2939,24 @@ mod tests {
     }
 
     #[test]
+    fn native_crate_default_features_can_be_disabled() {
+        let manifest = BuildManifest::parse(
+            "[runtime]\nprofile = \"minimal\"\n[native]\ncrates = [{ name = \"lean_component\", version = \"1.0\", default_features = false, features = [\"runtime\"] }]\n",
+        )
+        .expect("native feature manifest");
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let toml = generate_cargo_toml(
+            &manifest,
+            &workspace.join("acceptance"),
+            &workspace.join("target/assembled"),
+        );
+
+        assert!(toml.contains(
+            "lean_component = { version = \"1.0\", default-features = false, features = [\"runtime\"] }"
+        ));
+    }
+
+    #[test]
     fn panic_abort_is_refused_in_any_spelling() {
         assert!(refuse_panic_abort("-C panic=abort").is_err());
         assert!(refuse_panic_abort("-Cpanic=\"abort\"").is_err());
@@ -2965,7 +3002,7 @@ mod tests {
         );
         // Registry and git native entries verbatim.
         assert!(
-            toml.contains("ex_tokenize_native = { version = \"1.3.0\", features = [\"unicode\"] }")
+            toml.contains("ex_tokenize_native = { version = \"1.3.0\", default-features = false, features = [\"unicode\"] }")
         );
         assert!(toml.contains(
             "acme_hsm = { git = \"https://example.com/acme_hsm.git\", rev = \"abc123\" }"

@@ -442,13 +442,13 @@ Enable a native crate's opt-in Cargo features in the same entry:
 ```toml
 [native]
 crates = [
-  { name = "document_rules", version = "1.3.0", features = ["unicode"] },
+  { name = "document_rules", version = "1.3.0", default_features = false, features = ["unicode"] },
 ]
 ```
 
-Feature names may not be empty or repeated. The manifest hash reported by
-`dreamvm:build_info/0` distinguishes artifacts assembled with different
-feature sets.
+`default_features` defaults to `true`, matching Cargo. Feature names may not
+be empty or repeated. The manifest hash reported by `dreamvm:build_info/0`
+distinguishes artifacts assembled with different feature selections.
 
 Native crates run in the same process and address space as the VM. Treat their
 entire Cargo dependency graph as trusted code. Assembly does not sandbox them.

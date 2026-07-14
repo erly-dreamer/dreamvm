@@ -140,9 +140,10 @@ different runtime bytes.
 generated provenance. The `minimal` profile records no runtime archive, `otp`
 records the OTP archive, and `elixir` records both OTP and Elixir.
 
-Native crate entries may enable an explicit list of Cargo features. The
-generated dependency keeps that list alongside the selected registry, Git, or
-path source; the build manifest digest records the exact selection.
+Native crate entries may enable an explicit list of Cargo features and disable
+the crate's default features. The generated dependency keeps that selection
+alongside the registry, Git, or path source; the build manifest digest records
+the exact configuration.
 
 See [Building a mixed Rust and BEAM application](../rust-interop/07-assembly.md)
 for the supported manifest and deployment workflow.
