@@ -19,7 +19,7 @@ use crate::error::TraceTokioClientError;
 /// The recipe encoders (encode_recipe_envelopes, Limits::validate) return
 /// `TraceClientError`; only `InvalidRecipe` can occur from encoding.
 /// Any other variant (Connect, Adapter, ...) would indicate a programming
-/// error in the encoder -- surface as InvalidRecipe with a static message.
+/// error in the encoder, surfaced as InvalidRecipe with a static message.
 fn map_recipe_error(e: TraceClientError) -> TraceTokioClientError {
     match e {
         TraceClientError::InvalidRecipe(msg) => TraceTokioClientError::InvalidRecipe(msg),
@@ -106,13 +106,18 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
         self.inner.shutdown().await
     }
 
-    /// Start a trace session per `recipe_cfg`.
+    /// Install `recipe` on the remote node and start a live trace session.
     ///
     /// Issues the setup RPCs (`dbg:trace_port`, `dbg:tracer`, one
     /// `dbg:tp` / `dbg:tpl` per pattern, one `dbg:p` per process
     /// selector entry) and connects to the remote tracer port.
     ///
-    /// Returns a [`TraceTokioSession`] that yields typed events.
+    /// Returns a [`TraceTokioSession`] that yields typed events. The
+    /// `&mut self` borrow keeps the session alive; at most one session
+    /// can be active per client.
+    ///
+    /// If any setup step fails after the tracer is installed, a
+    /// best-effort `dbg:stop()` is issued before the error is returned.
     pub async fn trace(
         &mut self,
         recipe_cfg: &Recipe,
@@ -227,8 +232,8 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> {
     client: &'a AsyncClient<A, TraceTokioClientError>,
     tracer: Option<TracerClient<TcpStream>>,
-    /// Stored for future `max_events` / `max_duration` enforcement.
-    /// v0.1 does not enforce these client-side; see scope doc Out of scope.
+    /// Stored for caller inspection; `max_events` and `max_duration` are
+    /// not enforced by this client.
     #[allow(dead_code)]
     limits: Limits,
     stopped: bool,

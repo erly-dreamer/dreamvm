@@ -33,9 +33,8 @@ pub enum TraceTokioClientError {
 
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
     ///
-    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
-    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
-    /// `rpcify_exception/1` lines 540-563).
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
+    /// this shape.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call that returned the badrpc envelope.
@@ -87,7 +86,7 @@ pub enum TraceTokioClientError {
     InvalidRecipe(&'static str),
 
     /// Spawn was not negotiated for this connection but an erpc call
-    /// was attempted (ADR 0012).
+    /// was attempted.
     #[error("rpc encode failed: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
@@ -108,7 +107,7 @@ pub enum TraceTokioClientError {
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]

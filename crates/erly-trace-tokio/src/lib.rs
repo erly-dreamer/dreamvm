@@ -1,20 +1,9 @@
 //! Async tokio client for the OTP `dbg` tracer.
 //!
-//! A tool builder calls [`TraceTokioClient::trace`] to start an async
-//! trace session with a recipe (patterns, process selectors, limits) and
-//! drives it by calling `session.next_event().await` in a loop.
-//!
-//! The async counterpart of `erly-trace-blocking`. Control-plane RPCs
-//! (setup and teardown) use [`AsyncClient`](erly_rpc_tokio::AsyncClient) from `erly-rpc-tokio`. The
-//! tracer data stream is a blocking `std::net::TcpStream` driven inside
-//! `tokio::task::spawn_blocking`; v0.1 does not require an async `Read`
-//! adapter for `erly-tracer-client`.
-//!
-//! See `docs/crates/erly-trace-tokio.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! Drive a recipe-driven trace session against a remote BEAM node:
+//! install trace patterns and process selectors described by a
+//! [`Recipe`], then pull typed events from a [`TraceTokioSession`] until
+//! the caller stops the session or the remote closes the trace stream.
 //!
 //! ## Quick start
 //!
@@ -35,14 +24,15 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
 //! let mut client = TraceTokioClient::connect(
 //!     &local, &peer, "cookie", &ConnectOptions::default()
 //! ).await?;
 //!
 //! let recipe = Recipe {
 //!     patterns: vec![Pattern::Mfa {
-//!         module: Atom::from_utf8(b"lists").unwrap(),
-//!         function: Atom::from_utf8(b"seq").unwrap(),
+//!         module: Atom::known("lists"),
+//!         function: Atom::known("seq"),
 //!         arity: 2,
 //!         action: PatternAction::ReturnTrace,
 //!         scope: PatternScope::Exported,
@@ -56,6 +46,7 @@
 //! while let Some(event) = session.next_event().await? {
 //!     println!("{:?}", event);
 //! }
+//!
 //! let summary = session.stop().await?;
 //! println!("stop reason: {:?}", summary.stop_reason);
 //!
@@ -63,6 +54,65 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Background
+//!
+//! Erlang's `dbg` module (in `runtime_tools`) attaches a tracer to a
+//! live node and emits call, return, send, receive, and scheduling
+//! events. Driving it from a non-BEAM process means assembling several
+//! RPC calls (`dbg:tracer`, `dbg:tp` / `dbg:tpl`, `dbg:p`), opening a
+//! TCP listener the remote node's trace-port driver connects back to,
+//! decoding the resulting binary event stream, and remembering to call
+//! `dbg:stop()` on every exit path. This crate wraps that whole loop
+//! behind a [`Recipe`] value and an async iterator.
+//!
+//! If you are coming from the Rust side: a [`Recipe`] is the declarative
+//! description of "trace these MFAs on these processes for this long."
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! pointing redbug at a remote node, except the event stream is typed
+//! ([`TraceEvent`]) rather than raw tuples.
+//!
+//! ## Main entry points
+//!
+//! - [`TraceTokioClient`] - the async client handle. Construct via
+//!   [`TraceTokioClient::connect`] (standalone TCP) or
+//!   [`TraceTokioClient::with_adapter`] (pre-existing transport).
+//! - [`TraceTokioClient::trace`] - installs the recipe on the remote
+//!   node and returns a live [`TraceTokioSession`].
+//! - [`TraceTokioSession::next_event`] - async pull of the next typed
+//!   event.
+//! - [`TraceTokioSession::stop`] - explicit early stop with a typed
+//!   [`TraceSummary`].
+//! - [`Recipe`], [`Pattern`], [`ProcessSelector`], [`ProcessFlags`],
+//!   [`Limits`] - the recipe value the session is built from.
+//!
+//! ## Related crates
+//!
+//! - `erly-trace-blocking` - blocking sibling with the same recipe
+//!   shape and event stream.
+//! - `erly-trace-events` - the typed [`TraceEvent`] model and the
+//!   binary-to-event decoder used to parse the trace stream.
+//! - `erly-tracer-client` - the lower-level driver for the trace-port
+//!   TCP stream.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Tokio. The client drives a per-peer background task for the control
+//! plane. The tracer TCP data stream is a blocking `std::net::TcpStream`
+//! read inside `tokio::task::spawn_blocking`, so the async runtime is
+//! not blocked while waiting for the next event.
+//!
+//! At most one [`TraceTokioSession`] may be alive per [`TraceTokioClient`]
+//! at a time; the `&mut self` borrow on [`TraceTokioClient::trace`]
+//! enforces this at compile time. The remote node's `dbg` state is
+//! global, so concurrent traces against the same peer must use separate
+//! clients on separate connections.
+//!
+//! The recipe's `max_events`, `max_duration`, and `read_timeout` fields
+//! are accepted by the API surface but not enforced by this client: the
+//! caller drives the session and decides when to call
+//! [`TraceTokioSession::stop`]. For client-side limit enforcement, use
+//! the blocking sibling `erly-trace-blocking`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
