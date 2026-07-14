@@ -1,7 +1,11 @@
 //! Async I/O helpers for the tokio distribution adapter.
 //!
-//! Provides `AsyncTransport`, an abstraction over `tokio::net::TcpStream`
-//! for the send/receive loop. Plain TCP only; TLS lives in a sibling crate.
+//! Holds the post-handshake [`AsyncDistState`] (every field the async I/O
+//! loop needs except the transport itself) plus the blocking and
+//! non-blocking write-buffer flush helpers used by [`DistConnection`].
+//! Plain TCP only; TLS lives in a sibling crate.
+//!
+//! [`DistConnection`]: crate::DistConnection
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -28,10 +32,11 @@ pub(crate) const LIFECYCLE_QUEUE_CAPACITY: usize = 4096;
 
 /// Post-handshake state for the tokio distribution adapter.
 ///
-/// Holds every field the async I/O loop needs except the transport itself,
-/// mirroring `erly_erldist_blocking::BlockingDistState` at the conceptual
-/// level. The transport is `tokio::net::TcpStream` and lives in
-/// [`AsyncTransport`].
+/// Holds every field the async I/O loop needs except the transport itself.
+/// The transport is `tokio::net::TcpStream` and lives in
+/// [`DistConnection`].
+///
+/// [`DistConnection`]: crate::DistConnection
 pub(crate) struct AsyncDistState {
     pub(crate) connection: Option<Connection>,
     pub(crate) peer_info: PeerInfo,
@@ -384,7 +389,7 @@ pub(crate) async fn flush_write_buf(
 ///
 /// The accumulating-producer counterpart of [`flush_write_buf`]: where that
 /// awaits until EVERY byte lands (so a slow peer stalls the sending task), this
-/// never awaits -- it drives `TcpStream::try_write` until the socket returns
+/// never awaits; it drives `TcpStream::try_write` until the socket returns
 /// `WouldBlock` (or the buffer empties), then returns. The residual bytes stay
 /// in `write_buf` and accumulate across calls, which is exactly what a
 /// `+zdbbl`-style back-pressure watermark on `pending_write_bytes` needs: a slow
@@ -645,7 +650,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A non-blocking flush on a writable socket moves the queued bytes onto the
-    /// wire, empties `write_buf`, and advances `bytes_sent` -- the accumulating
+    /// wire, empties `write_buf`, and advances `bytes_sent`: the accumulating
     /// producer's drain step. An empty buffer flushes nothing (`Ok(0)`).
     #[tokio::test]
     async fn try_flush_moves_available_bytes_and_drains_the_buffer() {
@@ -688,7 +693,7 @@ mod tests {
 
     /// A non-blocking flush against a peer that has stopped reading eventually
     /// returns `Ok(0)` (the socket buffer filled -> `WouldBlock`) rather than
-    /// blocking, leaving the residual bytes queued -- the property a `+zdbbl`
+    /// blocking, leaving the residual bytes queued: the property a `+zdbbl`
     /// accumulating watermark relies on: a slow peer's buffer GROWS instead of
     /// stalling the caller.
     #[tokio::test]

@@ -37,7 +37,7 @@ pub enum DistConnectionEvent {
     PeerNotResponding,
     /// The peer closed the connection cleanly.
     PeerClosed {
-        /// The OTP-`nodedown_reason`-faithful cause.
+        /// The cause, matching OTP's `nodedown_reason` vocabulary.
         reason: NodeDownReason,
     },
     /// The connection has been closed.

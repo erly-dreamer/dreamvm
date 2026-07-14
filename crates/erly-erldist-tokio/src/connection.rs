@@ -1,10 +1,8 @@
-//! Async `DistConnection` -- post-handshake tokio distribution connection.
+//! Post-handshake async distribution connection over tokio.
 //!
 //! Owns `tokio::net::TcpStream` and drives the sans-io `Connection` state
-//! machine from `erly-erldist` via async reads and writes. Implements
-//! `erly_erldist::AsyncAdapter`.
-//!
-//! Reference: `lib/kernel/src/dist_util.erl` `con_loop`.
+//! machine from `erly-erldist` via async reads and writes. Implements the
+//! [`AsyncAdapter`] trait.
 
 use std::fmt;
 use std::sync::Arc;
@@ -40,8 +38,7 @@ use crate::transport::{AsyncDistState, flush_write_buf, try_flush_write_buf};
 /// Cancellation safety: `poll().await` is NOT cancellation-safe in the
 /// strong sense (partial reads from the OS may be silently discarded if the
 /// future is dropped mid-read). Use `select!` with a dedicated task or
-/// `tokio::sync::oneshot` to interrupt; see scope doc for the recommended
-/// pattern.
+/// `tokio::sync::oneshot` to interrupt.
 pub struct DistConnection {
     // `Option` so we can take ownership on `close()` / drop without unsafe.
     // Invariant: `Some` for the entire live lifetime.
@@ -113,8 +110,8 @@ impl DistConnection {
     /// (the accumulating-producer seam).
     ///
     /// The non-flushing half of [`AsyncAdapter::send`]: where `send` encodes then
-    /// awaits a full [`flush_write_buf`], this only appends the encoded frame to
-    /// the write buffer and returns immediately -- the bytes are flushed later by
+    /// awaits a full flush, this only appends the encoded frame to
+    /// the write buffer and returns immediately; the bytes are flushed later by
     /// [`Self::try_flush`] (or the next `send` / `poll`). This lets a caller
     /// accumulate multiple frames and drive back-pressure off
     /// [`Self::pending_write_bytes`] (e.g. a `+zdbbl` distribution-buffer busy
@@ -122,7 +119,7 @@ impl DistConnection {
     ///
     /// Returns `Err(WriteBufferFull)` if the buffer would overflow the configured
     /// `max_pending_writes_bytes`, `Err(Closed)` if the connection is closed, or
-    /// `Err(EncodeOnSend)` on a codec error -- identical to the encode step of
+    /// `Err(EncodeOnSend)` on a codec error, identical to the encode step of
     /// `send`. Does not touch the socket, so it never blocks and never fails on a
     /// transport error.
     pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), DistTokioError> {
@@ -176,15 +173,13 @@ impl DistConnection {
     /// This method does NOT read inbound data and therefore does NOT
     /// consume or discard application messages (monitor DOWN, RPC
     /// replies, gen_server calls, etc.) that the peer may have
-    /// pipelined.  Those messages remain available from the next
+    /// pipelined. Those messages remain available from the next
     /// [`AsyncAdapter::poll`] call.
     ///
-    /// OTP's `net_tick` mechanism (`dist_util.erl:con_loop`) works the
-    /// same way: ticks are sent unconditionally on the write path; the
-    /// read path (driven by the `poll` loop) is the only place where
-    /// inbound tick replies and the net_ticktime deadline are checked.
-    /// Merging both into a single method that then discards inbound
-    /// application frames is not OTP-faithful.
+    /// OTP's `net_tick` mechanism works the same way: ticks are sent on
+    /// the write path, and the read path (driven by the `poll` loop) is
+    /// where inbound tick replies and the net_ticktime deadline are
+    /// checked.
     pub async fn health_check(&mut self) -> Result<(), DistTokioError> {
         if self.state.closed_signaled {
             return Err(DistTokioError::Closed);
@@ -224,7 +219,7 @@ impl DistConnection {
     /// The short-timeout sibling of [`AsyncAdapter::poll`]: where `poll` blocks
     /// up to one full tick interval (`net_ticktime / tick_intensity`, ~15 s by
     /// default) on a quiet peer, this returns `Ok(vec![])` after at most
-    /// `read_timeout` of silence -- so a concurrent multi-peer driver can poll
+    /// `read_timeout` of silence, so a concurrent multi-peer driver can poll
     /// every peer with a short timeout and never let one idle peer stall the
     /// loop. It still services ticks (the overdue-tick send and the dead-peer
     /// deadline run on every call regardless of the read window), so a node
@@ -451,7 +446,7 @@ impl AsyncAdapter for DistConnection {
     /// Sends any overdue tick, reads inbound bytes (waiting up to
     /// `tick_interval` for data to arrive), feeds the codec, and returns
     /// decoded events. Returns `Ok(vec![])` when the read deadline elapses
-    /// with no data -- a quiet peer is not an error. Returns
+    /// with no data; a quiet peer is not an error. Returns
     /// `DistEvent::Closed` exactly once when the transport closes.
     ///
     /// Cancellation: dropping this future mid-read is safe for the socket but

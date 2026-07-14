@@ -1,4 +1,4 @@
-//! Async `DistListener` -- accepts inbound Erlang distribution connections.
+//! Async `DistListener`: accepts inbound Erlang distribution connections.
 //!
 //! Created by [`crate::bind`]. Maintains the EPMD registration for the
 //! node's lifetime via an [`EpmdRegistration`] held in the struct.
@@ -78,7 +78,7 @@ impl DistListener {
     /// resulting [`DistConnection::local_creation`] reflects it. This accessor
     /// exposes the same value for a consumer that mints local pids/ports/refs
     /// and must stamp them with the node's creation (the creation field a
-    /// local pid carries into `NEW_PID_EXT` -- `internal_pid_creation` in OTP's
+    /// local pid carries into `NEW_PID_EXT` (the `internal_pid_creation` field
     /// external term encoder).
     ///
     /// # OTP citation
@@ -372,7 +372,7 @@ impl DistListenerNoEpmd {
     /// creation instead of the placeholder, matching the EPMD-backed
     /// [`bind`] path (which adopts it internally at registration time).
     ///
-    /// Must be called BEFORE the accept loop consumes `local` -- each
+    /// Must be called BEFORE the accept loop consumes `local`; each
     /// `accept*` clones `self.local` into the handshake, so a later change
     /// only affects connections accepted after the call.
     ///

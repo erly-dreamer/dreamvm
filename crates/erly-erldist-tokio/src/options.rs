@@ -12,8 +12,6 @@ use erly_symbols::NodeName;
 use crate::error::DistTokioError;
 
 /// How the initiator resolves a simultaneous-connect `"alive"` status reply.
-///
-/// Mirrors `erly_erldist_blocking::AliveResolution`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AliveResolution {
     /// Decline the takeover: reply `"false"` and fail with

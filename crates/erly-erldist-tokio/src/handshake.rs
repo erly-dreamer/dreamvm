@@ -1,11 +1,12 @@
 //! Async dist handshake driver.
 //!
-//! Ports the blocking handshake state machine from `erly-erldist-blocking`
-//! to async I/O over `tokio::net::TcpStream`. The sans-io `Handshake`
-//! state machine from `erly-erldist` is reused verbatim; only the I/O
-//! wrapper changes.
+//! Drives the sans-io `Handshake` state machine from `erly-erldist` over
+//! `tokio::net::TcpStream`, covering both the initiator (outbound
+//! [`connect`]) and acceptor (inbound, via [`DistListener`]) handshake
+//! paths.
 //!
-//! Reference: `lib/kernel/src/dist_util.erl` (handshake).
+//! [`connect`]: crate::connect
+//! [`DistListener`]: crate::DistListener
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
