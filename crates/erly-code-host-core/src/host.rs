@@ -4,8 +4,8 @@
 //! [`SubstrateEvent`] messages for the `{code_call, Pid, Req}` internal
 //! protocol and `SubstrateEvent::GenCall` envelopes, dispatches recognised
 //! requests against the consumer-supplied module table, and replies through
-//! the substrate. Generic over `S: NodeSubstrate` (ADR 0034). Never bound to
-//! a concrete `erly-node`; DREAM consumes this crate directly without pulling
+//! the substrate. Generic over `S: NodeSubstrate`. Never bound to a concrete
+//! `erly-node`; a custom runtime consumes this crate directly without pulling
 //! in `erly-node-blocking` or `erly-node-tokio`.
 //!
 //! Reference: `kernel/src/code_server.erl` (request protocol, name
@@ -46,7 +46,7 @@ use crate::module_table::ModuleEntry;
 /// bypassing `gen_server` entirely. An inbound `{code_call, _, {is_loaded, M}}`
 /// or `{'$gen_call', _, {is_loaded, M}}` hits the catch-all
 /// (`code_server.erl:373-375`) and returns `{noreply, S}` with no reply. The
-/// host stays faithful: `is_loaded` over code_call or gen_call falls through
+/// host mirrors that: `is_loaded` over code_call or gen_call falls through
 /// to the no-reply path. Consumers query loaded status via the direct
 /// [`CodeHost::is_loaded`] method.
 ///
@@ -62,23 +62,21 @@ use crate::module_table::ModuleEntry;
 /// by the mailbox type `M` (which carries no lifetime: `Mailbox` for
 /// blocking, `AsyncMailbox` for tokio, `()` for a foreign stub) keeps the
 /// host long-lived while the substrate-touching methods stay generic over any
-/// `S: NodeSubstrate<Mailbox = M>` acquired transiently at call time. This is
-/// the pattern every mailbox-owning substrate-generic host must use; see
-/// `erly_file_host_core::FileHost`'s doc comment for the canonical
-/// explanation (that crate is not a dependency; see `erly-code-host-core.md`).
+/// `S: NodeSubstrate<Mailbox = M>` acquired transiently at call time. This
+/// is the pattern every mailbox-owning substrate-generic host must use;
+/// `erly_file_host_core::FileHost` is the first instance in the fleet.
 ///
 /// # Module table
 ///
 /// The consumer supplies a `Vec<ModuleEntry>` at construction. The host builds
 /// an internal `HashMap<Atom, ModuleEntry>` for O(1) lookups. The table is
-/// read-only; dynamic loading is deferred (see scope doc).
+/// read-only; the host does not support dynamic loading or unloading.
 ///
 /// # OTP reference
 ///
 /// `code_server:call/1` in `code_server.erl:162-171` uses
 /// `{code_call, Pid, Req}`. The host registers the `code_server` name per
 /// `code_server.erl:92` (`register(?MODULE, self())` inside `init/3`).
-/// Layer 8 per `crates/xtask/src/main.rs::layer_map`.
 pub struct CodeHost<M> {
     pid: Pid,
     mailbox: M,
@@ -97,11 +95,11 @@ impl<M> std::fmt::Debug for CodeHost<M> {
 impl<M> CodeHost<M> {
     /// Register the host as `code_server` on the given substrate.
     ///
-    /// This is the `with_substrate` constructor (ADR-0034-canonical shape for
-    /// generic hosts). Uses [`NodeSubstrate::spawn_local_named`] to atomically
-    /// allocate the pid and register the name in one step, eliminating the
-    /// window where a two-step `spawn_local` + `register` leaves an orphan pid
-    /// when `register` fails.
+    /// This is the canonical constructor shape for substrate-generic hosts.
+    /// Uses [`NodeSubstrate::spawn_local_named`] to atomically allocate the
+    /// pid and register the name in one step, eliminating the window where a
+    /// two-step `spawn_local` + `register` leaves an orphan pid when
+    /// `register` fails.
     ///
     /// Generic over any `S: NodeSubstrate` whose `Mailbox` is this host's `M`,
     /// so the returned host outlives the (possibly transient) substrate borrow.
@@ -158,7 +156,7 @@ impl<M> CodeHost<M> {
     ///   `Message` terms are silently ignored.
     /// - [`SubstrateEvent::GenCall`] -- dispatches the request; on a
     ///   recognised request, replies via `substrate.reply_gen_call`.
-    ///   Unrecognised requests produce no reply (same catch-all faithfulness).
+    ///   Unrecognised requests produce no reply (same catch-all behaviour).
     /// - All other event types are silently ignored (matching OTP's
     ///   `gen_server` default clause).
     ///
@@ -253,8 +251,8 @@ impl<M> CodeHost<M> {
     ///
     /// `code:is_loaded/1` is NOT a code_call op in OTP -- it is a direct ETS
     /// lookup (`code.erl:755` -> `code_server.erl:75-79`), so `{is_loaded, Mod}`
-    /// has no `handle_call/3` clause and hits the catch-all. The host stays
-    /// faithful: `is_loaded` over code_call or gen_call falls through to the
+    /// has no `handle_call/3` clause and hits the catch-all. The host mirrors
+    /// that: `is_loaded` over code_call or gen_call falls through to the
     /// no-reply path. Consumers query loaded status via [`CodeHost::is_loaded`].
     fn dispatch_request(&self, request: &Term) -> Option<Term> {
         // `all_loaded` is a bare atom request, not a {Op, Module} tuple.

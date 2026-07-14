@@ -1,4 +1,9 @@
-//! Error types for `erly-code-host-core`.
+//! [`CodeHostError`]: typed errors for the `code_server` host.
+//!
+//! Protocol-level "miss" outcomes are *not* here -- they become reply terms
+//! at the protocol boundary (`error` for an unknown module, `false` for an
+//! `is_loaded` miss). Only substrate-operation failures (pid allocation, name
+//! registration, send, gen_call reply) surface as `CodeHostError`.
 
 /// Errors returned by [`CodeHost`](crate::CodeHost) operations.
 ///
