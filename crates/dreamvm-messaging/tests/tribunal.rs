@@ -1,10 +1,9 @@
-//! The borrow-law tribunal, C2 slice (v0.8): the compile-PASS case whose types
-//! land at C2. F3-positive pins the owned-delivery invariant
-//! (`03-env-and-suspend.md`): a `TermRef` borrowed from an OWNED `Delivery`
-//! survives a suspend, because the borrow ties to the `Delivery`, disjoint from
-//! the `&mut Env` the suspend needs. The F2 / F3-NEGATIVE cases (a slot-backed
-//! borrow blocking a suspend) ride D3's `arg_ref` surface, per the C2 signature
-//! sheet.
+//! Compile-pass coverage for borrows from owned deliveries.
+//!
+//! A `TermRef` borrowed from a `Delivery` remains valid across suspension. The
+//! borrow belongs to the delivery rather than the mutable VM context used to
+//! suspend the process. Slot-backed terms have a different lifetime and are
+//! covered by the compile-fail tests in the context-owning crates.
 
 #[test]
 fn tribunal_compile_pass_cases() {

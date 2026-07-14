@@ -112,8 +112,8 @@ fn added_option_field_tolerates_the_older_vm_map() {
 }
 
 /// Encode a Rust struct with the derived `Encode` and hand it to Erlang,
-/// which pattern-matches the map (`sum_point/1`) -- proves the encoded map
-/// SHAPE is what Erlang expects, closing the round trip from the other side.
+/// which pattern-matches the map (`sum_point/1`). This checks the encoded map
+/// shape from the Erlang side of the boundary.
 #[test]
 fn derived_encode_is_consumed_by_erlang() {
     let vm = loaded_vm();
@@ -125,11 +125,10 @@ fn derived_encode_is_consumed_by_erlang() {
     assert_eq!(sum, Term::from(42i64));
 }
 
-/// The container codec (v0.8 B2) against a REAL VM: `pairs/0` returns an
-/// Erlang list of `{Int, Binary}` tuples, decoded in one shot as owned
-/// `Vec<(i64, String)>` -- the demo-blocking "return a list of tuples" shape,
-/// proven against a genuine VM-built proper list (its cons spine and binaries
-/// constructed by bytecode, not by Rust).
+/// Decode a VM-built Erlang list of `{Integer, Binary}` tuples directly into
+/// an owned `Vec<(i64, String)>`. Erlang bytecode constructs both the cons
+/// cells and binaries, so this covers the actual VM boundary rather than a
+/// Rust-constructed term.
 #[test]
 fn container_codec_decodes_a_vm_built_list_of_tuples() {
     let vm = loaded_vm();

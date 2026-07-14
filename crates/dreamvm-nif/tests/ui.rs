@@ -1,9 +1,10 @@
-//! The derive error-quality matrix (v0.8 B1, `02-terms-and-codec.md`):
-//! misuse of the codec derives must fail with a message that reads like
-//! documentation. Diagnostics are part of the codec contract, so these
-//! `.stderr` snapshots are the contract's assertions.
+//! Compile-fail coverage for codec and import diagnostics.
 //!
-//! Regenerate the snapshots after an INTENTIONAL message change with
+//! Misusing a derive or import declaration should produce a message that
+//! explains the mistake and how to correct it. The `.stderr` snapshots keep
+//! those diagnostics part of the public contract.
+//!
+//! Regenerate the snapshots after an intentional message change with
 //! `TRYBUILD=overwrite cargo test -p dreamvm-nif --test ui`.
 //!
 //! The import cases cover invalid modules and signatures, conflicting options,

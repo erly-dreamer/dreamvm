@@ -1,23 +1,16 @@
-//! Inline Erlang and Elixir source, compiled and evaluated INSIDE DREAM (v0.8
-//! QoL rungs 1/3/4): no `erlc` subprocess, no tempfiles.
+//! Inline Erlang and Elixir source compiled and evaluated inside DREAM, without
+//! an `erlc` subprocess or temporary source files.
 //!
-//! The stories these tests tell, in order:
+//! The suite covers:
 //!
-//! 1. DREAM compiles inline Erlang with its own hosted OTP compiler, loads the
-//!    bytes, and runs them.
-//! 2. **The premise check**: DREAM's `compile:forms/2` output is byte-for-byte
-//!    identical to C BEAM's on the same source. Without this, "DREAM compiled
-//!    it" would be an assumption, and a subtle interp bug could silently corrupt
-//!    every inline fixture.
-//! 3. Compile diagnostics come back as OTP's own text, not a lossy fake.
-//! 4. DREAM evaluates inline Erlang expressions (`erl_eval`), with Rust values
-//!    bound in.
-//! 5. The payoff: inline Erlang -- and inline Elixir -- evaluated against a LIVE
-//!    VM, `gen_server:call`ing a **native Rust process** and getting its reply.
-//! 6. A regression guard for the parity bug this lane's differential work
-//!    surfaced: `erlang:load_module/2` used to `case_clause` on DREAM.
-//! 7. The Elixir boundary, asserted rather than assumed: `defmodule` needs the
-//!    `:elixir` application started, which this facade does not do.
+//! - compiling, loading, and running inline Erlang with DREAM's hosted OTP
+//!   compiler;
+//! - byte-for-byte comparison of `compile:forms/2` output with C BEAM;
+//! - OTP compile diagnostics and `erl_eval` bindings;
+//! - inline Erlang and Elixir calling a native Rust process in a live VM;
+//! - `erlang:load_module/2` accepting DREAM's prepared-code handle; and
+//! - the requirement that the `:elixir` application be started before
+//!   evaluating `defmodule`.
 
 use dreamvm_test::{
     Decode, Encode, EvalError, LiveVm, Request, Term, TestVmError, Vm, stub_server,
@@ -63,24 +56,23 @@ fn dream_compiles_and_runs_inline_erlang() {
     assert_eq!(twice, Term::int(42));
 }
 
-/// THE PREMISE CHECK (ADR 0008 shape: one input, two VMs, diff the output).
+/// Compare one source input through DREAM and the pinned C BEAM compiler.
 ///
 /// DREAM runs `erl_scan -> erl_parse -> compile:forms/2` on the source; C BEAM
-/// runs the SAME pipeline on the SAME source, out of process, under the pinned
-/// OTP. The `.beam` images must be byte-for-byte identical. This is what makes
-/// rung 4 trustworthy rather than merely convenient: if DREAM's interpreter
-/// miscompiled anything the compiler app depends on, the images diverge HERE
-/// rather than silently producing a subtly wrong inline fixture.
+/// runs the same pipeline on the same source, out of process, under the pinned
+/// OTP. The `.beam` images must be byte-for-byte identical. A bug while DREAM
+/// executes the compiler therefore fails here instead of producing a subtly
+/// wrong inline fixture.
 ///
 /// **Why the reference is `compile:forms` and not `erlc`.** Byte-comparing
 /// against `erlc` is not possible even between two stock OTP runs: `erlc`
-/// compiles a FILE through `epp`, so its image carries a `Meta` chunk
+/// compiles a file through `epp`, so its image carries a `Meta` chunk
 /// (`enabled_features`), a `Line` chunk with a source-name entry, and therefore
 /// a different `Attr` `vsn` MD5. `compile:forms/2` has no file and emits none of
 /// those. That is an OTP-side property of the two entry points, not a DREAM
-/// divergence -- so the honest reference for "did DREAM's hosted compiler do the
-/// right thing" is OTP running the identical entry point. Nothing is normalized
-/// beyond the `deterministic` option, which BOTH sides pass.
+/// divergence. The reference is therefore OTP running the identical entry
+/// point. Nothing is normalized beyond the `deterministic` option passed on
+/// both sides.
 #[test]
 fn in_vm_compile_matches_c_beam_byte_for_byte() {
     let mut vm = vm_or_skip!();
@@ -303,7 +295,7 @@ fn inline_erlang_gen_server_calls_a_native_rust_server() {
     assert_eq!(sum, Term::int(42));
 }
 
-/// A module compiled in-memory and loaded into the RUNNING VM via
+/// A module compiled in memory and loaded into the running VM via
 /// `code:load_binary/3`, then called by a live process.
 #[test]
 fn live_vm_loads_an_inline_compiled_module() {
@@ -325,8 +317,6 @@ fn live_vm_loads_an_inline_compiled_module() {
     assert_eq!(v, Term::int(42));
 }
 
-/// REGRESSION (parity bug found by this lane's differential work).
-///
 /// `erlang:load_module/2` is not a BIF: it is OTP bytecode in `erlang.erl`, and
 /// it guards its prepared-code handle:
 ///
@@ -337,10 +327,9 @@ fn live_vm_loads_an_inline_compiled_module() {
 /// end
 /// ```
 ///
-/// DREAM's `prepare_loading/2` used to return a `{'$dream_prepared_code', Mod,
-/// Beam}` TUPLE, so this raised `case_clause` on DREAM where C BEAM returns
-/// `{module, Mod}` -- a `.beam` input on which DREAM and C BEAM disagreed. The
-/// handle is now a reference (OTP: `-opaque prepared_code() :: reference()`).
+/// The prepared-code handle must be a reference, matching OTP's opaque
+/// `prepared_code()` type. Returning a tuple instead makes this code raise
+/// `case_clause` before the module can load.
 #[test]
 fn erlang_load_module_returns_the_module_tuple() {
     let vm = match LiveVm::with_otp() {

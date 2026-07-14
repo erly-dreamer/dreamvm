@@ -1,6 +1,7 @@
-//! The promoted borrow-law tribunal, dreamvm-nif half (v0.8 B3): TermRef's
-//! !Send law (F5). See dreamvm-bif-traits/tests/tribunal.rs for the Env half
-//! and spikes/type-skeleton for the not-yet-promotable remainder.
+//! Compile-fail coverage for `TermRef`'s thread-bound lifetime.
+//!
+//! A borrowed VM term cannot be sent to another thread. Context borrowing is
+//! covered separately in `dreamvm-bif-traits`.
 
 #[test]
 fn tribunal_compile_fail_cases() {
