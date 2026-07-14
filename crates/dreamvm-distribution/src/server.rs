@@ -1,12 +1,10 @@
-//! Distribution server for inbound connections and EPMD registration.
+//! Inbound Erlang distribution connections and EPMD registration.
 //!
 //! `DistServer` is the symmetric half of [`crate::client::DistClient`]. Where
 //! the client *dials out* and runs the initiator side of the handshake, the
 //! server *binds a listener* and runs the acceptor side of the handshake for an
-//! incoming connection. Both produce the same established
-//! [`DistConnection`](erly_erldist_tokio::DistConnection), so an accepted peer
-//! reuses the existing inbound control-message path
-//! (`router::route_message`) verbatim -- there is no acceptor-specific routing.
+//! incoming connection. Both produce the same [`PeerConnection`], so accepted
+//! and outbound peers share one routing and lifecycle path.
 //!
 //! # Scope
 //!
@@ -23,31 +21,15 @@
 //! - `DistServer::poll_all` -> drive accepted peers through the same router as
 //!   the client.
 //!
-//! # Where the EPMD registration handle lives (layer rationale)
+//! # Ownership
 //!
 //! erly's public `bind` returns a `DistListener` that *owns* the
 //! `EpmdRegistration` internally; the registration stays alive exactly as long
 //! as the `DistListener` is held, and `Drop` deregisters. The `DistListener` is
-//! pure data plus a bound socket -- accepting is driven step-by-step by the
-//! caller (`accept_one`), there is no internal execution loop. `bind` therefore
-//! *returns* the `DistListener` to the caller, who owns it for the node's
-//! lifetime. The node coordinator (`dreamvm-node`, L9) is the lifecycle owner:
-//! it holds the `DistListener` for as long as the node is up, which keeps the
-//! EPMD registration alive. `dreamvm-distribution` (L8) stays a pure wire crate:
-//! it produces the handle as data and exposes the accept/poll primitives, but
-//! owns no loop and no node lifecycle. This mirrors C1's shape exactly -- only
-//! the listener type (now EPMD-registered) and the `DFLAG_PUBLISHED` flag
-//! changed.
-//!
-//! C2 deliberately stops short of:
-//!
-//! - **The accept loop / peer pool lifecycle** (spawning a task that loops on
-//!   `accept_one` and folds new peers into a shared pool with the outbound
-//!   connections, plus the reverse-exit hook on local process death). That is
-//!   the node-side coordinator's job (C3 / `dreamvm-node`); putting it here
-//!   would give a layer-8 wire crate an execution loop and upward deps. C2
-//!   exposes the primitives (`bind`, `accept_one`, `poll_all`) the coordinator
-//!   composes.
+//! pure data plus a bound socket. Accepting is driven by the caller; this module
+//! creates no background task. `dreamvm-node` holds the listener for the node's
+//! lifetime and owns the accept loop, peer pool, reconnect policy, reverse-exit
+//! handling, and shutdown order.
 //!
 //! # OTP citations
 //!
@@ -65,8 +47,7 @@
 //!   assigned creation). erly's `EpmdClient::register` (driven inside the
 //!   public `bind`) speaks exactly this transaction and holds the socket open;
 //!   EPMD treats socket-close as deregistration.
-//! - Acceptor loop shape: `lib/kernel/src/inet_tcp_dist.erl` (the listen/accept
-//!   driver the node coordinator mirrors in C3).
+//! - Acceptor loop shape: `lib/kernel/src/inet_tcp_dist.erl`.
 //! - Publish vs hidden flag: `dist_util.erl:148-155` (`publish_flag`: a node
 //!   advertises `?DFLAG_PUBLISHED` unless it is hidden); `dist_util.erl:915`
 //!   (`publish_type/1`: a peer is `normal` -- listed in `nodes/0` -- iff it set
@@ -92,7 +73,7 @@ use crate::error::DistError;
 use crate::tls_config::DistTlsConfig;
 use crate::transport::{DistListenerHandle, DistTransport};
 
-/// DREAM's distribution acceptor (v0.5 C2: EPMD-registered visible node).
+/// DREAM's distribution acceptor.
 ///
 /// Binds a TCP listener, registers the node name with EPMD (`ALIVE2_REQ`), and
 /// runs the *receiver* side of the dist handshake for each inbound connection,
@@ -102,8 +83,8 @@ use crate::transport::{DistListenerHandle, DistTransport};
 /// # Visibility
 ///
 /// `published` selects visible (`DFLAG_PUBLISHED`) vs hidden mode. Visible mode
-/// (`with_visibility(true)`) is the C2 headline: combined with the EPMD
-/// registration that `bind` now performs, `erl -name` peers resolve DREAM via
+/// (`with_visibility(true)`) combines with EPMD registration so `erl -name`
+/// peers resolve DREAM via
 /// `port_please` and list it in `nodes/0` (a `net_adm:ping` succeeds). Hidden
 /// mode (`new`, the conservative default) still registers with EPMD -- so the
 /// node is discoverable -- but advertises as hidden, appearing only in
@@ -154,10 +135,10 @@ pub struct DistServer {
     /// Connections accepted by this server, keyed by peer node name string.
     ///
     /// Keyed the same way as `DistClient::connections` so a future unified pool
-    /// (C3) can merge the two without a key-type mismatch.
+    /// can merge inbound and outbound peers without a key-type mismatch.
     accepted: std::collections::HashMap<String, PeerConnection>,
-    /// TLS material for the acceptor side (v0.5 C5). `None` = plaintext dist
-    /// (C1/C2 default); `Some` = `bind` produces a TLS listener that requires the
+    /// TLS material for the acceptor side. `None` selects plaintext;
+    /// `Some` makes `bind` produce a TLS listener that requires the
     /// TLS handshake (mutual-TLS node auth) before the dist acceptor handshake.
     /// Set via [`DistServer::with_tls`].
     tls: Option<DistTlsConfig>,
@@ -176,7 +157,7 @@ impl DistServer {
     /// `local_node` is the full node name (`name@host`); `cookie` is the shared
     /// dist secret. Hidden mode (`DFlag::Published` cleared) is the conservative
     /// default; use [`DistServer::with_visibility`] to advertise as a visible
-    /// node (the C2 headline). Either way `bind` registers with EPMD, so the
+    /// node. Either way `bind` registers with EPMD, so the
     /// node is discoverable; the flag only controls `nodes/0` vs
     /// `nodes(connected)` membership.
     ///
@@ -192,7 +173,7 @@ impl DistServer {
     /// Construct a `DistServer`, choosing visible (`published = true`) or
     /// hidden (`published = false`) mode.
     ///
-    /// Visible mode advertises `DFLAG_PUBLISHED`; C2 calls this with `true` so a
+    /// Visible mode advertises `DFLAG_PUBLISHED`, so a
     /// peer sees DREAM in `nodes/0` once `bind` performs the EPMD registration.
     /// The EPMD address defaults to `127.0.0.1:4369`; use [`DistServer::with_epmd`]
     /// to target a non-standard daemon.
@@ -234,7 +215,7 @@ impl DistServer {
         let identity = HandshakeIdentity::new(
             node_name,
             // creation=1 is a pre-registration placeholder. EPMD assigns the
-            // authoritative creation in the ALIVE2_X_RESP; since v0.5 C4b erly's
+            // authoritative creation in the ALIVE2_X_RESP; erly's
             // `bind` adopts that assigned value into this identity *after*
             // registration (`HandshakeIdentity::set_creation`), so every accepted
             // connection advertises the EPMD-assigned creation rather than this
@@ -281,7 +262,7 @@ impl DistServer {
         }
     }
 
-    /// Enable TLS for the acceptor side (v0.5 C5).
+    /// Enable TLS for the acceptor side.
     ///
     /// After this, [`bind`](Self::bind) produces a TLS listener: each inbound
     /// connection must complete the TLS handshake (presenting a CA-chaining
@@ -411,7 +392,7 @@ impl DistServer {
     ///
     /// This accepts exactly one connection and returns -- the loop that
     /// repeatedly accepts and folds peers into the cluster pool is the node
-    /// coordinator's responsibility (C3), not this wire crate's.
+    /// coordinator's responsibility, not this wire crate's.
     pub async fn accept_one(
         &mut self,
         listener: &mut DistListenerHandle,
@@ -446,7 +427,7 @@ impl DistServer {
     ///
     /// The connection-producing half of [`DistServer::accept_one`]: it runs the
     /// receiver-side handshake and hands back the `(node_name, PeerConnection)`
-    /// pair. The node coordinator (C3) uses this to fold an inbound-accepted peer
+    /// pair. The node coordinator uses this to fold an inbound-accepted peer
     /// into its unified multi-peer pool alongside outbound-dialed peers, so a
     /// single pool holds both directions and one drive-all step polls them all.
     ///
@@ -497,7 +478,7 @@ impl DistServer {
     /// `local_creation` is the EPMD-assigned creation for the local node's
     /// current incarnation (from `HandshakeIdentity::creation`); passed
     /// through to `PeerConnection` for stale-pid detection in
-    /// `route_events_to_inbox` (task #92).
+    /// `route_events_to_inbox`.
     fn build_peer(&self, conn: DistTransport, local_creation: u32) -> (String, PeerConnection) {
         let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();

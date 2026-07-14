@@ -1,5 +1,4 @@
-//! Encode-time resolution of a local pid/port/ref's node + creation from the
-//! registered node identity -- the OTP `erts_this_node` model (v0.5 C4c).
+//! Resolve local node identities while encoding distribution traffic.
 //!
 //! # The problem
 //!
@@ -12,8 +11,7 @@
 //! advertises the EPMD-assigned creation N), a local pid sent on the wire still
 //! says `nonode@nohost` / `0`. A real OTP peer keys replies, monitors, and links
 //! on the sender pid's node, so a `From` pid that says `nonode@nohost`
-//! mis-routes. This is wire-incorrect on the fresh-node path (the G1
-//! PubSub/Presence cross-node send), not merely the restart-staleness case.
+//! mis-routes.
 //!
 //! # The OTP model this mirrors
 //!
@@ -96,16 +94,9 @@ impl LocalNodeIdentity {
     /// `From`) is resolved too, matching OTP, where `erts_this_node`
     /// resolution happens per-term during the recursive `enc_term` walk.
     ///
-    /// Live-identity note (this session): `Scheduler::with_node` mints
-    /// every pid with the live node atom (not the sentinel). The
-    /// resolve check uses `is_local` which compares against the
-    /// LocalNodeIdentity's own `self.node`; so a live-identity pid AND
-    /// a sentinel-identity pid both rewrite correctly. Without the
-    /// `self.node` arm of the check, locally-minted pids on a
-    /// distributed daemon would go out the wire with `creation = 0`
-    /// instead of the EPMD-assigned live creation -- a real
-    /// BEAM-compat regression latent since the live-identity work
-    /// landed.
+    /// `Scheduler::with_node` mints pids with the live node atom and creation
+    /// zero, while older or unnamed paths use the `nonode@nohost` sentinel.
+    /// Both are local and receive the EPMD-assigned creation here.
     pub fn resolve(&self, term: EtfTerm) -> EtfTerm {
         match term {
             EtfTerm::Pid(p) if self.needs_creation_stamp(p.node(), p.creation()) => EtfTerm::Pid(
@@ -216,22 +207,12 @@ impl LocalNodeIdentity {
 /// non-distributed VM (or any caller of `Scheduler::new` without a node name).
 ///
 /// Combined with the `node == self.node` arm in
-/// [`LocalNodeIdentity::is_local`], both shapes of local pid round-trip
+/// [`LocalNodeIdentity::needs_creation_stamp`], both shapes of local pid round-trip
 /// correctly through the encode-time rewrite: legacy sentinel pids (single-
 /// node / dist-less) AND `Scheduler::with_node`-stamped live-identity pids.
 /// OTP's `erl_node_tables.c` initialises `erts_this_node` to `am_Noname`
 /// (`nonode@nohost`) / creation `0` for a node with no distribution -- the
 /// same sentinel.
-///
-/// LATENT FOOTGUN (per-node pid generation): this matches *only* the
-/// `nonode@nohost` sentinel. `dreamvm-process::ProcessTable::with_pid_gen` ("for
-/// a named node") could mint pids stamped with the registered node NAME but
-/// creation `0` -- those would slip past this check and go out with creation `0`
-/// (wrong). `DreamNode` does not use that path today (its `PidGenerator` always
-/// mints `nonode@nohost`, and C4c resolves at encode time), so the discriminator
-/// is sound as built. Whoever wires per-node pid generation later must either
-/// also stamp the live creation at mint time or widen this check to "node ==
-/// local name AND creation == 0".
 const LOCAL_NODE_SENTINEL: &str = "nonode@nohost";
 
 /// Whether `node` is the boot sentinel (and thus the term is locally minted).

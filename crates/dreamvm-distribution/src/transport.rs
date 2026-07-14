@@ -1,12 +1,12 @@
-//! The per-peer distribution transport: plaintext or TLS (v0.5 C5).
+//! Plain and TLS transports for one distribution peer.
 //!
 //! [`PeerConnection`](crate::PeerConnection) wraps one of two erly distribution
 //! connections behind the [`DistTransport`] enum:
 //!
-//! - [`DistTransport::Plain`] -- `erly_erldist_tokio::DistConnection`, the
-//!   plaintext TCP transport C1/C2 ship.
-//! - [`DistTransport::Tls`] -- `erly_erldist_tls_tokio::TlsDistConnection`, the
-//!   TLS-wrapped transport this chunk adds (`-proto_dist inet_tls` equivalent).
+//! - [`DistTransport::Plain`] wraps `erly_erldist_tokio::DistConnection`.
+//! - [`DistTransport::Tls`] wraps
+//!   `erly_erldist_tls_tokio::TlsDistConnection`, the equivalent of selecting
+//!   OTP's `inet_tls` distribution transport.
 //!
 //! Both run the *identical* dist handshake + ETF codec from `erly-erldist`;
 //! they differ only in whether the bytes ride a raw `TcpStream` or a
@@ -22,19 +22,19 @@
 //! # `poll_with_timeout` and the TLS transport
 //!
 //! The plaintext `DistConnection` exposes `poll_with_timeout(read_window)` so
-//! the C4 concurrent-drive loop can gather a quiet peer with a short read
+//! the node's concurrent drive loop can gather a quiet peer with a short read
 //! window. `TlsDistConnection` exposes only the `AsyncAdapter::poll`, whose
 //! inbound read blocks up to one tick interval (~15s) on a quiet peer. Leaving
 //! that unbounded made every `poll_all` over a quiet TLS link block a full
 //! tick, so a TLS mesh's post-handshake convergence (settle polls, broadcast
-//! delivery, nodedown detection) crawled at ~15s per step -- the G1b
-//! "pathologically slow / hangs" mesh bug. [`DistTransport::poll_with_timeout`]
+//! delivery, and nodedown detection) can stall for a full tick.
+//! [`DistTransport::poll_with_timeout`]
 //! now bounds the TLS arm by racing the full-tick `poll` against the caller's
 //! `read_timeout` (cancel-safe; see the method docs), so a quiet TLS peer
 //! yields promptly with no events while the net-tick still fires on every
 //! call. Threading a native `poll_with_timeout` onto the TLS adapter remains a
-//! possible erly follow-up, but the DREAM-side bound is sufficient and keeps
-//! the fix within `dreamvm-distribution`.
+//! possible erly improvement; the DREAM-side bound preserves the required
+//! behavior today.
 //!
 //! # OTP citation
 //!
@@ -63,12 +63,12 @@ use crate::error::DistError;
 /// boxed. Each variant also retains the VM accounting `Arc`, so transports can
 /// reinstall observers without consulting ambient runtime context.
 pub enum DistTransport {
-    /// Plaintext TCP distribution (C1/C2).
+    /// Plaintext TCP distribution.
     Plain(
         Box<DistConnection>,
         Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ),
-    /// TLS-wrapped distribution (C5).
+    /// TLS-wrapped distribution.
     Tls(
         Box<TlsDistConnection>,
         Arc<dreamvm_resources::io_accounting::IoAccounting>,
@@ -135,8 +135,8 @@ impl DistTransport {
     /// `poll_with_timeout`). The TLS transport exposes only the full-tick
     /// `AsyncAdapter::poll`, whose inbound read blocks up to one tick interval
     /// (~15s) on a quiet peer; left unbounded that stalls the concurrent
-    /// multi-peer driver for a full tick on every idle TLS link (the G1b
-    /// pathological-mesh-convergence bug). We bound it here by racing the
+    /// multi-peer driver for a full tick on every idle TLS link. We bound it
+    /// here by racing the
     /// full-tick `poll` against a `read_timeout` deadline: when the deadline
     /// wins, the in-flight `poll` future is dropped and we return "no events
     /// this slice" -- the same empty-on-timeout contract as the plaintext arm.
@@ -355,13 +355,13 @@ impl From<TlsDistConnection> for DistTransport {
 /// [`set_creation`](Self::set_creation), in which case that value reads
 /// through.
 pub enum DistListenerHandle {
-    /// A plaintext TCP listener, EPMD-registered (C1/C2).
+    /// An EPMD-registered plaintext TCP listener.
     Plain(Box<DistListener>),
-    /// A TLS listener, EPMD-registered (C5).
+    /// An EPMD-registered TLS listener.
     Tls(Box<TlsDistListener>),
-    /// A plaintext TCP listener, no EPMD registration (ERL_DIST_PORT mode).
+    /// A plaintext TCP listener with no EPMD registration.
     PlainNoEpmd(Box<DistListenerNoEpmd>),
-    /// A TLS listener, no EPMD registration (ERL_DIST_PORT + TLS).
+    /// A TLS listener with no EPMD registration.
     TlsNoEpmd(Box<TlsDistListenerNoEpmd>),
 }
 

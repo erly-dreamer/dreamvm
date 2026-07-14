@@ -1,16 +1,10 @@
-//! Distribution client: initiator-only EPMD + dist handshake + connection lifecycle.
+//! Outbound Erlang distribution connections.
 //!
-//! `DistClient` is the primary entry point for v0.3 distribution.  It:
-//!
-//! 1. Resolves a peer node's port via EPMD (`erly-epmd-tokio`).
-//! 2. Completes the initiator-side dist handshake via `erly-erldist-tokio`.
-//! 3. Manages a `HashMap<NodeName, DistConnection>` -- one connection per
-//!    peer at v0.3.
-//! 4. Sends outbound messages (DREAM Term -> ETF Term -> SEND control message).
-//! 5. Drives the receive loop: `DistEvent::Message` -> `router::route_message`.
-//!
-//! The multi-connection pool and `erly-rpc-tokio` integration are deferred to
-//! C2 (`dreamvm-node`).
+//! [`DistClient`] resolves peers through EPMD or a supplied socket address,
+//! performs the initiator side of the distribution handshake, and exposes the
+//! established [`PeerConnection`] used to send and receive control messages.
+//! The caller may use the client's simple stored-connection API or place
+//! returned peers in the unified pool owned by `dreamvm-node`.
 //!
 //! # OTP citations
 //!
@@ -53,7 +47,7 @@ use crate::term_conv::dream_to_etf;
 use crate::tls_config::DistTlsConfig;
 use crate::transport::DistTransport;
 
-/// Default OTP-26 mandatory flags advertised in the dist handshake.
+/// Distribution capabilities advertised by DREAM.
 ///
 /// OTP 26 made two flags mandatory beyond the OTP-25 set: `DFLAG_V4_NC`
 /// (64-bit node containers -- pids/ports/refs with a full creation word) and
@@ -96,8 +90,8 @@ use crate::transport::DistTransport;
 /// *hidden* (`erl -hidden`), excluded from `nodes/0` and the global name
 /// registry. The initiator path leaves it off (a dialing client's own
 /// visibility is established by its EPMD registration, not the connect flags),
-/// and the acceptor defaults to hidden until C2 wires EPMD registration and
-/// flips it on. OTP: `DFLAG_PUBLISHED` (bit `0x01`, `dist.h`); the
+/// and the acceptor chooses the value from its visibility configuration. OTP:
+/// `DFLAG_PUBLISHED` (bit `0x01`, `dist.h`); the
 /// publish/hidden choice is `dist_util.erl:148` (`make_this_flags`).
 ///
 /// OTP reference: `erts/emulator/beam/dist.h:66` `DFLAG_V4_NC`
@@ -170,12 +164,12 @@ pub(crate) fn default_dflags(published: bool) -> DFlags {
         | DFlag::SendSender.bits()
         | DFlag::BigSeqTraceLabels.bits() // allow non-small seq_trace labels on the wire
         | DFlag::UnicodeIo.bits() // preserve modern encoded remote I/O requests
-        | DFlag::Alias.bits() // DOP_ALIAS_SEND (op 33): cross-node alias delivery (v0.6)
-        | DFlag::Spawn.bits() // enable DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY (v0.6)
-        | DFlag::DistMonitor.bits() // DOP_MONITOR_P / DOP_MONITOR_P_EXIT: cross-node pid monitor (v0.6)
-        | DFlag::DistMonitorName.bits() // name-target cross-node monitor (v0.6)
-        | DFlag::Fragments.bits() // send-side frag + inbound reassembly (v0.6)
-        | DFlag::AltactSig.bits(); // OTP-28+ unified signal (op 37, v0.6)
+        | DFlag::Alias.bits() // DOP_ALIAS_SEND (op 33): cross-node alias delivery
+        | DFlag::Spawn.bits() // DOP_SPAWN_REQUEST / DOP_SPAWN_REPLY
+        | DFlag::DistMonitor.bits() // cross-node pid monitors
+        | DFlag::DistMonitorName.bits() // registered-name cross-node monitors
+        | DFlag::Fragments.bits() // send fragmentation and inbound reassembly
+        | DFlag::AltactSig.bits(); // OTP-28+ unified signal (op 37)
     if published {
         bits |= DFlag::Published.bits();
     }
@@ -249,7 +243,7 @@ pub struct PollOutcome {
 ///
 /// Shared by [`DistClient::poll_all`] (outbound-initiated peers),
 /// [`crate::server::DistServer::poll_all`] (inbound-accepted peers), and the
-/// node coordinator's unified multi-peer pool (C3), which drives each
+/// node coordinator's unified multi-peer pool, which drives each
 /// [`PeerConnection`] directly via [`PeerConnection::poll`]. An accepted
 /// connection yields the same [`DistConnection`] as a dialed one, so the inbound
 /// control-message path is identical regardless of which side opened the socket.
@@ -286,7 +280,8 @@ pub struct PeerConnection {
     ///
     /// Used by [`PeerConnection::route_events`] and
     /// [`PeerConnection::route_events_to_inbox`] to call
-    /// [`collect_dist_events`] with real stale-pid detection (task #92).
+    /// [`collect_dist_events`] with the live creation needed for stale-pid
+    /// detection.
     /// `0` means the local node has not yet registered with EPMD (client-only
     /// mode before the first connect, or a non-distributed VM); in that case
     /// `normalize_inbound_pid` falls back to accepting all non-zero creations.
@@ -314,7 +309,7 @@ pub struct PeerConnection {
     /// Distribution-level *local-origin* monitor table: `(ref, local_watcher,
     /// remote_target)` for monitors a local process placed on a remote one
     /// across this connection. The directional mirror of `dist_monitors`,
-    /// consumed by the C4 nodedown fan-out: on disconnect each local watcher
+    /// consumed by the nodedown fan-out: on disconnect each local watcher
     /// gets a local `DOWN` with reason `noconnection`. Populated by
     /// [`PeerConnection::record_local_monitor`] when DREAM sends an outbound
     /// `MONITOR_P` (the dist `monitor/2` BIF surface drives this).
@@ -453,10 +448,10 @@ impl PeerConnection {
     /// Poll this connection for incoming events and route them.
     ///
     /// The single-peer drive primitive that the node coordinator's unified
-    /// multi-peer pool (C3) calls per peer. Returns `Ok(Some(routed))` for a
+    /// multi-peer pool calls per peer. Returns `Ok(Some(routed))` for a
     /// live connection (number of messages routed), or `Ok(None)` if the
     /// connection closed or hit a fatal bad frame and should be dropped by the
-    /// caller -- the seam C4's nodedown fan-out hooks (a `None` here is the
+    /// caller. A `None` is the
     /// `DistEvent::Closed`/`BadFrame` signal the pool acts on).
     ///
     /// Shares the exact inbound path with [`DistClient::poll_all`] and
@@ -508,15 +503,11 @@ impl PeerConnection {
     /// [`PollOutcome::closed`]. Splitting gather from route lets the node drive
     /// the I/O wait concurrently while keeping routing single-threaded.
     ///
-    /// # Structural change (task #5 chunk 2)
-    ///
-    /// Previously this function called `route_message` directly (which mutated
-    /// `ProcessTable` inline). It now uses the two-phase collect+apply pattern:
+    /// This uses the two-phase collect-and-apply pattern:
     /// `collect_dist_events` pushes a `DreamDistEvent` into a per-message
     /// temporary inbox (no `ProcessTable` side effects); `apply_events_to_table`
-    /// drains that inbox and performs the `ProcessTable` mutations. This split
-    /// is the precursor to chunk 3, where the dist side pushes to a persistent
-    /// inbox and the scheduler drains at slot entry.
+    /// drains that inbox and performs the `ProcessTable` mutations. The
+    /// production node path uses a persistent inbox drained by the scheduler.
     ///
     /// # Connection-level recording (Q2)
     ///
@@ -534,12 +525,11 @@ impl PeerConnection {
         for event in events {
             match event {
                 DistEvent::Message(msg) => {
-                    // --- Q2: connection-level recording (dist-side, before collect) ---
                     // Record link/monitor state on `PeerConnection` so the node
                     // coordinator can drive the reverse DOP_EXIT / DOP_MONITOR_P_EXIT
-                    // when a local target exits (F-0007 / F-0008), and the nodedown
-                    // fan-out (C4) when the peer drops. Only `ProcessTable` writes
-                    // move to the scheduler; this stays dist-side per design Q2(a).
+                    // when a local target exits, and the nodedown fan-out when the
+                    // peer drops. Only `ProcessTable` writes move to the scheduler;
+                    // connection state stays with the connection.
                     match msg.as_ref() {
                         DistMessage::Link { from, to } => {
                             // Only record the link when the `to` pid belongs to the
@@ -610,7 +600,7 @@ impl PeerConnection {
                     // --- Phase 1: collect (no ProcessTable touch) ---
                     // Push to a temporary per-message inbox. A single wire message
                     // produces at most one DreamDistEvent; using the inbox here is
-                    // the structural precursor to the persistent inbox in chunk 3.
+                    // the same event boundary used by the persistent inbox.
                     let (tx, rx) = DistInbox::new();
                     let pushed = collect_dist_events(
                         msg.as_ref(),
@@ -687,7 +677,7 @@ impl PeerConnection {
                         // Flush any wire-level replies (UNLINK_ID_ACK, noproc
                         // MONITOR_P_EXIT) back to the peer.
                         //
-                        // Exempt from C4c local-node resolution: these replies echo
+                        // Exempt from local-node resolution: these replies echo
                         // identity fields the *remote* peer addressed (the UNLINK_ID
                         // from/to, the MONITOR_P_EXIT from = the to the peer
                         // monitored), which already carry DREAM's registered node as
@@ -970,7 +960,7 @@ impl PeerConnection {
                     });
                 }
                 // Fragment frames: when DFLAG_FRAGMENTS is negotiated (the default
-                // since v0.6), erly reassembles fragment sequences at the codec
+                // in normal negotiation), erly reassembles fragment sequences at the codec
                 // level and delivers DistEvent::Message once the last fragment
                 // arrives. A FragmentFrame reaching DREAM here means the peer sent
                 // a fragment without DFLAG_FRAGMENTS being in the negotiated set --
@@ -1003,7 +993,7 @@ impl PeerConnection {
     ///
     /// The outbound counterpart of the inbound `MONITOR_P` recording in
     /// [`route_events`](Self::route_events): the dist `monitor/2` BIF surface
-    /// calls this when a local process monitors a remote pid, so the C4 nodedown
+    /// calls this when a local process monitors a remote pid, so the nodedown
     /// fan-out can deliver a local `DOWN { reason: noconnection }` to `watcher`
     /// if this connection drops. (The outbound `monitor/2` dist BIF is a
     /// follow-on; this records the durable connection-level state it needs.)
@@ -1021,7 +1011,7 @@ impl PeerConnection {
     /// exits.
     ///
     /// `local_id` resolves the locally-minted `watcher` pid to the registered
-    /// node + creation before it goes on the wire (C4c), matching OTP's
+    /// node + creation before it goes on the wire, matching OTP's
     /// `enc_internal_pid` resolution in `external.c`.
     ///
     /// # OTP citation
@@ -1107,7 +1097,8 @@ impl PeerConnection {
     ///    outstanding remote monitors and calls this for each, so the remote
     ///    target's `monitors_in` is cleaned up rather than holding a stale entry.
     ///
-    /// `local_id` resolves the locally-minted `watcher` pid (C4c).
+    /// `local_id` resolves the locally-minted `watcher` pid to the registered
+    /// wire identity.
     ///
     /// # OTP citation
     ///
@@ -1164,7 +1155,7 @@ impl PeerConnection {
     /// (`Process.links`) so an inbound `DOP_EXIT` from the peer propagates.
     ///
     /// `local_id` resolves the locally-minted `local` pid to the registered
-    /// node + creation before it goes on the wire (C4c), matching OTP's
+    /// node + creation before it goes on the wire, matching OTP's
     /// `enc_internal_pid`.
     ///
     /// # OTP citation
@@ -1196,7 +1187,7 @@ impl PeerConnection {
     /// `DOP_PAYLOAD_EXIT2` variant when `DFLAG_EXIT_PAYLOAD` is negotiated --
     /// the encoder picks the opcode). `exit/2` is NOT link-propagated and
     /// creates no connection-level bookkeeping: it is a one-directional exit
-    /// signal. `local_id` resolves the locally-minted `from` pid (C4c).
+    /// signal. `local_id` resolves the locally-minted `from` pid.
     ///
     /// # OTP citation
     ///
@@ -1284,7 +1275,7 @@ impl PeerConnection {
     /// `id`). Removing the `(local, remote)` pair from `dist_links` here stops
     /// the local linker's later exit from sending a now-stale reverse
     /// `DOP_EXIT` to a peer it has unlinked from. `local_id` resolves the
-    /// locally-minted `local` pid (C4c).
+    /// locally-minted `local` pid.
     ///
     /// # OTP citation
     ///
@@ -1511,8 +1502,8 @@ impl PeerConnection {
     /// `erl_process.h:1443-1447`.
     ///
     /// `local_id` resolves locally-minted pids/ports/refs (and the `from` sender)
-    /// to the registered node + creation -- the G1 PubSub/Presence path, where the
-    /// peer keys replies on the sender pid's node. See [`PeerConnection::send_term`].
+    /// to the registered node + creation so peers can address replies to the
+    /// sender. See [`PeerConnection::send_term`].
     pub async fn send_reg(
         &mut self,
         to_name: &str,
@@ -1839,7 +1830,7 @@ fn choose_alias_send_form(priority: bool, flags: DFlags) -> AliasSendForm {
     }
 }
 
-/// DREAM's initiator-only Erlang distribution client (v0.3).
+/// DREAM's outbound Erlang distribution client.
 ///
 /// Manages outbound connections to C BEAM nodes, routes incoming control
 /// messages into the local process model, and encodes outbound SEND messages.
@@ -1874,15 +1865,14 @@ pub struct DistClient {
     ///
     /// Keyed by the string form of the node name rather than `NodeName` because
     /// the lookup in `send` and `poll_all` uses a `String` obtained from
-    /// `ErlPid::node().as_str()`. Switching to `NodeName` as the canonical key
-    /// is a clean-up deferred to C2 when the full connection pool lands.
+    /// `ErlPid::node().as_str()`.
     connections: HashMap<String, PeerConnection>,
     /// Shared atom table for ETF <-> DREAM term conversion.
     atom_table: Arc<AtomTable>,
     /// EPMD daemon address (default: 127.0.0.1:4369).
     epmd_addr: SocketAddr,
-    /// TLS material for node-to-node dist (v0.5 C5). `None` = plaintext dist
-    /// (the C1/C2 default); `Some` = dial peers over TLS with mutual-TLS node
+    /// TLS material for node-to-node distribution. `None` selects plaintext;
+    /// `Some` dials peers over TLS with mutual-TLS node
     /// auth, the `-proto_dist inet_tls` equivalent. Set via
     /// [`DistClient::with_tls`].
     tls: Option<DistTlsConfig>,
@@ -1933,7 +1923,7 @@ impl DistClient {
 
         let identity = HandshakeIdentity::new(
             node_name,
-            1, // creation=1 for client-only mode; EPMD assigns real creation at v0.5.
+            1, // Placeholder for client-only mode; a registered node uses EPMD's creation.
             HandshakeRole::Initiator,
             default_dflags(false),
         );
@@ -1970,7 +1960,7 @@ impl DistClient {
         }
     }
 
-    /// Enable TLS for outbound dist connections (v0.5 C5).
+    /// Enable TLS for outbound distribution connections.
     ///
     /// After this, [`connect`](Self::connect) / [`connect_peer`](Self::connect_peer)
     /// dial the peer over a TLS-wrapped socket (mutual-TLS node auth per the
@@ -2058,7 +2048,7 @@ impl DistClient {
     ///
     /// The connection-producing half of [`DistClient::connect`]: it performs the
     /// EPMD lookup + initiator handshake and hands back the [`PeerConnection`]
-    /// *without* storing it in this client's own map. The node coordinator (C3)
+    /// *without* storing it in this client's own map. The node coordinator
     /// uses this to fold an outbound peer into its unified multi-peer pool
     /// alongside inbound-accepted peers, so a single pool holds both directions.
     ///
@@ -2213,7 +2203,7 @@ impl DistClient {
     /// `DOP_SEND` otherwise.
     ///
     /// This standalone-dialer path passes no [`LocalNodeIdentity`]: a bare
-    /// `DistClient` (the C1-C4 single-peer tests) is not the EPMD-registered
+    /// standalone `DistClient` used by single-peer tests is not the EPMD-registered
     /// node, so local terms encode as `nonode@nohost` / `0`. The registered
     /// identity is threaded from the L9 `DreamNode` coordinator, which holds the
     /// authoritative EPMD-assigned creation and calls the [`PeerConnection`]
@@ -2247,7 +2237,7 @@ impl DistClient {
     /// # Note on connection closure
     ///
     /// When a `DistEvent::Closed` is received, the connection is removed from
-    /// the registry.  Auto-reconnect is deferred to v0.4.
+    /// the registry. Reconnect policy belongs to the node coordinator.
     pub async fn poll_all(&mut self, proc_table: &mut ProcessTable) -> Result<usize, DistError> {
         let mut routed = 0usize;
         let mut closed_nodes: Vec<String> = Vec::new();
@@ -2367,7 +2357,7 @@ mod tests {
     }
 
     /// The hidden default never advertises `DFLAG_PUBLISHED`; passing
-    /// `published = true` (the visible-node mode C2 enables) adds exactly that
+    /// `published = true` adds exactly that
     /// bit and leaves the mandatory set intact.
     #[test]
     fn default_dflags_published_toggle() {
@@ -2833,7 +2823,7 @@ mod tests {
     /// The EEP-76 priority alias send `PeerConnection::send_alias` emits for the
     /// `AltactPrio` case crosses the wire as `DOP_ALTACT_SIG_SEND` (op 37) with
     /// `FLG_ALIAS | FLG_PRIO` (0x05) and decodes back with `prio` set -- the
-    /// receiver-side (#87) then delivers it as a priority message. Proves erly's
+    /// receiver then delivers it as a priority message. Proves erly's
     /// codec (reused unchanged) carries the flag verbatim.
     #[test]
     fn priority_alias_send_sets_wire_prio_flag() {
