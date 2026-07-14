@@ -21,17 +21,17 @@ pub fn persistent_term_put_inner(
     key: Term,
     value: Term,
     table: &PersistentTermTable,
-) -> Result<Term, Exception> {
+) -> Result<(Term, u32), Exception> {
     table.put(key, value);
-    Ok(ok_atom())
+    Ok((ok_atom(), 0))
 }
 
 pub fn persistent_term_get_1_inner(
     key: Term,
     table: &PersistentTermTable,
-) -> Result<Term, Exception> {
+) -> Result<(Term, u32), Exception> {
     match table.get(&key) {
-        Some(v) => Ok(v),
+        Some(v) => Ok((v, 0)),
         None => Err(badarg()),
     }
 }
@@ -40,14 +40,14 @@ pub fn persistent_term_get_2_inner(
     key: Term,
     default: Term,
     table: &PersistentTermTable,
-) -> Result<Term, Exception> {
-    Ok(table.get(&key).unwrap_or(default))
+) -> Result<(Term, u32), Exception> {
+    Ok((table.get(&key).unwrap_or(default), 0))
 }
 
 pub fn persistent_term_erase_1_inner(
     key: Term,
     table: &PersistentTermTable,
-) -> Result<Term, Exception> {
+) -> Result<(Term, u32), Exception> {
     let removed = table.erase(&key);
     static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
     static FALSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -60,26 +60,33 @@ pub fn persistent_term_erase_1_inner(
             .get_or_init(|| erly_symbols::Atom::from_utf8(b"false").expect("atom"))
             .clone()
     };
-    Ok(Term::atom(atom))
+    Ok((Term::atom(atom), 0))
 }
 
-pub fn persistent_term_erase_0_inner(table: &PersistentTermTable) -> Result<Term, Exception> {
+pub fn persistent_term_erase_0_inner(
+    table: &PersistentTermTable,
+) -> Result<(Term, u32), Exception> {
     table.erase_all();
     static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    Ok(Term::atom(
-        TRUE_ATOM
-            .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("atom"))
-            .clone(),
+    Ok((
+        Term::atom(
+            TRUE_ATOM
+                .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("atom"))
+                .clone(),
+        ),
+        0,
     ))
 }
 
-pub fn persistent_term_get_0_inner(table: &PersistentTermTable) -> Result<Term, Exception> {
+pub fn persistent_term_get_0_inner(table: &PersistentTermTable) -> Result<(Term, u32), Exception> {
     let mut result = Term::nil();
-    for (k, v) in table.all_pairs() {
+    let pairs = table.all_pairs();
+    let reductions = pairs.len().min(u32::MAX as usize) as u32;
+    for (k, v) in pairs {
         let pair = Term::tuple(vec![k, v]);
         result = Term::cons(pair, result);
     }
-    Ok(result)
+    Ok((result, reductions))
 }
 
 /// `persistent_term:put_new/2` (OTP 28.4+) -- atomic insert-if-absent.
@@ -96,14 +103,14 @@ pub fn persistent_term_put_new_2_inner(
     key: Term,
     value: Term,
     table: &PersistentTermTable,
-) -> Result<Term, Exception> {
+) -> Result<(Term, u32), Exception> {
     match table.put_new(key, value) {
-        PutNewOutcome::Inserted | PutNewOutcome::AlreadyPresentSame => Ok(ok_atom()),
+        PutNewOutcome::Inserted | PutNewOutcome::AlreadyPresentSame => Ok((ok_atom(), 0)),
         PutNewOutcome::AlreadyPresentDifferent => Err(badarg()),
     }
 }
 
-pub fn persistent_term_info_0_inner(table: &PersistentTermTable) -> Result<Term, Exception> {
+pub fn persistent_term_info_0_inner(table: &PersistentTermTable) -> Result<(Term, u32), Exception> {
     let (count, memory) = table.info();
     static COUNT_KEY: OnceLock<erly_symbols::Atom> = OnceLock::new();
     static MEMORY_KEY: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -111,8 +118,11 @@ pub fn persistent_term_info_0_inner(table: &PersistentTermTable) -> Result<Term,
     let memory_key = atom_term("memory", &MEMORY_KEY);
     // SAFETY: "count" < "memory" in lexicographic atom order; pairs are in
     // strictly ascending BEAM term order by construction.
-    Ok(Term::map_from_sorted_unchecked(vec![
-        (count_key, Term::from(count as i64)),
-        (memory_key, Term::from(memory as i64)),
-    ]))
+    Ok((
+        Term::map_from_sorted_unchecked(vec![
+            (count_key, Term::from(count as i64)),
+            (memory_key, Term::from(memory as i64)),
+        ]),
+        count.min(u32::MAX as usize) as u32,
+    ))
 }

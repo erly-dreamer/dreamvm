@@ -811,6 +811,16 @@ so it cannot leak across BIFs regardless of which opcode erlc emits.
 Spawn-target BIFs, which execute before a normal interpreter slot exists,
 charge the child record and VM metrics through their scheduler bootstrap path.
 
+Semantic intercepts do not inherit a cost from registry fallback entries. The
+component that performs the live operation reports work it can observe without
+a second traversal. `persistent_term:get/0` and `info/0`, for example, return
+their visited entry count with the native outcome; the interpreter scales and
+charges that count on direct and external-fun paths. OTP uses one reduction per
+entry for both operations (`erl_bif_persistent.c` `persistent_term_get_0` and
+`persistent_term_info_0`). Other persistent-term operations report no extra
+work until their distinct update/trap ownership can be represented without
+guessing from a registry stub.
+
 What shipped:
 
 - **`dreamvm-error`**: `extra_reductions` module (the thread-local channel).

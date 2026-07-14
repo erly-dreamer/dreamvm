@@ -58,6 +58,7 @@ fn call(
 ) -> Result<NativeOutcome, dreamvm_error::Exception> {
     match pt_dispatch("persistent_term", function, arity, args, table)
         .unwrap_or_else(|| panic!("persistent_term:{function}/{arity} not handled"))
+        .outcome
     {
         NativeOutcome::Except(e) => Err(e),
         other => Ok(other),
@@ -367,6 +368,28 @@ fn get0_returns_proper_list() {
     let r = call(&t, "get", 0, &[]).unwrap();
     let l = expect_term(r);
     assert_eq!(list_len(&l), 2);
+}
+
+#[test]
+fn enumeration_reports_the_entries_it_visited() {
+    let table = Arc::new(PersistentTermTable::new());
+    for n in 0..7 {
+        call(&table, "put", 2, &[int(n), int(n)]).unwrap();
+    }
+
+    let get_all = pt_dispatch("persistent_term", "get", 0, &[], &table).unwrap();
+    assert_eq!(get_all.reductions, 7);
+    assert!(matches!(get_all.outcome, NativeOutcome::Return(_)));
+
+    let info = pt_dispatch("persistent_term", "info", 0, &[], &table).unwrap();
+    assert_eq!(info.reductions, 7);
+    assert!(matches!(info.outcome, NativeOutcome::Return(_)));
+
+    let point_get = pt_dispatch("persistent_term", "get", 1, &[int(3)], &table).unwrap();
+    assert_eq!(
+        point_get.reductions, 0,
+        "OTP does not bump reductions for a point lookup"
+    );
 }
 
 #[test]

@@ -44,6 +44,20 @@ use crate::bifs::{
 use crate::helpers::{atom_term, badarg};
 use crate::store::PersistentTermTable;
 
+/// Result of a per-VM persistent-term operation.
+///
+/// `reductions` is work observed by the operation itself, not a copied hint
+/// from the fallback registry. The interpreter applies its scheduling-policy
+/// multiplier to this value. OTP charges one reduction per entry visited by
+/// `get/0` and `info/0`; constant-time operations report zero additional work,
+/// leaving any baseline cost to the dispatch machinery that invoked them.
+pub struct DispatchResult {
+    /// Native result or exception from the operation.
+    pub outcome: dreamvm_error::NativeOutcome,
+    /// Additional raw reductions performed by the operation.
+    pub reductions: u32,
+}
+
 // ---------------------------------------------------------------------------
 // Empty-table fallback shims (Path 2: proc_ctx absent)
 // ---------------------------------------------------------------------------
@@ -117,15 +131,17 @@ fn fallback_put_new_2(_args: &[Term]) -> dreamvm_error::NativeOutcome {
 
 /// Dispatch a `persistent_term:*` call through the per-VM table.
 ///
-/// Returns `Some(result)` for known MFAs; `None` for unrecognised ones.
-/// Called by `try_intercept_persistent_term` in `dreamvm-interp`.
+/// Returns the native outcome and operation-observed reduction cost for known
+/// MFAs; returns `None` for unrecognised ones. Called by the normal CallExt and
+/// synchronous external-fun paths in `dreamvm-interp`; both must charge the
+/// returned cost through their active scheduling policy.
 pub fn dispatch(
     module: &str,
     function: &str,
     arity: u32,
     args: &[Term],
     table: &Arc<PersistentTermTable>,
-) -> Option<dreamvm_error::NativeOutcome> {
+) -> Option<DispatchResult> {
     if module != "persistent_term" {
         return None;
     }
@@ -141,8 +157,14 @@ pub fn dispatch(
         _ => return None,
     };
     Some(match result {
-        Ok(t) => dreamvm_error::NativeOutcome::Return(t),
-        Err(e) => dreamvm_error::NativeOutcome::Except(e),
+        Ok((term, reductions)) => DispatchResult {
+            outcome: dreamvm_error::NativeOutcome::Return(term),
+            reductions,
+        },
+        Err(error) => DispatchResult {
+            outcome: dreamvm_error::NativeOutcome::Except(error),
+            reductions: 0,
+        },
     })
 }
 

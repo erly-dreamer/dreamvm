@@ -35,8 +35,9 @@ matches OTP today.
 
 ## Scope
 
-Ships eight BIFs on the `#[bif]` dispatch path (BEAM-faithful
-unless marked **DREAM extension**):
+Ships eight BIFs through the per-VM semantic dispatch path (BEAM-faithful
+unless marked **DREAM extension**). The static registry supplies discovery and
+the no-runtime-context fallback; it does not own the live table operation.
 
 - `persistent_term:get/0` -- returns all `[{Key, Value}]` pairs.
 - `persistent_term:get/1` -- raises `badarg` on missing key (matches
@@ -81,6 +82,12 @@ unless marked **DREAM extension**):
   flat constant `count * size_of::<Term>() * 2`. Exact byte parity
   with OTP is not required -- DREAM's `Repr` differs from BEAM's
   boxed-pointer layout -- but the estimate is content-proportional.
+- `get/0` and `info/0` report one raw reduction per table entry they visit.
+  The interpreter applies the active scheduling-policy multiplier on both
+  direct CallExt and synchronous external-fun paths. This follows OTP's
+  `BUMP_REDS(BIF_P, hash_table->num_entries)` in
+  `erl_bif_persistent.c`; point reads report no additional work beyond their
+  caller's dispatch machinery.
 - Differential oracle entries for each BIF (ADR 0008); 18 entries
   in `tests/oracles/persistent_term_oracle.toml` verified against
   OTP 29.0.1.

@@ -172,7 +172,10 @@ Current quality-of-life candidates:
   family against pinned OTP and give it an explicit cost contract. Do not infer
   a cost from a registry stub: some intercepted MFAs have no registration, and
   others deliberately replace a stub whose descriptor does not describe the
-  scheduler-owned work.
+  scheduler-owned work. Persistent-term enumeration is complete: `get/0` and
+  `info/0` charge their operation-observed entry count; point operations keep
+  the baseline. Process-dictionary source review found no proportional OTP
+  charge, so its current baseline-only contract is intentional.
 - **Term representation boundary cleanup.** The public
   `NodeIndexTable`/`PackedWord` surface and `AtomIndex::packed_low40` have no
   production consumers: pids and ports remain boxed, and immediate atoms

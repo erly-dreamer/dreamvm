@@ -8330,6 +8330,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.fcalls = self.fcalls.saturating_sub(cost);
     }
 
+    fn charge_raw_reductions(&mut self, raw: u32) {
+        let scaled = raw
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0);
+        self.charge_reductions(scaled);
+    }
+
     /// Dispatch a normal registry BIF with the accounting required by this
     /// process's scheduling policy.
     ///
@@ -8342,20 +8350,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         bif: BifRef,
         args: &[Term],
     ) -> NativeOutcome {
-        let charge = |process: &mut Self, raw: u32| {
-            let scaled = raw
-                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                .unwrap_or(0);
-            process.charge_reductions(scaled);
-        };
-
-        charge(self, bif_table.reduction_cost(bif, args));
+        self.charge_raw_reductions(bif_table.reduction_cost(bif, args));
         let outcome = with_caught_dispatch(|| bif_table.dispatch(bif, args));
-        charge(
-            self,
-            dreamvm_error::extra_reductions::take_extra_reductions(),
-        );
+        self.charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
         outcome
     }
 }
@@ -9422,7 +9419,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     &table,
                 )
             {
-                return match result {
+                self.charge_raw_reductions(result.reductions);
+                return match result.outcome {
                     NativeOutcome::Return(v) => Ok(v),
                     NativeOutcome::Trap(_) => {
                         unreachable!("persistent_term BIFs do not trap")
@@ -17736,10 +17734,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &args,
             &table,
         )?;
+        self.process.charge_raw_reductions(result.reductions);
 
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
 
-        Some(match result {
+        Some(match result.outcome {
             dreamvm_error::NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
             dreamvm_error::NativeOutcome::Trap(_) => {
                 unreachable!("persistent_term BIFs do not trap")
@@ -31843,6 +31842,82 @@ mod tests {
             before_flat - process.fcalls,
             60,
             "the flat cost 20 must use the same 3/1 policy scaling"
+        );
+    }
+
+    #[test]
+    fn persistent_term_enumeration_charges_entries_under_policy_scaling() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_persistent_term::PersistentTermTable;
+        use dreamvm_process::ProcessTable;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = Arc::new(BifTable::new());
+        let mut process = ProcessImpl::<TripleBifCostPolicy>::new(test_pid());
+        process.bif_table = Some(Arc::clone(&bif_table));
+
+        let persistent_terms = Arc::new(PersistentTermTable::new());
+        for n in 0..32 {
+            persistent_terms.put(Term::int(n), Term::int(n * 10));
+        }
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let process_bif_table = ProcessBifTable::new();
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.persistent_term_table = Some(persistent_terms);
+
+        let get_all = external_fun(&atom_table, "persistent_term", "get", 0);
+        let before_get = process.fcalls;
+        let result = process
+            .apply_fun_inner(&get_all, &[], Some(&mut ctx))
+            .expect("persistent_term:get/0 external fun");
+        assert!(matches!(result.view(), ReprView::Cons(_, _)));
+        assert_eq!(
+            before_get - process.fcalls,
+            96,
+            "32 visited entries must scale by the policy's 3/1 multiplier"
+        );
+
+        let info = external_fun(&atom_table, "persistent_term", "info", 0);
+        let before_info = process.fcalls;
+        let result = process
+            .apply_fun_inner(&info, &[], Some(&mut ctx))
+            .expect("persistent_term:info/0 external fun");
+        assert!(matches!(result.view(), ReprView::Map(_)));
+        assert_eq!(
+            before_info - process.fcalls,
+            96,
+            "info/0 visits the same 32 entries and must use the same policy scaling"
+        );
+
+        let persistent_term = atom_table.intern("persistent_term").unwrap();
+        let get = atom_table.intern("get").unwrap();
+        let module = minimal_module(vec![
+            Instruction::CallExt {
+                arity: 0,
+                dest: dreamvm_ir::ExtFunc {
+                    module: persistent_term,
+                    function: get,
+                    arity: 0,
+                    bif_slot: None,
+                },
+            },
+            Instruction::Return,
+        ]);
+        let mut direct_process = ProcessImpl::<TripleBifCostPolicy>::new(test_pid());
+        let before_direct = direct_process.fcalls;
+        let result = Dispatcher::new(
+            &mut direct_process,
+            &module,
+            bif_table.as_ref(),
+            Some(&mut ctx),
+        )
+        .run()
+        .expect("persistent_term:get/0 CallExt");
+        assert!(matches!(result.view(), ReprView::Cons(_, _)));
+        assert_eq!(
+            before_direct - direct_process.fcalls,
+            98,
+            "CallExt and Return pay their opcode baselines plus 32 entries scaled by 3/1"
         );
     }
 
