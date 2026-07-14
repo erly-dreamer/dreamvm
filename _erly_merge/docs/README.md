@@ -1,30 +1,29 @@
 # erly documentation
 
-Navigation guide for the design, stewardship, and decision docs.
+Internal design, stewardship, and process docs. The public-facing
+documentation for each crate lives in its rustdoc (the `//!` and `///`
+comments in `src/`).
 
-## Where to start
-
-- Making progress on erly right now: `process/loop.md` ->
-  `process/plan.md`. Hot path; read every session.
-- New to the project: `stewardship/README.md` ->
-  `design/00-overview.md` -> `design/02-roadmap.md`.
-- Looking for what's next strategically: `design/02-roadmap.md`.
-- Thinking about whether a proposed crate earns its place:
-  `design/03-axes-of-growth.md`.
-- Looking for a specific design choice: `decisions/README.md`.
-- Touching a specific crate: `crates/<name>.md`.
-- Hit a "why isn't this X?" question: `by-design.md`.
+For project overview, quick start, and positioning, see the top-level
+`README.md`. For dev setup, gates, and commit conventions, see
+`CONTRIBUTING.md`.
 
 ## Layout
 
-- `process/` -- working loop and rolling plan. The hot path read
-  every session.
-- `stewardship/` -- goals, non-goals, trust model, what we decline.
-- `decisions/` -- ADRs. Dated and superseded by replacement files,
-  never silently rewritten.
-- `design/` -- living design docs. Updated when reality moves.
-- `crates/` -- per-crate scope docs. Each declares what the crate
-  covers, what it doesn't, what "done v0.1" looks like, and the
-  performance budget.
-- `by-design.md` -- specific "someone might ask about this exact
-  thing" callouts.
+- `decisions/`: Architecture Decision Records. Dated, superseded by
+  replacement, never silently rewritten.
+- `design/`: Living design docs. Ecosystem overview, architecture,
+  roadmap, concurrency direction.
+- `stewardship/`: Project disciplines and non-goals. The authority on
+  what work the project accepts and declines.
+- `crates/`: Per-crate scope docs. Internal design contracts that
+  declare scope, out-of-scope items, performance budget, and test
+  strategy for each crate.
+- `process/`: Working loop, rolling plan, and backlog. These drive
+  agent sessions; human contributors should start with
+  `CONTRIBUTING.md` instead.
+- `by-design.md`: Specific "why isn't this X?" callouts.
+- `upstream-footguns.md`: Inward-facing OTP and ecosystem footgun
+  audit checklist.
+- `upstream-issues.md`: Outward-facing list of findings worth filing
+  upstream.

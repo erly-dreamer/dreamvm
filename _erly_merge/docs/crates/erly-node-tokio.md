@@ -106,7 +106,7 @@ loop.
   -- the Mode-A consumer-transport seam. With capture enabled, a remote
   `send` that finds no live peer sender is queued as a `CapturedSend`
   (`ToPid` / `ToName`) instead of dropped, so a consumer running its own
-  distribution transport underneath a Mode-A node (e.g. DREAM hosting an
+  distribution transport underneath a Mode-A node (e.g. a BYO-substrate runtime hosting an
   `erly-pg-host-tokio` `PgHost`) can re-emit the host's self-initiated
   `discover` / `local_data` / `update` sends over that transport. Opt-in
   and inert on Mode B/C (it only intercepts the no-peer path). See
@@ -386,7 +386,7 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 - **Workload.** Long-running async node with steady-state
   inbound + outbound peers and continuous dist-protocol traffic.
   Tool-builder profile: a hosted BEAM cluster service, a
-  substrate under `erly-erpc-host-tokio`, or a DREAM VM node
+  substrate under `erly-erpc-host-tokio`, or a a custom BEAM VM node
   driving many peer tasks concurrently. Not a high-throughput
   message bus.
 - **Cold path.** `Node::start` involves a tokio-async EPMD
@@ -417,7 +417,7 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015.
   Trigger: a consumer workload where per-message dispatch
   latency or per-peer task scheduling overhead becomes
-  visible (e.g. a DREAM node driving tens of peers with
+  visible (e.g. a a BYO-substrate runtime node driving tens of peers with
   thousands of messages per second, or a
   `erly-erpc-host-tokio` deployment where latency measurements
   under load surface a bottleneck in the tokio drive path).

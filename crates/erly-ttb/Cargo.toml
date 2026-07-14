@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Read-only reader for OTP Trace Tool Builder (TTB) sessions: .ti metadata files plus per-node binary trace files, with timestamp-ordered merge across nodes."
+description = "Reader for OTP Trace Tool Builder (TTB) sessions: .ti files and per-node binary traces."
 
 # Layer 4 (see crates/xtask/src/main.rs::layer_map). Per-file parsers
 # sans-io; directory walker uses std::fs.

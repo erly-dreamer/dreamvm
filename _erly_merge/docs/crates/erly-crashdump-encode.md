@@ -17,7 +17,7 @@ crash-dump viewers (`crashdump_viewer`, `observer`) and
 
 This crate is sans-io: it takes the structured data and emits a
 `String`. It does **not** gather VM state. The consumer (a real
-BEAM-compatible VM such as DREAM) constructs a `CrashDump` from its
+BEAM-compatible VM such as a custom BEAM VM) constructs a `CrashDump` from its
 live process table, ETS tables, ports, and memory counters at crash
 time, then calls `encode` and writes the result to disk.
 
@@ -155,7 +155,7 @@ field) and ports as `#Port<0.id>`. This is deliberately **not** the
   `parse_inline_term`, and a host consumer that actually serialises
   process heaps. `encode_binary_body` ships now as the `=binary`
   payload primitive that the eventual heap-emit will build on.
-  *Engineering reason:* no DREAM-side consumer emits process heaps yet
+  *Engineering reason:* no the consumer-side consumer emits process heaps yet
   (the crash path emits the summary sections first), and modelling the
   full heap grammar without that consumer risks encoding the term-text
   shape against an untested assumption.

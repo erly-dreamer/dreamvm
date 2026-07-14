@@ -31,11 +31,11 @@ they are separate crates with separate oracles -- bolting this
 onto `erly-erl-term` with a mode flag would be the bidirectional
 grammar-mismatch trap. See *Notes on design choices*.
 
-The consumer profile: any non-DREAM Rust tool that talks to a
+The consumer profile: any non-BYO-substrate Rust tool that talks to a
 BEAM node the way `erl_call` does -- splitting a `"Mod Fun Args"`
 string and parsing `Args` into a term to ship via `ei_rpc` --
 wants this primitive. It is a reusable BEAM-world leaf. The
-concrete near-term consumer is a thin DREAM-side `erl_call`-
+concrete near-term consumer is a thin the consumer-side `erl_call`-
 compatible CLI; the tool-builder test passes regardless (a
 third-party `ei`-style Rust client builder expects exactly this
 parser).
@@ -252,7 +252,7 @@ surfaces.
   (`ei_printterm.c`), a different direction (encode-to-text, not
   text-to-term), and a different oracle (drive `ei_print_term`
   over a `Term` corpus). It does not fall out of this pass. The
-  trigger is the DREAM-side `erl_call` CLI reaching its
+  trigger is the the consumer-side `erl_call` CLI reaching its
   result-printing stage; at that point add `erly-ei-print` (or
   an `ei_print_term` module here if the surface stays small) as
   its own scope-doc'd unit. Naming the deferral here so the
@@ -391,7 +391,7 @@ Load-bearing decisions:
   improper-list whitespace quirk that `ei` has. A shared parser
   with a mode flag would carry two grammars in one control-flow
   graph -- the exact shape that produced a 15,000-line disaster
-  on the DREAM side. Two focused crates with two oracles is the
+  on the a BYO-substrate runtime side. Two focused crates with two oracles is the
   erly toolbox shape (sibling-pair precedent: the `-blocking` /
   `-tokio` split, `erly-erl-term` / `erly-io-lib`).
 

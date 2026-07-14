@@ -383,7 +383,7 @@ phase, and its status.
 - **Phase 6.5 -- shared substrate.** `erly-erl-term` factored
   out for sys.config / rebar.lock / cprof consumers.
 - **Phase 7 -- HCR safety analyzer.** `erly-code-server-model`.
-  The HCR safety analyzer (`rizer-hcr-safety`) consumes erly's
+  The HCR safety analyzer (a downstream tool) consumes erly's
   foundational inputs; the analyzer itself is downstream and
   not part of erly's scope.
 - **Phase 7.5 -- focused-toolbox follow-on.**
@@ -432,9 +432,9 @@ phase, and its status.
   cross-module dependency analysis). Boundary vs `erly-behaviours`
   (which records *which* modules are supervisors): `erly-childspec`
   is the deeper, init/1-return-shape analysis, ADR 0010
-  oracle-inheriting view crate. `rizer-diagnostics`,
-  `rizer-callgraph`, and `rizer-xref` are downstream analysis
-  consumers, not part of erly's scope.
+  oracle-inheriting view crate. Downstream analysis
+  consumers (diagnostics, callgraph, xref) are not part of
+  erly's scope.
 
 ### Per-crate at-a-glance
 
@@ -712,9 +712,9 @@ commitment when the relevant work begins.
 - ~~Differential test harness portability.~~ Resolved by
   ADR 0008: oracles are committed files; OTP is needed only
   for regeneration.
-- ~~`rizer-diagnostics` vs LSP types.~~ Resolved at scope-doc
+- ~~Downstream diagnostic model vs LSP types.~~ Resolved at scope-doc
   time (phase 10): erly-native shape. LSP projection deferred
-  to a future bridge crate. `rizer-diagnostics` lives
+  to a future bridge crate. The diagnostic model lives
   downstream as an analysis consumer.
 - ~~Cluster crate granularity.~~ Resolved by Wave 2 widening:
   `erly-cluster` stays single crate with submodules;
@@ -740,17 +740,17 @@ concurrency direction is in flight, with Waves 0-4 shipped and the
 host tier (Waves 5/7/8/9) the remaining major work. Master strategy:
 `06-concurrency-direction.md`. Detailed wave descriptions follow below.
 
-**DREAM-prerequisite ordering (ADR 0034).** The host tier (Waves 5 / 7 /
+**substrate-seam prerequisite ordering (ADR 0034).** The host tier (Waves 5 / 7 /
 8 / 9) is generic over a `NodeSubstrate` trait, not bound to concrete
-`erly-node`, so a bring-your-own-runtime consumer (DREAM, a Rust BEAM VM)
+`erly-node`, so a bring-your-own-runtime consumer (the consumer, a Rust BEAM VM)
 can consume the OTP-service host logic. Two items are pulled forward
-ahead of the host fleet because they are on DREAM's critical path:
+ahead of the host fleet because they are on the consumer's critical path:
 
 - **Wave 4.7 (Wave-5 prerequisite) -- the `NodeSubstrate` seam.** New
   sans-io trait crate `erly-node-substrate` + `impl` for
   `erly-node-blocking` + a de-risking spike, landing *before* the first
   OTP-service host. See ADR 0034.
-- **Wave 4.8 -- `erly-file-host` (near-term DREAM unblocker).** The local
+- **Wave 4.8 -- `erly-file-host` (near-term a BYO-substrate runtime unblocker).** The local
   `prim_file` / `file_server_2` host that `application:load` ->
   `file:consult` needs; `erly-file` today is codec + `-blocking` client
   only. Depends only on the shipped `erly-file` codec + the seam.
@@ -768,7 +768,7 @@ Wave 4.7.
 | 3 | 1-2 | 0 | Async pool |
 | 4 | ~17 | 0 | Async clients |
 | 4.7 | 1 | 0 | **NodeSubstrate seam** (`erly-node-substrate` + Node impl + spike); Wave-5 prerequisite, ADR 0034 |
-| 4.8 | 1 (pair) | 0 | **`erly-file-host-{blocking,tokio}`** -- near-term DREAM unblocker (`prim_file`/`file_server_2`) |
+| 4.8 | 1 (pair) | 0 | **`erly-file-host-{blocking,tokio}`** -- near-term a BYO-substrate runtime unblocker (`prim_file`/`file_server_2`) |
 | 5 | 2 | 0 | Host tier 1 (blocking) -- **generic over `NodeSubstrate`** |
 | 6 | 1 | 0 | Async node rewrite |
 | 7 | 2 | 0 | Host tier 1 (tokio) -- **generic over `NodeSubstrate`** |
@@ -853,7 +853,7 @@ Lands before any OTP-service host. ADR 0034 amends ADR 0031: host logic
 is generic over a `NodeSubstrate` trait (sans-io applied to the process
 substrate -- non-blocking ops only, all waiting driver-supplied), so one
 host serves `erly-node-blocking`, `erly-node-tokio`, and a BYO
-cooperative scheduler (DREAM).
+cooperative scheduler .
 
 - **`erly-node-substrate`** (new, sans-io trait crate, layer 6). The
   `NodeSubstrate` trait + associated types + the `SendTarget` /
@@ -863,7 +863,7 @@ cooperative scheduler (DREAM).
 - A de-risking spike: one trivial gen_server host driven by both
   `erly-node-blocking` and a minimal foreign-scheduler stub, unchanged.
 
-### Wave 4.8 -- erly-file-host (near-term DREAM unblocker) (complete)
+### Wave 4.8 -- erly-file-host (near-term a BYO-substrate runtime unblocker) (complete)
 
 The local `prim_file` / `file_server_2` host that `application:load` ->
 `file:consult` of a `.app` needs; `erly-file` today is codec +

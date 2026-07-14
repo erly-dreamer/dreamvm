@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Async tokio client over the application BIF family (which_applications, get_all_env, get_all_key, get_application, get_key). Pairs with the sans-io `erly-app-runtime` codec per ADR 0017."
+description = "Async tokio client over the application BIF family"
 
 # Layer 5 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # erly-erldist-tokio (also layer 5) per ADR 0009. Tokio only; no blocking

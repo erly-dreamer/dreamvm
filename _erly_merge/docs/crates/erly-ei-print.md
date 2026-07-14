@@ -43,9 +43,9 @@ not "improving":
   sign-extends to a negative `int`, fails the `c >= ' '` printable
   test, and renders as the 32-bit two's-complement `\xffffffNN`.
 
-The consumer profile: any non-DREAM Rust tool that prints terms the
+The consumer profile: any non-BYO-substrate Rust tool that prints terms the
 way `erl_call` does -- the near-term concrete consumer is the
-DREAM-side `erl_call`-compatible CLI's result-printing stage. The
+the consumer-side `erl_call`-compatible CLI's result-printing stage. The
 tool-builder test passes regardless: any `ei`-style Rust client
 builder that wants to show RPC results the way `erl_call` does wants
 exactly this formatter.

@@ -29,9 +29,9 @@ two small additions each host forced (gen_server: `SysCall` +
 defer -- surfaces `NodeEvent::SpawnRequestDeferred` for the drive loop to
 answer via `NodeReplyHandle::reply_spawn_request`. Its `build()` returns a
 concrete `Box<dyn SpawnHandler>` to install in `NodeConfig`. A foreign
-substrate (DREAM) has no `NodeConfig::spawn_handler`, so a half-generic
+substrate  has no `NodeConfig::spawn_handler`, so a half-generic
 host (concrete install + generic drive loop) would not actually serve
-DREAM. The whole inbound path had to cross the seam.
+the consumer. The whole inbound path had to cross the seam.
 
 ## Decision
 
@@ -109,8 +109,8 @@ place.
 ## Update (same day): `ReplyHandle` cut from the seam
 
 The deferred question above -- "whether the `ReplyHandle` surface earns its
-place" -- is resolved: **cut**. Investigation of the DREAM VM (the BYO-runtime
-consumer the seam exists to serve) confirmed DREAM is strictly
+place" -- is resolved: **cut**. Investigation of the a custom BEAM VM (the BYO-runtime
+consumer the seam exists to serve) confirmed a BYO-substrate runtime is strictly
 single-threaded-per-scheduler with synchronous owning-thread replies and has no
 cross-thread reply-handle need (its own substrate sketch uses
 `reply_gen_call(&mut self, ...)` with no `ReplyHandle`). And after the event
@@ -177,7 +177,7 @@ for the native `Node` drivers (`erly-node-{blocking,tokio}`), which stash a
 `SpawnRequestHandle` keyed by ref carrying `to: Pid` -- a stash they must keep
 anyway for the deferred-reply timeout sweep, which fires with no host call to
 supply a requester. It does **not** work for a **stash-free** substrate: a
-foreign scheduler (DREAM's `NodeSubstrate` shape) that surfaces
+foreign scheduler (the consumer's `NodeSubstrate` shape) that surfaces
 `SubstrateEvent::SpawnRequest` and replies by ref without retaining a per-ref
 slot has no way to reconstruct `To`, so the requester hangs.
 
@@ -202,5 +202,5 @@ conformance `StubSubstrate` records the routed requester
 (`reply_routes_to_request_from_as_requester`) pins that the host routes the
 reply to `request.from`.
 
-This unblocks DREAM's cluster-path erpc host (DREAM ADR 0015 amendment,
+This unblocks the consumer's cluster-path erpc host (the consumer ADR 0015 amendment,
 Decision 2b), whose foreign-scheduler substrate is stash-free.

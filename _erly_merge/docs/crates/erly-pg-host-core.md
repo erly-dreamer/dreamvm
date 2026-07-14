@@ -69,7 +69,7 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
    differences are how peer lifecycle events arrive and how the substrate is
    acquired transiently (see the tokio bridge doc for details); those are
    handled in the thin bridges, not here.
-2. **DREAM consumes `-core` directly.** The named near-term consumer is a BYO
+2. **a BYO-substrate runtime consumes `-core` directly.** The named near-term consumer is a BYO
    cooperative scheduler that implements `NodeSubstrate` on its own VM process
    table (ADR 0034). It must consume the host machinery *without* pulling in
    `erly-node-blocking` or `erly-node-tokio`. Only a node-agnostic crate
@@ -176,7 +176,7 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
   remove the peer; the host already routes the resulting `MonitorDown` through
   `handle_peer_disconnected`, so no host change is needed when that lands.
   Deferred at the node tier, not this crate.
-- **Live DREAM<->OTP pg integration test**: the protocol wire form is pinned
+- **Live consumer<->OTP pg integration test**: the protocol wire form is pinned
   against OTP source via the differential oracle (`tests/oracle.rs`, captured
   from a real two-node OTP run by `xtask/oracles/pg-host/probe.erl`) plus the
   `protocol` module's encode/decode round-trip unit tests. What is not yet
@@ -240,7 +240,7 @@ v0.1 ships:
 
 - **Benchmarks** (deferred per ADR 0015): trigger is profiling showing host
   dispatch on a measured-hot path. Not a v0.1 blocker.
-- **Live DREAM<->OTP interop harness** (deferred): a real C-BEAM node
+- **Live consumer<->OTP interop harness** (deferred): a real C-BEAM node
   connecting to a `PgHost`-driven node. Trigger is the OTP-as-client interop
   harness landing. The ADR 0008 oracle covers the wire shape in the interim --
   this is explicitly different from file-host and supervisor-host, which do not
@@ -252,7 +252,7 @@ v0.1 ships:
 
 `PgHost<M>` must be generic over `S: NodeSubstrate`, never bound to a concrete
 `erly-node`. It allocates its pid, routes inbound events, and replies entirely
-through the substrate's non-blocking operation surface. A BYO-runtime (DREAM)
+through the substrate's non-blocking operation surface. A BYO-runtime 
 implements `NodeSubstrate` once and gets this host for free. See ADR 0034.
 
 ### Parameterized by the mailbox type `M`, not the substrate `S`
@@ -304,7 +304,7 @@ both into a single state machine. The transitions (citing
   `handle_cast/2` (line 193); a bare reply falls through the receiver's
   `handle_info` catch-all (line 275) and is silently dropped. The v0 `{sync,...}`
   reply is also cast-wrapped. The inbound decoder peels the same envelope, so
-  the DREAM<->DREAM round-trip is symmetric.
+  the consumer<->consumer round-trip is symmetric.
 - **Inbound `{local_data, Peer, Version, LocalData}`** (line 218; the v0
   `{sync,...}` form normalises to this via `pg.erl::translate_message` line 622).
   Diff the new snapshot against the peer's last-known one

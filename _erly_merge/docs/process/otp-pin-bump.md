@@ -1,5 +1,7 @@
 # OTP pin bump - deferred-cluster tracker
 
+> Agent-operational. Human contributors: start with `CONTRIBUTING.md`.
+
 A standing checklist of items that become actionable when
 `mise.toml`'s `erlang` pin, the top-level peer matrix, or a
 crate-specific `Peer-OTP` range moves. Each entry names what's

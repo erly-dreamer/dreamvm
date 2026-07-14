@@ -1104,7 +1104,7 @@ pub enum NodeError {
 `ApplyUnsupported` is the `NodeSubstrate::request_apply` answer: the blocking
 node is a Rust-side BEAM participant with no local VM, so it cannot evaluate an
 arbitrary loaded-bytecode MFA (`io_lib:get_until` driving `erl_scan:tokens`).
-The native file device's `get_until` apply-trampoline is VM-backed only (DREAM);
+The native file device's `get_until` apply-trampoline is VM-backed only ;
 a blocking-node file host is never driven with a `get_until` request, so the op
 fails loud rather than silently dropping the apply (which would hang the caller
 awaiting its io_reply).

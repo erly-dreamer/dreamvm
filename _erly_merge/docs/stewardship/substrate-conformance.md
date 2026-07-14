@@ -2,7 +2,7 @@
 
 The OTP process semantics that `NodeSubstrate` codifies are
 implemented twice today (`erly-node-blocking`, `erly-node-tokio`)
-and will be implemented at least once more (DREAM post-v0.5).
+and will be implemented at least once more (a future BYO-substrate consumer).
 Each implementation hand-rolls its own pid allocation, mailbox
 machinery, link / monitor / exit propagation, and
 `{'EXIT', From, Reason}` / `{'DOWN', Ref, ...}` shapes. Without

@@ -88,7 +88,7 @@ pg2, and task ownership.
 ### Deferred (with engineering reason)
 
 Inherits `erly-pg-host-core`'s deferred entries: outbound `MonitorP` and the
-live DREAM<->OTP interop test.
+live consumer<->OTP interop test.
 
 ## Runtime stance
 

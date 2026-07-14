@@ -18,7 +18,7 @@ The `erly-io-host` family ships as **three** crates, not the usual two:
 
 - `erly-io-host-core` (this crate) -- runtime-neutral host logic, generic over
   any `NodeSubstrate`. No dependency on `erly-node-blocking` or
-  `erly-node-tokio`. BYO-substrate runtimes (DREAM) consume this directly.
+  `erly-node-tokio`. BYO-substrate runtimes  consume this directly.
 - `erly-io-host-blocking` -- thin blocking-runtime bridge. A `IoHost<S>` type
   alias over `IoHost<erly_node_blocking::Mailbox, S>` and a
   `handle_mailbox_event` free function.

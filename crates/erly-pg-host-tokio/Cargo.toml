@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Thin tokio-runtime bridge over erly-pg-host-core: wires PgHost<AsyncMailbox> into the erly-node-tokio drive loop with async handle_mailbox_event / handle_node_event / enable_peer_broadcast helpers."
+description = "Tokio-runtime bridge for the substrate-generic pg scope host."
 
 # Layer 8: same-layer DAG (ADR 0009) -- depends on erly-pg-host-core (8),
 # erly-node-tokio (7), and erly-node-substrate (6). See

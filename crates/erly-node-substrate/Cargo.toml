@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The NodeSubstrate seam: a sans-io trait the OTP-service host crates target instead of a concrete Node, so blocking, tokio, and bring-your-own cooperative runtimes all host the same OTP-service logic (ADR 0034)."
+description = "The NodeSubstrate trait: a sans-io seam so OTP-service hosts work across blocking, tokio, and BYO runtimes."
 
 # Layer 6: sans-io trait crate, below erly-node-{blocking,tokio} (layer 7) so
 # both Node siblings and the layer-8 host crates can depend on it without an

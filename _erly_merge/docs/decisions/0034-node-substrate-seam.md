@@ -38,7 +38,7 @@ therefore `!Send`. The already-built host crates bind to it directly:
 tokio siblings bind to `erly-node-tokio`'s `Node` the same way.
 
 This breaks erly's own stated BYO-runtime promise at the host tier.
-`06-concurrency-direction.md`'s Audience section names DREAM's exact
+`06-concurrency-direction.md`'s Audience section names the consumer's exact
 profile as a target consumer:
 
 > **Custom BEAM-equivalent runtimes in Rust.** Authors building their
@@ -69,7 +69,7 @@ essential.
 **erly's OTP-service host logic becomes generic over a `NodeSubstrate`
 trait, not bound to concrete `erly-node`.** Both
 `erly-node-{blocking,tokio}` implement the trait; a foreign cooperative
-scheduler (DREAM) implements it; the host crates target the trait.
+scheduler  implements it; the host crates target the trait.
 
 ### Shape: sans-io applied to the process substrate
 
@@ -102,10 +102,10 @@ waiting through the trait:
   `handle_call` -- keeps that asyncness in the callback trait, not in
   `NodeSubstrate`; the substrate ops it calls to reply are still
   synchronous mutations.)
-- **A BYO cooperative scheduler (DREAM)** (driver yields): the VM's
+- **A BYO cooperative scheduler ** (driver yields): the VM's
   scheduler runs the host logic on the owning thread, yields to other
   processes at reduction boundaries, and feeds mailbox events when they
-  land. The trait ops map onto the VM's process table; DREAM
+  land. The trait ops map onto the VM's process table; a consumer
   additionally charges reductions / yields *inside its impl*, invisible
   to the host. `erly-node`'s impl is a no-op on that axis.
 
@@ -172,7 +172,7 @@ free, alongside the codecs and the protocol state machines.
 
 The trait covers coarse-grained per-message / per-lifecycle operations,
 **not** the VM hot path. Instruction dispatch, the reduction loop, term
-packing -- those are DREAM-owned and never cross this seam.
+packing -- those are consumer-owned and never cross this seam.
 `NodeSubstrate` ops fire once per spawn, once per monitor, once per
 message reply: events already dominated by process allocation and term
 copying.
@@ -184,7 +184,7 @@ copying.
   indirection per coarse op against a backdrop of allocation + ETF
   copy.
 - Called **single-threaded on the owning thread** -- matching both
-  `erly-node-blocking`'s `!Send` `Rc<RefCell<…>>` model and DREAM's
+  `erly-node-blocking`'s `!Send` `Rc<RefCell<…>>` model and the consumer's
   single-scheduler-per-node model -- so the trait forces no locking the
   concrete path did not already pay.
 
@@ -232,7 +232,7 @@ re-target the trait as part of the same prerequisite work.
 4. Drive that *same, unmodified* host loop from **(a)** `erly-node-blocking`
    and **(b)** a minimal foreign-scheduler stub (a hand-rolled
    `NodeSubstrate` impl with an in-memory process table and a
-   fed-in event queue -- the DREAM shape in miniature).
+   fed-in event queue -- the a BYO-substrate runtime shape in miniature).
 
 One host loop, unchanged, on both substrates = the abstraction is
 proven. If the spike surfaces a host operation that resists the
@@ -271,10 +271,10 @@ the situation this ADR fixes.
   bound; their public types carry it. Pre-1.0, this churn is free.
 - `erly-node-{blocking,tokio}` gain a small `impl NodeSubstrate` each
   -- the only retrofit on the Node side.
-- DREAM (and any future BYO-runtime) consumes the host-service logic by
+- a BYO-substrate runtime (and any future BYO-runtime) consumes the host-service logic by
   implementing one trait, mapping the coarse ops onto its own process
   table and charging reductions inside the impl. This realises the
-  pure-Rust-DREAM north star
+  pure-Rust BEAM VM north star
   (`06-concurrency-direction.md` audience #2): erly's OTP-service hosts
   on `NodeSubstrate` + a VM substrate.
 - The seam does **not** reach the VM hot path. Reduction loops,

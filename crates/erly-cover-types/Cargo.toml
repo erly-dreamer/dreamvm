@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The shared coverage data model (CoverageSnapshot and friends) produced by erly-cover-blocking and consumed by renderers/analyzers, factored to a low tier so consumers need not depend on the live client."
+description = "Shared coverage data model (CoverageSnapshot), factored low so renderers need not depend on the live client."
 
 # Layer 4 per crates/xtask/src/main.rs::layer_map. Pure data types; no I/O,
 # no async, no salsa. Depends on erly-symbols (tier 1) for Atom and

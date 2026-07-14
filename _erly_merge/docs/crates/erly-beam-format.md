@@ -93,7 +93,7 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
     an obsolete-`Atom`-only file
     (`BEAMFILE_READ_OBSOLETE_ATOM_TABLE` ->
     `PLEASE_RECOMPILE` in `erts/emulator/beam/beam_file.c` /
-    `beam_load.c`, confirmed against pinned OTP 29); the DREAM
+    `beam_load.c`, confirmed against pinned OTP 29); the consumer
     loader matches that by rejecting on `Latin1Obsolete`.
   - `ExpT` -- `Vec<Export { name: Atom, arity: u32, label: u32 }>`.
   - `ImpT` -- `Vec<Import { module: Atom, name: Atom, arity: u32 }>`.

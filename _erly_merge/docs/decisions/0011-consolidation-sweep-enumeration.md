@@ -18,7 +18,7 @@ how do we ensure all N copies are caught?
 Two recent failures expose the gap:
 
 1. The phase-6 cumulative review caught a `ModuleDiff` name
-   collision between `erly-beam-diff` and `rizer-spec-diff`.
+   collision between `erly-beam-diff` and a downstream diff tool.
    The collision was visible to a fresh reader; the per-crate
    reviewers did not see it because each was scoped to a single
    crate.

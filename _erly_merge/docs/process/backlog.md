@@ -1,5 +1,7 @@
 # erly backlog
 
+> Agent-operational. Human contributors: start with `CONTRIBUTING.md`.
+
 The durable queue: decided-but-not-yet-done work that is **not** the
 current focus. The rolling plan -- *Now* plus the immediately-next item --
 lives in `plan.md`; this doc holds everything queued behind it.
@@ -262,7 +264,7 @@ removed entirely; git log carries the history.
   `exit/2` BIF self-suicide semantics (rationale in
   `docs/by-design.md` "Why does `Node` have both `exit` and
   `exit_self`?"). **Trigger:** a foreign `NodeSubstrate` impl
-  (DREAM-VM or otherwise) arrives and needs to express the same
+  (a custom BEAM VM or otherwise) arrives and needs to express the same
   OTP-faithful semantics; cheap to hoist to the trait then. The
   `erly-node-substrate-conformance` battery should grow a scenario
   asserting exit-self observable behaviour on both backends at the

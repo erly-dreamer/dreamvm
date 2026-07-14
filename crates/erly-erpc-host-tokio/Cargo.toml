@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "erpc spawn-request handler hosted by erly-node-tokio: intercepts inbound erpc:call/4 spawn requests, spawns a task per request, and sends the OTP-protocol result exit. Deferred path per ADR 0023."
+description = "erpc spawn-request host for erly-node-tokio."
 
 # Layer 8: depends on erly-node-tokio (layer 7). See docs/crates/erly-erpc-host-tokio.md.
 

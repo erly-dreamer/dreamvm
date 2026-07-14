@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Substrate-generic io_protocol group-leader host: receives peer-side io:format/write traffic and dispatches it to a consumer-supplied IoSink via any NodeSubstrate. The runtime-neutral core shared by erly-io-host-{blocking,tokio} and consumed directly by BYO-substrate runtimes (DREAM)."
+description = "Substrate-generic io_protocol group-leader host over any NodeSubstrate."
 
 # Layer 8 (host tier, ADR 0031). Generic over NodeSubstrate (ADR 0034):
 # depends on erly-node-substrate (layer 6) + erly-symbols + erly-etf +

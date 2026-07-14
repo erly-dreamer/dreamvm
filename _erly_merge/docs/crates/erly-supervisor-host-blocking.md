@@ -40,7 +40,7 @@ takes no direct `erly-etf` runtime dependency.
   pump that owns the `Mailbox::recv` wait and the shutdown deadline clock so
   blocking consumers see `terminate_child` return only once the child is dead.
 
-BYO-substrate consumers (DREAM) link `erly-supervisor-host-core` directly
+BYO-substrate consumers  link `erly-supervisor-host-core` directly
 instead.
 
 ## Runtime stance

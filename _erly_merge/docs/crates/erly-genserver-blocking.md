@@ -35,7 +35,7 @@ pieces on top of the substrate-generic model and re-exports the full
 The substrate-generic gen_server model (the `GenServer` trait, reply enums,
 `dispatch_event`, `apply_outcome`, `spawn_genserver`, `classify` and the
 `outcome_from_*` mappers, `Outcome`, `ApplyResult`, `GenServerError`) lives in
-`erly-genserver-core`. A bring-your-own-runtime consumer (DREAM) links
+`erly-genserver-core`. A bring-your-own-runtime consumer  links
 `erly-genserver-core` directly; `erly-genserver-tokio` is the async sibling.
 
 ---
@@ -51,7 +51,7 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
   `CastReply<S>` (`Continue`, `Stop`), `InfoReply<S>` (`Continue`, `Stop`),
   `SysReply<S>` (`Reply`, `Ignore`).
 - **Substrate-neutral surface (generic over `NodeSubstrate`).** A foreign
-  driver (DREAM) reuses these three unchanged; only the wait differs:
+  driver  reuses these three unchanged; only the wait differs:
   - `spawn_genserver::<G, S: NodeSubstrate>(&mut substrate, name, init_args,
     thread_fn) -> Result<Pid, GenServerError<S::Error>>` -- the OTP-faithful
     `gen_server:init_it/6` sequence (gen_server.erl:2249-2272) over any
@@ -83,7 +83,7 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
   applied outcome's `ContinueTimeout` arms the next timer. **`Node` hosts no
   timer engine**, so any timeout return (init or callback) panics loud at the
   arm rather than being silently dropped -- the leg is usable only on a
-  timer-hosting substrate (DREAM's wheel), which drives its own loop over the
+  timer-hosting substrate (the consumer's wheel), which drives its own loop over the
   same core primitives. Returns when a `Stop` reply fires or the mailbox is
   killed; on kill, `terminate` receives the killed mailbox's real exit reason
   (`shutdown`,

@@ -263,7 +263,7 @@ as `erly-supervisor` and the rest of the phase-9.5 codecs.
   suffix: String }`) would let consumers pattern-match on the
   *unresolved* structure without string parsing. *Engineering
   reason:* the shipped `resolve_*` API covers the actual consumer
-  need (dreamvm's boot driver wants resolved strings to hand to
+  need (a consumer's boot driver wants resolved strings to hand to
   the code path). A typed unresolved view earns its place when a
   consumer wants to inspect or rewrite placeholders before
   resolution.

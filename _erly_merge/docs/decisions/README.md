@@ -199,7 +199,7 @@ one that links the old.
   ops only, all waiting driver-supplied) rather than bound to
   concrete `erly-node`. One sync trait serves
   `erly-node-blocking`, `erly-node-tokio`, and a BYO cooperative
-  scheduler (DREAM). New trait crate `erly-node-substrate`;
+  scheduler . New trait crate `erly-node-substrate`;
   Wave-5 prerequisite + de-risking spike.
 - [0035](0035-inbound-spawn-request-seam.md) -- Follows ADR 0034.
   The inbound `SPAWN_REQUEST` sub-protocol crosses the seam as an

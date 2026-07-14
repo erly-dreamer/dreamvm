@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Substrate-generic pg scope host: tracks local process-group memberships, monitors member pids, and runs the full OTP data_publisher peer-broadcast protocol over any NodeSubstrate. The runtime-neutral core shared by erly-pg-host-{blocking,tokio} and consumed directly by BYO-substrate runtimes (DREAM)."
+description = "Substrate-generic pg scope host: process-group membership and peer-broadcast over any NodeSubstrate."
 
 # Layer 8 (host tier, ADR 0031). Generic over NodeSubstrate (ADR 0034):
 # depends on erly-node-substrate (layer 6) + erly-symbols + erly-etf, never

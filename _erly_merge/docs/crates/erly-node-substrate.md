@@ -47,7 +47,7 @@ Three runtime shapes implement it from one synchronous definition:
   its drive loop; trait ops are then sync mutations on the guard.
   The `await` lives in `Node::substrate()`, never behind a trait method,
   so the sync trait suffices unchanged.
-- A **bring-your-own cooperative scheduler** (DREAM) -- the VM's
+- A **bring-your-own cooperative scheduler**  -- the VM's
   scheduler runs the host logic on the owning thread and yields at
   reduction boundaries; trait ops map onto the VM's process table, and
   the impl charges reductions / yields *inside itself*, invisible to
@@ -183,7 +183,7 @@ API in `docs/crates/erly-node-blocking.md`):
     (`io_lib:get_until` driving an arbitrary tokenizer such as `erl_scan:tokens`)
     yield its single loaded-bytecode apply step to a VM-backed substrate without
     forking the tokenizer. Must not block; one apply outstanding per device. Only
-    a substrate that hosts a BEAM VM (DREAM, a test mock) can honour it; a
+    a substrate that hosts a BEAM VM (the consumer, a test mock) can honour it; a
     Rust-side participant with no VM (`erly-node-blocking`, `erly-node-tokio`)
     returns a typed error, and is never driven with a `get_until` request. The
     re-delivery wire shape `{'$file_io_apply_result', Token, Result}` is built by
@@ -281,7 +281,7 @@ API in `docs/crates/erly-node-blocking.md`):
   supervisor) and not derivable from its own pid (unlike pg, which has a
   self_pid; the global host holds none -- it is a pure registry). They are
   coarse, non-blocking, OTP-faithful, and trivially answerable by a foreign
-  substrate (DREAM checks its process table / node identity), so they fit the
+  substrate (the consumer checks its process table / node identity), so they fit the
   trait's character. *(Alternative weighed and rejected for `is_local_pid`: a
   bare `SendTarget::Pid(pid)` that lets the substrate route local-vs-remote
   internally -- `Node::send` already recomputes that from the pid -- would dodge
@@ -436,7 +436,7 @@ default.
 
 Every op is called single-threaded on the substrate-owning thread,
 matching both `erly-node-blocking`'s `!Send` `Rc<RefCell<…>>` model and
-DREAM's single-scheduler-per-node model. The trait therefore forces no
+the consumer's single-scheduler-per-node model. The trait therefore forces no
 locking the concrete path did not already pay. Deferred replies are
 consumer-controlled (ADR 0023): a worker thread hands the reply back to the
 owning thread (the `Send` `GenCallEnvelope` for a gen_call, or a spawn-request
@@ -456,7 +456,7 @@ The timer surface adds exactly **two** ops and **zero** new
   `send_after`-shaped one. No `SubstrateEvent::TimerFired`: one delivery
   channel, no special case, and the trait stays sans-io because the wheel
   and the monotonic clock live entirely substrate-side. The trait only
-  **names** the contract; it owns no engine (DREAM already ships a
+  **names** the contract; it owns no engine (the consumer already ships a
   complete per-scheduler `TimerWheel`, and the two ops travel its
   existing `HostOp` push/drain path to the owner's home-scheduler wheel).
 
@@ -472,7 +472,7 @@ The timer surface adds exactly **two** ops and **zero** new
   where each non-VM impl hand-returns its own `ApplyUnsupported` variant):
   timers land as an **additive amendment**, so a default keeps every
   existing impl -- `erly-node-blocking`, `erly-node-tokio`, the
-  conformance stub, and DREAM's `DreamSubstrateTx` -- compiling
+  conformance stub, and the consumer's the consumer substrate -- compiling
   unmodified. Errors-as-values at the boundary: a consumer that needs
   timers probes `is_unsupported()` and falls back rather than crashing.
 
@@ -584,7 +584,7 @@ implementors and the de-risking spike (ADR 0034):
   `NodeSubstrate` impl with a process table, a recorded op log, and a
   target-pid -> monitor-ref map (`monitor_ref`, so a foreign-driver test can
   feed a ref-precise `MonitorDown` for a child whose ref the host allocated
-  internally) -- the DREAM shape in miniature, lives in
+  internally) -- the a BYO-substrate runtime shape in miniature, lives in
   `erly-node-substrate-conformance` as the canonical "BYO-runtime" reference impl. One trivial gen_server host
   (`EchoHost`) driven by both that stub and `erly-node-blocking`'s real
   impl, unchanged, proves the abstraction
@@ -612,7 +612,7 @@ implementors and the de-risking spike (ADR 0034):
 
 The OTP process rules (exit / link / monitor / `trap_exit`) are implemented
 independently by every `NodeSubstrate` implementor and are deliberately NOT
-shared -- extracting an effects-core was researched against the real DREAM VM
+shared -- extracting an effects-core was researched against the real a custom BEAM VM
 and declined (the rules are inseparable from each substrate's representation;
 see `docs/by-design.md` "Why isn't the OTP process semantics shared between
 `erly-node-blocking` and `erly-node-tokio`"). Because the rules cannot be
@@ -624,7 +624,7 @@ drifting (a `normal`-from-link drift bug already shipped on the tokio side and
 was caught only by review). The differential is the top design follow-up in
 `plan.md`: extend the spike's `differential.rs` to the exit/link/monitor surface,
 add the tokio node as a subject, factor the scenarios as a reusable battery so
-DREAM can run them post-v0.5, and graduate it out of the `-spike` crate.
+a consumer can run them post-v0.5, and graduate it out of the `-spike` crate.
 
 ## Runtime stance
 

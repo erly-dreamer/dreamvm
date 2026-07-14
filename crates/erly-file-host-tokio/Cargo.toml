@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Local file-server host for erly-node-tokio: serves prim_file / file_server_2 requests against a sandbox FileRoot. Thin tokio-runtime bridge over erly-file-host-core; decodes inbound gen_calls and drives the host through the node's NodeSubstrateGuard."
+description = "Local file-server host for erly-node-tokio: serves prim_file / file_server_2 requests against a sandbox FileRoot."
 
 # Layer 8: same-layer DAG (ADR 0009) -- depends on erly-file-host-core (8),
 # erly-node-tokio (7), and erly-node-substrate (6). See

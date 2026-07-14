@@ -7,7 +7,7 @@ the per-crate scope docs are authoritative:
 - **[`erly-file-host-core`](erly-file-host-core.md)** -- the substrate-generic
   (`NodeSubstrate`, ADR 0034) host logic + `std::fs` handlers + reply
   encoding + `FileRoot` / `FileHostConfig` / `FileHostError`. The runtime-
-  neutral core; **DREAM and other BYO-substrate runtimes consume this
+  neutral core; **BYO-substrate runtimes consume this
   directly.** Authoritative scope doc for the whole family's behaviour.
 - **[`erly-file-host-blocking`](erly-file-host-blocking.md)** -- the thin
   `erly-node-blocking` drive-loop bridge + blocking-runtime tests.
@@ -22,7 +22,7 @@ be pure copy-paste), and the BYO-runtime consumer must depend on a
 node-agnostic crate. ADR 0031 provides for `-host-core` "if the seam is
 load-bearing"; here it is.
 
-**Near-term DREAM unblocker.** Sequenced ahead of the broader Wave 8 host
+**Near-term a BYO-substrate runtime unblocker.** Sequenced ahead of the broader Wave 8 host
 tier because it is on the critical path for booting a real OTP application
 (`application:load` -> `prim_consult` -> `erl_prim_loader:read_file` of the
 `.app`). Depends only on the `erly-file` codec (shipped) and the

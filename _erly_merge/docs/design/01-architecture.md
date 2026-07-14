@@ -87,7 +87,7 @@ erly-beam-diff   erly-epmd   erly-appup          <- layer 3: small diffs /
                                 erly-release                   resource readers
                           |
                           v
-                  [rizer-spec-diff]  erly-erldist   <- layer 4: signature diff
+                  [downstream diff]  erly-erldist   <- layer 4: signature diff
                                      erly-rpc                  / distribution
                                     (sans-io)                  protocol + RPC
                           |
@@ -121,8 +121,8 @@ erly-core-erlang      erly-project                <- layer 3: Core Erlang AST /
    erly-elixir-quoted erly-elixir-dbgi              doc extraction /
    erly-project-lock                                Elixir AST / lock files
    erly-ets-snapshot                               <- layer 2: ETS snapshot reader
-   [rizer-diagnostics]                              <- layer 2: shared diagnostic model
-   [rizer-xref  rizer-callgraph]                    <- layer 5+ (analysis pipeline)
+   [downstream diagnostic model]                     <- layer 2: shared diagnostic model
+   [downstream analysis tools]                       <- layer 5+ (analysis pipeline)
    erly-typesig  erly-dataflow  erly-rules
    erly-checker
    erly-<base>-salsa adapters                      <- per ADR 0003
@@ -184,7 +184,7 @@ old.beam, new.beam --[erly-beam-format]--> two ParsedBeams
                                             |
                                   [erly-beam-diff]   structural diff
                                             |
-                                  [erly-spec] x2 -> [rizer-spec-diff]
+                                  [erly-spec] x2 -> [downstream diff]
                                             |        signature diff
                                             |
 appup terms      --[erly-appup]--> Appup --+        intent
@@ -194,7 +194,7 @@ cluster snapshot --[erly-cluster]----------+        live state
 code-server snap --[erly-code-server-model]+        load/purge rules
                                             |
                                             v
-                                    [rizer-hcr-safety]
+                                    [downstream analyzer]
                                             |
                                             v
                                   compatibility verdict
@@ -202,9 +202,9 @@ code-server snap --[erly-code-server-model]+        load/purge rules
 ```
 
 The two BEAMs are required; everything else is optional.
-`rizer-spec-diff` and `rizer-hcr-safety` are downstream
-consumers of erly's foundational inputs; erly provides what
-they consume, the analyses themselves live downstream.
+The diff and analysis steps are downstream consumers of
+erly's foundational inputs; erly provides what they consume,
+the analyses themselves live downstream.
 
 ## Sibling rules
 

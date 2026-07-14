@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "View over Erlang -spec / -type / -opaque / -nominal / -callback / -export_type / -optional_callbacks forms, plus a source-level pretty-printer."
+description = "View over Erlang -spec / -type / -opaque / -callback / -export_type forms."
 
 # Layer 3: project introspection / spec view (see crates/xtask/src/main.rs::layer_map).
 # Sans-io per ADR 0002. Depends only on erly-symbols (identity types) and

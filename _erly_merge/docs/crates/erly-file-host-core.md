@@ -48,12 +48,12 @@ load-bearing"; for file-host it is, for two reasons the existing hosts
    per-runtime dispatch at all at v0.x. Duplicating the entire host body
    across two runtime crates would be pure copy-paste against the simplicity
    discipline.
-2. **DREAM consumes `-core` directly.** The named near-term consumer is a
+2. **a BYO-substrate runtime consumes `-core` directly.** The named near-term consumer is a
    BYO cooperative scheduler that implements `NodeSubstrate` on its own VM
    process table (ADR 0034). It must consume the host machinery *without*
    pulling in `erly-node-blocking` or `erly-node-tokio`. Only a node-agnostic
    crate satisfies that -- which is exactly `-core`. A two-crate split would
-   force DREAM to depend on a concrete-node crate it does not want, breaking
+   force a BYO-substrate runtime to depend on a concrete-node crate it does not want, breaking
    the BYO-runtime promise.
 
 So `-core` is not optional structure; it is the artifact the BYO-runtime
@@ -64,7 +64,7 @@ the `erly-node-*` consumers.
 the streaming device*) spawns a device pid with its own mailbox.
 `FileHost::handle_device_event` routes one device-pid mailbox event into the
 device; a consumer's drive loop must read each device pid's mailbox and call it.
-DREAM (the BYO consumer) does this directly against its own process table. The
+the BYO consumer does this directly against its own process table. The
 `-blocking` / `-tokio` bridges currently drive only the `file_server_2`
 mailbox; wiring their drive loops to also drain device-pid mailboxes is a
 thin **bridge-tier follow-on** (deferred-with-trigger: an `erly-node-*`
@@ -91,7 +91,7 @@ by the local filesystem, and replies on the node's behalf.
 Per the erly-first leaf-primitive policy (file I/O is a generic BEAM-world
 primitive any Rust tool builder would want -- a deployment agent that serves
 files to a peer, a test harness that fakes a file node), it belongs in erly.
-DREAM consumes it with a thin VM-side wrapper that registers the `file:` /
+a BYO-substrate runtime consumes it with a thin VM-side wrapper that registers the `file:` /
 `prim_file:` BIFs and the `file_server_2` process.
 
 ## The serving layer: `prim_file`, not `file`
@@ -122,7 +122,7 @@ host:
   Unix-specific (`MetadataExt`). **Soundness invariant:** `localtime_r` is
   sound provided the process does not concurrently mutate `TZ`; under edition
   2024 `std::env::set_var` is itself `unsafe`, so that obligation sits with any
-  would-be `setenv("TZ")` caller -- erly / DREAM do not mutate `TZ` at runtime.
+  would-be `setenv("TZ")` caller -- erly / a BYO-substrate runtime do not mutate `TZ` at runtime.
 - An unrecognised `{time, Atom}` (e.g. `{time, bogus}`) is **not** coerced to
   `local`: OTP's `adjust_times` clause-errors on an unknown atom, which
   `read_info_1`'s `catch error:_ -> {error, badarg}` turns into
@@ -301,7 +301,7 @@ BYO-substrate consumer can use the file-host semantics without instantiating
   `read_link`, `list_dir`, `write_file`, `make_dir`, `del_dir`, `delete`,
   `rename`, `make_symlink`, `make_link`. Each returns `Result<T,
   PosixError>` mapped from `std::io::Error` via the same table the host
-  uses internally. Consumers like DREAM's host runtime call these directly
+  uses internally. Consumers like the consumer's host runtime call these directly
   rather than driving the gen_server request loop; the consumer enforces
   its own sandbox (path-resolution against `FileRoot` lives in the host).
 
@@ -408,7 +408,7 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
 
 - **The VM-side BIF / process wiring** -- out-of-domain: registering the
   `file:` / `prim_file:` BIFs and lazy-loading `file.beam` /
-  `file_server.beam` is DREAM's thin wrapper, not this crate. erly provides
+  `file_server.beam` is the consumer's thin wrapper, not this crate. erly provides
   the host; the VM wires it to its dispatch table.
 
 - **Windows-specific surface** (`{get_cwd, DriveLetter}`, `altname`) --
@@ -523,7 +523,7 @@ request is a capability the consumer must enable deliberately.
 concrete `erly-node`. It allocates and stores its own pid (`spawn_local`),
 registers `file_server_2` (`register`), routes inbound gen_call envelopes, and
 replies (`reply_gen_call`) entirely through the substrate's coarse operation
-surface. A BYO-runtime (DREAM) implements `NodeSubstrate` once and gets this
+surface. A BYO-runtime  implements `NodeSubstrate` once and gets this
 host for free. See ADR 0034.
 
 ### Blocking file I/O on the drive thread (a per-crate decision)

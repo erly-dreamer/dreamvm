@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Erlang Port Mapper Daemon (EPMD) sans-io daemon: the server-side registration-table state machine. Decodes the requests erly-epmd's client encodes, emits the responses it decodes, and ties each registration to the lifetime of its connection. The runtime-neutral core driven by erly-epmd-host-tokio."
+description = "Sans-io EPMD daemon: server-side registration-table state machine for the Erlang Port Mapper Daemon."
 
 # Layer 4: sans-io protocol daemon over erly-epmd (layer 3) for the shared
 # wire tags + NodeType/Protocol types. Unlike the layer-8 -host-core crates

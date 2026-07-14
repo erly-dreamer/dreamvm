@@ -1,5 +1,7 @@
 # erly working loop
 
+> Agent-operational. Human contributors: start with `CONTRIBUTING.md`.
+
 How to make progress on erly. Read end-to-end at session start; the
 loop is short by design.
 

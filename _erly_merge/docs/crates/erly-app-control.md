@@ -39,7 +39,7 @@ lifecycle out of scope and names the future home:
 > `erly-app-control` sibling earned by a consumer profile (deploy
 > automation, controlled restarts) that does not yet exist.
 
-That consumer profile now exists: a Rust-side BEAM node (DREAM) that
+That consumer profile now exists: a Rust-side BEAM node  that
 must *drive* `application:load` / `start` / `stop` to boot a real OTP
 application tree. `erly-app-control` is the **local application
 controller** host: it owns the loaded-application table, the started-
@@ -50,9 +50,9 @@ restart-type semantics -- the OTP `application_controller` /
 `application_master` logic, hosted on the node substrate.
 
 Per the erly-first policy and the north-star convergence
-(`06-concurrency-direction.md` audience #2 + the pure-Rust-DREAM
+(`06-concurrency-direction.md` audience #2 + the pure-Rust BEAM VM
 vision): the application-controller *logic* is generic OTP semantics, so
-it converges into erly over time. DREAM's own Rust application controller
+it converges into erly over time. the consumer's own Rust application controller
 is *temporary-pending-convergence*, not a permanent fork; this crate is
 the durable home the logic converges into.
 
@@ -76,7 +76,7 @@ the durable home the logic converges into.
   `included_applications` / `optional_applications` keys, topologically
   order them, start each not-already-running dependency, roll back on
   failure (the OTP `ensure_all_started` semantics). This is the
-  operation DREAM calls to boot `kernel` / `stdlib` / `sasl` and then
+  operation a BYO-substrate runtime calls to boot `kernel` / `stdlib` / `sasl` and then
   the user app.
 - **`set_env` / `unset_env` / `get_env`-write-path** -- the mutating
   environment surface (the query side stays in `erly-app-runtime`).
@@ -103,15 +103,15 @@ the durable home the logic converges into.
   consumes the parsed spec.
 - **The `.boot` script executor** -- driving an OTP boot script
   (`init` / kernel bootstrap via a `.boot` interpreter) is a
-  *VM-substrate* concern (DREAM owns the executor, consuming
+  *VM-substrate* concern (the consumer owns the executor, consuming
   `erly-boot-script`'s parser). `erly-app-control` is the
   application-controller *logic* the boot script eventually calls into;
   the executor that sequences a `.boot` file is not this crate.
-  (Out-of-domain; see the boundary doctrine -- VM substrate is DREAM,
+  (Out-of-domain; see the boundary doctrine -- VM substrate is the consumer,
   generic OTP-service logic is erly.)
 - **The VM-side BIF wiring** -- registering the `application:` BIFs and
   the `application_controller` / `application_master` processes in
-  DREAM's dispatch table is DREAM's thin wrapper, not this crate.
+  the consumer's dispatch table is the consumer's thin wrapper, not this crate.
 - **Salsa, the analysis tier** (ADR 0003 / out-of-domain).
 
 ## Design notes
@@ -123,9 +123,9 @@ to concrete `erly-node`. The application master is a process it spawns
 (`spawn_local`), the top supervisor is an `erly-supervisor-host` it
 composes (itself substrate-generic), and the controller registration /
 gen_call replies go through the substrate's `register` /
-`reply_gen_call`. A BYO-runtime (DREAM) gets the whole
+`reply_gen_call`. A BYO-runtime  gets the whole
 application-lifecycle logic by implementing `NodeSubstrate` once. This
-is the keystone of the north-star convergence: DREAM's temporary Rust
+is the keystone of the north-star convergence: the consumer's temporary Rust
 application controller is *replaced* by this crate on the substrate, not
 forked from it.
 
@@ -190,9 +190,9 @@ panics. No adversarial hardening (trust-model discipline).
    distributed-application failover surface (`takeover/2`, `permit/2`,
    the `kernel` `distributed` config) is in-domain long-term but a
    distinct, heavier protocol. Deferred-with-trigger: a consumer doing
-   distributed-application failover (DREAM's single-node boot does not
+   distributed-application failover (the consumer's single-node boot does not
    need it).
 3. **Boundary with the `.boot` executor** (see Out of scope) -- the
    exact handoff between a VM's boot-script interpreter and this crate's
-   controller surface; coordinated with the DREAM-side boot-executor
+   controller surface; coordinated with the the consumer-side boot-executor
    design.

@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Substrate-generic local `global` name registry: register_name/unregister_name/whereis_name/send with OTP global:where/1 liveness gating and creation-aware local/remote routing, over any NodeSubstrate. The runtime-neutral core shared by erly-global-host-{blocking,tokio} and consumed directly by BYO-substrate runtimes (DREAM)."
+description = "Substrate-generic local global name registry over any NodeSubstrate."
 
 # Layer 8 (host tier, ADR 0031). Generic over NodeSubstrate (ADR 0034):
 # depends on erly-node-substrate (layer 6) + erly-symbols + erly-etf, never

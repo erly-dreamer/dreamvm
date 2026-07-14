@@ -48,7 +48,7 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
 1. **No runtime-divergent dispatch.** The registry logic -- liveness gating,
    local/remote routing, multi-name policy, idempotent unregister -- is
    identical across runtimes. There is no per-runtime branch in the core.
-2. **DREAM consumes `-core` directly.** A BYO cooperative scheduler that
+2. **a BYO-substrate runtime consumes `-core` directly.** A BYO cooperative scheduler that
    implements `NodeSubstrate` links this crate directly, without pulling in
    `erly-node-blocking` or `erly-node-tokio`.
 

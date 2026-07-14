@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Semantic bridge lowering parsed Erlang type syntax (erly-erl-ast TypeExpr / erly-spec SpecDb) into erly-types lattice Type values in a caller-supplied TypeCtx."
+description = "Bridge lowering Erlang type syntax into the erly-types lattice."
 
 # Layer 4: lowers already-parsed -spec / -type / -opaque / -callback
 # forms into the erly-types lattice (see crates/xtask/src/main.rs::

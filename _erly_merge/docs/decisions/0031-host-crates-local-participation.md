@@ -7,7 +7,7 @@ Date: 2026-05-24
 > bound to a concrete `&mut Node`; they are generic over the
 > `NodeSubstrate` trait (ADR 0034), so the same host logic serves
 > `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own
-> cooperative scheduler (e.g. DREAM). Read this ADR for the host-crate
+> cooperative scheduler (e.g. a BYO-substrate runtime). Read this ADR for the host-crate
 > family shape and naming; read ADR 0034 for the substrate seam every
 > host targets. Where this ADR says "compose on top of a Node" or
 > `with_node(&Node, …)`, substitute "compose on top of a

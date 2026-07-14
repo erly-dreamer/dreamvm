@@ -1,5 +1,7 @@
 # Bootstrap: orienting a fresh agent
 
+> Agent-operational. Human contributors: start with `CONTRIBUTING.md`.
+
 The entry point for a new agent picking up erly. Read this first
 after `CLAUDE.md` / `AGENTS.md`. It points at the rest of the doc
 tree; it does not duplicate it.

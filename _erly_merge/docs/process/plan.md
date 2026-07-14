@@ -1,5 +1,7 @@
 # erly plan
 
+> Agent-operational. Human contributors: start with `CONTRIBUTING.md`.
+
 The rolling plan: *Now* plus the immediately-next item, and the
 forward-looking framing around them. Past items are pruned; the doc is
 forward-looking and stays small because the loop reads it every session.

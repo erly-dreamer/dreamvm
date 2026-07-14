@@ -47,7 +47,7 @@ seam is load-bearing"; for the supervisor host it is, for two reasons:
    is identical across runtimes. The only per-runtime differences are how the
    `start_fn` is called (sync vs async) and how the shutdown deadline clock
    is owned; both belong in the bridges, not here.
-2. **DREAM consumes `-core` directly.** A BYO cooperative scheduler that
+2. **a BYO-substrate runtime consumes `-core` directly.** A BYO cooperative scheduler that
    implements `NodeSubstrate` links this crate directly, without pulling in
    `erly-node-blocking` or `erly-node-tokio`.
 
@@ -178,7 +178,7 @@ pub enum StartOutcome {
 
 `StartOutcome` is the typed result bridges produce from their closure
 invocation. The blocking bridge's `start_dynamic_child` returns
-`Result<Option<Pid>, _>` (where `None` maps `Ignored`); DREAM and other
+`Result<Option<Pid>, _>` (where `None` maps `Ignored`); a BYO-substrate runtime and other
 foreign substrates interact with the outcome directly via
 `apply_start_outcome`.
 
@@ -344,7 +344,7 @@ enforcement (`docs/stewardship/resilience.md`).
   `escalate_in_flight`.** OTP's `exit/2` is fire-and-forget by contract
   (`erlang.erl exit_signal/2`); the discard is OTP-faithful for "target
   gone." Both shipped substrates (`erly-node-blocking`, `erly-node-tokio`)
-  are infallible at this op. Foreign substrates (e.g., DREAM) wanting to
+  are infallible at this op. Foreign substrates (e.g., a BYO-substrate runtime) wanting to
   break out of a stuck `drive_pending` own their own recovery path (they
   control the substrate; if their `exit` can fail meaningfully, they observe
   via their own poll). Surfacing a `SupervisorHostError::Substrate(E)` variant
@@ -367,7 +367,7 @@ enforcement (`docs/stewardship/resilience.md`).
 concrete `erly-node`. Every substrate operation (`spawn_local`, `monitor`,
 `demonitor`, `exit`) goes through the trait. Three runtimes implement it:
 `erly-node-blocking`, `erly-node-tokio`, and a BYO cooperative scheduler
-(DREAM).
+.
 
 ### Parameterized by the mailbox type `M`, not the substrate `S`
 

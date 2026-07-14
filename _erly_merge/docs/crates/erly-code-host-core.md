@@ -52,7 +52,7 @@ load-bearing"; for code-host it is, for the same two reasons:
    discipline. Both bridges use the same `From<MailboxEvent>` lift to
    `SubstrateEvent`; the dispatch logic in the core is identical on either
    path.
-2. **DREAM consumes `-core` directly.** The named near-term consumer is a
+2. **a BYO-substrate runtime consumes `-core` directly.** The named near-term consumer is a
    BYO cooperative scheduler that implements `NodeSubstrate` on its own VM
    process table (ADR 0034). It must consume the host machinery *without*
    pulling in `erly-node-blocking` or `erly-node-tokio`. Only a node-agnostic
@@ -191,7 +191,7 @@ async-std dependency.
 `CodeHost<M>` must be generic over `S: NodeSubstrate`, never bound to a
 concrete `erly-node`. It allocates and stores its own pid (`spawn_local_named`),
 registers `code_server`, routes inbound events, and replies entirely through the
-substrate's non-blocking operation surface. A BYO-runtime (DREAM) implements
+substrate's non-blocking operation surface. A BYO-runtime  implements
 `NodeSubstrate` once and gets this host for free. See ADR 0034.
 
 ### Parameterized by the mailbox type `M`, not the substrate `S`

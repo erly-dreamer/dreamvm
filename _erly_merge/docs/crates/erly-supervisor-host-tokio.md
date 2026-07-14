@@ -42,7 +42,7 @@ tests to construct `Term` values.
   child is dead.
 - The **`MailboxEvent::Killed` intercept** (see below and by-design.md).
 
-BYO-substrate consumers (DREAM) link `erly-supervisor-host-core` directly.
+BYO-substrate consumers  link `erly-supervisor-host-core` directly.
 
 ## Runtime stance
 

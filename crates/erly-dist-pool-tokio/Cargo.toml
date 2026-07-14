@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Tokio async multi-peer connection pool for erly-erldist async adapters: task-per-peer or multiplexed coordinator layout, reconnect, fan-out, broadcast event stream."
+description = "Tokio async multi-peer connection pool with reconnect, fan-out, and broadcast events."
 
 # Layer 6 per crates/xtask/src/main.rs::layer_map. Generic over
 # erly_erldist::AsyncAdapter; tokio async task-per-peer (default) and

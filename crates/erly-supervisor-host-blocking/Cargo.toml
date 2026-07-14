@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Blocking-runtime bridge for erly-supervisor-host-core: wires the substrate-generic supervisor onto erly-node-blocking with sync start_fn closures and a synchronous drive loop."
+description = "Blocking-runtime bridge for the substrate-generic supervisor host."
 
 # Layer 8: thin bridge over erly-supervisor-host-core (8, same-layer DAG per
 # ADR 0009) that wires the substrate-generic supervisor onto erly-node-blocking

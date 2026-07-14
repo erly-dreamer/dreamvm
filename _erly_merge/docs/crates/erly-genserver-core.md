@@ -7,7 +7,7 @@ Layer: 8
 `erly-genserver-core` is the runtime-neutral core of the `erly-genserver`
 family: the substrate-generic `gen_server`-style callback model for
 Rust-side BEAM processes. It is the crate a bring-your-own-runtime
-consumer (DREAM) links directly; `erly-genserver-blocking` and
+consumer  links directly; `erly-genserver-blocking` and
 `erly-genserver-tokio` are thin bridges that wire it onto the two shipped
 node runtimes.
 
@@ -98,7 +98,7 @@ siblings -- and a sibling differential catches *drift* but the
 `cross_substrate` test only exercises the sync surface, so async-vs-sync
 mapping drift would go untested. Extracting them is not premature
 abstraction: there is a real second consumer (tokio), a third on the way
-(DREAM), and a concrete drift hazard. The `Dispatch` sum type names the
+, and a concrete drift hazard. The `Dispatch` sum type names the
 model ("which callback, with what").
 
 ## Public API surface

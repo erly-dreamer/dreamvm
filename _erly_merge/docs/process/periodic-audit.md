@@ -1,5 +1,7 @@
 # Periodic cross-cutting audit
 
+> Agent-operational. Human contributors: start with `CONTRIBUTING.md`.
+
 A maintainer-triggered, inward-facing sweep that looks *across* crates
 along one axis at a time. It exists because the buildout template
 spreads holes as faithfully as it spreads patterns: a flaw introduced
@@ -194,7 +196,7 @@ template-propagated classes surface; prune ones that stop recurring.
     `lib.rs`-as-manifest) is genuinely anticipated and must NOT be
     flipped; the readiness pass should leave it alone. The 2026-06
     tokio readiness sweep originally false-positive flagged
-    `erly-app-control` (0 `src/`, DREAM as named future consumer) as
+    `erly-app-control` (0 `src/`, a BYO-substrate runtime as named future consumer) as
     needing a flip. Only `Status: anticipated` + non-stub `src/` is
     the actual flip target. The future CI-gate enhancement (mentioned
     in `backlog.md`) will mechanise this check.

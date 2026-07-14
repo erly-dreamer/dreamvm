@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Substrate-generic local file-server host: serves prim_file / file_server_2 read (and opt-in write) requests against a sandbox FileRoot via std::fs, replying through any NodeSubstrate. The runtime-neutral core shared by erly-file-host-{blocking,tokio} and consumed directly by BYO-substrate runtimes (DREAM)."
+description = "Substrate-generic file-server host: serves prim_file / file_server_2 requests against a sandbox FileRoot."
 
 # Layer 8 (host tier, ADR 0031). Generic over NodeSubstrate (ADR 0034):
 # depends on erly-node-substrate (layer 6) + erly-file (layer 4), never on a

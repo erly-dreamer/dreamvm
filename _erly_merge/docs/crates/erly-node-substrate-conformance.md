@@ -22,7 +22,7 @@ It carries two roles plus a worked example:
    double.** A hand-rolled, foreign-scheduler `NodeSubstrate`
    impl with an in-memory process table (a pid-allocator counter,
    a live-pid set, a name -> pid map) and a recorded outbound op
-   log. It does no real I/O; it is the DREAM shape in miniature.
+   log. It does no real I/O; it is the a BYO-substrate runtime shape in miniature.
    It is consumed across the host crates' `cross_substrate` test
    suites (roughly ten of them) as the stand-in substrate that
    proves "the same host code runs over `Node` and the stub"
@@ -121,7 +121,7 @@ only a divergence -- with the ADR 0008 OTP oracle in each node's
 realotp suite as the backstop for the shared-bug class.
 
 Consumers: `erly-node-blocking` and `erly-node-tokio` each run
-`run_all` in their `tests/conformance.rs`; post-v0.5, DREAM runs
+`run_all` in their `tests/conformance.rs`; post-v0.5, a BYO-substrate runtime runs
 the same battery against its own `NodeSubstrate` impl.
 
 ### Coverage summary
@@ -237,7 +237,7 @@ shapes (`Message`, `Cast`, `Exit`, `MonitorDown`, `NodeUp`,
 - **A shared "process-rules core."** The conformance battery is
   the alternative to extracting the OTP exit / link / monitor
   rules into one sans-io core. That extraction was researched
-  against the real DREAM code and explicitly declined; see the
+  against the real a BYO-substrate runtime code and explicitly declined; see the
   by-design entry. This crate's job is to *guard* the
   independently-hand-rolled rules, not to host them.
 - **Production use.** Everything here is `[dev-dependencies]`

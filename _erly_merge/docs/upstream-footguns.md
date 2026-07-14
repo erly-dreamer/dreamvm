@@ -452,7 +452,7 @@ lives in our code (or "N/A: documented only").
   assuming the `apply` node always survives; grounding it against the
   default pipeline first would have shown zero apply nodes and led to
   the wrong conclusion that the recovery code was unreachable.
-- **Mitigation:** `rizer-callgraph` handles apply/3 + make_fun
+- **Mitigation:** a downstream callgraph tool handles apply/3 + make_fun
   recovery by testing against the `no_copt` oracle corpus; tools
   building on Core Erlang must account for the same optimised-vs-
   unoptimised distinction.
@@ -821,7 +821,7 @@ lives in our code (or "N/A: documented only").
   immediately reconnect under the **same** local node name (e.g. a CLI that
   derives its node name from a fixed seed, or a test that drives many
   one-shot connections from one process so they share a PID-derived name)?
-- **What bit us:** a CLI tool (`rizer-explorer`) synthesised its
+- **What bit us:** a CLI tool (a downstream CLI tool) synthesised its
   local node name as `<name>-<pid>@host` and walked ~14
   connecting verbs from a single test process, reusing the same name.
   Measured against a healthy, well-aged peer: reconnecting under one name

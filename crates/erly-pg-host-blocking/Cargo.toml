@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "pg scope host for erly-node-blocking: join/leave/members with peer-broadcast. Thin blocking-runtime bridge over erly-pg-host-core."
+description = "pg scope host for erly-node-blocking: join/leave/members with peer-broadcast."
 
 # Layer 8: same-layer DAG (ADR 0009) -- depends on erly-pg-host-core (8)
 # and erly-node-blocking (7). See docs/crates/erly-pg-host-blocking.md.

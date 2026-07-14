@@ -168,7 +168,7 @@ underlying field shapes, just a strict-subset enum on top.
 Future consolidation (splitting `erly-appup::Instruction` into
 `HighLevel` + `LowLevel` + a sum type) is tracked in
 `erly-relup.md` (the "eventual 1.0 sweep" note); it earns its
-place when a downstream consumer (e.g. `rizer-hcr-safety`)
+place when a downstream consumer (e.g. a downstream HCR analyzer)
 confirms which representation consumers prefer.
 
 ## Why is `erly-release` sans-io despite `flate2` and `tar` deps?
@@ -806,7 +806,7 @@ Detail in ADR 0028.
 
 ## Why isn't the OTP process semantics shared between `erly-node-blocking` and `erly-node-tokio` (a `NodeSubstrate` "rules-core")?
 
-`erly-node-blocking`, `erly-node-tokio`, and the DREAM VM each
+`erly-node-blocking`, `erly-node-tokio`, and the a custom BEAM VM each
 implement the OTP exit / link / monitor / `trap_exit` rules
 independently. Why not lift the shared decision logic into one
 sans-io "process rules core" the way `erly-symbols` centralises
@@ -823,7 +823,7 @@ dropping an mpsc sender (`erly-node-tokio`), killing a `VecDeque`
 slot and emitting a `SubscriptionKilled` event
 (`erly-node-blocking`), or mutating a VM `ProcessStatus`, pushing
 onto a typed signal queue, and queuing a scheduler wakeup against
-a per-process heap with a reduction budget (DREAM's
+a per-process heap with a reduction budget (the consumer's
 `dreamvm-process`). A shared core would need a state-view trait it
 reads through plus an effect enum each substrate interprets; that
 interface is as large as the logic it shares, and every consumer
@@ -841,7 +841,7 @@ OTP semantics and converges with erly through `NodeSubstrate`, not
 through shared rule code. **The non-shareability of the rules is
 the evidence the seam is cut in the right place, not a defect to
 refactor away.** A counter-attempt to extract the effects-core was
-researched against the real DREAM code and explicitly declined.
+researched against the real a BYO-substrate runtime code and explicitly declined.
 
 Because the rules cannot be unified, the guard against the
 implementations drifting is a cross-substrate *behavioural
@@ -859,7 +859,7 @@ normalized to an identity-free `Observed` vocabulary, collapsing
 the starkest representational gap -- a non-trapping kill is a
 slot-death `Err(Killed)` on `erly-node-blocking` but an in-band
 `Killed` event on `erly-node-tokio` -- so the same spec runs over
-both nodes and, post-v0.5, DREAM's own impl. The forcing-function
+both nodes and, post-v0.5, the consumer's own impl. The forcing-function
 `normal`-from-link rule is one of its scenarios. Because each
 scenario pins the OTP-correct value rather than merely asserting the
 two nodes agree, the battery also catches *shared* bugs the nodes
@@ -876,7 +876,7 @@ The pure leaf data structures with no behaviour (`LinkRegistry`,
 `NamedProcessRegistry`, `NodeDownCause`, `decode_spawn_opts`) are
 a separate, smaller question: byte-near-identical between the two
 erly nodes, they may be deduplicated under identity-once when that
-code is next touched. DREAM does not share them either (its own
+code is next touched. a BYO-substrate runtime does not share them either (its own
 pid generator, per-process link sets), so even that dedup is a
 two-sibling tidy-up, not an architectural move.
 
@@ -896,7 +896,7 @@ both sides without forcing convergence (today's
 `MonitorTarget::Name` noproc-DOWN fix is the worked example: same
 rule, two near-symmetric edits). A future structural refactor
 would converge them, but the trigger is a third consumer wanting
-the same shape (DREAM's monitor implementation is its own thing
+the same shape (the consumer's monitor implementation is its own thing
 and would not, by itself, pull this), not "we touched it again."
 
 ## What does the `NodeSubstrate` seam abstract -- and what stays off it?
@@ -904,25 +904,25 @@ and would not, by itself, pull this), not "we touched it again."
 The seam (ADR 0034) exists so an OTP-service host -- supervisor,
 gen_server, pg, code, io, net_kernel -- is written *once*, generic
 over `NodeSubstrate`, and a BYO runtime drives it by implementing
-the trait once. The load-bearing consumer is DREAM (a real BEAM VM
+the trait once. The load-bearing consumer is a BYO-substrate runtime (a real BEAM VM
 at `~/projects/dreamvm`, not a node facade). Studying what DREAM
 *wants* from the seam settled two recurring questions.
 
 **(1) The seam's job is to run host *logic* synchronously on a
 BYO scheduler -- not as async tasks beside it.** erly's runtime
-host crates are tokio-native, so to consume one today DREAM wraps
+host crates are tokio-native, so to consume one today a BYO-substrate runtime wraps
 it in a tokio task with channel bridges (its `dreamvm-host-runtime`
 does exactly this for `erly-pg-host`). That impedance bridge is the
 thing the seam removes: a host's logic belongs in a sans-io `-core`
 crate (generic over `NodeSubstrate`, no runtime), with the
-`-blocking` / `-tokio` crates as thin bridges, so DREAM's
+`-blocking` / `-tokio` crates as thin bridges, so the consumer's
 cooperative scheduler drives the `-core` directly with no tokio and
 no channels. This is why the host-fleet `-core` retrofit
 (`file-host`, `code-host`, `pg-host`, `global-host`, `genserver`,
 `io-host`, `supervisor-host` done; `erpc-host` followed via the
 ADR-0035 event-seam extension) is the right shape rather than
 per-runtime host forks, and why the retrofit was sequenced by
-DREAM's actual pull (`pg-host` was the host DREAM was bridging
+the consumer's actual pull (`pg-host` was the host a BYO-substrate runtime was bridging
 first), not by which extraction was easiest.
 
 **(2) Named monitoring on the seam is local-only; cross-node
@@ -989,7 +989,7 @@ reply solely through the peer registry (a local caller's reply
 drops), and a local `node.send` to a registered name delivers as
 `Message`, not `GenCall`. The host model is "remote peers call
 us, we reply over dist"; a runtime whose *own local* processes
-call `file_server_2` (DREAM) implements `NodeSubstrate` itself and
+call `file_server_2`  implements `NodeSubstrate` itself and
 does local delivery there. A consequence for tests: the bridge
 crates' integration tests can only assert wiring / registration /
 delivery-to-host, never observe a reply locally -- reply
@@ -1005,11 +1005,11 @@ requests). They are not a local OTP runtime where Rust processes
 peer-connection lifecycle and runs **all** local gen_server traffic
 through its own scheduler / process table / mailboxes (stock
 `gen_server.erl` bytecode over its own message passing); when a
-local DREAM process calls `file_server_2`, DREAM's own
+local a BYO-substrate runtime process calls `file_server_2`, the consumer's own
 `NodeSubstrate` impl delivers the reply locally. The substrate-
 generic host *logic* (`erly-file-host-core`) is unchanged across
 both: it just calls `reply_gen_call`, and each substrate routes it
-(erly-node to a dist peer, DREAM locally). So local gen_call
+(erly-node to a dist peer, a BYO-substrate runtime locally). So local gen_call
 hosting belongs in the *substrate impl*, never in `erly-node`;
 giving `erly-node` a local-delivery path would blur the
 peer-connection boundary it is meant to be. A consumer that wants
@@ -1261,7 +1261,7 @@ erpc-host could not follow that pattern because it is coupled to an entire
 
 Before ADR 0035, the node received a `SPAWN_REQUEST` and called a **synchronous**
 `SpawnHandler` (installed at `NodeConfig` time, not on the seam) that returned
-`SpawnDecision::Reply | Defer`. A foreign substrate (DREAM) has no
+`SpawnDecision::Reply | Defer`. A foreign substrate  has no
 `NodeConfig::spawn_handler`, so a half-generic host (concrete install + generic
 drive loop) would not actually serve DREAM. The whole inbound path had to cross
 the seam.
@@ -1270,7 +1270,7 @@ the seam.
 request becomes a driver-fed event; the host handles it in its event loop and
 replies via a substrate op. This unifies the awkward synchronous-callback-plus-
 deferred-event split into one event-driven flow, and is the only model that
-serves blocking + tokio + DREAM from one host implementation.
+serves blocking + tokio + a BYO-substrate runtime from one host implementation.
 
 The seam additions to `erly-node-substrate` were additive (only
 `erly-node-blocking` implemented the trait at that point):
@@ -1690,7 +1690,7 @@ The same attribute is NOT applied to the `#[cfg_attr(feature =
 "serde", derive(...))]` data-model derives across `erly-symbols`,
 `erly-etf`, `erly-crashdump`, `erly-trace-events`, `erly-eprof`,
 `erly-cprof`, `erly-cover`, `erly-msacc`,
-`rizer-crashdump-diff`, `rizer-crashdump-resolver`, and others,
+a downstream crashdump-diff tool, a downstream crashdump-resolver tool, and others,
 for two reasons:
 
 1. **Zero current production deserializers.** A workspace grep for
@@ -1864,7 +1864,7 @@ seam takes:
 
 - **Wins:** the same host code (`erly-pg-host-core`, `erly-global-host-core`,
   `erly-supervisor-host-core`, ...) runs unchanged across the blocking
-  node, the tokio node, and any future BYO substrate (DREAM). One
+  node, the tokio node, and any future BYO substrate . One
   implementation, three runtimes -- ADR 0034's stated payoff.
 - **Trade:** the tokio node serialises through the mutex. For hosts whose
   per-call work is small (a hash-map read on the host's own state, two

@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Tokio async BEAM node: identity allocation, named-process registry, async mailboxes, outbound and inbound dist connections, EPMD registration, and per-peer drive tasks."
+description = "Async tokio BEAM node: peer registry, async mailboxes, dist connections, per-peer tasks."
 
 # Layer 7: composes erly-symbols (layer 1), erly-erldist (layer 4),
 # erly-erldist-tokio (layer 5, same-layer DAG with erly-epmd-tokio L5).

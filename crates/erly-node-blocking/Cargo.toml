@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Mode-B / Mode-C Rust-side BEAM node: identity allocation, named-process registry, mailboxes, dist acceptor, and the poll-driven drive loop."
+description = "Rust-side BEAM node (Mode B/C): listener, peer registry, mailboxes, dist acceptor."
 
 # Layer 7: composes erly-symbols (layer 1) identity types for local pid + ref
 # allocation and the named-process registry. TCP listener, EPMD registration,

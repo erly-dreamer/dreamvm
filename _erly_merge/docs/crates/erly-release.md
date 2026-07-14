@@ -27,7 +27,7 @@ registry file that `release_handler` maintains -- the
 `file:consult/1`-readable list of `#release{}` records tracking
 which releases are `permanent` / `current` / `unpacked` / `old`.
 This is the host-side I/O `release_handler.beam` bottoms out in
-(named ERLY-OWNED chunk E1 in DREAM's
+(named ERLY-OWNED chunk E1 in the consumer's
 `release-handling-and-dist-applications.md`): the registry
 reader/writer plus the master-node atomic backup/rename write.
 The sans-io core (parse / encode / pretty-print) is split from a
@@ -190,7 +190,7 @@ stage the new content in `RELEASES.change`, `rename` it over
 a failure before the rename leaves the original untouched and a
 failed rename restores from the backup. The cross-*node* fan-out
 (running these steps at every master via RPC) is
-`release_handler`'s job over the DREAM substrate / `erly-rpc`,
+`release_handler`'s job over the a BYO-substrate runtime substrate / `erly-rpc`,
 not this host-side primitive. `ensure_releases` writes the
 literal `"[]. "` for a missing file, matching `do_ensure_RELEASES/1`.
 
@@ -646,7 +646,7 @@ synchronous `std::fs` edge (`read_releases` / `write_releases` /
 core, the same split `erly-cookie` and `erly-ets-snapshot`
 already use -- the sans-io functions (`parse_releases` /
 `releases_to_term` / `print_releases`) stay I/O-free and are the
-ones a non-DREAM consumer composing its own byte source reaches
+ones a non-BYO-substrate consumer composing its own byte source reaches
 for. `Send + Sync + 'static` at the public surface (where the
 `'a` lifetime allows -- `Release<'a>` borrows from the
 input slice and is `Send` if `'a: 'static`). No `unsafe`,

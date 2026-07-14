@@ -17,7 +17,7 @@ that OTP's `erpc:call/4` unwraps as the call's return value.
 The host is generic over `NodeSubstrate` (ADR 0034): it never binds to a
 concrete `erly-node-blocking` `Node`. The same host logic serves
 `erly-node-blocking`, `erly-node-tokio`, and a bring-your-own cooperative
-scheduler (e.g. DREAM). The inbound spawn-request sub-protocol crosses the
+scheduler (e.g. a BYO-substrate runtime). The inbound spawn-request sub-protocol crosses the
 seam via `SubstrateEvent::SpawnRequest` + `reply_spawn_request` (ADR 0035).
 
 **Peer-OTP range:** OTP 23+. `erpc` requires `DFLAG_SPAWN` (introduced in
@@ -48,7 +48,7 @@ stable across the supported range.
   free pulls). Pool sizes are immutable post-build; the pool tears down when
   the host is dropped.
 - `ErpcHost::handle_event<S: NodeSubstrate>(&mut S, SubstrateEvent) -> Result<Vec<ErpcEvent>, ErpcHostError<S::Error>>`
-  -- the substrate-neutral entry point (a foreign driver / DREAM calls this).
+  -- the substrate-neutral entry point (a foreign driver / a BYO-substrate runtime calls this).
   On a `SubstrateEvent::SpawnRequest`:
   - Accepts only `erpc:execute_call/4` (decoding `[Ref, M, F, ArgList]` from
     the request args); a non-erpc MFA or malformed args is refused via
