@@ -36,12 +36,11 @@ pub enum DistConnectionEvent {
     PeerNotResponding,
     /// The peer closed the connection cleanly (sent TCP FIN).
     ///
-    /// Carries [`NodeDownReason`] per ADR 0026: post-handshake close reasons
-    /// use `NodeDownReason` (OTP's `nodedown_reason`-faithful type), not the
-    /// handshake-phase `CloseReason`. The normal value is
-    /// [`NodeDownReason::ConnectionClosed`].
+    /// Carries a [`NodeDownReason`]: post-handshake close reasons use OTP's
+    /// `nodedown_reason` value rather than the handshake-phase `CloseReason`.
+    /// The normal value is [`NodeDownReason::ConnectionClosed`].
     PeerClosed {
-        /// The OTP-`nodedown_reason`-faithful cause.
+        /// The OTP `nodedown_reason` value describing the close.
         reason: NodeDownReason,
     },
     /// The connection has been closed.

@@ -34,8 +34,8 @@ pub(crate) const LIFECYCLE_QUEUE_CAPACITY: usize = 4096;
 /// are unique across connections, the way a real Erlang node never reuses a
 /// pid or reference across process incarnations. The probe is synchronous
 /// (one in-flight per connection, and the receive loop accepts the sole
-/// inbound reply), so distinct identities are not required for correctness --
-/// this keeps the wire identity faithful to a real node rather than reusing a
+/// inbound reply), so distinct identities are not required for correctness;
+/// this keeps the wire identity distinct per connection rather than reusing a
 /// fixed `<node.0.0>` across every probe. Mirrors `erly-rpc`'s
 /// `NEXT_RPC_INSTANCE`.
 static NEXT_DIST_INSTANCE: AtomicU64 = AtomicU64::new(0);
@@ -387,8 +387,8 @@ impl BlockingDistState {
     /// `DistEvent::Closed { reason }`, and returns `Ok` with all buffered
     /// events plus the close signal. On subsequent calls returns `Err(err)`.
     ///
-    /// `reason` is the OTP-`nodedown_reason`-faithful cause; the caller passes
-    /// it explicitly because it cannot be derived from `err` alone -- a
+    /// `reason` is the OTP `nodedown_reason` value; the caller passes
+    /// it explicitly because it cannot be derived from `err` alone: a
     /// `DriverError::Write` arises both from a failed *tick* send
     /// (`send_net_tick_failed`) and from a failed flush of queued *user* data
     /// (a dying connection, `connection_closed`), and the two are
@@ -860,7 +860,7 @@ pub fn poll<T: BlockingTransport>(
 ///
 /// Returns `Err(Closed)` if `state.closed_signaled` is set (defense-in-depth;
 /// `DistConnection::send` checks first, but callers that hold a raw
-/// `BlockingDistState` -- e.g. the TLS adapter -- need the same guard).
+/// `BlockingDistState`, such as the TLS adapter, need the same guard).
 pub fn send<T: BlockingTransport>(
     state: &mut BlockingDistState,
     transport: &mut T,

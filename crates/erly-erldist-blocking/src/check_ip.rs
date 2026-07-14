@@ -18,18 +18,18 @@
 //! The recursion scans every interface returned by `inet:getif/1` (the full
 //! system interface list) and permits the peer if its IP falls in any
 //! interface's subnet, regardless of which interface the listener is bound
-//! to. On exhaustion the terminating clause returns `{false, PeerIP}` --
-//! reject.  We mirror both: scan all interfaces; permit on any subnet match;
-//! reject when no interface matches.
+//! to. On exhaustion the terminating clause returns `{false, PeerIP}`,
+//! rejecting the peer.  We mirror both: scan all interfaces; permit on any
+//! subnet match; reject when no interface matches.
 //!
 //! Both the plaintext adapter (`erly-erldist-blocking`) and the TLS adapter
 //! (`erly-erldist-tls-blocking`) implement the same filter.  The helpers live
 //! here (the plaintext crate) so the TLS crate can re-export them rather than
 //! duplicate the logic.
 //!
-//! OTP source: `~/github/erlang/otp/lib/kernel/src/inet_tcp_dist.erl:559-589`.
-//! The plaintext and TLS dist adapters share the check; OTP's TLS dist
-//! eventually delegates to the same netmask comparison.
+//! OTP's plaintext and TLS dist adapters share this check; the TLS dist path
+//! eventually delegates to the same netmask comparison (`inet_tcp_dist.erl`
+//! `check_ip/2`).
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -38,10 +38,9 @@ use std::sync::Arc;
 ///
 /// Production code uses [`SystemIfaceProvider`], which calls
 /// `if_addrs::get_if_addrs()`. Integration tests can substitute a fake
-/// implementation that returns a scripted interface list -- the only
-/// reliable way to exercise the rejection path of the acceptor without
-/// being able to spoof the kernel's peer IP. See
-/// `tests/check_ip_injection.rs` for the test pattern.
+/// implementation that returns a scripted interface list, the only reliable
+/// way to exercise the rejection path of the acceptor without spoofing the
+/// kernel's peer IP.
 pub trait IfaceProvider: Send + Sync {
     /// Return the list of interfaces the filter should scan.
     ///
@@ -86,7 +85,7 @@ pub fn system_iface_provider() -> SharedIfaceProvider {
 /// subnet match -> reject), matching OTP's terminating clause.
 ///
 /// Mixed address families (a V4 peer against a V6 interface, or vice versa)
-/// never match -- OTP's `Driver:mask/2` is family-specific and a mismatched
+/// never match: OTP's `Driver:mask/2` is family-specific and a mismatched
 /// pair drops through to the next interface.
 ///
 /// The `ifaces` parameter enables dependency injection for unit tests.
@@ -123,7 +122,7 @@ pub fn is_same_subnet(peer: IpAddr, ifaces: &[if_addrs::Interface]) -> bool {
 ///
 /// Returns `true` if `if_addrs::get_if_addrs()` fails (best-effort; avoids
 /// spurious rejections on systems where interface enumeration is unavailable).
-/// This is the only deliberate divergence from OTP -- OTP would call
+/// This is the only deliberate divergence from OTP: OTP would call
 /// `?shutdown(no_node)` at `inet_tcp_dist.erl:566` on a `get_ifs` failure,
 /// which is harsher than we want for a filter that is itself best-effort.
 pub fn check_ip_for_peer(peer: IpAddr) -> bool {

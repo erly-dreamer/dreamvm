@@ -1,17 +1,89 @@
-//! Synchronous TCP adapter for `erly-erldist`.
+//! Blocking TCP adapter for the Erlang distribution protocol.
 //!
-//! Drives the sans-io [`Handshake`](erly_erldist::Handshake) and [`Connection`] state machines over
-//! `std::net::TcpStream`, owning the socket lifetime, the framing buffer,
-//! the keepalive (tick) timer, and write coalescing. No runtime, no async,
-//! no third-party socket abstractions.
+//! Drives the sans-io [`Connection`] state machine (and the `Handshake`
+//! setup) from [`erly_erldist`] over a `std::net::TcpStream`. This crate
+//! owns the socket lifetime, the framing buffer, the keepalive (tick) timer,
+//! and write coalescing: no runtime, no async, no third-party socket
+//! abstraction.
 //!
-//! See `docs/crates/erly-erldist-blocking.md` for full scope, performance
-//! budget, and open questions. Reference: `lib/kernel/src/dist_util.erl`
-//! (handshake and tick driver), `erts/emulator/beam/dist.h` (DFLAG table),
-//! `erts/doc/guides/erl_dist_protocol.md` (wire-protocol spec).
+//! ## Quick start
 //!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG over
-//! `erly-epmd-blocking` (also layer 5) per ADR 0009.
+//! ```no_run
+//! use erly_erldist_blocking::{
+//!     ConnectOptions, DFlags, DistEvent, HandshakeIdentity, HandshakeRole,
+//!     connect,
+//! };
+//! use erly_symbols::NodeName;
+//! use std::time::Duration;
+//!
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
+//! let mut conn = connect(&local, &peer, "cookie", &ConnectOptions::default())
+//!     .unwrap();
+//!
+//! // Drive the connection: poll decodes inbound frames into events.
+//! let events = conn.poll(Duration::from_secs(1)).unwrap();
+//! for event in events {
+//!     if let DistEvent::Message(msg) = &event {
+//!         eprintln!("inbound message: {msg:?}");
+//!     }
+//! }
+//!
+//! conn.close().unwrap();
+//! ```
+//!
+//! ## Background
+//!
+//! This crate is the blocking adapter in the distribution family. The wire
+//! shapes and the [`Connection`] / `Handshake` state machines live in the
+//! sans-io [`erly_erldist`] crate; this crate adds the TCP socket, the EPMD
+//! lookup, the handshake driver, and the steady-state read/write loop with
+//! keepalive ticks. "Blocking" means each call occupies the calling thread
+//! until it completes, with no async runtime; the equivalent BEAM shape is a
+//! process sitting in a `receive` loop over a gen_tcp socket.
+//!
+//! ## Main entry points
+//!
+//! - [`connect`] - establish an outbound connection (EPMD lookup, TCP
+//!   connect, full handshake) and return a [`DistConnection`].
+//! - [`bind`] - start a listening node registered with EPMD, returning a
+//!   [`DistListener`] that [`DistListener::accept`]s inbound connections.
+//! - [`DistConnection`] - an established connection. Drive it with
+//!   [`DistConnection::poll`], send with [`DistConnection::send`] or
+//!   [`DistConnection::send_blocking`], and probe liveness with
+//!   [`DistConnection::health_check`].
+//! - [`ConnectOptions`] / [`AcceptOptions`] / [`TickConfig`] - timeouts,
+//!   keepalive, and address-family configuration.
+//! - [`DistBlockingError`] - the error type returned across the surface.
+//!
+//! ## Related crates
+//!
+//! - `erly-erldist` - the sans-io distribution codec. Use it directly to
+//!   drive your own transport.
+//! - `erly-erldist-tls-blocking` - TLS sibling built on the same driver over
+//!   rustls.
+//! - `erly-epmd-blocking` - EPMD client used for node lookup and registration.
+//! - BIF client crates (`erly-supervisor-blocking`, `erly-node-blocking`,
+//!   ...) layer typed RPC on top of this adapter.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Blocking and std-only. [`DistConnection`] owns a `TcpStream`; each
+//! [`DistConnection::poll`] call blocks the calling thread until events
+//! arrive or the timeout elapses. The type is `Send + Sync`, but its methods
+//! take `&mut self`, so share it via `Arc<Mutex<DistConnection>>` when more
+//! than one caller needs access.
+//!
+//! Unix-only: the wakeup mechanism uses `eventfd` (Linux / Android /
+//! FreeBSD) or `socketpair` plus `select(2)` elsewhere, so interrupting a
+//! blocked poll from another thread is cheap. For an async runtime, build on
+//! a tokio-based adapter instead.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

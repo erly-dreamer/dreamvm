@@ -1,6 +1,8 @@
-//! `PipeWaker` -- eventfd / socketpair-based interrupt for [`Adapter::poll`](erly_erldist::Adapter::poll).
+//! `PipeWaker`: eventfd / socketpair-based interrupt for
+//! [`Adapter::poll`](erly_erldist::Adapter::poll).
 //!
-//! Implements the waker half of ADR 0030's `Adapter::waker()` contract.
+//! Implements the waker half of the [`Adapter::waker()`](erly_erldist::Adapter::waker)
+//! contract.
 //!
 //! # Platform strategy
 //!
@@ -8,7 +10,7 @@
 //!   target_os = "freebsd"))`): `eventfd(2)`. Single-descriptor, no read/write
 //!   side distinction, no SIGPIPE possible. `write(1u64)` signals; `read()`
 //!   drains. Multiple writes before a read coalesce into a single event counter
-//!   (level-triggered as required by ADR 0030).
+//!   (level-triggered, as the waker contract requires).
 //!
 //! - **Other POSIX (macOS, illumos, ...)**: `socketpair(AF_UNIX, SOCK_STREAM)`.
 //!   The adapter holds the read end; wakers share the write end via
@@ -108,7 +110,7 @@ impl Default for WakeupPipe {
 /// For socketpair: reads and discards up to 64 bytes (any accumulated single-
 /// byte writes since the last drain).
 ///
-/// Ignores errors -- a drain failure on a wakeup-only fd is not fatal; it just
+/// Ignores errors: a drain failure on a wakeup-only fd is not fatal; it just
 /// means the next `select` will return immediately again with the fd still set.
 pub fn drain_wakeup(rx: BorrowedFd<'_>) {
     platform::drain_wakeup(rx);

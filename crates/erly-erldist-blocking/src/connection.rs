@@ -218,8 +218,8 @@ impl DistConnection {
 
     /// Surrender the underlying `TcpStream` and `Connection` to the caller.
     ///
-    /// **Footgun**: disables `Drop`-based shutdown. The caller is responsible
-    /// for ticking, flushing, and eventually closing the socket.
+    /// Disables `Drop`-based shutdown: the caller becomes responsible for
+    /// ticking, flushing, and eventually closing the socket.
     pub fn into_inner(mut self) -> (TcpStream, Connection) {
         let socket = self
             .socket
@@ -270,11 +270,11 @@ impl Adapter for DistConnection {
     /// Poll for inbound events, blocking until `timeout` elapses, inbound
     /// data arrives, or `waker().wake()` is called.
     ///
-    /// Implements the ADR 0030 contract: `select(2)` watches both the TCP
-    /// socket and the wakeup pipe. A `wake()` call writes to the pipe, which
-    /// causes `select` to return immediately; the driver drains the pipe and
-    /// returns empty events so the caller (e.g. the dist pool's worker loop)
-    /// can service pending commands without waiting out the full timeout.
+    /// `select(2)` watches both the TCP socket and the wakeup pipe. A
+    /// `wake()` call writes to the pipe, which causes `select` to return
+    /// immediately; the driver drains the pipe and returns empty events so
+    /// the caller (e.g. the dist pool's worker loop) can service pending
+    /// commands without waiting out the full timeout.
     fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError> {
         let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
         driver::poll(&mut self.state, socket, self.wakeup_rx.as_fd(), timeout).map_err(Into::into)

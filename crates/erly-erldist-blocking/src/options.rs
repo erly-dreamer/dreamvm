@@ -32,7 +32,7 @@ pub type DynamicNameAssigner =
 /// initiator wants to replace the existing connection. This enum controls
 /// the answer.
 ///
-/// Reference: `dist_util.erl` `recv_status_reply` ~line 1092 -- the
+/// Reference: `dist_util.erl` `recv_status_reply` ~line 1092; the
 /// acceptor receives `"true"` (proceed / replace) or `"false"` (abort).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AliveResolution {
@@ -291,7 +291,7 @@ pub enum AcceptDecision {
     /// a status byte on the wire so the initiator learns *why* it was
     /// rejected, whereas `already_pending` just disappears.
     ///
-    /// A consumer returns this when it wants faithful silent-close semantics
+    /// A consumer returns this when it wants OTP's silent-close semantics
     /// (e.g. it is already mid-handshake with the same peer on another
     /// socket and wants the duplicate to vanish exactly as OTP would).
     ///

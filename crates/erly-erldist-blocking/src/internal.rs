@@ -35,9 +35,9 @@ pub(crate) fn handshake_write_err(e: io::Error) -> DistBlockingError {
 /// `TimedOut` is the canonical syscall-level signal (`SO_RCVTIMEO` /
 /// `SO_SNDTIMEO` expiry on Linux); `WouldBlock` is the equivalent on
 /// platforms that surface `EAGAIN` for a timed-out blocking syscall (BSDs,
-/// some libcs) and is the signal a stream in non-blocking mode emits when
-/// no I/O is available -- but only when the caller has installed an
-/// explicit deadline does that semantic collapse to "timeout."
+/// some libcs) and is also the signal a stream in non-blocking mode emits
+/// when no I/O is available. The two collapse to "timeout" only when the
+/// caller has installed an explicit deadline.
 ///
 /// # Contract
 ///
