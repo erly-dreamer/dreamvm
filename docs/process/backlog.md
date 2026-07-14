@@ -226,10 +226,9 @@ Current quality-of-life candidates:
   runtime-content manifest. A compiled
   Gleam application and `gleam_stdlib` remain ordinary application bundles of
   BEAM modules; they do not need a separate runtime archive. The remaining
-  virtual-resource compatibility work is narrower: `read_link_info` and the
-  raw `erl_prim_loader:read_file_info/1` facade do not yet consult embedded
-  archives. Bundles reject symlinks, so any lstat support should preserve that
-  regular-file/directory model rather than imply archive symlink support.
+  virtual-resource work should be driven by real application behavior rather
+  than an attempt to make an immutable archive indistinguishable from a host
+  filesystem.
 - **Application-scale source compilation.** `Node::compile_and_load` is an
   ergonomic in-VM helper for small generated Erlang modules, with structured
   diagnostics, cancellation, and one pipeline timeout. It deliberately has no

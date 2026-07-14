@@ -171,7 +171,10 @@ required for Phoenix to start under DREAM via the standard OTP boot sequence.
   `file_io_server` device pid, not a raw fd), so the interp materialises the
   embedded bytes to a temp file and lets the normal device-open path run; the
   whole-file `file:read_file`/`erl_prim_loader:read_file`/`get_file` reads are
-  served directly from the blob. See `dreamvm-interp::try_intercept_embedded_file`.
+  served directly from the blob. File metadata is also served from the archive
+  for `read_file_info`, `read_link_info`, and the loader facade. Bundles reject
+  symlinks, so archive stat and lstat describe the same regular file or
+  directory. See `dreamvm-interp::try_intercept_embedded_file`.
   Application archives carry a canonical `.dreamvm/index` binding explicit
   manifest name/version to every normalized file path, size, mode, and SHA-256.
   Construction rejects malformed/duplicate paths, non-canonical indexes,

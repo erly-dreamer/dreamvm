@@ -4272,19 +4272,24 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
         acc
     };
 
-    // Helper: invoke a prim_file BIF, then collapse {error, _} -> atom error
-    // (OTP's erl_prim_loader contract differs from prim_file's on the error
-    // shape -- everywhere else the BIFs agree).
+    let collapse_file_result = |term: Term| match term.view() {
+        ReprView::Tuple(fields)
+            if matches!(
+                fields.first().map(Term::view),
+                Some(ReprView::Atom(value)) if value.atom().as_str() == "ok"
+            ) =>
+        {
+            term
+        }
+        _ => atom("error"),
+    };
+
+    // Invoke a prim_file BIF, then collapse {error, _} -> atom error. OTP's
+    // erl_prim_loader contract differs from prim_file's on the error shape.
     let mut delegate_to_prim_file = |fn_name: &str, args: &[Term]| -> Option<Term> {
         let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
         match process.dispatch_bif(bif_table, bif_ref, args) {
-            NativeOutcome::Return(term) => match term.view() {
-                ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
-                    ReprView::Atom(a) if a.atom().as_str() == "ok" => Some(term),
-                    _ => Some(atom("error")),
-                },
-                _ => Some(atom("error")),
-            },
+            NativeOutcome::Return(term) => Some(collapse_file_result(term)),
             NativeOutcome::Trap(_) => {
                 // prim_file BIFs are synchronous-only; Trap is unreachable.
                 unreachable!("prim_file BIF returned Trap -- prim_file BIFs do not trap")
@@ -4327,11 +4332,31 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
         }
         // erl_prim_loader:read_file_info(Filename) -> {ok, FileInfo} | error
         //
-        // Delegates to prim_file:read_file_info/1 for the stat work and
-        // remaps the error shape (`{error, Posix}` -> bare `error`) to
-        // match OTP's contract. Surfaces during code_server's code-path
-        // probing -- each ebin dir is stat'd to verify existence.
-        ("read_file_info", 1) => delegate_to_prim_file("read_file_info", &[args[0].clone()]),
+        // The loader is archive-aware in OTP. Consult DREAM's embedded
+        // archives before the host filesystem, keeping the loader's bare
+        // `error` failure shape. A path owned by an archive must not fall
+        // through: an unrelated host path beneath the virtual root is not the
+        // bundled resource. Ordinary paths retain prim_file's stat behavior.
+        ("read_file_info", 1) => {
+            let path = term_to_path_string(&args[0])?;
+            let virtual_path = std::path::Path::new(&path);
+            let cp_guard = ctx.code_path.as_deref().map(|rw| rw.read().unwrap());
+            if cp_guard
+                .as_deref()
+                .is_some_and(|cp| cp.embedded_owns(virtual_path))
+            {
+                let info = cp_guard
+                    .as_deref()
+                    .and_then(|cp| cp.embedded_metadata(virtual_path))
+                    .map(embedded_virtual_file_info);
+                return Some(match dreamvm_bif_file::virtual_read_file_info(info, None) {
+                    Ok(value) => collapse_file_result(value),
+                    _ => atom("error"),
+                });
+            }
+            drop(cp_guard);
+            delegate_to_prim_file("read_file_info", &[args[0].clone()])
+        }
         // erl_prim_loader:get_cwd() -> {ok, Cwd} | error
         //
         // OTP `erl_prim_loader.erl:343-350`: the `{efile, _}` loader (the only
@@ -5171,6 +5196,23 @@ fn term_to_path_string(term: &Term) -> Option<String> {
         ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
         ReprView::Nil | ReprView::Cons(_, _) => term_to_string(term),
         _ => None,
+    }
+}
+
+fn embedded_virtual_file_info(
+    info: dreamvm_code_server::EmbeddedFileMetadata,
+) -> dreamvm_bif_file::VirtualFileInfo {
+    dreamvm_bif_file::VirtualFileInfo {
+        size: info.size,
+        file_type: match info.file_type {
+            dreamvm_code_server::EmbeddedFileType::Regular => {
+                dreamvm_bif_file::VirtualFileType::Regular
+            }
+            dreamvm_code_server::EmbeddedFileType::Directory => {
+                dreamvm_bif_file::VirtualFileType::Directory
+            }
+        },
+        mode: info.mode,
     }
 }
 
@@ -16289,10 +16331,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///   - `list_dir/1` and `list_dir_all/1`: immediate children -- served as
     ///     `{ok, [Charlist]}`. Embedded archive names are normalized UTF-8, so
     ///     the two OTP variants have identical results here.
-    ///   - `read_file_info/1,2`: exact archive size, entry type, and mode in an
-    ///     OTP `#file_info{}` shape. The immutable archive reports read access,
-    ///     leaves unavailable timestamps undefined, and uses zero for host
-    ///     filesystem identity fields.
+    ///   - `read_file_info/1,2` and `read_link_info/1,2`: exact archive size,
+    ///     entry type, and mode in an OTP `#file_info{}` shape. Bundles contain
+    ///     no symlinks, so stat and lstat agree. The immutable archive reports
+    ///     read access, leaves unavailable timestamps undefined, and uses zero
+    ///     for host filesystem identity fields.
     ///   - `open/2` (read mode): epp opens an include header *non-raw* and then
     ///     drives the result with `io:request`, which needs a real
     ///     `file_io_server` device pid (not a raw `#file_descriptor{}`). Rather
@@ -16314,7 +16357,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let is_read_file = func_name == "read_file" && arity == 1;
-        let is_read_file_info = func_name == "read_file_info" && matches!(arity, 1 | 2);
+        let is_read_file_info =
+            matches!(func_name, "read_file_info" | "read_link_info") && matches!(arity, 1 | 2);
         let is_list_dir = matches!(func_name, "list_dir" | "list_dir_all") && arity == 1;
         let is_open = func_name == "open" && arity == 2;
         if !is_read_file && !is_read_file_info && !is_list_dir && !is_open {
@@ -16385,18 +16429,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         if is_read_file_info {
-            let info = metadata.map(|info| dreamvm_bif_file::VirtualFileInfo {
-                size: info.size,
-                file_type: match info.file_type {
-                    dreamvm_code_server::EmbeddedFileType::Regular => {
-                        dreamvm_bif_file::VirtualFileType::Regular
-                    }
-                    dreamvm_code_server::EmbeddedFileType::Directory => {
-                        dreamvm_bif_file::VirtualFileType::Directory
-                    }
-                },
-                mode: info.mode,
-            });
+            let info = metadata.map(embedded_virtual_file_info);
             let opts = (arity == 2).then(|| &self.process.x_regs[1]);
             let value = match dreamvm_bif_file::virtual_read_file_info(info, opts) {
                 Ok(value) => value,

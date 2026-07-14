@@ -32,9 +32,14 @@ probe() ->
     WelcomeInfo = archive_info(23, regular, 8#100644),
     {ok, WelcomeInfo} =
         file:read_file_info(Welcome, [{time, universal}]),
+    {ok, WelcomeInfo} =
+        file:read_link_info(Welcome, [{time, universal}]),
+    {ok, WelcomeInfo} = erl_prim_loader:read_file_info(Welcome),
     TemplatesInfo = archive_info(0, directory, 8#40755),
     {ok, TemplatesInfo} =
         prim_file:read_file_info(Templates, [{time, posix}]),
+    {ok, TemplatesInfo} =
+        prim_file:read_link_info(Templates, [{time, posix}]),
     true = filelib:is_file(Welcome),
     true = filelib:is_regular(Welcome),
     false = filelib:is_dir(Welcome),
@@ -43,6 +48,7 @@ probe() ->
     true = filelib:is_dir(Templates),
     23 = filelib:file_size(Welcome),
     {error, enoent} = file:read_file_info(Priv ++ "/missing"),
+    error = erl_prim_loader:read_file_info(Priv ++ "/missing"),
     {error, enoent} = prim_file:read_file_info(ExcludedSource),
     false = filelib:is_file(ExcludedSource),
     {error, enoent} = file:read_file(ExcludedSource),
