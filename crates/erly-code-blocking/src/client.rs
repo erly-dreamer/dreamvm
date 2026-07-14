@@ -39,9 +39,6 @@ impl CodeClient<DistConnection> {
     /// Performs the full EPMD lookup + dist handshake via
     /// [`erly_erldist_blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
-    ///
-    /// Entry point: standalone Mode-A consumer per ADR 0022. The identity
-    /// is fabricated (`LocalCaller::try_from(local)`); no `erly-node-blocking` needed.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -55,13 +52,14 @@ impl CodeClient<DistConnection> {
 impl<A: Adapter> CodeClient<A> {
     /// Build a `CodeClient` from caller-supplied parts.
     ///
-    /// First-class entry point for non-default transports (TLS, bespoke
-    /// adapters) and for tests using `MockAdapter`. Production code that
-    /// wants plaintext dist uses [`CodeClient::connect`].
-    ///
-    /// Per ADR 0024, `with_node` is the upcoming entry point for sharing an
-    /// existing `erly-node-blocking` adapter; `with_adapter` is the current
-    /// low-level building block.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`CodeClient::connect`] when the consumer already holds
+    /// an authenticated `(adapter, rpc, peer_info)` triple -- chain
+    /// several client constructors on a single connection without
+    /// re-running EPMD lookup + dist handshake. Also the entry point
+    /// tests use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }

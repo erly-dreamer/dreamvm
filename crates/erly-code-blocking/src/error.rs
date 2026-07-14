@@ -3,13 +3,8 @@
 //! Wraps `erly_code::CodeError` (the sans-io codec error) and adds the
 //! blocking-drive-loop failure modes: `Connect`, `Adapter`, `RpcTimeout`,
 //! `NodeDown`. `From<CodeError>` flattens decoder errors into the matching
-//! variants so call sites can `?`-propagate naturally. `CodeError::BadRpc`
-//! is lifted to the top-level `BadRpc` variant for consumer-uniform retry
-//! logic across the `-blocking` family.
-//!
-//! Note: `BlockedByProcess` from `soft_purge` is NOT an error variant here.
-//! It is a typed success state surfaced as `SoftPurgeResult::BlockedByProcess`
-//! and returned as `Ok(SoftPurgeResult::BlockedByProcess)` from the method.
+//! variants so call sites can `?`-propagate naturally; `CodeError::BadRpc`
+//! is lifted to a top-level `BadRpc` variant.
 
 use std::error::Error as StdError;
 
@@ -39,8 +34,7 @@ pub enum CodeClientError {
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3` lines 306-323). Propagated from
-    /// `erly_code::CodeError::BadRpc` and lifted top-level so consumers
-    /// can write uniform retry logic across the `-blocking` family.
+    /// `erly_code::CodeError::BadRpc`.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call that returned the badrpc envelope.
@@ -68,7 +62,7 @@ pub enum CodeClientError {
         call: &'static str,
     },
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]

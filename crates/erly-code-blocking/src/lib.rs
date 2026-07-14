@@ -1,29 +1,16 @@
-//! Blocking client for `code:all_loaded/0`, `code:which/1`,
-//! `code:module_status/1`, `code:module_status_all/0`,
-//! `code:get_path/0`, `code:get_mode/0`, `code:purge/1`, and
-//! `code:soft_purge/1`.
+//! Blocking client for OTP `code` queries and mutations.
 //!
-//! Pairs with the sans-io codec in `erly-code` per ADR 0017: the
-//! codec owns the wire shapes and decoders; this crate owns the
-//! connection-driving client. A tool builder calls
-//! [`CodeClient::connect`] and gets typed code-server information back
-//! without hand-assembling RPC envelopes or per-reply term decoding.
-//!
-//! The eight BIFs span read-only inspection and destructive mutation.
-//! `purge` and `soft_purge` are clearly labelled destructive in their
-//! method doc-comments. `soft_purge` returns `SoftPurgeResult::BlockedByProcess`
-//! (NOT an error) when a process is still using the old version.
-//!
-//! See `docs/crates/erly-code-blocking.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connects to a BEAM node over the Erlang distribution protocol and
+//! calls `code` BIFs with typed results. Owns the dist connection;
+//! each method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! use erly_code_blocking::{CodeClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use erly_code_blocking::{
+//!     CodeClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//! };
+//! use erly_symbols::Atom;
 //! use erly_symbols::NodeName;
 //!
 //! let local = HandshakeIdentity::new(
@@ -33,13 +20,67 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut client = CodeClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
+//!
+//! let mut client = CodeClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).unwrap();
 //!
 //! let modules = client.all_loaded().unwrap();
 //! eprintln!("{} modules loaded", modules.len());
 //!
+//! let source = client.which(&Atom::known("lists")).unwrap();
+//! eprintln!("lists source: {:?}", source);
+//!
 //! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! This crate is the blocking sibling in the `code` family. The sans-io
+//! codec ([`erly_code`]) owns the wire shapes and reply parsers; this
+//! crate owns the connection lifecycle and the request/reply round-trip.
+//! You call [`CodeClient::connect`], invoke methods, and get typed
+//! values back without hand-assembling RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, code, all_loaded, [])` from an Erlang shell,
+//! except the reply is typed (`Vec<ModuleEntry>` rather than a raw list
+//! of `{Module, Loaded}` tuples).
+//!
+//! If you need async rather than blocking, use `erly-code-tokio`. If
+//! you need full protocol control (custom transport, pooling, etc.),
+//! use the [`erly_code`] codec directly.
+//!
+//! ## Main entry points
+//!
+//! - [`CodeClient`] - the client handle. Construct via
+//!   [`CodeClient::connect`] (standalone) or
+//!   [`CodeClient::with_adapter`] (pre-existing transport).
+//! - **Query methods**: `all_loaded`, `which`, `module_status`,
+//!   `module_status_all`, `get_path`, `get_mode`.
+//! - **Mutation methods**: `purge` (kills processes still running old
+//!   code), `soft_purge` (refuses to purge when a process is still on
+//!   the old version; returns `SoftPurgeResult::BlockedByProcess`).
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`erly_code::ModuleEntry`], [`erly_code::ModuleSource`],
+//! [`erly_code::ModuleStatus`], [`erly_code::PurgeResult`], etc.) are
+//! re-exported so you do not need a separate `erly-code` dependency for
+//! the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-code` - the sans-io codec. Use directly if you drive your
+//!   own transport.
+//! - `erly-code-tokio` - async tokio sibling with the same API shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`CodeClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! multiple callers need access.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
