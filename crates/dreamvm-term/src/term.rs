@@ -1930,12 +1930,12 @@ impl std::fmt::Display for Term {
 /// "channel_no == creation"; that diverges from OTP the moment a local term
 /// carries a non-zero creation (any distributed node).
 ///
-/// `Term`'s `Display` is a **table-free** trait impl (scope doc: no reachable
-/// `NodeIndexTable`), so it can only recognise the local node via the
+/// `Term`'s `Display` is a **table-free** trait impl, so it can only recognise
+/// the local node via the
 /// `nonode@nohost` sentinel -- which is exactly every term a non-distributed
 /// VM can construct, and the only case Display renders in practice. The dense
-/// node-index for a *remote* term lives in the per-node table and is recovered
-/// by the table-backed `erlang:ref_to_list/1` / `pid_to_list/1` /
+/// node slot for a *remote* term is recovered from the VM atom table by
+/// `erlang:ref_to_list/1` / `pid_to_list/1` /
 /// `port_to_list/1` BIFs, which are the authoritative user-facing forms; the
 /// table-free fallback for a non-sentinel node is the raw creation (best-effort
 /// debug output, never claimed byte-faithful for remote terms).

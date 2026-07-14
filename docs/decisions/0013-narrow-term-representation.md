@@ -519,6 +519,13 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   table-derived for keying). *Oracle: pid/port/ref `to_list`/`from_list`
   + dist round-trip fixtures.*
 
+  **Later implementation note:** this table never became part of `Term` or a
+  runtime service. Pids and ports remain boxed, immediate atoms use the
+  process-wide immutable atom registry, and conversion BIFs resolve remote node
+  slots through the VM atom table directly. The unused `NodeIndexTable`,
+  `PackedWord`, and generation-packing helpers were removed before 1.0 rather
+  than preserved as a speculative public API.
+
 - **N3 -- The tagged-word `Term` (UNSAFE kernel, canonical). LANDED.** Flip
   `Term` from the enum to the tagged `u64`. The audited `tagged.rs`
   unsafe module (tag/untag/deref/box-alloc/box-dealloc with Strict/Exposed
@@ -557,6 +564,13 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
   / `pid_to_list` round-trip fix and the ref-normalize-shim collapse remain
   banked from N2 (they key on the packed word independently of whether the
   pid/port `Term` itself is immediate).
+
+  Atom terms later became immediate through a process-wide immutable canonical
+  atom registry, without using the generation-bearing VM table slot described
+  in the original design. Pids, ports, and refs remain boxed. The unused dense
+  node table and packed pid/port helpers were subsequently removed; conversion
+  BIFs resolve remote node slots through the VM atom table instead.
+
   **Must not overlap the in-flight bit-binary work** (chunks 1-4 landed;
   remaining chunks 5/6 touch `Repr::Binary`/`BitBinary`): sequence
   bit-binary chunk 5 either fully before N3 or after N3, never during

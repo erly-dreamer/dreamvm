@@ -544,8 +544,8 @@ S3 delivering the inter-function win first.
 
 ## Hypothesis
 
-Narrow-`Term` already banked the immediate-clone win (fib's clones were 100%
-small-int, now register-resident immediates -- see [[narrow-term-immediate-identity]]).
+Narrow-`Term` already banked the immediate-clone win: fib's clones were 100%
+small integers, which are now register-resident immediates.
 The 2026-06-30 app-latency run still shows **18x reduction density** and a
 **2.9-3.9x** isolated dispatch floor on real classes, with **GC ruled out**. A
 ~2-4x template JIT (ADR 0017's measured BeamAsm ceiling) is *in reach* for a
@@ -935,8 +935,7 @@ the specialized hot paths.
 - **Specialization buys nothing over boxed interiors** -- the register win is
   bounded to immediates; tuple/list/map-heavy code still pays the boxed-pointer +
   shim cost. Profile the app classes' opcode mix before S4/S5; the
-  boxed-interior unbox may be a precursor (see [[narrow-term-immediate-identity]]
-  and the data-model investigations).
+  boxed-interior unbox may be a precursor.
 - GC-safepoint correctness (S1): first place the JIT meets the C4 collector; a
   missed root is a UAF. High blast radius.
 - `unsafe` execution surface grows; Cranelift regalloc may not hold immediates

@@ -17,21 +17,15 @@
 //!
 //! # Why it exists
 //!
-//! This is the frozen oracle the N3 representation flip (step 4: `Term(u64)`
-//! tagged word) is replayed against. The corpus and its serialization are
-//! built here on the CURRENT (N0 boxed-`Repr`) enum, so the replay test
-//! passes today by construction -- proving the corpus + serialization are
-//! correct. After the step-4 flip, the same replay re-runs unchanged: any
-//! divergence in `Debug`/`Display`/`Hash`/`Ord`/`Eq` for any corpus entry is
-//! a hard test failure naming the entry and the projection, catching a silent
-//! semantics regression in the storage flip. See
-//! `docs/design/narrow-term-n3-playbook.md` section 6.1 and
-//! `docs/crates/dreamvm-term.md`.
+//! The corpus predates the `Term(u64)` representation and was held unchanged
+//! through that flip. It remains a regression oracle: any divergence in
+//! `Debug`/`Display`/`Hash`/`Ord`/`Eq` names the affected entry and projection.
+//! See `docs/crates/dreamvm-term.md`.
 //!
 //! # Scope of the frozen projections (and what is deliberately absent)
 //!
-//! ETF wire bytes (`term_to_binary`) are listed in the playbook's corpus but
-//! are NOT frozen here: ETF lives in `dreamvm-etf`, which DEPENDS ON
+//! ETF wire bytes (`term_to_binary`) are not frozen here: ETF lives in
+//! `dreamvm-etf`, which depends on
 //! `dreamvm-term` (foundation tier). A `dreamvm-term` test cannot reach the
 //! encoder without inverting the layer DAG. The ETF projection is covered by
 //! the ADR-0008 differential `.beam` gate (step 4's merge bar) and may grow a

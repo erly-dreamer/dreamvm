@@ -28,8 +28,8 @@
 //! - [`Arena`] selects the destination for a cross-heap copy. [`OffHeapTerm`]
 //!   owns a detached value suitable for tables and other storage that is not a
 //!   process GC root.
-//! - [`AtomIndex`], [`Pid`], [`Port`], [`Ref`], and [`NodeName`] wrap canonical
-//!   `erly-symbols` identities with DREAM's packed VM representation.
+//! - [`AtomIndex`], [`Pid`], [`Port`], [`Ref`], and [`NodeName`] preserve the
+//!   canonical identities defined by `erly-symbols`.
 //! - [`BinaryBuilder`] and [`BinaryMatchContext`] implement BEAM bit syntax.
 //! - [`ResourceRef`] is the type-erased resource handle stored in a term.
 //!
@@ -81,7 +81,6 @@ mod float_fmt;
 mod identity;
 mod magic;
 pub mod match_context;
-pub mod node_index;
 #[allow(unsafe_code)]
 mod off_heap;
 mod repr_view;
@@ -134,7 +133,6 @@ pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{NodeName, Pid, Port, Ref, next_ref_counter, ref_counter_words};
 pub use magic::MagicPayload;
 pub use match_context::{BinaryMatchContext, BitExtractError, FieldFlags};
-pub use node_index::{LOCAL_NODE_INDEX, NodeIndexTable, PackedWord, RefKey, channel_no};
 pub use off_heap::OffHeapTerm;
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};

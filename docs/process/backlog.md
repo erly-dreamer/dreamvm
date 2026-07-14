@@ -176,14 +176,10 @@ Current quality-of-life candidates:
   `info/0` charge their operation-observed entry count; point operations keep
   the baseline. Process-dictionary source review found no proportional OTP
   charge, so its current baseline-only contract is intentional.
-- **Term representation boundary cleanup.** The public
-  `NodeIndexTable`/`PackedWord` surface and `AtomIndex::packed_low40` have no
-  production consumers: pids and ports remain boxed, and immediate atoms
-  encode only the process-wide registry index. Delete or internalize that
-  speculative packing API unless a current consumer justifies it. Also close
-  the policy gap where public `Term::atom`/`AtomRegistry` calls can bypass the
-  per-VM atom limit and reach a process-wide panic instead of a typed
-  `system_limit` result.
+- **Atom construction policy.** Low-level `Term::atom` and `AtomRegistry`
+  calls can bypass the per-VM atom limit and reach a process-wide panic instead
+  of a typed `system_limit` result. Keep static known-atom construction cheap,
+  but require dynamic names to enter through a VM-owned fallible API.
 - **GC boxed-word accounting residual.** `GcStats`, reduction charging, and
   `statistics(garbage_collection)` now use machine words in both collectors;
   arena cons cells count as two words and major forwarding marks retain exact
@@ -825,7 +821,7 @@ divergences (OTP itself non-portable / VM-internal values, degenerate races,
 ops/packaging tooling). Anything "OTP succeeds, DREAM notsup/badarg/stub"
 is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 
-- **[Term]** Narrow-`Term` N4 (bignum/float boxing perf guard, ADR 0013) -- gate on the perf bar. Read ADR 0013 + `narrow-term-n3-playbook.md` before any Term-rep change (they serialize).
+- **[Term]** Narrow-`Term` N4 (bignum/float boxing perf guard, ADR 0013) -- gate on the perf bar and re-read ADR 0013 before changing the representation.
 - **[Term]** `erts_debug:flat_size/1` large-map (>32-key): atom-keyed HAMT geometry is non-reproducible (OTP hashes the raw tagged Eterm = an atom-table index, which differs from DREAM's). Returns a faithful flatmap-shaped lower-bound; documented limitation in `erts_debug.rs`. If a consumer ever needs closer values, OTP's own `HASHMAP_ESTIMATED_HEAP_SIZE` (~3.8*N) is the approximation; value-typed-key maps ARE reproducible but only via a ~500-line `make_internal_hash` port -- disproportionate for a debug BIF.
 - **[Dist]** `erts_link_dist_insert` failure window: OTP sends `link_exit_noconnection` if the dist-link insert fails on a mid-spawn disconnect; DREAM's `dist_links.insert` cannot fail. Degenerate race, note-only.
 - **[GC]** Per-BIF allocation budget: OTP-faithful as-is -- a single mega-allocating BIF (`lists:seq/2`) is not interrupted, mirroring OTP where the BIF's own `HAlloc` is the only in-BIF GC point. An additive-beyond-OTP single-tenant-resilience feature; promote only with a real driver. See `reduction-cost-model.md`.

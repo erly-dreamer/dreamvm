@@ -72,9 +72,9 @@ fields are an implementation aid, not an equality key. `Pid`, `Port`, and `Ref`
 are transparent wrappers over their `erly-symbols` counterparts. `NodeName` is
 re-exported directly.
 
-`NodeIndexTable` and `PackedWord` provide dense node and identity packing for
-runtime services. They do not describe `Term`'s active pid or port storage;
-pids, ports, and references are currently boxed.
+Atoms are immediate words backed by the process-wide immutable atom registry.
+Pids, ports, and references are boxed because their canonical node and creation
+data must remain available without consulting a VM-specific lookup table.
 
 ## Ownership and copying
 
@@ -174,9 +174,6 @@ facade.
 - Low-level atom constructors intern into a process-wide registry and do not
   enforce a VM's configured atom limit. Dynamic or untrusted atom names must go
   through the VM atom-table API, which can return `system_limit`.
-- `NodeIndexTable`, `PackedWord`, and the generation-bearing packing helpers
-  remain public despite having no active pid/port representation consumer.
-  Their final visibility should follow the first real runtime use.
 - Raw `Term` values are deliberately `!Send + !Sync`. Cross-thread APIs use
   `OffHeapTerm` (or the public NIF facade's `OwnedTerm`), whose constructors
   detach the value from process-owned regions before transfer.

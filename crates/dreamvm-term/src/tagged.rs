@@ -22,13 +22,14 @@
 //! |             |             | payload variant, see [`Boxed`].               |
 //! | `0b001`     | **cons**    | `*const ConsCell` (tag masked off).           |
 //! | `0b010`     | **small int** | sign-extended `i61` in `[63:3]`.            |
+//! | `0b011`     | **atom**    | process-wide canonical atom registry index. |
 //! | `0b110`     | **special** | `nil` / `non_value` via a subtag in `[5:3]`. |
-//! | other       | reserved    | `0b011`/`0b100`/`0b101`/`0b111` are unused.   |
+//! | other       | reserved    | `0b100`/`0b101` are unused; `0b111` marks a moved cons during GC. |
 //!
 //! ## Immediate atoms (`0b011`); pid/port/ref stay boxed (documented)
 //!
-//! ADR 0013 section 1 reserved `0b011` for an atom immediate; task #40's step-b
-//! flip claimed it. An atom word is `(canonical_registry_index << 3) | TAG_ATOM`
+//! ADR 0013 section 1 reserved `0b011` for an atom immediate. An atom word is
+//! `(canonical_registry_index << 3) | TAG_ATOM`
 //! -- the packed word carries only the process-global [`crate::atom_registry`]
 //! index, and the canonical `erly_symbols::Atom` (`Arc<str>`, ADR 0004) is
 //! recovered by `resolve`-ing that index in [`view`] / [`view_mut`] /
@@ -47,14 +48,11 @@
 //!   no-op, and the untabled-boxed-atom arc-A UAF class is gone (no boxed atom
 //!   to race).
 //!
-//! Pid/port/ref stay **boxed**: their `Eq`/`Ord`/`Hash`/`Display` need the
-//! canonical node `Atom` + `creation`, recoverable only through the per-node
-//! `NodeIndexTable` (playbook section 5.4), which the trait impls cannot reach
-//! and which has no immortal-registry equivalent yet. Making them immediate is a
-//! separate, additive chunk. See
-//! `docs/decisions/0013-narrow-term-representation.md`,
-//! `docs/design/narrow-term-n3-playbook.md`, and
-//! `docs/perf/runs/immediate-atoms-flip-2026-07-11.md`.
+//! Pid, port, and ref values stay **boxed**. Their parameterless
+//! `Eq`/`Ord`/`Hash`/`Display` implementations need the canonical node atom and
+//! creation directly; DREAM has no active packed representation that can
+//! recover those values without VM context. See ADR 0013 for the representation
+//! decision and its implementation notes.
 //!
 //! # Provenance discipline (the subtlest correctness risk)
 //!
