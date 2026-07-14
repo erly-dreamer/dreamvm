@@ -1,12 +1,9 @@
-//! Multi-node cluster fixture: `OtpClusterSpec` + `OtpClusterFixture`.
+//! Multi-node cluster fixture: [`OtpClusterSpec`] + [`OtpClusterFixture`].
 //!
-//! `OtpFixture::start_cluster` boots N `erl` nodes on a shared EPMD,
+//! [`OtpFixture::start_cluster`] boots N `erl` nodes on a shared EPMD,
 //! connects them into a full mesh via `net_kernel:connect_node/1` RPCs,
-//! and returns an `OtpClusterFixture` whose `Drop` kills all nodes then
+//! and returns an [`OtpClusterFixture`] whose `Drop` kills all nodes then
 //! the shared EPMD.
-//!
-//! See `docs/design/otp-fixture-start-cluster.md` for the full design
-//! and boot-sequence specification.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -207,7 +204,7 @@ impl OtpClusterSpec {
 
 /// A fully-booted, pre-connected cluster.
 ///
-/// Field order is load-bearing: Rust drops fields top-to-bottom.
+/// Field order matters for `Drop`: Rust drops fields top-to-bottom.
 /// `nodes` is declared before `_epmd` so all `erl` children are killed
 /// before the shared EPMD daemon. This mirrors the single-node
 /// `OtpFixture` field ordering (node guard before epmd guard) extended
@@ -297,9 +294,6 @@ impl OtpFixture {
     ///   running on their `application_controller`.
     /// - Every node has an active dist connection to every other node;
     ///   `erlang:nodes()` on any node returns the other N-1 names.
-    ///
-    /// See `docs/design/otp-fixture-start-cluster.md` for the full
-    /// boot sequence and design rationale.
     pub fn start_cluster(spec: &OtpClusterSpec) -> Option<OtpClusterFixture> {
         assert!(
             !spec.node_specs.is_empty(),

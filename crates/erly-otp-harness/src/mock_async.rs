@@ -1,19 +1,19 @@
-//! Async mock adapter for unit tests of the async phase-9.5 wrapper crates.
+//! Async mock adapter for unit tests of crates generic over
+//! [`erly_erldist::AsyncAdapter`].
 //!
-//! [`MockAsyncAdapter`] mirrors [`crate::mock::MockAdapter`] but implements
-//! [`erly_erldist::AsyncAdapter`] (the tokio-based trait) instead of the
-//! blocking [`erly_erldist_blocking::Adapter`]. It is gated behind the
-//! `mock-tokio` feature so crates that only need the blocking mock don't pull
-//! in tokio.
+//! [`MockAsyncAdapter`] mirrors [`crate::mock::MockAdapter`] but
+//! implements [`erly_erldist::AsyncAdapter`] (the tokio-based trait)
+//! instead of the blocking [`erly_erldist_blocking::Adapter`]. It is
+//! gated behind the `mock-tokio` feature so crates that only need the
+//! blocking mock don't pull in tokio.
 //!
-//! The async adapter is intentionally non-blocking in every mode: `poll()`
-//! returns immediately, matching the blocking mock's posture (tests that need
-//! real blocking semantics use real connections). This is deliberate -- the
-//! value of the mock is testing the wiring, not the I/O.
+//! The async adapter is non-blocking in every mode: `poll()` returns
+//! immediately, matching the blocking mock's posture. Tests that need
+//! real blocking semantics use real connections.
 //!
-//! See [`crate::mock`] for the alias-extraction and reply-synthesis helpers
-//! shared with the blocking mock; this module reuses them to keep the two
-//! mocks in sync.
+//! See [`crate::mock`] for the alias-extraction and reply-synthesis
+//! helpers shared with the blocking mock; this module reuses them to
+//! keep the two mocks in sync.
 
 use std::collections::VecDeque;
 use std::fmt;

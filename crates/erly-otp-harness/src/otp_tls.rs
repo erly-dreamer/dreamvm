@@ -1,14 +1,15 @@
-//! TLS distribution configuration for `OtpFixture`.
+//! TLS distribution configuration for [`OtpFixture`](crate::OtpFixture).
 //!
-//! `OtpTlsConfig` describes the certificate material and TLS options needed
+//! [`OtpTlsConfig`] describes the certificate material and TLS options needed
 //! to boot an OTP node with `inet_tls_dist` enabled via
 //! `-proto_dist inet_tls -ssl_dist_optfile <path>`.
 //!
-//! `render_ssl_dist_conf` produces the `[{client, [...]}, {server, [...]}]`
+//! [`render_ssl_dist_conf`] produces the `[{client, [...]}, {server, [...]}]`
 //! Erlang-term string that OTP's `-ssl_dist_optfile` expects. The renderer
 //! is pure: it composes a string from the caller-supplied paths and settings,
 //! no filesystem I/O. The actual write-to-disk step happens in
-//! `OtpFixture::start` once a per-fixture tempdir is available.
+//! [`OtpFixture::start`](crate::OtpFixture::start) once a per-fixture
+//! tempdir is available.
 //!
 //! ## OTP reference
 //!
@@ -118,17 +119,16 @@ impl Default for OtpTlsConfig {
 // Renderer
 // ---------------------------------------------------------------------------
 
-/// Render an `ssl_dist.conf` string for `OtpTlsConfig`.
+/// Render an `ssl_dist.conf` string for [`OtpTlsConfig`].
 ///
 /// Produces the `[{client, [...]}, {server, [...]}]` Erlang-term shape
 /// that OTP's `-ssl_dist_optfile` reads via `file:consult/1`. The caller
 /// is responsible for writing the result to a file whose path is then
 /// passed to `erl` as `-ssl_dist_optfile <path>`.
 ///
-/// The format mirrors the hand-rolled template in
-/// `erly-erldist-tls-blocking/tests/realotp.rs::write_ssl_dist_conf`.
-/// Callers that previously used that ad-hoc template can migrate to this
-/// function as the `OtpFixture::with_tls` migration target.
+/// `fail_if_no_peer_cert` is gated to the server section only: OTP's
+/// `ssl:connect` rejects it as a server-only option when present in
+/// the client section.
 pub fn render_ssl_dist_conf(cfg: &OtpTlsConfig) -> String {
     let ca = cfg.cacert_path.display();
     let server_cert = cfg.server_cert_path.display();

@@ -1,34 +1,25 @@
 //! Multi-peer mock factory for pool-consumer tests.
 //!
 //! [`MultiMockAdapter`] builds N peer-distinct [`MockAdapter`] instances
-//! in one call, each with its own independent recording buffer and scripting
-//! modes. A parallel keyed index lets tests look up per-peer sends by peer
-//! identity rather than by Vec slot.
-//!
-//! Intended consumer: `erly-dist-pool-blocking`'s pool tests, which need to
-//! drive N peers in one test, each scriptable independently, and inspect per-
-//! peer traffic by peer name after the test runs.
+//! in one call, each with its own independent recording buffer and
+//! scripting modes. A parallel keyed index lets tests look up per-peer
+//! sends by peer identity rather than by Vec slot.
 //!
 //! ## Design
 //!
-//! Each yielded `MockAdapter` owns its own `sent` buffer (the existing per-
-//! adapter recording path is unchanged). `MultiMockAdapter` keeps a parallel
-//! `HashMap` whose values are `Arc` clones pointing at the same buffers.
-//! `sent_for(&peer)` looks up the map and returns a clone of the `Arc`, so the
-//! caller can inspect the buffer without indexing into the `adapters` vec.
+//! Each yielded [`MockAdapter`] owns its own `sent` buffer (the
+//! existing per-adapter recording path is unchanged).
+//! [`MultiMockAdapter`] keeps a parallel `HashMap` whose values are
+//! `Arc` clones pointing at the same buffers. [`sent_for`](MultiMockAdapter::sent_for)
+//! looks up the map and returns a clone of the `Arc`, so the caller
+//! can inspect the buffer without indexing into the `adapters` vec.
 //!
-//! Individual adapters default to `MockAdapter::new(vec![])` (record sends,
-//! no canned replies). To script a specific shape for one peer, call the
-//! regular `MockAdapter` constructor methods directly and swap the adapter in
-//! `self.adapters[i]` -- the replacement must share the same `Rc` that was
-//! inserted into `sent_by_peer` at construction, or the keyed lookup will
-//! point at a stale buffer.
-//!
-//! The simpler pattern for scripted-mode peers is to build a
-//! `MockAdapter::closing()` / `MockAdapter::ticking()` / etc. separately and
-//! give it to `MultiMockAdapter` via its constructor; future extensions can
-//! add a `from_specs` constructor if the per-peer customisation use case
-//! materialises.
+//! Individual adapters default to `MockAdapter::new(vec![])` (record
+//! sends, no canned replies). To script a specific shape for one peer,
+//! call the regular `MockAdapter` constructor methods directly and
+//! swap the adapter in `self.adapters[i]` -- the replacement must
+//! share the same `Arc` that was inserted into `sent_by_peer` at
+//! construction, or the keyed lookup will point at a stale buffer.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,7 +33,7 @@ use crate::mock::MockAdapter;
 // MultiMockAdapter
 // ---------------------------------------------------------------------------
 
-/// Multi-peer mock factory for `erly-dist-pool-blocking` pool consumer tests.
+/// Multi-peer mock factory for pool-consumer tests.
 ///
 /// Constructs N peer-distinct [`MockAdapter`] instances, one per [`PeerInfo`]
 /// in the supplied list, plus a keyed index so tests can look up each peer's
@@ -108,12 +99,12 @@ impl MultiMockAdapter {
         }
     }
 
-    /// Return a clone of the recording-buffer `Rc` for `peer`, or `None`
+    /// Return a clone of the recording-buffer `Arc` for `peer`, or `None`
     /// if `peer` was not in the original `peers` list.
     ///
     /// The returned `Arc<Mutex<Vec<DistMessage>>>` points at the same
     /// buffer the corresponding adapter writes into on each `send` call.
-    /// Callers can `borrow()` the inner `Vec` to inspect recorded messages
+    /// Callers can lock the inner `Vec` to inspect recorded messages
     /// after driving the test.
     pub fn sent_for(&self, peer: &PeerInfo) -> Option<Arc<Mutex<Vec<DistMessage>>>> {
         self.sent_by_peer.get(peer).cloned()

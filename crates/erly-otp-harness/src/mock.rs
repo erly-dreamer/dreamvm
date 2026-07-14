@@ -1,18 +1,14 @@
-//! Mock-adapter scaffolding for unit tests of the phase-9.5 live
-//! wrapper crates.
+//! Mock-adapter scaffolding for unit tests of crates generic over
+//! [`erly_erldist_blocking::Adapter`].
 //!
-//! Six crates (`erly-process-info`, `erly-system-info`,
-//! `erly-app-runtime`, `erly-trace-blocking`, `erly-instrument-blocking`,
-//! `erly-msacc-blocking`) each drove an `Adapter`-generic `Live`
-//! connection type and unit-tested it with a `RecordingAdapter` that
-//! captured outgoing envelopes and returned canned reply terms. The
-//! shape was mechanical: extract the alias-reply tag from each
-//! `RegSend`, then deliver a follow-up `AliasSend` carrying the canned
-//! reply.
+//! [`MockAdapter`] implements [`erly_erldist_blocking::Adapter`] and
+//! records every outgoing [`DistMessage`] into a shared buffer the test
+//! can inspect. Behaviour modes (canned replies, send failure,
+//! close-on-poll, ticking, slow drain, exit-signal injection, etc.)
+//! cover the lifecycle and reply-unwrapping shapes such crates need to
+//! assert without booting a real BEAM peer.
 //!
-//! This module hoists that shape behind the `mock` feature so consumers
-//! drop the per-crate duplicate. A consumer's per-test wiring looks
-//! roughly like:
+//! Per-test wiring looks roughly like:
 //!
 //! ```ignore
 //! use erly_otp_harness::mock::{mock_peer_info, mock_rpc, MockAdapter};
@@ -24,9 +20,9 @@
 //! }
 //! ```
 //!
-//! The harness intentionally does not construct the `Live` type itself:
-//! that constructor is consumer-specific (one per crate) and the rest
-//! of the scaffolding is what every crate was duplicating.
+//! The harness intentionally does not construct the consumer's `Live`
+//! type itself: that constructor is consumer-specific (one per crate)
+//! and the rest of the scaffolding is what every consumer duplicates.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -84,14 +80,14 @@ impl std::error::Error for MockError {}
 /// Recording control-plane adapter for unit tests.
 ///
 /// Records every `DistMessage` sent through `send` into a shared
-/// `Rc<RefCell<Vec<_>>>` the consumer can inspect, and returns one
+/// `Arc<Mutex<Vec<_>>>` the consumer can inspect, and returns one
 /// canned reply per outgoing `RegSend` from its `replies` queue,
 /// re-using the outgoing alias for the inbound `AliasSend` so the
 /// upstream `Rpc` state machine pairs the request with the reply.
 ///
-/// Implements [`erly_erldist_blocking::Adapter`] (which the
-/// phase-9.5 live-wrapper crates are generic over via
-/// `Live<A: Adapter>`).
+/// Implements [`erly_erldist_blocking::Adapter`]. Each constructor
+/// selects a behaviour mode (canned replies, send failure, close on
+/// poll, ticking, slow drain, exit-signal injection, and more).
 pub struct MockAdapter {
     sent: Arc<Mutex<Vec<DistMessage>>>,
     mode: Mode,
@@ -123,11 +119,9 @@ enum Mode {
     /// Replies-mode for the first `replies.len()` sends, then on the
     /// next send (the (N+1)th) records the envelope but does NOT
     /// capture an alias; the subsequent `poll` emits
-    /// [`DistEvent::Closed`] exactly once. Models the multi-RPC
-    /// install flow where the first N RPCs complete normally and the
-    /// last RPC's reply is lost to a dist-channel close. Used by
-    /// phase-9.5 install / lifecycle wrappers that have to assert the
-    /// orphan-aware error path on the trailing RPC of a sequence.
+    /// [`DistEvent::Closed`] exactly once. Models a multi-RPC install
+    /// flow where the first N RPCs complete normally and the last
+    /// RPC's reply is lost to a dist-channel close.
     RepliesThenDrop {
         pending_alias: Option<(Ref, Pid)>,
         replies: VecDeque<Term>,
@@ -252,9 +246,8 @@ impl MockAdapter {
     /// [`Status::Unknown`] and `drive_pending`-style loops surface
     /// `NodeDown`.
     ///
-    /// Use for per-error-variant tests covering the
-    /// `Status::Unknown -> NodeDown` routing path in each phase-9.5
-    /// live wrapper.
+    /// Use for tests covering the `Status::Unknown -> NodeDown`
+    /// routing path in a live wrapper.
     ///
     /// [`Rpc::on_event`]: erly_rpc::Rpc::on_event
     /// [`Rpc::on_disconnect`]: erly_rpc::Rpc::on_disconnect
@@ -418,11 +411,10 @@ impl MockAdapter {
     /// subsequent `poll` emits [`DistEvent::Closed`] exactly once.
     ///
     /// Use for testing the orphan-aware error path of multi-RPC
-    /// install flows (erly-anchor, future phase-9.5 wrappers): the
-    /// first N RPCs of the sequence complete normally, the final
-    /// (orphan-zone) RPC's reply is lost to a dist-channel close,
-    /// and the consumer is expected to surface its "orphan with
-    /// disconnect-fired" error variant.
+    /// install flows: the first N RPCs of the sequence complete
+    /// normally, the final (orphan-zone) RPC's reply is lost to a
+    /// dist-channel close, and the consumer is expected to surface
+    /// its "orphan with disconnect-fired" error variant.
     pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
@@ -535,8 +527,8 @@ impl MockAdapter {
     /// polls return `[]`.
     ///
     /// **Signature choice.** Three-arg `(from, to, reason)` rather than
-    /// the two-arg shape mentioned in the scope doc because:
-    /// (a) it is OTP-wire-faithful (the `Exit` variant carries all three),
+    /// a two-arg shape because:
+    /// (a) the wire `Exit` variant carries all three fields,
     /// (b) consumer tests need control over the `to` slot to assert their
     ///     subscription-routing logic,
     /// (c) it matches the pattern used by other modes that wrap

@@ -1,17 +1,16 @@
-//! Test-only harness for erly's real-OTP integration tests.
+//! Test-only harness for spawning ephemeral EPMD and `erl` pairs in
+//! real-OTP integration tests.
 //!
-//! This crate exists exclusively to consolidate the boilerplate that
-//! every `tests/realotp.rs` file in the workspace was duplicating:
-//! locating a free TCP port pair, spawning an ephemeral `epmd`,
-//! spawning an `erl` node pinned to that EPMD instance, polling EPMD
-//! until the node has registered (replacing a fixed
-//! `thread::sleep(800ms)` that five crates copied), and tearing the
-//! processes down on `Drop`.
+//! [`OtpFixture::start`] boots a fresh `erl` node pinned to a
+//! per-binary shared `epmd`, polls EPMD until the node has registered,
+//! waits for `kernel` and `stdlib` to enter the running set, and
+//! exposes the connection primitives (cookie, dist port, handshake
+//! identity) a test needs to talk to the peer over the Erlang
+//! distribution protocol. It returns `None` when `epmd` or `erl` are
+//! missing from `PATH`, so test binaries self-skip on machines without
+//! OTP installed.
 //!
-//! See `docs/crates/erly-otp-harness.md` for scope, behavioural
-//! guarantees, and the consumer migration plan.
-//!
-//! # Example
+//! ## Quick start
 //!
 //! ```no_run
 //! use erly_otp_harness::{OtpFixture, OtpNodeSpec};
@@ -24,6 +23,64 @@
 //! let _opts = fixture.connect_options();
 //! let _peer = fixture.peer_node_name();
 //! ```
+//!
+//! ## Background
+//!
+//! EPMD (Erlang Port Mapper Daemon) is the lookup service every BEAM
+//! node registers with at startup so peers can discover the dist port
+//! for a given node name. `erl` is the BEAM interpreter. Booting a
+//! node for a test means picking a free port for EPMD, another for the
+//! dist listener, spawning both processes, then waiting until the node
+//! shows up in EPMD's table before connecting. This crate owns that
+//! lifecycle; the test connects via [`erly_erldist_blocking`] and
+//! drives RPCs against the booted peer.
+//!
+//! ## Main entry points
+//!
+//! - [`OtpNodeSpec`] - builder for the peer's name, cookie, `-eval`,
+//!   OTP version, code-path entries, TLS config, and capability probes.
+//! - [`OtpFixture::start`] / [`OtpFixture::start_cluster`] - boot a
+//!   single node or a pre-meshed cluster.
+//! - [`OtpFixture::connect_options`] / [`OtpFixture::local_identity`] /
+//!   [`OtpFixture::peer_node_name`] - dist-connection primitives to
+//!   hand to [`erly_erldist_blocking::connect`].
+//! - [`OtpFixture::wait_for_applications`] /
+//!   [`OtpFixture::wait_for_registered_name`] /
+//!   [`OtpFixture::compile_and_load`] - in-test synchronization and
+//!   code loading against the booted peer.
+//! - `mock::MockAdapter` (feature `mock`) - recording adapter for
+//!   unit tests of crates generic over [`erly_erldist_blocking::Adapter`].
+//! - [`otp_tls::OtpTlsConfig`] - certificate material and TLS options
+//!   for booting a peer with `inet_tls_dist`.
+//! - [`poll_until`], [`try_with_retry`], [`retry_until_threshold`] -
+//!   polling helpers for boot-race waits.
+//!
+//! ## Related crates
+//!
+//! - [`erly_erldist_blocking`] - the dist client this fixture feeds.
+//! - [`erly_epmd_blocking`] - the EPMD client used for the readiness
+//!   probe; reusable for direct queries against [`OtpFixture::epmd_port`].
+//! - [`erly_companion_beams`] - the bundled `erly_companion.beam`
+//!   matrix written to the peer's code path when
+//!   [`OtpNodeSpec::with_companion_library`] is set.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Blocking std I/O. Each fixture holds `erl` and `epmd` child
+//! processes and tears them down on `Drop`. [`OtpFixture`] is `Send`
+//! but not `Sync`; one fixture per test. Within a single test binary
+//! every [`OtpFixture::start`] call shares one `epmd` daemon for the
+//! binary's lifetime; the cluster path ([`OtpFixture::start_cluster`])
+//! owns its own EPMD for cluster-scoped isolation.
+//!
+//! Feature flags:
+//! - `mock` - gates the `mock` module (`mock::MockAdapter`) and the
+//!   multi-peer sibling `mock::MultiMockAdapter`.
+//! - `mock-tokio` - gates the `mock_async` module
+//!   (`mock_async::MockAsyncAdapter`). Implies `mock`.
+//!
+//! Test-only: consumed via `[dev-dependencies]`. Not in the workspace
+//! layer map; ships no production types.
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
@@ -798,17 +855,13 @@ impl OtpNodeSpec {
     /// code path via `-pa <path>`. The tempdir lives for the lifetime of
     /// the [`OtpFixture`] (dropped last, after the OTP node is killed).
     ///
-    /// Consumers that benefit from boot-time companion availability:
-    ///
-    /// - `erly-anchor` -- skips the runtime `code:load_binary/3` dance
-    ///   when the companion is already on the code path.
-    /// - `erly-cluster::ets::first_keys` -- calls `erly_companion:*`
-    ///   directly from its `-eval` setup expression.
-    /// - `erly-cover-blocking`'s form-patch path -- relies on the
-    ///   companion for the `cover_helper` shim on OTP < 27.
+    /// Typical use: tests whose `-eval` setup calls into `erly_companion`
+    /// directly, or tests that want to skip a runtime
+    /// `code:load_binary/3` dance when the companion is already on the
+    /// code path.
     ///
     /// The bundled-beam matrix and `COMPANION_PROTOCOL_VSN` live in
-    /// `erly-companion-beams`. If the peer's OTP major is outside the
+    /// [`erly_companion_beams`]. If the peer's OTP major is outside the
     /// bundled range, [`OtpFixture::start`] returns `None` (skip) with a
     /// diagnostic message.
     pub fn with_companion_library(mut self) -> Self {
@@ -843,7 +896,7 @@ impl OtpNodeSpec {
     /// Boot the peer with `inet_tls_dist` enabled.
     ///
     /// `OtpFixture::start` renders a per-fixture `ssl_dist.conf` from
-    /// `cfg` via `otp_tls::render_ssl_dist_conf`, writes it to a
+    /// `cfg` via [`otp_tls::render_ssl_dist_conf`], writes it to a
     /// per-fixture tempdir, and threads
     /// `-proto_dist inet_tls -ssl_dist_optfile <path>` into the `erl`
     /// boot args. The tempdir stays on disk for the node's lifetime.
@@ -852,11 +905,6 @@ impl OtpNodeSpec {
     /// node rejects the plaintext dist connection used by the
     /// `wait_for_applications` probe inside `OtpFixture::start`. EPMD
     /// registration is still confirmed unconditionally.
-    ///
-    /// Migration target for
-    /// `erly-erldist-tls-blocking::tests/realotp.rs`, which currently
-    /// hand-rolls the TLS boot sequence outside the `OtpFixture`
-    /// lifecycle.
     ///
     /// [`skip_application_readiness`]: OtpNodeSpec::skip_application_readiness
     pub fn with_tls(mut self, cfg: otp_tls::OtpTlsConfig) -> Self {
@@ -883,10 +931,9 @@ impl OtpNodeSpec {
 
 /// A booted-and-ready epmd + erl pair.
 ///
-/// Field order is load-bearing: Rust drops fields top-to-bottom.
+/// Field order matters for `Drop`: Rust drops fields top-to-bottom.
 /// `_node` is first so the `erl` child is killed before any EPMD
-/// daemon; that matches the historical per-crate guard ordering and
-/// keeps the dist port alive while the node shuts down.
+/// daemon, which keeps the dist port alive while the node shuts down.
 /// `_companion_tempdir` and `_tls_conf_tempdir` are declared last so
 /// they drop AFTER `_node`: the booted `erl` process loads
 /// `erly_companion.beam` into memory at boot (so companion cleanup
@@ -966,10 +1013,10 @@ impl OtpFixture {
     /// - the EPMD readiness probe times out within
     ///   `spec.readiness_timeout`.
     ///
-    /// Normal non-matrix runs handle all four shapes by skipping the test
-    /// (the historic realotp behaviour). Row-selected matrix runs fail closed
-    /// instead: when `spec.otp_version` is set, fixture startup failures panic
-    /// so `preflight-matrix` cannot silently pass a broken row.
+    /// Normal runs treat all four shapes as "toolchain unavailable" and
+    /// self-skip the calling test. Matrix runs (when `spec.otp_version`
+    /// is set) panic instead, so a broken release row cannot silently
+    /// pass.
     ///
     /// Within a single test binary, all `OtpFixture::start` calls share
     /// one `epmd` daemon (see `SHARED_EPMD`). The daemon is spawned on
@@ -1934,13 +1981,12 @@ impl OtpFixture {
     /// errors until the sentinel returns [`SentinelStep::Ready`] or `budget`
     /// elapses.
     ///
-    /// This is the helper that retires the fresh-connection NodeDown race
-    /// flagged in `plan.md`: even after `OtpFixture::start`'s auto-
-    /// readiness gate, a brand-new dist channel can hit NodeDown on its
-    /// first RPC under workspace-parallel load (the gate probe runs on a
-    /// transient connection that is dropped before the test's own
-    /// connection is opened). By baking the sentinel into the helper, the
-    /// returned live has already proven itself with one round-trip.
+    /// Even after [`OtpFixture::start`]'s readiness gate, a brand-new dist
+    /// channel can hit NodeDown on its first RPC under parallel test load
+    /// (the gate probe runs on a transient connection that is dropped
+    /// before the test's own connection is opened). Baking the sentinel
+    /// into the helper means the returned live has already proven itself
+    /// with one round-trip.
     ///
     /// `connect` builds the live from handshake identity / peer / cookie /
     /// options; `None` means "treat this connect attempt as transient"
@@ -2208,11 +2254,7 @@ pub fn poll_until<T>(
 /// up the previous connection" race that surfaces in realotp tests as
 /// the consumer's `Rpc(Unknown)` / `NodeDown` error variant. The
 /// classifier returns `true` for transients we want to retry past;
-/// any other error short-circuits as `Err`. Two data points so far:
-/// `erly-anchor`'s install (multi-RPC install on a fresh connection)
-/// and the ets-table-existence probe (single RPC on a fresh
-/// connection); both surface the same race differently because the
-/// crate-specific error types wrap it differently.
+/// any other error short-circuits as `Err`.
 ///
 /// `delay` is applied before every attempt after the first. Returns
 /// the final error if all attempts fail; returns the success value
