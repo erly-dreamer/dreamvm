@@ -166,7 +166,7 @@ impl CoverItemIter<'_> {
 /// when `term` is exactly that 2-tuple shape with `N` a non-negative
 /// integer fitting `usize`; `None` otherwise.
 ///
-/// The arity check has to be exact -- we do not want to misclassify
+/// The arity check has to be exact: we do not want to misclassify
 /// a future cover-extension item that happens to start with the atom
 /// `'$size'` followed by something else.
 ///
@@ -201,7 +201,7 @@ fn decode_size_indirection(term: &Term, prefix_offset: usize) -> Result<Option<u
 /// - `{{bump, Module, Function, Arity, Clause, Line}, Count}` (the
 ///   on-the-wire form of `{#bump{...}, Count}`)
 ///
-/// A third shape -- `{Module, Clauses}` -- was written by OTP 26's
+/// A third shape, `{Module, Clauses}`, was written by OTP 26's
 /// `cover.erl::write_module_data/2` (backed by
 /// `COLLECTION_CLAUSE_TABLE`) and removed in OTP 27. OTP 27+
 /// `cover:import/1` itself crashes with `function_clause` on
@@ -358,7 +358,7 @@ fn atom_or_invalid(term: Term, field: &str, item_index: usize) -> Result<Atom, C
 /// Decode an Erlang string-or-list-of-bytes term to a Rust `String`.
 ///
 /// `STRING_EXT` (ETF tag 107) decodes in erly-etf to `Term::List` of
-/// `Term::SmallInteger` -- there is no `Term::String` variant. Paths
+/// `Term::SmallInteger`; there is no `Term::String` variant. Paths
 /// therefore arrive as `Term::Nil` (empty) or a proper `Term::List` of
 /// small integers. Returns `None` on any other shape.
 fn string_from_term(term: Term) -> Option<String> {

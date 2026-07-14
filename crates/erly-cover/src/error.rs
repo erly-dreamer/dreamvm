@@ -61,7 +61,7 @@ pub enum CoverError {
     },
 
     /// The input contains an OTP 26 `{Module, Clauses}` clause-data
-    /// item -- a third on-disk shape OTP 26's `cover.erl` wrote
+    /// item, a third on-disk shape OTP 26's `cover.erl` wrote
     /// alongside the `{file, ...}` and `{#bump{...}, Count}` shapes,
     /// backed by `COLLECTION_CLAUSE_TABLE`. OTP 27 removed both the
     /// write and the matching `cover:import/1` case; OTP 27+

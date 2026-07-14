@@ -35,12 +35,12 @@ impl CoverData {
     /// Consumers reading the path with [`CoverData::path`] must
     /// handle the `None` case.
     ///
-    /// This is **not** a write path. The crate stays read-only per
-    /// the scope doc: there is no encoder back to the on-disk
-    /// `.coverdata` framing, and the result of this constructor is
-    /// not consumable by `cover:import/1`. The constructor exists
-    /// to let downstream tooling carry an in-memory `CoverData`
-    /// shape without inventing a parallel type.
+    /// This is **not** a write path. The crate is read-only: there
+    /// is no encoder back to the on-disk `.coverdata` framing, and
+    /// the result of this constructor is not consumable by
+    /// `cover:import/1`. The constructor exists to let downstream
+    /// tooling carry an in-memory `CoverData` shape without
+    /// inventing a parallel type.
     pub fn from_items(items: Vec<CoverItem>) -> CoverData {
         CoverData { path: None, items }
     }
@@ -91,7 +91,7 @@ impl CoverData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CoverItem {
-    /// `{file, Module, FilePath}` -- declares the source file path
+    /// `{file, Module, FilePath}`, declaring the source file path
     /// for the module whose bumps follow. Cover writes whatever
     /// string the BEAM file's `compile_info` carried; the parser
     /// preserves it verbatim and does not normalise.
@@ -101,12 +101,12 @@ pub enum CoverItem {
         /// Source file path as the source term carried it.
         source_path: String,
     },
-    /// `{#bump{...}, Count}` -- one bump-counter entry.
+    /// `{#bump{...}, Count}`, one bump-counter entry.
     Bump(Bump),
 }
 
 /// A single bump counter, mirroring `cover.erl`'s `#bump{}` record
-/// (lines 220-225 in `lib/tools/src/cover.erl`).
+/// in `lib/tools/src/cover.erl`.
 ///
 /// `clause` and `line` use `u32`; `count` uses `u64` (long-running
 /// workloads can plausibly exceed `u32::MAX`). `#bump{}` itself
