@@ -28,8 +28,10 @@ pub enum SysConfigEntry {
         /// Per-app environment as `(Key, Value)` pairs in source order.
         env: Vec<(Atom, Term)>,
     },
-    /// A string-literal include directive. v0.1 surfaces the raw path;
-    /// resolving it is a consumer concern (sans-io).
+    /// A string-literal include directive. The raw path is surfaced;
+    /// resolving it against the filesystem is the consumer's job (the
+    /// crate performs no I/O). Use [`SysConfig::resolved_with`] to
+    /// flatten includes via a caller-supplied resolver.
     Include {
         /// The include path, decoded from the originating Erlang
         /// string (list-of-integers) into Rust UTF-8. List elements
@@ -224,7 +226,7 @@ impl SysConfig {
     ///
     /// # OTP semantics
     ///
-    /// Faithfully mirrors `application_controller.erl::check_conf_sys/4`
+    /// Mirrors `application_controller.erl::check_conf_sys/4`
     /// (lines 1979-2005). The function walks the top-level config entries
     /// **left-to-right**, folding each into an accumulator via `merge_env`:
     ///
@@ -246,7 +248,7 @@ impl SysConfig {
     /// # I/O responsibility
     ///
     /// The caller supplies the resolver; this crate performs no I/O
-    /// (sans-io per ADR 0002). Relative-path resolution (typically
+    /// (it is sans-io). Relative-path resolution (typically
     /// `filename:dirname/1` of the root config path, per OTP) is the
     /// caller's concern and is most naturally handled in the closure.
     ///
@@ -479,9 +481,9 @@ fn list_elements(term: &Term) -> Option<&[Term]> {
 /// `Nil` and the empty proper list `[]` decode to an empty string.
 /// OTP's `check_conf_sys/4` matches `is_list(File)`, so an empty
 /// list passes the include-branch guard and OTP attempts to load it,
-/// failing at `erl_prim_loader:read_file_info`. v0.1 mirrors that
-/// shape: an empty path surfaces as `Include { path: "" }` and the
-/// consumer encounters the failure at resolution time.
+/// failing at `erl_prim_loader:read_file_info`. This parser matches
+/// that shape: an empty path surfaces as `Include { path: "" }` and
+/// the consumer encounters the failure at resolution time.
 fn string_to_utf8(term: &Term) -> Result<Option<String>, String> {
     let Some(elements) = list_elements(term) else {
         return Ok(None);
