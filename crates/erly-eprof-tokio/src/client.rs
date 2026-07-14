@@ -29,7 +29,7 @@ use crate::error::EprofTokioClientError;
 /// modules on the peer.
 ///
 /// This constant is sized for **small-to-medium nodes** (up to ~hundreds
-/// of loaded modules). It is a per-call bound -- it covers exactly one
+/// of loaded modules). It is a per-call bound: it covers exactly one
 /// `stop_profiling` or `analyze` RPC, not the whole sample lifecycle.
 ///
 /// For **wildcard profiling on nodes with thousands of loaded modules**,
@@ -99,8 +99,7 @@ fn sanitize_for_path(s: &str) -> String {
 /// synthesised `self_pid`. When `io:format/2` fires inside the gen_server
 /// (notably `eprof.erl:791`), it blocks forever waiting for a reply from
 /// our dead synthesised pid. Setting the peer-side `user` pid as the
-/// default group leader prevents that hang. See `docs/upstream-footguns.md`
-/// and `erly-eprof-blocking::EprofClient::connect` for the full rationale.
+/// default group leader prevents that hang.
 ///
 /// [`start`]: EprofTokioClient::start
 /// [`start_profiling`]: EprofTokioClient::start_profiling
@@ -147,17 +146,17 @@ impl EprofTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// Build an `EprofTokioClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
+    /// Constructor for sharing an existing adapter across
     /// multiple BIF families or wiring a non-default transport (TLS,
     /// bespoke). Bypasses [`EprofTokioClient::connect`] when the consumer
     /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
+    /// triple: chain several client constructors on a single
     /// connection without re-running EPMD lookup + dist handshake.
     /// Also the entry point tests use to drive the lifecycle through
     /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
     ///
     /// The gleader bootstrap performed by [`EprofTokioClient::connect`]
-    /// is intentionally skipped here: ADR-0024 callers chaining multiple
+    /// is intentionally skipped here: callers chaining multiple
     /// BIF-family clients on a single adapter handle bootstrap once at
     /// connect time; tests supply a pre-configured [`Rpc`] (typically via
     /// `mock_rpc()` from `erly-otp-harness`).
@@ -244,7 +243,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
 
     /// Start the eprof gen_server via `eprof:start/0`.
     ///
-    /// Optional before `start_profiling` -- `start_profiling` calls this
+    /// Optional before `start_profiling`: `start_profiling` calls this
     /// implicitly. Returns `Ok(())` when the server started or was already
     /// running.
     ///
@@ -283,7 +282,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// Mirrors OTP's `eprof:start_profiling/3` (eprof.erl:375-377) which calls
     /// `start_internal()` before the gen_server call.  This method does the
     /// same: `eprof:start/0` is called first and `already_started` is treated
-    /// as success, so `start_profiling` is self-healing -- callers do not need
+    /// as success, so `start_profiling` is self-healing: callers do not need
     /// a separate `start()` call.
     ///
     /// Returns `Ok(())` when profiling started (`profiling` atom).
@@ -505,15 +504,15 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// Run a controlled measurement window and return call-time data.
     ///
     /// This is the ergonomic entry point for the common profiling pattern:
-    /// 1. `eprof:start/0`                          -- ensure gen_server is running.
-    /// 2. `eprof:log(log_path())`                  -- redirect output to a temp file.
-    /// 3. `eprof:start_profiling(scope, pattern)` -- enable call-time tracing.
-    /// 4. `timer:sleep(duration_ms)`            -- let the remote accumulate data.
-    /// 5. `eprof:stop_profiling/0`              -- disable tracing (always).
-    /// 6. `eprof:analyze(total, [])`            -- write data to the log file.
-    /// 7. `file:read_file(path)`                -- retrieve the text.
+    /// 1. `eprof:start/0`                          - ensure gen_server is running.
+    /// 2. `eprof:log(log_path())`                  - redirect output to a temp file.
+    /// 3. `eprof:start_profiling(scope, pattern)` - enable call-time tracing.
+    /// 4. `timer:sleep(duration_ms)`               - let the remote accumulate data.
+    /// 5. `eprof:stop_profiling/0`                 - disable tracing (always).
+    /// 6. `eprof:analyze(total, [])`               - write data to the log file.
+    /// 7. `file:read_file(path)`                   - retrieve the text.
     /// 8. Parse locally via `erly_eprof::parse`.
-    /// 9. `eprof:stop/0`                        -- shut down the gen_server.
+    /// 9. `eprof:stop/0`                           - shut down the gen_server.
     ///
     /// `pattern` restricts which MFAs are instrumented. Use
     /// [`EprofPattern::module`] to scope to a single module and keep
@@ -737,7 +736,7 @@ pub(crate) async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
 /// until the pending id resolves.
 ///
 /// Used only by `bootstrap_gleader_on_rpc` which runs before the
-/// `AsyncClient` driver task is spawned -- so there is no concurrent
+/// `AsyncClient` driver task is spawned, so there is no concurrent
 /// access to the adapter or the `Rpc` state machine.
 async fn drive_one_rpc<A: AsyncAdapter>(
     adapter: &mut A,
@@ -1030,7 +1029,7 @@ mod tests {
         );
     }
 
-    /// `sanitize_for_path` maps the common node-name characters faithfully.
+    /// `sanitize_for_path` maps the common node-name characters as expected.
     #[test]
     fn sanitize_for_path_handles_node_name_characters() {
         assert_eq!(

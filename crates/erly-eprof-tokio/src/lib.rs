@@ -1,44 +1,20 @@
-//! Async tokio wrapper over OTP's call-time profiling API.
+//! Async tokio client for OTP call-time profiling via `eprof`.
 //!
-//! A tool builder calls [`EprofTokioClient::sample`] to run a controlled
-//! measurement window -- start the gen_server, log to file,
-//! start_profiling, sleep remotely, stop_profiling, analyze, read
-//! the file, parse -- and get back an [`EprofAnalysis`] value; or
-//! uses the fine-grained [`EprofTokioClient::start`] /
-//! [`EprofTokioClient::start_profiling`] /
-//! [`EprofTokioClient::stop_profiling`] /
-//! [`EprofTokioClient::analyze`] / [`EprofTokioClient::stop`] controls
-//! for longer profiling passes.
-//!
-//! The async counterpart of `erly-eprof-blocking`. Wire encoding is
-//! shared via `erly-eprof-blocking::_internals`; only the drive loop
-//! differs (`AsyncClient` instead of `BlockingClient`).
-//!
-//! At connect time, `EprofTokioClient::connect` bootstraps the default
-//! group leader via `erlang:whereis(user)`. This is mandatory for
-//! correct operation: eprof's gen_server inherits the rex worker's
-//! group leader, and without a real group leader, `io:format/2` calls
-//! inside the gen_server block forever on the dead synthesised pid.
-//! See `docs/upstream-footguns.md` for the full rationale.
-//!
-//! See `docs/crates/erly-eprof-tokio.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! The async counterpart of `erly-eprof-blocking`. It wraps the same
+//! eprof lifecycle as the blocking sibling; each method is an `async fn`
+//! driven over a tokio dist adapter.
 //!
 //! ## Quick start
 //!
 //! ```no_run
 //! use std::time::Duration;
 //! use erly_eprof_tokio::{
-//!     ConnectOptions, EprofPattern, EprofScope, EprofTokioClient,
-//!     DFlags, HandshakeIdentity, HandshakeRole,
+//!     ConnectOptions, DFlags, EprofPattern, EprofScope, EprofTokioClient,
+//!     HandshakeIdentity, HandshakeRole,
 //! };
 //! use erly_symbols::{Atom, NodeName};
 //!
-//! # #[tokio::main]
-//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
 //!     1,
@@ -47,12 +23,12 @@
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
 //! let client = EprofTokioClient::connect(
-//!     &local, &peer, "cookie", &ConnectOptions::default()
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).await?;
 //!
-//! // Sample: start gen_server, log to file, start_profiling rex with a
-//! // module-restricted pattern, sleep 200ms, stop_profiling, analyze.
-//! let rex = Atom::from_utf8(b"rex").unwrap();
+//! // Sample: profile the `rex` registered process, restrict tracing to
+//! // a single module so stop_profiling + analyze stay fast on the peer.
+//! let rex = Atom::known("rex");
 //! let analysis = client.sample(
 //!     &EprofScope::Named(vec![rex.clone()]),
 //!     &EprofPattern::module(rex),
@@ -65,6 +41,63 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Background
+//!
+//! `eprof` is Erlang/OTP's call-time profiler. It instruments the
+//! runtime with `erlang:trace_pattern(_, _, [call_time])` and
+//! accumulates per-function call counts and accrued time, then formats
+//! the result as a text table via `eprof:analyze/1,2`. This crate
+//! drives the full profiling lifecycle over an async dist connection:
+//! start the gen_server, install traces on a rootset of processes,
+//! open a measurement window, stop tracing, run `analyze`, read the
+//! resulting text back over RPC, and parse it locally via
+//! [`erly_eprof::parse`] into typed rows.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! driving `eprof:start/0`, `eprof:log/1`, `eprof:start_profiling/2`,
+//! `eprof:stop_profiling/0`, and `eprof:analyze/2` from an Erlang shell
+//! over `rpc:call/4`, except each step is `async` and the analysis
+//! comes back as an [`EprofAnalysis`] value rather than text on stdout.
+//!
+//! ## Main entry points
+//!
+//! - [`EprofTokioClient`] - the async client handle. Construct via
+//!   [`EprofTokioClient::connect`] (standalone TCP) or
+//!   [`EprofTokioClient::with_adapter`] (pre-existing transport).
+//! - [`EprofTokioClient::sample`] - the one-call measurement window.
+//! - Fine-grained controls: [`EprofTokioClient::start`],
+//!   [`EprofTokioClient::log`], [`EprofTokioClient::start_profiling`],
+//!   [`EprofTokioClient::stop_profiling`], [`EprofTokioClient::analyze`],
+//!   [`EprofTokioClient::analyze_procs`], [`EprofTokioClient::stop`].
+//! - [`EprofScope`] / [`EprofPattern`] - the rootset and trace-pattern
+//!   arguments to `start_profiling`.
+//! - `close` - async shutdown.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`EprofAnalysis`], [`EprofProcess`], [`EprofRow`],
+//! etc.) are re-exported so you do not need a separate `erly-eprof`
+//! dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-eprof-blocking` - blocking sibling with the same API shape.
+//! - `erly-eprof` - the sans-io parser for `eprof:analyze` text output.
+//!   Use directly if you already have the analysis text and only need
+//!   to parse it.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public
+//! async methods are cancellation-safe: dropping the future leaves the
+//! client state consistent, though a cancellation mid-call may leave
+//! the peer-side eprof gen_server with an in-flight request that will
+//! eventually time out.
+//!
+//! `stop_profiling` and `analyze` walk every traced MFA across every
+//! loaded module on the peer, so they use a longer per-call deadline
+//! ([`ANALYZE_RPC_TIMEOUT`], 30s) than the other calls. Use the
+//! `_with_timeout` variants on nodes with thousands of loaded modules.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
