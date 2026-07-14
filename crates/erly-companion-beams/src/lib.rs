@@ -1,14 +1,63 @@
 //! Bundled `erly_companion` `.beam` matrix for the erly toolbox.
 //!
-//! Ships one compiled `.beam` per supported peer-OTP major version as an
-//! `include_bytes!()` constant.  Consumers (starting with `erly-anchor`)
-//! load the appropriate blob onto a peer node at runtime via
-//! `code:load_binary/3` over rpc -- the peer needs no build toolchain,
-//! rebar3 dependency, or pre-deployed library.
+//! Ship the compiled `erly_companion` Erlang module as bundled `.beam`
+//! bytes, one per supported peer-OTP major version. Consumers load the
+//! matching blob onto a peer at runtime via `code:load_binary/3` over
+//! rpc; the peer needs no build toolchain, no rebar3 dependency, and no
+//! pre-deployed library.
 //!
-//! See `docs/crates/erly-companion-beams.md` for the full scope and
-//! `docs/crates/erly-anchor.md` "Companion library contract" for the
-//! wire-shape protocol this crate ships.
+//! ## Quick start
+//!
+//! ```
+//! use erly_companion_beams::{all, for_otp_major, COMPANION_PROTOCOL_VSN};
+//!
+//! // One .beam per supported peer OTP major, in ascending order.
+//! let matrix = all();
+//! assert!(matrix[0].otp_major < matrix[1].otp_major);
+//!
+//! // Pick the .beam that matches a peer's runtime OTP version.
+//! let beam = for_otp_major(27).unwrap();
+//! assert_eq!(beam.module.as_str(), "erly_companion");
+//! assert_eq!(beam.companion_vsn, COMPANION_PROTOCOL_VSN);
+//! assert!(!beam.bytes.is_empty());
+//! ```
+//!
+//! ## Background
+//!
+//! Several erly tools need a small Erlang helper module resident on the
+//! peer (to install lifecycle hooks, walk ETS tables, and similar).
+//! `erly_companion` is that helper. A `.beam` file is the compiled form
+//! of an Erlang module; `code:load_binary/3` is the BEAM call that
+//! loads a module from raw bytes at runtime, bypassing the normal code
+//! server path. Bundling the bytes here lets a Rust tool install the
+//! companion onto a peer it does not own (a customer production node, a
+//! forensic target) without asking the peer to fetch or build anything.
+//!
+//! ## Main entry points
+//!
+//! - [`all`] lists every bundled `.beam` in ascending OTP-major order.
+//! - [`for_otp_major`] picks the `.beam` matching a peer's OTP major.
+//! - [`CompanionBeam`] carries the OTP major, module name, companion
+//!   `vsn`, and raw bytes.
+//! - [`COMPANION_PROTOCOL_VSN`] is the wire-shape protocol version
+//!   every bundled `.beam` implements.
+//!
+//! ## Related crates
+//!
+//! - `erly-anchor` is the primary consumer; `Anchor::install` loads the
+//!   matching companion onto the peer before installing its lifecycle
+//!   hook.
+//! - `erly-beam-format` parses the `.beam` bytes (used internally to
+//!   validate each blob's `vsn` attribute).
+//! - `erly-etf` provides the `Term` type used to decode the `.beam`
+//!   `Attr` chunk.
+//!
+//! ## Runtime stance
+//!
+//! Pure data. No I/O, no async, no threads. The bundled bytes are
+//! `'static` slices; [`CompanionBeam`] is `Clone + Send + Sync +
+//! 'static`. The first call to [`all`] parses each blob to verify its
+//! `vsn` attribute and panics on a mismatch (a packaging bug).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -32,12 +81,12 @@ const BEAM_OTP_29: &[u8] = include_bytes!("../beams/erly_companion_otp29.beam");
 // Public surface
 // ---------------------------------------------------------------------------
 
-/// The companion's wire-shape protocol version that *this build of
-/// `erly-companion-beams`* knows how to drive.
+/// The companion's wire-shape protocol version that this build of
+/// `erly-companion-beams` knows how to drive.
 ///
-/// The `vsn` attribute inside every bundled `.beam` must equal this value;
-/// the `xtask check-companion-beams` gate asserts agreement at CI time.
-/// A mismatch between this constant and a bundled blob is a packaging bug.
+/// The `vsn` attribute inside every bundled `.beam` equals this value;
+/// the crate checks agreement on first access via [`all`]. A mismatch
+/// between this constant and a bundled blob is a packaging bug.
 pub const COMPANION_PROTOCOL_VSN: u32 = 5;
 // Guard: test-file casts rely on this fitting in a u8 (Term::SmallInteger).
 const _: () = assert!(COMPANION_PROTOCOL_VSN <= u8::MAX as u32);
@@ -48,22 +97,31 @@ const _: () = assert!(COMPANION_PROTOCOL_VSN <= u8::MAX as u32);
 pub struct CompanionBeam {
     /// OTP major version this `.beam` was compiled against.
     pub otp_major: u32,
-    /// Module name encoded in the `.beam` (always `erly_companion`; exposed
-    /// for asserting against the peer's `code:which/1` result post-load).
+    /// Module name encoded in the `.beam` (always `erly_companion`).
+    /// Exposed for asserting against the peer's `code:which/1` result
+    /// after a load.
     pub module: Atom,
-    /// Companion library version, parsed from the `.beam`'s `vsn` attribute.
-    /// Bumps when the companion's wire-shape protocol with `erly-anchor` /
-    /// `erly-cluster` changes.
+    /// Companion library version, parsed from the `.beam`'s `vsn`
+    /// attribute. Bumps when the companion's wire-shape protocol with
+    /// `erly-anchor` / `erly-cluster` changes.
     pub companion_vsn: u32,
-    /// The raw `.beam` bytes, ready to feed to `code:load_binary/3` on the
-    /// peer.
+    /// The raw `.beam` bytes, ready to feed to `code:load_binary/3` on
+    /// the peer.
     pub bytes: &'static [u8],
 }
 
 /// All bundled `.beam` variants in ascending `otp_major` order.
 ///
-/// The set is fixed at compile time (`include_bytes!` constants); the slice
-/// is `'static`.
+/// The set is fixed at compile time (`include_bytes!` constants); the
+/// returned slice is `'static`. The first call parses each blob to
+/// verify its `vsn` attribute matches [`COMPANION_PROTOCOL_VSN`].
+///
+/// # Panics
+///
+/// Panics if any bundled `.beam` fails to parse or its `vsn` attribute
+/// does not match [`COMPANION_PROTOCOL_VSN`]. Either condition is a
+/// packaging bug: regenerate the bundled blobs against the committed
+/// `companion/erly_companion.erl` source and recommit.
 pub fn all() -> &'static [CompanionBeam] {
     static CACHE: OnceLock<Vec<CompanionBeam>> = OnceLock::new();
     CACHE.get_or_init(|| {
@@ -77,13 +135,12 @@ pub fn all() -> &'static [CompanionBeam] {
     })
 }
 
-/// Construct a `CompanionBeam` and assert its `vsn` attribute matches
-/// `COMPANION_PROTOCOL_VSN`.  The matching is enforced at build time by
-/// `xtask check-companion-beams`; this runtime check is the
-/// defense-in-depth that catches drift between the constant and a
-/// tampered or stale committed blob.  A mismatch is a packaging-bug
-/// invariant violation and panics loudly per the framework-level
-/// fail-fast rule (see `docs/stewardship/resilience.md`).
+/// Construct a [`CompanionBeam`] and assert its `vsn` attribute matches
+/// [`COMPANION_PROTOCOL_VSN`].
+///
+/// A mismatch is a packaging bug: the bundled blob and the constant are
+/// out of sync. Fail fast rather than handing a caller bytes whose
+/// protocol shape does not match what the rest of the toolbox expects.
 fn build_entry(otp_major: u32, module: Atom, bytes: &'static [u8]) -> CompanionBeam {
     let vsn = parse_vsn(bytes)
         .unwrap_or_else(|e| panic!("erly-companion-beams: OTP {otp_major} bundled .beam: {e}"));
@@ -101,12 +158,14 @@ fn build_entry(otp_major: u32, module: Atom, bytes: &'static [u8]) -> CompanionB
 }
 
 /// Extract the single-integer `vsn` attribute from a `.beam`'s `Attr`
-/// chunk.  The Erlang compiler emits module-level `-vsn(N)` attributes
-/// as `{vsn, [N]}` entries in the `Attr` chunk's proplist.  We accept
-/// `Term::SmallInteger` (the typical wire form for small N) and any
-/// non-negative `Term::Integer` (the 32-bit signed form the ETF decoder
-/// may use for larger values).  Any other value shape is a packaging
-/// bug.
+/// chunk.
+///
+/// The Erlang compiler emits module-level `-vsn(N)` attributes as
+/// `{vsn, [N]}` entries in the `Attr` chunk's proplist. Accepted forms
+/// for `N` are [`Term::SmallInteger`] (the typical wire form for small
+/// values) and any non-negative [`Term::Integer`] (the 32-bit signed
+/// form the ETF decoder may use for larger values). Any other shape is
+/// a packaging bug.
 fn parse_vsn(bytes: &[u8]) -> Result<u32, String> {
     let parsed = ParsedBeam::parse(bytes).map_err(|e| format!("parsing .beam IFF: {e}"))?;
     let attrs_term = parsed
