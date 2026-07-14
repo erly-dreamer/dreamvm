@@ -1,9 +1,5 @@
 //! Structural chunk decoders.
 //!
-//! Public types declared here are the surface the scope doc commits
-//! to. See `docs/crates/erly-beam-format.md` for what each decoder
-//! covers.
-//!
 //! Index-table wire format (ExpT / ImpT / LocT):
 //!   <<NumEntries:32, [<<I1:32, I2:32, I3:32>> || _ <- 1..NumEntries]>>
 //! Atom indices are 1-based; index 0 and out-of-range -> AtomTableMalformed.
@@ -76,7 +72,7 @@ pub struct Local {
 /// array `[primary-source | Fnames]` (see `beam_disasm`'s
 /// `array:from_list([Source] ++ Fnames)`). Index 0 is the module's own
 /// source file, whose name lives in the `CInf` chunk (the `source`
-/// compile-info key), *not* in the `Line` chunk -- so it cannot be
+/// compile-info key), *not* in the `Line` chunk, so it cannot be
 /// named from `Line` bytes alone. Indices 1.. name the extra files in
 /// [`LineTable::files`] (e.g. `-include`d headers, `-file` directives).
 ///
@@ -108,10 +104,8 @@ pub struct LineEntry {
 pub struct LineTable {
     /// Line-table layout version. OTP emits version `0` exclusively
     /// (hardcoded in `build_line_table/2` at
-    /// `lib/compiler/src/beam_asm.erl`; the second clause of
-    /// `beam_disasm_lines/3` at `lib/compiler/src/beam_disasm.erl`
-    /// uses the same `Ver =:= 0` guard and is dead). Versions `1`+
-    /// are reserved and not emitted; this decoder rejects them.
+    /// `lib/compiler/src/beam_asm.erl`). Versions `1`+ are reserved
+    /// and not emitted; this decoder rejects them.
     pub version: u32,
     /// Layout-specific flag bits.
     pub flags: u32,
@@ -129,7 +123,7 @@ pub struct LineTable {
 /// Backend selection is structural; this crate does not call into
 /// the named backend module. Encrypted debug info is surfaced as
 /// the [`DebugInfo::Encrypted`] variant; key handling and
-/// decryption are user-side per the scope doc.
+/// decryption are the consumer's responsibility.
 #[derive(Debug, Clone)]
 pub enum DebugInfo {
     /// `Backend = erl_abstract_code`. `Data = {AbstractCode,
@@ -173,7 +167,7 @@ pub enum DebugInfo {
         /// Ciphertext bytes.
         payload: Vec<u8>,
     },
-    /// Empty `Dbgi` chunk -- compiled with `+strip` or without
+    /// Empty `Dbgi` chunk: compiled with `+strip` or without
     /// `debug_info`.
     Empty,
 }
@@ -358,8 +352,8 @@ fn decode_beam_tag_value(data: &[u8], pos: usize) -> Option<(u8, u64, usize)> {
 ///
 /// `Lines` is a stream of BEAM tagged values emitted by
 /// `encode_line_items/2`; `Fnames` is `NumFnames` entries each
-/// `<<Len:16, Name:Len/binary>>`. See `docs/crates/erly-beam-format.md`
-/// and `lib/compiler/src/beam_asm.erl::build_line_table/2` for the full
+/// `<<Len:16, Name:Len/binary>>`. See
+/// `lib/compiler/src/beam_asm.erl::build_line_table/2` for the full
 /// specification.
 ///
 /// ## Fname index convention

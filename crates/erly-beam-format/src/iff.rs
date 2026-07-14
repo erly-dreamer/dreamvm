@@ -31,8 +31,8 @@ pub type ChunkId = [u8; 4];
 /// Modern toolchains (OTP 20+) emit a UTF-8 `AtU8` chunk. Files compiled
 /// by OTP 20-or-earlier carry the legacy latin-1 `Atom` chunk instead.
 ///
-/// erly decodes both transparently, but it reports *which* one was present
-/// so a consumer can apply C BEAM's policy. The C BEAM loader **rejects** a
+/// Both are decoded transparently, but the variant is reported so a
+/// consumer can apply C BEAM's policy. The C BEAM loader **rejects** a
 /// file that has only the obsolete `Atom` chunk: `beamfile_read` sets
 /// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE` when the `AtU8` chunk is absent and
 /// the `Atom` chunk is present, and `beam_load.c` turns that into the load
@@ -41,12 +41,12 @@ pub type ChunkId = [u8; 4];
 /// Reference: `erts/emulator/beam/beam_file.c` (`beamfile_read`,
 /// `UTF8_ATOM_CHUNK` / `OBSOLETE_ATOM_CHUNK`) and
 /// `erts/emulator/beam/beam_load.c` (`BEAMFILE_READ_OBSOLETE_ATOM_TABLE`),
-/// confirmed against the pinned OTP 29.
+/// verified against OTP 29.
 ///
-/// erly stays mechanism-not-policy: it surfaces the variant as a fact; the
-/// consumer (e.g. the DREAM loader) decides whether to reject. A consumer
-/// matching C BEAM rejects when [`atom_encoding`](ParsedBeam::atom_encoding)
-/// returns [`AtomEncoding::Latin1Obsolete`].
+/// This crate surfaces the variant as a fact and does not enforce a policy.
+/// A consumer matching C BEAM rejects when
+/// [`atom_encoding`](ParsedBeam::atom_encoding) returns
+/// [`AtomEncoding::Latin1Obsolete`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AtomEncoding {
     /// The modern UTF-8 `AtU8` chunk (OTP 20+). C BEAM accepts these.
@@ -77,9 +77,7 @@ fn be_u32(bytes: &[u8], offset: usize) -> u32 {
 ///
 /// Holds the chunk index plus a pre-decoded atom table. Chunk
 /// payloads are borrowed slices into the input buffer; the parsed
-/// value borrows for its lifetime. The owned wrapper variant is in
-/// the scope doc's open questions and lands when a consumer demands
-/// it.
+/// value borrows for its lifetime.
 #[derive(Debug, Clone)]
 pub struct ParsedBeam<'a> {
     chunks: Vec<RawChunk<'a>>,
@@ -102,8 +100,9 @@ impl<'a> ParsedBeam<'a> {
     /// Parse a BEAM IFF form from raw bytes.
     ///
     /// Returns a [`ParsedBeam`] with chunks indexed and the atom
-    /// table pre-decoded. See the scope doc for the typed errors
-    /// that surface for malformed input.
+    /// table pre-decoded. Malformed input surfaces as a typed
+    /// [`BeamError`] (bad magic, truncation, oversized chunks,
+    /// atom-table corruption, missing mandatory chunks).
     pub fn parse(bytes: &'a [u8]) -> Result<Self, BeamError> {
         // --- 1. Header validation ------------------------------------------
         if bytes.len() < 12 {
@@ -328,9 +327,8 @@ impl<'a> ParsedBeam<'a> {
 
     /// Decoded `Docs` chunk as an ETF term, or `None` if absent.
     ///
-    /// `Docs` follows the EEP 48 shape when present; structural decoding
-    /// into a typed `Documentation` value is deferred (see scope doc
-    /// open questions).
+    /// `Docs` follows the EEP 48 shape when present; the payload is
+    /// returned as a raw [`Term`] for the consumer to interpret.
     pub fn documentation(&self) -> Option<Result<Term, BeamError>> {
         self.chunk(b"Docs")
             .map(|c| decode_etf_blob(*b"Docs", c.data))
@@ -452,7 +450,7 @@ impl<'a> ParsedBeam<'a> {
     ///
     /// The `FunT` chunk is fed with the `OldUniq` field zeroed in each
     /// entry (4 bytes at offset 20 within every 24-byte entry after the
-    /// leading 4-byte count header) -- this mirrors `beam_lib:filter_funtab/1`.
+    /// leading 4-byte count header); this mirrors `beam_lib:filter_funtab/1`.
     /// Modern OTP-compiled BEAMs already have zeros there; the zeroing
     /// maintains cross-version stability with old BEAMs on disk.
     ///

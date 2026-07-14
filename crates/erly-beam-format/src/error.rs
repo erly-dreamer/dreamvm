@@ -1,9 +1,7 @@
 //! BEAM file parse, decode, and encode errors.
 //!
-//! No `panic!` on user input; every malformed byte sequence surfaces
-//! here. See the scope doc's "Out of scope" section for the cases
-//! we reject by design (whole-file gzip wrapper, encrypted-Dbgi
-//! decryption, bytecode opcode decoding).
+//! Every malformed byte sequence surfaces here as a typed value;
+//! no `panic!` is used on user input.
 
 use std::fmt;
 
@@ -64,7 +62,7 @@ pub enum BeamError {
     /// structurally invalid (truncated payload, bad atom-name length,
     /// bounds overflow in entry walk, etc.).
     AtomTableMalformed,
-    /// An atom name in the table failed construction -- invalid
+    /// An atom name in the table failed construction: invalid
     /// UTF-8 for an `AtU8` chunk, or a name that exceeds the
     /// atom-length cap imposed by `erly-symbols`.
     BadAtomConstruction {
@@ -97,7 +95,7 @@ pub enum BeamError {
         /// Underlying decompressor I/O error.
         source: std::sync::Arc<std::io::Error>,
     },
-    /// A chunk payload had an unexpected term shape -- e.g., a
+    /// A chunk payload had an unexpected term shape, e.g. a
     /// `Dbgi` payload that did not match `{debug_info_v1, Backend,
     /// Data}`.
     UnexpectedTermShape {
