@@ -3141,18 +3141,12 @@ impl Scheduler {
                         task.interp.ip = resume_ip;
                     }
                     self.pool.park(&erl_pid);
-                    // Signal-arrived-while-running race (OTP `erts_proc_notify_new_sig`):
-                    // a DOWN / EXIT signal can land in this process's queue DURING the
-                    // tail of the slot it just ran -- e.g. an MFA-not-found child it
-                    // `spawn_monitor`'d exits `undef` inside the `drain_spawn_intents`
-                    // call above (line ~1945), enqueueing the DOWN while this process
-                    // is still `Running` (so the exit path cannot have woken it). If we
-                    // park unconditionally the DOWN sits undrained and the process
-                    // hangs (a lost-message resilience bug). Re-check after parking:
-                    // pending signals mean there is work to drain at the LoopRec, so
-                    // un-park (flip Runnable + re-enqueue) rather than sleep on a
-                    // queue that is not actually empty.
-                    if self.unpark_if_pending_signals(&erl_pid) {
+                    // Delivery-arrived-while-running race (OTP
+                    // `erts_proc_notify_new_sig`): a message or signal can land
+                    // after this process's last receive scan but before the slot
+                    // commits its park. Re-check after parking so the process
+                    // cannot sleep over inbox work that is already present.
+                    if self.unpark_if_pending_inbox(&erl_pid) {
                         return RunResult::Yielded(erl_pid);
                     }
                     RunResult::Waiting(erl_pid)
@@ -3200,12 +3194,11 @@ impl Scheduler {
                     // on time. Only when a tokio runtime is active (daemon /
                     // acceptance); bare-unit schedulers have no idle select to wake.
                     self.schedule_receive_timer_wake(timeout_ms);
-                    // Same signal-arrived-while-running race as the `WaitingForMessage`
-                    // arm: a signal enqueued during this slot's tail drain must un-park
-                    // the process. The armed receive timer stays live -- it is
-                    // cancelled by `RemoveMessage` on a successful match, or fires
-                    // normally if the drained signal does not satisfy the receive.
-                    if self.unpark_if_pending_signals(&erl_pid) {
+                    // Same delivery-arrived-while-running race as the
+                    // `WaitingForMessage` arm. The armed receive timer stays live:
+                    // `RemoveMessage` cancels it on a match, or it fires normally
+                    // when the pending inbox entry does not satisfy the receive.
+                    if self.unpark_if_pending_inbox(&erl_pid) {
                         return RunResult::Yielded(erl_pid);
                     }
                     RunResult::Waiting(erl_pid)
@@ -3943,10 +3936,10 @@ impl Scheduler {
         }
 
         self.pool.park(erl_pid);
-        // Signal-arrived-while-running race, exactly as the `WaitingForMessage`
-        // arm handles it: a signal can land during the tail of this slot, after
-        // the guard above read an empty queue.
-        if self.unpark_if_pending_signals(erl_pid) {
+        // Delivery-arrived-while-running race, exactly as the
+        // `WaitingForMessage` arm handles it: inbox work can land during the
+        // tail of this slot, after the guard above read an empty queue.
+        if self.unpark_if_pending_inbox(erl_pid) {
             return RunResult::Yielded(erl_pid.clone());
         }
         RunResult::Waiting(erl_pid.clone())
@@ -4441,6 +4434,33 @@ mod same_process_continuation_tests {
 
     fn status_of(sched: &Scheduler, pid: &ErlPid) -> Option<ProcessStatus> {
         sched.table.get(pid).map(|p| p.status.clone())
+    }
+
+    /// A message can land after a process's last receive scan but before the
+    /// scheduler commits its `Running -> Waiting` park. The park-side recheck
+    /// must then restore the process to the run queue. Signals already had this
+    /// protection; ordinary messages need the same ownership rule.
+    #[test]
+    fn receive_park_rechecks_a_message_delivered_while_running() {
+        let mut sched = new_scheduler();
+        let pid = spawn_spinner(&mut sched, "park_race");
+
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&pid));
+        let process = sched.table.get_mut(&pid).expect("process is live");
+        process.status = ProcessStatus::Running;
+        process.push_with_token(Term::from(42i64), None);
+
+        // This is the slot-tail ordering: the delivery could not wake a
+        // Running process, then the receive result commits the park.
+        process.status = ProcessStatus::Waiting;
+        sched.pool.park(&pid);
+
+        assert!(
+            sched.unpark_if_pending_inbox(&pid),
+            "a process must not sleep over a message delivered during its slot"
+        );
+        assert_eq!(status_of(&sched, &pid), Some(ProcessStatus::Runnable));
+        assert!(sched.pool.is_in_queue(&pid));
     }
 
     /// A receiver that blocks on `receive`, consumes the first message, then

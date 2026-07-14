@@ -245,32 +245,28 @@ impl Scheduler {
         self.table.restore_wakeups_buffer(pending);
     }
 
-    /// Un-park a just-parked process iff a signal landed in its queue during
-    /// the slot it ran (the `erts_proc_notify_new_sig` race).
+    /// Un-park a just-parked process iff inbox work landed during the slot it
+    /// ran (the `erts_proc_notify_new_sig` race).
     ///
     /// Called from the `WaitingForMessage` / `WaitingForTimeout` arms right
-    /// after `pool.park`. A DOWN / EXIT signal can be enqueued into a process's
-    /// signal queue while it is still `Running` -- most notably when an
-    /// MFA-not-found child it `spawn_monitor`'d / `spawn_request`'d exits
-    /// `undef` inside the slot-tail `drain_spawn_intents`, which runs before
-    /// this park decision. The exit path cannot wake a `Running` observer (it
-    /// only re-enqueues `Waiting` ones), so without this check the signal sits
-    /// undrained and the process hangs.
+    /// after `pool.park`. A message or signal can be enqueued while the receiver
+    /// is still `Running`, after its last receive scan but before this park
+    /// decision. The delivery path cannot wake a `Running` receiver (it only
+    /// re-enqueues `Waiting` ones), so without this check the process can sleep
+    /// over work that is already in its inbox.
     ///
-    /// If the process has pending signals: flip it back to `Runnable`, restore
-    /// it to the run queue (the resume IP at the LoopRec was already set by the
-    /// park arm), and return `true`. The caller then yields the slot as
-    /// `Yielded` so the process is re-dispatched and drains the signal at its
-    /// next LoopRec -- the same path a normal mid-slot yield takes. Returns
-    /// `false` (the common case: queue genuinely empty) when no un-park is
-    /// needed, leaving the process parked.
-    pub(super) fn unpark_if_pending_signals(&mut self, pid: &ErlPid) -> bool {
-        let has_signals = self
+    /// If the process has pending work, flip it back to `Runnable`, restore it
+    /// to the run queue (the resume IP at the LoopRec was already set by the
+    /// park arm), and return `true`. The caller then yields the slot so the
+    /// process is re-dispatched at its next LoopRec. Returns `false` when the
+    /// inbox is genuinely empty, leaving the process parked.
+    pub(super) fn unpark_if_pending_inbox(&mut self, pid: &ErlPid) -> bool {
+        let has_work = self
             .table
             .get(pid)
-            .map(|p| p.has_pending_signals())
+            .map(|p| !p.inbox.message_is_empty() || p.has_pending_signals())
             .unwrap_or(false);
-        if !has_signals {
+        if !has_work {
             return false;
         }
         if let Some(proc) = self.table.get_mut(pid) {
