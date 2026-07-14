@@ -36,6 +36,8 @@ runtime composition drives.
 The root module is the supported import path:
 
 - `DreamNode`: coordinator and peer pool;
+- `EpmdLease`, `EpmdStrategy`, and `EpmdOwnership`: explicit ownership of an
+  embedded or external EPMD service;
 - `InboundAcceptor`: an owned listener that can complete one handshake on a
   separate Tokio task;
 - `PeerDirection`: whether DREAM accepted or dialed a peer;
@@ -65,6 +67,21 @@ The fixed-port mode takes precedence over a custom `epmd_module`. The default
 `erl_epmd` path and fixed-port path use Rust I/O. A custom module calls into
 BEAM and therefore needs both a native callback handle and a scheduler that is
 being driven while the callback is outstanding.
+
+### EPMD ownership
+
+`EpmdLease::start` applies the process-level EPMD policy without depending on
+CLI arguments or process-global state. `Auto` borrows a reachable daemon and
+otherwise starts an in-process host. `Embedded` always hosts one, while
+`External` leaves the service to the application or operator. The returned
+address includes an OS-assigned port when the configured port is zero.
+
+Keep the lease alive while nodes register through it. `shutdown` waits for an
+embedded task to release its listener; dropping the lease only signals that
+task. Several local nodes may share one lease, or separate VM compositions may
+own separate leases. This is discovery-service ownership, not the complete
+embedded distribution driver: the caller still owns each `DreamNode`, its
+scheduler, and the drive loop described below.
 
 ### Listening and accepting
 
@@ -160,8 +177,10 @@ There is no static oracle for nonces, sockets, and assigned ports.
 ## Current limitations
 
 - `DreamConfig` does not yet expose this coordinator. The stock CLI owns the
-  reusable distribution drive behavior that must be extracted before embedded
-  applications can configure named nodes or local clusters.
+  distribution drive behavior that must be extracted before embedded
+  applications can configure named nodes or local clusters. EPMD hosting is
+  reusable through `EpmdLease`; listener setup, scheduler routing, reconnects,
+  and distributed shutdown are not yet part of the `Dream` lifecycle.
 - Multiple `DreamNode` values do not by themselves form an in-process cluster;
   each still needs a complete runtime driver and independent process state.
 - This is not a hostile-tenant boundary. Erlang distribution assumes a trusted
@@ -177,6 +196,7 @@ subscriptions, reconnect backoff, and error behavior without live sockets.
 Integration tests cover:
 
 - EPMD registration and discovery;
+- two local nodes sharing one runtime-owned private EPMD service;
 - fixed-port EPMD bypass;
 - custom `epmd_module` callbacks;
 - simultaneous inbound and outbound peers;

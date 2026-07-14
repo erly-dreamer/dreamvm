@@ -200,10 +200,12 @@ Current quality-of-life candidates:
   start machinery. Add explicit dynamic-child operations before considering a
   `simple_one_for_one` compatibility surface; do not expose the lower core's
   enum merely because it contains that variant.
-- **Reusable distribution composition.** Move node identity, EPMD and listener
-  setup, distribution polling and queue drains, reconnects, and shutdown behind
-  host-runtime before adding named distributed `DreamConfig` or an in-process
-  local-cluster facade.
+- **Reusable distribution composition.** `dreamvm-node::EpmdLease` now owns the
+  embedded-or-external EPMD choice independently of the CLI, and a live test
+  registers and connects two local nodes through one private lease. Move node
+  identity and listener setup, distribution polling and queue drains,
+  reconnects, and shutdown behind a runtime driver before adding named
+  distributed `DreamConfig` or an in-process local-cluster facade.
 - **Mixed-language assembly completion.** Add pinned toolchain acquisition,
   isolated online/offline object reuse, and filesystem development overlays
   with defined precedence and reload invalidation. Generated crates already

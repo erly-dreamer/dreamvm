@@ -169,8 +169,8 @@ coordination; they do not own scheduler state.
 `--epmd-mode auto` uses an external EPMD when one answers and otherwise starts
 the embedded host at the configured address. `embedded` requires the in-process
 host, while `external` requires a separately managed EPMD. `ERL_DIST_PORT`
-bypasses EPMD. These are orchestration policies; they do not make the CLI the
-owner of the EPMD wire protocol.
+bypasses EPMD. The CLI chooses the policy; `dreamvm-node::EpmdLease` owns the
+resulting service lifecycle without depending on Clap or process-global state.
 
 ### On-demand distribution
 

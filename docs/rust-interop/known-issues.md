@@ -12,9 +12,10 @@ not keep resolved items.
 
 ### Embedded distribution has no reusable driver
 
-`DreamConfig` starts local VMs. Node naming, EPMD, listeners, distribution
+`DreamConfig` starts local VMs. EPMD service ownership is reusable at the
+lower-level `dreamvm-node` boundary, but node naming, listeners, distribution
 polling, reconnects, queue drains, and distributed shutdown remain composed in
-the CLI daemon. Until that orchestration moves behind host-runtime, an
+the CLI daemon. Until that orchestration moves behind a runtime driver, an
 application cannot create a named embedded node or a local in-process cluster
 through the SDK.
 

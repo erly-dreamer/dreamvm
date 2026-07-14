@@ -145,9 +145,11 @@ The detailed invariants live in the
 same lower-level crates available to embedders, not part of the VM core.
 
 The reusable embedded distribution driver is not yet exposed through
-`dreamvm-native`. Node naming, EPMD, listeners, reconnects, polling, and
-distributed shutdown are still composed in the CLI daemon. This limitation is
-tracked in the [Rust interop issue register](../rust-interop/known-issues.md).
+`dreamvm-native`. `dreamvm-node::EpmdLease` now provides reusable ownership for
+embedded or external EPMD services, including private ephemeral instances for
+local nodes. Node naming, listeners, reconnects, polling, scheduler routing,
+and distributed shutdown are still composed in the CLI daemon. This limitation
+is tracked in the [Rust interop issue register](../rust-interop/known-issues.md).
 
 ## Test structure
 

@@ -30,6 +30,24 @@
 //! # Ok::<(), dreamvm_node::NodeCoordError>(())
 //! ```
 //!
+//! A runtime that wants to host EPMD can own that service explicitly. Port zero
+//! creates a private instance on an OS-assigned port:
+//!
+//! ```no_run
+//! use std::net::{Ipv4Addr, SocketAddr};
+//! use dreamvm_node::{EpmdLease, EpmdStrategy};
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let epmd = EpmdLease::start(
+//!     EpmdStrategy::Embedded,
+//!     SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+//! ).await?;
+//! // Pass epmd.address() to each DreamNode which shares this service.
+//! epmd.shutdown().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Runtime contract
 //!
 //! A runtime integration is responsible for:
@@ -46,9 +64,11 @@
 //! reconnect backoff. It uses Tokio for network operations. OTP compatibility
 //! is covered by live round trips against the repository's pinned OTP version.
 
+mod epmd;
 mod epmd_dispatch;
 mod error;
 mod node;
 
+pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use error::NodeCoordError;
 pub use node::{DreamNode, InboundAcceptor, PeerDirection, SeedDialOutcome};
