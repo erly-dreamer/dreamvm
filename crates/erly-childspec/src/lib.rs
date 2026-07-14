@@ -1,14 +1,125 @@
-//! Static extractor of supervisor child specs from Core Erlang modules.
+//! Extract supervisor child specs from a parsed Core Erlang module.
 //!
-//! Given a `erly_core_erlang::Module`, this crate finds `init/1` and
-//! surfaces each child's `{id, start MFA, restart, shutdown, type, modules}`
-//! as typed values. Map-form (`#{}`) and legacy 6-tuple child specs are
-//! both supported.
+//! Given an [`erly_core_erlang::Module`], [`extract_child_specs`] finds
+//! the supervisor's `init/1` and surfaces each child's `id`, start MFA,
+//! restart type, shutdown strategy, child type, callback modules, and
+//! `significant` flag as typed values. Both child-spec forms are
+//! supported: the modern map form (`#{id => ..., start => {M,F,A}, ...}`)
+//! and the legacy 6-tuple `{Id, {M,F,A}, Restart, Shutdown, Type, Modules}`.
 //!
-//! See `docs/crates/erly-childspec.md` for scope, design rationale,
-//! oracle-inheritance claim (ADR 0010), and out-of-scope classification.
+//! ## Quick start
 //!
-//! Layer 5 per ADR 0001. Sans-io per ADR 0002. No `unsafe`.
+//! ```
+//! use erly_childspec::{extract_child_specs, Modules, Resolved};
+//! use erly_core_erlang::{Cerl, CFun, CLiteral, FunctionName, Module};
+//! use erly_etf::Term;
+//! use erly_symbols::Atom;
+//!
+//! // One child: #{id => worker, start => {my_worker, start_link, []}}.
+//! // The outer {ok, {#{}, [Child]}} is the supervisor `init/1` return shape.
+//! let child = Term::Map(vec![
+//!     (Term::Atom(Atom::known("id")), Term::Atom(Atom::known("worker"))),
+//!     (Term::Atom(Atom::known("start")), Term::Tuple(vec![
+//!         Term::Atom(Atom::known("my_worker")),
+//!         Term::Atom(Atom::known("start_link")),
+//!         Term::Nil,
+//!     ])),
+//! ]);
+//! let init_return = Term::Tuple(vec![
+//!     Term::Atom(Atom::known("ok")),
+//!     Term::Tuple(vec![
+//!         Term::Map(Vec::new()), // supervisor flags slot, not parsed here
+//!         Term::List { elements: vec![child], tail: Box::new(Term::Nil) },
+//!     ]),
+//! ]);
+//!
+//! let module = Module {
+//!     anno: Vec::new(),
+//!     name: Atom::known("my_sup"),
+//!     exports: vec![FunctionName { name: Atom::known("init"), arity: 1 }],
+//!     attrs: Vec::new(),
+//!     defs: vec![(
+//!         FunctionName { name: Atom::known("init"), arity: 1 },
+//!         Cerl::Fun(CFun {
+//!             anno: Vec::new(),
+//!             vars: Vec::new(),
+//!             body: Box::new(Cerl::Literal(CLiteral {
+//!                 anno: Vec::new(),
+//!                 val: init_return,
+//!             })),
+//!         }),
+//!     )],
+//! };
+//!
+//! let specs = extract_child_specs(&module).expect("supervisor init/1");
+//! assert_eq!(specs.children.len(), 1);
+//! let child = &specs.children[0];
+//! assert!(matches!(child.id, Resolved::Known(_)));
+//! assert!(matches!(child.modules, Resolved::Known(Modules::List(_))));
+//! ```
+//!
+//! ## Background
+//!
+//! An OTP supervisor starts and supervises a tree of child processes.
+//! Each child is described by a *child spec* the supervisor's `init/1`
+//! callback returns as part of `{ok, {SupFlags, [ChildSpec, ...]}}`.
+//! Tools that need to know which modules a supervisor wires up (dead-
+//! code analysis, cross-module dependency graphs, hot-code-reload
+//! safety checks) want those specs without running the supervisor.
+//!
+//! If you are coming from Rust and have not worked with OTP: the input
+//! here is a parsed Core Erlang module (the de-sugared IR the OTP
+//! compiler emits between abstract format and Kernel Erlang). This
+//! crate walks the typed tree of `init/1` and reads the literal child
+//! specs straight off the IR, the same way a Rust const-evaluator
+//! reads literal arguments off an AST. Anything that is not a literal
+//! (a variable, a helper-call result, a runtime-built map) surfaces as
+//! [`Resolved::Unknown`] rather than a fabricated value.
+//!
+//! ## Main entry points
+//!
+//! - [`extract_child_specs`] - the extractor. Returns `None` when the
+//!   module has no `init/1` or its return is not the supervisor shape;
+//!   returns `Some` with the per-child specs otherwise.
+//! - [`SupervisorChildSpecs`] - the top-level result, carrying the
+//!   per-child [`ChildSpec`] list and a [`Completeness`] flag.
+//! - [`ChildSpec`] - one child's typed spec. Each field is a
+//!   [`Resolved<T>`] so you can tell a literal value (`Known`) from a
+//!   non-literal one (`Unknown`).
+//! - [`StartMfa`], [`RestartType`], [`Shutdown`], [`ChildType`],
+//!   [`Modules`] - the typed field values.
+//!
+//! ## Related crates
+//!
+//! - `erly-core-erlang` - decodes OTP compiler output into the
+//!   [`erly_core_erlang::Module`] values this crate walks.
+//! - `erly-etf` - carries the [`erly_etf::Term`] values used for the
+//!   free-form `id` field and for literal child specs at the cerl level.
+//! - `erly-symbols` - identity types ([`erly_symbols::Atom`]) used by
+//!   the typed fields.
+//! - `erly-supervisor` - the sibling BIF codec for talking to a running
+//!   supervisor over a dist connection (e.g. `which_children/1`). Use
+//!   this crate when you want the static spec from the source; use
+//!   `erly-supervisor-blocking` / `erly-supervisor-tokio` when you want
+//!   the live child list at runtime.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Pure data and a pure walker. No I/O, no async, no logging,
+//! no `unsafe`. The extractor is total: any unexpected cerl shape
+//! produces [`Resolved::Unknown`] for the field or
+//! [`Completeness::Partial`] for the branch, never a panic.
+//!
+//! Two things this crate deliberately does not do:
+//!
+//! - **Runtime-built specs.** Child lists assembled by a helper call
+//!   (`ChildSpecs = build_specs()`) or pulled from process dictionary
+//!   / ETS are not statically visible. The branch is marked
+//!   [`Completeness::Partial`] and the spec is omitted; sibling
+//!   literal specs from the same list are still returned.
+//! - **Supervisor flags.** The `SupFlags` slot of
+//!   `{ok, {SupFlags, ChildList}}` is not parsed; only the child list
+//!   is extracted.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

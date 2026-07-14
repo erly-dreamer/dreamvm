@@ -1,7 +1,4 @@
 //! Public types for the child-spec extractor.
-//!
-//! See `docs/crates/erly-childspec.md` for the full design rationale
-//! and field-level semantics.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -28,8 +25,9 @@ pub struct SupervisorChildSpecs {
 
 /// Whether the extractor covered all branches of `init/1`.
 ///
-/// Defaults to `Complete`. Used via `#[derive(Default)]` on the internal
-/// extraction context, which starts out assuming success.
+/// `Complete` is the starting assumption; the extractor flips to
+/// [`Partial`](Completeness::Partial) when any branch or child-list
+/// element could not be fully resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Completeness {
     /// All branches were analysed and all child-list elements resolved
@@ -43,8 +41,8 @@ pub enum Completeness {
     ///
     /// When multiple branches or elements in the same `init/1` are partial,
     /// the most recently set reason wins: each call to `mark_partial` overwrites
-    /// the previous value. The presence of `Partial` is the load-bearing signal;
-    /// the reason string is diagnostic only.
+    /// the previous value. The presence of `Partial` is the signal a consumer
+    /// should branch on; the reason string is diagnostic only.
     Partial(&'static str),
 }
 
@@ -58,7 +56,7 @@ pub enum Completeness {
 /// literal value from a value that was non-literal (variable, call result,
 /// or an unrecognised term shape). OTP defaults are applied for optional
 /// map-form fields whose key is absent: those are encoded as
-/// `Known(default)` per the scope doc.
+/// `Known(default)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildSpec {
     /// Child identifier. Any Erlang term; carried as [`Term`] because the
@@ -79,7 +77,7 @@ pub struct ChildSpec {
     /// or always `false` for the legacy 6-tuple form, which has no slot for
     /// it. Cooperates with the supervisor's `auto_shutdown` flag
     /// (`any_significant` / `all_significant`); see
-    /// `supervisor.erl::do_check_childspec/2`.
+    /// `supervisor.erl::check_childspec/2`.
     pub significant: Resolved<bool>,
 }
 
@@ -104,9 +102,8 @@ pub enum Resolved<T> {
 /// The `{Module, Function, Args}` start MFA from a child spec.
 ///
 /// `arity` is the statically-counted spine length of the `Args` list in
-/// the child spec literal (parallel to callgraph's `apply/3` spine
-/// counting). Module and Function must be literal atoms, or the whole
-/// `start` field is `Resolved::Unknown`.
+/// the child spec literal. Module and Function must be literal atoms, or
+/// the whole `start` field is [`Resolved::Unknown`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartMfa {
     /// The module to call.

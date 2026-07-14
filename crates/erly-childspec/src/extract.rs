@@ -16,8 +16,9 @@
 //! let <ChildSpecs> = [#{ ... }]
 //! in  {ok, {SupFlags, ChildSpecs}}
 //! ```
-//! The extractor carries a `LetEnv` (variable-name -> cerl node) and
-//! resolves `c_var` references into their bound values before matching.
+//! The extractor threads a `HashMap<&VarName, &Cerl>` environment through
+//! `c_let` nodes and resolves `c_var` references into their bound values
+//! before matching.
 //!
 //! ## Literal-only child specs
 //!
@@ -766,8 +767,10 @@ fn extract_modules(term: &Term) -> Resolved<Modules> {
 
 /// True when a `Term` is a proper list (nil or a list with a nil tail).
 ///
-/// Used in the B2 shape check for the fully-literal `{ok, {SupFlags, ChildList}}`
-/// path: the second element of the inner 2-tuple must be a list-shaped term.
+/// Used on the fully-literal `{ok, {SupFlags, ChildList}}` path: the
+/// second element of the inner 2-tuple must be a list-shaped term, so a
+/// gen_server returning `{ok, {A, B}}` with a non-list `B` is rejected
+/// rather than mis-identified as a supervisor.
 fn is_list_term(term: &Term) -> bool {
     matches!(term, Term::Nil | Term::List { .. })
 }
