@@ -50,12 +50,12 @@ mechanism; `statistics(garbage_collection|io)` real counters; the
 IP-tracer port (`dbg:trace_port(ip,...)`); `sys:get_state/get_status`
 shape verification; and the trace differential oracle.
 
-**v0.6-CONTINGENT**: `call_time` per-MFA accumulator (`:eprof`/`:tprof`
-time mode); `running_procs`/`running_ports` scheduler events; per-
-scheduler `statistics` keys + `microstate_accounting` (DEFER-to-multi-
-scheduler, ADR 0014 -- single-element lists are truthful at N=1); the
-`:fprof`/`:eprof`/`:msacc`/`:cprof`/`:cover` collectors (ERLY-OWNED,
-wrapped by a future `dreamvm-bif-runtime-tools`).
+**v0.6-CONTINGENT**: `running_procs`/`running_ports` scheduler events and
+per-scheduler `statistics` keys (DEFER-to-multi-scheduler, ADR 0014 --
+single-element lists are truthful at N=1). The `call_time` accumulator and
+microstate accounting were later implemented. OTP's profiler modules consume
+the trace and statistics surfaces directly; they do not require a separate
+collector BIF crate.
 
 **v0.6-OUT** (not part of that milestone): the `observer` wx GUI front-end
 (wxErlang bindings were not implemented; the node-side introspection surface it
@@ -123,9 +123,7 @@ sooner is a single-user costume per `simplicity.md`).
 
 ### Neutral
 
-- `dreamvm-trace` + `dreamvm-bif-runtime-tools` are new crates (O8),
-  landing with scope docs per ADR 0005. The collectors they wrap are
-  ERLY-OWNED, so DREAM's surface is thin.
+- `dreamvm-trace` is a new crate (O8), landing with a scope doc per ADR 0005.
 - wxErlang was outside the v0.6 observability milestone. The introspection
   surface owed by this ADR is identical to `observer_cli`'s, so that milestone
   incurred no GUI-specific work.
@@ -138,6 +136,14 @@ applications may compose graphical or custom command surfaces independently of
 wxErlang. Native wx bindings remain unimplemented and are contingent on a real
 consumer plus an integration design; they are no longer classified as a
 permanent non-goal merely because this ADR omitted them.
+
+The original profiler plan also assumed DREAM needed a native collector layer.
+Implementation proved otherwise. OTP's `tprof`, `eprof`, `cprof`, `fprof`,
+`msacc`, and `cover` modules drive ordinary trace, statistics, and code coverage
+interfaces. The similarly named erly crates parse profiler output; they are not
+runtime collectors. The empty `dreamvm-bif-runtime-tools` placeholder was
+therefore retired. Current profiler support and its remaining file-trace
+limitation are documented in `docs/profilers-guide.md`.
 
 ## References
 

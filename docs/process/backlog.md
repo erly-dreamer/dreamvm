@@ -461,11 +461,9 @@ builds. After an erly merge, update + rebuild dreamvm against it. Push
 erly FIRST when authorized.
 
 - **[Erly-consume]** Net-new erly crates to consume, roughly in the
-  order their consumers arrive (trace/profiling first; the
-  code-host/crashdump tail may slide to v0.9): `erly-trace-events` +
-  `erly-tracer-client` -> new `dreamvm-trace`;
-  `erly-fprof/eprof/msacc/cprof/cover` async clients -> new
-  `dreamvm-bif-runtime-tools`; `erly-dist-pool-tokio` (async multi-peer
+  order their consumers arrive (the code-host/crashdump tail may slide to
+  v0.9): `erly-trace-events` + `erly-tracer-client` -> `dreamvm-trace`;
+  `erly-dist-pool-tokio` (async multi-peer
   pool+reconnect+fan-out -> `dreamvm-node`, solves auto-reconnect +
   `DistInboxRouter`); `erly-process-info-tokio` +
   `erly-system-info-tokio` + `erly-persistent-term-tokio` +
@@ -474,6 +472,9 @@ erly FIRST when authorized.
   `erly-net-kernel-tokio` -> `dreamvm-node`; `erly-crashdump`
   (`emit_text` -> `erly-crashdump-encode` swap); `erly-code-host-core`
   -> `dreamvm-host-runtime` / new `dreamvm-bif-code-host`.
+  The erly profiler crates are offline format analyzers, not live collector
+  clients; DREAM's OTP profiler modules run directly on its trace and
+  statistics surfaces.
 - **[Erly-consume]** Erly-side roadmap to track: `erly-io-lib` broken intra-doc links fail erly's `doc` preflight (`write.rs:36`, pre-existing) -- fix next erly session; `erly-etf` is erly's leading 1.0 candidate (`dreamvm-etf`+`-distribution`+`-bif-erlang`+`-loader` depend -- clean the thin wrappers before Hyrum's Law); `erly-sys` is the last unfinished ADR-0008 oracle (`sys:get_state`/`replace_state`/`get_status` depend); pick up `erly-code-blocking`/`erly-port-info-blocking` triplets when erly ships them rather than reinventing the codec.
 - **[Erly-consume]** NOT-to-consume guard (AMENDED 2026-07-11 for the
   interop): `erly-*-blocking` variants (DREAM is tokio);

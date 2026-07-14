@@ -495,10 +495,10 @@ work? Breakdown:
   `statistics` -- IN via the same BIFs.
 
 - **`runtime_tools`** application (`:dbg`, `:dyntrace`, `:system_information`,
-  the `ttb` trace backend, `:scheduler` sampling) -- the trace backends
-  ride `erlang:trace/3`; the profiling collectors (`:fprof`/`:eprof`/
-  `:msacc`/`:cprof`) are **ERLY-OWNED** (`erly-fprof`/`-eprof`/`-msacc`/
-  `-cprof` exist) wrapped by a new `dreamvm-bif-runtime-tools` crate.
+  the `ttb` trace backend, and scheduler sampling) -- the OTP modules drive
+  `erlang:trace/3`, trace patterns, statistics, and related VM interfaces
+  directly. DREAM implements those interfaces rather than wrapping profiler
+  modules in a separate BIF crate.
 
 ### The `dreamvm-trace` crate question
 
@@ -663,9 +663,6 @@ the replay harness needs `dreamvm-sched`).
 
 ### v0.6-CONTINGENT (lands if a consumer / perf bar triggers)
 
-- **`call_time` per-MFA accumulator** (`:eprof`/`:tprof` time mode) --
-  promote when `dreamvm-bif-runtime-tools` wraps `erly-eprof` and a
-  consumer drives time mode.
 - **`running_procs`/`running_ports`** scheduler events -- DREAM's port
   surface is minimal; promote if a port-scheduler-aware tool needs them.
 - **Per-scheduler `statistics` keys** (`run_queue_lengths` /
@@ -674,8 +671,11 @@ the replay harness needs `dreamvm-sched`).
   `statistics(microstate_accounting)` is **no longer here -- it LANDED**
   (faithful subset) once R1-R6 + M2 made real scheduler threads available;
   see the surface table + section 4.
-- **`:fprof`/`:eprof`/`:msacc`/`:cprof`/`:cover`** -- ERLY-OWNED
-  collectors wrapped by `dreamvm-bif-runtime-tools`; land per consumer.
+
+The per-MFA `call_time` accumulator has since landed. OTP's profiler modules
+consume the VM trace and statistics interfaces directly; no separate
+`dreamvm-bif-runtime-tools` collector layer is needed. See
+`docs/profilers-guide.md` for current tool coverage.
 
 ### Outside the v0.6 observability milestone
 
@@ -1014,8 +1014,8 @@ real-`.beam`-fixture gate. Dependencies noted.
   `replay` arm in the test): a new event shape -- e.g. the O6 `seq_trace`
   cross-node token, when its fixture lands -- is an additive clause, not a
   structural change.
-- **O8 -- `dreamvm-trace` crate extraction + `dreamvm-bif-runtime-tools`.
-  LANDED.** The shared, *container-independent* trace primitives are extracted
+- **O8 -- `dreamvm-trace` crate extraction. LANDED.** The shared,
+  *container-independent* trace primitives are extracted
   into a new `dreamvm-trace` crate at **layer 5** (deps: `dreamvm-term` L4 +
   `erly-symbols` only, so it sits below every trace consumer without a cycle):
   - **`flags`** -- the `F_TRACE_*` / timestamp-type bitmask constants + the
@@ -1049,16 +1049,11 @@ real-`.beam`-fixture gate. Dependencies noted.
   "can migrate when `dreamvm-trace` lands" note assumed the oracle was pure
   data, but the replay is sched-bound, so the sched/tests home remains correct.
 
-  **`dreamvm-bif-runtime-tools` -- skeleton.** Stood up at layer 6 with its
-  scope doc + layer-map slot + the `dreamvm-trace` (L5) dependency edge. The
-  ERLY-OWNED collectors (`erly-fprof`/`-eprof`/`-msacc`/`-cprof`/`-cover`) all
-  exist in the erly workspace, but they are *format analyzers* (`probe` /
-  `parse` / `iter_events` over OTP profiling artifacts), not live VM-hooked
-  collectors. Wiring them needs the v0.6-CONTINGENT `call_time` accumulator + a
-  `runtime_tools` MFA-dispatch consumer, neither of which exists yet -- so per
-  the no-fabrication discipline the crate documents what it will wrap rather
-  than inventing a BIF surface with no live pipeline behind it. See
-  `docs/crates/dreamvm-trace.md` + `docs/crates/dreamvm-bif-runtime-tools.md`.
+  An empty `dreamvm-bif-runtime-tools` placeholder was initially created here,
+  then retired after the profiler paths were implemented. OTP's profiler
+  modules already provide the live orchestration and consume DREAM's trace and
+  statistics surfaces directly. The erly profiler crates are format analyzers,
+  not runtime collectors, so wrapping them would add a layer without behavior.
 - **O9 -- IP-tracer port (`dbg:trace_port(ip, ...)`). Fully LANDED.** The
   port-substrate backend so a REMOTE `dbg:trace_client(ip, Host, PortNo)` can
   attach over a socket and decode DREAM's trace stream. The load-bearing

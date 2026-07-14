@@ -1485,11 +1485,6 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // (cpu_sup/memsup). Layer 6: BIF surface over std::fs /proc reads --
         // no async, no block_on (the same posture OTP takes reading /proc).
         ("dreamvm-bif-os-mon", 6),
-        // v0.6 observability O8: the runtime_tools BIF crate. Wraps the
-        // ERLY-OWNED profiling collectors (erly-fprof/-eprof/-msacc/-cprof
-        // /-cover). Layer 6: BIF surface, downward deps on the erly collectors
-        // + dreamvm-trace (L5) for the shared trace types.
-        ("dreamvm-bif-runtime-tools", 6),
         // Layer 7: interpreter + top-level library facade; v0.2 scheduler; v0.3 ETS + code-server + port.
         ("dreamvm-interp", 7),
         ("dreamvm", 7),

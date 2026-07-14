@@ -88,10 +88,8 @@ members = [
     # flag types, per-MFA match-spec storage + session registries, and the
     # trace-message timestamp builders, extracted out of the dreamvm-process /
     # dreamvm-bif-erlang scatter so the BIF surface, interp, and sched share one
-    # home. The runtime-tools BIF crate (layer 6) wraps the ERLY-OWNED profiling
-    # collectors (fprof/eprof/msacc/cprof/cover).
+    # home.
     "crates/dreamvm-trace",
-    "crates/dreamvm-bif-runtime-tools",
     # All crates -- runtime, binary, test infra, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
