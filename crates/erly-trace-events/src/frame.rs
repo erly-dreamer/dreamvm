@@ -1,7 +1,7 @@
 //! Binary file framing for OTP trace files.
 //!
-//! The format is defined by `dbg.erl`'s `read_term/2` (lines 2667-2693):
-//! each frame begins with a 5-byte header `[Op, S0, S1, S2, S3]` where
+//! The format is defined by `dbg`'s `read_term/2`: each frame begins
+//! with a 5-byte header `[Op, S0, S1, S2, S3]` where
 //! `Size = S0<<24 | S1<<16 | S2<<8 | S3` (big-endian u32).
 //! - Op 0: `Size` bytes of ETF follow.
 //! - Op 1: no body; `Size` is a drop count.

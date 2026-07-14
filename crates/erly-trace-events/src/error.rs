@@ -69,9 +69,6 @@ pub enum TraceError {
     /// - A `Term::Integer(i32)` or `Term::SmallInteger(u8)` value that
     ///   is negative or otherwise out of range for the target type
     ///   (e.g. negative `i32` decoded as `u32`).
-    ///
-    /// Previously each of these silently produced a wrong-but-plausible
-    /// value via `as`-cast truncation or wraparound.
     IntegerOverflow {
         /// Field or position where the overflowing integer was
         /// encountered (e.g. `"timestamp monotonic component"`,

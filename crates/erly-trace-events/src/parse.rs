@@ -936,13 +936,12 @@ fn term_to_atom(term: &Term) -> Option<Atom> {
 
 /// Internal error returned by `term_to_u32`.
 ///
-/// Distinguishes "wasn't an integer-bearing term at all" (caller maps to
-/// an `InvalidTagPayload` describing the field) from "was an integer but
-/// the value does not fit u32" (caller maps to `IntegerOverflow`,
-/// carrying the diagnostic term shape). The two failures used to share
-/// an `Option::None` return and a silent `as`-cast respectively;
-/// splitting them keeps consumers from coercing a truncated value into
-/// the dataflow.
+/// Distinguishes "wasn't an integer-bearing term at all" (caller maps
+/// to an `InvalidTagPayload` describing the field) from "was an
+/// integer but the value does not fit u32" (caller maps to
+/// `IntegerOverflow`, carrying the diagnostic term shape). Splitting
+/// the two keeps a truncated value from being coerced into the
+/// dataflow.
 enum TermConvertError {
     NotInteger,
     Overflow(TermDescription),
@@ -1021,12 +1020,8 @@ fn term_to_u64_strict(term: &Term) -> Result<u64, TermConvertError> {
 }
 
 /// Decode an i64 component of the StrictMonotonic timestamp tuple,
-/// distinguishing "not an integer" from "BigInt does not fit i64."
+/// distinguishing "not an integer" from "BigInt does not fit i64".
 ///
-/// The two failure modes used to collapse onto a single
-/// `InvalidTagPayload { detail: "...not an integer" }` because
-/// Decode an i64 component of the StrictMonotonic timestamp tuple,
-/// distinguishing "not an integer" from "BigInt does not fit i64."
 /// A BigInt that does not fit i64 surfaces as `IntegerOverflow`, not
 /// `InvalidTagPayload`.
 fn parse_strict_monotonic_i64(
@@ -1048,19 +1043,19 @@ fn parse_strict_monotonic_i64(
     }
 }
 
-/// Decode a `BigInt` as an `i64`, returning `None` when the magnitude exceeds
-/// the i64 range.
+/// Decode a `BigInt` as an `i64`, returning `None` when the magnitude
+/// exceeds the i64 range.
 ///
-/// Three overflow conditions are caught here. Previously each one silently
-/// produced a wrong value:
+/// Three overflow conditions are caught:
 ///
-/// 1. More than 8 magnitude bytes: any higher-order bytes would be dropped
-///    by a `take(8)` and the result silently truncated.
-/// 2. Positive value exceeding `i64::MAX`: the low 8 bytes accumulate into a
-///    `u64` whose high bit lands in the i64 sign bit, producing a negative
-///    `i64` for a value that does not fit.
-/// 3. Negative value with magnitude exceeding `i64::MAX`: only `-(2^63)`
-///    (`i64::MIN`) is representable; any larger magnitude overflows on negate.
+/// 1. More than 8 magnitude bytes: any higher-order bytes would be
+///    dropped by a `take(8)` and the result silently truncated.
+/// 2. Positive value exceeding `i64::MAX`: the low 8 bytes accumulate
+///    into a `u64` whose high bit lands in the i64 sign bit, producing
+///    a negative `i64` for a value that does not fit.
+/// 3. Negative value with magnitude exceeding `i64::MAX`: only
+///    `-(2^63)` (`i64::MIN`) is representable; any larger magnitude
+///    overflows on negate.
 fn bigint_to_i64(b: &erly_etf::BigInt) -> Option<i64> {
     use erly_etf::Sign;
 

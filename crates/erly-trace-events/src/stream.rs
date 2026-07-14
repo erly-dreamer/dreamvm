@@ -2,25 +2,24 @@
 //!
 //! The [`StreamItem`] enum distinguishes three outcomes:
 //! - [`StreamItem::Event`]: a successfully decoded event.
-//! - [`StreamItem::Error`]: a well-framed payload that failed to decode into a
-//!   typed event.  The iterator position advances past the bad frame and
-//!   continues.
-//! - [`StreamItem::Corruption`]: framing was lost entirely.  The scanner
-//!   advanced `bytes_skipped` bytes past the error position to find the next
-//!   plausible frame header.  The caller should treat the gap as a timing
-//!   discontinuity (missing events, unknown duration).
+//! - [`StreamItem::Error`]: a well-framed payload that failed to decode
+//!   into a typed event. The iterator position advances past the bad
+//!   frame and continues.
+//! - [`StreamItem::Corruption`]: framing was lost entirely. The
+//!   scanner advanced `bytes_skipped` bytes past the error position to
+//!   find the next plausible frame header. The caller should treat the
+//!   gap as a timing discontinuity (missing events, unknown duration).
 //!
-//! **`Error` vs `Corruption`** -- the distinction matters to consumers:
+//! **`Error` vs `Corruption`**: the distinction matters to consumers:
 //!
-//! - `Error` means the frame header was valid and the body was fully present,
-//!   but the bytes inside did not decode into a recognised event.  Position
-//!   is known; no bytes are unaccounted for.
-//! - `Corruption` means the framing itself was broken (truncated header,
-//!   truncated body, or unknown op byte).  An unknown number of bytes between
-//!   the error point and the next found header may contain events we will
-//!   never see.  The consumer should reset any per-process accumulated state.
-//!
-//! See ADR 0020 for the full design rationale.
+//! - `Error` means the frame header was valid and the body was fully
+//!   present, but the bytes inside did not decode into a recognised
+//!   event. Position is known; no bytes are unaccounted for.
+//! - `Corruption` means the framing itself was broken (truncated
+//!   header, truncated body, or unknown op byte). An unknown number of
+//!   bytes between the error point and the next found header may
+//!   contain events we will never see. The consumer should reset any
+//!   per-process accumulated state.
 
 use crate::error::TraceError;
 use crate::frame::Frame;
@@ -34,35 +33,31 @@ const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
 
 /// An item yielded by the streaming iterators in this crate.
 ///
-/// Generic over the event type `E` and the error type `Err`.  The default
-/// `Err = TraceError` keeps the framing-layer and `erly-trace-events` event-
-/// layer iterators unchanged.  Downstream crates (`erly-fprof`) set
-/// `Err = FprofError` so that per-frame fprof projection failures surface as
-/// typed errors rather than being silently swallowed.
-///
-/// # Variance note
-///
-/// Changing `Err` to a type parameter with a default keeps all existing call
-/// sites working: `StreamItem<Frame<'_>>` and `StreamItem<TraceEvent>` still
-/// implicitly use `Err = TraceError`.
+/// Generic over the event type `E` and the error type `Err`. The
+/// default `Err = TraceError` keeps the framing-layer and event-layer
+/// iterators unchanged: `StreamItem<Frame<'_>>` and
+/// `StreamItem<TraceEvent>` both use `Err = TraceError`. Downstream
+/// crates (`erly-fprof`) set `Err = FprofError` so per-frame fprof
+/// projection failures surface as typed errors rather than being
+/// silently swallowed.
 #[derive(Debug, Clone)]
 pub enum StreamItem<E, Err = TraceError> {
     /// A successfully decoded event.
     Event(E),
 
-    /// A frame was read and its bytes were valid at the framing layer, but the
-    /// payload did not decode into a typed event.  The iterator advances past
-    /// the bad frame and continues.
+    /// A frame was read and its bytes were valid at the framing layer,
+    /// but the payload did not decode into a typed event. The iterator
+    /// advances past the bad frame and continues.
     Error(Err),
 
-    /// Framing was lost.  The scanner advanced `bytes_skipped` bytes forward
-    /// from the error point to the next candidate frame header.  Any events
-    /// in the gap are unrecoverable.
+    /// Framing was lost. The scanner advanced `bytes_skipped` bytes
+    /// forward from the error point to the next candidate frame
+    /// header. Any events in the gap are unrecoverable.
     Corruption {
-        /// Bytes skipped past the error point to reach the next candidate
-        /// frame header.  Zero means the candidate was found immediately at
-        /// the current position (unlikely but possible if the op byte itself
-        /// was the corruption).
+        /// Bytes skipped past the error point to reach the next
+        /// candidate frame header. Zero means the candidate was found
+        /// immediately at the current position (unlikely but possible
+        /// if the op byte itself was the corruption).
         bytes_skipped: usize,
         /// The framing error that triggered the resync scan.
         cause: Err,
@@ -75,8 +70,8 @@ pub enum StreamItem<E, Err = TraceError> {
 
 /// Streaming framing iterator with byte-level resync.
 ///
-/// Yields [`StreamItem<Frame<'_>>`].  On framing error the scanner looks for
-/// the next plausible frame header rather than halting.
+/// Yields [`StreamItem<Frame<'_>>`]. On framing error the scanner
+/// looks for the next plausible frame header rather than halting.
 ///
 /// Use [`crate::frames`] for the fail-fast framing iterator.
 pub struct FrameStream<'a> {
@@ -201,10 +196,11 @@ impl<'a> Iterator for FrameStream<'a> {
 /// Yields [`StreamItem<crate::TraceEvent>`].
 ///
 /// - [`StreamItem::Event`]: successfully decoded trace event.
-/// - [`StreamItem::Error`]: well-framed body that failed ETF decode or typed
-///   event projection.  The iterator continues from the next frame.
-/// - [`StreamItem::Corruption`]: framing was lost; the scanner found the next
-///   candidate frame header and continues from there.
+/// - [`StreamItem::Error`]: well-framed body that failed ETF decode
+///   or typed event projection. The iterator continues from the next
+///   frame.
+/// - [`StreamItem::Corruption`]: framing was lost; the scanner found
+///   the next candidate frame header and continues from there.
 ///
 /// Use [`crate::events`] for the fail-fast convenience iterator.
 pub struct EventStream<'a> {
@@ -258,23 +254,25 @@ impl<'a> Iterator for EventStream<'a> {
 /// Scan forward from `scan_start` for the next plausible frame header.
 ///
 /// A candidate is accepted when all of the following hold:
+///
 /// 1. The byte at `p` is `0x00` or `0x01`.
-/// 2. The four bytes at `p+1..p+5` decode as a big-endian `u32` whose value
-///    is at most `MAX_FRAME_SIZE` (16 MiB).
+/// 2. The four bytes at `p+1..p+5` decode as a big-endian `u32` whose
+///    value is at most `MAX_FRAME_SIZE` (16 MiB).
 /// 3. For Op `0x00`: the declared body fits within the remaining bytes
 ///    (`p + 5 + size <= input.len()`).
-/// 4. For Op `0x00`: the byte at `p + 5` is `0x83` (ETF version prefix).
-///    This one-byte probe eliminates the majority of false-positive frame
-///    starts mid-payload without a full ETF decode attempt.
+/// 4. For Op `0x00`: the byte at `p + 5` is `0x83` (ETF version
+///    prefix). This one-byte probe eliminates the majority of
+///    false-positive frame starts mid-payload without a full ETF
+///    decode attempt.
 ///
-/// Returns `Some((candidate_pos, StreamItem::Corruption { bytes_skipped, cause }))` on
-/// success, or `None` if no candidate was found before end-of-input.
+/// Returns `Some((candidate_pos, StreamItem::Corruption { bytes_skipped, cause }))`
+/// on success, or `None` if no candidate was found before end-of-input.
 ///
-/// The plausibility bound is a heuristic to reduce false-positive frame
-/// starts.  It is not a security cap; fprof call records and trace-event
-/// tuples are small (a few hundred bytes at most).  If a genuine frame
-/// exceeds 16 MiB in a future OTP release, raise `MAX_FRAME_SIZE` without
-/// changing the API.
+/// The plausibility bound is a heuristic to reduce false-positive
+/// frame starts. It is not a security cap; fprof call records and
+/// trace-event tuples are small (a few hundred bytes at most). If a
+/// genuine frame exceeds 16 MiB in a future OTP release, raise
+/// `MAX_FRAME_SIZE` without changing the API.
 fn resync<E>(bytes: &[u8], scan_start: usize, cause: TraceError) -> Option<(usize, StreamItem<E>)> {
     let mut p = scan_start;
     while p + 5 <= bytes.len() {
