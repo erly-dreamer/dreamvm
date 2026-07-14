@@ -50,17 +50,14 @@
 //! bytecode + BIF path) and through OTP-29's own `escript`, and asserts the two
 //! agree. OTP runs live as a sanity gate so a baseline shift fails loudly.
 
+mod support;
+
+use support::otp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
+/// Returns the named executable from the discovered OTP installation.
 fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
     otp_root.join("bin").join(name)
 }
@@ -284,8 +281,7 @@ const VALUE_CASES: &[&str] = &[
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_eval_values_match_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_erl_eval_values_match_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_escript(
@@ -351,8 +347,7 @@ const REASON_BIF_EXPECTED_TOP: &[&str] = &[
 /// noise) and pins the normalised `{M, F, A}` against OTP 29.0.1 live.
 #[test]
 fn dream_erl_eval_reason_bif_stacktrace_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_erl_eval_reason_bif_stacktrace requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     // Build a bespoke escript: each case evals under a try that captures the

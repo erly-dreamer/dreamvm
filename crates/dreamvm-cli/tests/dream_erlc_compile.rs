@@ -29,16 +29,12 @@
 //! the contract this test asserts is "the DREAM-compiled `.beam` loads and its
 //! functions return the same results as the OTP-compiled `.beam`."
 
+mod support;
+
+use support::otp_root;
+
 use std::path::PathBuf;
 use std::process::Command;
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 /// Path to the OTP `erl` / `erlc` binaries in the pinned install.
 fn otp_bin(otp_root: &std::path::Path, name: &str) -> PathBuf {
@@ -59,11 +55,7 @@ roundtrip(X) -> binary_to_term(term_to_binary(X)).
 /// returns results identical to OTP-erlc's own output for the same source.
 #[test]
 fn dream_erlc_compiles_real_source_with_otp_equivalent_behaviour() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: dream_erlc_compiles_real_source_with_otp_equivalent_behaviour requires \
-             mise-pinned OTP 29.0.1 (run `mise install` to provision it)"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
 

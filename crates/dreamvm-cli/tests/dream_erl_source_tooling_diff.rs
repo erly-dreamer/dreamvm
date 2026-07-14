@@ -42,16 +42,14 @@
 //! writes it to a temp path before running the battery, and the escript
 //! receives the path via an env var.
 
+mod support;
+
+use support::otp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Path to the OTP 29.0.1 install managed by `mise`.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
+/// Returns the named executable from the discovered OTP installation.
 fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
     otp_root.join("bin").join(name)
 }
@@ -392,8 +390,7 @@ fn expected_line(case: &Case) -> String {
 /// baseline against regression.
 #[test]
 fn dream_erl_source_tooling_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_erl_source_tooling_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_temp("dream-erl-src-tooling.escript", &build_battery_escript());

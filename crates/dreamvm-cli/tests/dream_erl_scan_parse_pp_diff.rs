@@ -43,17 +43,14 @@
 //! BIF primitives underneath it are fully BEAM-compatible at OTP 29.0.1. This
 //! test locks that in against regression.
 
+mod support;
+
+use support::otp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
+/// Returns the named executable from the discovered OTP installation.
 fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
     otp_root.join("bin").join(name)
 }
@@ -251,8 +248,7 @@ fn expected_line(i: usize) -> String {
 /// AST, char/float/integer literal scanning, and the pretty-printer output.
 #[test]
 fn dream_erl_scan_parse_pp_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_erl_scan_parse_pp_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let script = write_escript(&build_battery_escript());

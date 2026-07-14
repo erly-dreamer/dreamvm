@@ -43,18 +43,16 @@
 //! `cargo test -p dreamvm-cli --test dream_erlang_otp_application_diff -- \
 //! --ignored`.
 //!
-//! Skipped when OTP 29.0.1 is not installed (CI without `mise install`).
+//! Skipped when the pinned OTP toolchain is unavailable.
+
+mod support;
+
+use support::otp_root;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The `mise`-pinned OTP install root. `None` when not installed.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
+/// Returns the named executable from the discovered OTP installation.
 fn otp_bin(otp_root: &Path, name: &str) -> PathBuf {
     otp_root.join("bin").join(name)
 }
@@ -187,8 +185,7 @@ const PINNED: &[&str] = &[
 /// both one_for_one and rest_for_one, same clean shutdown.
 #[test]
 fn dream_gizmo_otp_application_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: dream_gizmo_otp_application_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let dir = tempdir("app");
