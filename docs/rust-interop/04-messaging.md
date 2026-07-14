@@ -313,9 +313,9 @@ Without `trap_exit(true)`, an abnormal linked exit stops the process. With it,
 the exit arrives as `Delivery::Exit`. Processes monitoring a native process
 receive the usual `DOWN` when it exits.
 
-`AsyncCtx`, `ThreadCtx`, and `Fiber` can establish local-pid links and process
-monitors. Async operations are awaited; thread and fiber operations use their
-homes' blocking-looking style:
+`AsyncCtx`, `ThreadCtx`, and `Fiber` can establish links and process monitors
+for local or remote pids. Async operations are awaited; thread and fiber
+operations use their homes' blocking-looking style:
 
 ```rust,ignore
 let monitor = ctx.monitor(worker_pid.clone()).await?;
@@ -338,9 +338,11 @@ has already exited succeeds, matching BEAM's `unlink/1`. `demonitor(&monitor)`
 is idempotent and returns whether the monitor was active. It does not flush an
 already queued `DOWN`.
 
-These standalone operations currently accept local pids only. Remote targets
-return `ProcessEffectError::RemoteUnsupported`. Fiber calls continue to own and
-clean up their private call monitor.
+Remote targets use Erlang distribution when the VM runs as a named node. An
+unreachable target produces the ordinary `noconnection` exit or `DOWN`. A
+native-only runtime has no distribution driver and returns
+`ProcessEffectError::RemoteUnsupported`. Fiber calls continue to own and clean
+up their private call monitor.
 
 ## Schedule process messages
 

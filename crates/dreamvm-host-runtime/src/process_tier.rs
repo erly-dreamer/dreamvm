@@ -437,11 +437,8 @@ impl AsyncCtx {
         }
     }
 
-    /// Establish a bidirectional link to a local process.
+    /// Establish a bidirectional link to a process.
     pub async fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
-        if target.node() != self.pid.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Link {
@@ -456,14 +453,11 @@ impl AsyncCtx {
         }
     }
 
-    /// Remove a link to a local process.
+    /// Remove a link to a process.
     ///
     /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
     /// that has already exited still succeeds.
     pub async fn unlink(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
-        if target.node() != self.pid.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Unlink {
@@ -478,12 +472,10 @@ impl AsyncCtx {
         }
     }
 
-    /// Monitor a local process. A dead target still returns a handle and queues
-    /// an immediate `Delivery::Down` with reason `noproc`, matching BEAM.
+    /// Monitor a process. A dead local target still returns a handle and queues
+    /// an immediate `Delivery::Down` with reason `noproc`; an unreachable
+    /// remote target produces `noconnection` through the distribution driver.
     pub async fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
-        if target.node() != self.pid.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
         let reference = fresh_process_ref(self.pid.node());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -737,11 +729,8 @@ impl ThreadCtx {
         }
     }
 
-    /// Establish a bidirectional link to a local process.
+    /// Establish a bidirectional link to a process.
     pub fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
-        if target.node() != self.pid.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Link {
@@ -759,14 +748,11 @@ impl ThreadCtx {
         }
     }
 
-    /// Remove a link to a local process.
+    /// Remove a link to a process.
     ///
     /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
     /// that has already exited still succeeds.
     pub fn unlink(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
-        if target.node() != self.pid.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Unlink {
@@ -784,11 +770,8 @@ impl ThreadCtx {
         }
     }
 
-    /// Monitor a local process.
+    /// Monitor a process.
     pub fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
-        if target.node() != self.pid.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
         let reference = fresh_process_ref(self.pid.node());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx

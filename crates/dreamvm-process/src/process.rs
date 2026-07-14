@@ -293,6 +293,8 @@ pub enum FiberDeliver {
     EffectUnroutable,
     /// A lifecycle target was absent (`Resume::EffectNoProcess`).
     EffectNoProcess,
+    /// The runtime cannot route a remote lifecycle effect.
+    EffectRemoteUnsupported,
     /// A demonitor completed and reports whether it was active.
     Demonitored(bool),
     /// A timer read or cancel completed with its remaining milliseconds.

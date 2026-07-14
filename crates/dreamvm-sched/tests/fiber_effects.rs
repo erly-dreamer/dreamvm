@@ -14,7 +14,7 @@ use dreamvm_fiber::{
     normal_result_term,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_messaging::{Delivery, Request, classify};
+use dreamvm_messaging::{Delivery, ProcessEffectError, Request, classify};
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_process::{DistSendTarget, ExitReason, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
@@ -51,13 +51,17 @@ impl AtomLowerer for TableLowerer<'_> {
 /// A scheduler with `fairness_balanced:spin/1` loaded as the co-runner. The
 /// fiber tier is baked into every `Scheduler` at construction.
 fn build_fiber_sched() -> (Scheduler, DreamModule) {
+    build_fiber_sched_on(None)
+}
+
+fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, DreamModule) {
     let bif_table = BifTable::new();
     let atom_table = AtomTable::default();
     let bytes = dreamvm_test_fixtures::fixture_bytes("fairness_balanced");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let sibling: DreamModule =
         lower(&repr, &TableLowerer(&atom_table), &bif_table).expect("lower fairness_balanced");
-    let mut sched = Scheduler::new(atom_table, bif_table);
+    let mut sched = Scheduler::with_node(atom_table, bif_table, node);
     sched.register_module(Arc::new(sibling.clone()));
     (sched, sibling)
 }
@@ -337,6 +341,106 @@ fn fiber_links_monitors_and_demonitors_processes() {
 
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber receives linked EXIT and monitor DOWN");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_remote_lifecycle_effects_use_distribution_queues() {
+    let (mut sched, sibling_mod) = build_fiber_sched_on(Some("local@host"));
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+    let remote_for_fiber = remote.clone();
+
+    let observer = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-lifecycle"), move |fiber| {
+            fiber
+                .link(remote_for_fiber.clone())
+                .expect("distributed runtime accepts a remote link");
+            fiber
+                .unlink(remote_for_fiber.clone())
+                .expect("distributed runtime accepts a remote unlink");
+            let monitor = fiber
+                .monitor(remote_for_fiber)
+                .expect("distributed runtime accepts a remote monitor");
+            assert!(
+                fiber
+                    .demonitor(&monitor)
+                    .expect("distributed runtime accepts a remote demonitor")
+            );
+            let _: Delivery<i64> = fiber.recv();
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_links.is_empty()
+            && !sched.process_table().pending_dist_unlinks.is_empty()
+            && !sched.process_table().pending_dist_monitors.is_empty()
+            && !sched.process_table().pending_dist_demonitors.is_empty()
+        {
+            break;
+        }
+    }
+
+    let table = sched.process_table();
+    assert_eq!(table.pending_dist_links.len(), 1);
+    assert_eq!(table.pending_dist_links[0].local, observer);
+    assert_eq!(table.pending_dist_links[0].remote, remote);
+    assert_eq!(table.pending_dist_unlinks.len(), 1);
+    assert_eq!(table.pending_dist_unlinks[0].local, observer);
+    assert_eq!(table.pending_dist_unlinks[0].remote, remote);
+    assert_eq!(table.pending_dist_monitors.len(), 1);
+    assert_eq!(table.pending_dist_monitors[0].watcher, observer);
+    assert_eq!(table.pending_dist_monitors[0].target, remote);
+    assert_eq!(table.pending_dist_demonitors.len(), 1);
+    assert_eq!(table.pending_dist_demonitors[0].watcher, observer);
+    assert_eq!(table.pending_dist_demonitors[0].target, remote);
+    assert_eq!(
+        table.pending_dist_monitors[0].ref_,
+        table.pending_dist_demonitors[0].ref_
+    );
+    assert!(
+        table
+            .get(&observer)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| !rare
+                .monitors_out
+                .contains_key(&table.pending_dist_monitors[0].ref_)),
+        "demonitor must clear the watcher-side monitor"
+    );
+}
+
+#[test]
+fn fiber_remote_lifecycle_effects_require_distribution() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+
+    let observer = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("remote-lifecycle-native-only"), move |fiber| {
+            assert!(matches!(
+                fiber.link(remote.clone()),
+                Err(ProcessEffectError::RemoteUnsupported)
+            ));
+            assert!(matches!(
+                fiber.unlink(remote.clone()),
+                Err(ProcessEffectError::RemoteUnsupported)
+            ));
+            assert!(matches!(
+                fiber.monitor(remote),
+                Err(ProcessEffectError::RemoteUnsupported)
+            ));
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
+        .expect("fiber receives typed distribution errors");
     assert_eq!(reason, ExitReason::Normal);
 }
 

@@ -47,9 +47,11 @@ Owner: mixed-language assembly and code loading in the
 
 ### The process-home effect surfaces are incomplete
 
-All three process homes provide typed sends plus local-pid `link`, `unlink`,
-`monitor`, `demonitor`, and one-shot timer effects. They do not yet expose
-remote standalone lifecycle effects, eval, or node monitoring. Async and thread
+All three process homes provide typed sends, pid `link`, `unlink`, `monitor`,
+`demonitor`, and one-shot timer effects. Remote pid lifecycle operations use
+Erlang distribution when the VM runs as a named node. A runtime without
+distribution returns `ProcessEffectError::RemoteUnsupported`. Eval and node
+monitoring are not available from process contexts yet. Async and thread
 contexts otherwise expose self and receive and use a captured `Node` for calls
 and replies. Fibers also provide sleep, call, multi-call, PG monitoring, and
 BEAM-resolved `global` and `via` destinations.

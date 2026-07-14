@@ -61,7 +61,8 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - a cached `self_pid` query;
 - fire-and-forget `send` to local or remote pids, local registered names, and
   local or remote `{Name, Node}`, `global`, and `via` destinations;
-- local-pid `link`, `unlink`, `monitor`, and `demonitor` lifecycle effects;
+- local and distributed pid `link`, `unlink`, `monitor`, and `demonitor`
+  lifecycle effects;
 - `start_timer`, `send_after`, `read_timer`, and `cancel_timer` for local
   one-shot timers;
 - typed `call` to local or remote pids, local names, and local or remote
@@ -88,13 +89,16 @@ has no BEAM engine.
 When send tracing is enabled for the fiber pid, `send` emits the ordinary
 sender-side `erlang:trace/3` event before delivery.
 
-Standalone lifecycle effects currently accept local pids only. A dead link
-target returns `ProcessEffectError::NoProcess`; unlinking an absent link or a
-peer that has already exited succeeds. A dead monitor target returns a
-`ProcessMonitor` and queues `Delivery::Down` with reason `noproc`. `demonitor`
-reports whether its monitor was still active. Eval and node monitoring remain
-missing. A fiber answers a received call with `Fiber::reply`, preserving the
-fiber pid as the sender for tracing and sequential-trace propagation.
+Lifecycle effects accept local and remote pids. A dead local link target
+returns `ProcessEffectError::NoProcess`; unlinking an absent link or a peer that
+has already exited succeeds. A dead local monitor target returns a
+`ProcessMonitor` and queues `Delivery::Down` with reason `noproc`. Remote pids
+use Erlang distribution on a named BEAM runtime, including `noconnection`
+delivery when the peer is unreachable. A native-only runtime returns
+`ProcessEffectError::RemoteUnsupported`. `demonitor` reports whether its
+monitor was still active. Eval and node monitoring remain missing. A fiber
+answers a received call with `Fiber::reply`, preserving the fiber pid as the
+sender for tracing and sequential-trace propagation.
 `ReplyTo::reply_via` remains available after a reply capability moves into
 detached work.
 

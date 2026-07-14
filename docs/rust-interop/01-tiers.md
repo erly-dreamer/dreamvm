@@ -185,12 +185,13 @@ async library.
 never waits for a message that was not already queued.
 
 Every application-facing process context also provides typed `send` for pids
-and registered names, plus local-pid `link`, `unlink`, `monitor`, and
-`demonitor`. Async contexts await lifecycle results; thread and fiber contexts
-keep their blocking-looking style. The operations share `ProcessMonitor` and
+and registered names, plus pid `link`, `unlink`, `monitor`, and `demonitor`.
+Async contexts await lifecycle results; thread and fiber contexts keep their
+blocking-looking style. The operations share `ProcessMonitor` and
 `ProcessEffectError`, including a typed `NoProcess` link failure, idempotent
-unlink, and BEAM's immediate `DOWN ... noproc` behavior for a dead monitor
-target.
+unlink, and BEAM's immediate `DOWN ... noproc` behavior for a dead local
+monitor target. Remote pids use Erlang distribution on a named BEAM runtime; a
+runtime without distribution reports `RemoteUnsupported`.
 
 Each context also exposes the same one-shot timer quartet: `start_timer`,
 `send_after`, `read_timer`, and `cancel_timer`. Timers stay on the scheduler's

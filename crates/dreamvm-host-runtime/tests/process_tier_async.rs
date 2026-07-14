@@ -129,6 +129,39 @@ fn async_context_sends_a_typed_message() {
     drop(vm);
 }
 
+#[cfg(feature = "beam")]
+#[test]
+fn async_context_routes_remote_lifecycle_effects() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let remote = erly_symbols::Pid::new(atom("peer@127.0.0.1"), 42, 0, 1);
+
+    node.spawn_process_blocking(
+        ProcessSpec::async_task(atom("async_remote_lifecycle"), move |mut ctx| async move {
+            ctx.link(remote.clone()).await.expect("route remote link");
+            ctx.unlink(remote.clone())
+                .await
+                .expect("route remote unlink");
+            let monitor = ctx.monitor(remote).await.expect("route remote monitor");
+            assert!(
+                ctx.demonitor(&monitor)
+                    .await
+                    .expect("route remote demonitor")
+            );
+            seen_tx.send(()).expect("report lifecycle completion");
+            Ok(())
+        })
+        .trap_exit(true),
+    )
+    .expect("spawn remote lifecycle process");
+
+    seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("remote lifecycle operations complete");
+    drop(vm);
+}
+
 #[test]
 fn async_context_try_recv_distinguishes_empty_and_queued_messages() {
     let vm = booted_vm();

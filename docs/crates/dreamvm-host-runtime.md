@@ -234,15 +234,17 @@ empty and closed mailboxes separately. Fibers provide `try_recv` with no closed
 state because their mailbox is owned directly by the VM process.
 
 `AsyncCtx`, `ThreadCtx`, and `Fiber` expose the same typed `send` operation for
-pids and registered names, plus the same local-pid lifecycle operations:
-`link`, `unlink`, `monitor`, and `demonitor`. Sends are fire-and-forget. Async
-lifecycle operations are awaited; thread and fiber operations follow their
-homes' blocking-looking style. A link to a missing pid returns
+pids and registered names, plus the same pid lifecycle operations: `link`,
+`unlink`, `monitor`, and `demonitor`. Sends are fire-and-forget. Async lifecycle
+operations are awaited; thread and fiber operations follow their homes'
+blocking-looking style. A link to a missing local pid returns
 `ProcessEffectError::NoProcess`.
 `unlink` succeeds when the link or peer is already gone, as BEAM's `unlink/1`
 does. Monitoring a missing pid succeeds and queues the usual `Delivery::Down`
 with reason `noproc`. `demonitor` returns whether the monitor was still active.
-Remote standalone lifecycle effects are not exposed yet.
+Remote pids use Erlang distribution when the VM runs as a named node. An
+unreachable peer produces the ordinary `noconnection` exit or `DOWN`. A runtime
+without distribution returns `ProcessEffectError::RemoteUnsupported`.
 
 All three contexts also expose scheduler-owned one-shot timers.
 `start_timer` delivers `{timeout, Ref, Message}`; `send_after` delivers the bare

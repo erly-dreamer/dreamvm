@@ -20,8 +20,8 @@
 //! [`read_timer`](Fiber::read_timer), [`cancel_timer`](Fiber::cancel_timer),
 //! [`call`](Fiber::call), [`multi_call`](Fiber::multi_call), and
 //! [`pg_monitor`](Fiber::pg_monitor).
-//! Eval and remote standalone lifecycle effects are not implemented yet;
-//! `docs/rust-interop/known-issues.md` tracks that gap.
+//! Eval and node monitoring are not implemented yet;
+//! `docs/rust-interop/known-issues.md` tracks those gaps.
 //!
 //! Receive methods classify with this fiber's kernel-event mask. Once
 //! [`pg_monitor`](Fiber::pg_monitor) arms
@@ -458,45 +458,37 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Establish a bidirectional link to a local process.
+    /// Establish a bidirectional link to a process.
     pub fn link(&mut self, target: Pid) -> Result<(), ProcessEffectError> {
-        let own = self.self_pid();
-        if target.node() != own.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
         channel::record_desire(Desire::Link { target });
         self.yielder.suspend(());
         match channel::take_resume() {
             Resume::EffectDone => Ok(()),
             Resume::EffectNoProcess => Err(ProcessEffectError::NoProcess),
+            Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("link resumed with {other:?}"),
         }
     }
 
-    /// Remove a link to a local process.
+    /// Remove a link to a process.
     ///
     /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
     /// that has already exited still succeeds.
     pub fn unlink(&mut self, target: Pid) -> Result<(), ProcessEffectError> {
-        let own = self.self_pid();
-        if target.node() != own.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
         channel::record_desire(Desire::Unlink { target });
         self.yielder.suspend(());
         match channel::take_resume() {
             Resume::EffectDone => Ok(()),
+            Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("unlink resumed with {other:?}"),
         }
     }
 
-    /// Monitor a local process. A dead target produces an immediate
-    /// `Delivery::Down` with reason `noproc`.
+    /// Monitor a process. A dead local target produces an immediate
+    /// `Delivery::Down` with reason `noproc`; an unreachable remote target
+    /// produces `noconnection` through the distribution driver.
     pub fn monitor(&mut self, target: Pid) -> Result<ProcessMonitor, ProcessEffectError> {
         let own = self.self_pid();
-        if target.node() != own.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
         let (low, high) = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
         let reference = Ref::new(own.node().clone(), 0, &[low, high, 0])
             .expect("fresh process monitor ref uses valid words");
@@ -507,6 +499,7 @@ impl<'y> Fiber<'y> {
         self.yielder.suspend(());
         match channel::take_resume() {
             Resume::EffectDone => Ok(ProcessMonitor::new(reference)),
+            Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("monitor resumed with {other:?}"),
         }
     }
@@ -519,6 +512,7 @@ impl<'y> Fiber<'y> {
         self.yielder.suspend(());
         match channel::take_resume() {
             Resume::Demonitored(active) => Ok(active),
+            Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("demonitor resumed with {other:?}"),
         }
     }

@@ -37,6 +37,8 @@ pub enum Resume {
     EffectUnroutable,
     /// A lifecycle target did not exist when the effect was applied.
     EffectNoProcess,
+    /// The runtime cannot route this lifecycle effect to a remote process.
+    EffectRemoteUnsupported,
     /// A demonitor completed; `true` means the monitor was active.
     Demonitored(bool),
     /// A timer read or cancel completed with its remaining milliseconds.

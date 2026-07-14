@@ -42,7 +42,7 @@ pub enum ProcessEffectError {
     ProcessGone,
     /// The target process did not exist when the effect was applied.
     NoProcess,
-    /// This process home currently accepts local pids only for this effect.
+    /// This runtime cannot route the effect to a remote process.
     RemoteUnsupported,
     /// The destination needs a BEAM callback that process homes cannot run yet.
     UnroutableDestination,
@@ -56,7 +56,7 @@ impl std::fmt::Display for ProcessEffectError {
             Self::ProcessGone => f.write_str("the calling process no longer exists"),
             Self::NoProcess => f.write_str("the target process does not exist"),
             Self::RemoteUnsupported => {
-                f.write_str("remote standalone lifecycle effects are not supported yet")
+                f.write_str("this runtime cannot route remote process lifecycle effects")
             }
             Self::UnroutableDestination => {
                 f.write_str("destination requires a BEAM resolver callback")

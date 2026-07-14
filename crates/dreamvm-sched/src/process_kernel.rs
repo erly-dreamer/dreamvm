@@ -808,7 +808,9 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Link { target } => {
-                            let resume = if self.table.link(&pid, &target) {
+                            let resume = if target.node() != self.table.local_node() {
+                                Resume::EffectRemoteUnsupported
+                            } else if self.table.link(&pid, &target) {
                                 Resume::EffectDone
                             } else {
                                 Resume::EffectNoProcess
@@ -820,21 +822,31 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Unlink { target } => {
-                            let _ = self.table.unlink(&pid, &target);
+                            let resume = if target.node() != self.table.local_node() {
+                                Resume::EffectRemoteUnsupported
+                            } else {
+                                let _ = self.table.unlink(&pid, &target);
+                                Resume::EffectDone
+                            };
                             self.fibers
                                 .get_mut(&pid)
                                 .expect("pending fiber exists")
-                                .resume = Resume::EffectDone;
+                                .resume = resume;
                             NativeFiberPark::Ready
                         }
                         Desire::Monitor { target, ref_ } => {
-                            if self.table.monitor(&pid, &target, ref_.clone()).is_none() {
-                                self.table.deliver_immediate_pid_down(&pid, &ref_, &target);
-                            }
+                            let resume = if target.node() != self.table.local_node() {
+                                Resume::EffectRemoteUnsupported
+                            } else {
+                                if self.table.monitor(&pid, &target, ref_.clone()).is_none() {
+                                    self.table.deliver_immediate_pid_down(&pid, &ref_, &target);
+                                }
+                                Resume::EffectDone
+                            };
                             self.fibers
                                 .get_mut(&pid)
                                 .expect("pending fiber exists")
-                                .resume = Resume::EffectDone;
+                                .resume = resume;
                             NativeFiberPark::Ready
                         }
                         Desire::Demonitor { ref_ } => {
@@ -1255,6 +1267,7 @@ impl Default for ProcessKernel {
 
 #[cfg(test)]
 mod tests {
+    use dreamvm_node_substrate::ProcessEffectAck;
     use dreamvm_process::SpawnOpts;
 
     use super::*;
@@ -1316,6 +1329,38 @@ mod tests {
 
         assert!(kernel.fiber_dest_is_remote(&destination));
         assert_eq!(kernel.resolve_fiber_dest(&destination), None);
+    }
+
+    #[test]
+    fn native_process_kernel_rejects_remote_lifecycle_effects() {
+        let mut kernel = ProcessKernel::new();
+        let from = kernel.table.spawn(SpawnOpts::default());
+        let remote = ErlPid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+
+        let (monitor_ack, monitor_rx) = ProcessEffectAck::channel();
+        let monitor_ref = ErlRef::new(kernel.table.local_node().clone(), 0, &[1, 0, 0])
+            .expect("valid monitor ref");
+        kernel.apply_host_op(HostOp::Monitor {
+            from: from.clone(),
+            target: HostMonitorTarget::Pid(remote.clone()),
+            ref_: monitor_ref,
+            ack: Some(monitor_ack),
+        });
+        assert_eq!(
+            monitor_rx.blocking_recv().expect("monitor ack"),
+            Err(ProcessEffectError::RemoteUnsupported)
+        );
+
+        let (link_ack, link_rx) = ProcessEffectAck::channel();
+        kernel.apply_host_op(HostOp::Link {
+            from,
+            to: remote,
+            ack: Some(link_ack),
+        });
+        assert_eq!(
+            link_rx.blocking_recv().expect("link ack"),
+            Err(ProcessEffectError::RemoteUnsupported)
+        );
     }
 }
 
