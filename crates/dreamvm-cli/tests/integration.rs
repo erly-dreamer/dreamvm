@@ -1436,9 +1436,12 @@ fn compatibility_launchers_match_the_pinned_tools() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(dream_build_help.contains("gleam export erlang-shipment"));
-    assert!(dream_build_words.contains(
-        "Explicit Mix tools, rebar3, and Gleam must be installed while assembling the executable"
-    ));
+    assert!(
+        dream_build_words
+            .contains("Omitted rebar3 and Gleam tools use the versions pinned by DREAM")
+    );
+    assert!(dream_build_words.contains("reuse it without the host installation"));
+    assert!(dream_build_words.contains("An explicit `tool` remains a build-host override"));
     assert!(
         dream_build_words.contains("resulting executable contains the produced OTP applications")
     );
