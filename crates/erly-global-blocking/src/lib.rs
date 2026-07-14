@@ -1,23 +1,17 @@
-//! Live client for the OTP `global` name-registration module.
+//! Blocking client for OTP `global` name-registry queries.
 //!
-//! Pairs with the sans-io codec in `erly-global` per ADR 0017: the codec
-//! owns the wire shapes and decoders; this crate owns the
-//! connection-driving client. A tool builder calls
-//! [`GlobalClient::connect`] and gets typed values back without hand-assembling
-//! RPC envelopes or per-reply term decoding.
-//!
-//! See `docs/crates/erly-global-blocking.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connects to a BEAM node over the Erlang distribution protocol and
+//! calls the `global` query BIFs with typed results. Owns the dist
+//! connection; each method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! use erly_global_blocking::{GlobalClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
-//! use erly_symbols::{Atom, NodeName};
+//! use erly_global_blocking::{
+//!     ConnectOptions, DFlags, GlobalClient, HandshakeIdentity, HandshakeRole,
+//! };
 //! use erly_etf::Term;
+//! use erly_symbols::{Atom, NodeName};
 //!
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
@@ -26,19 +20,67 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = GlobalClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
 //!
-//! let names = live.registered_names().unwrap();
-//! for n in &names {
-//!     eprintln!("name: {n:?}");
+//! let mut client = GlobalClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).unwrap();
+//!
+//! let names = client.registered_names().unwrap();
+//! for name in &names {
+//!     eprintln!("name: {name:?}");
 //! }
 //!
-//! let name = Term::Atom(Atom::from_utf8(b"my_server").unwrap());
-//! let pid = live.whereis_name(name).unwrap();
+//! let name = Term::Atom(Atom::known("my_server"));
+//! let pid = client.whereis_name(name).unwrap();
 //! eprintln!("whereis: {pid:?}");
 //!
-//! live.close();
+//! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! This crate is the blocking sibling in the `global` family. The
+//! sans-io codec ([`erly_global`]) owns the wire shapes and reply
+//! parsers; this crate owns the connection lifecycle and the
+//! request/reply round-trip. You call [`GlobalClient::connect`], invoke
+//! methods, and get typed values back without hand-assembling RPC
+//! envelopes.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, global, registered_names, [])` from an
+//! Erlang shell, except the reply is typed (`Vec<Term>` and
+//! `Option<Pid>` rather than raw terms).
+//!
+//! If you need async rather than blocking, use `erly-global-tokio`. If
+//! you need full protocol control (custom transport, pooling, etc.),
+//! use the [`erly_global`] codec directly.
+//!
+//! ## Main entry points
+//!
+//! - [`GlobalClient`] - the client handle. Construct via
+//!   [`GlobalClient::connect`] (standalone) or
+//!   [`GlobalClient::with_adapter`] (pre-existing transport).
+//! - **Query methods**: `registered_names`, `whereis_name`.
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec surface ([`erly_global::RpcEnvelope`],
+//! [`erly_global::GlobalError`], and the `encode_*` / `parse_*`
+//! functions) is re-exported so you do not need a separate
+//! `erly-global` dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-global` - the sans-io codec. Use directly if you drive your
+//!   own transport.
+//! - `erly-global-tokio` - async tokio sibling with the same API shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`GlobalClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! multiple callers need access.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
