@@ -32,8 +32,7 @@ pub enum CodeTokioClientError {
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3` lines 306-323). Propagated from
-    /// `erly_code::CodeError::BadRpc` and lifted top-level for consumer-uniform
-    /// retry logic across the `-tokio` family.
+    /// `erly_code::CodeError::BadRpc`.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call that returned the badrpc envelope.
@@ -64,7 +63,7 @@ pub enum CodeTokioClientError {
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]

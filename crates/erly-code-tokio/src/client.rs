@@ -61,24 +61,28 @@ impl CodeTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     /// Build a `CodeTokioClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`CodeTokioClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`CodeTokioClient::connect`] when the consumer already
+    /// holds an authenticated `(adapter, rpc, peer_info)` triple, letting
+    /// several client constructors share a single connection without
+    /// re-running EPMD lookup + dist handshake. Also the entry point
+    /// tests use to drive the lifecycle through a recording
+    /// `erly_otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(AsyncClient::spawn(adapter, rpc), peer_info)
     }
 
-    /// The per-call RPC timeout. Defaults to 5s.
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`CodeTokioClientError::RpcTimeout`]).
+    /// Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
     }
 
-    /// Set the per-call RPC timeout. Applies to every subsequent query.
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment: a short timeout for interactive use, a longer one for
+    /// slow operations. Applies to every subsequent query on this client.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.0.set_rpc_timeout(timeout);
     }
@@ -114,7 +118,12 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
 
     /// Query `code:which(Module)`.
     ///
-    /// Returns the source location of the given module's object code.
+    /// Returns the source location of the given module's object code:
+    /// - `Ok(Some(ModuleSource::File(path)))` for a file-loaded module.
+    /// - `Ok(Some(ModuleSource::Preloaded))` for a preloaded module.
+    /// - `Ok(Some(ModuleSource::CoverCompiled))` for a Cover-compiled module.
+    /// - `Ok(None)` when the module is not loaded and cannot be found on
+    ///   the code path (OTP returned `non_existing`).
     ///
     /// Reference: `lib/kernel/src/code.erl:1779-1789`.
     pub async fn which(&self, module: &Atom) -> Result<Option<ModuleSource>, CodeTokioClientError> {
@@ -139,9 +148,16 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     /// Query `code:purge(Module)`.
     ///
     /// **DESTRUCTIVE.** Removes old (replaced) code for `Module`. Any
-    /// process still executing old code is killed by the VM.
+    /// process still executing old code is killed by the VM. Use
+    /// `soft_purge` if you want to avoid killing processes.
     ///
-    /// Reference: `lib/kernel/src/code_server.erl:1202-1204`.
+    /// Returns `PurgeResult { did_kill: true }` when at least one process
+    /// running old code was killed during the purge;
+    /// `PurgeResult { did_kill: false }` when no processes needed to be
+    /// killed. Both are success.
+    ///
+    /// Reference: `lib/kernel/src/code.erl` `purge/1` -doc;
+    /// `lib/kernel/src/code_server.erl:1202-1204`.
     pub async fn purge(&self, module: &Atom) -> Result<PurgeResult, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_purge_call(module)).await?;
         parse_purge_reply(reply).map_err(Into::into)
@@ -151,13 +167,14 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
 
     /// Query `code:soft_purge(Module)`.
     ///
-    /// **DESTRUCTIVE, but safe.** Removes old code for `Module` only if no
-    /// process is currently executing it.
+    /// Removes old code for `Module` only when no process is currently
+    /// executing it. Unlike `purge`, this never kills processes.
     ///
     /// Returns:
-    /// - `Ok(SoftPurgeResult::Purged)` -- the purge succeeded.
-    /// - `Ok(SoftPurgeResult::BlockedByProcess)` -- NOT an error; the purge
-    ///   was skipped because a process is still using the old version.
+    /// - `Ok(SoftPurgeResult::Purged)`: the old code was removed.
+    /// - `Ok(SoftPurgeResult::BlockedByProcess)`: not an error; the purge
+    ///   was skipped because at least one process is still using the old
+    ///   version.
     ///
     /// Reference: `lib/kernel/src/code.erl:738-740`.
     pub async fn soft_purge(&self, module: &Atom) -> Result<SoftPurgeResult, CodeTokioClientError> {
@@ -167,9 +184,14 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
 
     // ----- module_status_all -----
 
-    /// Query `code:module_status/0` -- the bulk form.
+    /// Query `code:module_status/0`, the bulk form.
     ///
-    /// Returns the status for every module the code server tracks, in one RPC.
+    /// Returns the status (`NotLoaded | Loaded | Modified | Removed`) for
+    /// every module the code server tracks, in one RPC. The list is
+    /// non-empty in practice (preloaded modules alone produce dozens of
+    /// entries). Order is unspecified.
+    ///
+    /// Reference: `lib/kernel/src/code.erl` `code:module_status/0` (bulk form).
     pub async fn module_status_all(
         &self,
     ) -> Result<Vec<(Atom, ModuleStatus)>, CodeTokioClientError> {
@@ -181,7 +203,12 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
 
     /// Query `code:get_path/0`.
     ///
-    /// Returns the code server's current load path.
+    /// Returns the code server's current load path, an ordered list of
+    /// filesystem directories searched for `.beam` files. Empty in
+    /// principle (the wire allows it); in practice the live BEAM has at
+    /// least `kernel` and `stdlib` paths.
+    ///
+    /// Reference: `lib/kernel/src/code.erl` `code:get_path/0`.
     pub async fn get_path(&self) -> Result<Vec<String>, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_get_path_call()).await?;
         parse_get_path_reply(reply).map_err(Into::into)
@@ -191,7 +218,11 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
 
     /// Query `code:get_mode/0`.
     ///
-    /// Returns `CodeMode::Interactive` or `CodeMode::Embedded`.
+    /// Returns `CodeMode::Interactive` or `CodeMode::Embedded`. The mode is
+    /// fixed at boot via the `-mode` argument; this BIF is informational
+    /// and never mutates code-server state.
+    ///
+    /// Reference: `lib/kernel/src/code.erl` `code:get_mode/0`.
     pub async fn get_mode(&self) -> Result<CodeMode, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_get_mode_call()).await?;
         parse_get_mode_reply(reply).map_err(Into::into)

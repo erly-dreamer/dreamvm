@@ -1,14 +1,82 @@
-//! Async tokio client for `code:all_loaded/0`, `code:which/1`,
-//! `code:module_status/1`, `code:module_status_all/0`, `code:get_path/0`,
-//! `code:get_mode/0`, `code:purge/1`, and `code:soft_purge/1`.
+//! Async tokio client for OTP `code` server queries and mutations.
 //!
 //! The async counterpart of `erly-code-blocking`. Wraps the same sans-io
-//! codec (`erly-code`) via `AsyncClient` from `erly-rpc-tokio`.
+//! codec ([`erly_code`]) and exposes the same typed API, but each method
+//! is `async fn` driven over a tokio dist adapter.
 //!
-//! See `docs/crates/erly-code-tokio.md` for scope, DoD, and design notes.
+//! ## Quick start
 //!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! ```no_run
+//! use erly_code_tokio::{
+//!     CodeTokioClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//! };
+//! use erly_symbols::Atom;
+//! use erly_symbols::NodeName;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
+//! let mut client = CodeTokioClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).await?;
+//!
+//! for entry in client.all_loaded().await? {
+//!     eprintln!("module: {:?}", entry.module);
+//! }
+//!
+//! let source = client.which(&Atom::known("lists")).await?;
+//! eprintln!("lists source: {:?}", source);
+//!
+//! client.close().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! This crate mirrors `erly-code-blocking` method-for-method. The
+//! difference is runtime: the blocking client owns a thread and blocks on
+//! each call; this client drives the same codec over a tokio task and
+//! awaits each call. Use this when your application is already tokio-based
+//! and you want non-blocking BEAM introspection.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call(Node, code, all_loaded, [])` from inside a GenServer, where
+//! the caller's process is free to handle other messages while the RPC is
+//! in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`CodeTokioClient`] - the async client handle. Construct via
+//!   [`CodeTokioClient::connect`] (standalone) or
+//!   [`CodeTokioClient::with_adapter`] (pre-existing transport).
+//! - **Query methods** (all `async`): `all_loaded`, `which`,
+//!   `module_status`, `module_status_all`, `get_path`, `get_mode`.
+//! - **Mutation methods** (all `async`): `purge` (kills processes still
+//!   running old code), `soft_purge` (refuses to purge when a process is
+//!   still on the old version; returns `SoftPurgeResult::BlockedByProcess`).
+//! - `close` - async shutdown.
+//!
+//! The codec types are re-exported from [`erly_code`] so you do not need
+//! a separate dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-code-blocking` - blocking sibling with the same API.
+//! - `erly-code` - the sans-io codec shared by both clients.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public async
+//! methods are cancellation-safe: dropping the future leaves the client
+//! state consistent, though a cancellation mid-call may leave the peer-side
+//! code server with an in-flight request that will eventually time out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
