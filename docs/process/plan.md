@@ -70,7 +70,8 @@ topology policy.
 
 `just gate` now applies strict rustdoc warnings to every workspace library and
 proc macro. Shared OTP test discovery lives in `dreamvm-test-toolchain`; the
-remaining hardcoded test paths are being migrated in coherent groups.
+workspace's OTP-, Elixir-, and PTY-backed tests use it instead of naming one
+developer's installation paths.
 
 Use `just gate` before routine commits and `just preflight` at integration and
 release checkpoints. The durable milestone queue remains in

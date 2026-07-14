@@ -86,8 +86,9 @@ immutable baseline. Loose Mix build output can replace that baseline during
 development, and the checked rebar3 workflow compiles through the assembled OTP
 runtime before loading loose output. The checked Gleam workflow gives its
 external compiler only the assembled executable's BEAM commands, then loads the
-loose shipment. Phoenix-specific development coverage and complete offline
-toolchain acquisition are still being completed.
+loose shipment. An assembled Phoenix server also exercises request-driven code
+reload after source and resource changes. Complete offline toolchain and
+package acquisition are still being completed.
 
 The [assembly guide](../rust-interop/07-assembly.md) describes the supported
 project shapes. Current deployment constraints are kept in
