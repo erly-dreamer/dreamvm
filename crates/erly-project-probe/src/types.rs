@@ -1,7 +1,6 @@
 //! Public data types for `erly-project-probe`.
 //!
-//! All types are plain data (`Send + Sync + 'static`). No live handles,
-//! no async, no salsa.
+//! All types are plain data (`Send + Sync + 'static`) with no I/O.
 
 use std::path::PathBuf;
 
@@ -34,11 +33,11 @@ pub struct DepNode {
 /// What kind of version string the tool reported.
 ///
 /// Mix `deps.tree` reports the *requirement* declared in `mix.exs` (e.g.
-/// `~> 1.4`), not the resolved/pinned version -- the latter requires reading
-/// `mix.lock`, which is out of scope for this crate. rebar3 and gleam report
-/// the resolved pinned version. The Mix root line and Mix path-deps emit no
-/// version at all; those cases use `None`. Consumers must handle all three
-/// shapes.
+/// `~> 1.4`), not the resolved/pinned version. The locked version requires
+/// reading `mix.lock`, which is out of scope for this crate. rebar3 and
+/// gleam report the resolved pinned version. The Mix root line and Mix
+/// path-deps emit no version at all; those cases use `None`. Consumers
+/// must handle all three shapes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionSpec {
     /// The tool emitted no version for this node. Mix's root line and
@@ -53,9 +52,9 @@ pub enum VersionSpec {
 
 /// What the build tool said about where the dep came from.
 ///
-/// `Unknown` is forward-compat: any tag the build tool introduces post-pin
-/// shows up here rather than as a parse error, so a future tool release does
-/// not break consumers.
+/// `Unknown` carries the tag verbatim: any source tag a future tool
+/// release introduces shows up there rather than as a parse error, so
+/// consumers do not break when the tool adds a new source kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceTag {
     /// Hex package (default for Mix and rebar3 hex deps).
@@ -80,8 +79,8 @@ pub enum SourceTag {
     /// Mix's root line emits no source tag and the parser synthesises this
     /// to keep the root-node shape uniform across tools.
     ProjectApp,
-    /// Verbatim tag string (forward-compat for tags we don't classify yet,
-    /// e.g. a future Mix `"hex package, override"`).
+    /// Verbatim tag string for source tags not yet classified (e.g. a
+    /// future Mix `"hex package, override"`).
     Unknown(String),
 }
 

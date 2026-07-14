@@ -6,9 +6,8 @@
 //!
 //! This module decodes those sequences to their corresponding UTF-8 code
 //! points. Sequences that cannot be decoded (malformed hex, code point outside
-//! U+0000..=U+10FFFF, lone surrogates) are passed through verbatim so the
-//! parser always sees a valid string; format drift shows up as oracle mismatches
-//! rather than panics.
+//! U+0000..=U+10FFFF, lone surrogates) are passed through verbatim, so the
+//! parser never panics on unexpected input.
 
 /// Decode all `\x{NNNN}` escape sequences in `input` to their UTF-8
 /// representations. Any sequence that cannot be decoded is emitted verbatim

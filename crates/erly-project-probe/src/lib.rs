@@ -1,46 +1,78 @@
-//! `erly-project-probe`: subprocess adapter for authoritative BEAM dependency
-//! trees.
+//! Capture authoritative dependency trees from BEAM build tools.
 //!
-//! Shells out to `mix deps.tree`, `rebar3 tree`, and `gleam deps tree` /
-//! `gleam deps list` to capture the dependency trees that the build tools
-//! themselves resolve. Where `erly-project` discovers project layout via
-//! filesystem heuristics with no subprocess invocation, this crate requires
-//! the relevant tool to be on `PATH`.
+//! Shells out to `mix deps.tree`, `rebar3 tree`, and
+//! `gleam deps tree` / `gleam deps list` and parses their output into
+//! typed [`DepTree`] values. Each tool also has a pure parser that takes
+//! already-captured text, so recorded output can be parsed without the
+//! toolchain installed.
 //!
-//! # Quick start
+//! ## Quick start
 //!
-//! ```no_run
-//! use std::path::Path;
-//! use erly_project_probe::{mix_deps_tree, rebar3_tree, gleam_deps_tree, gleam_deps_list};
+//! Parse a captured `mix deps.tree` dump with no toolchain required:
 //!
-//! // Mix project
-//! let tree = mix_deps_tree(Path::new("/path/to/my_mix_project")).unwrap();
-//! println!("root: {}", tree.root.name);
-//!
-//! // rebar3 project
-//! let tree = rebar3_tree(Path::new("/path/to/my_rebar3_project")).unwrap();
-//!
-//! // Gleam project
-//! let tree = gleam_deps_tree(Path::new("/path/to/my_gleam_project")).unwrap();
-//! let list = gleam_deps_list(Path::new("/path/to/my_gleam_project")).unwrap();
 //! ```
+//! use erly_project_probe::parse_mix_deps_tree;
 //!
-//! # Pure parsers
-//!
-//! Each wrapper has a corresponding pure parser that takes captured tool
-//! output as a `&str`. Use these in tests or sandboxed environments without
-//! a toolchain available.
-//!
-//! ```no_run
-//! use erly_project_probe::{parse_mix_deps_tree, parse_rebar3_tree};
-//!
-//! let text = r#"my_app
-//! |-- jason ~> 1.4 (Hex package)
-//! `-- plug ~> 1.16 (Hex package)
-//! "#;
+//! let text = "my_app\n|-- jason ~> 1.4 (Hex package)\n`-- plug ~> 1.16 (Hex package)\n";
 //! let tree = parse_mix_deps_tree(text).unwrap();
 //! assert_eq!(tree.root.children.len(), 2);
 //! ```
+//!
+//! Run the tool against a live project:
+//!
+//! ```no_run
+//! use std::path::Path;
+//! use erly_project_probe::mix_deps_tree;
+//!
+//! let tree = mix_deps_tree(Path::new("/path/to/my_mix_project")).unwrap();
+//! println!("root: {}", tree.root.name);
+//! ```
+//!
+//! ## Background
+//!
+//! BEAM projects use one of three build tools: Mix (Elixir), rebar3
+//! (Erlang), or gleam (Gleam). Each can print its resolved dependency
+//! tree to stdout. Rather than re-implement dependency resolution in
+//! Rust (each tool has its own lockfile format, override rules, and
+//! source-tag grammar), this crate asks the tool itself to resolve and
+//! then parses what it prints.
+//!
+//! If you are coming from Rust and have not worked with BEAM build
+//! tools: Mix, rebar3, and gleam are the Cargo equivalents for their
+//! respective languages, and their `deps.tree` / `tree` commands play
+//! the same role as `cargo tree`.
+//!
+//! ## Main entry points
+//!
+//! - [`probe_deps`] - dispatch on an `erly_project::Project` value,
+//!   picking the right tool from its detected build tool.
+//! - [`mix_deps_tree`] / [`parse_mix_deps_tree`] - subprocess wrapper
+//!   and pure parser for `mix deps.tree --format=plain`.
+//! - [`rebar3_tree`] / [`parse_rebar3_tree`] - subprocess wrapper and
+//!   pure parser for `rebar3 tree`.
+//! - [`gleam_deps_tree`] / [`gleam_deps_list`] and their `parse_*`
+//!   siblings - subprocess wrappers and parsers for gleam's
+//!   `deps tree` and `deps list`.
+//! - [`DepTree`] / [`DepNode`] - the typed tree every parser returns.
+//! - [`ProbeError`] / [`ParseError`] - typed errors for subprocess and
+//!   parse failures.
+//!
+//! ## Related crates
+//!
+//! - `erly-project` - filesystem-only project discovery (which tool,
+//!   which root, which source files). This crate adds the subprocess
+//!   layer: given a `Project` from `erly-project`, call [`probe_deps`]
+//!   to get its dependency tree.
+//!
+//! ## Runtime stance and limitations
+//!
+//! The subprocess wrappers are blocking (`std::process::Command`); no
+//! async runtime. The pure parsers are standalone and need no I/O. The
+//! relevant build tool must be on `PATH` for the subprocess wrappers.
+//!
+//! Version reporting differs per tool: Mix reports the requirement from
+//! `mix.exs` (e.g. `~> 1.4`), not the locked version; rebar3 and gleam
+//! report the resolved pinned version.
 
 pub mod error;
 pub mod types;
