@@ -30,40 +30,43 @@ const NOT_PROPERLY_CLOSED: u32 = 0;
 /// Closed-properly flag from the header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClosedStatus {
-    /// `?CLOSED_PROPERLY = 1`. File closed cleanly.
+    /// File closed cleanly (`closed_properly = 1`).
     ClosedProperly,
-    /// `?NOT_PROPERLY_CLOSED = 0`. File open or process crashed.
+    /// File was open or the writer process crashed
+    /// (`closed_properly = 0`).
     NotProperlyClosed,
 }
 
-/// DETS table type, per `dets.hrl` codes 1, 2, 3.
+/// DETS table type. OTP records this in the header as a code:
+/// 1 = set, 2 = bag, 3 = duplicate_bag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableType {
-    /// `?SET = 1`.
+    /// Each key holds at most one object (OTP code 1).
     Set,
-    /// `?BAG = 2`.
+    /// Each key holds a set of objects, duplicates collapsed
+    /// (OTP code 2).
     Bag,
-    /// `?DUPLICATE_BAG = 3`.
+    /// Each key holds a list of objects, duplicates kept
+    /// (OTP code 3).
     DuplicateBag,
 }
 
-/// Hash function recorded in the file header, per `dets_v9.erl`
-/// `?PHASH = 0`, `?PHASH2 = 1`.
+/// Hash function recorded in the file header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashMethod {
-    /// `0`. R8 / R9 portable-hash. Deprecated.
+    /// R8 / R9 portable hash (OTP code 0). Deprecated.
     Phash,
-    /// `1`. R10+ portable-hash-2.
+    /// R10+ `erlang:phash2` (OTP code 1).
     Phash2,
 }
 
-/// Parsed DETS v9 file header. All fields surfaced verbatim
-/// from disk; no computed accessors at v0.1.
+/// Parsed DETS v9 file header. All fields are surfaced verbatim
+/// from disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetsHeader {
     /// On-disk position of the free-lists section.
     pub freelist_pos: u32,
-    /// Magic cookie. `MAGIC` (`0x0abcdef`) for a valid file.
+    /// Magic cookie. `0x0abcdef` for a valid file.
     pub cookie: u32,
     /// Closed-properly flag.
     pub closed_properly: ClosedStatus,

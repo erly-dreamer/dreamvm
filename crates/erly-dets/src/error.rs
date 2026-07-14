@@ -22,8 +22,9 @@ pub enum DetsError {
         /// Minimum required length.
         needed: usize,
     },
-    /// Magic cookie did not match `?MAGIC = 0x0abcdef`. Either the
-    /// bytes are not a DETS file or the file is some other format.
+    /// Magic cookie did not match the DETS magic value
+    /// (`0x0abcdef`). Either the bytes are not a DETS file or the
+    /// file is some other format.
     #[error("not a DETS file (cookie 0x{cookie:08x} != 0x0abcdef)")]
     NotADetsFile {
         /// The observed cookie value.
@@ -47,16 +48,16 @@ pub enum DetsError {
         /// The observed hash-method code.
         code: u32,
     },
-    /// `closed_properly` flag was neither 0 (`?NOT_PROPERLY_CLOSED`)
-    /// nor 1 (`?CLOSED_PROPERLY`). OTP rejects this as a corrupt
-    /// header rather than an unclosed file.
+    /// `closed_properly` flag was neither 0 nor 1. OTP rejects this
+    /// as a corrupt header rather than an unclosed file.
     #[error("invalid DETS closed_properly code {code} (must be 0 or 1)")]
     InvalidClosedFlag {
         /// The observed closed_properly value.
         code: u32,
     },
-    /// `closed_properly` flag was zero. Strict parser rejects;
-    /// `parse_permissive` surfaces.
+    /// `closed_properly` flag was zero. Strict [`parse`](crate::parse)
+    /// rejects with this error; [`parse_permissive`](crate::parse_permissive)
+    /// surfaces the file for inspection.
     #[error("DETS file was not closed properly (consumer may retry with parse_permissive)")]
     NotClosed,
     /// Trailer self-consistency check failed: the 4-byte trailer
@@ -126,7 +127,8 @@ pub enum DetsError {
     },
     /// The v9(c) header MD5 digest did not match the recomputed value.
     /// v9(a) and v9(b) files (where the stored digest is all-zero) never
-    /// trigger this error; `verify_header_md5` is a no-op for them.
+    /// trigger this error; [`DetsFile::verify_header_md5`](crate::DetsFile::verify_header_md5)
+    /// is a no-op for them.
     #[error("DETS header MD5 mismatch")]
     Md5Mismatch {
         /// The 16-byte digest as stored in the file header (offset 168).

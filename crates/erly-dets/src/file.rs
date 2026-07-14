@@ -47,10 +47,10 @@ impl<'a> DetsFile<'a> {
         self.bytes
     }
 
-    /// Iterate every active object in slot order. Free
-    /// collections are skipped silently. The iterator yields
-    /// `Err` per-object for malformed payloads (it does not
-    /// stop on the first error; consumers decide).
+    /// Iterate every active object in slot order. Free collections
+    /// are skipped silently. The iterator yields `Err` per-object
+    /// for malformed payloads (it does not stop on the first
+    /// error; consumers decide whether to halt).
     pub fn objects(&self) -> impl Iterator<Item = Result<DetsObject, DetsError>> + '_ {
         ObjectIter::new(self)
     }
@@ -58,20 +58,22 @@ impl<'a> DetsFile<'a> {
     /// Verify the v9(c) header MD5 digest.
     ///
     /// v9(a) and v9(b) files store all-zero bytes at the MD5 field.
-    /// OTP short-circuits on `has_md5 = false` (`dets_v9.erl` line 515)
-    /// and so do we: if `header.md5 == [0; 16]` this returns `Ok(())`
-    /// immediately without computing anything.
+    /// OTP short-circuits on `has_md5 = false` (`dets_v9.erl` line
+    /// 515) and so does this method: if `header.md5 == [0; 16]` it
+    /// returns `Ok(())` immediately without computing anything.
     ///
     /// For v9(c) and later files the digest covers the byte span
     /// `bytes[12..168]` (156 bytes), which excludes the leading
-    /// `FreelistsPointer`, `Cookie`, and `ClosedProperly` fields as well
-    /// as the MD5 field itself and the trailing `FlBase` word --
-    /// per `dets_v9.erl` line 477 and `dets.hrl` defines:
-    /// `?HEADSZ(188) - ?MD5SZ(16) - ?FL_BASE(4) - 12 = 156`.
+    /// freelist pointer, cookie, and `closed_properly` fields, as
+    /// well as the MD5 field itself and the trailing `fl_base`
+    /// word. The 156-byte length follows from the OTP header
+    /// layout: `HEADSZ (188) - MD5SZ (16) - FL_BASE (4) - 12`.
     ///
-    /// Returns `Err(DetsError::Md5Mismatch { stored, computed })` when
-    /// the stored and recomputed digests differ; callers format the byte
-    /// arrays as needed for diagnostics.
+    /// # Errors
+    ///
+    /// Returns [`DetsError::Md5Mismatch`] `{ stored, computed }`
+    /// when the stored and recomputed digests differ; callers
+    /// format the byte arrays for diagnostics as needed.
     pub fn verify_header_md5(&self) -> Result<(), DetsError> {
         let stored = self.header.md5;
         if stored == [0u8; 16] {
@@ -92,19 +94,36 @@ impl<'a> DetsFile<'a> {
 /// `closed_properly = NotProperlyClosed`, trailer mismatches, and
 /// header MD5 digest mismatches (for v9(c)/v9(d) files where the
 /// stored MD5 is non-zero). Matches OTP's `dets:open_file/2` ->
-/// `dets_v9.erl::check_file_header/2` lines 532-534 behaviour.
-/// Consumers wanting to inspect a possibly-corrupt file call
-/// [`parse_permissive`].
+/// `dets_v9:check_file_header/2` behavior.
+///
+/// Consumers wanting to inspect a possibly-corrupt file (one OTP
+/// would refuse to open) call [`parse_permissive`].
+///
+/// # Errors
+///
+/// Returns [`DetsError::NotClosed`] when the file was not closed
+/// cleanly, [`DetsError::TrailerMismatch`] when the trailing file
+/// size word is inconsistent with the recorded base offset, and
+/// [`DetsError::Md5Mismatch`] when the recomputed header digest
+/// differs from the stored value.
 pub fn parse(bytes: &[u8]) -> Result<DetsFile<'_>, DetsError> {
     parse_inner(bytes, /* permissive = */ false)
 }
 
 /// Permissive variant of [`parse`]. Accepts files with
-/// `NotProperlyClosed`, trailer mismatches, and MD5 digest
-/// mismatches; the caller inspects `header().closed_properly` to
-/// discover the unclosed condition, and may call
-/// `verify_header_md5()` explicitly if it needs to distinguish
-/// corruption from a v9(a)/v9(b) file.
+/// [`ClosedStatus::NotProperlyClosed`], trailer mismatches, and
+/// MD5 digest mismatches; the caller inspects
+/// [`DetsFile::header`] -> `closed_properly` to discover the
+/// unclosed condition, and may call [`DetsFile::verify_header_md5`]
+/// explicitly to distinguish corruption from a v9(a)/v9(b) file
+/// with no stored digest.
+///
+/// # Errors
+///
+/// Still returns structural errors that mean the bytes are not a
+/// DETS file at all: [`DetsError::HeaderTruncated`],
+/// [`DetsError::NotADetsFile`], [`DetsError::BadVersion`], and
+/// similar header-shape failures.
 pub fn parse_permissive(bytes: &[u8]) -> Result<DetsFile<'_>, DetsError> {
     parse_inner(bytes, /* permissive = */ true)
 }
