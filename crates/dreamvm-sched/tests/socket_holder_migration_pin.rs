@@ -1,30 +1,28 @@
-//! Socket-holder migration -- the R6 serving scaler (2026-07-01).
+//! Socket-owner migration follows process residency.
 //!
 //! Connection-handler processes hold a live socket resource, so for
 //! per-connection serving work to scale off the acceptor scheduler they must be
-//! able to migrate. The earlier v0.6 pin (`holds_scheduler_bound_io` declined a
-//! socket owner) was over-conservative: it assumed the socket's reader task and
-//! `prim_inet:async_accept/2` completion routing were bound to the origin
-//! scheduler. They are not -- there is ONE shared multi-thread tokio runtime,
+//! able to migrate. A socket's reader task and `prim_inet:async_accept/2`
+//! completion routing are not bound to the origin scheduler. There is one shared
+//! multi-thread Tokio runtime,
 //! scheduler threads only `Handle::enter()` it, and active-mode delivery +
-//! async-accept completion are drained per-scheduler FILTERED on actual
-//! residency (`drain_where`), so they FOLLOW the process across a re-home. The
-//! socket arms of `holds_scheduler_bound_io` were removed; the port arm stays
-//! (OTP `ERTS_RUNQ_BOUND_FLAG`), and the one genuinely scheduler-bound case (an
-//! in-flight trap) stays pinned by `Process::is_migratable` (`!= TrapWaiting`),
-//! which `grant_migration` ANDs in.
+//! async-accept completion are drained per scheduler and filtered on actual
+//! residency (`drain_where`), so they follow the process across a move. Port
+//! ownership remains scheduler-bound (OTP `ERTS_RUNQ_BOUND_FLAG`), and a process
+//! with an in-flight trap remains pinned by `Process::is_migratable`.
 //!
-//! These tests drive the M1 handoff directly (the way `migration_handoff.rs`
-//! does) rather than waiting for steal-on-idle to probe:
+//! These tests drive the migration handoff directly rather than waiting for
+//! steal-on-idle to probe:
 //!
 //! - A process P that OWNS a real listener resource (registered in the live
-//!   `LISTENER_TABLE` via the inet test seam) and is parked in `receive` (NOT
-//!   mid-trap) is the target of a `MigrateRequest`. The victim must now GRANT it
+//!   `LISTENER_TABLE` via the inet test seam) and is parked in `receive`, not
+//!   mid-trap, is the target of a `MigrateRequest`. The victim must grant it
 //!   -- P moves to the thief. Delivery follows via the residency-filtered drain
 //!   (proven end-to-end by the `cluster` / `liveview_deep_wire` serving
-//!   acceptance). This is RED before the relax (the old pin declined P).
-//! - A control process Q that owns NO socket is the target of the same request.
-//!   The victim GRANTS it too -- the relax did not change ordinary migration.
+//!   acceptance).
+//! - A control process Q that owns no socket is the target of the same request.
+//!   The victim grants it too, showing that socket ownership follows the same
+//!   migration contract as ordinary process state.
 //!
 //! The residual pins (a `TrapWaiting` process, a port owner) are covered by
 //! `Process::is_migratable`'s own unit test and the port arm respectively.

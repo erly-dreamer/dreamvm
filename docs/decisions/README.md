@@ -27,7 +27,7 @@ supersede older ones.
 - [0019 -- Gate-2 perf-bar reframe: per-class floor + application-aggregate gate](0019-gate2-bar-reframe-and-phase05-gate.md) (accepted; milestone arc + latency bar in 0020)
 - [0020 -- Milestone arc v0.6 -> v0.9 + the v0.6 perf bar as perceptible-latency](0020-milestone-arc-v06-to-v09-and-latency-bar.md) (accepted; extends 0019)
 - [0021 -- Necessary-FFI unsafe carve-out (distinct from ADR-0009 perf-unsafe)](0021-necessary-ffi-unsafe-carve-out.md) (accepted; relates to 0009)
-- [0022 -- Decouple message delivery from scheduler placement](0022-decouple-delivery-from-scheduler-placement.md) (proposed; the steal re-enabler)
+- [0022 -- Decouple message delivery from scheduler placement](0022-decouple-delivery-from-scheduler-placement.md) (landed; root-cause correction recorded)
 - [0023 -- v0.7 performance goal: parity-or-best-safe-Rust (drop the 1.5x ceiling)](0023-v07-performance-goal.md) (accepted; supersedes the v0.6 1.5x bar of 0019/0020)
 - [0024 -- `unsafe-jit` is DEFAULT-ON in the shipped binary](0024-unsafe-jit-default-on.md) (accepted; amends 0009's default-off posture for the JIT feature -- evidence gate met)
 - [0025 -- Rust-native NIF boundary as the spine; no general C `erl_nif` ABI](0025-rust-native-nif-boundary.md) (accepted; the NIF-0 decision -- curated shim trigger-gated as a future ADR)

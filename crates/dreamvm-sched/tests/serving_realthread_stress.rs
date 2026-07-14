@@ -1,64 +1,46 @@
-//! HOP 8: the REAL-THREAD, fault-injection stress rig for the serving steal-flip
-//! orphan (`docs/perf/experiments/serving-multisched-stall.md`).
+//! Real-thread fault-injection coverage for migration delivery and wakeup.
 //!
 //! Gated on the `fault-inject` feature: the injection hooks this rig drives are
-//! compiled OUT of the default build (the shipped scheduler hot path stays
-//! hook-free), so the rig body (the [`rig`] module) only compiles + runs under that
-//! feature. Under the default features this is an empty test binary. Run it with:
+//! absent from the default build, so the [`rig`] module only compiles and runs
+//! under that feature. Under the default features this is an empty test binary.
+//! Run it with:
 //!
 //! ```text
 //! cargo test -p dreamvm-sched --features fault-inject --test serving_realthread_stress
 //! ```
 //!
-//! # What the seven prior hops did, and why this is different
+//! # Scenario
 //!
-//! The serving steal-flip trips a ~1/36k migration-gated orphaned `gen_server:call`
-//! reply: the reply is delivered, ingested and converted correctly (alias active),
-//! staged in the mailbox at `save_ptr == tail`, but the parked selective `receive`
-//! is never re-scanned -- so it surfaces ~27ms late in `handle_info` (a LOST
-//! WAKEUP, not a lost message). Seven hops proved every MODELED slice robust:
-//! single-stepped strand tests (a single-thread model) and `loom` (an exhaustive
-//! model of a simplified thread/memory model). HOP 7's decisive lesson: `loom`'s
-//! first cut modelled the wake as a bare `AtomicBool` and went falsely RED -- an
-//! artifact that vanished under the real `Mutex`-backed channel. The model
-//! *abstracts away the real timing*. So if the orphan is real, it lives in
-//! genuine real-thread timing the models cannot capture.
-//!
-//! # What this rig does (the tool the prior hops did NOT try)
-//!
-//! Three REAL `Scheduler`s on three REAL OS threads, wired exactly as production
+//! Three schedulers run on three OS threads, wired as production is
 //! (`build_with_home_of` installs the cross-scheduler outbox + the ADR-0022 inbox
 //! directory + the migration-stable producers + the steal state + the wakers).
-//! Per iteration it drives the EXACT live shape, with each actor on its own thread
-//! so they genuinely race:
+//! Per iteration each actor runs on its own thread:
 //!
-//!   * scheduler 0 (the victim `X`) spawns a fresh CONSUMING receiver `A` parked in
+//!   * scheduler 0 (the victim `X`) spawns a fresh consuming receiver `A` parked in
 //!     a `receive` (the gen-call caller awaiting its reply);
 //!   * scheduler 1 (the thief `Y`) requests a steal of `A` (the real
 //!     `MigrateRequest` -> `grant_migration` -> pack -> route -> `install_migration`
 //!     handoff, executed across the X and Y threads);
-//!   * scheduler 2 (the replier `Z`) sends the reply to `A` via the REAL
+//!   * scheduler 2 (the replier `Z`) sends the reply to `A` via the production
 //!     cross-scheduler producer path (`try_route_cross_sched` ->
 //!     `deliver_cross_sched_via_producer`: stage into `A`'s producer + post the
 //!     payload-free `Wake` to `A`'s resolved home);
 //!
-//! all three fired concurrently so the reply/wake races the migration handoff. Then
-//! it drives every scheduler to GLOBAL QUIESCENCE and checks the orphan directly:
+//! All three fire concurrently so the reply and wake race the migration handoff.
+//! The rig then drives every scheduler to quiescence and checks the result:
 //! at true quiescence a correctly-delivered reply must have woken `A`, so `A` ran
-//! its `receive`, consumed the reply, and EXITED. If `A` is still resident and
-//! parked (`Waiting`) with the reply sitting in its mailbox, its wakeup was LOST --
-//! nothing else will ever wake it. That is the orphan, and quiescence makes the
-//! detection timing-free (no 27ms threshold, no flake).
+//! its `receive`, consumed the reply, and exited. If `A` is still resident and
+//! parked (`Waiting`) with the reply sitting in its mailbox, its wakeup was lost;
+//! nothing else will wake it. Quiescence makes the detection timing-independent.
 //!
-//! # Fault injection widens the 1/36k window to ~1/N
+//! # Fault injection
 //!
-//! `dreamvm_resources::fault_inject` stalls (never reorders) the calling thread at
-//! the exact suspect seams the prior hops flagged -- stage-vs-wake, migration
-//! transit, the status-flip-vs-wake TOCTOU, and wake-vs-ingest. A sweep arms each
-//! point in turn (and a couple together) so the losing interleaving, if it exists,
-//! happens frequently enough to root-cause. A correct implementation is robust to
-//! arbitrary delays at these points; a delay that produces an orphan reveals a real
-//! ordering bug, it does not create one.
+//! `dreamvm_resources::fault_inject` stalls, but never reorders, the calling thread
+//! at stage-vs-wake, migration transit, the status-flip-vs-wake TOCTOU, and
+//! wake-vs-ingest. A sweep arms each
+//! point in turn and in selected pairs. A correct implementation is robust to
+//! arbitrary delays at these boundaries; a delay that strands a reply exposes an
+//! ordering bug rather than creating one.
 
 /// The whole rig, gated on `fault-inject` so the default build is an empty test
 /// binary (and the shipped hot path carries no injection hooks). `#[test]`
@@ -656,13 +638,12 @@ mod rig {
         );
     }
 
-    /// TEETH CHECK (negative control): with the migration wakeup deliberately
-    /// SWALLOWED (`fault_inject::set_swallow_migration_wakes`), a reply delivered via
+    /// Negative control: with the migration wakeup deliberately swallowed
+    /// (`fault_inject::set_swallow_migration_wakes`), a reply delivered via
     /// the migration re-ingest / stale-home-wake path lands in the mailbox but its
     /// wakeup is dropped -- the exact lost-wakeup orphan the investigation hunts. This
-    /// MUST produce orphans; if it does not, the rig cannot see the class and the green
-    /// sweep above would be vacuous. This is the real-thread analogue of HOP 7's loom
-    /// `#[should_panic]` swallowed-flip control that proved that harness had teeth.
+    /// must produce orphans; otherwise the rig cannot observe the failure class and
+    /// the successful sweep above would be vacuous.
     #[test]
     fn teeth_check_swallowed_migration_wake_orphans_the_parked_receiver() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

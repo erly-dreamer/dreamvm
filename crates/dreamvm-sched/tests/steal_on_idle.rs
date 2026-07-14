@@ -119,9 +119,8 @@ fn imbalanced_workload_redistributes_across_idle_siblings() {
     assert_eq!(set.len(), N);
 
     let mut schedulers = set.into_schedulers();
-    // Steal-on-idle: opt IN to exercise the migration mechanism. Production
-    // defaults it OFF (ADR 0022 placement-only bridge -- migration is not yet
-    // FIFO-safe), so harnesses that test the mechanism enable it explicitly.
+    // Enable stealing explicitly so the test states the policy it exercises
+    // rather than depending on the production default.
     for s in schedulers.iter_mut() {
         s.set_steal_enabled(true);
     }

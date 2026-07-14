@@ -302,8 +302,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// The victim scheduler calls this under its `&mut` to lift the `Task<P>`
     /// (interp execution state) out of its pool so the records can be packed into
     /// a migration handoff. Scrubs the pid from the run queue and the membership
-    /// set, exactly as [`remove_task`] does,
-    /// but RETURNS the owned `Task` instead of dropping it.
+    /// set, exactly as [`remove_task`] does, but returns the owned `Task` instead
+    /// of dropping it.
     ///
     /// Returns `None` if the pid has no task here (already migrated, exited, or
     /// never local) -- the victim then declines the migration request.
@@ -327,8 +327,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     ///
     /// The thief scheduler calls this under its `&mut` to seat a `Task<P>` it
     /// received in a migration handoff. The task is inserted into the task map;
-    /// the pid is enqueued on the run queue
-    /// (at the task's stored priority) iff `runnable` -- a migrated runnable
+    /// the pid is enqueued on the run queue (at the task's stored priority) iff
+    /// `runnable` -- a migrated runnable
     /// process resumes at the thief's next slot, a parked one waits to be woken.
     ///
     /// `now_slot` is the thief's current slot-clock value; it is stamped onto the

@@ -126,9 +126,8 @@ fn balanced_workload_redistributes() {
     assert_eq!(set.len(), N);
 
     let mut schedulers = set.into_schedulers();
-    // Steal-on-idle: opt IN to exercise the redistribution mechanism. Production
-    // defaults it OFF (ADR 0022 placement-only bridge); this oracle tests the
-    // mechanism, so it enables it explicitly.
+    // Enable stealing explicitly so the oracle states the policy it exercises
+    // rather than depending on the production default.
     for s in schedulers.iter_mut() {
         s.set_steal_enabled(true);
     }
@@ -383,8 +382,8 @@ fn producer_consumer_redistributes_under_push_rebalance() {
         }),
     );
     let mut schedulers = set.into_schedulers();
-    // Steal-on-idle / push-rebalance: opt IN (production defaults it OFF per ADR
-    // 0022's placement-only bridge; this oracle tests the mechanism).
+    // Enable steal-on-idle and push-rebalance explicitly so this oracle does not
+    // depend on the production default.
     for s in schedulers.iter_mut() {
         s.set_steal_enabled(true);
     }

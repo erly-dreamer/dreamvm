@@ -1,22 +1,20 @@
-//! Decoupled-delivery prototype: the outer/inner `Inbox` split (ADR 0022).
+//! Loom model of the outer/inner `Inbox` split from ADR 0022.
 //!
 //! # What this is, and is not
 //!
-//! This is the LOOM RISK-RETIREMENT prototype for ADR 0022's decoupled
-//! delivery. The real `Inbox` lives in `dreamvm-process` (a higher layer that
-//! cannot build under `--cfg loom` -- it pulls tokio transitively). This module
-//! is a SELF-CONTAINED model of the one load-bearing change: splitting the
-//! single-threaded arrival-ordered deque into an OUTER thread-safe producer end
-//! plus the existing INNER consumer deque, joined by an [`DecoupledInbox::ingest`]
+//! The real `Inbox` lives in `dreamvm-process`, a higher layer that cannot build
+//! under `--cfg loom` because it pulls Tokio transitively. This module is a
+//! self-contained model of the concurrency-sensitive boundary: splitting the
+//! single-threaded arrival-ordered deque into an outer thread-safe producer end
+//! plus the existing inner consumer deque, joined by an [`DecoupledInbox::ingest`]
 //! that folds the outer buffer onto the inner tail before each receive scan.
 //!
 //! It is NOT wired into the real VM and reroutes nothing. Its job is to let
 //! loom harness #1 (`tests/loom_decoupled_inbox.rs`) explore every interleaving
 //! of concurrent producers against a consumer that ingests + runs a selective
-//! receive, and PROVE the riskiest unknown the scoping lane named:
-//!
-//! > `ingest()` must preserve the in-place signal->message arrival fold + the
-//! > `save_ptr` selective-receive invariants UNDER CONCURRENT ENQUEUE.
+//! receive. It checks that `ingest()` preserves the in-place signal-to-message
+//! arrival fold and the `save_ptr` selective-receive invariants under concurrent
+//! enqueue.
 //!
 //! # Faithfulness to the real `Inbox`
 //!
@@ -28,14 +26,14 @@
 //! and `discard_signal_slot` for the deferred save-pointer settle. The payloads
 //! are minimal stand-ins (`producer`/`seq` markers instead of `Term`s) because
 //! loom executes no bytecode; the markers are what make per-producer FIFO and
-//! arrival position OBSERVABLE in the assertions.
+//! arrival position observable in the assertions.
 //!
-//! The KEY structural claim under test: all cross-thread concurrency is confined
-//! to the OUTER `Arc<Mutex<Vec<Entry>>>` (the same `Channel`-grade transport
+//! The structural claim under test is that all cross-thread concurrency is confined
+//! to the outer `Arc<Mutex<Vec<Entry>>>` (the same `Channel`-grade transport
 //! already loom-proven in `cross_sched`). `ingest()` is the single point that
-//! moves entries outer -> inner, and it only ever APPENDS at the inner tail. The
+//! moves entries outer -> inner, and it only ever appends at the inner tail. The
 //! `save_ptr` arithmetic and the signal->message fold operate on the inner deque
-//! AFTER ingest and are therefore strictly single-threaded -- byte-identical to
+//! after ingest and are therefore strictly single-threaded -- byte-identical to
 //! today. If that claim holds, loom finds no losing/duplicating/reordering
 //! interleaving. If it does not, loom surfaces the exact one.
 

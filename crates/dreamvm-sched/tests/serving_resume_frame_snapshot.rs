@@ -1,35 +1,19 @@
-//! Serving-flip HOP 13: does a REAL caller parked in a *selective* `receive`
-//! keep its resume frame -- the continuation IP plus the Y-register holding the
-//! awaited reference -- bit-identically across a cross-scheduler migration MOVE?
+//! Selective-receive resume frames survive cross-scheduler migration.
 //!
-//! # The seam HOP 8 never exercised
+//! A caller parked in `gen_server:call`-style selective receive keeps both its
+//! continuation instruction and the Y-register containing the awaited reference.
+//! Corrupting either value can leave a delivered reply unmatched in the mailbox.
 //!
-//! The serving core-scale flip (`serving_steal_enabled()`) has been blocked
-//! twelve hops by a ~1/36k migration-gated `gen_server:call` orphan. HOP 11-12's
-//! real-daemon capture localized it precisely: the owner mints a `{alias,
-//! demonitor}` alias, PARKS in a selective gen:call receive, and after a
-//! migration RESUMES at a COHERENT-BUT-WRONG receive frame -- awaiting a DIFFERENT
-//! ref than the one whose reply arrived. The reply is peeked (`held=true`) but
-//! re-parked, orphaning to the main loop's `handle_info`; the alias leaks.
+//! # Scenario
 //!
-//! HOP 8's 320k-migration real-thread rig used a SYNTHETIC receiver -- a
-//! match-ANY `receive Msg -> ok` (`serving_realthread_stress.rs`). It never
-//! exercised a REAL selective receive whose match is gated on a reference bound in
-//! a Y-register (the `Mref` the gen:call awaits). So the one link HOP 11-12 named
-//! -- the parked selective-receive caller's `resume_ip` + its Y-frame Mref, ACROSS
-//! a migration -- was never asserted. This test closes exactly that seam.
-//!
-//! # What it drives
-//!
-//! A real interp process parked in a genuine selective receive:
+//! The test parks an interpreted process in a genuine selective receive:
 //! ```text
 //!   await(Ref) ->
-//!     receive Ref -> Ref end.          % matches ONLY the Ref bound in Y(0)
+//!     receive Ref -> Ref end.          % matches the Ref bound in Y(0)
 //! ```
-//! built from real `Allocate` / `LoopRec` / `IsEqExact`(X0, Y0) / `LoopRecEnd` /
-//! `Wait` opcodes, so the match GATES on `Ref =:= Y(0)` -- the discriminator HOP
-//! 8's match-any receiver lacked. It is driven through real `Scheduler`s (steal
-//! ON, `build_with_home_of`) and migrated by the REAL machinery
+//! It uses real `Allocate`, `LoopRec`, `IsEqExact`, `LoopRecEnd`, and `Wait`
+//! instructions, so the match depends on `Ref =:= Y(0)`. Real schedulers migrate
+//! it through
 //! (`MigrateRequest` -> `grant_migration` -> `pack_for_migration` + `pack_task`
 //! -> route `Migrate` -> `install_migration`).
 //!
@@ -40,15 +24,15 @@
 //!      just before the steal and on the thief just after it, and asserted
 //!      byte-identical. A migration that shifted the `resume_ip`, the Y-window, or
 //!      the awaited Mref would diverge here.
-//!   2. **Behavioural resume** (the orphan symptom itself): after migration the
-//!      reply for THAT ref is delivered and the thief driven to quiescence. A
-//!      faithful resume matches the awaited Mref and EXITS with it; a corrupted
-//!      resume frame would await a different/garbage ref and leave the reply
-//!      stranded (the orphan). A teeth control delivers a DIFFERENT ref and asserts
-//!      it does NOT match (stays parked), proving the receive genuinely gates on
-//!      the Y(0) reference so the GREEN above is not vacuous.
+//!   2. **Behavioral resume:** after migration the reply for that ref is delivered
+//!      and the thief driven to quiescence. A faithful resume matches the awaited
+//!      Mref and exits with it; a corrupted
+//!      resume frame would await a different ref and leave the reply
+//!      stranded. A teeth control delivers a different ref and asserts
+//!      it does not match (stays parked), proving the receive genuinely gates on
+//!      the Y(0) reference.
 //!
-//! OTP contract: a migrated/suspended process resumes at EXACTLY its saved
+//! OTP contract: a migrated or suspended process resumes at its saved
 //! continuation with its full stack + Y-registers intact.
 
 use std::collections::HashMap;
@@ -67,12 +51,12 @@ use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 const VICTIM: usize = 0;
 const THIEF: usize = 1;
 
-/// A caller parked in a SELECTIVE receive that matches only the reference bound in
+/// A caller parked in a selective receive that matches only the reference bound in
 /// `Y(0)`: `await(Ref) -> receive Ref -> Ref end`. `arity` 1, `Ref` arriving in
 /// `X0` at entry. The match is a real `IsEqExact(X0, Y0)`, so a non-matching
 /// message is scanned past (`LoopRecEnd` advances the save pointer) and only the
 /// awaited reference is consumed. On a match the process returns the matched ref,
-/// so a faithful resume EXITS with the awaited `Ref`.
+/// so a faithful resume exits with the awaited `Ref`.
 ///
 /// ```text
 ///   Label 1 (entry):
@@ -80,7 +64,7 @@ const THIEF: usize = 1;
 ///     Move X0 -> Y0                 % stash the awaited Ref in a Y-register
 ///   Label 10 (recv_head):
 ///     LoopRec {fail: Label 11, dst: X0}     % peek next message into X0
-///     IsEqExact {fail: Label 12, a: X0, b: Y0}   % match ONLY the awaited ref
+///     IsEqExact {fail: Label 12, a: X0, b: Y0}   % match the awaited ref
 ///     RemoveMessage
 ///     Move Y0 -> X0                 % return the matched ref
 ///     Deallocate {n: 1}
@@ -255,14 +239,12 @@ fn drive_thief_to_exit(scheds: &mut [Scheduler], pid: &ErlPid) -> Option<Term> {
     None
 }
 
-/// HEADLINE: a real parked selective-receive caller's resume frame is preserved
-/// bit-identically across a real cross-scheduler migration MOVE -- AND on resume
-/// it matches the awaited Mref and exits with it (no orphan). This is the seam
-/// HOP 8's synthetic match-any receiver never exercised.
+/// A parked selective-receive caller retains its resume frame across migration
+/// and matches the reference it was awaiting when execution resumes.
 #[test]
 fn parked_selective_receive_caller_resume_frame_survives_migration_move() {
     let (mut scheds, placement) = two_scheds();
-    let mref = make_ref(3207); // the HOP 12 orphaned alias, by number, for the story
+    let mref = make_ref(3207);
     let pid = spawn_parked_awaiter(&mut scheds, &placement, "survive", &mref);
 
     // Snapshot the resume frame on the victim, just before the steal.

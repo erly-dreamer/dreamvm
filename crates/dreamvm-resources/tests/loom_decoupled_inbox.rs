@@ -1,5 +1,4 @@
-//! Loom harness #1 (decoupled-delivery): the outer/inner `Inbox` split's
-//! `ingest()` under CONCURRENT ENQUEUE (ADR 0022 risk-retirement).
+//! Loom model for concurrent delivery into a process-owned inbox.
 //!
 //! Activated by `cfg(loom)`; not compiled or run during a normal `cargo test`.
 //! To run:
@@ -9,21 +8,18 @@
 //!   --test loom_decoupled_inbox --release
 //! ```
 //!
-//! # The risk this retires
+//! # Contract under test
 //!
-//! ADR 0022 makes each process's `Inbox` the single delivery point: an OUTER
-//! `Arc<Mutex<Vec<Entry>>>` producer end folded into the existing INNER
+//! ADR 0022 makes each process's `Inbox` the single delivery point: an outer
+//! `Arc<Mutex<Vec<Entry>>>` producer end folded into the existing inner
 //! arrival-ordered deque by [`DecoupledInbox::ingest`] before each receive scan.
-//! The scoping lane (`docs/design/decoupled-delivery-plan.md`, Q6) named the ONE
-//! riskiest unknown:
+//! The fold must preserve the in-place signal-to-message arrival order and the
+//! `save_ptr` selective-receive invariants under concurrent enqueue.
 //!
-//! > `ingest()` must preserve the in-place signal->message arrival fold + the
-//! > `save_ptr` selective-receive invariants UNDER CONCURRENT ENQUEUE.
-//!
-//! Today messages and signals share ONE arrival-ordered deque and the `save_ptr`
+//! Messages and signals share one arrival-ordered deque and the `save_ptr`
 //! arithmetic is tuned around in-place signal removal/conversion. Splitting the
-//! producer out is correct ONLY if `ingest()` appends the outer buffer to the
-//! inner tail in arrival order before each scan, AND a kill still preempts via
+//! producer out is correct only if `ingest()` appends the outer buffer to the
+//! inner tail in arrival order before each scan, and a kill still preempts via
 //! the high-priority lane.
 //!
 //! # What loom proves here
@@ -58,22 +54,22 @@
 //!   followed by a resident signal push (link-EXIT / monitor-DOWN / exit BIF)
 //!   stays ordered [message, signal] with the fold -- the signal-vs-message fold
 //!   order at ingest, which the local signal sites now honour.
-//! - **Lost-wakeup / scan-re-arm** (scenario G, #168). A receiver PARKED in a
+//! - **Lost-wakeup / scan-re-arm** (scenario G). A receiver parked in a
 //!   selective receive (save_ptr at the tail) whose only re-scan trigger is a
 //!   cross-scheduler wake, racing a producer stage + wake. Across every
 //!   interleaving the staged message is found by the parked receiver's next
-//!   wake-driven scan -- never skipped to a later receive. A wake-BEFORE-stage
+//!   wake-driven scan -- never skipped to a later receive. A wake-before-stage
 //!   negative control strands the message, proving the stage-before-wake ordering
 //!   (`post_wake`) is load-bearing.
-//! - **Status-vs-wakeup TOCTOU** (scenario H, #178+ / serving-flip HOP 7). A
-//!   cross-scheduler stage+wake races the OWNER's own park/dispatch status cycle;
+//! - **Status-vs-wakeup TOCTOU** (scenario H). A
+//!   cross-scheduler stage+wake races the owner's own park/dispatch status cycle;
 //!   the owner applies the wake against its live status via the full
 //!   `drain_table_signal_wakeups` match (the `_ => {}` silent-drop arm included).
 //!   Across every interleaving the parked receiver ends dispatched and consumes
 //!   the reply -- the wake is never swallowed, because wake-application and the
-//!   dispatch that sets `Running` are the SAME serial owner thread (the receiver
+//!   dispatch that sets `Running` are the same serial owner thread (the receiver
 //!   is `Waiting`, never `Running`, at every wake-apply point). A negative control
-//!   FORCES the swallowed `Waiting -> Runnable` flip and loom finds the orphan,
+//!   forces the swallowed `Waiting -> Runnable` flip and loom finds the orphan,
 //!   proving the `_ => {}` arm is unreachable for a live wake only because of the
 //!   single-owner serialisation.
 
@@ -120,19 +116,17 @@ enum Status {
     Running,
 }
 
-/// One owning-scheduler slot, mirroring `run_one`'s ordering EXACTLY:
+/// One owning-scheduler slot, mirroring `run_one`'s ordering:
 ///
 ///   drain_scheduler_inbox (the `CrossSchedSignal::Wake` arm: `ingest()` folds
 ///     the staged reply into the mailbox, then `pending_wakeups.push(target)`)
-///   -> drain_table_signal_wakeups (the status `match`, INCLUDING the `_ => {}`
-///     silent-drop arm HOP 6 named as the prime suspect)
+///   -> drain_table_signal_wakeups (including the `_ => {}` silent-drop arm)
 ///   -> dispatch (set `Running`; the process's `loop_rec` `drain_signals`-ingests
 ///     and runs a selective-receive scan; park `Waiting` on a miss).
 ///
-/// The crucial faithfulness point: `status = Running` is set in the dispatch leg
-/// (`run_loop/mod.rs:775`), which runs STRICTLY AFTER the two
-/// `drain_table_signal_wakeups` calls (`:504` and `:626`) and after
-/// `pool.dequeue`. So this one-thread slot can never observe its own receiver as
+/// The crucial faithfulness point is that `status = Running` is set in the
+/// dispatch leg, after wakeups are applied and after `pool.dequeue`. This
+/// one-thread slot can never observe its own receiver as
 /// `Running` at the wake-apply point -- exactly what scenario H proves under
 /// every interleaving of the cross-scheduler stage+wake.
 ///
@@ -149,7 +143,7 @@ fn owner_slot(
     found: &mut bool,
     swallow_waiting_wake: bool,
 ) {
-    // drain_scheduler_inbox: the `CrossSchedSignal::Wake` arm (`drain.rs:1168`).
+    // drain_scheduler_inbox: the `CrossSchedSignal::Wake` arm.
     // The wake rides the SAME `cross_sched::Channel` (an `Arc<Mutex<Vec<_>>>`) the
     // real per-scheduler inbox uses -- NOT a bare atomic. The channel's
     // Mutex-backed `drain` synchronises-with the sender's `send` (posted AFTER the
@@ -165,7 +159,7 @@ fn owner_slot(
         *pending_wake = true; // pending_wakeups.push(target)
     }
     // drain_table_signal_wakeups: apply the pending wake against the LIVE status
-    // (`drain.rs:103-190`), reproducing the match arms verbatim.
+    // Reproduce the production status match, including its silent-drop arm.
     if std::mem::take(pending_wake) {
         match *status {
             // wake_eligible (`Waiting`): flip `Waiting -> Runnable` + enqueue.
@@ -773,18 +767,13 @@ fn wake_before_stage_strands_parked_receiver_negative_control() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario H (#178+, serving-flip HOP 7): the STATUS-vs-WAKEUP TOCTOU.
+// Scenario H: status-vs-wakeup TOCTOU.
 //
-// HOP 6 narrowed the ~1/36k serving orphan to ONE remaining suspect: the
-// `_ => {}` silent-drop arm of `drain_table_signal_wakeups`, which drops a wake
-// for a target that is `Running` / not `wake_eligible` when the wake is applied.
-// The hypothesis (only reachable under genuine multi-thread timing): a
-// cross-scheduler ingest lands the reply in the mailbox while the owner's
-// `Waiting -> Runnable` flip is SWALLOWED against a transiently-non-`Waiting`
-// view, so the wake hits `_ => {}` and the reply sits unwoken until an unrelated
-// later event (the `handle_info` orphan).
+// The model checks whether the `_ => {}` arm of
+// `drain_table_signal_wakeups` could swallow a wake for a target observed as
+// `Running` or otherwise not wake-eligible while a reply is staged.
 //
-// This models the real mechanism EXACTLY: a cross-scheduler sender (thread A)
+// This models the real mechanism: a cross-scheduler sender (thread A)
 // stages the reply into the migration-stable producer and posts the payload-free
 // `Wake` AFTER the stage (`post_wake`, stage-before-wake, `Release`); the OWNING
 // scheduler (main thread) runs bounded slots, each of which drains the wake
@@ -794,13 +783,13 @@ fn wake_before_stage_strands_parked_receiver_negative_control() {
 // the owner's slot boundaries.
 //
 // The invariant proved: whenever the reply is staged and a wake is posted, the
-// parked receiver ALWAYS ends up dispatched and consumes it -- the wake is never
+// parked receiver always ends up dispatched and consumes it -- the wake is never
 // swallowed. This holds because the wake-application and the dispatch that sets
-// `Running` are the SAME serial owner thread (`run_one`: the two
+// `Running` are the same serial owner thread (`run_one`: the two
 // `drain_table_signal_wakeups` calls run before `pool.dequeue`/`status = Running`
 // and after the dispatch-result handler has already returned the receiver to
 // `Waiting`), so the receiver is `Waiting` -- never `Running` -- at every
-// wake-apply point. The negative control below FORCES the swallowed flip and
+// wake-apply point. The negative control below forces the swallowed flip and
 // loom finds the orphan, proving the harness has teeth and the `Waiting`
 // classification is load-bearing.
 // ---------------------------------------------------------------------------
@@ -866,15 +855,15 @@ fn status_vs_wakeup_owner_applies_wake_serially_never_orphans() {
     });
 }
 
-// Negative control for scenario H: FORCE the exact swallowed flip HOP 6
-// hypothesised -- a wake for the parked (`Waiting`) receiver is routed through
+// Negative control for scenario H: route a wake for the parked (`Waiting`)
+// receiver through
 // the `_ => {}` silent-drop arm (`swallow_waiting_wake = true`) instead of
 // flipping `Waiting -> Runnable`. The parked scan never re-arms, so the staged
 // reply is orphaned across every interleaving and the `found` assertion fires.
 //
 // This proves two things: (1) the harness has teeth -- it detects a swallowed
 // wake at the `_ => {}` arm; (2) the `Waiting` classification exercised by
-// scenario H is load-bearing, not incidental. In the REAL VM this swallow is
+// scenario H is load-bearing, not incidental. In the VM this swallow is
 // architecturally precluded: a parked receiver is `Waiting` (wake_eligible) at
 // the wake-apply point, never routed to `_ => {}` -- which is exactly the
 // property scenario H establishes.

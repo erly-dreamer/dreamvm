@@ -540,51 +540,33 @@ pub struct Scheduler {
 
     /// Whether the idle-arm steal trigger is allowed to fire (multi-scheduler M2).
     ///
-    /// **Default ON since the R6 decoupled-delivery merge (2026-07-01)** -- the
-    /// mnesia-wedge migration-completeness bugs are fixed and compute-parallel
-    /// steal scaling is validated, so `dreamvm escript`/`run`/`-eval` and the
-    /// daemon's shim compute phase steal by default. The ONE carve-out is the
-    /// SERVING path: migrating a connection handler severs its scheduler-pinned
-    /// socket I/O and misroutes its gen_call replies (the +S>1 serving stall,
-    /// root-caused 2026-07-03 --
-    /// `docs/perf/experiments/serving-multisched-stall.md`), so the daemon's
-    /// serve paths flip this OFF (fresh-build sets it false; the shim->serve
-    /// reuse handoff flips the shared gate) until the migration-delivery seam is
-    /// repaired (ADR 0022 follow-through). Both migration mechanisms
-    /// (`try_steal_on_idle` pull + `try_push_rebalance` push) gate on this flag.
+    /// Enabled by default for compute and serving workloads. ADR 0022's inbox
+    /// directory supplies current residency for delivery and wake routing, while
+    /// migration pin checks keep scheduler-bound work resident. The CLI can turn
+    /// this off with `DREAM_SERVING_STEAL=off` for diagnosis. Both migration
+    /// mechanisms (`try_steal_on_idle` pull and `try_push_rebalance` push) read
+    /// this gate.
     ///
-    /// Flipped back to default-ON when ADR 0022's decoupled delivery lands.
-    /// [`Self::set_steal_enabled`] still enables it explicitly -- the migration
-    /// MECHANISM is intact and its harnesses (`steal_on_idle`,
-    /// `migration_handoff`, ...) opt in to exercise it; only the production default
-    /// is off.
-    ///
-    /// A SHARED `Arc<AtomicBool>` (not a plain `bool`) so a scheduler already
-    /// running on its own OS thread can have its steal gate flipped from outside:
-    /// the daemon's erl-shim runs its siblings with steal ON (compute phase, e.g.
-    /// escript parallel work), then flips this OFF at the moment the same siblings
-    /// are handed to the serving loop (steal on the serving path corrupts
-    /// socket-pinned handler delivery -- see `daemon_cmd.rs`). [`Scheduler::new_sibling`]
-    /// CLONES the Arc, so one gate governs a whole `SchedulerSet` and a single
-    /// [`Self::set_steal_enabled`] / [`Self::steal_enabled_handle`] flip covers the
-    /// primary and every sibling at once. Read `Relaxed` in the idle-arm probe (a
-    /// pure on/off gate; no ordering dependency).
+    /// A shared `Arc<AtomicBool>` lets callers change the gate while schedulers
+    /// are already running on their own OS threads.
+    /// [`Scheduler::new_sibling`] clones the `Arc`, so one gate governs a whole
+    /// `SchedulerSet` and a single [`Self::set_steal_enabled`] or
+    /// [`Self::steal_enabled_handle`] change covers the primary and every sibling.
+    /// The idle-arm probe uses `Relaxed` ordering because this is a pure on/off
+    /// policy gate with no data dependency.
     steal_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
     /// Whether freshly-spawned children are distributed across sibling schedulers
     /// at their first enqueue (multi-scheduler M6 spawn-placement balancing).
     ///
-    /// `false` by default so N=1 and every existing test stays byte-identical: a
-    /// child spawned on scheduler `k` runs on `k` (static placement). The serving
-    /// daemon turns it ON via [`Self::set_spawn_placement_enabled`] so the
-    /// per-connection handler processes a BEAM `spawn` creates spread across the N
-    /// cores instead of piling onto the acceptor's scheduler. This is OTP's
-    /// emigrate-at-enqueue (`select_enqueue_run_queue` ->
+    /// `false` by default: a child spawned on scheduler `k` starts on `k`, and
+    /// idle siblings may redistribute it through ordinary stealing. The CLI's
+    /// `DREAM_SPAWN_PLACEMENT=1` diagnostic enables fresh-child placement to
+    /// reproduce and measure its remaining high-scheduler-count deadlock. The
+    /// diagnostic follows OTP's emigrate-at-enqueue (`select_enqueue_run_queue` ->
     /// `erts_check_emigration_need`, `erl_process.c:6660`) applied to a child's
-    /// FIRST enqueue. Safe because a fresh child has run zero instructions: it owns
-    /// no port, holds no trap future, has no in-flight async I/O -- so the
-    /// `MigratableProcess` record-move that re-homes it carries no scheduler-bound
-    /// I/O state (the hazard that keeps mid-flight steal-on-idle off the daemon).
+    /// first enqueue. The mechanism is separate from mid-flight stealing and is
+    /// not part of the default scheduling policy.
     spawn_placement_enabled: bool,
 
     /// Round-robin cursor for spawn-placement balancing (multi-scheduler M6).
@@ -737,15 +719,11 @@ fn assert_scheduler_is_send() {
 /// A read-only snapshot of a task's interpreter *resume frame*: the exact
 /// continuation a parked (or yielded) process would re-enter on its next slot.
 ///
-/// Not part of the stable public API (`#[doc(hidden)]`, test-support). It exists
-/// so the serving-flip HOP 13 resume-frame integrity test can assert that a REAL
-/// caller parked in a selective `receive` -- its continuation IP plus the
-/// Y-register frame holding the awaited reference -- survives a cross-scheduler
-/// migration MOVE bit-identically, matching OTP's suspend/resume contract (a
-/// migrated process resumes at exactly its saved continuation with its full stack
-/// intact). It captures the interp state that rides on the `Task` (moved by
-/// `Pool::pack_task` / `install_migrated`), which HOP 8's synthetic
-/// match-any receiver never exercised across a migration.
+/// This test-support type is not part of the stable public API. It lets migration
+/// tests assert that a caller parked in a selective `receive` retains its
+/// continuation instruction and Y-register frame. The snapshot captures the
+/// interpreter state that moves with the `Task` through `Pool::pack_task` and
+/// `install_migrated`.
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeFrameSnapshot {
@@ -995,9 +973,8 @@ impl Scheduler {
             // No siblings at construction; SchedulerSet installs the steal state
             // at N>1. N=1 leaves it None -> the idle-arm steal probe is inert.
             steal: None,
-            // Placement-only bridge (ADR 0022): migration defaults OFF; see the
-            // `steal_enabled` field doc. Harnesses opt in via set_steal_enabled.
-            // Fresh Arc: siblings CLONE it (new_sibling), so a set shares one gate.
+            // Migration is enabled by default. Siblings clone this Arc, so one
+            // policy gate controls the whole scheduler set.
             steal_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             spawn_placement_enabled: false,
             spawn_placement_cursor: 0,
@@ -1924,8 +1901,8 @@ impl Scheduler {
         &mut self.table
     }
 
-    /// Test-support: snapshot a resident task's interpreter resume frame
-    /// (serving-flip HOP 13). Returns `None` if the pid has no task on this
+    /// Snapshot a resident task's interpreter resume frame for migration tests.
+    /// Returns `None` if the pid has no task on this
     /// scheduler (exited, or resident on a sibling after a migration). Not a
     /// stable API -- see [`ResumeFrameSnapshot`].
     #[doc(hidden)]

@@ -1688,7 +1688,7 @@ pub struct ProcessTable {
     /// enqueues a [`CrossSchedSignal`] onto that sibling's inbox `Sender`.
     cross_sched: Option<CrossSchedOutbox>,
     /// The shared `pid -> Arc<InboxProducer>` cross-scheduler addressing map
-    /// (decoupled-delivery sub-chunk 2/3, ADR 0022). `None` at `+S 1` (the
+    /// from ADR 0022. `None` at `+S 1` (the
     /// resident `&mut` delivery path is authoritative -> zero population cost);
     /// `Some` when the `Environment` installs the shared directory at N>1. This
     /// table publishes its resident processes' producer handles here at spawn /
@@ -2702,23 +2702,15 @@ impl ProcessTable {
                     });
                     return Ok(None);
                 }
-                // Local alias: resolve via the node-global alias table, then
-                // route to the owner's HOME scheduler (K-A chunk 5e). The alias
-                // table is shared across siblings (5c-style), so a send running
-                // on scheduler B resolves an alias minted by a process on
-                // scheduler A; the resolved owner may itself be sibling-owned, so
-                // the delivery goes through `deliver_to_local_pid_routed` -- the
-                // chunk-5d cross-scheduler send seam -- NOT a bare per-scheduler
-                // `send_with_token`. The bare lookup dropped the Elixir
-                // `Task.async`/`Task.await` reply (sent to the task's alias `ref`)
-                // whenever the task ran on a different scheduler than its owner,
-                // crashing `mix compile`'s parallel protocol consolidation at N>1.
-                // At N=1 (no outbox) `deliver_to_local_pid_routed` is the bare
-                // `send_with_token` it was before -- byte-identical.
+                // Local aliases live in a node-global table shared by every
+                // scheduler. The resolved owner may reside on a sibling, so route
+                // through `deliver_to_local_pid_routed` rather than pushing into
+                // this scheduler's process table directly. At N=1 the same helper
+                // reduces to local `send_with_token` delivery.
                 if let Some(owner_pid) = self.resolve_alias(&inner) {
-                    // HOP 12: standalone resolve log -- every routing of a reply
-                    // to this alias, including a SECOND (re-delivery) route the
-                    // per-ref timeline would miss once the first was consumed.
+                    // Record every routing of a reply to this alias, including a
+                    // second delivery attempt that a per-ref timeline would miss
+                    // once the first was consumed.
                     if dreamvm_resources::alias_trace::enabled() {
                         dreamvm_resources::alias_trace::record_exit_event(
                             "resolve",
@@ -2874,10 +2866,9 @@ impl ProcessTable {
         // became CO-RESIDENT with it via migration would have its later
         // same-scheduler send direct-pushed AHEAD of the earlier staged one -- the
         // next `ingest` folds the older entry behind the newer, reordering that
-        // sender's stream. That is the B.3 dual-path hazard (ADR 0022's
-        // "no second delivery path" is correctness-critical for same-scheduler
-        // sends too), and it is a per-sender FIFO break across a co-residency-flip
-        // migration -- BEAM-compat non-negotiable.
+        // sender's stream. That is the dual-path hazard ADR 0022's "no second
+        // delivery path" rule prevents. It would break per-sender FIFO across a
+        // co-residency-flip migration.
         //
         // Gated on a directory being installed: at `+S 1` no producer is ever
         // staged into (`inbox_directory` is `None`), so this is skipped and the
@@ -6706,9 +6697,9 @@ impl ProcessTable {
             .write()
             .expect("alias registry poisoned")
             .remove(alias);
-        // HOP 11: record every alias deactivation so a captured orphan timeline
-        // shows IF and WHEN the alias was deactivated relative to the reply's
-        // convert. `was_active` distinguishes a real deactivation from a no-op
+        // Record every alias deactivation so a captured delivery timeline shows
+        // whether the alias was deactivated before or after reply conversion.
+        // `was_active` distinguishes a real deactivation from a no-op
         // remove (already gone).
         if dreamvm_resources::alias_trace::enabled() {
             dreamvm_resources::alias_trace::record_deactivate(alias, removed.is_some());
@@ -7487,7 +7478,7 @@ mod tests {
         assert_eq!(proc.status, ProcessStatus::Runnable);
     }
 
-    // -- decoupled-delivery directory population (ADR 0022, sub-chunk 3) ------
+    // -- decoupled-delivery directory population (ADR 0022) ------------------
 
     #[test]
     fn inbox_directory_tracks_live_processes_and_routes_to_them() {
@@ -8556,17 +8547,11 @@ mod tests {
         }
     }
 
-    /// Serving-flip HOP 10: a `gen_server:call` alias reference survives a REAL
-    /// migration MOVE (`pack_for_migration` off the victim + `install_migrated`
-    /// onto the thief) with BOTH its alias resolution AND its term-equality
-    /// intact -- the exact reference a caller parks on while its owner is stolen
-    /// mid-call. Nine prior hops proved the reply reaches the mailbox, is
-    /// scannable, and the wakeup fires; this pins the one untested link: after
-    /// the owner migrates, the delivered `[alias|Ref]` reply tag still `=:=` the
-    /// parked pattern's `Ref` and still resolves to the migrated owner. The
-    /// handoff is a MOVE of the whole `Process` record (its mailbox rides along
-    /// verbatim -- identity sets are location-independent), so no reference is
-    /// ever re-stamped or re-encoded; this test is the executable proof.
+    /// A `gen_server:call` alias reference retains both its resolution and term
+    /// equality across `pack_for_migration` and `install_migrated`. The handoff
+    /// moves the whole `Process` record, including its mailbox, so the delivered
+    /// `[alias|Ref]` reply tag must still compare equal to the parked pattern and
+    /// resolve to the migrated owner.
     #[test]
     fn alias_reply_ref_survives_migration_move_with_eq_and_resolution_intact() {
         use dreamvm_term::Ref as DreamRef;
@@ -10919,7 +10904,7 @@ mod tests {
         );
     }
 
-    /// ADR 0022 decoupled delivery (Part B.2): with an `InboxDirectory` installed,
+    /// With ADR 0022's `InboxDirectory` installed,
     /// a cross-scheduler Send STAGES directly into the receiver's producer (not
     /// onto the owning scheduler's inbox) and posts a payload-free `Wake` hint --
     /// FIFO-safe by construction, migration-stable.
@@ -11333,7 +11318,7 @@ mod tests {
         }
     }
 
-    /// ADR 0022 point 4 (single visibility point), the B.3 dual-path FIFO hazard:
+    /// ADR 0022 point 4 guards against the dual-path FIFO hazard:
     /// a sender that reached the receiver CROSS-SCHEDULER (staged an un-ingested
     /// message into its producer) and then became CO-RESIDENT via migration must
     /// keep its per-sender send order. The later same-scheduler send goes through
