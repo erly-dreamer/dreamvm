@@ -11,8 +11,8 @@
 //! here as a different cursor-positioning escape sequence.
 //!
 //! This drives two daily-driver chords over a real PTY against BOTH DREAM's
-//! `erl` and the mise-pinned OTP `erl` (29.0.1), captures the master-side bytes,
-//! and asserts they are IDENTICAL:
+//! `erl` and the pinned OTP `erl`, captures the master-side bytes, and asserts
+//! they are identical:
 //!
 //!   (a) HISTORY RECALL -- enter `atom_a.`, `atom_b.`, then Ctrl-P (`\x10`)
 //!       twice. Proves the up-history redraw: backspace-over-current
@@ -33,63 +33,25 @@
 //!
 //! Mechanics mirror `dream_iex_ctrlc_break_diff.rs`: an embedded Python `pty`
 //! driver (forking with a controlling terminal needs `unsafe` in Rust, which
-//! this crate forbids per ADR 0009; Python is mise-pinned alongside OTP), a
+//! this crate forbids per ADR 0009; the driver uses an available Python 3
+//! interpreter), a
 //! `+S 1` single-scheduler pin plus `DREAM_SCHEDULERS=1` so redraw timing is
 //! deterministic, keystrokes paced one at a time so each redraw flushes before
 //! the next key, and hard wall-clock caps so a wedged shell cannot hang the test.
 //! Skips when `/dev/ptmx`, python3, or the pinned OTP is unavailable.
 
+mod support;
+
+use support::{otp_root, python3, tool_bin, toolchain_path};
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// The mise-pinned OTP `erl` (the C BEAM reference). `None` when not installed.
-fn otp_erl() -> Option<PathBuf> {
-    let p = mise_otp_root()?.join("bin/erl");
-    p.is_file().then_some(p)
-}
-
-/// PATH front-loaded with the pinned OTP 29.0.1 bins so the reference `erl`
-/// resolves its own `erlexec`/runtime and no ambient mise context can swap the
-/// oracle version under us (see the sibling ctrlc diff for the full rationale).
-fn pinned_path() -> std::ffi::OsString {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    let base = Path::new(&home).join(".local/share/mise/installs");
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![base.join("erlang/29.0.1/bin")];
-    parts.extend(std::env::split_paths(&existing));
-    std::env::join_paths(parts).expect("join pinned PATH")
-}
 
 fn dream_bin() -> PathBuf {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
     bin
-}
-
-fn python3() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("PYTHON3") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg("command -v python3")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 /// A controlling terminal is required: skip cleanly where the sandbox has no
@@ -187,6 +149,7 @@ sys.stdout.write("EDIT_HEX=" + out.hex() + "\n")
 /// so it is reached through a per-run symlink named `erl`; OTP's `erl` is the
 /// launcher directly.
 fn capture_edits(
+    otp_root: &Path,
     py: &Path,
     driver: &Path,
     bin: &Path,
@@ -215,7 +178,7 @@ fn capture_edits(
         // perturb the byte stream.
         .arg("+S")
         .arg("1")
-        .env("PATH", pinned_path())
+        .env("PATH", toolchain_path(otp_root))
         .env("RUST_LOG", "off")
         .env("DREAM_SCHEDULERS", "1")
         // Pin a generated UTF-8 locale for BOTH VMs so `setlocale(LC_CTYPE,"")`
@@ -236,13 +199,13 @@ fn capture_edits(
 /// Drive one chord against DREAM and OTP `erl` over a pty and assert the
 /// per-keystroke edit byte streams are identical.
 fn assert_edits_match(scenario: &str, tag: &str) {
-    let (Some(_otp_root), Some(otp_erl), Some(py)) = (mise_otp_root(), otp_erl(), python3()) else {
-        eprintln!(
-            "skip: erl line-edit diff [{scenario}] needs the mise-pinned OTP 29.0.1 + python3 \
-             (run `mise install`)"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
+    let Some(py) = python3() else {
+        return;
+    };
+    let otp_erl = tool_bin(&otp_root, "erl");
     if !have_ptmx() {
         eprintln!("skip: erl line-edit diff [{scenario}] needs /dev/ptmx (no PTY in this sandbox)");
         return;
@@ -257,14 +220,14 @@ fn assert_edits_match(scenario: &str, tag: &str) {
 
     // OTP oracle first: a missing EDIT_HEX means the reference never reached a
     // prompt, so there is nothing to diff -- fail loud rather than vacuously pass.
-    let otp = capture_edits(&py, &driver, &otp_erl, false, scenario, &dir)
+    let otp = capture_edits(&otp_root, &py, &driver, &otp_erl, false, scenario, &dir)
         .expect("OTP erl produced no EDIT_HEX line (oracle failed to reach a prompt over the pty)");
     assert!(
         !otp.is_empty(),
         "OTP erl edit stream [{scenario}] was empty -- oracle captured no redraw bytes"
     );
 
-    let dream = capture_edits(&py, &driver, &dream_bin(), true, scenario, &dir)
+    let dream = capture_edits(&otp_root, &py, &driver, &dream_bin(), true, scenario, &dir)
         .expect("DREAM erl produced no EDIT_HEX line (failed to reach a prompt over the pty)");
 
     assert_eq!(

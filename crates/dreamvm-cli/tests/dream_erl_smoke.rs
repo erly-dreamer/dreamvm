@@ -69,19 +69,14 @@
 
 #![cfg(unix)]
 
+mod support;
+
+use support::otp_root;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// The `mise`-pinned OTP install root. Returns `None` when not installed --
-/// the calling test prints a skip notice and returns cleanly so CI without
-/// `mise install` does not fail.
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = std::path::Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 /// Enumerate every `lib/*/ebin` directory under the OTP install.
 fn collect_otp_ebin_dirs(otp_root: &std::path::Path) -> Vec<PathBuf> {
@@ -155,11 +150,7 @@ fn spawn_dreamvm_cli(
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_evaluates_one_plus_one() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: dream_erl_evaluates_one_plus_one requires mise-pinned OTP 29.0.1 \
-             (run `mise install` to provision it)"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
@@ -306,11 +297,7 @@ fn dream_erl_prints_dream_banner_on_boot() {
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: dream_erl_shell_boot_is_free_of_daemon_chatter requires mise-pinned \
-             OTP 29.0.1 (run `mise install` to provision it)"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
@@ -422,11 +409,7 @@ fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_node_terminated_is_not_printed_in_shell_mode() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: dream_erl_node_terminated_is_not_printed_in_shell_mode requires \
-             mise-pinned OTP 29.0.1 (run `mise install` to provision it)"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
@@ -502,8 +485,7 @@ fn dream_erl_node_terminated_is_not_printed_in_shell_mode() {
 /// a working REPL. This is the Phase 3 DoD from the design doc taken
 /// literally: the user types `dreamvm erl` and gets a shell.
 ///
-/// Skips when no working `erl` is on PATH (the discovery substrate has
-/// nothing to find; CI without `mise install`).
+/// Skips when no working `erl` is on `PATH`.
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_zero_config_evaluates_one_plus_one() {
@@ -565,11 +547,7 @@ fn dream_erl_zero_config_evaluates_one_plus_one() {
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_exits_zero_on_q() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: dream_erl_exits_zero_on_q requires mise-pinned OTP 29.0.1 \
-             (run `mise install` to provision it)"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
@@ -650,8 +628,7 @@ fn dream_erl_exits_zero_on_q() {
 /// symlink the binary as `erl`, run it with no arguments, send `1+1.\n`,
 /// expect `2`.
 ///
-/// Skips when no working `erl` is on PATH (OTP discovery has nothing to
-/// find; CI without `mise install`).
+/// Skips when no working `erl` is on `PATH`.
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn erl_symlink_bare_invocation_opens_shell() {
@@ -753,11 +730,7 @@ fn erl_symlink_bare_invocation_opens_shell() {
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erlc_resolves_named_boot_and_runs_boot_script() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: dream_erlc_resolves_named_boot_and_runs_boot_script requires \
-             mise-pinned OTP 29.0.1 (run `mise install` to provision it)"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     // The named boot file must exist in the install layout the resolver

@@ -12,7 +12,7 @@
 //! `dream_iex_ctrlc_break_diff.rs`. This closes the remaining interactive
 //! residual: JOB CONTROL and TERMINAL SIGNALS.
 //!
-//! Three legs, each a real-PTY differential against the mise-pinned OTP 29.0.1:
+//! Three legs, each a real-PTY differential against the pinned OTP version:
 //!
 //!   (a) SIGWINCH RESIZE. Boot at 80 cols, then narrow the master to 30 cols via
 //!       `ioctl(TIOCSWINSZ)` (the kernel delivers SIGWINCH to the child's
@@ -61,63 +61,25 @@
 //!
 //! Mechanics mirror `dream_erl_lineedit_diff.rs`: an embedded Python `pty`
 //! driver (forking with a controlling terminal needs `unsafe` in Rust, which
-//! this crate forbids per ADR 0009; Python is mise-pinned alongside OTP), a
+//! this crate forbids per ADR 0009; the driver uses an available Python 3
+//! interpreter), a
 //! `+S 1` / `DREAM_SCHEDULERS=1` single-scheduler pin so emission is
 //! deterministic, paced keystrokes, and hard wall-clock caps so a wedged shell
 //! cannot hang the test. Skips when `/dev/ptmx`, python3, or the pinned OTP is
 //! unavailable.
 
+mod support;
+
+use support::{otp_root, python3, tool_bin, toolchain_path};
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-/// The mise-pinned OTP `erl` (the C BEAM reference). `None` when not installed.
-fn otp_erl() -> Option<PathBuf> {
-    let p = mise_otp_root()?.join("bin/erl");
-    p.is_file().then_some(p)
-}
-
-/// PATH front-loaded with the pinned OTP 29.0.1 bins so the reference `erl`
-/// resolves its own `erlexec`/runtime and no ambient mise context can swap the
-/// oracle version under us (see the sibling line-edit diff for the rationale).
-fn pinned_path() -> std::ffi::OsString {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    let base = Path::new(&home).join(".local/share/mise/installs");
-    let existing = std::env::var_os("PATH").unwrap_or_default();
-    let mut parts = vec![base.join("erlang/29.0.1/bin")];
-    parts.extend(std::env::split_paths(&existing));
-    std::env::join_paths(parts).expect("join pinned PATH")
-}
 
 fn dream_bin() -> PathBuf {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
     bin
-}
-
-fn python3() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("PYTHON3") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg("command -v python3")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 /// A controlling terminal is required: skip cleanly where the sandbox has no
@@ -142,26 +104,29 @@ fn tempdir(tag: &str) -> PathBuf {
 
 /// Whether the pinned OTP + python3 + a PTY are all present. Returns the
 /// resolved OTP `erl` and python3 paths, or `None` to skip the test cleanly.
-fn deps(tag: &str) -> Option<(PathBuf, PathBuf)> {
-    let (Some(_root), Some(otp), Some(py)) = (mise_otp_root(), otp_erl(), python3()) else {
-        eprintln!(
-            "skip: erl job-control diff [{tag}] needs the mise-pinned OTP 29.0.1 + python3 \
-             (run `mise install`)"
-        );
-        return None;
-    };
+fn deps(tag: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let root = otp_root()?;
+    let py = python3()?;
     if !have_ptmx() {
         eprintln!("skip: erl job-control diff [{tag}] needs /dev/ptmx (no PTY in this sandbox)");
         return None;
     }
-    Some((otp, py))
+    let otp = tool_bin(&root, "erl");
+    Some((root, otp, py))
 }
 
 /// Run an embedded PTY `driver` (Python source) against an `erl` target and
 /// return its full stdout. DREAM keys its `erl` shim off argv[0]'s basename, so
 /// it is reached through a per-run symlink named `erl`; OTP's `erl` is the
 /// launcher directly.
-fn run_driver(py: &Path, driver_src: &str, bin: &Path, via_argv0: bool, dir: &Path) -> String {
+fn run_driver(
+    otp_root: &Path,
+    py: &Path,
+    driver_src: &str,
+    bin: &Path,
+    via_argv0: bool,
+    dir: &Path,
+) -> String {
     let driver = dir.join("pty_driver.py");
     let mut f = std::fs::File::create(&driver).expect("write pty driver");
     f.write_all(driver_src.as_bytes())
@@ -193,7 +158,7 @@ fn run_driver(py: &Path, driver_src: &str, bin: &Path, via_argv0: bool, dir: &Pa
         // the byte stream.
         .arg("+S")
         .arg("1")
-        .env("PATH", pinned_path())
+        .env("PATH", toolchain_path(otp_root))
         .env("RUST_LOG", "off")
         .env("DREAM_SCHEDULERS", "1")
         .output()
@@ -280,12 +245,12 @@ sys.stdout.write("ECHO_HEX=" + out.hex() + "\n")
 /// `prim_tty:update_geometry` chain updated the cached `#state.cols`.
 #[test]
 fn sigwinch_resize_rewrap_matches_otp() {
-    let Some((otp_erl, py)) = deps("sigwinch") else {
+    let Some((otp_root, otp_erl, py)) = deps("sigwinch") else {
         return;
     };
     let dir = tempdir("winch");
 
-    let otp_run = run_driver(&py, PTY_DRIVER_WINCH, &otp_erl, false, &dir);
+    let otp_run = run_driver(&otp_root, &py, PTY_DRIVER_WINCH, &otp_erl, false, &dir);
     let otp_geometry =
         line_value(&otp_run, "GEOMETRY").expect("OTP erl produced no GEOMETRY result over the pty");
     assert_eq!(otp_geometry, "{{ok,30},{ok,24}}");
@@ -310,7 +275,7 @@ fn sigwinch_resize_rewrap_matches_otp() {
          margin wrap at col 30); ECHO_HEX={otp}"
     );
 
-    let dream_run = run_driver(&py, PTY_DRIVER_WINCH, &dream_bin(), true, &dir);
+    let dream_run = run_driver(&otp_root, &py, PTY_DRIVER_WINCH, &dream_bin(), true, &dir);
     let dream_geometry = line_value(&dream_run, "GEOMETRY")
         .expect("DREAM erl produced no GEOMETRY result over the pty");
     assert_eq!(dream_geometry, otp_geometry);
@@ -389,12 +354,12 @@ sys.stdout.write("CONN_HEX=" + conn.hex() + "\n")
 /// just the menu text.
 #[test]
 fn ctrl_g_job_control_matches_otp() {
-    let Some((otp_erl, py)) = deps("ctrlg") else {
+    let Some((otp_root, otp_erl, py)) = deps("ctrlg") else {
         return;
     };
     let dir = tempdir("ctrlg");
 
-    let otp_out = run_driver(&py, PTY_DRIVER_CTRLG, &otp_erl, false, &dir);
+    let otp_out = run_driver(&otp_root, &py, PTY_DRIVER_CTRLG, &otp_erl, false, &dir);
     let keys = ["MENU_HEX", "S_HEX", "JOBS_HEX", "CONN_HEX"];
     let otp: Vec<(&str, String)> = keys
         .iter()
@@ -422,7 +387,7 @@ fn ctrl_g_job_control_matches_otp() {
         otp[2].1
     );
 
-    let dream_out = run_driver(&py, PTY_DRIVER_CTRLG, &dream_bin(), true, &dir);
+    let dream_out = run_driver(&otp_root, &py, PTY_DRIVER_CTRLG, &dream_bin(), true, &dir);
     for (k, otp_v) in &otp {
         let dream_v = line_value(&dream_out, k)
             .unwrap_or_else(|| panic!("DREAM erl produced no {k} (failed to reach a prompt)"));
@@ -517,7 +482,7 @@ sys.stdout.write("EVAL_HEX=" + eval_out.hex() + "\n")
 /// see the module doc -- so this covers the SIGCONT re-init / resume leg.)
 #[test]
 fn sigstop_sigcont_resume_matches_otp() {
-    let Some((otp_erl, py)) = deps("stopcont") else {
+    let Some((otp_root, otp_erl, py)) = deps("stopcont") else {
         return;
     };
     let dir = tempdir("stopcont");
@@ -535,8 +500,14 @@ fn sigstop_sigcont_resume_matches_otp() {
         )
     };
 
-    let (o_tstp, o_stop, o_cont, o_cont_hex, o_eval) =
-        read_all(&run_driver(&py, PTY_DRIVER_STOP, &otp_erl, false, &dir));
+    let (o_tstp, o_stop, o_cont, o_cont_hex, o_eval) = read_all(&run_driver(
+        &otp_root,
+        &py,
+        PTY_DRIVER_STOP,
+        &otp_erl,
+        false,
+        &dir,
+    ));
 
     // Oracle sanity: OTP must NOT stop on the discarded SIGTSTP, MUST stop on
     // SIGSTOP, and MUST be runnable again after SIGCONT.
@@ -547,8 +518,14 @@ fn sigstop_sigcont_resume_matches_otp() {
     );
     assert_ne!(o_cont, "T", "OTP should have resumed after SIGCONT");
 
-    let (d_tstp, d_stop, d_cont, d_cont_hex, d_eval) =
-        read_all(&run_driver(&py, PTY_DRIVER_STOP, &dream_bin(), true, &dir));
+    let (d_tstp, d_stop, d_cont, d_cont_hex, d_eval) = read_all(&run_driver(
+        &otp_root,
+        &py,
+        PTY_DRIVER_STOP,
+        &dream_bin(),
+        true,
+        &dir,
+    ));
 
     assert_eq!(
         d_tstp, o_tstp,

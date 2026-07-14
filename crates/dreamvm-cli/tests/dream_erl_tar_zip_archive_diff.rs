@@ -34,17 +34,13 @@
 //!
 //! OTP sources: `lib/stdlib/src/erl_tar.erl`, `lib/stdlib/src/zip.erl`.
 
+mod support;
+
+use support::otp_root;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-
-/// The `mise`-pinned OTP install root. `None` when not installed (CI without
-/// `mise install` skips rather than fails).
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 fn dream_bin() -> PathBuf {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
@@ -168,8 +164,7 @@ fn assert_escript_matches(otp_root: &Path, name: &str, body: &str) {
 /// `{Name,Type,Size,MTime,Mode,Uid,Gid}` and the in-memory extract.
 #[test]
 fn erl_tar_create_longname_byte_exact() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(
@@ -197,8 +192,7 @@ fn erl_tar_create_longname_byte_exact() {
 /// and the in-memory extract.
 #[test]
 fn erl_tar_symlink_and_long_link_byte_exact() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(
@@ -225,8 +219,7 @@ fn erl_tar_symlink_and_long_link_byte_exact() {
 /// file).
 #[test]
 fn erl_tar_options_and_format_error() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(
@@ -256,8 +249,7 @@ fn erl_tar_options_and_format_error() {
 /// table + extracted content are.
 #[test]
 fn erl_tar_compressed_and_dereference() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(
@@ -287,8 +279,7 @@ fn erl_tar_compressed_and_dereference() {
 /// central directory, EOCD record, and the per-entry CRC-32.
 #[test]
 fn zip_create_byte_exact() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(
@@ -318,8 +309,7 @@ fn zip_create_byte_exact() {
 /// away by reporting only the stable fields).
 #[test]
 fn zip_open_archive_api_and_foldl() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(
@@ -351,8 +341,7 @@ fn zip_open_archive_api_and_foldl() {
 /// originals.
 #[test]
 fn zip_mixed_compression() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(
@@ -383,8 +372,7 @@ fn zip_mixed_compression() {
 /// foreign reader reject or mis-extract the archive.
 #[test]
 fn cross_read_tar_otp_dream() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let dir = tempdir("xtar");
@@ -439,8 +427,7 @@ fn cross_read_tar_otp_dream() {
 /// and the table names are.
 #[test]
 fn cross_read_zip_otp_dream() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     let dir = tempdir("xzip");
@@ -495,8 +482,7 @@ fn cross_read_zip_otp_dream() {
 /// entire archive on each operation -- verified here via a `ram_file` backend.
 #[test]
 fn erl_tar_init3_read_mode_via_ram_file() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: erl_tar_init3_read_mode_via_ram_file requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(
@@ -539,10 +525,7 @@ fn erl_tar_init3_read_mode_via_ram_file() {
 /// escript archive execution.
 #[test]
 fn escript_create_extract_archive_section_round_trips() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "skip: escript_create_extract_archive_section_round_trips requires mise OTP 29.0.1"
-        );
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(
@@ -580,8 +563,7 @@ fn escript_create_extract_archive_section_round_trips() {
 /// raising `error:undef` where OTP returns `ok`.
 #[test]
 fn zlib_set_controlling_process_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: zlib_set_controlling_process_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(
@@ -615,8 +597,7 @@ fn zlib_set_controlling_process_matches_otp() {
 /// (set to DOS time of the local clock) and asserts stable fields only.
 #[test]
 fn zip_list_dir_and_zip_list_dir_shape_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("skip: zip_list_dir_and_zip_list_dir_shape_matches_otp requires mise OTP 29.0.1");
+    let Some(otp_root) = otp_root() else {
         return;
     };
     assert_escript_matches(

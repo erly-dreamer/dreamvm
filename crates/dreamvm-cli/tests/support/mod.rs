@@ -86,6 +86,45 @@ pub fn tool_bin(root: &Path, name: &str) -> PathBuf {
     path
 }
 
+/// Put a selected toolchain's `bin` directory first on `PATH`.
+///
+/// Some OTP launchers find sibling programs such as `erlexec` through
+/// `PATH`. Keeping the selected installation first prevents an ambient OTP
+/// installation from being mixed into a differential run.
+pub fn toolchain_path(root: &Path) -> std::ffi::OsString {
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut parts = vec![root.join("bin")];
+    parts.extend(std::env::split_paths(&existing));
+    std::env::join_paths(parts).expect("join toolchain PATH")
+}
+
+/// Discover the Python 3 interpreter used by optional PTY tests.
+///
+/// An explicit `PYTHON3` path is a selection, not a hint, so a bad override
+/// fails loudly. Without an override, an unavailable interpreter produces one
+/// actionable skip reason.
+pub fn python3() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PYTHON3") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_file(),
+            "PYTHON3 selects a missing executable: {}",
+            path.display()
+        );
+        return Some(path);
+    }
+
+    let path = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|directory| directory.join("python3"))
+            .find(|candidate| candidate.is_file())
+    });
+    if path.is_none() {
+        eprintln!("SKIP: python3 is unavailable; install Python 3 or set PYTHON3");
+    }
+    path
+}
+
 /// The `dreamvm` CLI binary under test. Only resolvable from a
 /// `dreamvm-cli` integration test (Cargo sets `CARGO_BIN_EXE_dreamvm` for
 /// the package that builds that binary target).
