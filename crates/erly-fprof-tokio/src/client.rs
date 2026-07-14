@@ -22,7 +22,9 @@ pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
 /// Default envelope timeout for fprof BIF calls.
 ///
 /// 30 seconds covers the profile step, which reads potentially large
-/// trace files on the remote node.
+/// trace files on the remote node. The sub-second trace start/stop calls
+/// are well within this budget; the profile step is the one that can
+/// take meaningful time on large traces.
 ///
 /// Wider than the canonical [`erly_rpc_tokio::DEFAULT_RPC_TIMEOUT`]
 /// (5s); named distinctly so the canonical symbol is not shadowed.
@@ -55,15 +57,6 @@ pub const FPROF_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The trace file remains on the remote node's filesystem. The `sample` sugar
 /// combines both stages in one call.
-///
-/// ## Gleader bootstrap
-///
-/// At connect time, `FprofTokioClient::connect` bootstraps the default
-/// group leader via `erlang:whereis(user)`. This is mandatory: fprof's
-/// `profile/N` and `analyse/N` capture `group_leader()` at request-build
-/// time and store it on the `#profile{}` record. Without a real group
-/// leader, the remote IO calls block forever on a dead synthesised pid.
-/// See `erly-fprof-blocking::FprofClient::connect` for the full rationale.
 pub struct FprofTokioClient<A: AsyncAdapter + Send + 'static>(
     AsyncClient<A, FprofTokioClientError>,
     PeerInfo,
@@ -73,8 +66,27 @@ impl FprofTokioClient<erly_erldist_tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for function-call profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_erldist_tokio::connect`], bootstraps the default group leader
-    /// (see struct-level doc), then synthesises the local caller identity.
+    /// [`erly_erldist_tokio::connect`], then probes the peer for its
+    /// `user` group-leader pid and installs it as the default group
+    /// leader for subsequent RPCs. fprof's `profile/0,1` writes progress
+    /// output to the calling process's `group_leader()`; the synthesised
+    /// caller pid the RPC state machine uses by default has no real
+    /// process behind it, so that output would block forever waiting for
+    /// an `io_reply`. Routing the group leader to the peer-side `user`
+    /// server gives fprof a responsive io target, matching what
+    /// `erpc:call` gets for free.
+    ///
+    /// The group-leader probe runs directly against the raw adapter
+    /// before the driver task is spawned, so it is bounded by the
+    /// 30s fprof budget rather than the per-call deadline installed
+    /// after spawn. A peer that never answers `whereis(user)` fails
+    /// `connect` with [`FprofTokioClientError::RpcTimeout`] instead of
+    /// hanging.
+    ///
+    /// If `whereis(user)` returns the atom `undefined` (an embedded BEAM
+    /// without the standard io stack) the default is left unset and the
+    /// behaviour above applies; provide a real io server in that
+    /// environment.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -111,20 +123,19 @@ impl FprofTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     /// Build a `FprofTokioClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
+    /// Constructor for sharing an existing adapter across
     /// multiple BIF families or wiring a non-default transport (TLS,
     /// bespoke). Bypasses [`FprofTokioClient::connect`] when the consumer
     /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
+    /// triple: chain several client constructors on a single
     /// connection without re-running EPMD lookup + dist handshake.
     /// Also the entry point tests use to drive the lifecycle through
     /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
     ///
-    /// The gleader bootstrap performed by [`FprofTokioClient::connect`]
-    /// is intentionally skipped here: ADR-0024 callers chaining multiple
-    /// BIF-family clients on a single adapter handle bootstrap once at
-    /// connect time; tests supply a pre-configured [`Rpc`] (typically via
-    /// `mock_rpc()` from `erly-otp-harness`).
+    /// The group-leader bootstrap performed by [`FprofTokioClient::connect`]
+    /// is intentionally skipped: callers chaining multiple BIF-family
+    /// clients on a single adapter handle bootstrap once at connect time,
+    /// and tests supply a pre-configured [`Rpc`].
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         let inner = AsyncClient::spawn(adapter, rpc);
         let mut client = Self(inner, peer_info);
@@ -160,10 +171,8 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
     /// peer is reachable and the dist control plane is alive.
     ///
-    /// Useful as a no-op sentinel for callers that need to check liveness
-    /// without starting fprof, and as the sentinel for
-    /// `erly_otp_harness::OtpFixture::connect_live_with_retry` in
-    /// realotp tests.
+    /// Useful as a no-op liveness check before starting fprof, or to
+    /// confirm a connection is still up between profiling passes.
     ///
     /// Returns the peer's `node()` atom on success.
     pub async fn probe(&self) -> Result<Atom, FprofTokioClientError> {
@@ -199,11 +208,11 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     /// The trace data is written to `filename` on the remote node's
     /// filesystem. `procs` controls which processes are traced:
     ///
-    /// - `FprofProcs::All` -- all processes on the remote node.
-    /// - `FprofProcs::Existing` -- processes alive at trace start only.
-    /// - `FprofProcs::New` -- only processes spawned after trace starts.
-    /// - `FprofProcs::Listed(pids)` -- a specific set of remote pids.
-    /// - `FprofProcs::CallerSpawned` -- fprof's default: the remote RPC
+    /// - `FprofProcs::All`: all processes on the remote node.
+    /// - `FprofProcs::Existing`: processes alive at trace start only.
+    /// - `FprofProcs::New`: only processes spawned after trace starts.
+    /// - `FprofProcs::Listed(pids)`: a specific set of remote pids.
+    /// - `FprofProcs::CallerSpawned`: fprof's default: the remote RPC
     ///   worker process and its spawned descendants.
     ///
     /// `filename` must not be empty.
@@ -258,10 +267,10 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     /// Run a controlled trace window and profile the result.
     ///
     /// Steps:
-    /// 1. `fprof:trace([start, {file, filename}, {procs, procs}])` -- start tracing.
-    /// 2. `timer:sleep(duration_ms)` -- let the remote accumulate trace.
-    /// 3. `fprof:trace(stop)` -- stop tracing.
-    /// 4. `fprof:profile([{file, filename}])` -- load trace into fprof.
+    /// 1. `fprof:trace([start, {file, filename}, {procs, procs}])`: start tracing.
+    /// 2. `timer:sleep(duration_ms)`: let the remote accumulate trace.
+    /// 3. `fprof:trace(stop)`: stop tracing.
+    /// 4. `fprof:profile([{file, filename}])`: load trace into fprof.
     ///
     /// The trace file is written to `filename` on the **remote node's
     /// filesystem**. Retrieval is the operator's concern.

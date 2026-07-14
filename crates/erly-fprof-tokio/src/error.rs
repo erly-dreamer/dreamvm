@@ -44,19 +44,18 @@ pub enum FprofTokioClientError {
     /// fprof returned a documented `{error, Reason}` contract value.
     ///
     /// `fprof:trace/1` and `fprof:profile/0,1` are specified to return
-    /// `ok | {error, Reason} | {'EXIT', Pid, Reason}` (`fprof.erl`). The
-    /// `{error, Reason}` leg carries documented reasons such as
+    /// `ok | {error, Reason} | {'EXIT', Pid, Reason}`. This variant
+    /// covers the `{error, Reason}` leg: documented reasons such as
     /// `already_tracing`, `not_tracing`, `already_profiling`,
     /// `profiling_file`, `not_profiling`, `not_supported`, `empty_trace`,
-    /// `unknown_request`, and file-open failures -- these are the
-    /// function's contract, not malformed replies, so they get their own
-    /// variant rather than collapsing into
+    /// `unknown_request`, and file-open failures. These are the
+    /// function's contract, not malformed replies, so they get their
+    /// own variant rather than collapsing into
     /// [`UnexpectedReply`](Self::UnexpectedReply). The reason stays a
-    /// [`Term`] because fprof's reason set is open (`result/1` wraps
-    /// arbitrary reasons). The `{'EXIT', Pid, Reason}` leg is surfaced as
-    /// [`ServerDown`](Self::ServerDown); it is a plain return value from
-    /// `fprof:just_call/2`, not an Erlang exception, so `rpc:call/4` does
-    /// NOT wrap it in `{badrpc, _}`.
+    /// [`Term`] because fprof's reason set is open. The `{'EXIT', Pid,
+    /// Reason}` leg is surfaced as [`ServerDown`](Self::ServerDown); it
+    /// is a plain return value from `fprof:just_call/2`, not an Erlang
+    /// exception, so `rpc:call/4` does not wrap it in `{badrpc, _}`.
     #[error("fprof operation {call} failed: {reason:?}")]
     OperationFailed {
         /// The call site name (e.g. "fprof:trace/1 start").
@@ -72,16 +71,14 @@ pub enum FprofTokioClientError {
     /// disambiguated by [`FprofServerIdentity`]:
     ///
     /// - `{'EXIT', fprof_server, noproc}` when the server is not
-    ///   registered (`fprof.erl` lines 1547-1548) -- `?FPROF_SERVER` is
-    ///   the atom literal `fprof_server`, not a pid. Surfaces as
-    ///   [`FprofServerIdentity::NotRegistered`].
-    /// - `{'EXIT', Pid, Reason}` when the server dies during the call
-    ///   (lines 1572-1574). Surfaces as [`FprofServerIdentity::Pid`].
+    ///   registered; OTP emits the atom literal `fprof_server`, not a
+    ///   pid. Surfaces as [`FprofServerIdentity::NotRegistered`].
+    /// - `{'EXIT', Pid, Reason}` when the server dies during the call.
+    ///   Surfaces as [`FprofServerIdentity::Pid`].
     ///
-    /// This is a plain return value, not an Erlang exception, so
-    /// `rpc:call/4` passes it through unwrapped -- `{badrpc, _}` is not
-    /// involved. Consumers should attempt to restart the fprof server
-    /// before retrying.
+    /// This is a plain return value from `fprof:just_call/2`, not an
+    /// Erlang exception, so `rpc:call/4` passes it through unwrapped.
+    /// Restart the fprof server before retrying.
     #[error("fprof server {server:?} is down: {reason:?}")]
     ServerDown {
         /// Identity of the unavailable server: either a concrete pid
@@ -119,7 +116,7 @@ pub enum FprofTokioClientError {
     InvalidWindow(&'static str),
 
     /// Spawn was not negotiated for this connection but an erpc call
-    /// was attempted (ADR 0012).
+    /// was attempted.
     #[error("rpc encode failed: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
@@ -140,7 +137,7 @@ pub enum FprofTokioClientError {
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]

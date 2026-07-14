@@ -1,25 +1,9 @@
-//! Async tokio client for OTP's fprof trace lifecycle.
+//! Async tokio client for OTP's `fprof` trace and profile lifecycle.
 //!
-//! A tool builder calls [`FprofTokioClient::sample`] to run a controlled
-//! trace window -- start tracing, sleep remotely, stop tracing, profile
-//! the trace file -- in one async call; or uses the fine-grained
-//! [`FprofTokioClient::trace_start`] / [`FprofTokioClient::trace_stop`] /
-//! [`FprofTokioClient::profile_file`] controls for multi-step profiling passes.
-//!
-//! The async counterpart of `erly-fprof-blocking`. Wire encoding is shared
-//! via `erly-fprof-blocking::_internals`; only the drive loop differs
-//! (`AsyncClient` from `erly-rpc-tokio` instead of `BlockingClient`).
-//!
-//! The gleader bootstrap runs at `connect` time before the `AsyncClient` driver
-//! task is spawned: `erlang:whereis(user)` is issued directly against the raw
-//! async adapter, and the returned pid is installed on the `Rpc` state machine.
-//! See [`FprofTokioClient`] struct-level doc for the rationale.
-//!
-//! See `docs/crates/erly-fprof-tokio.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! Drive `fprof:trace/1` (start, stop) and `fprof:profile/0,1` against a
+//! remote BEAM node from a tokio application. The async counterpart of
+//! `erly-fprof-blocking`; method-for-method the same surface, but each
+//! call is `async fn` driven over a tokio dist adapter.
 //!
 //! ## Quick start
 //!
@@ -30,8 +14,7 @@
 //! };
 //! use erly_symbols::NodeName;
 //!
-//! # #[tokio::main]
-//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
 //!     1,
@@ -40,16 +23,66 @@
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
 //! let client = FprofTokioClient::connect(
-//!     &local, &peer, "cookie", &ConnectOptions::default()
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).await?;
 //!
 //! // Sample: trace all processes for 200ms, then profile the trace file.
-//! client.sample("myapp.trace", &FprofProcs::All, Duration::from_millis(200)).await?;
+//! // The file is written on the remote node's filesystem.
+//! client
+//!     .sample("myapp.trace", &FprofProcs::All, Duration::from_millis(200))
+//!     .await?;
 //!
 //! client.close().await;
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Background
+//!
+//! `fprof` is OTP's function-call profiler. It records a trace of calls
+//! (which process, which function, how long), then collates the trace
+//! into a call-tree summary of accrued time. The two stages are separate
+//! RPC calls: a *trace* stage that writes a trace file on the remote
+//! node's filesystem, and a *profile* stage that reads the file back and
+//! builds the analysis tables in the fprof server's ETS.
+//!
+//! The trace file stays on the remote node. Retrieve it out of band
+//! (NFS, scp, or another file-transfer mechanism), then decode it
+//! locally with `erly_fprof::open` or `erly_fprof::parse`. This crate
+//! does not transfer file contents.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call/4` from inside a GenServer, where the caller's process is
+//! free to handle other messages while the RPC is in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`FprofTokioClient`] - the async client handle. Construct via
+//!   [`FprofTokioClient::connect`] (standalone) or
+//!   [`FprofTokioClient::with_adapter`] (pre-existing transport).
+//! - [`FprofTokioClient::sample`] - one-call trace window plus profile.
+//!   The ergonomic entry point for the common profiling pattern.
+//! - **Fine-grained controls**: [`FprofTokioClient::trace_start`],
+//!   [`FprofTokioClient::trace_stop`], [`FprofTokioClient::profile`],
+//!   [`FprofTokioClient::profile_file`].
+//! - [`FprofProcs`] - selects which processes the trace covers.
+//! - `close` - async shutdown.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! ## Related crates
+//!
+//! - `erly-fprof-blocking` - blocking sibling with the same API.
+//! - `erly-fprof` - the sans-io trace-file parser. Use it to decode the
+//!   trace file once you have retrieved it from the remote node.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public
+//! async methods are cancellation-safe: dropping the future leaves the
+//! client state consistent, though a cancellation mid-call may leave
+//! the peer-side fprof with an in-flight request that will eventually
+//! time out. The default per-call timeout is 30s to cover the profile
+//! step, which reads potentially large trace files on the remote node.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
