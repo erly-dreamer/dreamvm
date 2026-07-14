@@ -31,6 +31,9 @@ Choose the example closest to the application you are building:
 - [Embedded rules](../../examples/embedded-rules/) compiles and packages an
   Erlang application during the Rust build, then uses a generated typed import
   to call a module which calls a typed Rust service in the same VM.
+- [Native extension](../../examples/native-extension/) defines BEAM-callable
+  Rust functions, keeps shared state in a resource, and reads live OTP
+  application configuration.
 - [Interop testing](../../examples/interop-testing/) tests an Erlang caller and
   a typed Rust service in one live VM.
 - [Erlang interop](../../examples/erlang-interop/) assembles a rebar3

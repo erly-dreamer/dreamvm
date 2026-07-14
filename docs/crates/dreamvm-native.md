@@ -55,6 +55,11 @@ The named modules group the same API by purpose:
 - `bif`, `env`, `imports`, `config`, and `interception` are available only with
   `beam`.
 
+The `bif` module's `decode_arg` and `encode_return` helpers connect raw
+synchronous BIF signatures to the same typed codec used by the rest of the
+facade. In particular, a BIF can accept or return `Resource<T>` without
+inspecting `ResourceRef` or DREAM's packed term representation.
+
 The stability tag on each module is part of the generated surface inventory.
 `candidate` means the shape is expected to remain recognizable, while
 `experimental` means callers should expect pre-1.0 changes.

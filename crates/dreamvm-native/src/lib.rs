@@ -224,6 +224,11 @@ pub mod bif {
     //! work uses `schedule = "dirty_cpu"` or `"dirty_io"` and takes owned codec
     //! arguments plus a trailing [`CancelToken`].
     //!
+    //! Use [`decode_arg`] to convert a raw argument through the public codec
+    //! and [`encode_return`] to return an encodable Rust value. This is useful
+    //! for types such as [`Resource`](crate::resources::Resource), whose BEAM
+    //! representation should stay opaque to the BIF body.
+    //!
     //! ```
     //! use dreamvm_native::prelude::*;
     //!
@@ -258,6 +263,7 @@ pub mod bif {
     pub use dreamvm_bif_macro::bif;
     pub use dreamvm_bif_traits::EnvOps;
     pub use dreamvm_error::{Exception, NativeOutcome};
+    pub use dreamvm_nif::{decode_arg, encode_return};
     pub use dreamvm_resources::cancel::CancelToken;
     pub use dreamvm_term::{ReprView, Term};
 }
@@ -545,7 +551,10 @@ pub mod introspection {
 /// surface inventory check keeps this prelude aligned with the facade modules.
 pub mod prelude {
     #[cfg(feature = "beam")]
-    pub use crate::bif::{CancelToken, EnvOps, Exception, NativeOutcome, ReprView, Term, bif};
+    pub use crate::bif::{
+        CancelToken, EnvOps, Exception, NativeOutcome, ReprView, Term, bif, decode_arg,
+        encode_return,
+    };
     pub use crate::codec::{
         BeamException, BigInt, Bytes, ConvError, ConvErrorKind, Decode, DecodeRef, Encode,
         ExceptionClass, Inspect, IoData, OwnedTerm, TermBuilder, TermRef,

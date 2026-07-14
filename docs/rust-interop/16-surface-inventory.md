@@ -43,13 +43,13 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (133 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (135 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names the 133 items from
+`use dreamvm_native::prelude::*` names the 135 items from
 non-internal modules below. Internal modules remain available through
 explicit imports. The inventory check requires the prelude and the union of
 non-internal modules to match.
@@ -104,7 +104,7 @@ non-internal modules to match.
 | `EnvOps` | `dreamvm-bif-traits` |
 | `NoSuspend` | `dreamvm-bif-traits` |
 
-### `dreamvm_native::bif` -- tier `experimental` (7 items)
+### `dreamvm_native::bif` -- tier `experimental` (9 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -115,6 +115,8 @@ non-internal modules to match.
 | `ReprView` | `dreamvm-term` |
 | `Term` | `dreamvm-term` |
 | `bif` | `dreamvm-bif-macro` |
+| `decode_arg` | `dreamvm-nif` |
+| `encode_return` | `dreamvm-nif` |
 
 ### `dreamvm_native::embed` -- tier `experimental` (16 items)
 

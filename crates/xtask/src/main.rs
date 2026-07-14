@@ -13,6 +13,8 @@
 //!   `dreamvm-native` with no direct dependencies on implementation crates.
 //! - `check-erlang-interop` -- assemble the checked Erlang-and-Rust example and
 //!   run the resulting executable without source files or language tools.
+//! - `check-native-extension` -- assemble the checked BIF/resource/config
+//!   example and run the resulting executable without source files or tools.
 //! - `check-gleam-interop` -- assemble the checked Gleam-and-Rust example and
 //!   run the resulting executable without source files or language tools.
 //! - `check-layers`       -- enforce the layered-architecture rule (ADR 0001).
@@ -198,6 +200,7 @@ fn main() {
         Some("check-sdk-consumer") => exit_on_err(cmd_check_sdk_consumer()),
         Some("check-supervised-counter") => exit_on_err(cmd_check_supervised_counter()),
         Some("check-erlang-interop") => exit_on_err(cmd_check_erlang_interop()),
+        Some("check-native-extension") => exit_on_err(cmd_check_native_extension()),
         Some("check-gleam-interop") => exit_on_err(cmd_check_gleam_interop()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("gen-fixtures") => {
@@ -288,6 +291,7 @@ fn usage() {
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
     eprintln!("  check-supervised-counter assemble and test the Elixir supervision example");
     eprintln!("  check-erlang-interop assemble and run the Erlang and Rust example");
+    eprintln!("  check-native-extension assemble and run the Rust BIF example");
     eprintln!("  check-gleam-interop assemble and run the Gleam and Rust example");
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
@@ -492,6 +496,7 @@ fn cmd_preflight() -> Result<(), String> {
                 "examples/process-homes/src",
                 "examples/erlang-interop/native/counter/src",
                 "examples/gleam-interop/native/counter/src",
+                "examples/native-extension/native/extension/src",
                 "examples/supervised-counter/native/counter/src",
                 "examples/tokio-host/src",
                 "tests/external-consumers/native-sdk/src",
@@ -506,6 +511,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "Erlang interop example",
             &["xtask", "check-erlang-interop"],
+            None,
+        ),
+        (
+            "native extension example",
+            &["xtask", "check-native-extension"],
             None,
         ),
         (
@@ -992,6 +1002,7 @@ fn workspace_metadata() -> Result<cargo_metadata::Metadata, String> {
 fn check_mixed_example_native_crate(
     metadata: &cargo_metadata::Metadata,
     example: &std::path::Path,
+    native_crate: &str,
     label: &str,
 ) -> Result<(), String> {
     let facade_version = metadata
@@ -1000,7 +1011,7 @@ fn check_mixed_example_native_crate(
         .find(|package| package.name.as_str() == "dreamvm-native")
         .map(|package| format!("={}", package.version))
         .ok_or_else(|| "workspace has no dreamvm-native package".to_owned())?;
-    let native_manifest = std::fs::read_to_string(example.join("native/counter/Cargo.toml"))
+    let native_manifest = std::fs::read_to_string(example.join(native_crate).join("Cargo.toml"))
         .map_err(|error| format!("cannot read {label} native manifest: {error}"))?;
     let native_manifest: toml::Value = toml::from_str(&native_manifest)
         .map_err(|error| format!("cannot parse {label} native manifest: {error}"))?;
@@ -1024,7 +1035,7 @@ fn check_mixed_example_native_crate(
         .args([
             "fmt",
             "--manifest-path",
-            "native/counter/Cargo.toml",
+            &format!("{native_crate}/Cargo.toml"),
             "--",
             "--check",
         ])
@@ -1110,7 +1121,7 @@ fn cmd_check_supervised_counter() -> Result<(), String> {
     let metadata = workspace_metadata()?;
     let root = std::path::PathBuf::from(metadata.workspace_root.as_str());
     let example = root.join("examples/supervised-counter");
-    check_mixed_example_native_crate(&metadata, &example, "supervised-counter")?;
+    check_mixed_example_native_crate(&metadata, &example, "native/counter", "supervised-counter")?;
 
     let elixir_format = Command::new("mise")
         .current_dir(&example)
@@ -1175,7 +1186,7 @@ fn cmd_check_erlang_interop() -> Result<(), String> {
     let metadata = workspace_metadata()?;
     let root = std::path::PathBuf::from(metadata.workspace_root.as_str());
     let example = root.join("examples/erlang-interop");
-    check_mixed_example_native_crate(&metadata, &example, "Erlang interop")?;
+    check_mixed_example_native_crate(&metadata, &example, "native/counter", "Erlang interop")?;
 
     let rebar3 = preflight::pinned_rebar3(&root)?;
     let rebar3_dir = rebar3
@@ -1233,6 +1244,70 @@ fn cmd_check_erlang_interop() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_check_native_extension() -> Result<(), String> {
+    let metadata = workspace_metadata()?;
+    let root = std::path::PathBuf::from(metadata.workspace_root.as_str());
+    let example = root.join("examples/native-extension");
+    check_mixed_example_native_crate(&metadata, &example, "native/extension", "native extension")?;
+
+    let rebar3 = preflight::pinned_rebar3(&root)?;
+    let rebar3_dir = rebar3
+        .parent()
+        .ok_or_else(|| format!("pinned rebar3 path has no parent: {}", rebar3.display()))?;
+    let mut build_paths = vec![rebar3_dir.to_path_buf()];
+    build_paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let build_path = std::env::join_paths(build_paths)
+        .map_err(|error| format!("cannot prepare the native extension build PATH: {error}"))?;
+
+    let dreamvm = build_distribution_cli(&metadata, "native extension")?;
+    let output = format!("build/bin/native-extension{}", std::env::consts::EXE_SUFFIX);
+    let assembly = Command::new(&dreamvm)
+        .current_dir(&example)
+        .env("PATH", build_path)
+        .args([
+            "build",
+            "--manifest",
+            "dream.build.toml",
+            "--eject",
+            "build/assembled",
+            "--output",
+            output.as_str(),
+        ])
+        .status()
+        .map_err(|error| format!("failed to assemble native extension example: {error}"))?;
+    if !assembly.success() {
+        return Err(format!(
+            "native extension assembly failed (exit {})",
+            assembly.code().unwrap_or(-1)
+        ));
+    }
+
+    let generated_manifest = std::fs::read_to_string(example.join("build/assembled/Cargo.toml"))
+        .map_err(|error| format!("cannot read generated native extension manifest: {error}"))?;
+    if !generated_manifest
+        .contains("native-extension-native = { path = \"../../native/extension\" }")
+    {
+        return Err(
+            "native extension's generated dependency is not application-relative".to_owned(),
+        );
+    }
+
+    let eval = "{ok,_}=application:ensure_all_started(native_extension_demo), {3,7,7}=native_extension_demo:run(), io:format(\"NATIVE_EXTENSION={3,7,7}~n\"), halt(0).";
+    check_source_free_erl_eval(
+        &example,
+        &output,
+        "native-extension",
+        eval,
+        "NATIVE_EXTENSION={3,7,7}",
+        "native extension",
+    )?;
+
+    eprintln!("check-native-extension: ok");
+    Ok(())
+}
+
 #[cfg(unix)]
 fn assembled_release_artifact(assembled: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let target = assembled.join("target");
@@ -1271,7 +1346,7 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
     let metadata = workspace_metadata()?;
     let root = std::path::PathBuf::from(metadata.workspace_root.as_str());
     let example = root.join("examples/gleam-interop");
-    check_mixed_example_native_crate(&metadata, &example, "Gleam interop")?;
+    check_mixed_example_native_crate(&metadata, &example, "native/counter", "Gleam interop")?;
 
     let gleam_format = Command::new("mise")
         .current_dir(&example)

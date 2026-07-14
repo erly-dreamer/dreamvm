@@ -83,6 +83,10 @@ small Erlang application in a Rust-owned binary, then demonstrates typed calls
 in both directions between Rust and Erlang. Its clean-copy test runs without
 loose application files or Erlang installed at runtime.
 
+The [native extension example](examples/native-extension/) shows the other
+BEAM-facing Rust shape: short `#[bif]` functions share state through an opaque
+`#[resource]` handle and read live OTP application configuration.
+
 Rust services can also be linked into a DREAM command-line binary and started
 from an Erlang or Elixir supervision tree. BEAM callers use ordinary
 `gen_server:call` messages; there is no second bridge protocol.

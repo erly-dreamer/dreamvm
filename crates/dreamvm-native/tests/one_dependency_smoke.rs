@@ -146,8 +146,8 @@ mod author_surface {
     #[test]
     fn typed_resource_term_shares_its_rust_state() {
         let counter = Resource::new_nif(SharedCounter(std::sync::atomic::AtomicU64::new(1)));
-        let term = OwnedTerm::encode(&counter);
-        let decoded: Resource<SharedCounter> = term.decode().expect("typed resource");
+        let term = encode_return(counter.clone());
+        let decoded: Resource<SharedCounter> = decode_arg(&term).expect("typed resource");
 
         decoded
             .with_value(|state| {

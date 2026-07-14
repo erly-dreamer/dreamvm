@@ -41,6 +41,8 @@ cannot depend on the SDK facade.
   BEAM list.
 - `IoData` decodes binaries, byte lists, and nested iodata into bytes.
 - `Resource<T>` and the resource derives expose typed native resources.
+- `decode_arg` and `encode_return` bridge synchronous BIF signatures to the
+  typed codec. Application code normally imports them through `dreamvm-native`.
 - `#[beam_module]` declares typed calls from Rust into BEAM modules.
 - `#[app_env]` declares typed application environment readers.
 

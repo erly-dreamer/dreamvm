@@ -86,6 +86,34 @@ pub use inventory;
 pub mod traits;
 pub use traits::{Decode, DecodeRef, Encode, Inspect};
 
+/// Decode one raw BIF argument through the typed term codec.
+///
+/// Synchronous BIF bodies receive raw [`Term`] arguments from the dispatch
+/// layer. This helper keeps their conversions on the same [`Decode`] contract
+/// used by messages, imports, and application configuration.
+///
+/// Most native authors should import this through
+/// `dreamvm_native::bif::decode_arg` or the SDK prelude.
+///
+/// # Errors
+///
+/// Returns [`ConvError`] when the term does not match `T`.
+#[inline]
+pub fn decode_arg<T: Decode>(term: &Term) -> Result<T, ConvError> {
+    T::decode(TermRef::new(term))
+}
+
+/// Encode an owned Rust value as the raw term returned by a synchronous BIF.
+///
+/// The owned handoff avoids an unnecessary clone when the codec supports it.
+/// Resource values remain shared reference-counted handles. Most native
+/// authors should import this through `dreamvm_native::bif::encode_return` or
+/// the SDK prelude.
+#[inline]
+pub fn encode_return<T: Encode>(value: T) -> Term {
+    encode_owned_to_term(value)
+}
+
 // ---------------------------------------------------------------------------
 // TermRef -- the borrowed view
 // ---------------------------------------------------------------------------

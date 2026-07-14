@@ -1,0 +1,54 @@
+# Write a BEAM-callable Rust extension
+
+This example exposes three short Rust functions as the BEAM module
+`native_extension`. BEAM code creates an opaque counter resource, passes it
+between calls, and observes the same Rust state each time. The amount added by
+each call is multiplied by `increment_scale` from the application's live OTP
+environment. The Erlang caller changes that setting between calls so the
+example also proves that the generated reader does not cache it.
+
+The Rust crate has one dependency: `dreamvm-native`. Its three authoring tools
+fit together like this:
+
+- `#[bif]` registers a module, function, and arity that BEAM code can call.
+- `#[resource]` gives a Rust type an opaque, reference-counted BEAM handle.
+- `#[app_env]` generates typed readers for the live application environment.
+
+Read [`native/extension/src/lib.rs`](native/extension/src/lib.rs) first. The
+small Erlang caller in
+[`src/native_extension_demo.erl`](src/native_extension_demo.erl) shows the
+terms seen on the other side.
+
+## Run it
+
+Assembly needs a distribution build of `dreamvm` on `PATH`, Rust, and rebar3.
+From this directory:
+
+```console
+dreamvm build \
+  --manifest dream.build.toml \
+  --output build/bin/native-extension
+./build/bin/native-extension erl -noshell -eval '
+  {ok, _} = application:ensure_all_started(native_extension_demo),
+  Result = native_extension_demo:run(),
+  io:format("~p~n", [Result]),
+  halt(0).'
+```
+
+The program prints:
+
+```text
+{3,7,7}
+```
+
+`add/2` requests an `EnvOps` context because application environment reads are
+VM effects. It is still a synchronous BIF: keep this work short and do not
+wait, perform blocking I/O, or hold a resource lock while calling back into the
+VM. Resources are local handles and cannot be sent through Erlang distribution.
+
+Repository checks assemble the example, copy only its executable to a clean
+directory, and verify the result:
+
+```console
+cargo xtask check-native-extension
+```

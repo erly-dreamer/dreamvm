@@ -62,11 +62,12 @@ Layer + integrity gates (wired into `just gate`):
 
 External example gates (wired into preflight and exposed as `just` recipes):
 
-- `check-supervised-counter`, `check-erlang-interop`, and
-  `check-gleam-interop` -- assemble the checked mixed-language examples with
-  the pinned producer tools. The Erlang and Gleam checks copy only the
-  resulting executable to a clean directory and exercise the BEAM-to-Rust
-  protocol with no language tool or source tree available.
+- `check-supervised-counter`, `check-erlang-interop`,
+  `check-native-extension`, and `check-gleam-interop` -- assemble the checked
+  mixed-language examples with the pinned producer tools. The Erlang, native
+  extension, and Gleam checks copy only the resulting executable to a clean
+  directory and exercise the BEAM-to-Rust boundary with no language tool or
+  source tree available.
 
 Oracle generation + verification (ADR 0008):
 

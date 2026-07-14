@@ -1,0 +1,6 @@
+{application, native_extension_demo,
+ [{description, "BEAM-callable Rust extension example"},
+  {vsn, "0.1.0"},
+  {applications, [kernel, stdlib]},
+  {modules, [native_extension_demo]},
+  {env, [{increment_scale, 3}]}]}.

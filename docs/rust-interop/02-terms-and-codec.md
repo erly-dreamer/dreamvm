@@ -283,6 +283,11 @@ Resources are local handles, not serialized values. ETF encoding and Erlang
 distribution reject resource terms. Send portable data or a pid/reference
 protocol when another node needs to interact with the resource.
 
+Inside a synchronous `#[bif]`, use `decode_arg` to recover a typed resource
+from its raw argument and `encode_return` when creating one. The
+[native extension example](../../examples/native-extension/) passes one
+resource through several BEAM calls and reads the shared Rust state each time.
+
 ## Conversion failures
 
 Rust-facing decode operations return `ConvError`. Its display text is meant to

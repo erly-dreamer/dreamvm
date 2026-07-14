@@ -37,6 +37,12 @@ non-suspending effects such as sending a message, reading its pid, or arming a
 timer. This environment cannot wait. A normal BIF must not perform blocking
 I/O, wait on a lock or condition variable, or call `Handle::block_on`.
 
+Use `decode_arg` to decode a raw argument through the ordinary codec and
+`encode_return` to return an encodable value. They keep resources and other
+typed values out of the raw term representation. The checked
+[native extension example](../../examples/native-extension/) combines those
+helpers with `#[resource]` and a typed `#[app_env]` reader.
+
 For longer native work tied to one BIF call, use `schedule = "dirty_cpu"` or
 `schedule = "dirty_io"`. During normal VM dispatch, the generated wrapper
 decodes its arguments into owned values, returns control to the scheduler, and
