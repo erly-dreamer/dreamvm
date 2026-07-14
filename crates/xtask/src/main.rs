@@ -1104,6 +1104,40 @@ fn cmd_check_supervised_counter() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn assembled_release_artifact(assembled: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let target = assembled.join("target");
+    let executable = format!("dreamvm{}", std::env::consts::EXE_SUFFIX);
+    let mut candidates = vec![target.join("release").join(&executable)];
+    for entry in std::fs::read_dir(&target)
+        .map_err(|error| format!("cannot inspect assembled Cargo target: {error}"))?
+    {
+        let entry =
+            entry.map_err(|error| format!("cannot inspect assembled Cargo target: {error}"))?;
+        if entry
+            .file_type()
+            .map_err(|error| format!("cannot inspect {}: {error}", entry.path().display()))?
+            .is_dir()
+        {
+            candidates.push(entry.path().join("release").join(&executable));
+        }
+    }
+    let mut artifacts: Vec<_> = candidates
+        .into_iter()
+        .filter(|candidate| candidate.is_file())
+        .collect();
+    artifacts.sort();
+    match artifacts.as_slice() {
+        [artifact] => Ok(artifact.clone()),
+        [] => Err(format!(
+            "assembled Cargo target contains no release {executable} artifact"
+        )),
+        _ => Err(format!(
+            "assembled Cargo target contains multiple release {executable} artifacts: {artifacts:?}"
+        )),
+    }
+}
+
 fn cmd_check_gleam_interop() -> Result<(), String> {
     let metadata = MetadataCommand::new()
         .no_deps()
@@ -1203,10 +1237,23 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
     }
 
     // A repeated ejection is the normal edit/build loop. Protect representative
-    // Cargo inputs against writes, then invalidate only the source-bundle
-    // marker. The second assembly must rescan the bundle without replacing
-    // byte-identical sources or generated files.
+    // Cargo inputs against writes. An ordinary second assembly must verify the
+    // source bundle without replacing byte-identical sources or generated
+    // files, and Cargo must retain its already-built release executable.
     let assembled = example.join("build/assembled");
+    #[cfg(unix)]
+    let cargo_artifact = assembled_release_artifact(&assembled)?;
+    #[cfg(unix)]
+    let cargo_artifact_identity = {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = std::fs::metadata(&cargo_artifact).map_err(|error| {
+            format!(
+                "cannot inspect assembled Cargo artifact {}: {error}",
+                cargo_artifact.display()
+            )
+        })?;
+        (metadata.dev(), metadata.ino())
+    };
     let mut unchanged_inputs = vec![
         assembled.join("Cargo.toml"),
         assembled.join("Cargo.lock"),
@@ -1243,12 +1290,6 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
         })?;
         original_permissions.push((path.clone(), permissions));
     }
-    std::fs::write(
-        assembled.join(".dreamvm/source/.bundle-sha256"),
-        "rescan-without-recopying\n",
-    )
-    .map_err(|error| format!("cannot invalidate the generated source marker: {error}"))?;
-
     let second_assembly = assemble();
     let metadata_preserved = unchanged_inputs.iter().all(|path| {
         std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly())
@@ -1276,6 +1317,22 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
         return Err(
             "warm Gleam interop assembly replaced an unchanged generated Cargo input".to_owned(),
         );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = std::fs::metadata(&cargo_artifact).map_err(|error| {
+            format!(
+                "cannot inspect warm Cargo artifact {}: {error}",
+                cargo_artifact.display()
+            )
+        })?;
+        if (metadata.dev(), metadata.ino()) != cargo_artifact_identity {
+            return Err(format!(
+                "warm Gleam interop assembly rebuilt the release Cargo artifact {}",
+                cargo_artifact.display()
+            ));
+        }
     }
 
     let clean = tempfile::tempdir()
