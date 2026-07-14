@@ -42,10 +42,10 @@
 //! - BEAM tail-BIF CP semantics: `erts/emulator/beam/jit/.../call_ext_only`
 //!   stores the CP; a trapping BIF (`BIF_TRAP*`) reschedules and returns into it.
 //!
-//! ## Skips when the pinned toolchain is not installed
+//! ## Toolchain requirement
 //!
-//! `mise install` provisions OTP 29.0.1. Without `mise` the test prints a SKIP
-//! line and exits clean.
+//! The test uses the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`.
+//! When neither source provides `erlc`, it prints a skip notice and exits.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,12 +56,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
+use dreamvm_test_toolchain::OtpInstallation;
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -142,15 +137,13 @@ fn trapping_bif_in_top_level_tail_position_terminates_with_result() {
 }
 
 fn inner() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
-        return;
+    let erlc = match OtpInstallation::discover().and_then(|otp| otp.executable("erlc")) {
+        Ok(erlc) => erlc,
+        Err(error) => {
+            eprintln!("SKIP top_level_trapping_tail_call: {error}");
+            return;
+        }
     };
-    let erlc = otp_root.join("bin/erlc");
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found at {}", erlc.display());
-        return;
-    }
 
     let dir = unique_tmpdir("top-level-trapping-tail");
     let probe_file = dir.join("sync_target.txt");

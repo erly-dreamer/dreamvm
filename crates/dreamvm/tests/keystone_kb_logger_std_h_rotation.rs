@@ -1,11 +1,10 @@
-//! Keystone K-B logger_std_h size-rotation proof (plan T2 #12).
+//! `logger_std_h` size-rotation proof.
 //!
 //! ## What this pins
 //!
-//! The K-B Chain-A logger boot (`logger_sup` + `logger_olp` +
-//! `logger_std_h` as real supervised kernel processes) is LANDED and proven
-//! by `keystone_kb_logger_olp_lazy_timer.rs` for the *default* handler. This
-//! probe closes the named residual: OTP's REAL `logger_std_h` running in its
+//! The logger boot runs `logger_sup`, `logger_olp`, and `logger_std_h` as real
+//! supervised kernel processes. `keystone_kb_logger_olp_lazy_timer.rs` covers
+//! the default handler; this probe exercises OTP's `logger_std_h` in its
 //! `max_no_bytes` / `max_no_files` size-rotation mode end-to-end on DREAM.
 //!
 //! The rotation path exercises the raw `prim_file` surface OTP's handler needs
@@ -38,9 +37,8 @@
 //!
 //! ## Skipped (not failed) when the pinned toolchain is absent
 //!
-//! Needs both the `mise`-pinned OTP 29.0.1 install (kernel.app on the code
-//! path) and `erlc` (to compile the probe). Without either, prints a skip
-//! notice and returns clean.
+//! The test uses the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`.
+//! When neither source provides `erlc`, it prints a skip notice and exits.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -55,36 +53,11 @@ use dreamvm_sched::{
     pack_app_descriptor_etf,
 };
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 const MAX_NO_BYTES: u64 = 64;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -200,17 +173,17 @@ fn keystone_kb_logger_std_h_rotation_smoke() {
 }
 
 fn rotation_smoke_inner() {
-    let (Some(otp_root), Some(erlc)) = (mise_otp_root(), erlc_path()) else {
-        eprintln!("skipping K-B logger_std_h rotation smoke: mise OTP 29.0.1 / erlc not installed");
-        return;
+    let (otp, erlc) = match OtpInstallation::discover().and_then(|otp| {
+        let erlc = otp.executable("erlc")?;
+        Ok((otp, erlc))
+    }) {
+        Ok(tools) => tools,
+        Err(error) => {
+            eprintln!("SKIP logger_std_h_rotation: {error}");
+            return;
+        }
     };
-
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let work_dir = unique_tmpdir("work");
     let log_file = work_dir.join("rot.log");

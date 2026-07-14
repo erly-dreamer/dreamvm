@@ -68,32 +68,9 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -207,26 +184,17 @@ fn drive_entry(
 #[test]
 #[ignore = "diagnostic instrument; run manually with --nocapture --ignored"]
 fn mnesia_smoke_start_create_write_read() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP mnesia_smoke_probe: mise OTP 29.0.1 not installed");
-        return;
+    let (otp, erlc) = match OtpInstallation::discover().and_then(|otp| {
+        let erlc = otp.executable("erlc")?;
+        Ok((otp, erlc))
+    }) {
+        Ok(tools) => tools,
+        Err(error) => {
+            eprintln!("SKIP mnesia_smoke_probe: {error}");
+            return;
+        }
     };
-
-    let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!(
-            "SKIP mnesia_smoke_probe: erlc not found at {}",
-            erlc.display()
-        );
-        return;
-    }
-
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     // Boot a scheduler with the full OTP code path (kernel + stdlib + mnesia).
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());

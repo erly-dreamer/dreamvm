@@ -56,6 +56,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 
 // Map size and iteration horizons. Deliberately MODEST -- enough to observe a
 // flat-vs-growing heap signal, not a millions-of-ops stress run (the goal is
@@ -72,12 +73,6 @@ use dreamvm_term::{ReprView, Term};
 const MAP_SIZE: i64 = 2_000;
 const ITERS_SHORT: i64 = 50;
 const ITERS_LONG: i64 = 500;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -207,15 +202,13 @@ fn rss_kib() -> u64 {
 
 #[test]
 fn sustained_map_churn_runs_in_bounded_heap() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
-        return;
+    let erlc = match OtpInstallation::discover().and_then(|otp| otp.executable("erlc")) {
+        Ok(erlc) => erlc,
+        Err(error) => {
+            eprintln!("SKIP sustained_map_churn_bounded_heap: {error}");
+            return;
+        }
     };
-    let erlc = otp_root.join("bin/erlc");
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found at {}", erlc.display());
-        return;
-    }
 
     let dir = unique_tmpdir("sustained-map-churn");
 

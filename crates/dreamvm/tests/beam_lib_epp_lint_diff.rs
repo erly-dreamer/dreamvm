@@ -34,7 +34,8 @@
 //!
 //! ## Skip condition
 //!
-//! Each test skips cleanly when the `mise` OTP 29.0.1 install is absent.
+//! Tests use the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`, and
+//! skip when neither source provides `erlc`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,6 +50,7 @@ use dreamvm_sched::{
     pack_app_descriptor_etf,
 };
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -56,28 +58,20 @@ use erly_symbols::Atom;
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+fn otp_tools() -> Option<(PathBuf, Vec<PathBuf>)> {
+    match OtpInstallation::discover().and_then(|otp| {
+        let erlc = otp.executable("erlc")?;
+        Ok((erlc, otp))
+    }) {
+        Ok((erlc, otp)) => Some((
+            erlc,
+            otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}")),
+        )),
+        Err(error) => {
+            eprintln!("SKIP beam_lib_epp_lint_diff: {error}");
+            None
+        }
+    }
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -301,17 +295,9 @@ fn load_and_spawn_with_args(sched: &mut Scheduler, beam_bytes: &[u8], args: Vec<
 /// OTP 29.0.1 source: `lib/stdlib/src/beam_lib.erl`.
 #[test]
 fn beam_lib_info_version_md5() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some((erlc, ebins)) = otp_tools() else {
         return;
     };
-    let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found");
-        return;
-    }
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(!ebins.is_empty(), "OTP ebin dirs must be present");
 
     let dir = unique_tmpdir("beam-lib-info-ver-md5");
 
@@ -413,17 +399,9 @@ fn beam_lib_info_version_md5() {
 /// OTP 29.0.1 source: `lib/stdlib/src/beam_lib.erl`.
 #[test]
 fn beam_lib_all_chunks_and_build_module_round_trip() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some((erlc, ebins)) = otp_tools() else {
         return;
     };
-    let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found");
-        return;
-    }
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(!ebins.is_empty());
 
     let dir = unique_tmpdir("beam-lib-all-chunks");
 
@@ -497,17 +475,9 @@ fn beam_lib_all_chunks_and_build_module_round_trip() {
 /// chunks/3 (~line 351).
 #[test]
 fn beam_lib_chunks_multi_and_chunks3_allow_missing() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some((erlc, ebins)) = otp_tools() else {
         return;
     };
-    let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found");
-        return;
-    }
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(!ebins.is_empty());
 
     let dir = unique_tmpdir("beam-lib-chunks-multi");
 
@@ -594,17 +564,9 @@ fn beam_lib_chunks_multi_and_chunks3_allow_missing() {
 /// OTP 29.0.1 source: `lib/stdlib/src/beam_lib.erl`.
 #[test]
 fn beam_lib_strip_cmp_format_error() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some((erlc, ebins)) = otp_tools() else {
         return;
     };
-    let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found");
-        return;
-    }
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(!ebins.is_empty());
 
     let dir = unique_tmpdir("beam-lib-strip-cmp");
 
@@ -728,17 +690,9 @@ fn beam_lib_strip_cmp_format_error() {
 /// OTP 29.0.1 source: `lib/stdlib/src/epp.erl`.
 #[test]
 fn epp_parse_file_macro_expansion() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some((erlc, ebins)) = otp_tools() else {
         return;
     };
-    let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found");
-        return;
-    }
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(!ebins.is_empty());
 
     let dir = unique_tmpdir("epp-parse-file");
 
@@ -873,17 +827,9 @@ fn epp_parse_file_macro_expansion() {
 /// OTP 29.0.1 source: `lib/stdlib/src/erl_lint.erl`.
 #[test]
 fn erl_lint_clean_warn_error_shapes() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some((erlc, ebins)) = otp_tools() else {
         return;
     };
-    let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found");
-        return;
-    }
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(!ebins.is_empty());
 
     let dir = unique_tmpdir("erl-lint-diff");
 

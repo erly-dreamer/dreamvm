@@ -75,10 +75,10 @@
 //!   auto-load), `get_key/2` (`included_applications`), `handle_info({'EXIT',
 //!   ...})` (the start-type node-down decision, line ~1246).
 //!
-//! ## Skipped when OTP 29.0.1 is not installed
+//! ## Toolchain requirement
 //!
-//! `mise install` provisions the pinned OTP; a developer without it sees a skip
-//! notice and the test exits cleanly.
+//! The test uses the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`.
+//! When neither source provides `erlc`, it prints a skip notice and exits.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -92,6 +92,7 @@ use dreamvm_sched::{
     pack_app_descriptor_etf,
 };
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -107,26 +108,6 @@ impl AtomLowerer for TableLowerer<'_> {
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
-}
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -187,13 +168,8 @@ fn drive_entry_node_aware(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> (
 // extra ebin dirs on the code path.
 // ---------------------------------------------------------------------------
 
-fn boot_ac_with(otp_root: &Path, extra_ebins: &[PathBuf]) -> Scheduler {
-    let ebins = collect_otp_ebin_dirs(otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+fn boot_ac_with(otp: &OtpInstallation, extra_ebins: &[PathBuf]) -> Scheduler {
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {
@@ -283,23 +259,17 @@ fn assert_pass(sched: &mut Scheduler, erlc: &Path, module_name: &str, src: &str)
     }
 }
 
-fn skip_unless_otp() -> Option<(PathBuf, PathBuf)> {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "SKIP application_deep_conformance: mise OTP 29.0.1 not installed; \
-             run `mise install` to provision the pinned OTP toolchain"
-        );
-        return None;
-    };
-    let erlc = otp_root.join("bin/erlc");
-    if !erlc.is_file() {
-        eprintln!(
-            "SKIP application_deep_conformance: erlc not found at {}",
-            erlc.display()
-        );
-        return None;
+fn skip_unless_otp() -> Option<(OtpInstallation, PathBuf)> {
+    match OtpInstallation::discover().and_then(|otp| {
+        let erlc = otp.executable("erlc")?;
+        Ok((otp, erlc))
+    }) {
+        Ok(tools) => Some(tools),
+        Err(error) => {
+            eprintln!("SKIP application_deep_conformance: {error}");
+            None
+        }
     }
-    Some((otp_root, erlc))
 }
 
 // ===========================================================================
@@ -355,7 +325,7 @@ run() ->
 
 #[test]
 fn application_start_phases_matches_otp() {
-    let Some((otp_root, erlc)) = skip_unless_otp() else {
+    let Some((otp, erlc)) = skip_unless_otp() else {
         return;
     };
     let app_dir = unique_tmpdir("app-sp-ebin");
@@ -363,7 +333,7 @@ fn application_start_phases_matches_otp() {
     compile_erl(&erlc, &app_dir, "sp_sup", SP_SUP_ERL);
     std::fs::write(app_dir.join("sp.app"), SP_DOT_APP).expect("write sp.app");
 
-    let mut sched = boot_ac_with(&otp_root, std::slice::from_ref(&app_dir));
+    let mut sched = boot_ac_with(&otp, std::slice::from_ref(&app_dir));
     assert_pass(&mut sched, &erlc, "sp_probe", SP_PROBE_SRC);
     let _ = std::fs::remove_dir_all(&app_dir);
 }
@@ -464,7 +434,7 @@ run() ->
 
 #[test]
 fn application_included_applications_matches_otp() {
-    let Some((otp_root, erlc)) = skip_unless_otp() else {
+    let Some((otp, erlc)) = skip_unless_otp() else {
         return;
     };
     let app_dir = unique_tmpdir("app-inc-ebin");
@@ -475,7 +445,7 @@ fn application_included_applications_matches_otp() {
     std::fs::write(app_dir.join("inc.app"), INC_DOT_APP).expect("write inc.app");
     std::fs::write(app_dir.join("child.app"), CHILD_DOT_APP).expect("write child.app");
 
-    let mut sched = boot_ac_with(&otp_root, std::slice::from_ref(&app_dir));
+    let mut sched = boot_ac_with(&otp, std::slice::from_ref(&app_dir));
     assert_pass(&mut sched, &erlc, "inc_probe", INC_PROBE_SRC);
     let _ = std::fs::remove_dir_all(&app_dir);
 }
@@ -555,7 +525,7 @@ run() ->
 
 #[test]
 fn application_env_precedence_and_prep_stop_matches_otp() {
-    let Some((otp_root, erlc)) = skip_unless_otp() else {
+    let Some((otp, erlc)) = skip_unless_otp() else {
         return;
     };
     let app_dir = unique_tmpdir("app-env-ebin");
@@ -563,7 +533,7 @@ fn application_env_precedence_and_prep_stop_matches_otp() {
     compile_erl(&erlc, &app_dir, "env_sup", ENV_SUP_ERL);
     std::fs::write(app_dir.join("env.app"), ENV_DOT_APP).expect("write env.app");
 
-    let mut sched = boot_ac_with(&otp_root, std::slice::from_ref(&app_dir));
+    let mut sched = boot_ac_with(&otp, std::slice::from_ref(&app_dir));
     assert_pass(&mut sched, &erlc, "env_probe", ENV_PROBE_SRC);
     let _ = std::fs::remove_dir_all(&app_dir);
 }
@@ -628,7 +598,7 @@ run() ->
 
 #[test]
 fn application_config_change_matches_otp() {
-    let Some((otp_root, erlc)) = skip_unless_otp() else {
+    let Some((otp, erlc)) = skip_unless_otp() else {
         return;
     };
     let app_dir = unique_tmpdir("app-cc-ebin");
@@ -636,7 +606,7 @@ fn application_config_change_matches_otp() {
     compile_erl(&erlc, &app_dir, "cc_sup", CC_SUP_ERL);
     std::fs::write(app_dir.join("cc.app"), CC_DOT_APP).expect("write cc.app");
 
-    let mut sched = boot_ac_with(&otp_root, std::slice::from_ref(&app_dir));
+    let mut sched = boot_ac_with(&otp, std::slice::from_ref(&app_dir));
     assert_pass(&mut sched, &erlc, "cc_probe", CC_PROBE_SRC);
     let _ = std::fs::remove_dir_all(&app_dir);
 }
@@ -704,12 +674,17 @@ run() ->
 }
 
 /// Run one crash scenario on a fresh AC and return whether the node terminated.
-fn run_crash_scenario(otp_root: &Path, erlc: &Path, start_type: &str, reason_term: &str) -> bool {
+fn run_crash_scenario(
+    otp: &OtpInstallation,
+    erlc: &Path,
+    start_type: &str,
+    reason_term: &str,
+) -> bool {
     let app_dir = unique_tmpdir("app-crash-ebin");
     compile_erl(erlc, &app_dir, "crash_app", &crash_app_erl(reason_term));
     std::fs::write(app_dir.join("crash.app"), CRASH_DOT_APP).expect("write crash.app");
 
-    let mut sched = boot_ac_with(otp_root, std::slice::from_ref(&app_dir));
+    let mut sched = boot_ac_with(otp, std::slice::from_ref(&app_dir));
     let (_value, node_down) = run_probe_module(
         &mut sched,
         erlc,
@@ -724,7 +699,7 @@ fn run_crash_scenario(otp_root: &Path, erlc: &Path, start_type: &str, reason_ter
 ///   temporary: never down. transient: down only on abnormal. permanent: always down.
 #[test]
 fn application_crash_matrix_matches_otp() {
-    let Some((otp_root, erlc)) = skip_unless_otp() else {
+    let Some((otp, erlc)) = skip_unless_otp() else {
         return;
     };
 
@@ -739,7 +714,7 @@ fn application_crash_matrix_matches_otp() {
     ];
 
     for (start_type, reason, expected_down) in cases {
-        let got = run_crash_scenario(&otp_root, &erlc, start_type, reason);
+        let got = run_crash_scenario(&otp, &erlc, start_type, reason);
         assert_eq!(
             got, *expected_down,
             "crash matrix divergence: start_type={start_type} reason={reason} \

@@ -1,4 +1,4 @@
-//! Keystone K-B / KA-1 logger_olp full smoke + lazy-`timer` proof.
+//! `logger_olp` smoke test and lazy-`timer` proof.
 //!
 //! ## What this pins
 //!
@@ -13,7 +13,7 @@
 //! This is OTP's OWN lazy-start contract: stock OTP does NOT eager-start
 //! `timer` at boot (it is a `start_timer`-gated `kernel_safe_sup` child, only
 //! brought up when a consumer first calls a server-backed `timer` function).
-//! The first K-B attempt eager-started `timer` at boot, which polluted the
+//! Eager-starting `timer` at boot polluted the
 //! profiling call-count diffs (`dream_eprof_*`, `dream_cprof_*`,
 //! `dream_call_time_*`) -- the timer process adds calls/timing the exact-count
 //! diffs catch. The fix is to satisfy logger_olp's dependency the way OTP does:
@@ -31,14 +31,13 @@
 //!    `apply` crashes -> the test fails if any step is wrong.
 //!
 //! The post-boot assertions then confirm `timer_server` is up (the consumer
-//! needed it) -- the inverse of the KA-0 anchor, which proves a boot that
-//! never touches the timer leaves it down (profiling-clean).
+//! needed it). A boot that never touches the timer must still leave it down so
+//! profiling results remain clean.
 //!
 //! ## Skipped (not failed) when the pinned toolchain is absent
 //!
-//! Needs both the `mise`-pinned OTP 29.0.1 install (kernel.app on the code
-//! path) and `erlc` (to compile the probe). Without either, prints a skip
-//! notice and returns clean.
+//! The test uses the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`.
+//! When neither source provides `erlc`, it prints a skip notice and exits.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,34 +48,9 @@ use dreamvm_process::RegName;
 use dreamvm_sched::{
     BootExecutor, Scheduler, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn erlc_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
-    erlc.is_file().then_some(erlc)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
-}
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
@@ -151,22 +125,20 @@ go() ->
     ok.
 "#;
 
-/// KA-1 full smoke + lazy-timer proof. See module docs for the contract.
+/// The logger smoke and lazy-timer proof described in the module docs.
 #[test]
 fn keystone_kb_logger_olp_lazy_timer_smoke() {
-    let (Some(otp_root), Some(erlc)) = (mise_otp_root(), erlc_path()) else {
-        eprintln!(
-            "skipping KA-1 logger_olp lazy-timer smoke: mise OTP 29.0.1 / erlc not installed"
-        );
-        return;
+    let (otp, erlc) = match OtpInstallation::discover().and_then(|otp| {
+        let erlc = otp.executable("erlc")?;
+        Ok((otp, erlc))
+    }) {
+        Ok(tools) => tools,
+        Err(error) => {
+            eprintln!("SKIP logger_olp_lazy_timer: {error}");
+            return;
+        }
     };
-
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let probe_dir = unique_tmpdir("probe");
     compile(&erlc, &probe_dir, "kb_ka1_probe", PROBE_SRC);

@@ -44,10 +44,10 @@
 //!   `file:read(Fd, 1 bsl 18)` + `file:close`).
 //! - `lib/kernel/src/raw_file_io.erl:27-36` -- raw open -> `prim_file:open/2`.
 //!
-//! ## Skips when the pinned toolchain is not installed
+//! ## Toolchain requirement
 //!
-//! `mise install` provisions OTP 29.0.1. CI provisions mise; locally a
-//! developer without `mise` sees a "skip" line and the test exits clean.
+//! The test uses the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`.
+//! When neither source provides `erlc`, it prints a skip notice and exits.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,6 +62,7 @@ use dreamvm_sched::{
     pack_app_descriptor_etf,
 };
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -79,30 +80,6 @@ impl AtomLowerer for TableLowerer<'_> {
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
-}
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
-}
-
-fn otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -280,20 +257,17 @@ fn extract_module_and_exports(result: &Term) -> (String, Vec<(String, i64)>) {
 /// streaming-file path) and from the same bytes in memory, and both agree.
 #[test]
 fn beam_lib_chunks_reads_exports_from_real_beam_file() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
-        return;
+    let (otp, erlc) = match OtpInstallation::discover().and_then(|otp| {
+        let erlc = otp.executable("erlc")?;
+        Ok((otp, erlc))
+    }) {
+        Ok(tools) => tools,
+        Err(error) => {
+            eprintln!("SKIP beam_lib_chunks_probe: {error}");
+            return;
+        }
     };
-    let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found at {}", erlc.display());
-        return;
-    }
-    let ebins = otp_ebin_dirs(&otp_root);
-    if ebins.is_empty() {
-        eprintln!("SKIP: mise OTP 29.0.1 lib dir not found");
-        return;
-    }
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let dir = unique_tmpdir("beam-lib-chunks");
 

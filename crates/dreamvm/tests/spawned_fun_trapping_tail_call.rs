@@ -90,12 +90,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
+use dreamvm_test_toolchain::OtpInstallation;
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -228,15 +223,13 @@ fn trapping_bif_in_spawned_fun_tail_position_completes_normal() {
 }
 
 fn inner() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
-        return;
+    let erlc = match OtpInstallation::discover().and_then(|otp| otp.executable("erlc")) {
+        Ok(erlc) => erlc,
+        Err(error) => {
+            eprintln!("SKIP spawned_fun_trapping_tail_call: {error}");
+            return;
+        }
     };
-    let erlc = otp_root.join("bin/erlc");
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found at {}", erlc.display());
-        return;
-    }
 
     let dir = unique_tmpdir("trapping-tail-apply-fun");
     let probe_file = dir.join("sync_target.txt");

@@ -75,10 +75,10 @@
 //! - `kernel/src/application_master.erl`: `stop/1`, `terminate/2`,
 //!   `terminate_child_i/2` (the `exit(Child, shutdown)` + wait-for-EXIT loop).
 //!
-//! ## Skipped when OTP 29.0.1 is not installed
+//! ## Toolchain requirement
 //!
-//! `mise install` provisions the pinned OTP; a developer without it sees a
-//! skip notice and the test exits cleanly.
+//! The test uses the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`.
+//! When neither source provides `erlc`, it prints a skip notice and exits.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -92,6 +92,7 @@ use dreamvm_sched::{
     pack_app_descriptor_etf,
 };
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -109,24 +110,17 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+fn otp_tools() -> Option<(OtpInstallation, PathBuf)> {
+    match OtpInstallation::discover().and_then(|otp| {
+        let erlc = otp.executable("erlc")?;
+        Ok((otp, erlc))
+    }) {
+        Ok(tools) => Some(tools),
+        Err(error) => {
+            eprintln!("SKIP application_lifecycle_conformance: {error}");
+            None
+        }
+    }
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -337,13 +331,8 @@ run() ->
 // given extra ebin dirs on the code path.
 // ---------------------------------------------------------------------------
 
-fn boot_ac_with(otp_root: &Path, extra_ebins: &[PathBuf]) -> Scheduler {
-    let ebins = collect_otp_ebin_dirs(otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+fn boot_ac_with(otp: &OtpInstallation, extra_ebins: &[PathBuf]) -> Scheduler {
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {
@@ -426,21 +415,9 @@ fn run_probe(sched: &mut Scheduler, erlc: &Path, module_name: &str, src: &str) {
 /// oracle baked into the probe's pattern matches.
 #[test]
 fn application_lifecycle_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "SKIP application_lifecycle_conformance: mise OTP 29.0.1 not installed; \
-             run `mise install` to provision the pinned OTP toolchain"
-        );
+    let Some((otp, erlc)) = otp_tools() else {
         return;
     };
-    let erlc = otp_root.join("bin/erlc");
-    if !erlc.is_file() {
-        eprintln!(
-            "SKIP application_lifecycle_conformance: erlc not found at {}",
-            erlc.display()
-        );
-        return;
-    }
 
     // Compile the fixture (callback + supervisor modules) and write the .app
     // resource files into a fresh app ebin dir.
@@ -457,7 +434,7 @@ fn application_lifecycle_matches_otp() {
     // not crash the spawned stopper process (without it the stop teardown chain
     // wedges -- the stopper dies before casting {application_stopped} back to
     // the AC).
-    let mut sched = boot_ac_with(&otp_root, std::slice::from_ref(&app_dir));
+    let mut sched = boot_ac_with(&otp, std::slice::from_ref(&app_dir));
     run_probe(&mut sched, &erlc, "app_lifecycle_probe", PROBE_SRC);
 
     let _ = std::fs::remove_dir_all(&app_dir);
@@ -468,27 +445,15 @@ fn application_lifecycle_matches_otp() {
 /// 29.0.1 (the load-bearing release error surface).
 #[test]
 fn application_start_error_propagation_matches_otp() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "SKIP application_lifecycle_conformance: mise OTP 29.0.1 not installed; \
-             run `mise install` to provision the pinned OTP toolchain"
-        );
+    let Some((otp, erlc)) = otp_tools() else {
         return;
     };
-    let erlc = otp_root.join("bin/erlc");
-    if !erlc.is_file() {
-        eprintln!(
-            "SKIP application_lifecycle_conformance: erlc not found at {}",
-            erlc.display()
-        );
-        return;
-    }
 
     let app_dir = unique_tmpdir("app-bad-ebin");
     compile_erl(&erlc, &app_dir, "bad_app", BAD_APP_ERL);
     std::fs::write(app_dir.join("bad.app"), BAD_DOT_APP).expect("write bad.app");
 
-    let mut sched = boot_ac_with(&otp_root, std::slice::from_ref(&app_dir));
+    let mut sched = boot_ac_with(&otp, std::slice::from_ref(&app_dir));
     run_probe(&mut sched, &erlc, "bad_lifecycle_probe", BAD_PROBE_SRC);
 
     let _ = std::fs::remove_dir_all(&app_dir);

@@ -34,15 +34,13 @@
 //!
 //! ## Probe module
 //!
-//! An Erlang probe is compiled at test time via the mise-pinned `erlc` so the
-//! `.beam` bytes exercise the real OTP opcode surface (ADR 0008). If the
-//! `mise` OTP 29.0.1 toolchain is not installed, the test prints a skip notice
-//! and exits cleanly.
+//! An Erlang probe is compiled at test time with the selected OTP's `erlc` so
+//! the `.beam` bytes exercise the real OTP opcode surface (ADR 0008).
 //!
-//! ## Skipped when OTP 29.0.1 is not installed
+//! ## Toolchain requirement
 //!
-//! `mise install` provisions the pinned OTP. CI provisions mise (per
-//! `docs/process/bootstrap.md`); a developer without mise sees a skip notice.
+//! The test uses the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`.
+//! When neither source provides `erlc`, it prints a skip notice and exits.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,6 +54,7 @@ use dreamvm_sched::{
     pack_app_descriptor_etf,
 };
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -74,30 +73,6 @@ impl AtomLowerer for TableLowerer<'_> {
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
-}
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
 }
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
@@ -166,29 +141,17 @@ fn drive_entry(sched: &mut Scheduler, entry: &erly_symbols::Pid, max_slots: usiz
 ///   `ets:lookup_element(ac_tab, {env,App,Key}, 2, Default)`.
 #[test]
 fn application_get_env_via_real_ac() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!(
-            "SKIP bl_stdlib13_application_get_env: mise OTP 29.0.1 not installed; \
-             run `mise install` to provision the pinned OTP toolchain"
-        );
-        return;
+    let (otp, erlc) = match OtpInstallation::discover().and_then(|otp| {
+        let erlc = otp.executable("erlc")?;
+        Ok((otp, erlc))
+    }) {
+        Ok(tools) => tools,
+        Err(error) => {
+            eprintln!("SKIP bl_stdlib13_application_get_env: {error}");
+            return;
+        }
     };
-
-    let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!(
-            "SKIP bl_stdlib13_application_get_env: erlc not found at {}",
-            erlc.display()
-        );
-        return;
-    }
-
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(
-        !ebins.is_empty(),
-        "expected at least one ebin dir under {}/lib",
-        otp_root.display()
-    );
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     // Step 1: build and boot a scheduler with the real OTP AC.
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());

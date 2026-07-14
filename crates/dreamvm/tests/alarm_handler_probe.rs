@@ -21,10 +21,10 @@
 //! mocks: the real `dreamvm_sched::Scheduler` boots the OTP `gen_event` +
 //! `alarm_handler.beam`.
 //!
-//! ## Skips when the pinned toolchain is not installed
+//! ## Toolchain requirement
 //!
-//! `mise install` provisions OTP 29.0.1. CI provisions mise; locally a
-//! developer without it sees a "skip" line and the test exits clean.
+//! The test uses the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`.
+//! When neither source provides `erlc`, it prints a skip notice and exits.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,31 +39,21 @@ use dreamvm_sched::{
     pack_app_descriptor_etf,
 };
 use dreamvm_term::{ReprView, Term};
+use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn erlc_path(otp_root: &Path) -> PathBuf {
-    otp_root.join("bin/erlc")
-}
-
-fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let Ok(read) = std::fs::read_dir(&lib_dir) else {
-        return Vec::new();
-    };
-    let mut ebins: Vec<PathBuf> = read
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect();
-    ebins.sort();
-    ebins
+fn otp_tools(test: &str) -> Option<(OtpInstallation, PathBuf)> {
+    match OtpInstallation::discover().and_then(|otp| {
+        let erlc = otp.executable("erlc")?;
+        Ok((otp, erlc))
+    }) {
+        Ok(tools) => Some(tools),
+        Err(error) => {
+            eprintln!("SKIP {test}: {error}");
+            None
+        }
+    }
 }
 
 fn atom(s: &str) -> Atom {
@@ -200,17 +190,10 @@ fn decode_alarms(t: &Term) -> Vec<(String, String)> {
 
 #[test]
 fn alarm_handler_set_clear_get_match_c_beam() {
-    let Some(otp_root) = mise_otp_root() else {
-        eprintln!("SKIP: mise OTP 29.0.1 not installed");
+    let Some((otp, erlc)) = otp_tools("alarm_handler_probe") else {
         return;
     };
-    let erlc = erlc_path(&otp_root);
-    if !erlc.is_file() {
-        eprintln!("SKIP: erlc not found at {}", erlc.display());
-        return;
-    }
-    let ebins = collect_otp_ebin_dirs(&otp_root);
-    assert!(!ebins.is_empty(), "OTP ebin dirs must be present");
+    let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
     let dir = unique_tmpdir("alarm-handler-probe");
 
