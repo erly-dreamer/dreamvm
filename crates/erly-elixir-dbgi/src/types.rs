@@ -10,16 +10,13 @@ use erly_symbols::Atom;
 /// The fully decoded payload of an Elixir `:elixir_v1` `Dbgi` chunk.
 ///
 /// Produced by [`crate::parse_module`] from the `metadata` map and `specs`
-/// list that `erly_beam_format::DebugInfo::Elixir` surfaces.
-///
-/// Surfaces all 13 keys produced by the Elixir compiler's module-map
-/// construction in `elixir_module.erl:209-223`, plus the sibling Dbgi
-/// `version` and decoded declarations from the sibling `specs` term. Keys
-/// with complex internal shapes (see field docs) are carried as raw `Term`.
+/// list that `erly_beam_format::DebugInfo::Elixir` surfaces. Fields with
+/// complex internal shapes (see field docs) are carried as raw
+/// [`erly_etf::Term`].
 #[derive(Debug)]
 pub struct ElixirDbgi {
     /// The BEAM module atom (e.g. `Elixir.MyApp.Server`). The mangled form
-    /// exactly as the Elixir compiler wrote it; no demangling at this tier.
+    /// exactly as the Elixir compiler wrote it; no demangling is applied.
     pub module: Atom,
     /// The version atom that was decoded (`:elixir_v1` for current releases).
     pub version: Atom,
@@ -39,74 +36,55 @@ pub struct ElixirDbgi {
     /// consumers can walk the keyword list themselves.
     pub compile_opts: Term,
 
-    // -- Additional ModuleMap keys (elixir_module.erl:212-222) ---------------
+    // -- Additional ModuleMap keys -----------------------------------------
     /// The Erlang annotation (`erl_anno`) for the `defmodule` site. In practice
     /// a `SmallInteger` (line number) for simple annotations, or a list for
-    /// extended annotations. Raw term -- `erl_anno` is opaque at this tier.
-    ///
-    /// Source: `elixir_module.erl` `anno => Anno` where
-    /// `Anno = ?ann(Meta)` = `erl_anno:new(Line)`.
+    /// extended annotations. Carried as a raw term because `erl_anno` is
+    /// opaque.
     pub anno: Term,
 
     /// Absolute source file path of the module's defining `.ex` file.
     ///
-    /// Present for all normally-compiled modules; `None` only for bootstrap or
-    /// programmatically-generated modules that carry no file annotation.
-    ///
-    /// Source: `elixir_module.erl` `file => File` where `File = ?key(E, file)`.
-    /// In ETF the value is a binary.
+    /// Present for normally-compiled modules; `None` only for bootstrap or
+    /// programmatically-generated modules that carry no file annotation. The
+    /// ETF value is a binary.
     pub file: Option<String>,
 
     /// Source file path relative to the project's working directory.
     ///
-    /// Produced by `elixir_utils:relative_to_cwd(File)`; may equal [`file`]
-    /// if the module was compiled outside the current working directory.
-    ///
-    /// Source: `elixir_module.erl` `relative_file => elixir_utils:relative_to_cwd(File)`.
+    /// May equal `file` when the module was compiled outside the current
+    /// working directory.
     pub relative_file: Option<String>,
 
     /// Deprecated function/macro entries for this module.
     ///
-    /// Each entry is `(name/arity, reason_string)`: a pair of the function
-    /// identity and the deprecation message supplied via `@deprecated "..."`.
-    /// Built from `bag_lookup_element(DataBag, deprecated, 2)` at
-    /// `elixir_module.erl:219`.
-    ///
-    /// Shape in ETF: list of `{{name_atom, arity_int}, reason_binary}` tuples.
+    /// Each entry is a `(name/arity, reason)` pair: the function identity and
+    /// the deprecation message supplied via `@deprecated "..."`. Wire shape: a
+    /// list of `{{name_atom, arity_int}, reason_binary}` tuples.
     pub deprecated: Vec<DeprecatedEntry>,
 
-    /// Whether this module defines a behaviour (i.e. declares at least one
+    /// Whether this module defines a behaviour (declares at least one
     /// `@callback` or `@macrocallback`).
-    ///
-    /// Derived by `defines_behaviour(DataBag)` at `elixir_module.erl:344`:
-    /// `true` if the bag contains any `{accumulate, callback}` or
-    /// `{accumulate, macrocallback}` entry.
     pub defines_behaviour: bool,
 
     /// Protocol implementation entries for this module.
     ///
-    /// Shape in ETF: list of `{{name, arity}, context, defaults, kind, line, file, value}`
-    /// 7-tuples (see `Module.compile_impl/7` in `module.ex:1947-1954`). The
-    /// internal structure is complex and implementation-coupled; consumers that
-    /// need it should walk the raw terms directly.
-    ///
-    /// Raw `Term` list items; carries as-is from the module map.
+    /// Each entry is a `{{name, arity}, context, defaults, kind, line, file,
+    /// value}` 7-tuple whose internal structure is implementation-coupled.
+    /// Carried as raw [`erly_etf::Term`] values; walk them directly when you
+    /// need the contents.
     pub impls: Vec<Term>,
 
     /// After-verify callback registrations for this module.
     ///
-    /// Each entry is `(module_atom, function_atom)` -- a `{Module, Fun}` pair
-    /// where `Module:Fun(module)` is called after the module is verified.
-    /// Collected from `bag_lookup_element(DataBag, {accumulate, after_verify}, 2)`
-    /// at `elixir_module.erl:187`.
+    /// Each entry is a `{Module, Fun}` pair where `Module:Fun(module)` is
+    /// called after the module is verified.
     pub after_verify: Vec<AfterVerifyEntry>,
 
-    /// Function/macro identities that the Elixir type system determined are
-    /// unreachable at compile time (dead code as of the type inference pass).
-    ///
-    /// Each entry is a `(name, arity)` pair. Computed by
-    /// `Elixir.Module.Types:infer/8` at `elixir_module.erl:194-202`.
-    /// Empty when bootstrap mode is active (type inference is skipped then).
+    /// Function/macro identities the Elixir type system determined are
+    /// unreachable at compile time (dead code from the type inference pass).
+    /// Empty when bootstrap mode skips type inference. Each entry is a
+    /// `(name, arity)` pair.
     pub unreachable: Vec<FunArity>,
 }
 
@@ -136,8 +114,7 @@ pub struct AfterVerifyEntry {
     /// The module atom that contains the callback function.
     pub module: Atom,
     /// The function name atom (defaults to `__after_verify__` when the
-    /// attribute is set to a bare module atom via
-    /// `preprocess_attribute(:after_verify, atom)`).
+    /// attribute is set to a bare module atom).
     pub function: Atom,
 }
 
@@ -175,8 +152,8 @@ pub struct Definition {
     /// Source line of the first clause, from the clause meta.
     ///
     /// `None` when the clause meta does not carry a `:line` key (generated
-    /// code). Elixir always uses 1-indexed lines, so `Some(0)` never appears
-    /// in practice, but `None` is the honest sentinel rather than `0`.
+    /// code). Elixir uses 1-indexed lines; `None` is used rather than `0`
+    /// for the no-line case.
     pub line: Option<u32>,
     /// Source file path, if the clause meta carried a `:file` key.
     pub source_file: Option<String>,
@@ -185,7 +162,7 @@ pub struct Definition {
 /// The four Elixir definition kinds.
 ///
 /// Only these four atoms are recognised; any other atom at the kind position
-/// surfaces as [`crate::error::DbgiError::UnexpectedShape`].
+/// surfaces as [`crate::DbgiError::UnexpectedShape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefinitionKind {
     /// Public function (`def`).
@@ -200,9 +177,8 @@ pub enum DefinitionKind {
 
 /// One clause of a [`Definition`].
 ///
-/// The `args`, `guards`, and `body` fields are raw `erly_etf::Term` values.
-/// v0.1 does NOT deep-parse the expression / pattern / guard trees; that is
-/// the responsibility of a future `erly-elixir-expr` sibling crate.
+/// The `args`, `guards`, and `body` fields are raw [`erly_etf::Term`] values;
+/// walk them directly to inspect expression, pattern, and guard trees.
 #[derive(Debug)]
 pub struct Clause {
     /// Argument patterns as raw Term. Shape: a list of pattern terms in the
@@ -215,8 +191,8 @@ pub struct Clause {
     /// Source line extracted from the clause meta.
     ///
     /// `None` when the clause meta does not carry a `:line` key (generated
-    /// code). Elixir always uses 1-indexed lines, so `Some(0)` never appears
-    /// in practice, but `None` is the honest sentinel rather than `0`.
+    /// code). Elixir uses 1-indexed lines; `None` is used rather than `0`
+    /// for the no-line case.
     pub line: Option<u32>,
 }
 
@@ -270,9 +246,8 @@ pub struct StructField {
 
 /// A `@spec` declaration.
 ///
-/// The `spec` field is the raw typespec Term (a list of Erlang type-AST
-/// expressions). Typed-grammar parsing is the responsibility of the future
-/// `erly-elixir-spec` sibling crate.
+/// The `spec` field is the raw typespec [`erly_etf::Term`] (a list of Erlang
+/// type-AST expressions).
 #[derive(Debug)]
 pub struct Spec {
     /// Function name.
@@ -330,30 +305,28 @@ pub struct Callback {
     pub arity: u32,
     /// Raw callback spec Term.
     pub spec: Term,
-    /// Whether this callback came from `@macrocallback` (true) or `@callback`
-    /// (false), derived from the [`name`](Self::name) prefix.
+    /// Whether this callback came from `@macrocallback` (`true`) or `@callback`
+    /// (`false`), derived from the [`name`](Self::name) prefix.
     ///
-    /// **Elixir encoding note:** there is no `:macrocallback` debug-info kind.
-    /// Elixir compiles `@macrocallback` to a `:callback` absform whose name
-    /// carries the `MACRO-` macro-mangling prefix (and arity incremented by one
-    /// for the implicit `__CALLER__` argument). `MACRO-` is not valid Elixir
-    /// identifier syntax, so only the compiler's macrocallback mangling produces
-    /// it -- detection is unambiguous. The [`name`](Self::name) and
-    /// [`arity`](Self::arity) are surfaced verbatim (`MACRO-transform`, `2`); no
-    /// demangling at this tier (consistent with module-name-verbatim). A consumer
-    /// wanting the logical form strips the `MACRO-` prefix and subtracts 1.
+    /// There is no `:macrocallback` debug-info kind. Elixir compiles
+    /// `@macrocallback` to a `:callback` absform whose name carries the
+    /// `MACRO-` macro-mangling prefix (and arity incremented by one for the
+    /// implicit `__CALLER__` argument). `MACRO-` is not valid Elixir identifier
+    /// syntax, so only the compiler's macrocallback mangling produces it and
+    /// detection is unambiguous. [`name`](Self::name) and
+    /// [`arity`](Self::arity) are surfaced verbatim (`MACRO-transform`, `2`);
+    /// no demangling is applied. A consumer wanting the logical form strips
+    /// the `MACRO-` prefix and subtracts 1 from the arity.
     ///
     pub is_macro: bool,
-    /// Whether this callback is optional (i.e. appeared in an
-    /// `optional_callbacks` attribute form in the same specs list).
+    /// Whether this callback is optional (appeared in an `optional_callbacks`
+    /// attribute form in the same specs list).
     ///
-    /// Per `elixir_erl.erl:484-487`, Elixir emits
-    /// `{attribute, Line, optional_callbacks, [{Name, Arity}, ...]}` forms
-    /// alongside the `:callback` absforms. This field is set by a post-parse
-    /// cross-reference pass in [`crate::parse_module`]: after collecting all
-    /// `optional_callbacks` `{name, arity}` pairs from the specs list, each
-    /// `Callback` whose `(name, arity)` appears in that set has
-    /// `is_optional = true`.
+    /// Elixir emits `{attribute, Line, optional_callbacks, [{Name, Arity}, ...]}`
+    /// forms alongside the `:callback` absforms. Set by [`crate::parse_module`]:
+    /// after collecting every `optional_callbacks` `{name, arity}` pair from
+    /// the specs list, each callback whose `(name, arity)` appears in that set
+    /// has `is_optional = true`.
     pub is_optional: bool,
     /// Source line from the absform annotation.
     pub line: u32,

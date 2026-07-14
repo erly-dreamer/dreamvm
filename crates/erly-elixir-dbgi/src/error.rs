@@ -1,10 +1,8 @@
 //! Error type for the Elixir Dbgi decoder.
 //!
-//! Per the resilience discipline: malformed metadata surfaces typed errors
-//! (`DbgiError`), not panics. Unknown shapes carry a `TermDescription` for
-//! diagnostic without dumping the full term. The silent-Nil substitution
-//! pattern (anti-pattern from prior-art analysers) is explicitly rejected
-//! (documented in `docs/by-design.md`).
+//! Malformed metadata surfaces as typed [`DbgiError`] values rather than
+//! panics. Unknown shapes carry a [`TermDescription`] for diagnostics
+//! without dumping the full term.
 
 use std::fmt;
 
@@ -19,8 +17,7 @@ use erly_etf::Term;
 
 /// Errors returned by [`crate::parse_module`] and [`crate::probe`].
 ///
-/// Every malformed metadata path surfaces here as a typed variant. No panic
-/// on user-supplied input at any format boundary.
+/// Every malformed metadata path surfaces here as a typed variant.
 #[derive(Debug)]
 pub enum DbgiError {
     /// The debug-info version atom is not `:elixir_v1`. Forward-compatible:
@@ -30,9 +27,9 @@ pub enum DbgiError {
         version: Atom,
         /// The raw metadata term (the `Map` component of `{Version, Map, Specs}`).
         ///
-        /// Boxed to keep `DbgiError` below the `result_large_err` threshold while
-        /// preserving the full payload for consumer inspection on forward-incompatible
-        /// versions (scope-doc behavioural guarantee 2).
+        /// Boxed so a large metadata payload does not inflate the error value,
+        /// while still preserving the full payload for forward-compatible
+        /// inspection.
         raw: Box<Term>,
     },
 
@@ -40,8 +37,8 @@ pub enum DbgiError {
     UnexpectedShape {
         /// Human-readable description of where in the decode the mismatch occurred.
         reason: &'static str,
-        /// Description of the actual term seen (never the full term -- that could
-        /// be large and would break the "no debug-dump in errors" discipline).
+        /// Description of the actual term seen. The full term is not carried so
+        /// a large input does not inflate the error.
         payload: TermDescription,
     },
 
@@ -52,11 +49,7 @@ pub enum DbgiError {
     },
 
     /// A binary (or charlist codepoint sequence) at a specific position was
-    /// not valid UTF-8.
-    ///
-    /// Per the resilience discipline (`docs/stewardship/resilience.md`):
-    /// malformed input surfaces as a typed error with the source preserved,
-    /// not as a silently-fabricated empty string or `None`.
+    /// not valid UTF-8. The original conversion error is preserved.
     InvalidUtf8 {
         /// Human-readable description of where in the decode the failure occurred.
         context: &'static str,

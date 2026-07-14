@@ -24,15 +24,17 @@ use crate::types::{
 /// component (a list of Erlang absform `{attribute, Line, type|spec|callback,
 /// ...}` forms).
 ///
-/// Returns `Err(DbgiError::UnknownVersion { .. })` if the version atom is not
-/// `:elixir_v1` (forward-compat guarantee; see behavioural guarantee 2 in the
-/// scope doc).
+/// Returns [`DbgiError::UnknownVersion`] if the version atom is not
+/// `:elixir_v1`; the raw metadata is preserved on that error so
+/// forward-compatible tooling can inspect it.
 ///
 /// # Errors
 ///
 /// - [`DbgiError::UnknownVersion`] -- version atom not `:elixir_v1`.
 /// - [`DbgiError::UnexpectedShape`] -- a term did not match expected structure.
 /// - [`DbgiError::MissingKey`] -- a required metadata map key was absent.
+/// - [`DbgiError::InvalidUtf8`] -- a binary path or deprecation reason was
+///   not valid UTF-8.
 pub fn parse_module(metadata: Term, specs: Term, version: Atom) -> Result<ElixirDbgi, DbgiError> {
     // Behavioural guarantee 2: unknown version -> Err(UnknownVersion).
     if version.as_str() != "elixir_v1" {
@@ -159,9 +161,9 @@ pub fn parse_module(metadata: Term, specs: Term, version: Atom) -> Result<Elixir
 
 /// Returns `true` when `metadata` looks like an Elixir Dbgi metadata map.
 ///
-/// Checks for the presence of a `:definitions` key in what must be a BEAM
-/// map term. Cheap O(n) scan; does not fully decode. Per ADR 0018: provides
-/// cheap format detection before full decode.
+/// Checks for the presence of a `:definitions` key in a BEAM map term. Cheap
+/// scan that does not fully decode; useful when routing bytes between several
+/// BEAM format readers.
 pub fn probe(metadata: &Term) -> bool {
     match metadata {
         Term::Map(pairs) => pairs
@@ -371,16 +373,14 @@ fn extract_term_from_pairs(pairs: &[(Term, Term)], key: &str) -> Option<Term> {
 
 /// Extract a boolean atom from a map pair list.
 ///
-/// - Key absent: `Ok(false)` (sensible default -- struct `required` defaults to
-///   false for fields not in `@enforce_keys`).
+/// - Key absent: `Ok(false)` (the default for fields not in `@enforce_keys`).
 /// - Key present, value atom `true`: `Ok(true)`.
 /// - Key present, value atom `false`: `Ok(false)`.
 /// - Key present, value is not `true` or `false` atom: `Err(UnexpectedShape)`.
 ///
-/// Per the resilience discipline: silently treating all non-`"true"` values
-/// as `false` masks malformed input. This variant fails loud on any non-boolean
-/// atom (or a non-atom value) so malformed struct field descriptors surface
-/// as typed errors rather than silent data fabrication.
+/// A non-boolean value surfaces as a typed error rather than being coerced
+/// to `false`, so malformed struct field descriptors are not silently
+/// treated as non-required.
 fn extract_bool_from_pairs(pairs: &[(Term, Term)], key: &'static str) -> Result<bool, DbgiError> {
     for (k, v) in pairs {
         if let Term::Atom(a) = k
@@ -551,11 +551,9 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
 /// The payload is a keyword list `[name: arity, ...]` which in ETF is a
 /// proper list of 2-tuples `[{name_atom, arity_int}, ...]`.
 ///
-/// Fails loud on any malformed shape, matching the sibling spec/type/
-/// callback/line forms. Silently dropping a malformed entry would
-/// mis-classify a public `@type` as private `@typep`, or leave an optional
-/// callback marked required -- the "coerce malformed input at a format
-/// boundary" anti-pattern the resilience discipline rejects.
+/// A malformed entry surfaces as a typed error rather than being dropped:
+/// dropping would mis-classify a public `@type` as private `@typep`, or
+/// leave an optional callback marked required.
 fn collect_export_type_names(
     payload: &Term,
     context: &'static str,
@@ -629,9 +627,8 @@ fn collect_export_type_names(
 /// - `Term::Nil` -> `Ok(None)` (legitimately empty path).
 /// - `Term::Binary` with invalid UTF-8 -> `Err(InvalidUtf8)`.
 /// - charlist with a non-integer element or invalid codepoint ->
-///   `Err(UnexpectedShape)`. Silently dropping malformed codepoints would
-///   fabricate a partial path; per the resilience discipline, surface a
-///   typed error.
+///   `Err(UnexpectedShape)`. A malformed codepoint surfaces as a typed
+///   error rather than a fabricated partial path.
 /// - non-binary, non-list term -> `Err(UnexpectedShape)`.
 fn decode_binary_or_charlist_path(
     term: &Term,
@@ -681,7 +678,6 @@ fn decode_binary_or_charlist_path(
 /// Decode the `deprecated` list from the module map.
 ///
 /// Wire shape: list of `{{name_atom, arity_int}, reason_binary}` tuples.
-/// Produced by `get_deprecated(DataBag)` in `elixir_module.erl:556-557`.
 fn decode_deprecated_list(term: Term) -> Result<Vec<DeprecatedEntry>, DbgiError> {
     let items = expect_list(term, "deprecated list")?;
     let mut out = Vec::with_capacity(items.len());
@@ -760,8 +756,6 @@ fn decode_deprecated_list(term: Term) -> Result<Vec<DeprecatedEntry>, DbgiError>
 /// Decode the `after_verify` list from the module map.
 ///
 /// Wire shape: list of `{module_atom, fun_atom}` 2-tuples.
-/// Collected via `bag_lookup_element(DataBag, {accumulate, after_verify}, 2)`
-/// in `elixir_module.erl:187`.
 fn decode_after_verify_list(term: Term) -> Result<Vec<AfterVerifyEntry>, DbgiError> {
     let items = expect_list(term, "after_verify list")?;
     let mut out = Vec::with_capacity(items.len());
@@ -802,7 +796,6 @@ fn decode_after_verify_list(term: Term) -> Result<Vec<AfterVerifyEntry>, DbgiErr
 /// Decode the `unreachable` list from the module map.
 ///
 /// Wire shape: list of `{name_atom, arity_int}` 2-tuples.
-/// Computed by `Elixir.Module.Types:infer/8` in `elixir_module.erl:194-202`.
 fn decode_fun_arity_list(term: Term) -> Result<Vec<FunArity>, DbgiError> {
     let items = expect_list(term, "unreachable list")?;
     let mut out = Vec::with_capacity(items.len());
@@ -1047,11 +1040,10 @@ fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError>
 /// from the name: Elixir compiles `@macrocallback` to a `:callback` absform
 /// whose name carries the `MACRO-` macro-mangling prefix (and arity+1 for the
 /// implicit `__CALLER__` argument). `MACRO-` is not valid Elixir identifier
-/// syntax, so only the compiler's macrocallback mangling produces it -- no
-/// false-positive risk. The name and arity are surfaced verbatim (no
-/// demangling at this tier); the consumer strips the prefix / subtracts 1 if
-/// it wants the logical form. Returns `Err(DbgiError::UnexpectedShape)` when
-/// the payload is malformed.
+/// syntax, so only the compiler's macrocallback mangling produces it. The name
+/// and arity are surfaced verbatim; the consumer strips the prefix and
+/// subtracts 1 for the logical form. Returns `Err(DbgiError::UnexpectedShape)`
+/// when the payload is malformed.
 fn decode_callback(payload: Term, line: u32) -> Result<Callback, DbgiError> {
     // Same shape as spec payload.
     match payload {

@@ -140,11 +140,11 @@ pub(crate) fn expect_tuple(
 /// Scans for the first `{:line, integer}` pair.
 ///
 /// - Returns `Ok(None)` when no `:line` key is present (generated code may
-///   omit it). Elixir always uses 1-indexed lines, so `Some(0)` never appears
-///   in practice -- `None` is the honest sentinel for "no line information."
+///   omit it). Elixir uses 1-indexed lines; `None` is used for the
+///   no-line-information case rather than `0`.
 /// - Returns `Err(UnexpectedShape)` when the `:line` key is present but its
-///   value is not a non-negative integer that fits in `u32`. Per the
-///   resilience discipline: a malformed value is not silently coerced to 0.
+///   value is not a non-negative integer that fits in `u32`. A malformed
+///   value is not coerced to `0`.
 pub(crate) fn meta_line(meta: &[Term]) -> Result<Option<u32>, DbgiError> {
     for entry in meta {
         if let Term::Tuple(kv) = entry
