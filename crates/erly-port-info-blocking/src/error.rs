@@ -3,9 +3,9 @@
 //! Wraps `erly_port_info::PortInfoError` (the sans-io codec error) and
 //! adds the blocking-drive-loop failure modes: `Connect`, `Adapter`,
 //! `RpcTimeout`, `NodeDown`. Additionally carries `PortDead` for the
-//! `info` method, which is the typed signal that `port_info/1` returned
-//! `undefined`. `BadRpc` is lifted to top level from the codec for
-//! family uniformity (see `docs/stewardship/capability-family-shape.md`).
+//! `info` method, the typed signal that `port_info/1` returned
+//! `undefined`. `BadRpc` is a top-level variant rather than nesting
+//! under `Codec` so callers can match remote-failure shapes directly.
 
 use std::error::Error as StdError;
 
@@ -32,13 +32,10 @@ pub enum PortInfoClientError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// Remote `{badrpc, Reason}` envelope -- the peer's `rex` worker
-    /// surfaced an exit reason for the call (system_limit on spawn,
-    /// code_server crash, peer-side `nodedown`, etc.). Lifted from
-    /// `erly_port_info::PortInfoError::BadRpc` so consumers can match
-    /// remote-failure shapes at top level rather than through the
-    /// `Codec(_)` wrapper. See `docs/stewardship/capability-family-shape.md`
-    /// for the canonical lifted-BadRpc pattern across the `-blocking` family.
+    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    ///
+    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
+    /// this shape. Propagated from `erly_port_info::PortInfoError::BadRpc`.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call we were waiting for.
@@ -80,7 +77,7 @@ pub enum PortInfoClientError {
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]

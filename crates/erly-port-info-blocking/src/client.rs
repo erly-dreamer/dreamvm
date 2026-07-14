@@ -33,9 +33,6 @@ impl PortInfoClient<DistConnection> {
     /// Performs the full EPMD lookup + dist handshake via
     /// [`erly_erldist_blocking::connect`], then synthesises the local
     /// caller identity for the RPC state machine.
-    ///
-    /// Entry point: standalone Mode-A consumer per ADR 0022. The identity
-    /// is fabricated (`LocalCaller::try_from(local)`); no `erly-node-blocking` needed.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,

@@ -1,22 +1,17 @@
-//! Blocking client for `erlang:ports/0`, `erlang:port_info/1`, and
-//! `erlang:port_info/2`.
+//! Blocking client for OTP port introspection: `erlang:ports/0`,
+//! `erlang:port_info/1`, and `erlang:port_info/2`.
 //!
-//! Pairs with the sans-io codec in `erly-port-info` per ADR 0017: the
-//! codec owns the wire shapes and decoders; this crate owns the
-//! connection-driving client. A tool builder calls
-//! [`PortInfoClient::connect`] and gets typed port information back without
-//! hand-assembling RPC envelopes or per-reply term decoding.
-//!
-//! See `docs/crates/erly-port-info-blocking.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connects to a BEAM node over the Erlang distribution protocol and
+//! calls the port-info BIFs with typed results. Owns the dist connection;
+//! each method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! use erly_port_info_blocking::{PortInfoClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use erly_port_info_blocking::{
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     PortInfoClient,
+//! };
 //! use erly_symbols::NodeName;
 //!
 //! let local = HandshakeIdentity::new(
@@ -26,7 +21,10 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut client = PortInfoClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
+//!
+//! let mut client = PortInfoClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).unwrap();
 //!
 //! let ports = client.ports().unwrap();
 //! for p in &ports {
@@ -35,6 +33,55 @@
 //!
 //! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! A *port* in Erlang is a handle to an external channel: a driver
+//! instance, an opened file, or a spawned OS process. The VM tracks
+//! every live port and exposes its metadata through the `port_info`
+//! BIFs. `ports()` lists every live port identifier on the node,
+//! `port_info(Port)` returns the full property list for one port, and
+//! `port_info(Port, Item)` queries a single key.
+//!
+//! This crate is the blocking sibling in the port-info family. The
+//! sans-io codec ([`erly_port_info`]) owns the wire shapes and reply
+//! parsers; this crate owns the connection lifecycle and the
+//! request/reply round-trip. You call [`PortInfoClient::connect`],
+//! invoke methods, and get typed values back without hand-assembling
+//! RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, erlang, ports, [])` and
+//! `rpc:call(Node, erlang, port_info, [Port])` from an Erlang shell,
+//! except the reply is typed (`Vec<Port>` and [`PortInfo`] rather than
+//! raw terms).
+//!
+//! ## Main entry points
+//!
+//! - [`PortInfoClient`] - the client handle. Construct via
+//!   [`PortInfoClient::connect`] (standalone) or
+//!   [`PortInfoClient::with_adapter`] (pre-existing transport).
+//! - [`PortInfoClient::ports`] - list every live port identifier.
+//! - [`PortInfoClient::info`] - full property list for one port.
+//! - [`PortInfoClient::info_item`] - a single key for one port.
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`erly_port_info::Item`], [`PortInfo`],
+//! [`PortInfoItem`], [`Locking`], etc.) are re-exported so you do not
+//! need a separate `erly-port-info` dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-port-info` - the sans-io codec. Use directly if you drive
+//!   your own transport.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`PortInfoClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
+//! multiple callers need access.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
