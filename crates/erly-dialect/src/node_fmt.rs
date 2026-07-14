@@ -55,7 +55,7 @@ pub(crate) fn fmt_pid(
 
 /// Render `port` in `dialect` into `f`.
 ///
-/// All three dialects use `#Port<node.id>` at v0.1.
+/// All three dialects use `#Port<node.id>`.
 pub(crate) fn fmt_port(
     f: &mut fmt::Formatter<'_>,
     _dialect: Dialect,

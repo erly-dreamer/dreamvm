@@ -1,55 +1,77 @@
-//! Cross-dialect rendering of BEAM identity types.
+//! Cross-dialect rendering of BEAM identity types: Erlang, Elixir,
+//! and Gleam.
 //!
-//! # Overview
+//! Every tool that surfaces BEAM identifiers to a reader picks a rendering
+//! convention. A [`Pid`] can appear as `<0.42.0>` (Erlang shell) or
+//! `#PID<0.42.0>` (Elixir iex); an Elixir module can appear as
+//! `Elixir.Foo.Bar` (BEAM atom) or `Foo.Bar` (source alias). [`Dialect`]
+//! picks the convention; the formatter methods on `Dialect` return
+//! `Display` wrappers you can `format!("{}", ...)` or store for later.
 //!
-//! Every tool that surfaces BEAM identifiers to a user must choose a rendering
-//! convention: should a [`Pid`] appear as `<0.42.0>` (Erlang shell) or
-//! `#PID<0.42.0>` (Elixir iex)? Should an Elixir module appear as
-//! `Elixir.Foo.Bar` (BEAM atom) or `Foo.Bar` (source alias)?
+//! ## Quick start
 //!
-//! [`Dialect`] is the answer. It is a `Copy` enum with three variants, one per
-//! supported source language. Formatter methods live on `Dialect`:
-//!
-//! ```rust
+//! ```
 //! use erly_dialect::Dialect;
 //! use erly_symbols::Atom;
 //!
 //! let d = Dialect::Elixir;
-//! let atom: Atom = "ok".parse().unwrap();
-//! println!("{}", d.atom(&atom)); // ":ok"
+//! let ok = Atom::known("ok");
+//!
+//! assert_eq!(format!("{}", d.atom(&ok)), ":ok");
 //! ```
 //!
-//! Each method returns a public wrapper type (`AtomDisplay<'_>`,
-//! `PidDisplay<'_>`, ...) that implements [`std::fmt::Display`]. Wrapper
-//! types are public so callers can store a `PidDisplay<'_>` in a struct
-//! field or a `Vec` without re-calling the method.
+//! ## Background
 //!
-//! # Term depth cap
+//! Three languages compile to the BEAM and each has its own surface syntax
+//! for the same underlying values. Erlang is the canonical reference:
+//! shell formatting rules live in `erts`. Elixir's `iex` re-renders
+//! atoms, pids, and maps through its `Inspect` protocol. Gleam inherits
+//! Erlang's primitive forms and adds its own module-path syntax
+//! (`mod/sub`). This crate picks one rendering per dialect so a tool can
+//! show output in the convention its reader already knows.
 //!
-//! [`Dialect::term`] recurses into [`Term`] children. Deeply nested terms
-//! would cause unbounded stack growth without a cap. [`MAX_TERM_DEPTH`]
-//! controls the cutoff; sub-trees at depth >= the cap are rendered as `...`.
+//! ## Main entry points
 //!
-//! # Rendering matrix
+//! - [`Dialect`] - the `Copy` enum (`Erlang`, `Elixir`, `Gleam`). Carry
+//!   one in config and call its formatter methods.
+//! - [`Dialect::atom`], [`Dialect::module`], [`Dialect::function`],
+//!   [`Dialect::mfa`], [`Dialect::pid`], [`Dialect::port`],
+//!   [`Dialect::reference`], [`Dialect::term`] - produce a `Display`
+//!   wrapper for the corresponding identity type.
+//! - `AtomDisplay<'_>`, `ModuleDisplay<'_>`, `FunctionDisplay<'_>`,
+//!   `MfaDisplay<'_>`, `PidDisplay<'_>`, `PortDisplay<'_>`,
+//!   `RefDisplay<'_>`, `TermDisplay<'_>` - the wrapper types themselves.
+//!   Public so you can store them in a struct field or `Vec` without
+//!   re-calling the formatter.
+//! - [`MAX_TERM_DEPTH`] - depth cap on [`Dialect::term`] recursion;
+//!   sub-trees past the cap render as `...`.
 //!
-//! See the crate scope doc (`docs/crates/erly-dialect.md`) for the full
-//! cross-dialect rendering matrix. The short version:
+//! ## Rendering matrix
 //!
 //! | Value | Erlang | Elixir | Gleam |
 //! |-------|--------|--------|-------|
-//! | Erlang atom `foo` | `foo` | `:foo` | `foo` |
+//! | atom `foo` | `foo` | `:foo` | `foo` |
 //! | Elixir module `Elixir.Foo.Bar` | `'Elixir.Foo.Bar'` | `Foo.Bar` | `'Elixir.Foo.Bar'` |
-//! | Gleam module `mod@sub` | `mod@sub` | `:mod@sub` | `mod/sub` |
-//! | Local pid | `<0.42.0>` | `#PID<0.42.0>` | `<0.42.0>` |
-//! | Map | `#{k => v}` | `%{k => v}` | `#{k => v}` |
+//! | Gleam module `mod@sub` | `mod@sub` | `:"mod@sub"` | `mod/sub` |
+//! | local pid | `<0.42.0>` | `#PID<0.42.0>` | `<0.42.0>` |
+//! | map | `#{k => v}` | `%{k => v}` | `#{k => v}` |
 //!
-//! # Oracle status
+//! ## Related crates
 //!
-//! At v0.1 the Erlang and Elixir dialect renderings are verified by
-//! hand-curated unit tests against known OTP-shell and iex output. A
-//! `cargo xtask gen-dialect-oracle` subcommand following ADR 0008 is
-//! deferred to v0.2 or when a real consumer surfaces byte-equality
-//! requirements. ADR 0021.
+//! - `erly-symbols` - the identity types this crate renders (`Atom`,
+//!   `Pid`, `Port`, `Ref`, `NodeName`, `ModuleRef`, `FunctionRef`,
+//!   `Mfa`).
+//! - `erly-etf` - the `Term` enum rendered by [`Dialect::term`].
+//!
+//! ## Runtime stance
+//!
+//! Pure data. No I/O, no async, no logging. Every wrapper is `Send +
+//! Sync` where the underlying identity type is.
+//!
+//! The `serde` feature (off by default) adds `Serialize` and
+//! `Deserialize` on [`Dialect`]. It round-trips as a lowercase variant
+//! name (`"erlang"`, `"elixir"`, `"gleam"`), matching the `Display`
+//! and [`FromStr`] impls.
 
 #![forbid(unsafe_code)]
 
@@ -68,30 +90,26 @@ pub use erly_symbols::{Atom, FunctionRef, Mfa, NodeName, Pid, Port, Ref};
 
 /// Maximum depth to which [`Dialect::term`] recurses into a [`Term`] tree.
 ///
-/// Sub-trees at depth >= `MAX_TERM_DEPTH` are rendered as `...`. The value
-/// matches the established constant in `erly-crashdump-engine`. It is the
-/// public contract for this crate; downstream tools may document this value
-/// to set user expectations about truncation.
+/// Sub-trees at depth >= `MAX_TERM_DEPTH` are rendered as `...`. The
+/// value is part of this crate's public contract; downstream tools may
+/// document it to set reader expectations about truncation.
 pub const MAX_TERM_DEPTH: usize = 10;
 
 /// The target output language dialect for rendering BEAM identifiers.
 ///
 /// `Dialect` is `Copy` so it can be carried in config structs and plumbed
-/// through call chains without ownership overhead. Three variants match the
-/// three source languages that compile to BEAM.
+/// through call chains without ownership overhead. Three variants match
+/// the three source languages that compile to BEAM.
 ///
-/// # Adding a fourth dialect
-///
-/// The enum is closed. Adding a dialect requires an ADR that justifies it,
-/// an implementation with test coverage, and a scope-doc update. Dialects
-/// are facts about languages, not user-extensible hooks.
+/// The enum is intentionally closed: the BEAM language set is not
+/// user-extensible, so consumers can match exhaustively.
 ///
 /// # Serde
 ///
 /// With the optional `serde` feature, `Dialect` derives `Serialize` /
 /// `Deserialize`. It round-trips as a lowercase variant name string
-/// (`"erlang"`, `"elixir"`, `"gleam"`) consistent with its `Display` and
-/// `FromStr` impls.
+/// (`"erlang"`, `"elixir"`, `"gleam"`), matching its `Display` and
+/// [`FromStr`] impls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
@@ -187,9 +205,8 @@ impl Dialect {
     ///
     /// - **Erlang**: `module:function/arity` (colon separator, BEAM-canonical
     ///   form).
-    /// - **Elixir**: `Module.function/arity` (dot separator per Elixir
-    ///   convention). The `=>` syntax is used for map display; this follows
-    ///   the Elixir style of capturing captures qualified calls.
+    /// - **Elixir**: `Module.function/arity` (dot separator per Elixir's
+    ///   qualified-call capture syntax).
     /// - **Gleam**: `mod/sub.function/arity` for Gleam modules; Erlang-form
     ///   for others.
     pub fn function<'a>(&self, func: &'a FunctionRef) -> FunctionDisplay<'a> {
@@ -227,7 +244,8 @@ impl Dialect {
     ///
     /// `local_node` is matched against the pid's node atom. A pid is
     /// considered local when:
-    /// - `local_node` is `Some(n)` and `pid.node().as_str() == n.name()`, or
+    /// - `local_node` is `Some(n)` and `pid.node().as_str() == n.as_str()`
+    ///   (full `name@host` comparison), or
     /// - `pid.node().as_str() == "nonode@nohost"` (the OTP-standard
     ///   non-distributed node name).
     ///
@@ -247,7 +265,7 @@ impl Dialect {
 
     /// Render a [`Port`] in this dialect.
     ///
-    /// All three dialects use `#Port<node.id>` at v0.1.
+    /// All three dialects use `#Port<node.id>`.
     pub fn port<'a>(&self, port: &'a Port, local_node: Option<&'a NodeName>) -> PortDisplay<'a> {
         PortDisplay {
             dialect: *self,
@@ -258,7 +276,7 @@ impl Dialect {
 
     /// Render a [`Ref`] in this dialect.
     ///
-    /// All three dialects use `#Ref<node.id0.id1...>` at v0.1.
+    /// All three dialects use `#Ref<node.id0.id1...>`.
     pub fn reference<'a>(&self, r: &'a Ref, local_node: Option<&'a NodeName>) -> RefDisplay<'a> {
         RefDisplay {
             dialect: *self,
