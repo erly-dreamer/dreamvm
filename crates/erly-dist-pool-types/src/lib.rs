@@ -1,12 +1,69 @@
-//! Shared sans-io types for the erly dist-pool tier.
+//! Shared types for the erly dist-pool tier: configuration, lifecycle
+//! events, peer snapshots, and fan-out results used by both the
+//! blocking and tokio pool clients.
 //!
-//! Both `erly-dist-pool-blocking` and `erly-dist-pool-tokio` depend on this
-//! crate so that the two pool crates are siblings rather than one being
-//! upstream of the other for shared type definitions.
+//! `erly-dist-pool-blocking` and `erly-dist-pool-tokio` both depend on
+//! this crate so the two are siblings rather than one re-exporting the
+//! other's types. Each runtime pool re-exports everything here from its
+//! own prelude, so most consumers name this crate only when they want
+//! to share types across both runtimes.
 //!
-//! See `docs/crates/erly-dist-pool-types.md` for scope and design rationale.
+//! ## Quick start
 //!
-//! Layer 4 per `crates/xtask/src/main.rs::layer_map`. Sans-io; no runtime dep.
+//! ```
+//! use std::time::Duration;
+//!
+//! use erly_dist_pool_types::{PoolConfig, ReconnectPolicy};
+//!
+//! let config = PoolConfig {
+//!     reconnect: ReconnectPolicy::FixedDelay {
+//!         delay: Duration::from_secs(2),
+//!         max_attempts: None,
+//!     },
+//!     ..PoolConfig::default()
+//! };
+//!
+//! assert_eq!(config.max_pending_events, 1024);
+//! ```
+//!
+//! ## Background
+//!
+//! A BEAM distribution link is a long-lived TCP connection between two
+//! nodes, supervised by `net_ticktime`. A *dist pool* owns a set of
+//! these links: it tracks per-peer state, reconnects on drop according
+//! to a policy, and emits lifecycle events the consumer can drain. The
+//! blocking and tokio pools expose the same public surface; collecting
+//! the shared types here keeps that surface in one place so a change
+//! lands in both pools at once.
+//!
+//! ## Main types
+//!
+//! - [`PoolConfig`] - construction parameters for a pool.
+//! - [`ReconnectPolicy`] - reconnect schedule after a peer drops.
+//! - [`PoolEvent`] - lifecycle event (peer up / down, reconnect
+//!   attempts, queue overflow).
+//! - [`PeerDownReason`], [`PeerState`], [`PeerSnapshot`] - per-peer
+//!   observability.
+//! - [`FanOutResult`], [`FanOutError`], [`SkipReason`] - the return
+//!   shape of `Pool::fan_out`.
+//! - [`PoolError`], [`ConnectError`] - errors from pool methods and
+//!   connector closures.
+//! - [`ShutdownResult`] - per-peer outcome of a pool shutdown.
+//!
+//! ## Related crates
+//!
+//! - `erly-dist-pool-blocking` - thread-per-peer pool that drives a
+//!   dist connection on each peer's OS thread.
+//! - `erly-dist-pool-tokio` - tokio sibling that drives each peer in
+//!   its own task.
+//! - `erly-symbols` - provides `NodeName`, carried by several types
+//!   here.
+//!
+//! ## Runtime stance
+//!
+//! Pure data. No I/O, no threads, no async runtime. Every type is
+//! `Send + Sync + 'static` where its fields allow; events and
+//! snapshots are `Clone`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

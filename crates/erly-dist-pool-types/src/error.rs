@@ -8,17 +8,17 @@ use crate::types::PeerState;
 // ConnectError
 // ---------------------------------------------------------------------------
 
-/// Error returned by the connector closure.
+/// Error returned by a connector closure.
 ///
-/// The pool calls `connector(&NodeName) -> Result<A, ConnectError>` each time
-/// it needs to (re)connect a peer. The error carries the stringified
-/// underlying detail; consumers needing the typed adapter error keep their
-/// own copy in the closure's environment.
+/// The pool calls `connector(&NodeName) -> Result<A, ConnectError>` each
+/// time it (re)connects a peer. The error carries the stringified
+/// underlying detail; consumers that need the typed adapter error keep
+/// their own copy in the closure's environment.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectError {
     /// The underlying adapter or network returned an error. The original
     /// typed error is stringified here; the closure environment is the
-    /// right place for typed error handling.
+    /// right place to retain the typed error for inspection.
     #[error("connect failed: {0}")]
     Underlying(String),
 }

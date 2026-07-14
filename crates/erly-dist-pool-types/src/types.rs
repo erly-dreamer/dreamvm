@@ -20,9 +20,12 @@ use erly_symbols::NodeName;
 /// Consumers wanting jittered fixed delays use `ExponentialBackoff {
 /// multiplier: 1.0, ... }`.
 ///
-/// `ExponentialBackoff` scales the delay exponentially up to `max`,
-/// optionally with symmetric jitter. See the scope doc for the exact
-/// formula.
+/// `ExponentialBackoff` scales the delay up to `max`, optionally with
+/// symmetric jitter. For attempt `n` (1-indexed) the base delay is
+/// `initial * multiplier^(n-1)`, capped at `max`. With
+/// `jitter_fraction > 0`, a uniform sample in `[0, 1)` is mapped to
+/// the range `[-jitter_fraction * capped, +jitter_fraction * capped]`
+/// and added to the base, then clamped to a non-negative delay.
 #[derive(Debug, Clone)]
 pub enum ReconnectPolicy {
     /// No reconnect attempts. On drop the peer transitions immediately to
@@ -39,7 +42,7 @@ pub enum ReconnectPolicy {
 
     /// Exponential backoff with optional jitter and an attempt cap.
     ExponentialBackoff {
-        /// Delay before the first attempt (`n = 0`).
+        /// Base delay applied at the first reconnect attempt.
         initial: Duration,
         /// Cap applied to the unjittered base delay.
         max: Duration,
@@ -58,8 +61,8 @@ pub enum ReconnectPolicy {
 
 /// Configuration for a pool.
 ///
-/// Passed to the pool constructor. See `PoolConfig::default` for
-/// production-ready defaults.
+/// Passed to the pool constructor. See `PoolConfig::default` for the
+/// defaults.
 pub struct PoolConfig {
     /// Reconnect behaviour when a peer drops.
     pub reconnect: ReconnectPolicy,
@@ -67,37 +70,33 @@ pub struct PoolConfig {
     /// Upper bound a tick-based pump would give to any single adapter's
     /// `poll` call within one tick. Typical cluster-scale value: 100 ms.
     ///
-    /// Not read by either shipped pool. `erly-dist-pool-blocking` drives
-    /// one OS thread per peer (ADR 0030), so there is no tick to bound;
-    /// `erly-dist-pool-tokio` drives each peer in its own task. The field
-    /// is retained in `PoolConfig` for API compatibility and parity across
-    /// the sibling pools.
+    /// Not read by either shipped pool: the blocking pool drives one OS
+    /// thread per peer (no tick to bound), and the tokio pool drives
+    /// each peer in its own task. The field is retained for parity
+    /// across the sibling pools.
     pub tick_interval: Duration,
 
     /// Maximum number of events buffered in the pool's internal queue.
     ///
     /// Events past this cap are dropped oldest-first. Consumers wanting
-    /// lossless delivery drain frequently via `poll_events` / `EventStream`
-    /// (tokio) or `tick` (blocking).
+    /// lossless delivery drain frequently via `poll_events` /
+    /// `EventStream` (tokio) or `tick` (blocking).
     pub max_pending_events: usize,
 
     /// When `true`, `fan_out` waits (up to the per-call adapter timeout)
     /// for `Connecting` peers to reach `Up` before invoking the closure on
     /// them. Default: `false`.
     ///
-    /// Honoured only by `erly-dist-pool-tokio`'s `fan_out`. The blocking
-    /// pool's thread-per-peer `fan_out` does not read this field and never
-    /// waits on `Connecting` peers; the field is retained in `PoolConfig`
-    /// for API compatibility and parity across the sibling pools.
+    /// Read only by `erly-dist-pool-tokio`'s `fan_out`. The blocking
+    /// pool's thread-per-peer `fan_out` does not read this field and
+    /// never waits on `Connecting` peers.
     pub fan_out_wait_connecting: bool,
 
     /// Seed for deterministic jitter in `ExponentialBackoff` tests.
     ///
-    /// `None` uses the thread-local OS-seeded RNG. Supply a `Some(seed)`
-    /// in tests for reproducible reconnect timing. Using a `u64` seed
-    /// preserves `Clone` and `Debug` on `PoolConfig`; the pool builds a
-    /// `rand::rngs::SmallRng` from the seed internally on each backoff
-    /// calculation.
+    /// `None` uses the thread-local OS-seeded RNG. Supply `Some(seed)`
+    /// in tests for reproducible reconnect timing. Stored as `u64` so
+    /// `PoolConfig` keeps `Clone` and `Debug`.
     pub jitter_seed: Option<u64>,
 }
 
@@ -215,9 +214,9 @@ pub enum PoolEvent {
     /// learns about the gap before processing any subsequent events.
     /// The `dropped` count aggregates everything lost since the last
     /// `EventsDropped` marker; a consumer maintaining a local mirror
-    /// of peer state should reconcile via `Pool::peers` on receipt
-    /// (since lifecycle events -- `PeerUp`, `PeerDown` -- may be
-    /// among the lost ones).
+    /// of peer state should reconcile via `Pool::peers` on receipt,
+    /// since lifecycle events (`PeerUp`, `PeerDown`) may be among the
+    /// lost ones.
     EventsDropped {
         /// Number of events lost since the last `EventsDropped` marker.
         dropped: usize,
@@ -245,20 +244,20 @@ pub enum PeerDownReason {
     /// `erts/emulator/beam/dist.c`). erly does not separately produce OTP's
     /// `shutdown` reason ("unspecified connection shutdown"), so there is no
     /// `connection_closed`-vs-`shutdown` split to make at the erly layer; a
-    /// single `Closed` reason is the faithful mapping.
+    /// single `Closed` reason covers it.
     Closed,
     /// A periodic liveness probe failed on a peer that had gone silent.
     ///
     /// This is an erly-level reason, not an OTP `nodedown_reason` mapping:
     /// the liveness probe is the pool's own consumer-supplied health check,
-    /// layered *above* the distribution protocol. OTP has no `nodedown_reason`
-    /// counterpart -- a missed `net_ticktime` surfaces as
+    /// layered above the distribution protocol. OTP has no `nodedown_reason`
+    /// counterpart. A missed `net_ticktime` surfaces as
     /// `PeerNotResponding`, whereas this reason is raised by an explicit
     /// probe the pool ran against a peer that had gone quiet.
     ///
     /// `source` carries the typed probe error so consumers can downcast to
     /// the concrete error type rather than parsing a string. The source
-    /// chain is preserved per the resilience discipline. `Arc` permits
+    /// chain is preserved through the `Arc<dyn Error>`. `Arc` permits
     /// `Clone` on the outer event type.
     LivenessProbeFailed {
         /// The typed error returned by the probe closure.
@@ -267,8 +266,9 @@ pub enum PeerDownReason {
     /// An adapter-level error broke the connection.
     ///
     /// `source` carries the typed adapter error so consumers can downcast
-    /// to the concrete error type. The source chain is preserved per the
-    /// resilience discipline. `Arc` permits `Clone` on the outer event type.
+    /// to the concrete error type. The source chain is preserved through
+    /// the `Arc<dyn Error>`. `Arc` permits `Clone` on the outer event
+    /// type.
     AdapterError {
         /// The typed error from the adapter.
         source: Arc<dyn std::error::Error + Send + Sync + 'static>,
@@ -290,10 +290,9 @@ pub enum PeerDownReason {
     /// The peer's actor panicked. Carries the panic payload as a string
     /// (`&'static str` and `String` payloads are extracted; other payload
     /// types render as `<non-string panic payload>`). The pool catches the
-    /// panic (via `catch_unwind`) and emits this event; other peers in the
-    /// same coordinator (under `Multiplexed`) are unaffected. The pool's
-    /// supervisor transitions the entry through `compute_next_state` per
-    /// the configured `ReconnectPolicy`, mirroring the connect-failure path.
+    /// panic and emits this event; other peers in the same pool are
+    /// unaffected. The peer then follows the configured `ReconnectPolicy`,
+    /// the same path as a connect failure.
     Panicked(String),
     /// The local pool initiated the teardown for this peer (via
     /// `Pool::remove_peer` or `Pool::shutdown`). The connection was not
@@ -358,10 +357,10 @@ pub enum PeerState {
         attempt: u32,
         /// When the next reconnect will be attempted.
         next_try_at: Instant,
-        /// Stringified error from the most recent failed attempt (the cause
-        /// of the current `Reconnecting` state). Parity with
-        /// [`PeerState::Failed::last_error`]: a consumer can observe why a
-        /// peer is mid-backoff, not only why it gave up.
+        /// Stringified error from the most recent failed attempt (the
+        /// cause of the current `Reconnecting` state). Mirrors
+        /// `PeerState::Failed::last_error`: a consumer can observe why
+        /// a peer is mid-backoff, not only why it gave up.
         last_error: String,
     },
     /// The peer has failed and will not be retried (either
@@ -390,21 +389,18 @@ pub struct PeerSnapshot {
     ///
     /// This counter increments exactly once per connection teardown
     /// (an established `Up` connection lost) or per failed connect /
-    /// reconnect attempt, and **never while a live connection remains `Up`**.
-    /// It is therefore a sanctioned per-connection generation signal:
-    /// consumers MAY treat any change in `failure_count` between two
+    /// reconnect attempt, and never while a live connection remains
+    /// `Up`. It is therefore a per-connection generation signal: a
+    /// consumer may treat any change in `failure_count` between two
     /// observations of the same peer as proof that the established
-    /// connection was replaced -- even if both observations see the peer
-    /// `Up`, because a full `Up -> Down -> Up` cycle in the gap bumps the
-    /// count without leaving a `Down` snapshot to witness.
+    /// connection was replaced, even if both observations see the peer
+    /// `Up`. A full `Up -> Down -> Up` cycle in the gap bumps the count
+    /// without leaving a `Down` snapshot to witness.
     ///
-    /// `erly-cluster-fanout` relies on this contract: it tags each cached
-    /// per-peer `Rpc` with the `failure_count` seen when the `Rpc` was last
-    /// used and resets the `Rpc`'s per-connection state (`Rpc::on_disconnect`)
-    /// when the count advances, discarding state bound to the dead
-    /// connection. A future change that bumped `failure_count` while a peer
-    /// stayed `Up` would silently break that consumer (spuriously dropping
-    /// live in-flight calls); do not do it.
+    /// Consumers that cache per-connection state on a peer (for example
+    /// an RPC handle bound to a specific socket) use this counter to
+    /// detect that the underlying connection has been replaced and the
+    /// cached state must be discarded.
     pub failure_count: u64,
 }
 
