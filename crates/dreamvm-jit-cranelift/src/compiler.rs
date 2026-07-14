@@ -67,7 +67,10 @@ use smallvec::SmallVec;
 use dreamvm_bif_erlang::{BifTable, IntFastOp};
 use dreamvm_interp::{CostModel, InterpError, NativeRecursionSite, StandardCost, call_function};
 #[cfg(feature = "unsafe-jit")]
-use dreamvm_interp::{DispatchStep, NativeRecursionYieldState, call_function_shared};
+use dreamvm_interp::{
+    DispatchStep, NativeRecursionYieldState, call_function_shared,
+    call_function_shared_with_bif_table, call_function_shared_with_epoch_and_bif_table,
+};
 use dreamvm_ir::{
     BsMatchCommand, DreamModule, FunctionIr, Instruction, Label, Operand, OperandRole, Register,
 };
@@ -12294,7 +12297,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         func: &AtomIndex,
         arity: u32,
         x_regs: &mut Vec<Term>,
-        bif_table: &BifTable,
+        bif_table: &Arc<BifTable>,
         fcalls: &mut i32,
         allow_native_yield: bool,
         owned_module: Option<&Arc<DreamModule>>,
@@ -12518,7 +12521,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 module,
                 owned_module,
                 x_regs,
-                bif_table,
+                bif_table.as_ref(),
+                Some(bif_table),
                 &mut burst_fcalls,
                 // Recursion-mode regions make no cross-module call; they unwind
                 // to the interpreter, never take the reinterpret path.
@@ -12554,13 +12558,15 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 let module = owned_module
                     .map(Arc::clone)
                     .unwrap_or_else(|| Arc::new(module.clone()));
-                return LeafJitOutcome::Ran(dreamvm_interp::call_function_shared_with_epoch(
-                    module,
-                    func.clone(),
-                    &saved_args,
-                    bif_table,
-                    Arc::clone(code_load_epoch),
-                ));
+                return LeafJitOutcome::Ran(
+                    dreamvm_interp::call_function_shared_with_epoch_and_bif_table(
+                        module,
+                        func.clone(),
+                        &saved_args,
+                        bif_table,
+                        Arc::clone(code_load_epoch),
+                    ),
+                );
             }
 
             // Demotion: a NON-budget unwind (a specialisation miss / raise, so the
@@ -12625,7 +12631,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 module,
                 owned_module,
                 x_regs,
-                bif_table,
+                bif_table.as_ref(),
+                Some(bif_table),
                 fcalls,
                 has_ext_calls,
                 false,
@@ -12686,7 +12693,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         func: &AtomIndex,
         arity: u32,
         x_regs: &mut Vec<Term>,
-        bif_table: &BifTable,
+        bif_table: &Arc<BifTable>,
         proc_ctx: &mut dreamvm_interp::ProcessBifCtx<'_>,
         fcalls: &mut i32,
         allow_native_yield: bool,
@@ -12815,7 +12822,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             module,
             owned_module,
             x_regs,
-            bif_table,
+            bif_table.as_ref(),
+            Some(bif_table),
             fcalls,
             true,
             false,
@@ -12839,7 +12847,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         module: &DreamModule,
         state: &NativeRecursionYieldState,
         x_regs: &mut Vec<Term>,
-        bif_table: &BifTable,
+        bif_table: &Arc<BifTable>,
         fcalls: &mut i32,
         allow_native_yield: bool,
         code_load_epoch: &Arc<dreamvm_interp::CodeLoadEpoch>,
@@ -12899,7 +12907,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 // shared Arc is needed here.
                 None,
                 x_regs,
-                bif_table,
+                bif_table.as_ref(),
+                Some(bif_table),
                 &mut burst_fcalls,
                 false,
                 allow_native_yield,
@@ -13082,6 +13091,7 @@ pub fn execute_jit(
         owned_module,
         x_regs,
         bif_table,
+        None,
         fcalls,
         reinterpret_on_deopt,
         native_yield_allowed,
@@ -13105,6 +13115,7 @@ fn execute_jit_in_epoch(
     owned_module: Option<&Arc<DreamModule>>,
     x_regs: &mut [Term],
     bif_table: &BifTable,
+    shared_bif_table: Option<&Arc<BifTable>>,
     fcalls: &mut i32,
     reinterpret_on_deopt: bool,
     native_yield_allowed: bool,
@@ -13380,26 +13391,54 @@ fn execute_jit_in_epoch(
                 // The caller's shared module Arc makes the re-run a refcount bump
                 // instead of a full `DreamModule::clone` -- the per-level cost of
                 // the deep-recursion bounce (sieve).
-                LeafJitOutcome::Ran(match code_load_epoch {
-                    Some(epoch) => dreamvm_interp::call_function_shared_with_epoch(
+                LeafJitOutcome::Ran(match (code_load_epoch, shared_bif_table) {
+                    (Some(epoch), Some(shared)) => call_function_shared_with_epoch_and_bif_table(
+                        Arc::clone(owned),
+                        name,
+                        &saved_args,
+                        shared,
+                        Arc::clone(epoch),
+                    ),
+                    (Some(epoch), None) => dreamvm_interp::call_function_shared_with_epoch(
                         Arc::clone(owned),
                         name,
                         &saved_args,
                         bif_table,
                         Arc::clone(epoch),
                     ),
-                    None => call_function_shared(Arc::clone(owned), name, &saved_args, bif_table),
+                    (None, Some(shared)) => call_function_shared_with_bif_table(
+                        Arc::clone(owned),
+                        name,
+                        &saved_args,
+                        shared,
+                    ),
+                    (None, None) => {
+                        call_function_shared(Arc::clone(owned), name, &saved_args, bif_table)
+                    }
                 })
             } else {
-                LeafJitOutcome::Ran(match code_load_epoch {
-                    Some(epoch) => dreamvm_interp::call_function_shared_with_epoch(
+                LeafJitOutcome::Ran(match (code_load_epoch, shared_bif_table) {
+                    (Some(epoch), Some(shared)) => call_function_shared_with_epoch_and_bif_table(
+                        Arc::new(module.clone()),
+                        name,
+                        &saved_args,
+                        shared,
+                        Arc::clone(epoch),
+                    ),
+                    (Some(epoch), None) => dreamvm_interp::call_function_shared_with_epoch(
                         Arc::new(module.clone()),
                         name,
                         &saved_args,
                         bif_table,
                         Arc::clone(epoch),
                     ),
-                    None => call_function(module, name, &saved_args, bif_table),
+                    (None, Some(shared)) => call_function_shared_with_bif_table(
+                        Arc::new(module.clone()),
+                        name,
+                        &saved_args,
+                        shared,
+                    ),
+                    (None, None) => call_function(module, name, &saved_args, bif_table),
                 })
             }
         }

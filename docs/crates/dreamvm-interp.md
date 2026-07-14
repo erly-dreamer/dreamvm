@@ -182,6 +182,13 @@ making this crate depend on `dreamvm-jit-cranelift`. The top-level runtime
 registers a factory, and the interpreter asks the hook only at eligible call
 sites.
 
+The hook receives the running process's `Arc<BifTable>`. When compiled code
+falls back through a fresh interpreter process, that process retains the same
+owner before constructing its dispatcher. Scheduled execution therefore has
+one BIF registry per VM; it does not rebuild the registry maps at JIT re-entry.
+Standalone interpreter and JIT helpers that have only a borrowed `BifTable`
+retain the compatibility fallback and may clone it once.
+
 Tracing, saved calls, profiling, breakpoints, and other interpreter-owned
 observability disable the leaf fast path. Native execution is an optimization,
 not a semantic boundary. See the

@@ -1864,7 +1864,7 @@ fn record_read_and_put_record_both_compile() {
 #[test]
 fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     let table = AtomTable::default();
-    let bif = BifTable::new();
+    let bif = Arc::new(BifTable::new());
     let jit = dreamvm_jit_cranelift::leaf_jit_factory();
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
 

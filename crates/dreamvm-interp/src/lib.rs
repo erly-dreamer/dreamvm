@@ -11324,6 +11324,11 @@ pub trait LeafJitHook {
     /// it and writes back what remains (a self-tail loop decrements it per iteration
     /// and returns [`LeafJitOutcome::Yielded`] when it hits zero). A leaf that does
     /// not loop leaves it unchanged. The caller charges `budget_before - *fcalls`.
+    ///
+    /// `bif_table` is the running process's shared table, not only a borrowed
+    /// dispatch view. A compiled leaf can fall back into a fresh interpreter
+    /// process; retaining the `Arc` lets that process share the VM's table instead
+    /// of rebuilding its maps on every fallback.
     #[allow(clippy::too_many_arguments)]
     ///
     /// `owned_module` is the caller's SHARED `Arc<DreamModule>` for `module`,
@@ -11347,7 +11352,7 @@ pub trait LeafJitHook {
         func: &AtomIndex,
         arity: u32,
         x_regs: &mut Vec<Term>,
-        bif_table: &dreamvm_bif_erlang::BifTable,
+        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
         fcalls: &mut i32,
         allow_native_yield: bool,
         owned_module: Option<&Arc<DreamModule>>,
@@ -11366,7 +11371,7 @@ pub trait LeafJitHook {
         module: &DreamModule,
         state: &NativeRecursionYieldState,
         x_regs: &mut Vec<Term>,
-        bif_table: &dreamvm_bif_erlang::BifTable,
+        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
         fcalls: &mut i32,
         allow_native_yield: bool,
         code_load_epoch: &Arc<CodeLoadEpoch>,
@@ -11396,7 +11401,7 @@ pub trait LeafJitHook {
         func: &AtomIndex,
         arity: u32,
         x_regs: &mut Vec<Term>,
-        bif_table: &dreamvm_bif_erlang::BifTable,
+        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
         proc_ctx: &mut ProcessBifCtx<'_>,
         fcalls: &mut i32,
         allow_native_yield: bool,
@@ -14965,7 +14970,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // only when native code will actually run -- growing here in the prelude
         // permanently widened every hook-touched process's bank and made the
         // per-slot GC rootset walk 16-64x wider (see the trait doc).
-        let bif = self.bif_table;
+        let bif = self
+            .process
+            .bif_table
+            .as_ref()
+            .expect("dispatcher installs the process BIF table before JIT entry");
         // Disjoint-field borrow: `self.proc_ctx` (the #25 native-resume gate's
         // ctx facts) is a separate field from `self.process`, so the shared
         // reborrow coexists with the `&mut self.process.x_regs` below.
@@ -15224,7 +15233,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.cur_module = Arc::clone(&cont.module);
         let entry = cont.entry;
         let module = Arc::clone(&cont.module);
-        let bif = self.bif_table;
+        let bif = self
+            .process
+            .bif_table
+            .as_ref()
+            .expect("dispatcher installs the process BIF table before JIT resume");
         // Disjoint-field borrow of the #25 native-resume ctx facts (see
         // `try_jit_ext_leaf`); coexists with the `&mut self.process` borrows.
         let fast_resume_ctx = self.proc_ctx.as_deref();
@@ -15336,7 +15349,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Clone the `cur_module` Arc so the X bank can be mutably borrowed
         // without aliasing `self.cur_module`.
         let module = Arc::clone(&self.cur_module);
-        let bif = self.bif_table;
+        let bif = self
+            .process
+            .bif_table
+            .as_ref()
+            .expect("dispatcher installs the process BIF table before JIT entry");
         let code_load_epoch = Arc::clone(self.process.code_load_epoch());
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
@@ -26639,6 +26656,7 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
         bif_table,
         None,
         None,
+        None,
     )
 }
 
@@ -26651,15 +26669,38 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
 /// deopting leaf here, and the recursion bounce would otherwise pay a full
 /// `DreamModule::clone` at every level (the `Dispatcher::new` fresh-entry
 /// clone). The caller already holds the module alive (it is the running
-/// process's `cur_module`), so sharing it pins nothing longer than it is
-/// pinned today. `LatencyPolicy`, mirroring [`call_function`].
+/// process's `cur_module`), so sharing it pins nothing longer than it is pinned
+/// today. `LatencyPolicy`, mirroring [`call_function`].
 pub fn call_function_shared(
     module: Arc<DreamModule>,
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<Term, InterpError> {
-    call_function_inner::<LatencyPolicy>(module, function, args, bif_table, None, None)
+    call_function_inner::<LatencyPolicy>(module, function, args, bif_table, None, None, None)
+}
+
+/// Run a shared module and retain the VM's shared BIF table for re-entry.
+///
+/// This is the scheduled JIT fallback: both owners come from the running
+/// process, and the fresh interpreter process retains them. Its dispatcher can
+/// therefore reuse the table instead of deep-cloning the registry maps.
+#[cfg(feature = "unsafe-jit")]
+pub fn call_function_shared_with_bif_table(
+    module: Arc<DreamModule>,
+    function: AtomIndex,
+    args: &[Term],
+    bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
+) -> Result<Term, InterpError> {
+    call_function_inner::<LatencyPolicy>(
+        module,
+        function,
+        args,
+        bif_table.as_ref(),
+        Some(bif_table),
+        None,
+        None,
+    )
 }
 
 /// Run a shared module while retaining an existing VM execution epoch.
@@ -26679,6 +26720,31 @@ pub fn call_function_shared_with_epoch(
         function,
         args,
         bif_table,
+        None,
+        None,
+        Some(code_load_epoch),
+    )
+}
+
+/// Run a shared module while retaining both VM execution owners.
+///
+/// The scheduled JIT uses this variant when an epoch-aware fallback creates a
+/// fresh interpreter process. The module, BIF table, and epoch remain in the
+/// same VM ownership domain as the compiled call that requested the fallback.
+#[cfg(feature = "unsafe-jit")]
+pub fn call_function_shared_with_epoch_and_bif_table(
+    module: Arc<DreamModule>,
+    function: AtomIndex,
+    args: &[Term],
+    bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
+    code_load_epoch: Arc<CodeLoadEpoch>,
+) -> Result<Term, InterpError> {
+    call_function_inner::<LatencyPolicy>(
+        module,
+        function,
+        args,
+        bif_table.as_ref(),
+        Some(bif_table),
         None,
         Some(code_load_epoch),
     )
@@ -26713,9 +26779,19 @@ pub fn call_function_with_modules<P: SchedulingPolicy>(
         function,
         args,
         bif_table,
+        None,
         Some(module_table),
         None,
     )
+}
+
+fn seed_call_owners<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &Arc<DreamModule>,
+    shared_bif_table: Option<&Arc<dreamvm_bif_erlang::BifTable>>,
+) {
+    process.dispatch_module = Some(Arc::clone(module));
+    process.bif_table = shared_bif_table.map(Arc::clone);
 }
 
 /// Shared body for the single-process call entries.
@@ -26730,6 +26806,7 @@ fn call_function_inner<P: SchedulingPolicy>(
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
+    shared_bif_table: Option<&Arc<dreamvm_bif_erlang::BifTable>>,
     module_table: Option<Arc<HashMap<AtomIndex, Arc<DreamModule>>>>,
     code_load_epoch: Option<Arc<CodeLoadEpoch>>,
 ) -> Result<Term, InterpError> {
@@ -26766,7 +26843,10 @@ fn call_function_inner<P: SchedulingPolicy>(
     // recursion level) cheap. Public entries pass a fresh `Arc::new(clone)`, so
     // they pay the same single clone they always did -- just moved off the
     // dispatcher hot path.
-    process.dispatch_module = Some(Arc::clone(&module));
+    // The scheduled JIT re-entry also passes the VM's shared BIF owner.
+    // Standalone convenience calls leave it unset, so `Dispatcher::new` keeps
+    // its one-time compatibility fallback for them.
+    seed_call_owners(&mut process, &module, shared_bif_table);
 
     // `preemptible = false`: single-call convenience with no scheduler.
     dispatch_loop::<P>(&mut process, &module, bif_table, None, false)
@@ -33915,6 +33995,40 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn jit_reentry_preserves_the_shared_bif_table_owner() {
+        let shared = Arc::new(BifTable::new());
+        let module = Arc::new(minimal_module(vec![Instruction::Return]));
+        let mut process = make_process();
+
+        seed_call_owners(&mut process, &module, Some(&shared));
+        assert!(Arc::ptr_eq(
+            process
+                .bif_table
+                .as_ref()
+                .expect("JIT re-entry seeds the BIF table owner"),
+            &shared
+        ));
+
+        // Dispatcher construction is the old clone boundary. A pre-seeded JIT
+        // re-entry must retain the same owner rather than replace it with a deep
+        // clone of the table.
+        drop(Dispatcher::new(
+            &mut process,
+            &module,
+            shared.as_ref(),
+            None,
+        ));
+        assert!(Arc::ptr_eq(
+            process
+                .bif_table
+                .as_ref()
+                .expect("dispatcher retains the re-entry BIF table owner"),
+            &shared
+        ));
+    }
+
     // S7 seam: a registered LeafJitHook intercepts a LOCAL call to a leaf and
     // supplies the result; the interpreter never enters the callee's body.
     #[cfg(feature = "unsafe-jit")]
@@ -33927,7 +34041,7 @@ mod tests {
             func: &AtomIndex,
             arity: u32,
             _x_regs: &mut Vec<Term>,
-            _bif_table: &BifTable,
+            _bif_table: &Arc<BifTable>,
             _fcalls: &mut i32,
             _allow_native_yield: bool,
             _owned_module: Option<&Arc<DreamModule>>,
