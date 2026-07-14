@@ -6,10 +6,10 @@
 //! - [`parse_list_dir_reply`]: decodes `{ok, [Filename]} | {error, Reason}`.
 //! - [`parse_read_file_info_reply`]: decodes `{ok, #file_info{}} | {error, Reason}`.
 //!
-//! **No fallback fabrication.** Any unexpected shape returns a typed error
-//! carrying a `TermDescription` of the bad term; nothing is synthesised.
-//! Unknown file-type atoms surface as `FileType::Unknown(atom)` rather than
-//! an error; unknown posix atoms surface as `PosixError::Other(atom)`.
+//! Any unexpected shape returns a typed error carrying a
+//! `TermDescription` of the offending term. Unknown file-type atoms
+//! surface as `FileType::Unknown(atom)` rather than an error; unknown
+//! posix atoms surface as `PosixError::Other(atom)`.
 
 use erly_etf::{Term, term_to_i64, term_to_u64};
 use erly_rpc::is_badrpc;
@@ -25,9 +25,8 @@ use crate::types::{Access, FileInfo, FileTime, FileType};
 ///
 /// Returns:
 /// - `Ok(bytes)` when OTP returned `{ok, Binary}`.
-/// - `Err(FileError::FileTooLarge { size, cap })` when `max_bytes` is set and
-///   the binary's length exceeds it. The cap is a correctness bound, not a
-///   security limit.
+/// - `Err(FileError::FileTooLarge { size, cap })` when `max_bytes` is set
+///   and the binary's length exceeds it.
 /// - `Err(FileError::Posix { reason })` when OTP returned `{error, posix_atom}`.
 /// - `Err(FileError::BadArg { .. })` for `{error, badarg}`.
 /// - `Err(FileError::Terminated { .. })` for `{error, terminated}`.
@@ -83,15 +82,16 @@ pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec
 /// - `Err(FileError::SystemLimit { .. })` for `{error, system_limit}`.
 /// - `Err(...)` on any other shape mismatch.
 ///
-/// OTP's `list_dir/1` always returns filenames as charlists; per
-/// `file.erl:61-63`, "When running in `utf8` mode, functions `list_dir/1`
-/// and `read_link/1` never return raw filenames" (a raw filename is a
-/// binary). Unconvertible entries surface as `{error, {no_translation,
-/// Binary}}` instead of being returned in-list. Binary in the filename
-/// position is handled by `decode_charlist_filename` -> `InvalidFilename`
-/// in case OTP ever changes shape; `list_dir_all/1` (returning raw
-/// filenames in-list) is a separate BIF not in this crate's scope for
-/// v0.1.
+/// OTP's `list_dir/1` returns filenames as charlists (lists of codepoint
+/// integers) by default. Per `file.erl:61-63`, when running in `utf8` mode,
+/// `list_dir/1` and `read_link/1` never return raw filenames (a raw
+/// filename is a binary). Unconvertible entries surface as
+/// `{error, {no_translation, Binary}}` rather than appearing in the list.
+/// A binary in the filename position would surface as `InvalidFilename`
+/// rather than being silently converted.
+///
+/// `list_dir_all/1` (which returns raw filenames in-list) is a separate
+/// BIF not covered by this crate.
 ///
 /// Reference: `kernel/src/file.erl:1044-1045`.
 pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {

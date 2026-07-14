@@ -1,16 +1,21 @@
 //! Error type for the sans-io `file` codec.
 //!
-//! Per ADR 0017, the sans-io error captures codec-side failure modes only.
-//! Live-drive-loop failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`)
-//! live in `erly_file_blocking::FileClientError`.
+//! The sans-io error captures codec-side failure modes only (decoder
+//! shape mismatches, `{error, Reason}` replies from OTP, the
+//! `FileTooLarge` memory cap). The blocking drive loop's failure modes
+//! (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`) live in
+//! `erly_file_blocking::FileClientError`, which wraps this type via
+//! `From<FileError>`.
 //!
 //! `PosixError` carries the typed posix atom set from
 //! `kernel/src/file.erl:315-333`. Unknown atoms surface as
-//! `PosixError::Other(String)` for forward-compatibility; they are never
-//! silently mapped to a default.
+//! `PosixError::Other(String)` for forward-compatibility; they are
+//! never silently mapped to a default.
 //!
-//! The canonical `TermDescription` lives in `erly-etf`; this module
-//! re-exports it per the pitfall note in AGENTS.md.
+//! `TermDescription` is re-exported from `erly-etf` so consumers
+//! pattern-matching on `UnexpectedReply` (and similar variants
+//! carrying a description) can name the type without adding
+//! `erly-etf` as a direct dependency.
 
 use erly_etf::Term;
 
@@ -173,9 +178,9 @@ pub enum PosixError {
     Exdev,
     /// A posix atom returned by OTP that this decoder does not recognise.
     ///
-    /// This variant exists for forward-compatibility: if OTP adds a new posix
-    /// atom in a future release the error is preserved typed rather than
-    /// fabricated into the nearest known variant.
+    /// Preserved verbatim rather than collapsed into the nearest known
+    /// variant, so a future OTP release that adds a new posix atom does
+    /// not silently lose information.
     #[error("{0}")]
     Other(String),
 }
@@ -309,8 +314,10 @@ impl PosixError {
 ///
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
 /// remote-crash envelope (`BadRpc`), `{error, Reason}` replies from OTP,
-/// decoder shape mismatches, and the correctness-bound `FileTooLarge` cap.
-/// Live-drive-loop failures live in `erly_file_blocking::FileClientError`.
+/// decoder shape mismatches, and the `FileTooLarge` memory cap. The
+/// blocking drive loop's failures (`Connect`, `Adapter`, `RpcTimeout`,
+/// `NodeDown`) live in `erly_file_blocking::FileClientError`, which wraps
+/// this type via `From<FileError>`.
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
@@ -378,9 +385,11 @@ pub enum FileError {
 
     /// The file's binary content exceeds the caller's `max_bytes` cap.
     ///
-    /// This is a correctness bound, not a security limit: it lets the caller
-    /// cap memory consumption when the file size is known to be bounded.
-    /// `size` is the actual byte count; `cap` is the limit that was exceeded.
+    /// The cap exists for callers who know the file size should be
+    /// bounded (a config file, a metadata blob) and want to fail loudly
+    /// when that assumption breaks. It is not a defence against untrusted
+    /// input. `size` is the actual byte count; `cap` is the limit that
+    /// was exceeded.
     #[error("file too large: {size} bytes exceeds cap of {cap} for {call}")]
     FileTooLarge {
         /// The remote call in context.
@@ -473,8 +482,8 @@ pub enum FileError {
         call: &'static str,
         /// The original `unicode:latin1_binary()` filename payload from
         /// OTP, preserved for diagnostic. Not lossy-decoded into a Rust
-        /// `String` because the whole point of the error is that the
-        /// bytes cannot be cleanly translated.
+        /// `String` because the bytes cannot be cleanly translated, which
+        /// is the condition the error signals.
         filename: Vec<u8>,
     },
 }
