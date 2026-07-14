@@ -28,6 +28,11 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
+#[cfg(target_os = "linux")]
+fn current_task_path() -> std::path::PathBuf {
+    std::fs::canonicalize("/proc/thread-self").expect("current Linux task path")
+}
+
 fn int_of(t: &EtfTerm) -> i64 {
     match t {
         EtfTerm::SmallInteger(n) => i64::from(*n),
@@ -224,57 +229,36 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
     });
 }
 
-/// Clean teardown: [`Dream::stop_blocking`] joins the scheduler thread before it
-/// returns, so no `dreamvm-scheduler` thread survives a start/stop round trip.
-/// Counting live threads by name is exact here. The owned runtime's workers may
-/// still tear down in the background.
+/// Clean teardown: [`Dream::stop_blocking`] joins this VM's scheduler thread
+/// before it returns. The owned runtime's workers may still tear down in the
+/// background.
 #[cfg(target_os = "linux")]
 #[test]
 fn start_stop_round_trip_leaks_no_scheduler_thread() {
     let _serial = serial_embed_test();
 
-    fn scheduler_threads() -> usize {
-        // Linux caps a thread's `comm` at 15 chars, so the thread name is
-        // stored without its final two characters.
-        const COMM: &str = "dreamvm-schedul";
-        let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
-            return 0;
-        };
-        entries
-            .flatten()
-            .filter(|e| {
-                std::fs::read_to_string(e.path().join("comm"))
-                    .map(|c| c.trim() == COMM)
-                    .unwrap_or(false)
-            })
-            .count()
-    }
-
-    // Other VMs may already exist in the embedding process. This VM must add
-    // exactly one scheduler thread and return to the observed baseline.
-    let baseline = scheduler_threads();
-
     for _ in 0..3 {
         let dream = Dream::start_blocking(DreamConfig::new()).expect("boot");
-        // The scheduler thread sets its name shortly after spawn; wait bounded for
-        // it to appear (the naming races `start`'s return, but the join at stop is
-        // deterministic).
-        let mut came_up = false;
-        for _ in 0..200 {
-            if scheduler_threads() == baseline + 1 {
-                came_up = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(came_up, "the scheduler thread came up and is named");
+        let (task_tx, task_rx) = std::sync::mpsc::sync_channel(1);
+        dream
+            .node()
+            .spawn_process_blocking(ProcessSpec::fiber(
+                atom("scheduler_task_probe"),
+                move |_fiber| {
+                    task_tx
+                        .send(current_task_path())
+                        .expect("test receives this VM's scheduler task");
+                    Ok(())
+                },
+            ))
+            .expect("scheduler task probe starts");
+        let task = task_rx.recv().expect("probe reported its Linux task path");
+        assert!(task.exists(), "this VM's scheduler task is live");
 
         dream.stop_blocking();
-        // `stop_blocking()` joined the thread, but its /proc entry can linger briefly
-        // under load. Wait for the observed count to return to baseline.
         let mut went_down = false;
         for _ in 0..200 {
-            if scheduler_threads() == baseline {
+            if !task.exists() {
                 went_down = true;
                 break;
             }
@@ -282,7 +266,7 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         }
         assert!(
             went_down,
-            "stop_blocking() did not restore the scheduler-thread baseline"
+            "stop_blocking() did not join this VM's scheduler thread"
         );
     }
 }

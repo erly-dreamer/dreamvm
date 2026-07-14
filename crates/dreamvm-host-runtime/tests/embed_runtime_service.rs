@@ -220,24 +220,27 @@ impl Drop for DropEvent {
 }
 
 #[cfg(target_os = "linux")]
-fn scheduler_threads() -> usize {
-    const COMM: &str = "dreamvm-schedul";
-    std::fs::read_dir("/proc/self/task")
-        .expect("Linux task directory")
-        .flatten()
-        .filter(|entry| {
-            std::fs::read_to_string(entry.path().join("comm"))
-                .map(|name| name.trim() == COMM)
-                .unwrap_or(false)
-        })
-        .count()
+fn current_task_path() -> std::path::PathBuf {
+    std::fs::canonicalize("/proc/thread-self").expect("current Linux task path")
+}
+
+#[cfg(target_os = "linux")]
+fn task_exited(task: &std::path::Path) -> bool {
+    for _ in 0..200 {
+        if !task.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
 }
 
 #[test]
 fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
     let _serial = serial_test();
     #[cfg(target_os = "linux")]
-    let scheduler_baseline = scheduler_threads();
+    let (owned_task_tx, owned_task_rx) = std::sync::mpsc::sync_channel(1);
+    let unrelated = Dream::start_blocking(DreamConfig::new()).expect("unrelated Dream boots");
 
     let owned_events = Arc::new(Mutex::new(Vec::new()));
     let factory_events = Arc::clone(&owned_events);
@@ -245,6 +248,10 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
         DreamConfig::new().with_runtime_service_factory(
             move |_, _| -> Result<RecordingService, FactoryFailure> {
                 record(&factory_events, "factory");
+                #[cfg(target_os = "linux")]
+                owned_task_tx
+                    .send(current_task_path())
+                    .expect("test receives the failed boot's scheduler task");
                 let _factory_resource = DropEvent {
                     events: Arc::clone(&factory_events),
                     event: "factory-resource-drop",
@@ -276,7 +283,20 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
     wait_for(&owned_events, "runtime-task-drop");
 
     #[cfg(target_os = "linux")]
-    assert_eq!(scheduler_threads(), scheduler_baseline);
+    assert!(
+        task_exited(
+            &owned_task_rx
+                .recv()
+                .expect("factory reported its scheduler task")
+        ),
+        "failed owned boot joined its own scheduler thread"
+    );
+
+    unrelated
+        .node()
+        .memory_stats()
+        .expect("an unrelated VM stays live during failed boot cleanup");
+    unrelated.stop_blocking();
 
     let host_runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -285,12 +305,18 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
         .expect("host runtime");
     let lent_events = Arc::new(Mutex::new(Vec::new()));
     let factory_events = Arc::clone(&lent_events);
+    #[cfg(target_os = "linux")]
+    let (lent_task_tx, lent_task_rx) = std::sync::mpsc::sync_channel(1);
     let error = expect_boot_error(Dream::start_blocking(
         DreamConfig::new()
             .tokio_handle(host_runtime.handle().clone())
             .with_runtime_service_factory(
                 move |_, _| -> Result<RecordingService, FactoryFailure> {
                     record(&factory_events, "factory");
+                    #[cfg(target_os = "linux")]
+                    lent_task_tx
+                        .send(current_task_path())
+                        .expect("test receives the failed boot's scheduler task");
                     let _factory_resource = DropEvent {
                         events: Arc::clone(&factory_events),
                         event: "factory-resource-drop",
@@ -308,7 +334,14 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
     wait_for(&lent_events, "factory-resource-drop");
 
     #[cfg(target_os = "linux")]
-    assert_eq!(scheduler_threads(), scheduler_baseline);
+    assert!(
+        task_exited(
+            &lent_task_rx
+                .recv()
+                .expect("factory reported its scheduler task")
+        ),
+        "failed lent boot joined its own scheduler thread"
+    );
     assert_eq!(
         host_runtime.block_on(async { tokio::spawn(async { 42 }).await.unwrap() }),
         42,
