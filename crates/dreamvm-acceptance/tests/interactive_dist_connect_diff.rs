@@ -38,19 +38,17 @@
 //! missing from `nodes()` -- FAILS. The oracle dial is the gate: it proves the
 //! environment CAN form dist, so any DREAM divergence after that is a real bug.
 //!
-//! Run single-threaded (binds dist sockets + a shared epmd):
+//! Run single-threaded (binds dist sockets + a private epmd):
 //!   cargo test -p dreamvm-acceptance --test interactive_dist_connect_diff \
 //!       -- --test-threads=1
 
 mod harness;
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use harness::{otp_executable, require_otp};
+use harness::{EpmdGuard, otp_executable, require_otp, run_command_with_input};
 
 /// Locate the `dreamvm` binary: `DREAM_CLI_BIN`, then next to this test's target
 /// dir (debug/release), then the sibling profile. Mirrors the ClusterLab
@@ -95,36 +93,18 @@ impl Drop for Reaped {
 /// Run `cmd`, feeding `stdin_data`, capturing stdout+stderr, with a hard
 /// `budget` timeout (the child is killed if it overruns). Returns the combined
 /// output, or `None` on a spawn failure / timeout.
-fn run_with_stdin(mut cmd: Command, stdin_data: &str, budget: Duration) -> Option<String> {
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
-    if let Some(mut si) = child.stdin.take() {
-        let _ = si.write_all(stdin_data.as_bytes());
-        // Drop closes stdin so the shell sees EOF after the scripted lines.
-    }
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let out = child.wait_with_output();
-        let _ = tx.send(out);
-    });
-    match rx.recv_timeout(budget) {
-        Ok(Ok(out)) => {
-            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-            s.push_str(&String::from_utf8_lossy(&out.stderr));
-            Some(s)
-        }
-        // Spawn-thread error or timeout: treat as no usable output.
-        _ => None,
-    }
+fn run_with_stdin(cmd: Command, stdin_data: &str, budget: Duration) -> Option<String> {
+    run_command_with_input(cmd, stdin_data.as_bytes(), budget)
 }
 
 /// Wait until `node` shows up in `epmd -names`, or the budget passes.
-fn epmd_has(epmd: &Path, node_short: &str, budget: Duration) -> bool {
+fn epmd_has(epmd: &Path, port: u16, node_short: &str, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
-        if let Ok(out) = Command::new(epmd).arg("-names").output() {
+        if let Ok(out) = Command::new(epmd)
+            .args(["-port", &port.to_string(), "-names"])
+            .output()
+        {
             let text = String::from_utf8_lossy(&out.stdout);
             if text.contains(&format!("name {node_short} at port")) {
                 return true;
@@ -156,16 +136,16 @@ fn interactive_dream_erl_connect_node_dials_out() {
     let tgt = format!("{tgt_short}@127.0.0.1");
     let cookie = "dream_interactive_connect_cookie";
 
-    // Shared epmd on the default port (best-effort; already-running is fine).
-    let _ = Command::new(&epmd)
-        .arg("-daemon")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let Some(_epmd_guard) = EpmdGuard::start() else {
+        eprintln!("SKIP interactive_dist_connect_diff: could not start private epmd");
+        return;
+    };
+    let epmd_port = _epmd_guard.port();
 
     // --- Start the real OTP target node ---
     let mut target_cmd = Command::new(&erl);
     target_cmd
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
         .args(["-name", &tgt, "-setcookie", cookie, "-noshell", "-eval"])
         .arg("timer:sleep(60000).")
         .stdout(Stdio::null())
@@ -176,7 +156,7 @@ fn interactive_dream_erl_connect_node_dials_out() {
     };
     let _target = Reaped(child);
 
-    if !epmd_has(&epmd, &tgt_short, Duration::from_secs(15)) {
+    if !epmd_has(&epmd, epmd_port, &tgt_short, Duration::from_secs(15)) {
         eprintln!(
             "SKIP interactive_dist_connect_diff: OTP target never registered in epmd \
              (sandboxed-loopback environment)"
@@ -187,6 +167,7 @@ fn interactive_dream_erl_connect_node_dials_out() {
     // --- ORACLE gate: OTP -> OTP connect. Proves this env CAN form dist. ---
     let mut oracle_cmd = Command::new(&erl);
     oracle_cmd
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
         .args(["-name", &format!("{orc_short}@127.0.0.1"), "-setcookie", cookie, "-noshell", "-eval"])
         .arg(format!(
             "io:format(\"ORACLE=~p NODES=~p~n\", [net_kernel:connect_node('{tgt}'), nodes()]), halt()."
@@ -214,7 +195,8 @@ fn interactive_dream_erl_connect_node_dials_out() {
             "-boot",
             "no_dot_erlang",
         ])
-        .env("DREAM_OTP_ROOT", otp.root());
+        .env("DREAM_OTP_ROOT", otp.root())
+        .env("ERL_EPMD_PORT", epmd_port.to_string());
     let script = format!(
         "io:format(\"DREAM_CONNECT=~p~n\", [net_kernel:connect_node('{tgt}')]).\n\
          io:format(\"DREAM_NODES=~p~n\", [nodes()]).\n\

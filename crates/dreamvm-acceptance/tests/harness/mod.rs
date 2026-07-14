@@ -11,7 +11,7 @@ pub mod epmd_names;
 pub mod probe;
 pub mod tls_client;
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -20,6 +20,71 @@ use std::time::{Duration, Instant};
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_acceptance::prerequisite::{require, unavailable};
 use dreamvm_test_toolchain::OtpInstallation;
+
+/// Run a child with captured output and a wall-clock budget.
+///
+/// Stdout and stderr are drained on dedicated threads so a chatty child cannot
+/// block on a full pipe. The calling thread retains the [`Child`] handle,
+/// allowing it to kill and reap the process before returning on timeout. This
+/// is deliberately different from moving `Child` into a `wait_with_output`
+/// thread: once moved, a timed-out caller has no way to stop that process.
+pub fn run_command_with_input(
+    mut command: Command,
+    input: &[u8],
+    budget: Duration,
+) -> Option<String> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(input).is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    let mut stdout = child.stdout.take().expect("captured child stdout");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let mut stderr = child.stderr.take().expect("captured child stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+
+    let deadline = Instant::now() + budget;
+    let completed = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !completed {
+        return None;
+    }
+
+    let mut output = String::from_utf8_lossy(&stdout).into_owned();
+    output.push_str(&String::from_utf8_lossy(&stderr));
+    Some(output)
+}
 
 /// The shared cluster cookie. All three daemons + any prober use this.
 pub const COOKIE: &str = "g1acceptancecookie";
@@ -150,6 +215,11 @@ impl EpmdGuard {
     /// --epmd-address`.
     pub fn address(&self) -> String {
         format!("127.0.0.1:{}", self.port)
+    }
+
+    /// The private loopback port used by this EPMD process.
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     /// Whether this guard still owns the running EPMD process.

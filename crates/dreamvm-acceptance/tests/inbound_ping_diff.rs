@@ -36,7 +36,7 @@
 //! WRONG DREAM result -- a HANG (timeout) or a `pang` -- after that is a real
 //! bug and FAILS.
 //!
-//! Run single-threaded (binds dist sockets + a shared epmd):
+//! Run single-threaded (binds dist sockets + a private epmd):
 //!   cargo test -p dreamvm-acceptance --test inbound_ping_diff \
 //!       -- --test-threads=1
 
@@ -45,10 +45,9 @@ mod harness;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use harness::{otp_executable, require_otp};
+use harness::{EpmdGuard, otp_executable, require_otp, run_command_with_input};
 
 /// Locate the `dreamvm` binary: `DREAM_CLI_BIN`, then next to this test's target
 /// dir (debug/release), then the sibling profile.
@@ -97,36 +96,18 @@ impl Drop for Reaped {
 /// Run `cmd`, feeding `stdin_data`, capturing stdout+stderr, with a hard
 /// `budget` timeout (the child is killed if it overruns). Returns the combined
 /// output, or `None` on a spawn failure / timeout (a HANG).
-fn run_with_stdin(mut cmd: Command, stdin_data: &str, budget: Duration) -> Option<String> {
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
-    if let Some(mut si) = child.stdin.take() {
-        let _ = si.write_all(stdin_data.as_bytes());
-        // Drop closes stdin so the shell sees EOF after the scripted lines.
-    }
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let out = child.wait_with_output();
-        let _ = tx.send(out);
-    });
-    match rx.recv_timeout(budget) {
-        Ok(Ok(out)) => {
-            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-            s.push_str(&String::from_utf8_lossy(&out.stderr));
-            Some(s)
-        }
-        // Spawn-thread error or timeout: treat as no usable output.
-        _ => None,
-    }
+fn run_with_stdin(cmd: Command, stdin_data: &str, budget: Duration) -> Option<String> {
+    run_command_with_input(cmd, stdin_data.as_bytes(), budget)
 }
 
 /// Wait until `node_short` shows up in `epmd -names`, or the budget passes.
-fn epmd_has(epmd: &Path, node_short: &str, budget: Duration) -> bool {
+fn epmd_has(epmd: &Path, port: u16, node_short: &str, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
-        if let Ok(out) = Command::new(epmd).arg("-names").output() {
+        if let Ok(out) = Command::new(epmd)
+            .args(["-port", &port.to_string(), "-names"])
+            .output()
+        {
             let text = String::from_utf8_lossy(&out.stdout);
             if text.contains(&format!("name {node_short} at port")) {
                 return true;
@@ -140,9 +121,10 @@ fn epmd_has(epmd: &Path, node_short: &str, budget: Duration) -> bool {
 /// Spawn a long-lived OTP node (`erl -name ... -eval 'timer:sleep(...)'`) that
 /// registers in epmd and stays up. Returns a reaped handle, or `None` on spawn
 /// failure.
-fn spawn_otp_node(erl: &Path, node: &str, cookie: &str) -> Option<Reaped> {
+fn spawn_otp_node(erl: &Path, epmd_port: u16, node: &str, cookie: &str) -> Option<Reaped> {
     let mut cmd = Command::new(erl);
-    cmd.args(["-name", node, "-setcookie", cookie, "-noshell", "-eval"])
+    cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
+        .args(["-name", node, "-setcookie", cookie, "-noshell", "-eval"])
         .arg("timer:sleep(120000).")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -159,13 +141,15 @@ fn spawn_otp_node(erl: &Path, node: &str, cookie: &str) -> Option<Reaped> {
 /// `PING=pang`), or `None` on a HANG / spawn failure.
 fn otp_ping(
     erl: &Path,
+    epmd_port: u16,
     pinger: &str,
     cookie: &str,
     target: &str,
     budget: Duration,
 ) -> Option<String> {
     let mut cmd = Command::new(erl);
-    cmd.args(["-name", pinger, "-setcookie", cookie, "-noshell", "-eval"])
+    cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
+        .args(["-name", pinger, "-setcookie", cookie, "-noshell", "-eval"])
         .arg(format!(
             "io:format(\"PING=~p~n\", [net_adm:ping('{target}')]), halt()."
         ));
@@ -193,21 +177,20 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
     let drm = format!("{drm_short}@127.0.0.1");
     let cookie = "dream_inbound_ping_cookie";
 
-    // Shared epmd on the default port (best-effort; already-running is fine).
-    let _ = Command::new(&epmd)
-        .arg("-daemon")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let Some(_epmd_guard) = EpmdGuard::start() else {
+        eprintln!("SKIP inbound_ping_diff: could not start private epmd");
+        return;
+    };
+    let epmd_port = _epmd_guard.port();
 
     // --- ORACLE gate: OTP pinger -> OTP target. Proves this env CAN form dist
     //     AND that an inbound `net_adm:ping` returns `pong` between two real
     //     nodes here. ---
-    let Some(_oracle_target) = spawn_otp_node(&erl, &orc_tgt, cookie) else {
+    let Some(_oracle_target) = spawn_otp_node(&erl, epmd_port, &orc_tgt, cookie) else {
         eprintln!("SKIP inbound_ping_diff: could not spawn OTP oracle target");
         return;
     };
-    if !epmd_has(&epmd, &orc_tgt_short, Duration::from_secs(15)) {
+    if !epmd_has(&epmd, epmd_port, &orc_tgt_short, Duration::from_secs(15)) {
         eprintln!(
             "SKIP inbound_ping_diff: OTP oracle target never registered in epmd \
              (sandboxed-loopback environment)"
@@ -216,6 +199,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
     }
     let oracle = otp_ping(
         &erl,
+        epmd_port,
         &format!("ipdorcp{uid}@127.0.0.1"),
         cookie,
         &orc_tgt,
@@ -246,6 +230,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
             "no_dot_erlang",
         ])
         .env("DREAM_OTP_ROOT", otp.root())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -262,7 +247,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
         _stdin: dream_stdin,
     };
 
-    if !epmd_has(&epmd, &drm_short, Duration::from_secs(30)) {
+    if !epmd_has(&epmd, epmd_port, &drm_short, Duration::from_secs(30)) {
         eprintln!(
             "SKIP inbound_ping_diff: dream target never registered in epmd \
              (boot did not complete in time)"
@@ -275,6 +260,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
     //     None) or a `pang` is a real bug. ---
     let result = otp_ping(
         &erl,
+        epmd_port,
         &format!("ipdpinger{uid}@127.0.0.1"),
         cookie,
         &drm,
