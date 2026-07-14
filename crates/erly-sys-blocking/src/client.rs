@@ -49,14 +49,13 @@ impl SysClient<DistConnection> {
 impl<A: Adapter> SysClient<A> {
     /// Build a `SysClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`SysClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock::MockAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses [`SysClient::connect`] when the consumer already holds an
+    /// authenticated `(adapter, rpc, peer_info)` triple: chain several
+    /// client constructors on a single connection without re-running EPMD
+    /// lookup + dist handshake. Also the entry point tests use to drive
+    /// the lifecycle through a recording `erly_otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
@@ -80,12 +79,8 @@ impl<A: Adapter> SysClient<A> {
         self.0.peer()
     }
 
-    /// Explicit close. Equivalent to letting `SysClient` drop; surfaced as a
-    /// shape-mirror of `erly-erldist-blocking::DistConnection::close` so
-    /// call-site code reads the same way. The generic `SysClient<A>` cannot
-    /// surface an adapter-typed close error (the adapter type is opaque
-    /// here); consumers that need to inspect the close result drive the
-    /// adapter directly.
+    /// Explicit close. Equivalent to letting `SysClient` drop; surfaced for
+    /// symmetry with `erly-erldist-blocking::DistConnection`.
     pub fn close(self) {
         self.0.close();
     }

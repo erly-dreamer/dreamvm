@@ -1,21 +1,16 @@
-//! Live client for the OTP `sys` query surface.
+//! Blocking client for OTP `sys` queries and mutations.
 //!
-//! Pairs with the sans-io codec in `erly-sys` per ADR 0017: the codec owns
-//! the wire shapes and decoders; this crate owns the connection-driving
-//! client. A tool builder calls [`SysClient::connect`] and gets typed values
-//! back without hand-assembling RPC envelopes or per-reply term decoding.
-//!
-//! See `docs/crates/erly-sys-blocking.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-blocking` (also layer 5) per ADR 0009.
+//! Connects to a BEAM node over the Erlang distribution protocol and calls
+//! `sys` BIFs with typed results. Owns the dist connection; each method is a
+//! synchronous round-trip.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! use erly_sys_blocking::{SysClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
-//! use erly_sys::{LogFlag, StatisticsFlag, name_local};
+//! use erly_sys_blocking::{
+//!     SysClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//! };
+//! use erly_sys::name_local;
 //! use erly_symbols::{Atom, NodeName};
 //!
 //! let local = HandshakeIdentity::new(
@@ -25,17 +20,64 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut live = SysClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
 //!
-//! let name = name_local(Atom::from_utf8(b"code_server").unwrap());
-//! let status = live.get_status(name.clone()).unwrap();
+//! let mut client = SysClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).unwrap();
+//!
+//! let name = name_local(Atom::known("code_server"));
+//!
+//! let status = client.get_status(name.clone()).unwrap();
 //! eprintln!("module={} state={:?}", status.module.as_str(), status.sys_state);
 //!
-//! let state = live.get_state(name.clone()).unwrap();
+//! let state = client.get_state(name).unwrap();
 //! eprintln!("state={state:?}");
 //!
-//! live.close();
+//! client.close();
 //! ```
+//!
+//! ## Background
+//!
+//! This crate is the blocking sibling in the `sys` family. The sans-io codec
+//! ([`erly_sys`]) owns the wire shapes and reply parsers; this crate owns the
+//! connection lifecycle and the request/reply round-trip. You call
+//! [`SysClient::connect`], invoke methods, and get typed values back without
+//! hand-assembling RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, sys, get_status, [Name])` from an Erlang shell,
+//! except the reply is typed (a [`SysStatus`] struct rather than a nested
+//! proplist).
+//!
+//! If you need full protocol control (custom transport, pooling, etc.), use
+//! the [`erly_sys`] codec directly.
+//!
+//! ## Main entry points
+//!
+//! - [`SysClient`] - the client handle. Construct via
+//!   [`SysClient::connect`] (standalone) or [`SysClient::with_adapter`]
+//!   (pre-existing transport).
+//! - `get_status`, `get_state` - introspection queries.
+//! - `log`, `statistics` - debug-state control and retrieval.
+//! - `suspend`, `resume` - process suspension and resumption.
+//! - `get_status_many` - batched `get_status` over a slice of names.
+//! - `close` - shuts down the connection.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`SysStatus`], [`Statistics`], etc.) are re-exported so
+//! you do not need a separate `erly-sys` dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-sys` - the sans-io codec. Use directly if you drive your own
+//!   transport.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call blocks
+//! until the reply arrives or the configured timeout expires. [`SysClient`]
+//! is not `Clone`; share it via `Arc<Mutex<>>` if multiple callers need
+//! access.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
