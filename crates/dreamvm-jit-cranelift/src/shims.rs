@@ -1016,7 +1016,9 @@ mod shims_impl {
         let a = unsafe { x_read(frame, a_idx) };
         let b = unsafe { x_read(frame, b_idx) };
 
-        match bif_table.dispatch(bif_ref, &[a, b]) {
+        let args = [a, b];
+        let outcome = unsafe { dispatch_bif_accounted(frame, bif_table, bif_ref, &args) };
+        match outcome {
             NativeOutcome::Return(result) => {
                 // SAFETY: frame is valid.
                 unsafe { x_write(frame, dst, result) };
@@ -1116,7 +1118,9 @@ mod shims_impl {
         // SAFETY: frame is valid.
         let a = unsafe { x_read(frame, a_idx as usize) };
 
-        match bif_table.dispatch(bif_ref, &[a]) {
+        let args = [a];
+        let outcome = unsafe { dispatch_bif_accounted(frame, bif_table, bif_ref, &args) };
+        match outcome {
             NativeOutcome::Return(result) => {
                 // SAFETY: frame is valid.
                 unsafe { x_write(frame, dst, result) };
@@ -1335,6 +1339,26 @@ mod shims_impl {
         unsafe {
             (*frame).fcalls = (*frame).fcalls.saturating_sub(cost);
         }
+    }
+
+    /// Dispatch a registry BIF while charging the live JIT frame with the same
+    /// descriptor and body-computed costs as the interpreter. JIT execution is
+    /// currently StandardCost-only, so raw registry reductions scale 1:1.
+    unsafe fn dispatch_bif_accounted(
+        frame: *mut JitFrame,
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        bif: BifRef,
+        args: &[Term],
+    ) -> NativeOutcome {
+        unsafe { charge_raw_reductions(frame, bif_table.reduction_cost(bif, args)) };
+        let outcome = bif_table.dispatch(bif, args);
+        unsafe {
+            charge_raw_reductions(
+                frame,
+                dreamvm_error::extra_reductions::take_extra_reductions(),
+            )
+        };
+        outcome
     }
 
     // -----------------------------------------------------------------------
@@ -3202,8 +3226,8 @@ mod tests {
     };
 
     use super::{
-        ShimCtx, shim_filter_rem_ne_zero, shim_process_exit_wait_timeout, shim_store_bool,
-        shim_store_int,
+        ShimCtx, shim_bif1, shim_filter_rem_ne_zero, shim_process_exit_wait_timeout,
+        shim_store_bool, shim_store_int,
     };
 
     fn frame_for(x_regs: &mut [Term]) -> JitFrame {
@@ -3314,6 +3338,39 @@ mod tests {
             Term::cons(Term::int(3), Term::cons(Term::int(5), Term::nil()))
         );
         assert_eq!(frame.fcalls, 3982);
+    }
+
+    #[test]
+    fn bif_shim_charges_dynamic_registry_cost() {
+        let bif_table = dreamvm_bif_erlang::BifTable::new();
+        let length = bif_table
+            .lookup("erlang", "length", 1)
+            .expect("erlang:length/1 BIF");
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        x[0] = (0..32)
+            .rev()
+            .fold(Term::nil(), |tail, n| Term::cons(Term::int(n), tail));
+        let mut frame = frame_for(&mut x);
+        let mut unwind = Vec::new();
+        let ctx = ShimCtx {
+            bif_table: &bif_table,
+            module: ptr::null(),
+            call_stack: ptr::null_mut(),
+            unwind: &mut unwind,
+            process_ctx: ptr::null_mut(),
+        };
+
+        let status = shim_bif1(
+            &mut frame,
+            &ctx as *const ShimCtx as u64,
+            u64::from(length.index()),
+            0,
+            1,
+        );
+
+        assert_eq!(status, 0);
+        assert_eq!(x[1], Term::int(32));
+        assert_eq!(frame.fcalls, 3998, "len(arg1) / 16 must charge 2");
     }
 
     #[test]

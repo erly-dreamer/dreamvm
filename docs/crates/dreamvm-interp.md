@@ -115,7 +115,11 @@ live frames across processes before removing an old generation.
 `LatencyPolicy` starts a slot with 4,000 reductions and yields at a call
 boundary once the budget is exhausted. BIFs add their declared cost to the
 instruction cost; scans and other proportional operations must charge for the
-work they perform.
+work they perform. Normal registry BIFs enter through one process-owned
+accounted dispatch operation, including external funs, opcode-specific paths,
+and native intercepts that delegate to a registry body. It evaluates dynamic
+costs from the live arguments, applies the active policy multiplier, and drains
+body-computed extra reductions before returning the outcome.
 
 `DispatchStep` is the internal control channel between opcode handlers and the
 loop. Its terminal variants become typed `InterpError` handoffs at the public

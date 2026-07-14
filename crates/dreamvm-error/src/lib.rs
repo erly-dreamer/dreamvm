@@ -937,7 +937,7 @@ inventory::collect!(BifRegistration);
 ///
 /// Instead, the BIF body -- which already walks every node -- reports the work
 /// it did via [`extra_reductions::charge_extra_reductions`], and the
-/// interpreter's dispatch path drains it with
+/// execution-engine dispatch drains it with
 /// [`extra_reductions::take_extra_reductions`] after the body returns, charging
 /// it on top of the BIF's flat base cost. The count is the BIF's own traversal
 /// count (one increment per node visited), so there is no second walk.
@@ -968,8 +968,9 @@ pub mod extra_reductions {
     }
 
     /// Drain and reset the pending post-hoc reduction charge. Called by the
-    /// interpreter dispatch path immediately after a BIF body returns. Returns
-    /// 0 when the body recorded nothing (the overwhelming common case).
+    /// accounted execution-engine dispatch immediately after a BIF body
+    /// returns. Returns 0 when the body recorded nothing (the overwhelming
+    /// common case).
     #[inline]
     pub fn take_extra_reductions() -> u32 {
         EXTRA_BIF_REDUCTIONS.with(|c| c.replace(0))

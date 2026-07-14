@@ -163,6 +163,16 @@ implementation plan.
 
 Current quality-of-life candidates:
 
+- **Native semantic-intercept reduction audit.** Registry-backed BIF bodies now
+  enter one accounted dispatch operation in the interpreter, JIT, and
+  spawn-target bootstrap. Intercepts that implement the BEAM operation directly
+  instead of delegating to a registry body still have heterogeneous accounting:
+  process-dictionary, runtime-state, code, persistent-term, port, send, and
+  apply families rely on an opcode baseline or bespoke work charges. Audit each
+  family against pinned OTP and give it an explicit cost contract. Do not infer
+  a cost from a registry stub: some intercepted MFAs have no registration, and
+  others deliberately replace a stub whose descriptor does not describe the
+  scheduler-owned work.
 - **Term representation boundary cleanup.** The public
   `NodeIndexTable`/`PackedWord` surface and `AtomIndex::packed_low40` have no
   production consumers: pids and ports remain boxed, and immediate atoms

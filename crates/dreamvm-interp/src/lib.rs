@@ -4255,12 +4255,13 @@ fn with_caught_dispatch<R>(f: impl FnOnce() -> R) -> R {
 ///   loadable.  OTP: `erl_prim_loader.erl::prim_set_primary_archive/5`.
 ///
 /// Future additions land here as the empirical loop surfaces them.
-fn dispatch_erl_prim_loader(
+fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_table: &dreamvm_bif_erlang::BifTable,
     func_name: &str,
     arity: u32,
+    process: &mut ProcessImpl<P>,
 ) -> Option<Term> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
     let charlist = |s: &str| {
@@ -4274,9 +4275,9 @@ fn dispatch_erl_prim_loader(
     // Helper: invoke a prim_file BIF, then collapse {error, _} -> atom error
     // (OTP's erl_prim_loader contract differs from prim_file's on the error
     // shape -- everywhere else the BIFs agree).
-    let delegate_to_prim_file = |fn_name: &str, args: &[Term]| -> Option<Term> {
+    let mut delegate_to_prim_file = |fn_name: &str, args: &[Term]| -> Option<Term> {
         let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
-        match bif_table.dispatch(bif_ref, args) {
+        match process.dispatch_bif(bif_table, bif_ref, args) {
             NativeOutcome::Return(term) => match term.view() {
                 ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
                     ReprView::Atom(a) if a.atom().as_str() == "ok" => Some(term),
@@ -4540,24 +4541,32 @@ fn dispatch_erl_prim_loader(
 /// routes through `file_server_2`; loud `noproc` if not registered).
 ///
 /// Reference: `lib/kernel/src/file.erl` + `lib/kernel/src/file_server.erl`.
-fn dispatch_file_bif(
+fn dispatch_file_bif_impl<D>(
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
     func_name: &str,
     arity: u32,
-) -> Option<Result<Term, Exception>> {
+    dispatch: &mut D,
+) -> Option<Result<Term, Exception>>
+where
+    D: FnMut(BifRef, &[Term]) -> NativeOutcome,
+{
     /// Invoke a `prim_file:fn_name/len(args)` BIF and return its `Ok(Term)`.
     /// Returns `Some(Err(exc))` if the BIF raises; `None` if unregistered.
     ///
     /// prim_file BIFs do not trap (synchronous-only); any `Trap` or
     /// `ApplyFunCall` return is an invariant violation.
-    fn delegate(
+    fn delegate<D>(
         bif_table: &dreamvm_bif_erlang::BifTable,
         fn_name: &str,
         args: &[Term],
-    ) -> Option<Result<Term, Exception>> {
+        dispatch: &mut D,
+    ) -> Option<Result<Term, Exception>>
+    where
+        D: FnMut(BifRef, &[Term]) -> NativeOutcome,
+    {
         let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
-        Some(match bif_table.dispatch(bif_ref, args) {
+        Some(match dispatch(bif_ref, args) {
             NativeOutcome::Return(t) => Ok(t),
             NativeOutcome::Trap(_) => {
                 unreachable!("prim_file BIF returned Trap -- prim_file BIFs are synchronous-only")
@@ -4581,12 +4590,16 @@ fn dispatch_file_bif(
     /// are the only supported shape.
     ///
     /// OTP source: file.erl:2028-2060 (copy_int filenames branch).
-    fn copy_path_to_path(
+    fn copy_path_to_path<D>(
         source: &Term,
         dest: &Term,
         byte_limit: Option<u64>,
         bif_table: &dreamvm_bif_erlang::BifTable,
-    ) -> Option<Result<Term, Exception>> {
+        dispatch: &mut D,
+    ) -> Option<Result<Term, Exception>>
+    where
+        D: FnMut(BifRef, &[Term]) -> NativeOutcome,
+    {
         let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
         // Copy-onto-self: OTP's file_server copy handler opens the source
         // `[read,binary]`, then opens the dest `[write,binary]` -- the dest
@@ -4627,7 +4640,12 @@ fn dispatch_file_bif(
                 }
             };
         }
-        let bytes = match delegate(bif_table, "read_file", std::slice::from_ref(source)) {
+        let bytes = match delegate(
+            bif_table,
+            "read_file",
+            std::slice::from_ref(source),
+            dispatch,
+        ) {
             Some(Ok(t)) => match t.view() {
                 ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
                     ReprView::Atom(a) if a.atom().as_str() == "ok" => match elems[1].view() {
@@ -4662,7 +4680,7 @@ fn dispatch_file_bif(
         };
         let byte_count = bytes.len() as i64;
         let write_args = vec![dest.clone(), Term::binary(bytes)];
-        match delegate(bif_table, "write_file", &write_args) {
+        match delegate(bif_table, "write_file", &write_args, dispatch) {
             Some(Ok(t)) => match t.view() {
                 ReprView::Atom(a) if a.atom().as_str() == "ok" => {
                     Some(Ok(Term::tuple(vec![atom("ok"), Term::from(byte_count)])))
@@ -4679,51 +4697,51 @@ fn dispatch_file_bif(
         // Read side (already worked via prim_file:* BIFs; alias for file:* callers)
         // -----------------------------------------------------------------------
         // file:read_file(Filename) -> {ok, Binary} | {error, Posix}
-        ("read_file", 1) => delegate(bif_table, "read_file", args),
+        ("read_file", 1) => delegate(bif_table, "read_file", args, dispatch),
         // file:read_file_info(Filename) -> {ok, #file_info{}} | {error, Posix}
-        ("read_file_info", 1) => delegate(bif_table, "read_file_info", args),
+        ("read_file_info", 1) => delegate(bif_table, "read_file_info", args, dispatch),
         // file:read_file_info(Filename, Opts) -> {ok, #file_info{}} | {error, Posix}
-        ("read_file_info", 2) => delegate(bif_table, "read_file_info", args),
+        ("read_file_info", 2) => delegate(bif_table, "read_file_info", args, dispatch),
         // file:read_link_info(Path) -> {ok, #file_info{}} | {error, Posix}
-        ("read_link_info", 1) => delegate(bif_table, "read_link_info", args),
+        ("read_link_info", 1) => delegate(bif_table, "read_link_info", args, dispatch),
         // file:read_link_info(Path, Opts) -> {ok, #file_info{}} | {error, Posix}
-        ("read_link_info", 2) => delegate(bif_table, "read_link_info", args),
+        ("read_link_info", 2) => delegate(bif_table, "read_link_info", args, dispatch),
         // file:list_dir(Dir) -> {ok, [Filename]} | {error, Posix}
-        ("list_dir", 1) => delegate(bif_table, "list_dir", args),
+        ("list_dir", 1) => delegate(bif_table, "list_dir", args, dispatch),
         // file:list_dir_all(Dir) -- equivalent to list_dir at DREAM's level
         // (prim_file BIF does not skip invalid names).
-        ("list_dir_all", 1) => delegate(bif_table, "list_dir", args),
+        ("list_dir_all", 1) => delegate(bif_table, "list_dir", args, dispatch),
         // file:get_cwd() -> {ok, Dir} | {error, Posix}
-        ("get_cwd", 0) => delegate(bif_table, "get_cwd", args),
+        ("get_cwd", 0) => delegate(bif_table, "get_cwd", args, dispatch),
         // file:set_cwd(Dir) -> ok | {error, Posix}
-        ("set_cwd", 1) => delegate(bif_table, "set_cwd", args),
+        ("set_cwd", 1) => delegate(bif_table, "set_cwd", args, dispatch),
         // file:read_link(Path) -> {ok, Charlist} | {error, Posix}
-        ("read_link", 1) => delegate(bif_table, "read_link", args),
+        ("read_link", 1) => delegate(bif_table, "read_link", args, dispatch),
         // file:read_link_all(Path) -> {ok, Charlist | Binary} | {error, Posix}
-        ("read_link_all", 1) => delegate(bif_table, "read_link_all", args),
+        ("read_link_all", 1) => delegate(bif_table, "read_link_all", args, dispatch),
         // -----------------------------------------------------------------------
         // Write side (v0.6 Chain F)
         // -----------------------------------------------------------------------
         // file:write_file(Filename, Bytes) -> ok | {error, Posix}
-        ("write_file", 2) => delegate(bif_table, "write_file", args),
+        ("write_file", 2) => delegate(bif_table, "write_file", args, dispatch),
         // file:write_file(Filename, Bytes, Modes) -> ok | {error, Posix}
-        ("write_file", 3) => delegate(bif_table, "write_file", args),
+        ("write_file", 3) => delegate(bif_table, "write_file", args, dispatch),
         // file:write_file_info(Filename, Info) -> ok | {error, Posix | badarg}
-        ("write_file_info", 2) => delegate(bif_table, "write_file_info", args),
+        ("write_file_info", 2) => delegate(bif_table, "write_file_info", args, dispatch),
         // file:write_file_info(Filename, Info, Opts) -> ok | {error, Posix | badarg}
-        ("write_file_info", 3) => delegate(bif_table, "write_file_info", args),
+        ("write_file_info", 3) => delegate(bif_table, "write_file_info", args, dispatch),
         // file:delete(Filename) -> ok | {error, Posix}
-        ("delete", 1) => delegate(bif_table, "delete", args),
+        ("delete", 1) => delegate(bif_table, "delete", args, dispatch),
         // file:rename(Source, Destination) -> ok | {error, Posix}
-        ("rename", 2) => delegate(bif_table, "rename", args),
+        ("rename", 2) => delegate(bif_table, "rename", args, dispatch),
         // file:make_dir(Dir) -> ok | {error, Posix}
-        ("make_dir", 1) => delegate(bif_table, "make_dir", args),
+        ("make_dir", 1) => delegate(bif_table, "make_dir", args, dispatch),
         // file:del_dir(Dir) -> ok | {error, Posix}
-        ("del_dir", 1) => delegate(bif_table, "del_dir", args),
+        ("del_dir", 1) => delegate(bif_table, "del_dir", args, dispatch),
         // file:make_link(Existing, New) -> ok | {error, Posix}
-        ("make_link", 2) => delegate(bif_table, "make_link", args),
+        ("make_link", 2) => delegate(bif_table, "make_link", args, dispatch),
         // file:make_symlink(Existing, New) -> ok | {error, Posix}
-        ("make_symlink", 2) => delegate(bif_table, "make_symlink", args),
+        ("make_symlink", 2) => delegate(bif_table, "make_symlink", args, dispatch),
         // file:open/2, file:write/2, file:close/1 -- fall through to OTP's file.beam.
         //
         // B3 (file_server_2 green): file:open/2 routes through file_server_2 ->
@@ -4761,7 +4779,7 @@ fn dispatch_file_bif(
             if !is_bare_filename(&args[0]) || !is_bare_filename(&args[1]) {
                 return None;
             }
-            copy_path_to_path(&args[0], &args[1], None, bif_table)
+            copy_path_to_path(&args[0], &args[1], None, bif_table, dispatch)
         }
         // file:copy(Source, Destination, ByteCount) -> {ok, BytesCopied} | {error, Reason}
         //
@@ -4794,13 +4812,37 @@ fn dispatch_file_bif(
                     return Some(Ok(Term::tuple(vec![atom("error"), atom("badarg")])));
                 }
             };
-            copy_path_to_path(&args[0], &args[1], byte_limit, bif_table)
+            copy_path_to_path(&args[0], &args[1], byte_limit, bif_table, dispatch)
         }
         // Everything else: fall through. Unknown file:* calls autoload file.beam
         // and attempt the gen_server protocol, raising loudly if file_server_2
         // is not registered.
         _ => None,
     }
+}
+
+fn dispatch_file_bif_accounted<P: SchedulingPolicy>(
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    func_name: &str,
+    arity: u32,
+    process: &mut ProcessImpl<P>,
+) -> Option<Result<Term, Exception>> {
+    dispatch_file_bif_impl(args, bif_table, func_name, arity, &mut |bif, args| {
+        process.dispatch_bif(bif_table, bif, args)
+    })
+}
+
+#[cfg(test)]
+fn dispatch_file_bif(
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    func_name: &str,
+    arity: u32,
+) -> Option<Result<Term, Exception>> {
+    dispatch_file_bif_impl(args, bif_table, func_name, arity, &mut |bif, args| {
+        bif_table.dispatch(bif, args)
+    })
 }
 
 /// Compute `init:fetch_loaded/0`'s answer -- the list of loaded modules in
@@ -5018,11 +5060,12 @@ enum EmbeddedConsultBytes {
     File(Vec<u8>),
 }
 
-fn dispatch_file_consult(
+fn dispatch_file_consult<P: SchedulingPolicy>(
     filename_arg: &Term,
     bif_table: &dreamvm_bif_erlang::BifTable,
     atom_table: &AtomTable,
     embedded_bytes: EmbeddedConsultBytes,
+    process: &mut ProcessImpl<P>,
 ) -> Result<Term, Exception> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
@@ -5040,7 +5083,11 @@ fn dispatch_file_consult(
             bif_table
                 .lookup("prim_file", "read_file", 1)
                 .and_then(|bif_ref| {
-                    match bif_table.dispatch(bif_ref, std::slice::from_ref(filename_arg)) {
+                    match process.dispatch_bif(
+                        bif_table,
+                        bif_ref,
+                        std::slice::from_ref(filename_arg),
+                    ) {
                         NativeOutcome::Return(t) => Some(t),
                         _ => None,
                     }
@@ -8259,10 +8306,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// `raise_exception`, consulting catch/try frames exactly as a normal
     /// `InterpError::Exception` from `dispatch_instr`.
     ///
-    /// Direct `BifTable::dispatch` calls (the current interpreter hot path)
-    /// return `Err(Exception)` directly to the dispatch arm and do not touch
-    /// this field. This field is only used by the pool/JIT wrapper path and
-    /// the trap-resume scheduler path.
+    /// Normal interpreter BIF dispatch returns `Except(Exception)` directly to
+    /// the dispatch arm and does not touch this field. This field is only used
+    /// by the pool/JIT wrapper path and the trap-resume scheduler path.
     pub fn set_exception(&mut self, exc: Exception) {
         assert!(
             self.exception.is_none(),
@@ -8280,7 +8326,37 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// even under extreme BIF costs; the scheduler integration detects
     /// `fcalls <= 0` via `P::YieldStrategy::should_yield`.
     pub fn charge_reductions(&mut self, cost: u32) {
-        self.fcalls = self.fcalls.saturating_sub(cost as i32);
+        let cost = cost.min(i32::MAX as u32) as i32;
+        self.fcalls = self.fcalls.saturating_sub(cost);
+    }
+
+    /// Dispatch a normal registry BIF with the accounting required by this
+    /// process's scheduling policy.
+    ///
+    /// Keeping cost evaluation, scaling, body dispatch, and post-hoc charges in
+    /// one operation prevents alternate interpreter paths from invoking a BIF
+    /// body without paying the same reduction cost as `call_ext`.
+    fn dispatch_bif(
+        &mut self,
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        bif: BifRef,
+        args: &[Term],
+    ) -> NativeOutcome {
+        let charge = |process: &mut Self, raw: u32| {
+            let scaled = raw
+                .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                .unwrap_or(0);
+            process.charge_reductions(scaled);
+        };
+
+        charge(self, bif_table.reduction_cost(bif, args));
+        let outcome = with_caught_dispatch(|| bif_table.dispatch(bif, args));
+        charge(
+            self,
+            dreamvm_error::extra_reductions::take_extra_reductions(),
+        );
+        outcome
     }
 }
 
@@ -9360,9 +9436,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     NativeOutcome::Except(exc) => Err(exc),
                 };
             }
-            if let Some(file_result) =
-                dispatch_file_bif(args, bif_table.as_ref(), &fun_name, closure.arity)
-            {
+            if let Some(file_result) = dispatch_file_bif_accounted(
+                args,
+                bif_table.as_ref(),
+                &fun_name,
+                closure.arity,
+                self,
+            ) {
                 return file_result;
             }
             //    * `code:*` (`dispatch_code_bif`) -- the synchronous code
@@ -9393,7 +9473,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 // P6: the synchronous external-fun apply path dispatches directly
                 // (it can be reached outside the `dispatch_resolved_mfa` funnel via
                 // a native fun-apply callback), so guard the dispatch call.
-                return match with_caught_dispatch(|| bif_table.dispatch(bif_ref, args)) {
+                return match self.dispatch_bif(bif_table.as_ref(), bif_ref, args) {
                     NativeOutcome::Return(t) => Ok(t),
                     NativeOutcome::Except(e) => Err(e),
                     NativeOutcome::Trap(_) => {
@@ -10533,7 +10613,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
             eff_arity,
         )
     {
-        let value = match bif_table.dispatch(bif_ref, &expanded) {
+        let value = match process.dispatch_bif(bif_table, bif_ref, &expanded) {
             NativeOutcome::Except(exc) => NativeOutcome::Except(with_dynamic_apply_top_frame(
                 exc,
                 &closure.module,
@@ -13712,60 +13792,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    /// Reduction cost to charge for a `BifTable` BIF call, scaled per policy.
-    ///
-    /// K3 Gap B: a size-proportional BIF carries a `cost_fn` evaluated against
-    /// the live `args` (e.g. `length/1` -> ~n/16, `++/2` -> ~n/32), so an O(n)
-    /// BIF over a large input charges proportional reductions and paces the
-    /// scheduler like C BEAM rather than a flat constant. Flat-cost BIFs
-    /// (`cost_fn == None`) fall back to the static `cost`. The result is scaled
-    /// by `P::COST_MULTIPLIER_*` exactly as the `#[bif]` wrapper does, so all
-    /// dispatch paths agree. Shared by `op_call_ext`, `op_call_ext_only`, and
-    /// the NIF-start intercept.
-    fn bif_scaled_cost(&self, bif: BifRef, args: &[Term]) -> u32 {
-        let raw = self
-            .bif_table
-            .entry_view(bif)
-            .map(|v| match v.cost_fn {
-                Some(cost_fn) => cost_fn(args),
-                None => v.cost,
-            })
-            .unwrap_or(0);
-        raw.saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-            .unwrap_or(0)
+    /// Dispatch a normal registry BIF through the process-owned accounting
+    /// boundary. Every interpreter path that invokes a `BifTable` body uses
+    /// this helper, so flat costs, dynamic costs, policy scaling, and post-hoc
+    /// body charges cannot drift between opcodes and intercepts.
+    fn dispatch_bif(&mut self, bif: BifRef, args: &[Term]) -> NativeOutcome {
+        self.process.dispatch_bif(self.bif_table, bif, args)
     }
 
     fn scale_bif_cost(raw: u32) -> u32 {
         raw.saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
-    }
-
-    /// Drain and charge the post-hoc (body-computed) reduction cost a BIF body
-    /// recorded for a whole-term traversal it just performed (K3 Gap B
-    /// residual: `phash2/1,2`). Called immediately after `bif_table.dispatch`
-    /// returns, on every dispatch path that runs a `BifTable` body.
-    ///
-    /// Unlike the pre-dispatch `bif_scaled_cost`, this charges the work the BIF
-    /// *actually did* -- the deep node count its single hash/decode walk
-    /// visited -- so a deeply-nested term charges size-proportional reductions
-    /// (matching OTP `BUMP_REDS(p, work / per_red)`) without a second
-    /// pre-dispatch walk of the term. The body reports the count via
-    /// `dreamvm_error::extra_reductions::charge_extra_reductions`; this drains
-    /// it (resetting to 0 for the next BIF) and scales it by the policy
-    /// multiplier exactly as the flat/`cost_fn` charge is scaled. Bodies that
-    /// record nothing (the common case) drain 0, a single thread-local read.
-    fn charge_post_hoc_bif_reductions(&mut self) {
-        let extra = dreamvm_error::extra_reductions::take_extra_reductions();
-        if extra == 0 {
-            return;
-        }
-        let scaled = extra
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-            .unwrap_or(0);
-        self.process.charge_reductions(scaled);
     }
 
     /// Stamp a faulting native `erlang`-module BIF's MFA + EEP-54 `error_info`
@@ -13909,16 +13947,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args: Vec<Term> = (0..arg_count)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
-        // Charge the BIF's declared reduction cost, scaled per policy --
-        // mirrors the `BifTable` dispatch path in `op_call_ext` so a heavy
-        // native NIF replacement paces the scheduler the same way. A
-        // size-proportional BIF (K3 Gap B) charges via its `cost_fn`.
-        let scaled_cost = self.bif_scaled_cost(bif, &args);
-        self.process.charge_reductions(scaled_cost);
-        // P6: the NifStartBifIntercept opcode dispatches directly (it bypasses the
-        // `dispatch_resolved_mfa` funnel), so guard the dispatch call.
-        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(bif, &args));
-        self.charge_post_hoc_bif_reductions();
+        let dispatch_result = self.dispatch_bif(bif, &args);
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 self.process.x_regs[0] = result;
@@ -16424,7 +16453,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .map(|i| self.process.x_regs[i].clone())
             .collect();
         let epl_result = self.proc_ctx.as_mut().and_then(|ctx| {
-            dispatch_erl_prim_loader(&args, ctx, self.bif_table, func_name, arity)
+            dispatch_erl_prim_loader(&args, ctx, self.bif_table, func_name, arity, self.process)
         })?;
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(self.finish_intercept_value(epl_result, is_tail))
@@ -16489,7 +16518,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .map(|i| self.process.x_regs[i].clone())
                 .collect();
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-            return Some(match bif_table.dispatch(bif_ref, &args) {
+            return Some(match self.dispatch_bif(bif_ref, &args) {
                 NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
                 NativeOutcome::Trap(_) => {
                     unreachable!("password-NIF BIFs are pure compute, never trap")
@@ -16579,7 +16608,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(self.finish_intercept_value(result, is_tail));
         }
 
-        Some(match bif_table.dispatch(bif_ref, &args) {
+        Some(match self.dispatch_bif(bif_ref, &args) {
             NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
             NativeOutcome::Trap(_) => {
                 unreachable!("os_mon /proc-reader BIFs are synchronous, never trap")
@@ -16669,7 +16698,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // from `file:open/2`; prim_file BIFs accept this shape directly.
             let bif_ref = bif_table.lookup("prim_file", prim_fn, arity)?;
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-            return Some(match bif_table.dispatch(bif_ref, &args) {
+            return Some(match self.dispatch_bif(bif_ref, &args) {
                 NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
                 NativeOutcome::Trap(future) => {
                     let resume_ip = if is_tail {
@@ -16737,8 +16766,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     })
                 })
                 .unwrap_or(EmbeddedConsultBytes::NotOwned);
-            let file_result =
-                dispatch_file_consult(&args[0], bif_table, ctx.atom_table, embedded_bytes);
+            let file_result = dispatch_file_consult(
+                &args[0],
+                bif_table,
+                ctx.atom_table,
+                embedded_bytes,
+                self.process,
+            );
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(match file_result {
                 Ok(v) => self.finish_intercept_value(v, is_tail),
@@ -16746,7 +16780,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
 
-        let file_result = dispatch_file_bif(&args, bif_table, func_name, arity)?;
+        let file_result =
+            dispatch_file_bif_accounted(&args, bif_table, func_name, arity, self.process)?;
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(match file_result {
             Ok(v) => self.finish_intercept_value(v, is_tail),
@@ -17308,7 +17343,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .lookup(module_name, func_name, arity)
             .expect("gen_(tcp|udp):controlling_process/2 is registered in the BifTable");
         let args = [socket_term.clone(), new_owner_term.clone()];
-        let ret = match self.bif_table.dispatch(bif_ref, &args) {
+        let ret = match self.dispatch_bif(bif_ref, &args) {
             NativeOutcome::Return(v) => v,
             NativeOutcome::Trap(_) => {
                 unreachable!("gen_(tcp|udp):controlling_process/2 is synchronous, never traps")
@@ -20537,16 +20572,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 trace_ctx,
             );
         }
-        // K3: charge the BIF's declared (and size-proportional) reduction
-        // cost before the result match. OTP BUMP_REDS charges whether the BIF
-        // succeeds or raises.
-        let scaled_cost = self.bif_scaled_cost(bif_ref, &args);
-        self.process.charge_reductions(scaled_cost);
-        let dispatch_result = self.bif_table.dispatch(bif_ref, &args);
-        // Charge any post-hoc body-computed reductions (deep-term-walk BIFs
-        // like phash2) the body just recorded: the work it actually did, not a
-        // pre-dispatch re-walk. Drain on every outcome.
-        self.charge_post_hoc_bif_reductions();
+        let dispatch_result = self.dispatch_bif(bif_ref, &args);
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 self.process.x_regs[0] = result;
@@ -21868,21 +21894,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(DispatchStep::Continue);
         }
         let bif_args = [av, bv];
-        // K3 Gap B: a size-proportional gc_bif2 charges via its `cost_fn` over
-        // the live args; flat-cost gc_bifs charge their static cost. The common
-        // small-integer arithmetic case returned above via the int-fast path
-        // (flat cost 1, already covered by the opcode baseline), so this charge
-        // only touches the generic-dispatch BIFs. OTP charges the BIF's
-        // reductions on the gc_bif path; charged before dispatch (OTP
-        // `BUMP_REDS` runs whether the BIF succeeds or raises).
-        let scaled_cost = self.bif_scaled_cost(*bif, &bif_args);
-        self.process.charge_reductions(scaled_cost);
-        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
-        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
-        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
-        // guard, so a genuine panic there still reaches the real-crash path.
-        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
-        self.charge_post_hoc_bif_reductions();
+        let dispatch_result = self.dispatch_bif(*bif, &bif_args);
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
@@ -21965,22 +21977,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(DispatchStep::Continue);
         }
         let bif_args = [av];
-        // K3 Gap B: a size-proportional gc_bif (e.g. `length/1`, which erlc
-        // emits as a `gc_bif1` guard BIF) charges via its `cost_fn` over the
-        // live args -- so a `length` over a large list paces the scheduler.
-        // Flat-cost gc_bifs charge their static cost. OTP charges the BIF's
-        // reductions on the gc_bif path the same as the call_ext path; the
-        // gc_bif opcode's own baseline 1 is charged separately in the dispatch
-        // loop. Charged before dispatch (OTP `BUMP_REDS` runs whether the BIF
-        // succeeds or raises).
-        let scaled_cost = self.bif_scaled_cost(*bif, &bif_args);
-        self.process.charge_reductions(scaled_cost);
-        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
-        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
-        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
-        // guard, so a genuine panic there still reaches the real-crash path.
-        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
-        self.charge_post_hoc_bif_reductions();
+        let dispatch_result = self.dispatch_bif(*bif, &bif_args);
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
@@ -22044,12 +22041,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bv = eval_operand(b, self.process)?;
         let cv = eval_operand(c, self.process)?;
         let bif_args = [av, bv, cv];
-        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
-        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
-        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
-        // guard, so a genuine panic there still reaches the real-crash path.
-        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
-        self.charge_post_hoc_bif_reductions();
+        let dispatch_result = self.dispatch_bif(*bif, &bif_args);
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
@@ -22156,12 +22148,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(DispatchStep::Continue);
         }
         let bif_args = [av, bv];
-        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
-        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
-        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
-        // guard, so a genuine panic there still reaches the real-crash path.
-        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
-        self.charge_post_hoc_bif_reductions();
+        let dispatch_result = self.dispatch_bif(*bif, &bif_args);
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
@@ -22230,12 +22217,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(DispatchStep::Continue);
         }
         let bif_args = [av];
-        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
-        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
-        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
-        // guard, so a genuine panic there still reaches the real-crash path.
-        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
-        self.charge_post_hoc_bif_reductions();
+        let dispatch_result = self.dispatch_bif(*bif, &bif_args);
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
@@ -22287,12 +22269,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bv = eval_operand(b, self.process)?;
         let cv = eval_operand(c, self.process)?;
         let bif_args = [av, bv, cv];
-        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
-        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
-        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
-        // guard, so a genuine panic there still reaches the real-crash path.
-        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
-        self.charge_post_hoc_bif_reductions();
+        let dispatch_result = self.dispatch_bif(*bif, &bif_args);
         match dispatch_result {
             NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
@@ -22636,9 +22613,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Try pure BIF table first.
         if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, 0) {
             trace_dispatch("Bif0", module_name, func_name, 0, DispatchOutcome::Bif);
-            // P6: Bif0 dispatches directly (bypasses the `dispatch_resolved_mfa`
-            // funnel), so guard the dispatch call.
-            match with_caught_dispatch(|| self.bif_table.dispatch(bif_ref, &[])) {
+            match self.dispatch_bif(bif_ref, &[]) {
                 NativeOutcome::Return(result) => {
                     store_register(*dst, result, self.process)?;
                     self.process.ip += 1;
@@ -31808,6 +31783,69 @@ mod tests {
         Process::new(test_pid())
     }
 
+    struct TripleBifCostPolicy;
+
+    impl SchedulingPolicy for TripleBifCostPolicy {
+        type CostModel = StandardCost;
+        type YieldStrategy = NoYield;
+        type GcStrategy = DefaultGc;
+
+        const SLOT_BUDGET: i32 = 4000;
+        const ALLOW_PREEMPTION: bool = false;
+        const ALLOW_ASYNC_PREEMPT: bool = false;
+        const COST_MULTIPLIER_NUMERATOR: u32 = 3;
+        const COST_MULTIPLIER_DENOMINATOR: u32 = 1;
+        const USE_OS_THREADS: bool = false;
+    }
+
+    fn external_fun(atom_table: &AtomTable, module: &str, function: &str, arity: u32) -> Term {
+        Term::fun(FunClosure {
+            module: atom_table.intern(module).expect("module atom"),
+            function: atom_table.intern(function).expect("function atom"),
+            arity,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: dreamvm_term::FunKind::External,
+            creator: None,
+        })
+    }
+
+    #[test]
+    fn synchronous_external_bif_fun_charges_flat_and_dynamic_scaled_costs() {
+        let atom_table = make_atom_table();
+        let bif_table = Arc::new(BifTable::new());
+        let mut process = ProcessImpl::<TripleBifCostPolicy>::new(test_pid());
+        process.bif_table = Some(Arc::clone(&bif_table));
+
+        let list = args_list_from_slice(&(0..32).map(Term::int).collect::<Vec<_>>());
+        let length = external_fun(&atom_table, "erlang", "length", 1);
+        let before_dynamic = process.fcalls;
+        let result = process
+            .apply_fun_inner(&length, &[list], None)
+            .expect("erlang:length/1 external fun");
+        assert_eq!(result, Term::int(32));
+        assert_eq!(
+            before_dynamic - process.fcalls,
+            6,
+            "len(arg1) / 16 = 2 raw reductions, scaled by the policy's 3/1 multiplier"
+        );
+
+        let compress = external_fun(&atom_table, "zlib", "compress", 1);
+        let before_flat = process.fcalls;
+        let result = process
+            .apply_fun_inner(&compress, &[Term::binary(b"beam me up".to_vec())], None)
+            .expect("zlib:compress/1 external fun");
+        assert!(matches!(result.view(), ReprView::Binary(_)));
+        assert_eq!(
+            before_flat - process.fcalls,
+            60,
+            "the flat cost 20 must use the same 3/1 policy scaling"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // X-register lazy allocation -- the per-process footprint lever.
     //
@@ -34018,8 +34056,8 @@ mod tests {
         );
     }
 
-    /// `charge_reductions` saturates at zero (via `saturating_sub`) and does
-    /// not wrap into positive territory under large charges.
+    /// `charge_reductions` does not wrap into positive territory under a
+    /// charge wider than the signed slot counter.
     ///
     /// `LatencyPolicy::SLOT_BUDGET` is 4000. Charging more than the budget
     /// must leave `fcalls <= 0`, not wrap to a large positive value.
@@ -34028,9 +34066,9 @@ mod tests {
         let mut process = make_process();
         // Set a known fcalls value well below the overcharge.
         process.fcalls = 10;
-        // Charge more than the remaining budget; saturating_sub clamps to 0
-        // (for u32 -> i32 subtraction via saturating_sub on i32).
-        process.charge_reductions(100);
+        // A direct `as i32` conversion would turn this into -1 and increase
+        // the budget. The charge must clamp before signed subtraction.
+        process.charge_reductions(u32::MAX);
         assert!(
             process.fcalls <= 0,
             "charge_reductions must saturate: fcalls={} after overcharge",
@@ -43538,6 +43576,7 @@ mod tests {
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let process_bif_table = ProcessBifTable::new();
         let bif_resolver = BifTable::new();
+        let mut process = make_process();
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         // Deliberately leave ctx.code_path as None.
@@ -43556,8 +43595,14 @@ mod tests {
             mk_atom("undefined"),     // ParserFun placeholder
         ];
 
-        let result =
-            dispatch_erl_prim_loader(&args, &mut ctx, &bif_resolver, "set_primary_archive", 4);
+        let result = dispatch_erl_prim_loader(
+            &args,
+            &mut ctx,
+            &bif_resolver,
+            "set_primary_archive",
+            4,
+            &mut process,
+        );
 
         let Some(term) = result else {
             panic!("set_primary_archive/4 must intercept the call, got None");

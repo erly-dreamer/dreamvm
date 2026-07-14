@@ -6644,11 +6644,22 @@ impl Scheduler {
             .process_bif_table
             .lookup(mod_name, fun_name, arity)
         {
+            let raw_cost = self
+                .env
+                .bifs
+                .process_bif_table
+                .cost(idx, args)
+                .expect("resolved process BIF must have a reduction cost");
+            self.charge_spawn_target_bif_reductions(pid, raw_cost);
             let result =
                 self.env
                     .bifs
                     .process_bif_table
                     .dispatch(idx, &caller, args, &mut self.table);
+            self.charge_spawn_target_bif_reductions(
+                pid,
+                dreamvm_error::extra_reductions::take_extra_reductions(),
+            );
             return Some(self.spawn_target_bif_exit_reason(result));
         }
 
@@ -6661,11 +6672,31 @@ impl Scheduler {
         if let Some(bif_ref) = self.env.bifs.bif_table.lookup(mod_name, fun_name, arity)
             && self.env.bifs.bif_table.entry_view(bif_ref).is_some()
         {
+            let raw_cost = self.env.bifs.bif_table.reduction_cost(bif_ref, args);
+            self.charge_spawn_target_bif_reductions(pid, raw_cost);
             let result = self.env.bifs.bif_table.dispatch(bif_ref, args);
+            self.charge_spawn_target_bif_reductions(
+                pid,
+                dreamvm_error::extra_reductions::take_extra_reductions(),
+            );
             return Some(self.spawn_target_bif_exit_reason(result));
         }
 
         None
+    }
+
+    fn charge_spawn_target_bif_reductions(&mut self, pid: &ErlPid, raw_cost: u32) {
+        let scaled = raw_cost
+            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0) as u64;
+        if scaled == 0 {
+            return;
+        }
+        if let Some(process) = self.table.get_mut(pid) {
+            process.reductions = process.reductions.saturating_add(scaled);
+        }
+        self.env.vm_registries.runtime_metrics.add_reductions(scaled);
     }
 
     /// Map a synchronous spawn-target BIF result to the child's `ExitReason`.

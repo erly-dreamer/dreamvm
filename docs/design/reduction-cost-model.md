@@ -648,10 +648,11 @@ What shipped:
   `BifEntryView`) carry `cost_fn: Option<BifCostFn>`
   (`fn(&[Term]) -> u32`); the `#[bif]` macro emits a `<name>_cost_slice`
   adapter and registers `Some(..)` for dynamic costs, `None` for flat.
-  The interp evaluates `cost_fn` against the live args via a shared
-  `bif_scaled_cost(bif, args)` helper at every BIF charge site
-  (`op_call_ext`, `op_call_ext_only`, NIF-start intercept, and now
-  `op_gc_bif1`/`op_gc_bif2` -- the gc_bif paths previously charged
+  The interp evaluates `cost_fn` against the live args inside one
+  process-owned accounted dispatch operation used by every normal registry
+  BIF path (`call_ext`, external funs, NIF-start, `bif*`, `gc_bif*`, and
+  registry-backed intercepts). The JIT BIF shims use the equivalent frame-owned
+  operation. The gc_bif paths previously charged
   *zero* BIF cost beyond the opcode baseline, so `length/1` (a
   `gc_bif1` guard BIF) was uncharged; this is itself a small fidelity
   fix that lands with Gap B).
@@ -795,20 +796,20 @@ fabrication -- measured + cited.)
 **Mechanism (no double-walk): post-hoc body-computed charge.** A thread-local
 charge channel in `dreamvm-error` (`extra_reductions::charge_extra_reductions`
 / `take_extra_reductions`). The BIF body -- which already walks every node --
-reports the work it did; the interpreter's dispatch path drains it *after* the
-body returns (`Interp::charge_post_hoc_bif_reductions`, scaled by the policy
-multiplier like every other charge) and adds it on top of the flat base cost.
+reports the work it did; the accounted interpreter and JIT dispatch operations
+drain it *after* the body returns, scale it like every other charge, and add it
+on top of the flat base cost.
 The count is the BIF's own traversal count (one increment per node visited),
 so there is no second walk. This is the DREAM analogue of OTP's
 `BUMP_REDS(p, (initial_reds - reds) / PER_RED)`, where `initial_reds - reds`
 is the work the single pass performed. Thread-local because a scheduler thread
 runs one BIF body at a time and the value is set+drained within that one
 synchronous dispatch (no yield interleaves), and the drain resets it so a body
-that records nothing leaves the next BIF's drain at 0. The drain is wired into
-every dispatch arm that runs a `BifTable`/`ProcessBifTable` body
-(`op_call_ext`/`op_call_ext_only`, the nif-start intercept, `op_gc_bif1/2/3`,
-`op_bif1/2/3`, and the process-BIF arm) so it cannot leak across BIFs
-regardless of which opcode erlc emits.
+that records nothing leaves the next BIF's drain at 0. The drain is part of the
+shared accounted operation rather than repeated in individual dispatch arms,
+so it cannot leak across BIFs regardless of which opcode erlc emits.
+Spawn-target BIFs, which execute before a normal interpreter slot exists,
+charge the child record and VM metrics through their scheduler bootstrap path.
 
 What shipped:
 

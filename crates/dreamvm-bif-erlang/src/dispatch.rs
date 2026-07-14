@@ -632,6 +632,14 @@ impl BifTable {
     /// `put(foo, bar).` REPL crash) or any future registration stub that
     /// panics. See the backlog "registry shim has no catch_unwind" entry.
     ///
+    /// This is the body-level table operation; it has no scheduled process to
+    /// charge. Execution engines must evaluate
+    /// [`reduction_cost`](Self::reduction_cost), apply their scheduling-policy
+    /// multiplier, dispatch the body, and drain any
+    /// [`dreamvm_error::extra_reductions`] as one accounted operation. DREAM's
+    /// interpreter and JIT centralize that sequence rather than repeating it in
+    /// individual opcode or intercept arms.
+    ///
     /// Panics if the [`BifRef`] is out of range (a programming error;
     /// the interpreter should only dispatch valid refs).
     ///
@@ -667,6 +675,25 @@ impl BifTable {
                 .func
         };
         Self::dispatch_isolated(func, args)
+    }
+
+    /// Evaluate the registered reduction cost against the live arguments.
+    ///
+    /// Dynamic registrations run their generated callback; flat registrations
+    /// return the stored constant. Panics when `bif` is not a dispatchable table
+    /// entry, matching [`dispatch`](Self::dispatch): a resolved runtime BIF must
+    /// never silently become free because its handle is invalid.
+    pub fn reduction_cost(&self, bif: BifRef, args: &[Term]) -> u32 {
+        let entry = self.entry_view(bif).unwrap_or_else(|| {
+            panic!(
+                "BifRef({}) has no dispatchable entry for reduction accounting",
+                bif.index()
+            )
+        });
+        match entry.cost_fn {
+            Some(cost_fn) => cost_fn(args),
+            None => entry.cost,
+        }
     }
 
     /// Invoke a BIF body `func`, isolating a panic into a typed exception.
