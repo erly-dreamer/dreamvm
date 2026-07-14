@@ -19,7 +19,7 @@ use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_nif::{ExceptionClass, OwnedTerm};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::ReprView;
-use erly_symbols::AtomError;
+use erly_symbols::{AtomError, Mfa};
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -121,6 +121,24 @@ async fn eval_async_rejects_an_invalid_module_name_without_dispatching() {
 }
 
 #[test]
+fn eval_blocking_mfa_checks_arity_before_dispatching() {
+    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let node = node_without_runtime(&sched);
+    let target: Mfa = "node_eval_probe:add/2".parse().expect("valid MFA");
+
+    let outcome: Result<i64, EvalError> =
+        node.eval_blocking_mfa(&target, &[20_i64], Duration::from_secs(1));
+
+    assert!(matches!(
+        outcome,
+        Err(EvalError::ArityMismatch {
+            target: rejected,
+            argument_count: 1,
+        }) if rejected == target
+    ));
+}
+
+#[test]
 fn eval_blocking_runs_a_real_mfa_and_decodes_the_value() {
     let vm = boot();
 
@@ -136,6 +154,20 @@ fn eval_blocking_runs_a_real_mfa_and_decodes_the_value() {
             Duration::MAX,
         )
         .expect("eval add/2");
+    assert_eq!(result, 42);
+
+    drop(vm);
+}
+
+#[test]
+fn eval_blocking_mfa_runs_a_reusable_typed_target() {
+    let vm = boot();
+    let target: Mfa = "node_eval_probe:add/2".parse().expect("valid MFA");
+
+    let result: i64 = vm
+        .node()
+        .eval_blocking_mfa(&target, &[7_i64, 35], Duration::from_secs(5))
+        .expect("eval typed add/2 target");
     assert_eq!(result, 42);
 
     drop(vm);
@@ -252,14 +284,14 @@ fn compile_blocking_applies_its_deadline_to_the_first_stage() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn eval_async_runs_a_real_mfa_and_decodes_the_value() {
+async fn eval_mfa_async_runs_a_reusable_typed_target() {
     let vm = boot();
+    let target: Mfa = "node_eval_probe:add/2".parse().expect("valid MFA");
 
     let result: i64 = vm
         .node()
-        .eval(
-            "node_eval_probe",
-            "add",
+        .eval_mfa(
+            &target,
             &[40_i64, 2],
             // Keep the async deadline path overflow-safe too.
             Duration::MAX,

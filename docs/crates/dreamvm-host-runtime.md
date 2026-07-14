@@ -67,6 +67,9 @@ instead of decoding it. Global and `via` destination resolution also uses BEAM
 eval; those destinations are absent from the native-only API. Dynamic module
 and function strings are validated as BEAM atoms before dispatch. Invalid
 names return a typed `EvalError` with the canonical atom error as its source.
+Callers that already hold the canonical `erly_symbols::Mfa` use the matching
+`*_mfa` methods. Those methods reuse the target atoms and reject an argument
+count that does not match its arity before dispatch.
 
 `ProcessHandle` pairs a canonical pid with the `Node` that created it. This
 prevents equal pid values from independent local VMs being routed through the

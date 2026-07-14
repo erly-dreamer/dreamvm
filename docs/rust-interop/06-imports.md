@@ -3,7 +3,8 @@
 Rust code can call Erlang, Elixir, and Gleam modules through the same module,
 function, and arity convention used by BEAM code. Use a typed import for a
 stable function you call repeatedly. Use `Node::eval` when the target is
-dynamic or a generated wrapper would add no value.
+dynamic or a generated wrapper would add no value. If dynamic code stores or
+shares the target, parse it into an `Mfa` once and use the `*_mfa` methods.
 
 This guide uses the application-facing `dreamvm_native::prelude::*`. For the
 term representation used by arguments and return values, see
@@ -112,6 +113,27 @@ let absolute: i64 = node
     .await?;
 ```
 
+When the same dynamic target is reused, a canonical `Mfa` keeps its module,
+function, and arity together and avoids reparsing the names on every call:
+
+```rust
+let absolute: Mfa = "erlang:abs/1".parse()?;
+
+let result: i64 = node
+    .eval_mfa(
+        &absolute,
+        &[-42_i64],
+        std::time::Duration::from_secs(2),
+    )
+    .await?;
+```
+
+`eval_mfa` checks that the MFA's arity matches the argument count before it
+dispatches. `eval_terms_mfa`, `eval_blocking_mfa`, and
+`eval_blocking_terms_mfa` provide the same target form for heterogeneous terms
+and OS-thread callers. The existing string methods remain convenient for
+one-off calls.
+
 If the BEAM code raises, the helper exits and the Rust caller receives
 `EvalError::Raised`; it does not crash the native process. On timeout, DREAM
 cancels the helper. DREAM also validates the dynamic module and function names
@@ -163,7 +185,9 @@ fn absolute(fiber: &mut Fiber<'_>) -> Result<i64, FiberEvalError> {
 the same finite-timeout, runner-cancellation, detached exception, and decoded
 return contract as `Node::eval`, including typed dynamic-name validation.
 `Fiber::eval_terms` is its heterogeneous owned-term form. A native-only runtime
-returns `FiberEvalError::Unavailable` because no BEAM engine is present.
+returns `FiberEvalError::Unavailable` because no BEAM engine is present. A
+fiber can reuse an `Mfa` through `eval_mfa` and `eval_terms_mfa`; an arity
+mismatch returns without parking.
 
 ### Await a typed import from async application code
 

@@ -432,9 +432,9 @@ pub mod process {
     //! runs for each `dreamvm:spawn_native(pool, InitArgs)` request and returns
     //! either a fresh service value or a BEAM error term.
     //!
-    //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], and [`Ref`] are the identity
-    //! types the host API speaks. [`AtomError`] explains why a dynamic name
-    //! could not be represented as a BEAM atom.
+    //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
+    //! identity types the host API speaks. [`AtomError`] and [`MfaParseError`]
+    //! report fallible dynamic construction.
     //!
     //! Implement [`GenServer`] when the callback must inspect raw ETF terms,
     //! gen-call envelopes, or system messages. It uses the same
@@ -467,7 +467,7 @@ pub mod process {
         CallReply, CastReply, ContinueReply, GenServer, InfoReply, SysReply, SystemMessage, Timeout,
     };
     pub use erly_node_substrate::GenCallEnvelope;
-    pub use erly_symbols::{Atom, AtomError, NodeName, Pid, Port, Ref};
+    pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
 }
 
 #[cfg(feature = "beam")]
@@ -618,13 +618,14 @@ pub mod prelude {
         AsyncCtx, Atom, AtomError, AutoShutdown, CallError, CallReply, CastReply, Child, ChildType,
         ContinueReply, Deadline, EtfTerm, EvalDispatchError, ExitReason, ExitReasonExt, Fiber,
         FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, GenCallEnvelope,
-        GenServer, HandleCall, HibernateAfter, InfoReply, IntoNodeDest, Modules, NoMessage, Node,
-        NodeDest, NodeDestError, NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref,
-        ResolveError, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError,
-        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
-        SupervisorStrategy, SysReply, SystemMessage, ThreadCtx, Timeout, TryRecvError, TypedAction,
-        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
+        GenServer, HandleCall, HibernateAfter, InfoReply, IntoNodeDest, Mfa, MfaParseError,
+        Modules, NoMessage, Node, NodeDest, NodeDestError, NodeName, Pid, Port, ProcessHandle,
+        ProcessSpec, RecvTimeout, Ref, ResolveError, RestartType, SendError, Shutdown, SpawnError,
+        SpawnProcessError, SpecError, SupervisorChild, SupervisorChildCounts,
+        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
+        SysReply, SystemMessage, ThreadCtx, Timeout, TryRecvError, TypedAction, TypedCallReply,
+        TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use crate::process::{

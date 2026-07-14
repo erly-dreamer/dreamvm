@@ -53,9 +53,9 @@ use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Rep
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{GenServer, GenServerError};
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
-#[cfg(feature = "beam")]
-use erly_symbols::AtomError;
 use erly_symbols::{Atom, Pid, Ref};
+#[cfg(feature = "beam")]
+use erly_symbols::{AtomError, Mfa};
 
 use crate::gen_supervisor_host::{StartedSupervisor, SupervisorControl};
 use crate::hibernate::HibernateAfter;
@@ -150,6 +150,13 @@ pub enum EvalError {
         /// Why atom construction failed.
         source: AtomError,
     },
+    /// A typed MFA's arity did not match the supplied argument count.
+    ArityMismatch {
+        /// The target supplied by the caller.
+        target: Mfa,
+        /// The number of arguments supplied for this eval.
+        argument_count: usize,
+    },
     /// The eval could not be queued onto the VM's ingress lane (the VM is gone,
     /// or the non-blocking path found the bounded lane full).
     Dispatch(EvalDispatchError),
@@ -178,6 +185,14 @@ impl std::fmt::Display for EvalError {
             Self::InvalidFunctionName { name, source } => {
                 write!(f, "invalid eval function name {name:?}: {source}")
             }
+            Self::ArityMismatch {
+                target,
+                argument_count,
+            } => write!(
+                f,
+                "eval target {target} expects {} argument(s), received {argument_count}",
+                target.arity
+            ),
             Self::Dispatch(e) => write!(f, "eval dispatch failed: {e}"),
             Self::Timeout => write!(f, "eval timed out (runner cancelled)"),
             Self::Raised(exception) => write!(f, "eval raised {exception}"),
@@ -803,6 +818,31 @@ impl Node {
         T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
     }
 
+    /// Run a pre-built [`Mfa`] and decode the result as `T`.
+    ///
+    /// Use this form when the target is stored, parsed from configuration, or
+    /// shared by several call sites. Its atoms are already canonical, so DREAM
+    /// does not parse the module and function again. The MFA's arity must match
+    /// `args.len()`.
+    #[cfg(feature = "beam")]
+    pub async fn eval_mfa<T: Decode, A: Encode>(
+        &self,
+        target: &Mfa,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<T, EvalError> {
+        validate_mfa_arity(target, args.len())?;
+        let outcome = self
+            .eval_outcome_atoms(
+                target.module.clone(),
+                target.function.clone(),
+                encode_args(args),
+                timeout,
+            )
+            .await?;
+        T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
+    }
+
     /// Evaluate an MFA with heterogeneous owned term arguments, awaiting the
     /// reply for at most `timeout`.
     ///
@@ -841,6 +881,32 @@ impl Node {
             .map(|term| OwnedTerm::from_raw(&term))
     }
 
+    /// Run a pre-built [`Mfa`] with heterogeneous owned term arguments.
+    ///
+    /// This combines [`Self::eval_mfa`]'s reusable typed target with
+    /// [`Self::eval_terms`]'s open-ended argument and return values.
+    #[cfg(feature = "beam")]
+    pub async fn eval_terms_mfa(
+        &self,
+        target: &Mfa,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        validate_mfa_arity(target, args.len())?;
+        let args = args
+            .into_iter()
+            .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
+            .collect();
+        self.eval_outcome_atoms(
+            target.module.clone(),
+            target.function.clone(),
+            args,
+            timeout,
+        )
+        .await
+        .map(|term| OwnedTerm::from_raw(&term))
+    }
+
     /// The eval flow returning the raw success value (not decoded): mint alias,
     /// request and await under one deadline, then decode the tagged eval wire.
     /// Backs both [`Self::eval`] (which then decodes) and the
@@ -855,6 +921,19 @@ impl Node {
         timeout: Duration,
     ) -> Result<Term, EvalError> {
         let (module, function) = eval_mfa_atoms(module, function)?;
+        self.eval_outcome_atoms(module, function, args, timeout)
+            .await
+    }
+
+    /// Eval after the callable identity has crossed the validation boundary.
+    #[cfg(feature = "beam")]
+    async fn eval_outcome_atoms(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<OffHeapTerm>,
+        timeout: Duration,
+    ) -> Result<Term, EvalError> {
         let deadline = AsyncDeadline::new(timeout);
         let alias = self.eval.mint_alias();
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
@@ -918,6 +997,28 @@ impl Node {
             .and_then(|term| T::decode(TermRef::new(&term)).map_err(EvalError::Decode))
     }
 
+    /// Run a pre-built [`Mfa`] from an ordinary OS thread and decode its result.
+    ///
+    /// This is the blocking counterpart to [`Self::eval_mfa`]. It has the same
+    /// Tokio-context panic contract as [`Self::eval_blocking`].
+    #[cfg(feature = "beam")]
+    pub fn eval_blocking_mfa<T: Decode, A: Encode>(
+        &self,
+        target: &Mfa,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<T, EvalError> {
+        validate_mfa_arity(target, args.len())?;
+        let deadline = BlockingDeadline::new(timeout);
+        self.eval_blocking_detached_atoms(
+            target.module.clone(),
+            target.function.clone(),
+            encode_args(args),
+            deadline,
+        )
+        .and_then(|term| T::decode(TermRef::new(&term)).map_err(EvalError::Decode))
+    }
+
     /// Evaluate an MFA with heterogeneous owned term arguments.
     ///
     /// This is the blocking counterpart to [`Self::eval_terms`]. The generic
@@ -946,6 +1047,31 @@ impl Node {
             .map(|term| OwnedTerm::from_raw(&term))
     }
 
+    /// Run a pre-built [`Mfa`] with heterogeneous terms from an OS thread.
+    ///
+    /// This is the blocking counterpart to [`Self::eval_terms_mfa`].
+    #[cfg(feature = "beam")]
+    pub fn eval_blocking_terms_mfa(
+        &self,
+        target: &Mfa,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        validate_mfa_arity(target, args.len())?;
+        let deadline = BlockingDeadline::new(timeout);
+        let args = args
+            .into_iter()
+            .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
+            .collect();
+        self.eval_blocking_detached_atoms(
+            target.module.clone(),
+            target.function.clone(),
+            args,
+            deadline,
+        )
+        .map(|term| OwnedTerm::from_raw(&term))
+    }
+
     /// Raw-term implementation for [`Self::compile_and_load_blocking`] and
     /// [`Self::eval_blocking_terms`].
     #[cfg(feature = "beam")]
@@ -971,6 +1097,18 @@ impl Node {
         deadline: BlockingDeadline,
     ) -> Result<Term, EvalError> {
         let (module, function) = eval_mfa_atoms(module, function)?;
+        self.eval_blocking_detached_atoms(module, function, args, deadline)
+    }
+
+    /// Blocking eval after the callable identity has crossed validation.
+    #[cfg(feature = "beam")]
+    fn eval_blocking_detached_atoms(
+        &self,
+        module: Atom,
+        function: Atom,
+        args: Vec<OffHeapTerm>,
+        deadline: BlockingDeadline,
+    ) -> Result<Term, EvalError> {
         let alias = self.eval.mint_alias();
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = blocking_completion_channel();
@@ -2469,6 +2607,18 @@ fn eval_mfa_atoms(module: &str, function: &str) -> Result<(Atom, Atom), EvalErro
     Ok((module, function))
 }
 
+#[cfg(feature = "beam")]
+fn validate_mfa_arity(target: &Mfa, argument_count: usize) -> Result<(), EvalError> {
+    if u64::from(target.arity) == argument_count as u64 {
+        Ok(())
+    } else {
+        Err(EvalError::ArityMismatch {
+            target: target.clone(),
+            argument_count,
+        })
+    }
+}
+
 /// Is `t` the atom `name`?
 #[cfg(feature = "beam")]
 fn is_atom(t: &Term, name: &str) -> bool {
@@ -2701,11 +2851,11 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
         EvalError::Dispatch(source) => ImportError::Dispatch {
             source: Box::new(source),
         },
-        error @ (EvalError::InvalidModuleName { .. } | EvalError::InvalidFunctionName { .. }) => {
-            ImportError::Dispatch {
-                source: Box::new(error),
-            }
-        }
+        error @ (EvalError::InvalidModuleName { .. }
+        | EvalError::InvalidFunctionName { .. }
+        | EvalError::ArityMismatch { .. }) => ImportError::Dispatch {
+            source: Box::new(error),
+        },
         EvalError::Closed => ImportError::Closed,
         EvalError::Decode(error) => ImportError::Decode(error),
         EvalError::InvalidReply(detail) => ImportError::InvalidReply { detail },

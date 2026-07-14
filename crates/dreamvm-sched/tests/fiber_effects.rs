@@ -20,6 +20,7 @@ use dreamvm_process::{DistSendTarget, ExitReason, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term};
+use erly_symbols::Mfa;
 
 // --- the protocol -----------------------------------------------------------
 
@@ -134,19 +135,15 @@ fn drive_until_exit(
 fn fiber_eval_runs_a_real_mfa_and_decodes_its_return() {
     let (mut sched, _sibling) = build_fiber_sched();
     let body = |fiber: &mut Fiber| -> FiberOutcome {
+        let add: Mfa = "node_eval_probe:add/2".parse().expect("valid add MFA");
         let sum: i64 = fiber
-            .eval(
-                "node_eval_probe",
-                "add",
-                &[19_i64, 23],
-                Duration::from_secs(5),
-            )
+            .eval_mfa(&add, &[19_i64, 23], Duration::from_secs(5))
             .expect("fiber eval add/2");
         assert_eq!(sum, 42);
+        let pair_target: Mfa = "node_eval_probe:pair/2".parse().expect("valid pair MFA");
         let pair = fiber
-            .eval_terms(
-                "node_eval_probe",
-                "pair",
+            .eval_terms_mfa(
+                &pair_target,
                 vec![
                     OwnedTerm::encode(&42_i64),
                     OwnedTerm::encode(&vec!["red".to_owned(), "dwarf".to_owned()]),

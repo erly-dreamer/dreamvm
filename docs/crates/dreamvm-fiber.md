@@ -69,7 +69,8 @@ Fiber processes also use off-heap message queues for the same ownership reason.
   `{Name, Node}`, `global`, and `via` destinations;
 - typed local `multi_call`;
 - `monitor_nodes`, with typed node-up and node-down deliveries;
-- crash-isolated `eval` and `eval_terms` with a finite deadline;
+- crash-isolated `eval` and `eval_terms` with a finite deadline, plus `*_mfa`
+  forms for a reusable canonical target;
 - generated typed BEAM imports through each import's `_fiber` wrapper;
 - `pg_monitor`, including typed membership updates through `Delivery`.
 
@@ -94,7 +95,9 @@ returns, raises, or reaches its deadline. Raised exceptions retain their class,
 reason, and stacktrace. Timeout or fiber exit kills the runner, so abandoned
 work does not survive its owner. `eval_terms` accepts heterogeneous
 `OwnedTerm` arguments and returns an owned term. A native-only runtime returns
-`FiberEvalError::Unavailable`.
+`FiberEvalError::Unavailable`. `eval_mfa` and `eval_terms_mfa` accept an
+`erly_symbols::Mfa`, reuse its canonical atoms, and reject an argument-count
+mismatch before parking the fiber.
 
 A generated `_fiber` import uses that same runner while preserving the
 import's declared argument and return types. Missing targets, raised

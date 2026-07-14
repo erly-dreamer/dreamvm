@@ -232,6 +232,52 @@ pub async fn eval_open_terms(
     node.eval_terms(module, function, args, timeout).await
 }
 
+/// Reuse a canonical callable identity across async term-level calls.
+pub async fn eval_open_terms_mfa(
+    node: &Node,
+    target: &Mfa,
+    args: Vec<OwnedTerm>,
+    timeout: std::time::Duration,
+) -> Result<OwnedTerm, EvalError> {
+    node.eval_terms_mfa(target, args, timeout).await
+}
+
+/// Reuse the same target with the decoded async call form.
+pub async fn eval_mfa_typed(
+    node: &Node,
+    target: &Mfa,
+    values: &[i64],
+    timeout: std::time::Duration,
+) -> Result<i64, EvalError> {
+    node.eval_mfa(target, values, timeout).await
+}
+
+/// Exercise the typed-target surface in its blocking typed and term forms.
+pub fn eval_mfa_from_thread(
+    node: &Node,
+    target: &Mfa,
+    values: &[i64],
+    terms: Vec<OwnedTerm>,
+    timeout: std::time::Duration,
+) -> Result<(i64, OwnedTerm), EvalError> {
+    let typed = node.eval_blocking_mfa(target, values, timeout)?;
+    let open = node.eval_blocking_terms_mfa(target, terms, timeout)?;
+    Ok((typed, open))
+}
+
+/// Exercise both fiber typed-target forms through the facade alone.
+pub fn eval_mfa_from_fiber(
+    fiber: &mut Fiber<'_>,
+    target: &Mfa,
+    values: &[i64],
+    terms: Vec<OwnedTerm>,
+    timeout: std::time::Duration,
+) -> Result<(i64, OwnedTerm), FiberEvalError> {
+    let typed = fiber.eval_mfa(target, values, timeout)?;
+    let open = fiber.eval_terms_mfa(target, terms, timeout)?;
+    Ok((typed, open))
+}
+
 /// Run an explicitly inline import from a native BIF context.
 pub fn inline_abs(env: &mut dyn EnvOps, value: i64) -> Result<i64, ImportError> {
     beam::abs(&EnvImportHost::new(env), value)
@@ -321,6 +367,7 @@ pub fn assert_public_error_contracts() {
     assert_error::<FiberRecvTimeout>();
     assert_error::<FiberUnroutableDest>();
     assert_error::<ImportError>();
+    assert_error::<MfaParseError>();
     assert_error::<RecvTimeout>();
     assert_error::<ReplyError>();
     assert_error::<ResolveError>();

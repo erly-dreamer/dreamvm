@@ -46,7 +46,7 @@ use dreamvm_nif::{
     BeamException, Decode, Encode, OwnedTerm, TermRef, encode_owned_to_term, encode_to_term,
 };
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-use erly_symbols::{Atom, AtomError, NodeName, Pid, Ref};
+use erly_symbols::{Atom, AtomError, Mfa, NodeName, Pid, Ref};
 use std::time::Duration;
 
 use crate::channel::{self, Desire, Resume};
@@ -170,6 +170,13 @@ pub enum EvalError {
         /// Why atom construction failed.
         source: AtomError,
     },
+    /// A typed MFA's arity did not match the supplied argument count.
+    ArityMismatch {
+        /// The target supplied by the caller.
+        target: Mfa,
+        /// The number of arguments supplied for this eval.
+        argument_count: usize,
+    },
     /// This runtime was built without a BEAM engine.
     Unavailable,
     /// The caller-supplied deadline elapsed and the runner was cancelled.
@@ -190,6 +197,14 @@ impl std::fmt::Display for EvalError {
             Self::InvalidFunctionName { name, source } => {
                 write!(f, "invalid eval function name {name:?}: {source}")
             }
+            Self::ArityMismatch {
+                target,
+                argument_count,
+            } => write!(
+                f,
+                "eval target {target} expects {} argument(s), received {argument_count}",
+                target.arity
+            ),
             Self::Unavailable => f.write_str("eval requires a BEAM-enabled runtime"),
             Self::Timeout => f.write_str("eval timed out (runner cancelled)"),
             Self::Raised(exception) => write!(f, "eval raised {exception}"),
@@ -784,6 +799,31 @@ impl<'y> Fiber<'y> {
             .map_err(EvalError::Decode)
     }
 
+    /// Run a pre-built [`Mfa`] and decode the result as `T`.
+    ///
+    /// This form avoids reparsing a target that is stored or shared across
+    /// call sites. The MFA's arity must match `args.len()`; a mismatch returns
+    /// immediately without parking the fiber.
+    pub fn eval_mfa<T: Decode, A: Encode>(
+        &mut self,
+        target: &Mfa,
+        args: &[A],
+        timeout: Duration,
+    ) -> Result<T, EvalError> {
+        validate_mfa_arity(target, args.len())?;
+        let outcome = self.eval_atoms(
+            target.module.clone(),
+            target.function.clone(),
+            args.iter()
+                .map(|arg| OffHeapTerm::detach(&encode_to_term(arg)))
+                .collect(),
+            timeout,
+        )?;
+        TermRef::new(&outcome)
+            .decode::<T>()
+            .map_err(EvalError::Decode)
+    }
+
     /// Evaluate an MFA with heterogeneous owned term arguments.
     ///
     /// This is the open-term twin of [`Self::eval`]. It consumes the detached
@@ -804,6 +844,30 @@ impl<'y> Fiber<'y> {
             .map(|term| OwnedTerm::from_raw(&term))
     }
 
+    /// Run a pre-built [`Mfa`] with heterogeneous owned term arguments.
+    ///
+    /// This combines [`Self::eval_mfa`]'s reusable target with
+    /// [`Self::eval_terms`]'s open-ended argument and return values.
+    pub fn eval_terms_mfa(
+        &mut self,
+        target: &Mfa,
+        args: Vec<OwnedTerm>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        validate_mfa_arity(target, args.len())?;
+        let args = args
+            .into_iter()
+            .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
+            .collect();
+        self.eval_atoms(
+            target.module.clone(),
+            target.function.clone(),
+            args,
+            timeout,
+        )
+        .map(|term| OwnedTerm::from_raw(&term))
+    }
+
     fn eval_raw(
         &mut self,
         module: &str,
@@ -812,6 +876,16 @@ impl<'y> Fiber<'y> {
         timeout: Duration,
     ) -> Result<Term, EvalError> {
         let (module, function) = eval_mfa_atoms(module, function)?;
+        self.eval_atoms(module, function, args, timeout)
+    }
+
+    fn eval_atoms(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Vec<OffHeapTerm>,
+        timeout: Duration,
+    ) -> Result<Term, EvalError> {
         let deadline_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
         channel::record_desire(Desire::Eval {
             module,
@@ -921,7 +995,8 @@ impl FiberImportHost for Fiber<'_> {
         self.eval_terms(reg.module, reg.function, args, timeout)
             .map_err(|error| match error {
                 error @ (EvalError::InvalidModuleName { .. }
-                | EvalError::InvalidFunctionName { .. }) => ImportError::Dispatch {
+                | EvalError::InvalidFunctionName { .. }
+                | EvalError::ArityMismatch { .. }) => ImportError::Dispatch {
                     source: Box::new(error),
                 },
                 EvalError::Unavailable => ImportError::Unavailable,
@@ -947,6 +1022,17 @@ fn eval_mfa_atoms(module: &str, function: &str) -> Result<(Atom, Atom), EvalErro
             source,
         })?;
     Ok((module, function))
+}
+
+fn validate_mfa_arity(target: &Mfa, argument_count: usize) -> Result<(), EvalError> {
+    if u64::from(target.arity) == argument_count as u64 {
+        Ok(())
+    } else {
+        Err(EvalError::ArityMismatch {
+            target: target.clone(),
+            argument_count,
+        })
+    }
 }
 
 /// Extract pg's `{Ref, [Pids]}` subscribe snapshot into the subscription ref +
@@ -1061,6 +1147,32 @@ mod tests {
         assert!(
             desire.is_none(),
             "invalid eval must not reach the scheduler"
+        );
+    }
+
+    #[test]
+    fn eval_mfa_rejects_wrong_arity_without_parking() {
+        let target: Mfa = "erlang:abs/1".parse().expect("valid MFA");
+        let expected = target.clone();
+        let mut fut = FiberFuture::from_body(build("invalid-mfa-arity", None), move |fiber| {
+            let outcome: Result<i64, EvalError> =
+                fiber.eval_mfa(&target, &[] as &[i64], Duration::from_secs(1));
+            assert!(matches!(
+                outcome,
+                Err(EvalError::ArityMismatch {
+                    target: rejected,
+                    argument_count: 0,
+                }) if rejected == expected
+            ));
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc");
+
+        let (poll, desire) = poll_once(&mut fut, Resume::Start);
+        assert!(matches!(poll, Poll::Ready(Ok(_))));
+        assert!(
+            desire.is_none(),
+            "arity mismatch must not reach the scheduler"
         );
     }
 
