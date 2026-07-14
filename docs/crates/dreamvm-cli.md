@@ -225,7 +225,11 @@ other platforms they use the platform executable suffix and contain the same
 multi-call program, using hard links where possible and copies otherwise.
 Regular entries created by DREAM carry content-based ownership records. This
 lets `--force` replace a stale DREAM entry while refusing an unrelated file.
-An entry with a missing or mismatched record must be removed manually.
+An exact copy of the current executable can acquire a missing record; a stale
+entry cannot. Mismatched records are refused. Replacement first moves the old
+entry and record into same-directory recovery storage. If a concurrent change
+prevents rollback, the diagnostic names the recovery directory instead of
+overwriting the new file.
 
 CLI-started VMs put these entry points on their BEAM-owned `PATH`. In inherited
 mode, an installed tree can reuse its adjacent entries. A standalone

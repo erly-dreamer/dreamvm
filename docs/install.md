@@ -68,9 +68,12 @@ Other platforms create suffixed executable entries such as `erl.exe`, using
 hard links when possible and copies otherwise. Dispatch depends on the
 executable basename, so handwritten wrapper scripts are not equivalent.
 
-The command is idempotent. `--force` replaces a stale entry only when DREAM can
-verify that it created the existing entry. It never replaces an unrelated
-file; remove such a collision manually.
+The command is idempotent. `--force` replaces a stale entry only when its DREAM
+ownership record still matches its contents. It never replaces an unrelated
+file. An exact copy of the current executable can be adopted safely if it has no
+ownership record. If a concurrent change prevents rollback, DREAM leaves the
+original files in a reported recovery directory instead of overwriting the new
+arrival.
 
 Verify a few entry points:
 

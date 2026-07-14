@@ -150,6 +150,153 @@ mod tests {
     }
 
     #[test]
+    fn exact_unowned_entry_is_adopted_and_can_be_upgraded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("dreamvm-test-source");
+        let replacement = tmp.path().join("dreamvm-test-replacement");
+        let entry = tmp.path().join("erl-test-entry");
+        let marker = tmp.path().join("erl-test-owner");
+        std::fs::write(&source, b"dream-v1").unwrap();
+        std::fs::copy(&source, &entry).unwrap();
+        let digest_v1 = super::digest_file(&source).unwrap();
+
+        assert!(matches!(
+            super::create_regular_entry(&entry, &marker, &source, &digest_v1, false, true),
+            super::Outcome::WouldAdopt
+        ));
+        assert!(!marker.exists());
+        assert!(matches!(
+            super::create_regular_entry(&entry, &marker, &source, &digest_v1, false, false),
+            super::Outcome::Adopted
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            super::owner_record(&digest_v1)
+        );
+
+        std::fs::write(&replacement, b"dream-v2").unwrap();
+        std::fs::remove_file(&source).unwrap();
+        std::fs::rename(&replacement, &source).unwrap();
+        let digest_v2 = super::digest_file(&source).unwrap();
+        assert!(matches!(
+            super::create_regular_entry(&entry, &marker, &source, &digest_v2, true, false),
+            super::Outcome::Replaced
+        ));
+        assert_eq!(std::fs::read(&entry).unwrap(), b"dream-v2");
+    }
+
+    #[test]
+    fn exact_entry_with_a_contradictory_owner_record_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("dreamvm-test-source");
+        let entry = tmp.path().join("erl-test-entry");
+        let marker = tmp.path().join("erl-test-owner");
+        std::fs::write(&source, b"dream").unwrap();
+        std::fs::copy(&source, &entry).unwrap();
+        std::fs::write(&marker, super::owner_record("not-the-entry-digest")).unwrap();
+        let digest = super::digest_file(&source).unwrap();
+
+        let outcome = super::create_regular_entry(&entry, &marker, &source, &digest, true, false);
+        assert!(matches!(outcome, super::Outcome::Error(_)));
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            super::owner_record("not-the-entry-digest")
+        );
+    }
+
+    #[test]
+    fn failed_replacement_restores_the_owned_entry_and_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("dreamvm-test-source");
+        let entry = tmp.path().join("erl-test-entry");
+        let marker = tmp.path().join("erl-test-owner");
+        std::fs::write(&source, b"dream-v2").unwrap();
+        std::fs::write(&entry, b"dream-v1").unwrap();
+        let old_digest = super::digest_file(&entry).unwrap();
+        let source_digest = super::digest_file(&source).unwrap();
+        std::fs::write(&marker, super::owner_record(&old_digest)).unwrap();
+
+        let error = super::replace_owned_regular_entry_with(
+            &entry,
+            &marker,
+            &source,
+            &source_digest,
+            &old_digest,
+            || Err("injected failure".to_string()),
+        )
+        .unwrap_err();
+
+        assert!(error.contains("injected failure"), "{error}");
+        assert!(error.contains("restored"), "{error}");
+        assert_eq!(std::fs::read(&entry).unwrap(), b"dream-v1");
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            super::owner_record(&old_digest)
+        );
+    }
+
+    #[test]
+    fn racing_entry_is_never_overwritten_during_replacement_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("dreamvm-test-source");
+        let entry = tmp.path().join("erl-test-entry");
+        let marker = tmp.path().join("erl-test-owner");
+        std::fs::write(&source, b"dream-v2").unwrap();
+        std::fs::write(&entry, b"dream-v1").unwrap();
+        let old_digest = super::digest_file(&entry).unwrap();
+        let source_digest = super::digest_file(&source).unwrap();
+        std::fs::write(&marker, super::owner_record(&old_digest)).unwrap();
+
+        let error = super::replace_owned_regular_entry_with(
+            &entry,
+            &marker,
+            &source,
+            &source_digest,
+            &old_digest,
+            || {
+                std::fs::write(&entry, b"racing executable").unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(std::fs::read(&entry).unwrap(), b"racing executable");
+        assert!(error.contains("recovery directory"), "{error}");
+        assert!(error.contains("command-entry"), "{error}");
+    }
+
+    #[test]
+    fn racing_marker_is_preserved_and_old_pair_remains_recoverable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("dreamvm-test-source");
+        let entry = tmp.path().join("erl-test-entry");
+        let marker = tmp.path().join("erl-test-owner");
+        std::fs::write(&source, b"dream-v2").unwrap();
+        std::fs::write(&entry, b"dream-v1").unwrap();
+        let old_digest = super::digest_file(&entry).unwrap();
+        let source_digest = super::digest_file(&source).unwrap();
+        std::fs::write(&marker, super::owner_record(&old_digest)).unwrap();
+
+        let error = super::replace_owned_regular_entry_with(
+            &entry,
+            &marker,
+            &source,
+            &source_digest,
+            &old_digest,
+            || {
+                std::fs::write(&marker, b"somebody else's marker").unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(std::fs::read(&entry).unwrap(), b"dream-v1");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"somebody else's marker");
+        assert!(error.contains("recovery directory"), "{error}");
+        assert!(error.contains("ownership-record"), "{error}");
+    }
+
+    #[test]
     fn force_never_replaces_an_unowned_regular_entry() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("dreamvm-test-source");
@@ -199,6 +346,23 @@ mod tests {
         ));
         assert!(!entry.exists());
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn failed_owner_record_creation_removes_only_the_entry_just_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("dreamvm-test-source");
+        let entry = tmp.path().join("erl-test-entry");
+        let marker = tmp.path().join("erl-test-owner");
+        std::fs::write(&source, b"dream").unwrap();
+        std::fs::write(&marker, b"racing owner record").unwrap();
+        let digest = super::digest_file(&source).unwrap();
+
+        let outcome = super::create_regular_entry(&entry, &marker, &source, &digest, false, false);
+
+        assert!(matches!(outcome, super::Outcome::Error(_)));
+        assert!(!entry.exists());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"racing owner record");
     }
 
     #[test]
@@ -262,10 +426,16 @@ enum Outcome {
     Exists,
     /// Created a new entry.
     Created,
+    /// Adopted an exact existing entry by recording DREAM ownership.
+    #[cfg(any(not(unix), test))]
+    Adopted,
     /// Replaced a stale entry (requires --force).
     Replaced,
     /// Would create (dry-run / --list mode).
     WouldCreate,
+    /// Would adopt an exact existing entry (dry-run / --list mode).
+    #[cfg(any(not(unix), test))]
+    WouldAdopt,
     /// Would replace (dry-run / --list mode).
     WouldReplace,
     /// Error; details in the message string.
@@ -328,8 +498,12 @@ pub(crate) fn run(args: &LinkArgs) -> ExitCode {
             }
             Outcome::Exists => println!("{name}: exists (ok)"),
             Outcome::Created => println!("{name}: created -> {}", target.display()),
+            #[cfg(any(not(unix), test))]
+            Outcome::Adopted => println!("{name}: adopted existing DREAM executable"),
             Outcome::Replaced => println!("{name}: replaced -> {}", target.display()),
             Outcome::WouldCreate => println!("{name}: would create -> {}", target.display()),
+            #[cfg(any(not(unix), test))]
+            Outcome::WouldAdopt => println!("{name}: would adopt existing DREAM executable"),
             Outcome::WouldReplace => println!("{name}: would replace -> {}", target.display()),
         }
     }
@@ -500,20 +674,18 @@ fn create_regular_entry(
             return Outcome::Error(format!("cannot create the executable entry: {error}"));
         }
         if let Err(error) = create_owner_marker(marker_path, source_digest) {
-            let cleanup = std::fs::remove_file(entry_path);
-            return Outcome::Error(match cleanup {
-                Ok(()) => format!("cannot record DREAM ownership: {error}"),
-                Err(cleanup) => format!(
-                    "cannot record DREAM ownership ({error}) or remove the incomplete entry ({cleanup})"
-                ),
-            });
+            return Outcome::Error(cleanup_created_entry(
+                entry_path,
+                source_digest,
+                &format!("cannot record DREAM ownership: {error}"),
+            ));
         }
         return Outcome::Created;
     };
 
-    if metadata.file_type().is_dir() {
+    if !metadata.file_type().is_file() {
         return Outcome::Error(format!(
-            "a directory already exists at {}; remove it manually",
+            "a non-regular entry already exists at {}; remove it manually",
             entry_path.display()
         ));
     }
@@ -525,7 +697,27 @@ fn create_regular_entry(
         }
     };
     if entry_digest == source_digest {
-        return Outcome::Exists;
+        return match owner_marker_matches(marker_path, &entry_digest) {
+            Ok(true) => Outcome::Exists,
+            Ok(false) => {
+                if marker_path.exists() {
+                    return Outcome::Error(format!(
+                        "ownership record {} does not match the command entry; remove it manually",
+                        marker_path.display()
+                    ));
+                }
+                if list {
+                    return Outcome::WouldAdopt;
+                }
+                match adopt_regular_entry(entry_path, marker_path, source_digest) {
+                    Ok(()) => Outcome::Adopted,
+                    Err(error) => Outcome::Error(format!(
+                        "cannot record ownership of the existing DREAM executable: {error}"
+                    )),
+                }
+            }
+            Err(error) => Outcome::Error(error),
+        };
     }
 
     let owned = match owner_marker_matches(marker_path, &entry_digest) {
@@ -545,13 +737,14 @@ fn create_regular_entry(
         return Outcome::WouldReplace;
     }
 
-    if let Err(error) = replace_with_copy(source, entry_path) {
+    if let Err(error) = replace_owned_regular_entry(
+        entry_path,
+        marker_path,
+        source,
+        source_digest,
+        &entry_digest,
+    ) {
         return Outcome::Error(format!("cannot replace the stale DREAM entry: {error}"));
-    }
-    if let Err(error) = replace_owner_marker(marker_path, source_digest) {
-        return Outcome::Error(format!(
-            "replaced the command entry but could not update its ownership record: {error}"
-        ));
     }
     Outcome::Replaced
 }
@@ -582,23 +775,23 @@ fn create_owner_marker(path: &Path, digest: &str) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(path)?;
-    if let Err(error) = file.write_all(owner_record(digest).as_bytes()) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(())
+    file.write_all(owner_record(digest).as_bytes())
 }
 
 #[cfg(any(not(unix), test))]
-fn replace_owner_marker(path: &Path, digest: &str) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
-    replacement.write_all(owner_record(digest).as_bytes())?;
-    replacement
-        .persist(path)
-        .map(|_| ())
-        .map_err(|error| error.error)
+fn adopt_regular_entry(entry_path: &Path, marker_path: &Path, digest: &str) -> Result<(), String> {
+    create_owner_marker(marker_path, digest)
+        .map_err(|error| format!("cannot create {}: {error}", marker_path.display()))?;
+
+    match digest_file(entry_path) {
+        Ok(actual) if actual == digest => Ok(()),
+        Ok(_) => withdraw_owner_marker(marker_path, digest, "the command entry changed"),
+        Err(error) => withdraw_owner_marker(
+            marker_path,
+            digest,
+            &format!("cannot verify the command entry: {error}"),
+        ),
+    }
 }
 
 #[cfg(any(not(unix), test))]
@@ -625,14 +818,239 @@ fn owner_marker_matches(path: &Path, digest: &str) -> Result<bool, String> {
 }
 
 #[cfg(any(not(unix), test))]
-fn replace_with_copy(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    let replacement = tempfile::NamedTempFile::new_in(parent)?;
-    std::fs::copy(source, replacement.path())?;
-    replacement
-        .persist(destination)
-        .map(|_| ())
-        .map_err(|error| error.error)
+fn withdraw_owner_marker(path: &Path, digest: &str, reason: &str) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let recovery = tempfile::Builder::new()
+        .prefix(".dreamvm-link-recovery-")
+        .tempdir_in(parent)
+        .map_err(|error| format!("{reason}; cannot create a recovery directory: {error}"))?;
+    let withdrawn = recovery.path().join("ownership-record");
+    std::fs::rename(path, &withdrawn)
+        .map_err(|error| format!("{reason}; cannot withdraw the ownership record: {error}"))?;
+
+    let expected_record = owner_record(digest);
+    let record = std::fs::read_to_string(&withdrawn);
+    if matches!(record.as_deref(), Ok(actual) if actual == expected_record) {
+        return Err(format!("{reason}; the new ownership record was removed"));
+    }
+
+    match copy_new(&withdrawn, path) {
+        Ok(()) => Err(format!(
+            "{reason}; a concurrently replaced ownership record was preserved"
+        )),
+        Err(error) => {
+            let recovery_path = recovery.keep();
+            Err(format!(
+                "{reason}; could not restore a concurrently replaced ownership record ({error}); \
+                 it remains in recovery directory {}",
+                recovery_path.display()
+            ))
+        }
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn cleanup_created_entry(path: &Path, digest: &str, reason: &str) -> String {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let recovery = match tempfile::Builder::new()
+        .prefix(".dreamvm-link-recovery-")
+        .tempdir_in(parent)
+    {
+        Ok(recovery) => recovery,
+        Err(error) => {
+            return format!(
+                "{reason}; cannot create a recovery directory, so the incomplete entry was left untouched: {error}"
+            );
+        }
+    };
+    let withdrawn = recovery.path().join("incomplete-command-entry");
+    if let Err(error) = std::fs::rename(path, &withdrawn) {
+        return format!("{reason}; cannot move the incomplete entry aside: {error}");
+    }
+
+    match digest_file(&withdrawn) {
+        Ok(actual) if actual == digest => reason.to_string(),
+        Ok(_) => match hard_link_or_copy(&withdrawn, path) {
+            Ok(()) => format!("{reason}; a concurrently replaced command entry was preserved"),
+            Err(error) => {
+                let recovery_path = recovery.keep();
+                format!(
+                    "{reason}; a concurrently replaced command entry could not be restored ({error}); \
+                     it remains at {}",
+                    recovery_path.join("incomplete-command-entry").display()
+                )
+            }
+        },
+        Err(error) => {
+            let recovery_path = recovery.keep();
+            format!(
+                "{reason}; the incomplete entry could not be verified ({error}); it remains at {}",
+                recovery_path.join("incomplete-command-entry").display()
+            )
+        }
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn replace_owned_regular_entry(
+    entry_path: &Path,
+    marker_path: &Path,
+    source: &Path,
+    source_digest: &str,
+    old_digest: &str,
+) -> Result<(), String> {
+    replace_owned_regular_entry_with(
+        entry_path,
+        marker_path,
+        source,
+        source_digest,
+        old_digest,
+        || Ok(()),
+    )
+}
+
+#[cfg(any(not(unix), test))]
+fn replace_owned_regular_entry_with(
+    entry_path: &Path,
+    marker_path: &Path,
+    source: &Path,
+    source_digest: &str,
+    old_digest: &str,
+    after_backup: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let parent = entry_path.parent().unwrap_or_else(|| Path::new("."));
+    let recovery = tempfile::Builder::new()
+        .prefix(".dreamvm-link-recovery-")
+        .tempdir_in(parent)
+        .map_err(|error| format!("cannot create a recovery directory: {error}"))?;
+    let entry_backup = recovery.path().join("command-entry");
+    let marker_backup = recovery.path().join("ownership-record");
+
+    std::fs::rename(entry_path, &entry_backup)
+        .map_err(|error| format!("cannot move the old command entry aside: {error}"))?;
+    let mut marker_backed_up = false;
+    let mut new_entry_created = false;
+    let mut new_entry_digest = None;
+
+    let result = (|| {
+        let moved_digest = digest_file(&entry_backup)
+            .map_err(|error| format!("cannot verify the moved command entry: {error}"))?;
+        if moved_digest != old_digest {
+            return Err("the command entry changed while replacement began".to_string());
+        }
+
+        std::fs::rename(marker_path, &marker_backup)
+            .map_err(|error| format!("cannot move the ownership record aside: {error}"))?;
+        marker_backed_up = true;
+        let moved_record = std::fs::read_to_string(&marker_backup)
+            .map_err(|error| format!("cannot verify the moved ownership record: {error}"))?;
+        if moved_record != owner_record(old_digest) {
+            return Err("the ownership record changed while replacement began".to_string());
+        }
+
+        after_backup()?;
+        hard_link_or_copy(source, entry_path)
+            .map_err(|error| format!("cannot install the new command entry: {error}"))?;
+        new_entry_created = true;
+        let installed_digest = digest_file(entry_path)
+            .map_err(|error| format!("cannot verify the new command entry: {error}"))?;
+        new_entry_digest = Some(installed_digest.clone());
+        if installed_digest != source_digest {
+            return Err(
+                "the source executable changed while replacement was in progress".to_string(),
+            );
+        }
+        create_owner_marker(marker_path, source_digest)
+            .map_err(|error| format!("cannot create the new ownership record: {error}"))?;
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(cause) => Err(rollback_regular_replacement(
+            recovery,
+            ReplacementRollback {
+                entry_path,
+                marker_path,
+                entry_backup: &entry_backup,
+                marker_backup: &marker_backup,
+                new_entry_digest: new_entry_digest.as_deref(),
+                marker_backed_up,
+                new_entry_created,
+            },
+            &cause,
+        )),
+    }
+}
+
+#[cfg(any(not(unix), test))]
+struct ReplacementRollback<'a> {
+    entry_path: &'a Path,
+    marker_path: &'a Path,
+    entry_backup: &'a Path,
+    marker_backup: &'a Path,
+    new_entry_digest: Option<&'a str>,
+    marker_backed_up: bool,
+    new_entry_created: bool,
+}
+
+#[cfg(any(not(unix), test))]
+fn rollback_regular_replacement(
+    recovery: tempfile::TempDir,
+    rollback: ReplacementRollback<'_>,
+    cause: &str,
+) -> String {
+    let mut problems = Vec::new();
+
+    if rollback.new_entry_created {
+        let quarantined = recovery.path().join("incomplete-new-entry");
+        match std::fs::rename(rollback.entry_path, &quarantined) {
+            Ok(()) => match (digest_file(&quarantined), rollback.new_entry_digest) {
+                (Ok(actual), Some(expected)) if actual == expected => {}
+                (Ok(_), Some(_)) => match hard_link_or_copy(&quarantined, rollback.entry_path) {
+                    Ok(()) => problems.push(
+                        "the command entry changed concurrently; the racing entry was restored"
+                            .to_string(),
+                    ),
+                    Err(error) => problems.push(format!(
+                        "the command entry changed concurrently and could not be restored: {error}"
+                    )),
+                },
+                (Err(error), _) => problems.push(format!(
+                    "cannot verify the incomplete new command entry: {error}"
+                )),
+                (Ok(_), None) => problems.push(
+                    "the incomplete new command entry could not be identified and was preserved"
+                        .to_string(),
+                ),
+            },
+            Err(error) => problems.push(format!(
+                "cannot move the incomplete new command entry aside: {error}"
+            )),
+        }
+    }
+
+    if rollback.marker_backed_up {
+        match copy_new(rollback.marker_backup, rollback.marker_path) {
+            Ok(()) => {}
+            Err(error) => problems.push(format!("cannot restore the ownership record: {error}")),
+        }
+    }
+    match hard_link_or_copy(rollback.entry_backup, rollback.entry_path) {
+        Ok(()) => {}
+        Err(error) => problems.push(format!("cannot restore the command entry: {error}")),
+    }
+
+    if problems.is_empty() {
+        return format!("{cause}; the original entry and ownership record were restored");
+    }
+
+    let recovery_path = recovery.keep();
+    format!(
+        "{cause}; {}; command-entry and ownership-record backups that could not be restored remain in recovery directory {}",
+        problems.join("; "),
+        recovery_path.display()
+    )
 }
 
 #[cfg(any(not(unix), test))]
