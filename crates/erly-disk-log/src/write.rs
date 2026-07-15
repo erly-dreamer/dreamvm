@@ -1,5 +1,6 @@
-//! Internal-format halt-log writer: the byte-exact inverse of
-//! [`crate::parse_segment`] / the entry iterator.
+//! Internal-format halt-log writer: the inverse of
+//! [`crate::parse_segment`] / the entry iterator. Bytes produced here
+//! parse back through [`crate::parse_segment`].
 //!
 //! # What this produces
 //!
@@ -21,8 +22,8 @@
 //! `Size` is `byte_size(Term)` -- the length of the already-encoded
 //! payload binary (for ETF, that is `term_to_binary(T)`, version byte
 //! included). The 16-byte MD5 on large entries is `md5(<<Size:32>>)`,
-//! the digest of the size word only, exactly as the parser verifies in
-//! [`crate::DiskLogSegment::entries`].
+//! the digest of the size word only, matching what the parser verifies
+//! in [`crate::DiskLogSegment::entries`].
 //!
 //! # File-header status word
 //!
@@ -82,7 +83,7 @@ fn append_item_frame(out: &mut Vec<u8>, payload: &[u8]) {
 /// interpret them -- it only frames bytes.
 ///
 /// The result begins with the 8-byte `[?LOGMAGIC][?CLOSED]` file header and
-/// round-trips exactly through [`crate::parse_segment`].
+/// round-trips through [`crate::parse_segment`].
 pub fn encode_halt_log<I, B>(items: I) -> Vec<u8>
 where
     I: IntoIterator<Item = B>,

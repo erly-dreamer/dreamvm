@@ -63,7 +63,7 @@
 //! Writing:
 //! - [`encode_halt_log`] - frame a sequence of already-encoded item
 //!   payloads into a cleanly-closed internal-format halt-log (sans-io:
-//!   bytes in, bytes out). The byte-exact inverse of [`parse_segment`].
+//!   bytes in, bytes out). Output round-trips through [`parse_segment`].
 //! - [`write_halt_log`] - the same encoder plus a whole-file
 //!   `std::fs::write`.
 //!

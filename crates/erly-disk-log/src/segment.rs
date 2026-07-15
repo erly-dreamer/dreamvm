@@ -81,6 +81,14 @@ impl<'a> DiskLogSegment<'a> {
 }
 
 /// Parse a single disk_log segment file.
+///
+/// # Errors
+///
+/// Returns [`DiskLogError::SegmentHeaderTruncated`] when fewer than 8
+/// bytes are supplied, [`DiskLogError::NotASegmentFile`] when the
+/// leading magic word is not `?LOGMAGIC`, and
+/// [`DiskLogError::InvalidStatus`] when the status word is neither
+/// `?CLOSED` nor `?OPENED`.
 pub fn parse_segment(bytes: &[u8]) -> Result<DiskLogSegment<'_>, DiskLogError> {
     if bytes.len() < HEADER_LEN {
         return Err(DiskLogError::SegmentHeaderTruncated { len: bytes.len() });
