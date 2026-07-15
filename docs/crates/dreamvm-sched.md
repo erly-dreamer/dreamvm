@@ -207,6 +207,14 @@ into the sibling's table. Pid-scoped off-VM queries use the same residency
 resolver, but travel over the destination scheduler's query lane. Queries that
 race ahead of a migration handoff are held until the process records arrive.
 
+Node-wide reads follow the state they inspect. Process, memory, and port views
+collect one contribution from each scheduler-owned table and restore OTP's
+global ordering after collection. System-info and ETS views snapshot their
+shared environment once; ETS still waits for an acknowledgement from every
+scheduler so a stopped sibling cannot yield a plausible partial VM report.
+Sibling port tables share one atomic port-ID sequence, keeping port identities
+node-unique without sharing the mutable tables themselves.
+
 Migration happens only at scheduler boundaries. The victim removes the
 process's lifecycle `Process` and execution `Task`, moves both records through
 the cross-scheduler inbox, and the destination installs them under its own

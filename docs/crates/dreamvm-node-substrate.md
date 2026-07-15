@@ -97,9 +97,12 @@ shared node name registry, and `Nodes` reads shared connection state, so any
 scheduler can answer them. A memory query fans out to every scheduler, and the
 last process-table contribution completes the node-wide result. If any sibling
 has stopped, the aggregate fails instead of returning a plausible partial
-total. The process- and port-oriented break-menu listings still read only the
-receiving scheduler's tables. `QueryHandle` exposes the fallible
-process-summary and node-wide memory subset to off-VM SDK consumers.
+total. Break-menu process, process-killer, system-info, ETS, and port views use
+the same fail-closed rule. Process and port records come from their owning
+scheduler and are ordered globally. System info and ETS snapshot the shared
+environment once; the ETS fan-out is an availability barrier rather than N
+copies of the same registry. `QueryHandle` exposes the fallible process-summary
+and node-wide memory subset to off-VM SDK consumers.
 
 The waiting side must not be the scheduler thread. Production callers use a
 separate host or application thread, leaving the scheduler free to answer.
@@ -207,12 +210,6 @@ lifecycle policy do not belong in the substrate adapter.
   ordering token that follows routed effects through destination application;
   source-side channel order and `QuiescenceFence` are not enough at multiple
   schedulers. The v0.8 backlog records the required contract and race coverage.
-- `BreakInfoKind::DbTables` and `PortInfo` still render on the receiving
-  scheduler and need an ownership-aware node-wide strategy. Process info,
-  process-killer, system-info process totals, and memory already gather one
-  contribution from every scheduler; system info snapshots shared environment
-  fields once, names use the shared node registry, and `Nodes` reads shared
-  connection state.
 These are implementation limits, not reasons to weaken BEAM-visible behavior.
 
 ## Validation
@@ -222,7 +219,8 @@ These are implementation limits, not reasons to weaken BEAM-visible behavior.
 - `tests/conformance.rs` runs erly's shared substrate conformance suite through
   a real scheduler drain and checks mailbox wake behavior.
 - `tests/substrate_query.rs` proves that query-backed reads see authoritative
-  state that a transmitter-local snapshot cannot see.
+  state that a transmitter-local snapshot cannot see, including node-wide
+  aggregation and stopped-sibling failure for every distributed query shape.
 - `tests/native_timer_contract.rs` drives two real schedulers to prove
   owner-routed arming, sibling-destination delivery, and active, fired, and
   unknown cancellation results. It also migrates the owner between arm and

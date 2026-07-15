@@ -30,7 +30,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use dreamvm_node_substrate::{
-    BreakInfoKind, ProcessKillEntry, SystemInfoProcessStats, SystemInfoShared,
+    BreakInfoEntry, BreakInfoKind, ProcessKillEntry, SystemInfoProcessStats, SystemInfoShared,
 };
 
 use crate::Scheduler;
@@ -262,21 +262,36 @@ impl Scheduler {
     /// so it is omitted rather than fabricated; the object count and type are
     /// faithful.
     fn render_break_db_tables(&self) -> String {
+        self.render_break_db_table_entries()
+            .into_iter()
+            .map(|entry| entry.info)
+            .collect()
+    }
+
+    /// Snapshot the shared ETS registry once for a node-wide `D` query.
+    pub(crate) fn render_break_db_table_entries(&self) -> Vec<BreakInfoEntry> {
         let tables = self
             .env
             .ets_registry
             .read()
             .expect("ets registry lock poisoned")
             .ets_snapshot();
-        let mut out = String::new();
-        for t in tables {
-            let _ = writeln!(out, "=ets:{}", t.owner);
-            let _ = writeln!(out, "Table: {}", t.name);
-            let _ = writeln!(out, "Name: {}", t.name);
-            let _ = writeln!(out, "Objects: {}", t.object_count);
-            let _ = writeln!(out, "Type: {}", t.table_type);
-        }
-        out
+        tables
+            .into_iter()
+            .enumerate()
+            .map(|(position, table)| {
+                let mut info = String::new();
+                let _ = writeln!(info, "=ets:{}", table.owner);
+                let _ = writeln!(info, "Table: {}", table.name);
+                let _ = writeln!(info, "Name: {}", table.name);
+                let _ = writeln!(info, "Objects: {}", table.object_count);
+                let _ = writeln!(info, "Type: {}", table.table_type);
+                BreakInfoEntry {
+                    sort_key: position as u64,
+                    info,
+                }
+            })
+            .collect()
     }
 
     /// `k` -- process killer listing for the interactive sub-loop.
@@ -371,28 +386,41 @@ impl Scheduler {
     /// the port table exposes no owner/byte accessor for them, and emitting the
     /// marker keeps the enumeration complete (every live port is listed).
     fn render_break_port_info(&self) -> String {
+        self.render_break_port_entries()
+            .into_iter()
+            .map(|entry| entry.info)
+            .collect()
+    }
+
+    /// Render the records owned by this scheduler's port table.
+    pub(crate) fn render_break_port_entries(&self) -> Vec<BreakInfoEntry> {
         let table = &self.io.port_table;
-        let mut out = String::new();
+        let mut entries = Vec::new();
         for id in table.port_erl_ids() {
-            let _ = writeln!(out, "=port:{id}");
+            let mut info = String::new();
+            let _ = writeln!(info, "=port:{id}");
             if let Some(port) = table.get(id.id()) {
-                let _ = writeln!(out, "Connected: {}", port.owner_pid);
+                let _ = writeln!(info, "Connected: {}", port.owner_pid);
                 if let Some(os_pid) = port.os_pid {
-                    let _ = writeln!(out, "OS pid: {os_pid}");
+                    let _ = writeln!(info, "OS pid: {os_pid}");
                 }
                 // OTP renders `Port controls external process: <name>` for a
                 // spawn port (`io.c:5178`). DREAM's spawn/fd ports carry the
                 // program / command string in `Port::name`.
                 if !port.name.is_empty() {
-                    let _ = writeln!(out, "Port controls external process: {}", port.name);
+                    let _ = writeln!(
+                        info,
+                        "Port controls external process: {}",
+                        port.name
+                    );
                 }
                 let _ = writeln!(
-                    out,
+                    info,
                     "Input: {}",
                     port.bytes_in.load(std::sync::atomic::Ordering::Relaxed)
                 );
                 let _ = writeln!(
-                    out,
+                    info,
                     "Output: {}",
                     port.bytes_out.load(std::sync::atomic::Ordering::Relaxed)
                 );
@@ -403,10 +431,14 @@ impl Scheduler {
             if let Some(data) = table.get_port_data(id.id())
                 && !matches!(data.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "undefined")
             {
-                let _ = writeln!(out, "Port Data: {data}");
+                let _ = writeln!(info, "Port Data: {data}");
             }
+            entries.push(BreakInfoEntry {
+                sort_key: id.id(),
+                info,
+            });
         }
-        out
+        entries
     }
 }
 

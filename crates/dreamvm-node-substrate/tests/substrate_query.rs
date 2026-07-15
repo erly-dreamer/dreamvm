@@ -700,3 +700,117 @@ fn system_info_does_not_return_partial_totals_after_sibling_shutdown() {
         "a stopped sibling must fail system info instead of returning partial process totals"
     );
 }
+
+#[test]
+fn ets_and_port_break_views_follow_their_node_wide_ownership() {
+    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        2,
+        Arc::new(|pid| pid.id() as usize % 2),
+    );
+    let mut schedulers = set.into_schedulers();
+
+    // ETS is one registry shared through the scheduler environment. Creating
+    // the logger table from one scheduler must therefore render one record,
+    // not one copy per scheduler acknowledgement.
+    schedulers[0].init_otp_logger_ets();
+    let (ets_reply, ets_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::BreakInfo {
+            kind: BreakInfoKind::DbTables,
+            reply: ets_reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    schedulers[0].run_one();
+    schedulers[1].run_one();
+    let ets = ets_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("all scheduler acknowledgements complete the ETS view");
+    assert_eq!(
+        ets.lines().filter(|line| *line == "Table: logger").count(),
+        1,
+        "the shared ETS snapshot must not be multiplied by scheduler count:\n{ets}"
+    );
+
+    // Ports stay with their owning scheduler. Both tables allocate from the
+    // same VM-wide sequence, and the aggregate restores OTP's ascending table
+    // walk across those independently owned records.
+    let first_owner = schedulers[0]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    let second_owner = schedulers[1]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    let first_port = schedulers[0]
+        .port_table_mut()
+        .register_ram_file(false, first_owner);
+    let second_port = schedulers[1]
+        .port_table_mut()
+        .register_ram_file(false, second_owner);
+    assert_ne!(
+        first_port, second_port,
+        "sibling port tables must share one VM-wide ID sequence"
+    );
+    assert_eq!(
+        first_port.node().as_str(),
+        NODE,
+        "port identities must carry the VM's configured node name"
+    );
+    assert_eq!(second_port.node(), first_port.node());
+
+    let (port_reply, port_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::BreakInfo {
+            kind: BreakInfoKind::PortInfo,
+            reply: port_reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    schedulers[0].run_one();
+    schedulers[1].run_one();
+    let ports = port_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the last owned-port contribution completes the port view");
+    let first_marker = format!("=port:{first_port}");
+    let second_marker = format!("=port:{second_port}");
+    let first_pos = ports
+        .find(&first_marker)
+        .expect("port view includes the primary-owned port");
+    let second_pos = ports
+        .find(&second_marker)
+        .expect("port view includes the sibling-owned port");
+    assert_eq!(
+        first_pos < second_pos,
+        first_port.id() < second_port.id(),
+        "port info follows OTP's low-to-high port-table walk"
+    );
+}
+
+#[test]
+fn ets_and_port_break_views_fail_after_sibling_shutdown() {
+    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
+    let mut schedulers = set.into_schedulers();
+    let stopped = schedulers.pop().expect("second scheduler");
+    drop(stopped);
+
+    for kind in [BreakInfoKind::DbTables, BreakInfoKind::PortInfo] {
+        let (reply, reply_rx) = channel();
+        schedulers[0]
+            .substrate_query_sender()
+            .send(SubstrateQuery::BreakInfo { kind, reply })
+            .expect("primary query lane remains open");
+        schedulers[0].run_one();
+        assert!(
+            matches!(
+                reply_rx.recv_timeout(Duration::from_secs(1)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "{kind:?} must fail instead of returning a partial node view"
+        );
+    }
+}

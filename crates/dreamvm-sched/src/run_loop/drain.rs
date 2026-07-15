@@ -2332,8 +2332,39 @@ impl Scheduler {
                     let _ = reply.send(shared.render(self.break_system_info_process_stats()));
                 }
             }
+            SubstrateQuery::BreakInfo {
+                kind: BreakInfoKind::DbTables,
+                reply,
+            } => {
+                // ETS lives in the Environment shared by every scheduler. Take
+                // one snapshot, then use the fan-out as an all-scheduler
+                // availability barrier so shutdown cannot produce a plausible
+                // partial node view.
+                let entries = self.render_break_db_table_entries();
+                if let Some((kind, reply)) =
+                    self.kernel
+                        .fanout_break_info_query(BreakInfoKind::DbTables, reply, entries)
+                {
+                    let _ = reply.send(self.render_break_info(kind));
+                }
+            }
+            SubstrateQuery::BreakInfo {
+                kind: BreakInfoKind::PortInfo,
+                reply,
+            } => {
+                // Port tables are scheduler-owned. Every scheduler contributes
+                // its records, and the aggregate restores OTP's ascending
+                // node-wide port-table order.
+                if let Some((kind, reply)) = self.kernel.fanout_break_info_query(
+                    BreakInfoKind::PortInfo,
+                    reply,
+                    Vec::new(),
+                ) {
+                    let _ = reply.send(self.render_break_info(kind));
+                }
+            }
             SubstrateQuery::BreakInfo { kind, reply } => {
-                // The break-menu state dumps (`p`/`i`/`l`/`d`/`D`/`o`): the
+                // The centrally owned break-menu state dumps (`l`/`d`): the
                 // SIGINT handler cannot reach the live tables, so it round-
                 // trips here and we render under `&self` on the scheduler
                 // thread. See `break_info.rs`. A dropped reply (handler timed
@@ -2361,6 +2392,13 @@ impl Scheduler {
             SubstrateQuery::SystemInfoPart { aggregation } => {
                 aggregation.contribute(self.break_system_info_process_stats());
             }
+            SubstrateQuery::BreakInfoPart { kind, aggregation } => match kind {
+                BreakInfoKind::DbTables => aggregation.contribute(Vec::new()),
+                BreakInfoKind::PortInfo => {
+                    aggregation.contribute(self.render_break_port_entries());
+                }
+                _ => unreachable!("break-info parts are only ETS or ports"),
+            },
             SubstrateQuery::KillProcess { pid, reply } => {
                 // `k` sub-loop kill action: deliver an untrappable `kill`
                 // exit signal to the selected process (OTP `break.c` sends

@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::MailboxAwait;
 use dreamvm_fiber::{Desire, FiberFuture, Resume};
+#[cfg(feature = "beam")]
+use dreamvm_node_substrate::{
+    BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, MemoryQueryAggregation,
+    ProcessListQueryAggregation, SystemInfoQueryAggregation, SystemInfoShared,
+};
 use dreamvm_node_substrate::{
     EvalHandle, EvalPending, HostMonitorTarget, HostOp, ProcessEffectError, ProcessEffectOutcome,
     ReplyScope, SendDest, SubstrateQuery,
-};
-#[cfg(feature = "beam")]
-use dreamvm_node_substrate::{
-    MemoryQueryAggregation, ProcessListQueryAggregation, SystemInfoQueryAggregation,
-    SystemInfoShared,
 };
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
@@ -448,6 +448,50 @@ impl ProcessKernel {
         for (home, sender) in router.senders.iter().enumerate() {
             if sender
                 .send(SubstrateQuery::SystemInfoPart {
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return None;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
+        None
+    }
+
+    /// Complete an ETS or port break-menu view across every scheduler.
+    ///
+    /// ETS entries are a single snapshot of the shared environment; the
+    /// fan-out is an availability barrier and siblings acknowledge with empty
+    /// contributions. Port entries start empty and come from each scheduler's
+    /// owned table. Either view aborts if a sibling has stopped.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_break_info_query(
+        &self,
+        kind: BreakInfoKind,
+        reply: std::sync::mpsc::Sender<String>,
+        shared_entries: Vec<BreakInfoEntry>,
+    ) -> Option<(BreakInfoKind, std::sync::mpsc::Sender<String>)> {
+        let Some(router) = &self.query_router else {
+            return Some((kind, reply));
+        };
+        let aggregation = Arc::new(match kind {
+            BreakInfoKind::DbTables => {
+                BreakInfoQueryAggregation::db_tables(router.senders.len(), shared_entries, reply)
+            }
+            BreakInfoKind::PortInfo => {
+                debug_assert!(shared_entries.is_empty());
+                BreakInfoQueryAggregation::ports(router.senders.len(), reply)
+            }
+            _ => unreachable!("break-info fan-out requires DbTables or PortInfo"),
+        });
+        for (home, sender) in router.senders.iter().enumerate() {
+            if sender
+                .send(SubstrateQuery::BreakInfoPart {
+                    kind,
                     aggregation: Arc::clone(&aggregation),
                 })
                 .is_err()
@@ -1015,6 +1059,9 @@ impl ProcessKernel {
                 }
                 SubstrateQuery::SystemInfoPart { aggregation } => {
                     aggregation.contribute(Default::default());
+                }
+                SubstrateQuery::BreakInfoPart { aggregation, .. } => {
+                    aggregation.contribute(Vec::new());
                 }
             }
         }

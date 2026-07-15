@@ -19,11 +19,13 @@ process's mailbox.
 
 ### Architecture
 
-- `PortIdGenerator`: issues `erly_symbols::Port` IDs monotonically (ADR 0004;
-  identity lives in `erly-symbols`; DREAM wraps in `dreamvm_term::Port`).
+- `PortIdGenerator`: issues `erly_symbols::Port` IDs monotonically from a
+  node-wide atomic sequence shared by every scheduler (ADR 0004; identity lives
+  in `erly-symbols`; DREAM wraps in `dreamvm_term::Port`).
 - `Port`: per-port state (`tokio::process::Child` + stdin/stdout handles +
   `mpsc::Receiver<PortMessage>` channel from the stdout-reader task).
-- `PortTable`: per-scheduler `HashMap<u64, Port>` (single-scheduler at v0.3).
+- `PortTable`: scheduler-owned `HashMap<u64, Port>`. Tables are independent;
+  only their ID generator is shared.
 - `ops`: BIF bodies (`open_port`, `port_command`, `port_close`, `port_info_1`,
   `port_info_2`) plus message-shape builders.
 - `dispatch`: BIF registry + `BifTable` (mirrors `dreamvm-persistent-term`

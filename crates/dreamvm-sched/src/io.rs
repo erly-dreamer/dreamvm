@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_node_substrate::NativeApplyPending;
-use dreamvm_port::PortTable;
+use dreamvm_port::{PortIdGenerator, PortTable};
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
@@ -308,15 +308,21 @@ pub struct HaltDrain {
 }
 
 impl SchedulerIo {
-    /// Construct a `SchedulerIo` with fresh channel halves and empty queues.
+    /// Construct scheduler I/O with fresh channels, empty queues, and the VM's
+    /// shared port-ID sequence.
     pub fn new(
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
+        port_id_generator: PortIdGenerator,
     ) -> Self {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         Self {
-            port_table: PortTable::with_vm_resources(io_accounting, environment),
+            port_table: PortTable::with_vm_resources_and_id_generator(
+                io_accounting,
+                environment,
+                port_id_generator,
+            ),
             dist_inbox_tx,
             dist_inbox_rx,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),

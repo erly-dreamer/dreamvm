@@ -39,6 +39,114 @@ pub struct ProcessListQueryAggregation {
     state: Mutex<ProcessListQueryAggregationState>,
 }
 
+/// One rendered record in a node-wide break-menu view.
+///
+/// This is public only because scheduler runtimes exchange it through the
+/// public [`SubstrateQuery`] enum. Applications should issue
+/// [`SubstrateQuery::BreakInfo`] instead.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct BreakInfoEntry {
+    /// Stable numeric key used when the OTP view has a defined global order.
+    pub sort_key: u64,
+    /// One complete rendered record.
+    pub info: String,
+}
+
+/// Shared completion state for the ETS and port break-menu views.
+///
+/// ETS is shared VM state and is seeded exactly once; scheduler contributions
+/// are acknowledgements that the complete VM is still available. Ports are
+/// scheduler-owned and each scheduler contributes its local records.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct BreakInfoQueryAggregation {
+    state: Mutex<BreakInfoQueryAggregationState>,
+}
+
+#[derive(Debug)]
+struct BreakInfoQueryAggregationState {
+    remaining: usize,
+    entries: Vec<BreakInfoEntry>,
+    sort: bool,
+    reply: Option<Sender<String>>,
+}
+
+impl BreakInfoQueryAggregation {
+    /// Start an ETS view with one shared snapshot and one acknowledgement per
+    /// scheduler.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn db_tables(
+        scheduler_count: usize,
+        entries: Vec<BreakInfoEntry>,
+        reply: Sender<String>,
+    ) -> Self {
+        Self::new(scheduler_count, entries, false, reply)
+    }
+
+    /// Start a port view with one owned-record contribution per scheduler.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ports(scheduler_count: usize, reply: Sender<String>) -> Self {
+        Self::new(scheduler_count, Vec::new(), true, reply)
+    }
+
+    fn new(
+        scheduler_count: usize,
+        entries: Vec<BreakInfoEntry>,
+        sort: bool,
+        reply: Sender<String>,
+    ) -> Self {
+        debug_assert!(scheduler_count > 0);
+        Self {
+            state: Mutex::new(BreakInfoQueryAggregationState {
+                remaining: scheduler_count,
+                entries,
+                sort,
+                reply: Some(reply),
+            }),
+        }
+    }
+
+    /// Add one scheduler's records and reply after the final contribution.
+    #[doc(hidden)]
+    pub fn contribute(&self, entries: Vec<BreakInfoEntry>) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("break-info query aggregation poisoned");
+        if state.reply.is_none() || state.remaining == 0 {
+            return;
+        }
+        state.entries.extend(entries);
+        state.remaining -= 1;
+        if state.remaining != 0 {
+            return;
+        }
+        if state.sort {
+            state.entries.sort_by_key(|entry| entry.sort_key);
+        }
+        let mut rendered = String::new();
+        for entry in &state.entries {
+            rendered.push_str(&entry.info);
+        }
+        if let Some(reply) = state.reply.take() {
+            let _ = reply.send(rendered);
+        }
+    }
+
+    /// Abort the view when any scheduler can no longer accept its part.
+    #[doc(hidden)]
+    pub fn fail(&self) {
+        self.state
+            .lock()
+            .expect("break-info query aggregation poisoned")
+            .reply
+            .take();
+    }
+}
+
 /// Node-global fields in DREAM's `i` break-menu report.
 ///
 /// Sibling schedulers share these stores through one environment, so the
@@ -461,9 +569,9 @@ pub enum SubstrateQuery {
     /// Render an ERTS break-menu state dump from live VM state.
     ///
     /// The SIGINT/break handler (`dreamvm-cli`) issues this when the user
-    /// presses an info key (`p`/`i`/`l`/`d`/`D`/`k`) at the break menu. The
-    /// scheduler reads the requested process-table, code-server, or ETS state
-    /// and replies with text in the OTP `break.c` layout. `ProcInfo` gathers a
+    /// presses an info key (`p`/`i`/`l`/`d`/`D`/`o`) at the break menu. The
+    /// scheduler reads the requested process, code, ETS, or port state and
+    /// replies with text in the OTP `break.c` layout. `ProcInfo` gathers a
     /// structured contribution from every scheduler before rendering the
     /// node-wide result, as does `SystemInfo` for its scheduler-owned process
     /// totals. Unlike the liveness reads, this carries no pid/name; `kind`
@@ -506,6 +614,15 @@ pub enum SubstrateQuery {
     SystemInfoPart {
         /// Shared aggregate completed by the last scheduler to contribute.
         aggregation: Arc<SystemInfoQueryAggregation>,
+    },
+
+    /// One scheduler's contribution to a node-wide ETS or port view.
+    #[doc(hidden)]
+    BreakInfoPart {
+        /// Selects shared-state acknowledgement or owned-port collection.
+        kind: BreakInfoKind,
+        /// Shared aggregate completed by the last scheduler to contribute.
+        aggregation: Arc<BreakInfoQueryAggregation>,
     },
 
     /// Deliver a `kill` exit signal to `pid` (the `k` sub-loop's kill action).
@@ -586,6 +703,7 @@ impl SubstrateQuery {
             | Self::ProcessKillerList { .. }
             | Self::ProcessListPart { .. }
             | Self::SystemInfoPart { .. }
+            | Self::BreakInfoPart { .. }
             | Self::Registered { .. }
             | Self::Nodes { .. }
             | Self::Memory { .. }

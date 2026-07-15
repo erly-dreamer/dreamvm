@@ -1,7 +1,7 @@
 //! `PortTable` -- per-scheduler registry of open ports.
 //!
-//! The table is a plain `HashMap<u64, Port>` (single-scheduler; no concurrent
-//! access). The key is the port's numeric `id` field from `erly_symbols::Port`
+//! The table is a plain scheduler-owned `HashMap<u64, Port>` with no concurrent
+//! access. The key is the port's numeric `id` field from `erly_symbols::Port`
 //! (`Port::id() -> u64`). This matches the shape of `ProcessTable` -- a local
 //! ID space, no distribution at v0.3.
 //!
@@ -71,9 +71,9 @@ pub struct PortInfoSnapshot {
 /// This allows O(1) lookup by the numeric ID that is embedded in the
 /// `Repr::Port(dreamvm_term::Port)` term.
 ///
-/// At v0.3 there is one `PortTable` per scheduler (single-scheduler VM).
-/// Multi-scheduler support is deferred to v0.4+ when `dreamvm-sched` grows
-/// multi-pool scheduling.
+/// Each scheduler owns one table. Their [`PortIdGenerator`] clones share a
+/// node-wide atomic sequence, keeping identities unique across the VM without
+/// making port operations contend on a shared table.
 ///
 /// ## Port-data wakeup notify
 ///
@@ -233,6 +233,19 @@ impl PortTable {
 
     /// Create an empty port table with its owning VM's resource handles.
     pub fn with_vm_resources(io_accounting: Arc<IoAccounting>, environment: Arc<EnvStore>) -> Self {
+        Self::with_vm_resources_and_id_generator(
+            io_accounting,
+            environment,
+            PortIdGenerator::local(),
+        )
+    }
+
+    /// Create an empty port table using a VM's shared port-ID sequence.
+    pub fn with_vm_resources_and_id_generator(
+        io_accounting: Arc<IoAccounting>,
+        environment: Arc<EnvStore>,
+        id_gen: PortIdGenerator,
+    ) -> Self {
         Self {
             environment,
             io_accounting,
@@ -240,12 +253,17 @@ impl PortTable {
             ip_tracers: HashMap::new(),
             ram_files: HashMap::new(),
             port_data: HashMap::new(),
-            id_gen: PortIdGenerator::local(),
+            id_gen,
             pending_messages: Arc::new(AtomicUsize::new(0)),
             data_notify: Arc::new(Notify::new()),
             max_ports: Self::DEFAULT_MAX_PORTS,
             busy_suspends: Vec::new(),
         }
+    }
+
+    /// Clone the node-wide port-ID sequence used by this table.
+    pub fn id_generator(&self) -> PortIdGenerator {
+        self.id_gen.clone()
     }
 
     /// Drain the pending busy-port suspend events (chunk 3).

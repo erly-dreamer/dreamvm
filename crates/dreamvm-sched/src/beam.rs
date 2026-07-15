@@ -940,6 +940,8 @@ impl Scheduler {
         let slot_context_cache = SlotContextCache::new(&env);
         let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
         let environment = Arc::clone(&env.vm_registries.environment);
+        let port_id_generator =
+            dreamvm_port::PortIdGenerator::new(table.local_node().clone());
         let kernel = ProcessKernel::from_table(Arc::clone(&atom_table), table);
 
         let mut sched = Self {
@@ -949,7 +951,7 @@ impl Scheduler {
             slot_context_cache,
             runtime_helper_pid,
             boot_parent_pid: None,
-            io: SchedulerIo::new(io_accounting, environment),
+            io: SchedulerIo::new(io_accounting, environment, port_id_generator),
             // Single scheduler today (N=1). SchedulerId::FIRST == 1, matching
             // OTP's 1-based scheduler numbering. The multi-scheduler runtime
             // (ADR 0014) mints SchedulerId(2..=N) for the additional threads.
@@ -996,9 +998,9 @@ impl Scheduler {
     }
 
     /// Build a *sibling* scheduler that shares this scheduler's
-    /// `Arc<Environment>` and `Arc<PidGenerator>` but owns a distinct
-    /// `ProcessTable` / `Pool` / `SchedulerIo` and carries the supplied
-    /// [`SchedulerId`] (multi-scheduler R6).
+    /// `Arc<Environment>`, `Arc<PidGenerator>`, and atomic port-ID sequence but
+    /// owns a distinct `ProcessTable` / `Pool` / `SchedulerIo` and carries the
+    /// supplied [`SchedulerId`] (multi-scheduler R6).
     ///
     /// This is the cardinality constructor: the *primary* scheduler is built the
     /// usual way ([`Scheduler::new`] / [`Scheduler::with_node`]) and preloads the boot
@@ -1006,9 +1008,10 @@ impl Scheduler {
     /// additional scheduler thread is built here, sharing that one `Environment`
     /// (atoms, frozen BIF tables, ETS, code server, persistent terms, VM
     /// registries, the halt cell, the scheduler-count) by `Arc::clone`. The
-    /// shared `Arc<PidGenerator>` keeps every minted pid globally unique across
-    /// the N tables, so a pid spawned on any scheduler is distinct from every
-    /// other scheduler's pids (the home-by-pid-id routing below relies on it).
+    /// shared identity generators keep every minted pid and port unique across
+    /// the N tables, so an identity allocated on any scheduler is distinct from
+    /// every sibling allocation (the home-by-pid-id routing below relies on the
+    /// pid half of that contract).
     ///
     /// Each sibling gets a task-less runtime helper pid. The sibling's table
     /// shares the export registry so `function_exported/3` answers consistently
@@ -1021,6 +1024,7 @@ impl Scheduler {
         let slot_context_cache = SlotContextCache::new(&env);
         let io_accounting = Arc::clone(&env.vm_registries.io_accounting);
         let environment = Arc::clone(&env.vm_registries.environment);
+        let port_id_generator = self.io.port_table.id_generator();
         let pid_gen = self.kernel.table.arc_pid_gen();
         let atom_table = Arc::clone(&env.atom_table);
         let mut table = ProcessTable::with_arc_pid_gen_and_spawn_defaults(
@@ -1070,7 +1074,7 @@ impl Scheduler {
             slot_context_cache,
             runtime_helper_pid,
             boot_parent_pid: None,
-            io: SchedulerIo::new(io_accounting, environment),
+            io: SchedulerIo::new(io_accounting, environment, port_id_generator),
             id,
             slot_clock: 0,
             // Each sibling owns its own scratch (never shared with the primary
