@@ -1,4 +1,11 @@
 //! Error type for the live instrument wrapper.
+//!
+//! Combines transport-level failures (`Connect`, `Adapter`,
+//! `RpcTimeout`, `NodeDown`, `BadRpc`) with instrument-specific
+//! outcomes: `NotEnabled` when the VM was not started with allocator
+//! instrumentation, `Decode` when `erly-instrument` could not parse
+//! the reply, and `UnexpectedReply` for shapes outside the expected
+//! `{ok, _}` / `{error, not_enabled}` envelope.
 
 use std::error::Error as StdError;
 

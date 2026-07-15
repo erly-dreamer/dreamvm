@@ -1,10 +1,12 @@
 //! Options structs and ETF-encoding helpers for
 //! `instrument:allocations/1` and `instrument:carriers/1`.
 //!
-//! Both BIFs accept an Erlang map of the form
-//! `#{scheduler_ids => [...], allocator_types => [...],
-//!   histogram_start => N, histogram_width => N, flags => [...]}`.
-//! Keys absent from the map let the BIF use its own defaults.
+//! Both BIFs accept an Erlang map whose keys are a subset of
+//! `scheduler_ids`, `allocator_types`, `histogram_start`, and
+//! `histogram_width`; keys absent from the map let the BIF use its
+//! own defaults. `allocations/1` additionally accepts a `flags` key
+//! for per-process / per-port / per-mfa attribution (see
+//! [`AllocationFlags`]); `carriers/1` does not.
 //!
 //! Reference: `lib/runtime_tools/src/instrument.erl` lines 89-190
 //! (allocations) and 285-371 (carriers).
