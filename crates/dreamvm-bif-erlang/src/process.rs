@@ -4495,7 +4495,7 @@ fn bif_erts_internal_flush_monitor_messages(
         while let RecvResult::Consumed(_) = proc.inbox.try_receive(is_match) {}
     } else {
         // Multi=false: drain at most one match.
-        proc.inbox.try_receive(is_match);
+        let _ = proc.inbox.try_receive(is_match);
     }
 
     // Reset save_ptr after the flush scan unconditionally.

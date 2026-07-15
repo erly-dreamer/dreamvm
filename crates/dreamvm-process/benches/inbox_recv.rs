@@ -77,7 +77,7 @@ fn bench_front_match(c: &mut Criterion) {
             build_front_match,
             |mut inbox| {
                 let result = inbox.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n == 1));
-                black_box(result);
+                let _ = black_box(result);
             },
             BatchSize::SmallInput,
         );
@@ -104,7 +104,7 @@ fn bench_back_match(c: &mut Criterion) {
                 |mut inbox| {
                     let result =
                         inbox.try_receive(|t| matches!(t.view(), ReprView::Int(n) if n == -1));
-                    black_box(result);
+                    let _ = black_box(result);
                 },
                 batch_size,
             );

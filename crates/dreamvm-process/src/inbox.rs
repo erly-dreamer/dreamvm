@@ -1037,7 +1037,7 @@ impl Inbox {
     /// Scans from the save pointer toward the tail, skipping signal entries.
     /// On the first matching message: removes it, resets the save pointer to 0,
     /// returns [`RecvResult::Consumed`]. On no match: advances the save pointer
-    /// to the end of the deque and returns [`RecvResult::Suspend`]. The matched
+    /// to the end of the deque and returns [`RecvResult::NoMatch`]. The matched
     /// message's token is dropped (the token-aware path is
     /// [`Inbox::consume_current_message`]); the callers of this entry point
     /// carry no seq_trace token.
@@ -1067,7 +1067,7 @@ impl Inbox {
         // No match: advance the save pointer to the current end so the next
         // scan skips already-rejected messages (BEAM `m_buf` optimisation).
         self.save_ptr = self.entries.len();
-        RecvResult::Suspend
+        RecvResult::NoMatch
     }
 
     /// Monotone count of entries removed via `Inbox::remove_entry` since this
@@ -1271,16 +1271,12 @@ impl Inbox {
         }
     }
 
-    /// Synchronous self-mailbox sweep in receive order over the message
-    /// entries: walk every message, ask `decide` for [`SweepAction`], and
-    /// excise the non-`Keep` ones. Mirrors the prior `Mailbox::sweep` but the
-    /// token folds away with the message, so no companion-queue excision is
-    /// needed. The save pointer is reset to the head (full-queue rewrite).
+    /// Synchronous self-mailbox sweep in receive order.
     ///
-    /// Returns each non-`Keep` message as a [`SweepRemoval`] in ascending
-    /// message-index order. `index` is the message ordinal (signals do not
-    /// count), which is what the prior caller used to align the now-retired
-    /// token queue; it remains stable and ascending.
+    /// `decide` visits every message, skipping signals. Kept messages and all
+    /// signals retain their relative arrival order; removed messages are
+    /// returned in receive order with their chosen action. The full rewrite
+    /// resets the selective-receive save pointer to the head.
     pub fn sweep<F, D>(&mut self, mut decide: D) -> Vec<SweepRemoval<F>>
     where
         D: FnMut(&Term) -> SweepAction<F>,
@@ -1288,6 +1284,7 @@ impl Inbox {
         let old = std::mem::take(&mut self.entries);
         let mut removed = Vec::new();
         let mut kept = VecDeque::with_capacity(old.len());
+        let mut first_signal = None;
         let mut msg_index = 0usize;
         // The priority prefix is signal-free, so its messages are exactly the
         // first `prio_count` messages by ordinal. A swept message whose ordinal
@@ -1309,11 +1306,7 @@ impl Inbox {
                         msg_index += 1;
                     }
                     action => {
-                        removed.push(SweepRemoval {
-                            index: msg_index,
-                            term,
-                            action,
-                        });
+                        removed.push(SweepRemoval { term, action });
                         self.message_count -= 1;
                         if msg_index < prio_count {
                             self.prio_count -= 1;
@@ -1321,12 +1314,18 @@ impl Inbox {
                         msg_index += 1;
                     }
                 },
-                // Signals are not swept; they keep their arrival position.
-                signal @ InboxEntry::Signal(_) => kept.push_back(signal),
+                // Signals are not swept. Recompute the scan floor while
+                // rebuilding: removed messages may shift a later signal below
+                // the previous physical index.
+                signal @ InboxEntry::Signal(_) => {
+                    first_signal.get_or_insert(kept.len());
+                    kept.push_back(signal);
+                }
             }
         }
         self.entries = kept;
         self.save_ptr = 0;
+        self.signal_floor = first_signal.unwrap_or(self.entries.len());
         removed
     }
 
@@ -1877,7 +1876,7 @@ mod tests {
         assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(1)));
         assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(2)));
         assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(3)));
-        assert_eq!(ib.try_receive(any), RecvResult::Suspend);
+        assert_eq!(ib.try_receive(any), RecvResult::NoMatch);
         assert!(ib.message_is_empty());
     }
 
@@ -1899,7 +1898,7 @@ mod tests {
         let mut ib = Inbox::new();
         ib.push_message(int(1), MsgToken::Undefined);
         ib.push_message(int(2), MsgToken::Undefined);
-        ib.try_receive(|_| false);
+        assert_eq!(ib.try_receive(|_| false), RecvResult::NoMatch);
         assert_eq!(ib.save_ptr(), 2, "miss parks save_ptr at the tail");
         ib.push_message(int(3), MsgToken::Undefined);
         assert_eq!(ib.try_receive(msg_match(3)), RecvResult::Consumed(int(3)));
@@ -1966,7 +1965,7 @@ mod tests {
         ib.push_message(int(1), MsgToken::Undefined);
         ib.push_message(int(2), MsgToken::Undefined);
         // Receive looking only for `42`: misses, parks save_ptr at the tail.
-        assert_eq!(ib.try_receive(msg_match(42)), RecvResult::Suspend);
+        assert_eq!(ib.try_receive(msg_match(42)), RecvResult::NoMatch);
         assert_eq!(ib.save_ptr(), 2, "miss parks save_ptr past both messages");
         // A priority `42` lands at the front; the save pointer must reset to it.
         ib.push_priority_message(int(42), MsgToken::Undefined);
@@ -2067,7 +2066,7 @@ mod tests {
         // stale pointer skips and the receive never sees it.
         let mut ib = Inbox::new();
         ib.push_signal(exit_sig(ExitReason::Abnormal(int(1)), true));
-        assert_eq!(ib.try_receive(any), RecvResult::Suspend);
+        assert_eq!(ib.try_receive(any), RecvResult::NoMatch);
         assert_eq!(
             ib.save_ptr(),
             1,
@@ -2094,7 +2093,7 @@ mod tests {
         let mut ib = Inbox::new();
         ib.push_message(int(1), MsgToken::Undefined);
         ib.push_signal(exit_sig(ExitReason::Normal, true));
-        assert_eq!(ib.try_receive(msg_match(99)), RecvResult::Suspend);
+        assert_eq!(ib.try_receive(msg_match(99)), RecvResult::NoMatch);
         assert_eq!(ib.save_ptr(), 2, "scanned msg(1) + skipped signal -> ptr=2");
         assert!(ib.next_signal().is_some());
         assert_eq!(
@@ -2286,7 +2285,7 @@ mod tests {
 
         // The suspended receive scanned both messages, matched neither, and
         // parked the pointer at the deque end -- past the signal at index 1.
-        assert_eq!(ib.try_receive(msg_match(42)), RecvResult::Suspend);
+        assert_eq!(ib.try_receive(msg_match(42)), RecvResult::NoMatch);
         assert_eq!(
             ib.save_ptr(),
             3,
@@ -2331,7 +2330,7 @@ mod tests {
         ib.push_message(int(1), MsgToken::Undefined);
         ib.push_message(int(2), MsgToken::Undefined);
         // Suspended receive: both messages rejected, pointer parked at the tail.
-        assert_eq!(ib.try_receive(msg_match(42)), RecvResult::Suspend);
+        assert_eq!(ib.try_receive(msg_match(42)), RecvResult::NoMatch);
         assert_eq!(
             ib.save_ptr(),
             2,
@@ -2372,7 +2371,7 @@ mod tests {
         let mut ib = Inbox::new();
         ib.push_message(int(1), MsgToken::Undefined);
         ib.push_signal(exit_sig(ExitReason::Normal, true));
-        assert_eq!(ib.try_receive(msg_match(99)), RecvResult::Suspend);
+        assert_eq!(ib.try_receive(msg_match(99)), RecvResult::NoMatch);
         assert_eq!(ib.save_ptr(), 2, "scanned msg(1) + skipped signal -> ptr=2");
         let (i, _sig) = ib.take_next_queued_signal().expect("a queued signal");
         assert_eq!(i, 1);
@@ -2428,9 +2427,54 @@ mod tests {
             _ => SweepAction::Keep,
         });
         assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].index, 1, "message ordinal, signals not counted");
+        assert_eq!(removed[0].term, int(2));
         assert_eq!(ib.message_len(), 2);
         assert_eq!(ib.signal_len(), 1, "signal kept in place");
+    }
+
+    #[test]
+    fn sweep_recomputes_the_signal_scan_floor() {
+        let mut ib = Inbox::new();
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_signal(exit_sig(ExitReason::Normal, true));
+        ib.push_message(int(2), MsgToken::Undefined);
+        ib.push_signal(exit_sig(ExitReason::Abnormal(int(9)), true));
+
+        // Advance the scan floor past the first signal by converting it to a
+        // message. The remaining signal is now after a three-message prefix.
+        let (index, signal) = ib.take_next_queued_signal().expect("first signal");
+        assert!(matches!(
+            signal,
+            Signal::Exit {
+                reason: ExitReason::Normal,
+                ..
+            }
+        ));
+        ib.convert_signal_in_place(index, int(100), MsgToken::Undefined);
+
+        // Removing two messages below the old physical floor shifts the
+        // remaining signal left. A stale floor would skip it (and trip the
+        // scanner's debug invariant before searching).
+        let removed: Vec<SweepRemoval<()>> = ib.sweep(|term| match term.view() {
+            ReprView::Int(1) | ReprView::Int(100) => SweepAction::Remove,
+            _ => SweepAction::Keep,
+        });
+        assert_eq!(
+            removed.iter().map(|r| r.term.clone()).collect::<Vec<_>>(),
+            vec![int(1), int(100)]
+        );
+
+        let (index, signal) = ib
+            .take_next_queued_signal()
+            .expect("signal shifted by the sweep remains visible");
+        assert_eq!(index, 1);
+        assert!(matches!(
+            signal,
+            Signal::Exit {
+                reason: ExitReason::Abnormal(_),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2561,7 +2605,7 @@ mod tests {
         let mut ib = Inbox::new();
         ib.push_message(int(1), MsgToken::Undefined);
         ib.push_message(int(2), MsgToken::Undefined);
-        assert_eq!(ib.try_receive(|_| false), RecvResult::Suspend);
+        assert_eq!(ib.try_receive(|_| false), RecvResult::NoMatch);
         assert_eq!(ib.save_ptr(), 2, "miss parks save_ptr at the tail");
         // A new message arrives cross-scheduler (staged) and is ingested.
         ib.producer().stage_message(int(3), None);
@@ -2608,7 +2652,7 @@ mod tests {
     /// `signal_floor` must stay a valid lower bound (no Signal below it) across
     /// EVERY mutation path, and scanning from the floor must yield exactly what
     /// scanning from zero would -- interleaves pushes, in-place conversions,
-    /// selective receives, message flushes, and signal takes. (The floor's
+    /// selective receives, message flushes, sweeps, and signal takes. (The floor's
     /// debug_assert oracle also runs inside every scanner call here.)
     #[test]
     fn signal_floor_stays_a_valid_lower_bound_across_every_mutation() {
@@ -2636,6 +2680,10 @@ mod tests {
         // Flush a message below the floor via the predicate path.
         inbox.push_message(msg(4), MsgToken::Undefined);
         assert!(inbox.flush_first_matching_message(|t| *t == msg(2)));
+
+        // A sweep rebuilds the physical deque and therefore recomputes the
+        // floor from the first surviving signal.
+        let _: Vec<SweepRemoval<()>> = inbox.sweep(|_| SweepAction::Keep);
 
         // Take the remaining two signals; each scan starts at the floor and
         // must still find them in arrival order.
