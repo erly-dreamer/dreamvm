@@ -1,23 +1,13 @@
 //! Error type for `erly-cluster-tokio`.
 //!
-//! [`ClusterTokioClientError`] mirrors `erly-cluster-blocking::ClusterClientError`,
-//! replacing `DistBlockingError` with `DistTokioError` and adding `DriverGone`
-//! for the async-tier case where the internal drive loop exits unexpectedly.
+//! [`ClusterTokioClientError`] is the error surface returned by every
+//! [`crate::ClusterTokioClient`] method. Session-level failures (encode,
+//! decode, bad-rpc, unexpected reply) are wrapped in the [`Cluster`]
+//! variant carrying a [`SessionError`]; the time-critical control-flow
+//! outcomes (timeout, node-down, adapter error) get dedicated variants so
+//! callers can match them without downcasting.
 //!
-//! # Variant mapping from `SessionError<A::Error>`
-//!
-//! The async drive loop in `client.rs` maps `SessionError` variants identically
-//! to the blocking sibling's `map_session_error`, with the adapter error
-//! type-erased for generic `A`.
-//!
-//! | `SessionError` variant     | `ClusterTokioClientError` variant           |
-//! |---------------------------|-------------------------------------------|
-//! | `Cluster(e)`              | `Cluster(SessionError::Cluster(e))`       |
-//! | `Adapter(e)`              | `Adapter(Box::new(e))`                    |
-//! | `Timeout`                 | `RpcTimeout { call }`                     |
-//! | `BadReply { reason }`     | `Cluster(SessionError::BadReply { .. })`  |
-//! | `BadRpc(term)`            | `Cluster(SessionError::BadRpc(term))`     |
-//! | `NodeDown { reason }`     | `NodeDown { call, reason }`               |
+//! [`Cluster`]: ClusterTokioClientError::Cluster
 
 use erly_cluster::SessionError;
 use erly_erldist::NodeDownReason;
@@ -64,8 +54,7 @@ pub enum ClusterTokioClientError {
     /// The underlying connection was lost while waiting for a reply.
     ///
     /// `call` names the `ClusterTokioClient` method that saw node-down.
-    /// `reason` mirrors `SessionError::NodeDown`'s payload: the OTP-
-    /// `nodedown_reason`-faithful coarse cause captured from the
+    /// `reason` carries the dist-layer close reason captured from the
     /// `DistEvent::Closed` event that purged the pending entry, or `None`
     /// if no `Closed` was observed in the same poll batch.
     #[error("node down during {call}")]
@@ -77,7 +66,7 @@ pub enum ClusterTokioClientError {
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
@@ -93,8 +82,6 @@ pub enum ClusterTokioClientError {
 /// - `Cluster(e)`     -> `Cluster(SessionError::Cluster(e))`
 /// - `BadReply { r }` -> `Cluster(SessionError::BadReply { reason: r })`
 /// - `BadRpc(term)`   -> `Cluster(SessionError::BadRpc(term))`
-///
-/// Public so integration tests can verify the mapping invariants directly.
 pub fn map_session_error<E>(err: SessionError<E>, call: &'static str) -> ClusterTokioClientError
 where
     E: std::error::Error + Send + Sync + 'static,

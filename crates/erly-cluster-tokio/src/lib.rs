@@ -1,39 +1,96 @@
-//! Async tokio client for BEAM-cluster introspection.
+//! Async tokio client for BEAM cluster introspection.
 //!
-//! The async counterpart of `erly-cluster-blocking`. Unlike most `-tokio`
-//! crates, `ClusterTokioClient` rolls its own async drive loop instead of
-//! wrapping `AsyncClient` -- the cluster codec returns
-//! `(PendingId, DistMessage, ReplyParser<T>)` triples rather than
-//! `RpcEnvelope`s, so the `AsyncClient` slot would not fit cleanly.
-//! See `src/client.rs` module doc for the full rationale.
+//! Connect to a remote BEAM node over the Erlang distribution protocol and
+//! query its live state asynchronously: processes, applications, ETS tables,
+//! system info, memory, supervision trees, loaded code, and the distribution
+//! layer itself. Each method is an `async` round-trip that returns a typed
+//! reply, driven over a tokio dist adapter.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! use erly_cluster_tokio::{ClusterTokioClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use erly_cluster_tokio::{
+//!     ClusterTokioClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//! };
 //! use erly_symbols::NodeName;
 //!
-//! #[tokio::main]
-//! async fn main() {
-//!     let local = HandshakeIdentity::new(
-//!         NodeName::parse("erly@127.0.0.1").unwrap(),
-//!         1,
-//!         HandshakeRole::Initiator,
-//!         DFlags::default(),
-//!     );
-//!     let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//!     let client = ClusterTokioClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).await.unwrap();
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
 //!
-//!     let pids = client.process_list().await.unwrap();
-//!     eprintln!("{} processes", pids.len());
+//! let client = ClusterTokioClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).await?;
 //!
-//!     client.close().await;
-//! }
+//! let pids = client.process_list().await?;
+//! eprintln!("{} processes", pids.len());
+//!
+//! client.close().await;
+//! # Ok(())
+//! # }
 //! ```
 //!
-//! See `docs/crates/erly-cluster-tokio.md` for scope, DoD, and design notes.
+//! ## Background
 //!
-//! Layer 7 per `crates/xtask/src/main.rs::layer_map`.
+//! This crate is the async sibling in the cluster family. The sans-io codec
+//! ([`erly_cluster`]) owns the wire shapes and reply parsers; this crate
+//! owns the connection lifecycle and the async request/reply round-trip. You
+//! call [`ClusterTokioClient::connect`], `await` methods, and get typed
+//! values back without hand-assembling RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call(Node, erlang, processes, [])` from inside a GenServer, where
+//! the caller's process is free to handle other messages while the RPC is
+//! in flight, except the reply is typed (`Vec<Pid>` rather than a raw
+//! list).
+//!
+//! If you need blocking rather than async, use `erly-cluster-blocking`. If
+//! you need full protocol control (custom transport, pooling, etc.), use
+//! the [`erly_cluster`] codec directly.
+//!
+//! ## Main entry points
+//!
+//! - [`ClusterTokioClient`] - the async client handle. Construct via
+//!   [`ClusterTokioClient::connect`] (standalone) or
+//!   [`ClusterTokioClient::with_adapter`] (pre-existing transport).
+//! - **Process verbs** (all `async`): `process_list`, `process_info`,
+//!   `registered`, `whereis`, `is_alive`.
+//! - **Application verbs**: `which_applications`, `loaded_applications`,
+//!   `supervision_tree`, `application_master`, `application_master_child`,
+//!   `count_children`.
+//! - **ETS verbs**: `ets_all`, `ets_info`, `ets_fixed`, `ets_fixation`.
+//! - **System verbs**: `system_info_one`, `memory`, `statistics`,
+//!   `schedulers_online`, `nodes`, `nodes_filtered`, `system_flag`.
+//! - **Code verbs**: `code_all_loaded`, `code_module_status_all`.
+//! - **Distribution verbs**: `net_kernel_state`, `peer_node_name`,
+//!   `net_ticktime`.
+//! - **Global verbs**: `globally_registered_names`, `whereis_globally`.
+//! - `probe` - zero-side-effect liveness check.
+//! - `close` - async shutdown.
+//! - `set_timeout` - per-RPC timeout control.
+//!
+//! The codec types are re-exported so you do not need a separate
+//! `erly-cluster` dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-cluster` - the sans-io codec. Use directly if you drive your own
+//!   transport.
+//! - `erly-cluster-blocking` - blocking sibling with the same API shape.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client holds the dist adapter and RPC correlation state
+//! behind a `tokio::sync::Mutex`; each `async` method drives a single
+//! round-trip inline and takes `&self`, so the handle is reused across
+//! calls. Concurrent calls on one client serialize on the mutex. Methods
+//! return a typed error on timeout, node-down, or an unexpected reply
+//! shape. Default per-call timeout is 5s; override with `set_timeout`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

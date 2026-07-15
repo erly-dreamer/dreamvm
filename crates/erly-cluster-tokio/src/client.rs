@@ -1,21 +1,11 @@
-//! `ClusterTokioClient` -- connection-owning async client over the cluster codec.
+//! `ClusterTokioClient`, the connection-owning async client over the cluster
+//! codec.
 //!
-//! # Why this crate does not build on `erly-rpc-tokio::AsyncClient`
-//!
-//! Most `-tokio` crates are thin newtypes over `AsyncClient<A, E>`, which owns
-//! the adapter + Rpc in a driver task and exposes `run_rpc(RpcEnvelope)` for a
-//! single round-trip.
-//!
-//! `erly-cluster`'s submodule API is different: each verb returns a
-//! `(PendingId, DistMessage, ReplyParser<T>)` triple, not an `RpcEnvelope`.
-//! The `PendingId` is allocated from `Rpc` by the verb itself; `AsyncClient`
-//! owns `Rpc` behind a channel, so we would have to reconstruct the call from
-//! module/function/args -- losing the cluster codec's per-verb reply parsers.
-//!
-//! `ClusterTokioClient` therefore holds `adapter` and `rpc` directly (behind a
-//! `tokio::sync::Mutex`) and drives each round trip with its own async loop.
-//! This mirrors `erly-cluster-blocking` and `erly-cover-blocking`, which hold
-//! state directly for analogous reasons.
+//! The client holds the dist adapter and [`Rpc`] correlation state behind a
+//! `tokio::sync::Mutex` and drives each round-trip inline. The cluster codec
+//! hands each verb back as a `(PendingId, DistMessage, ReplyParser<T>)`
+//! triple, with the reply parser bound to the specific verb; driving the
+//! round-trip inline keeps that per-verb parser in scope.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -113,8 +103,8 @@ where
     ///
     /// Composition point for non-default adapters: tests substitute a
     /// `erly_otp_harness::mock_async::MockAsyncAdapter`; Node-bound
-    /// constructors (per ADR 0025, on `erly-node-tokio`) build the adapter and
-    /// `Rpc` themselves, then call this.
+    /// constructors on `erly-node-tokio` build the adapter and `Rpc`
+    /// themselves, then call this.
     ///
     /// The default per-call timeout is [`DEFAULT_TIMEOUT`] (5s).
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
