@@ -14,13 +14,6 @@ use dreamvm_term::AtomIndex;
 /// Capped at [`DEFAULT_BACKTRACE_SIZE`](crate::DEFAULT_BACKTRACE_SIZE) frames
 /// by default. Frames are in LIFO order (most recent first).
 ///
-/// ## Capture vs materialisation
-///
-/// v0.1 frames carry resolved MFA + location data directly (no JIT at v0.1).
-/// A `materialized` flag was considered but removed: no v0.1 consumer reads
-/// it, and the JIT-debug-info materialisation path it was guarding lands at
-/// v0.4 with `dreamvm-jit-cranelift`. It will be added back then.
-///
 /// ## "No trace" sentinel
 ///
 /// Use [`StackTrace::empty()`] when no trace is needed (e.g. `exit` exceptions).
@@ -85,10 +78,8 @@ impl Default for StackTrace {
 
 /// A single stack frame: either an Erlang BEAM frame or a Rust native frame.
 ///
-/// Cross-language shape: the interpreter emits `Erlang` frames; BIFs and
-/// native hooks emit `Rust` frames. v0.1 Rust frames carry only a static
-/// name; richer DWARF-resolved shapes land at v0.2+ with the `#[bif]`
-/// macro.
+/// Cross-language shape for BEAM frames and Rust native hooks. Rust frames
+/// currently carry a static name rather than symbolized source locations.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StackFrame {
     /// An Erlang / Elixir / Gleam BEAM frame.
@@ -105,8 +96,8 @@ pub enum StackFrame {
     },
     /// A Rust native frame (BIF or runtime hook).
     ///
-    /// v0.1 shape is minimal: only a static name is carried. The
-    /// `#[bif]` macro at v0.2 will emit richer frames.
+    /// Only a static name is carried; native source locations are not
+    /// symbolized here.
     Rust {
         /// Module path or function name, e.g. `"dreamvm_bif_erlang::arith::add"`.
         name: &'static str,

@@ -2,11 +2,11 @@
 //!
 //! Pre-built exception constructors (e.g. `Exception::badarg`) need to
 //! materialise atom terms like `badarg`, `badarith`, etc. at construction
-//! time. At v0.1, no atom table is available in this crate; instead, each
-//! constructor that needs an atom takes an `&impl AtomInterner` and
+//! time. No atom table is available in this crate, so each constructor that
+//! needs an atom takes an `&impl AtomInterner` and
 //! calls it to produce the `AtomIndex`.
 //!
-//! `dreamvm-atom-table` (same layer 5) will implement this trait on its
+//! `dreamvm-atom-table` implements this trait on its
 //! `AtomTable` type. The trait lives here so that `dreamvm-error` stays
 //! decoupled from `dreamvm-atom-table` while remaining composable.
 
@@ -14,8 +14,8 @@ use dreamvm_term::AtomIndex;
 
 /// Interface for interning atom names to in-VM `AtomIndex` values.
 ///
-/// Implemented by `dreamvm-atom-table::AtomTable`. v0.1 callers pass
-/// an `&impl AtomInterner` to any `Exception` constructor that
+/// Implemented by `dreamvm-atom-table::AtomTable`. Callers pass an
+/// `&impl AtomInterner` to any `Exception` constructor that
 /// produces atom-valued terms.
 ///
 /// `intern` takes `&self` because `AtomTable` uses interior mutability

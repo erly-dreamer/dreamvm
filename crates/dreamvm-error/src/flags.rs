@@ -80,9 +80,8 @@ impl ExceptionFlags {
 
     /// Bit 7: the exception carries an argument list for the topmost frame.
     ///
-    /// Used by `erlang:error/2` and `erlang:error/3`. The argument-list
-    /// capture logic is deferred to v0.2 (no v0.1 BIF uses it); this
-    /// constant is defined for completeness and future test coverage.
+    /// Used by `erlang:error/2` and `erlang:error/3` when substituting the
+    /// supplied arguments into the top stack frame.
     ///
     /// OTP: `EXF_ARGLIST` (`error.h` line 76).
     pub const FLAG_ARGLIST: u16 = 1 << 7;

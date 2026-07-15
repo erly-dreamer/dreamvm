@@ -289,17 +289,14 @@ const _: () = {
 };
 
 impl Exception {
-    /// C4 copying-collector flip: detach every reason/stacktrace `Term` this
-    /// exception carries from the (dying) process's young/old `Region` by copying
-    /// it into the heap-independent off-heap `Box`-RAII form. An uncaught
-    /// exception ESCAPES the process boundary (returned to the scheduler caller,
-    /// propagated to linked processes), but its cons cells are arena-resident; the
-    /// process's `ProcessHeap` is dropped on exit, bulk-reclaiming those cells, so
-    /// the escaped term would dangle unless detached first (the same cross-boundary
-    /// escape message-send / ETS handle, design section 3). Call this BEFORE the
-    /// process heap is dropped. Gated to `unsafe-arena` (only meaningful under the
-    /// flip; off-heap-copying a RAII spine is a behaviour-identical no-op-shaped
-    /// deep copy otherwise, so it is feature-gated to avoid the needless copy).
+    /// Detach every reason and stacktrace term from the process arena.
+    ///
+    /// An uncaught exception can outlive the process that raised it, but its
+    /// list and tuple cells may still reside in that process's heap. Copy them
+    /// into independently owned storage before dropping the process heap. This
+    /// follows the same ownership rule as messages and ETS values that cross a
+    /// process boundary. The operation is available only with `unsafe-arena`,
+    /// where the extra copy is required.
     #[cfg(feature = "unsafe-arena")]
     pub fn detach_from_arena(&mut self) {
         let mut off = dreamvm_term::Arena::off_heap();
@@ -325,8 +322,9 @@ impl Exception {
         }
     }
 
-    /// C4 copying-collector flip: mutable references to every collectable
-    /// `Term` slot this exception carries, so a copying GC can trace + rewrite
+    /// Mutable references to every collectable term slot this exception holds.
+    ///
+    /// A copying collector uses these roots to trace and rewrite terms in place
     /// them in place when the exception is held live on a process across a
     /// collection (the in-flight `interp.exception` slot drained at slot entry,
     /// OTP's `fvalue`/`ftrace` rootset entry, `erl_gc.c` `setup_rootset`).

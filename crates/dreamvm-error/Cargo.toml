@@ -8,10 +8,9 @@ description = "BEAM exceptions, stack traces, and try/catch unwinding for DREAM"
 
 [features]
 default = []
-# C4 copying-collector flip (C2): enables `Exception::detach_from_arena`, which
-# off-heaps an escaping exception's reason/stacktrace terms before the dying
-# process's arena is reclaimed. Forwards to `dreamvm-term/unsafe-arena`. Default
-# OFF; inert with the flip off.
+# Enables the ownership helpers that detach an escaping exception before its
+# process arena is reclaimed. Forwards to `dreamvm-term/unsafe-arena` and is
+# off by default.
 unsafe-arena = ["dreamvm-term/unsafe-arena"]
 
 [dependencies]

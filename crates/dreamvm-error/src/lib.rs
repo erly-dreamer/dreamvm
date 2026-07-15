@@ -1,9 +1,11 @@
-//! `dreamvm-error`: DREAM's exception machinery.
+//! Exceptions and native-dispatch control values shared by the runtime.
 //!
 //! Owns the three-class taxonomy (`error` / `exit` / `throw`), the runtime
 //! `Exception` value, the `freason`-compatible flag layout, stack-trace
 //! capture, and the data shapes `dreamvm-interp` uses for try/catch
-//! unwinding.
+//! unwinding. It also defines the native outcome and continuation types that
+//! must cross between otherwise-independent BIF, process, and interpreter
+//! crates.
 //!
 //! ## What this crate owns
 //!
@@ -20,14 +22,16 @@
 //!   dispatch-loop unwinding that consumes it lives in `dreamvm-interp`.
 //! - [`AtomInterner`] -- the interface for materialising atom `Term`s at
 //!   exception-construction time; implemented by `dreamvm-atom-table`.
+//! - [`NativeOutcome`] and [`MailboxAwait`] -- internal BIF dispatch and
+//!   scheduler-parking requests.
+//! - [`ApplyFunContinuation`] -- shared resumable state for higher-order BIFs.
 //!
 //! ## What this crate does not own
 //!
 //! - Dispatch-loop unwinding (walking the virtual stack to the nearest
 //!   `CatchFrame`) -- that lives in `dreamvm-interp`.
 //! - Atom table management -- `dreamvm-atom-table` at the same layer.
-//! - Cross-process exit signals / link propagation -- `dreamvm-process`
-//!   at v0.2+.
+//! - Cross-process exit signals and link propagation -- `dreamvm-process`.
 //!
 //! ## Layer
 //!
@@ -165,10 +169,8 @@ pub enum SortPost {
 /// can name the type without a same-layer cycle. `dreamvm-bif-traits` already
 /// depends on `dreamvm-error`, so placing the enum here avoids that cycle.
 ///
-/// Variants are added one-per-migrated HO BIF (#54 chunks 4-5). The enum is
-/// empty for chunks 1-3 (infrastructure install); the dispatcher arm that
-/// produces a `PendingApplyFun` is wired but never reached until a BIF emits
-/// `NativeOutcome::ApplyFunCall`.
+/// Each variant names the state needed to resume one family of higher-order
+/// BIFs after its callback yields.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplyFunContinuation {
     /// `maps:update_with/3` -- single fun call on the matched entry.
@@ -322,9 +324,9 @@ pub enum ApplyFunContinuation {
 
 impl DedupState {
     /// Mutable references to every `Term` slot held in this dedup state, so a
-    /// copying GC can trace + rewrite them (C4: a parked `umerge`/`usort`
-    /// continuation's survivor terms are live roots, OTP `setup_rootset`'s
-    /// "any NIF/BIF saved arguments").
+    /// copying GC can trace and rewrite them. A parked `umerge`/`usort`
+    /// continuation's survivor terms are live roots, corresponding to the
+    /// saved NIF/BIF arguments in OTP's `setup_rootset`.
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut dreamvm_term::Term> {
         self.result.iter_mut()
     }
@@ -332,7 +334,7 @@ impl DedupState {
 
 impl MergeSortState {
     /// Mutable references to every `Term` slot held in the merge-sort control
-    /// state (the `src` and `buf` working vectors). C4 GC roots.
+    /// state (the `src` and `buf` working vectors).
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut dreamvm_term::Term> {
         self.src.iter_mut().chain(self.buf.iter_mut())
     }
@@ -341,7 +343,7 @@ impl MergeSortState {
 impl SortPost {
     /// Mutable references to every `Term` slot reachable from the post-sort
     /// handling (the in-flight `umerge` dedup survivors, or the threaded map
-    /// for `maps:iterator/2` fun-order). C4 GC roots.
+    /// for `maps:iterator/2` fun-order).
     pub fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_> {
         match self {
             SortPost::Plain => Box::new(std::iter::empty()),
@@ -357,7 +359,7 @@ impl ApplyFunContinuation {
     /// continuation holds live across a scheduler slot (its input snapshots,
     /// accumulator, fun term, and the work-in-progress output).
     ///
-    /// Under the C4 copying collector these are GC roots: the continuation
+    /// Under the copying collector these are GC roots: the continuation
     /// outlives the slot that parked it, so any cons spine it references would
     /// be reclaimed by a collection between park and resume unless the trace
     /// reaches it here. This is OTP's "any NIF/BIF saved arguments" rootset
@@ -493,25 +495,18 @@ impl ApplyFunContinuation {
         }
     }
 
-    /// C11 (the inets_probe copying-collector UAF): deep-copy every `Term` this
-    /// continuation holds into the heap-independent off-heap (`Box`-RAII) form.
+    /// Deep-copy every `Term` this continuation holds into heap-independent,
+    /// off-heap storage.
     ///
-    /// A parked higher-order-BIF continuation outlives the slot that built it and
-    /// survives MANY slot-boundary GCs while the user closure runs. Its snapshots
-    /// (`input`/`out`/`pending_elem`/`acc`/...) are word-copies that SHARE the
-    /// originating process's young arena cons cells. Rooting the continuation is
-    /// not sufficient: the trace relocates the rooted slots, but the live VM keeps
-    /// two copies of the continuation (the interp-side consumer copy and the
-    /// scheduler-side mirror) that share cells, and a snapshot element can survive
-    /// a collection still addressing a reclaimed young slab (the measured
-    /// `inets_probe` `lists:filtermap` dangle). Detaching every held `Term`
-    /// off-heap once, at park time, makes the continuation heap-INDEPENDENT -- no
-    /// subsequent collection of any process heap can relocate or reclaim it. This
-    /// is the same SE-10 / C6 / C9 boundary-detach discipline the closure-result,
-    /// spawn-arg, timer, trap-result, and signal boundaries already apply (design
-    /// section 3 cross-boundary ownership). Idempotent: an already-off-heap term's
-    /// `copy_into(off_heap)` is a no-op-shaped deep copy. Off the cons hot path
-    /// (one detach per parked HO-BIF call, not per cons).
+    /// A parked higher-order BIF continuation outlives the slot that built it
+    /// and can survive several collections while the user closure runs. Its
+    /// snapshots are word copies that share the originating process's arena
+    /// cells. Rooting one copy is insufficient because the interpreter and
+    /// scheduler hold separate continuation copies whose cells may still point
+    /// into a reclaimed young slab. Detaching once at park time makes every
+    /// saved term independent of later process-heap movement. This follows the
+    /// same boundary rule as closure results, spawn arguments, timers, trap
+    /// results, and signals. Copying an already-off-heap term remains safe.
     #[cfg(feature = "unsafe-arena")]
     pub fn detach_off_heap(&mut self) {
         let mut off = dreamvm_term::Arena::off_heap();
@@ -523,7 +518,7 @@ impl ApplyFunContinuation {
 
 /// The interpreter's outcome protocol for native BIF dispatch.
 ///
-/// This is the FULL-entry return type: the per-arity shim the `#[bif]` macro
+/// This is the dispatch-entry return type: the per-arity shim the `#[bif]` macro
 /// emits (held in [`BifRegistration::func`], typed [`BifFn`]) returns it
 /// directly, and `BifTable::dispatch` forwards it to the interpreter and JIT
 /// dispatch sites. The synchronous raise path is the
@@ -546,7 +541,7 @@ pub enum NativeOutcome {
     Return(dreamvm_term::Term),
     /// BIF raised. Folds the error path that used to be the outer
     /// `Result::Err(Exception)` into the protocol, so a dispatch site matches
-    /// ONE exhaustive enum rather than an outer `Result` around an inner one.
+    /// one exhaustive enum rather than an outer `Result` around an inner one.
     /// The macro shim maps an inner-body `Err(exc)` to this variant.
     Except(Exception),
     /// BIF cannot complete synchronously; hand the future to the dispatcher.
@@ -849,7 +844,7 @@ impl NativeOutcome {
     }
 }
 
-/// Signature for a hand-written or macro-emitted BIF shim (the FULL entry).
+/// Signature for a hand-written or macro-emitted BIF dispatch entry.
 ///
 /// Every BIF crate's dispatch table holds entries of this type. Changing
 /// this signature updates one place.
@@ -858,7 +853,7 @@ impl NativeOutcome {
 /// it now lives here because `dreamvm-error` already defines `Exception`
 /// and is a dependency of every BIF crate.
 ///
-/// Returns [`NativeOutcome`] directly (NIF-1): the outcome protocol folds the
+/// Returns [`NativeOutcome`] directly: the outcome protocol folds the
 /// synchronous-raise path into `NativeOutcome::Except`, so there is no outer
 /// `Result`. The macro shim performs that fold at the boundary (an inner-body
 /// `Err(exc)` becomes `NativeOutcome::Except(exc)`).
@@ -911,7 +906,7 @@ pub struct BifRegistration {
     /// literal or const-path cost). For size-proportional BIFs the macro sets
     /// this to `0` and supplies a `cost_fn` instead.
     pub cost: u32,
-    /// Optional size-proportional cost function (K3 Gap B).
+    /// Optional size-proportional cost function.
     ///
     /// `Some` only for BIFs whose `#[bif(cost = "...")]` is a dynamic DSL
     /// expression (references `len(argN)`). When present, the dispatch path
@@ -924,8 +919,7 @@ pub struct BifRegistration {
 
 inventory::collect!(BifRegistration);
 
-/// Post-hoc (body-computed) reduction charge for whole-term-walk BIFs (K3 Gap
-/// B residual).
+/// Post-hoc, body-computed reduction charge for whole-term-walk BIFs.
 ///
 /// Some BIFs charge reductions proportional to the *deep* size of a term --
 /// the total node count a single traversal visits (`phash2/1,2` ->
@@ -980,9 +974,7 @@ pub mod extra_reductions {
 /// Default maximum stack-trace depth.
 ///
 /// Matches OTP's `DEFAULT_BACKTRACE_SIZE` (`erts/emulator/beam/error.h:207`).
-/// The scope doc recorded an open question of 32 vs 8; this implementation
-/// resolves it at 8 to match OTP's default. Configurable at v0.2+ via
-/// `Vm::set_backtrace_depth`.
+/// The runtime can override this through its backtrace-depth configuration.
 ///
 /// OTP source: `erts/emulator/beam/error.h`, line 207:
 /// `#define DEFAULT_BACKTRACE_SIZE 8`
