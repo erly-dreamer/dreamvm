@@ -25,7 +25,7 @@ program without re-implementing the wire shape.
 The crate decides nothing about whether the script is
 *executable* (whether the modules in `primLoad` instructions
 exist on disk, whether the kernelProcess MFAs are reachable,
-whether the start order is correct) -- it surfaces the *shape*
+whether the start order is correct); it surfaces the *shape*
 of the script so consumers can layer their own validations.
 Stewardship matches the other phase-2 format crates
 (`erly-erl-ast`, `erly-beam-format`).
@@ -39,12 +39,12 @@ custom bootloader builders, embedded-system release auditors.
 References:
 
 - `~/github/erlang/otp/erts/preloaded/src/init.erl`:
-  - `eval_script/2` lines 1317-1358 -- the canonical
+  - `eval_script/2` lines 1317-1358: the canonical
     instruction interpreter; the closed set of accepted
     instruction tags (anything else fires `'unexpected
     command in bootfile'`)
 - `~/github/erlang/otp/lib/sasl/src/systools_make.erl`:
-  - `generate_script/4` lines 1209-1249 -- the canonical
+  - `generate_script/4` lines 1209-1249: the canonical
     encoder; reveals the wire-shape order
     (`{script, {Name, Vsn}, Insts}` triple, instructions
     as ETF list)
@@ -135,7 +135,7 @@ pub enum Instruction {
     /// process to start in the kernel supervision tree. `init`
     /// monitors and registers it under `Server`.
     /// `mfa` is `ApplyMfa` (carries `Vec<Term>` args), not the
-    /// workspace identity `erly_symbols::Mfa` (which carries an
+    /// `erly_symbols::Mfa` identity type (which carries an
     /// arity integer).
     KernelProcess { server: Atom, mfa: ApplyMfa },
 
@@ -233,47 +233,55 @@ as `erly-supervisor` and the rest of the phase-9.5 codecs.
   `.beam` file is malformed-at-execution-time but not
   malformed-at-parse-time. Consumers cross-reference against
   actual artefacts.
+- **`preLoaded` cross-check against the ERTS build-time preload
+  list.** The set of preloaded modules is fixed by ERTS at build
+  time; comparing the `preLoaded` instruction's payload against
+  that list catches release/runtime drift. This is the same
+  class of cross-reference-against-external-data as module/MFA
+  validation above: a reader surfaces the script's content;
+  cross-referencing against runtime or build-time facts is the
+  consumer's job.
 - **Generating boot scripts from release specs.** That is
   `erly-release`'s domain (it analyses the release graph and
   emits the script; this crate would be the verifier of the
   output).
 - **Comparing two boot scripts.** A `diff_scripts(left, right)
   -> ScriptDiff` analogue to `erly-beam-diff` is a separate
-  view crate; lands when a consumer surfaces the need.
+  crate's responsibility: `erly-beam-diff` reads one `.beam`
+  file and diffs pairs; a boot-script diff crate would do the
+  same. Reading a single script and diffing two are different
+  responsibilities.
 - **Salsa, async, logging.** Sans-io per ADR 0002. No
   incremental adapter at v0.1.
 
-### Deferred (with engineering reason)
+### Speculative ergonomics
 
-- **Typed MFA arg projection for known kernelProcess /
-  application:start_boot calls.** `application:start_boot/2`
-  always carries `[AppName, AppType]`; `kernelProcess` for
+Sugar layered on an already-complete functional surface. Not
+completeness gaps per `scope-and-completeness.md`; each waits
+for a caller to justify its shape.
+
+- **Typed MFA arg projection for known `kernelProcess` /
+  `application:start_boot` calls.** `application:start_boot/2`
+  always carries `[AppName, AppType]`; the `kernelProcess` for
   `application_controller` always carries the unwrapped
   application data. A typed projection per known call would
-  give consumers structured access without reaching into
-  `Vec<Term>`. *Engineering reason:* the set of known calls is
-  small but each requires its own typed projection plus a
-  fixture-driven test that the wire shape matches what
-  `systools` actually emits across OTP versions. Earns its
-  place when a consumer wants typed walks over the application-
-  startup section of the script.
-- **Typed `Path` enum.** Instead of resolving placeholders to
-  owned strings (see `resolve_path` / `resolve_paths` below), a
-  typed `Path` enum (`Literal(String)`, `VarSubst { var: String,
-  suffix: String }`) would let consumers pattern-match on the
-  *unresolved* structure without string parsing. *Engineering
-  reason:* the shipped `resolve_*` API covers the actual consumer
-  need (a consumer's boot driver wants resolved strings to hand to
-  the code path). A typed unresolved view earns its place when a
-  consumer wants to inspect or rewrite placeholders before
-  resolution.
-- **`preLoaded` cross-check against ERTS-side known list.**
-  The set of preloaded modules is determined by ERTS at build
-  time; comparing the `preLoaded` instruction's payload against
-  the actual ERTS preload list catches release/runtime drift.
-  *Engineering reason:* requires per-OTP-version data that is
-  not yet curated in the project; lands when a release-validator
-  consumer asks.
+  give callers structured access without reaching into
+  `Vec<Term>`. The syntactic surface (`Instruction::Apply` with
+  `ApplyMfa::args: Vec<Term>`) is complete; deciding which
+  `apply` calls are application starts is semantic analysis
+  layered on top. A typed projection is derivable from the
+  shipped data, and the shape would follow whatever a caller's
+  analysis needs.
+- **Typed `Path` enum for unresolved placeholders.** Instead of
+  resolving placeholders to owned strings (see `resolve_path` /
+  `resolve_paths`), a typed `Path` enum (`Literal(String)`,
+  `VarSubst { var: String, suffix: String }`) would let callers
+  pattern-match on the unresolved structure without string
+  parsing. The shipped `resolve_*` API covers the functional
+  need (a boot driver wants resolved strings to hand to the code
+  path). A typed unresolved view is sugar on that complete
+  surface, and the shape would follow whatever a rewriting or
+  analysis caller needs.
 
 ## Definition of done for v0.1
 
@@ -299,14 +307,13 @@ as `erly-supervisor` and the rest of the phase-9.5 codecs.
     `.erlang` script; 21 instructions; differs in `apply`
     instructions).
 
-  Two fixtures, not three -- at OTP 29 the bootstrap `start.boot`
+  Two fixtures, not three: at OTP 29 the bootstrap `start.boot`
   and `start_clean.boot` are byte-identical (Makefile-installed
   copies of the same `start_clean.rel.src` source per
   `erts/start_scripts/Makefile`), so the apparent third fixture
-  would be redundant. A third fixture covering a structurally-
-  different shape can be added when a tool builder surfaces the
-  need; the existing two cover all seven instruction tags
-  between them.
+  would be redundant. A third fixture can be added if a
+  structurally different shape surfaces; the existing two cover
+  all seven instruction tags between them.
 
   Fixtures regenerate via `cargo xtask gen-boot-script-fixtures`
   copying from `~/github/erlang/otp/bootstrap/bin/*.boot`
@@ -403,22 +410,24 @@ parsers. Std-only at the public surface plus `erly-symbols` and
    working. The catch-all is tempting because boot scripts are
    rare-write / many-read; the closed enum is honest because
    "unknown" is genuinely a "stop and think" event for any
-   consumer doing semantic analysis. v0.1 ships the closed
-   enum; revisit if a real consumer hits a forward-compat
-   pain.
-2. **Source-text rendering.** The `start.boot` ETF output has a
-   sibling `start.script` text file (the rendered tuple form;
-   `systools_make.erl` line 1230-1234 writes both). A
-   `render(script: &BootScript) -> String` would let consumers
-   produce the `.script` form from a parsed `BootScript`.
-   Earns its place when an LSP-shaped or code-gen consumer
-   surfaces.
+   caller doing semantic analysis. v0.1 ships the closed
+   enum; revisit if forward-compat pressure materializes in
+   practice.
+2. **Source-text rendering (speculative ergonomics).** The
+   `start.boot` ETF output has a sibling `start.script` text
+   file (the rendered tuple form; `systools_make.erl` lines
+   1230-1234 write both). A `render(script: &BootScript) ->
+   String` would let callers produce the `.script` form from a
+   parsed `BootScript`. The typed `BootScript` plus `to_term`
+   is the complete functional surface; a text renderer is sugar
+   on top. Not a completeness gap per
+   `scope-and-completeness.md`.
 3. **Cross-version differential testing.** Boot-script wire
    shape has been stable for decades but instruction-payload
    sub-shapes (`apply` MFA conventions, `progress` atom
    vocabulary) drift slowly. A cross-OTP-version test
    parsing the same release source's boot scripts through
-   our crate against a matrix of OTP versions would catch
+   this crate against a matrix of OTP versions would catch
    payload drift. *Trigger:* the multi-OTP fixture CI lane
    graduates to mandatory.
 
@@ -440,5 +449,5 @@ parsers. Std-only at the public surface plus `erly-symbols` and
   that want typed walks for known calls layer them on top.
 - **No `Display`-based source rendering at v0.1.** The wire
   shape and the `.script` text shape are different concerns;
-  the latter is a separate consumer-facing surface that earns
-  its place when a consumer asks (Open question 2).
+  the latter is speculative ergonomics on the complete typed
+  surface (Open question 2).
