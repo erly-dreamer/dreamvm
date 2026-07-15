@@ -2,7 +2,7 @@
 //!
 //! Each function decodes a [`Term`] reply from one companion RPC. On
 //! unexpected shapes, returns a typed [`AnchorError::UnexpectedReply`]
-//! carrying a [`TermDescription`] -- never a debug-stringified or
+//! carrying a [`TermDescription`]; never a debug-stringified or
 //! fabricated value.
 
 use std::time::Duration;
@@ -20,7 +20,7 @@ use crate::error::{ActionFailure, AnchorError, CompanionError};
 /// this envelope (`rpc.erl::execute_call/3` lines 306-323 and
 /// `rpcify_exception/1` lines 540-563). Without this guard the envelope
 /// would either decode as `Ok(_)` via fabrication or be swallowed as
-/// `UnexpectedReply` -- both discard the typed source.
+/// `UnexpectedReply`; both discard the typed source.
 fn check_badrpc<E: std::error::Error + 'static>(
     reply: &Term,
     call: &'static str,
@@ -64,13 +64,13 @@ pub fn decode_version<E: std::error::Error + 'static>(reply: Term) -> Result<u32
 /// OTP returns a charlist (list of codepoints). Parse it into a `String`
 /// then parse the OTP major version integer. A non-charlist reply or a
 /// charlist that does not parse as `u32` surfaces as `UnexpectedReply`
-/// with the original term -- we surface the actual shape we got rather
-/// than fabricate a `PeerOtpUnsupported { saw: 0 }`, because a future
-/// OTP shape like `"27.1"` or `"rc-28"` is something we have not seen
-/// and the consumer deserves the real term, not a fabricated zero.
-/// `PeerOtpUnsupported` is reserved for the case where the parsed
-/// major is genuinely outside the bundled `for_otp_major` matrix --
-/// that check lives in the caller (`Anchor::install`), not here.
+/// with the original term; we surface the actual shape we got rather than
+/// fabricate a `PeerOtpUnsupported { saw: 0 }`, because a future OTP shape
+/// like `"27.1"` or `"rc-28"` is something we have not seen and the
+/// consumer deserves the real term, not a fabricated zero.
+/// `PeerOtpUnsupported` is reserved for the case where the parsed major
+/// is genuinely outside the bundled `for_otp_major` matrix: that check
+/// lives in the caller (`Anchor::install`), not here.
 pub fn decode_otp_release<E: std::error::Error + 'static>(
     reply: Term,
     _supported_range: (u32, u32),
@@ -277,10 +277,8 @@ fn map_cleanup_error<E: std::error::Error + 'static>(
 /// `Vec<ActionFailure>`.
 ///
 /// Fails loud on malformed entries (an entry that is not a 2-tuple)
-/// rather than silently dropping them: the decoder discipline across
-/// this crate -- and the project pitfall "coerce-on-malformed-input
-/// antipattern" -- says we surface an `UnexpectedReply` carrying the
-/// offending term rather than fabricating an empty / truncated
+/// rather than silently dropping them: an `UnexpectedReply` carrying the
+/// offending term is surfaced instead of a fabricated empty or truncated
 /// failure list.
 ///
 /// Returns `Ok(vec![])` for `Nil` (the legitimate empty list) and

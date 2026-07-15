@@ -1,10 +1,10 @@
-//! Peer-side cleanup-on-disconnect primitive for the erly toolbox.
+//! Peer-side cleanup-on-disconnect primitive for BEAM nodes.
 //!
-//! A tool builder installs an [`Anchor`] on a connected BEAM peer with a list
-//! of typed [`CleanupAction`]s; when the dist channel drops -- for any reason,
-//! including `kill -9` of the consumer, network breakage, or orderly shutdown
-//! -- a companion-side process detects the loss via `erlang:monitor_node/2`
-//! and runs the registered actions.
+//! Install an [`Anchor`] on a connected BEAM peer with a list of typed
+//! [`CleanupAction`]s. When the distribution channel drops for any reason
+//! (consumer crash, network break, orderly shutdown), a companion process
+//! on the peer detects the loss via `erlang:monitor_node/2` and runs the
+//! registered actions.
 //!
 //! ## Quick start
 //!
@@ -17,8 +17,7 @@
 //!
 //! # fn example(rpc: &mut Rpc, adapter: &mut erly_erldist_blocking::DistConnection) {
 //! let local_node = NodeName::parse("tool@127.0.0.1").unwrap();
-//! let table_name = Atom::from_utf8(b"my_table").unwrap();
-//! let actions = vec![CleanupAction::DeleteEtsTable(table_name)];
+//! let actions = vec![CleanupAction::DeleteEtsTable(Atom::known("my_table"))];
 //!
 //! let anchor = Anchor::install(
 //!     rpc,
@@ -29,17 +28,54 @@
 //! )
 //! .expect("install anchor");
 //!
-//! // When anchor drops without explicit cleanup_now(), the peer-side
-//! // process runs actions on {nodedown, _}. For explicit cleanup:
+//! // Run cleanup explicitly when done. If you drop the handle instead,
+//! // the peer-side process runs the actions when it sees {nodedown, _}.
 //! anchor.cleanup_now(Duration::from_secs(5)).expect("cleanup");
 //! # }
 //! ```
 //!
-//! See `docs/crates/erly-anchor.md` for scope, behavioural guarantees,
-//! install failure semantics, and design notes.
+//! ## Background
 //!
-//! Layer 6 per `crates/xtask/src/main.rs::layer_map`. Lifecycle-oriented
-//! single crate; ADR 0017 sans-io / -live split does not apply.
+//! This crate gives a Rust tool builder a typed handle for the "revert this
+//! if I vanish" pattern. The BEAM equivalent is a monitor-linked process
+//! that runs a cleanup function on `{nodedown, Node}`; this crate ships
+//! that companion process (bundled as `.beam` bytes via
+//! `erly-companion-beams`) and drives the install, update, ping, and
+//! cleanup RPCs from Rust.
+//!
+//! The handle borrows the caller's `Rpc` state machine and [`Adapter`] for
+//! the lifetime of the install; it does not own the connection.
+//!
+//! ## Main entry points
+//!
+//! - [`Anchor`] - the live handle. Construct via [`Anchor::install`].
+//! - [`CleanupAction`] - the typed action list: delete an ETS table, stop
+//!   the tracer, uncover a module, unregister a name, or apply an
+//!   arbitrary MFA.
+//! - [`Anchor::update`] - replace the action list on a live anchor.
+//! - [`Anchor::ping`] - confirm the peer-side process is alive.
+//! - [`Anchor::cleanup_now`] - run the actions immediately and exit.
+//! - [`Anchor::dismiss`] - exit the peer-side process without running the
+//!   actions.
+//! - [`min_cleanup_timeout`] - shortest caller-side timeout that still
+//!   lets the companion report cleanup completion.
+//!
+//! ## Related crates
+//!
+//! - `erly-anchor-tokio` - async sibling with the same API shape.
+//! - `erly-companion-beams` - the bundled `.beam` bytes this crate loads
+//!   onto the peer.
+//! - `erly-rpc`, `erly-erldist` - the RPC and distribution layer the
+//!   handle drives.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Blocking. The handle borrows an `Rpc` and an [`Adapter`] supplied by
+//! the caller; each method is a synchronous round-trip. There is no
+//! internal thread and no internal socket. The crate does not own the
+//! connection lifecycle, and the bundled companion must match the peer's
+//! OTP major version (see [`erly_companion_beams`] for the supported
+//! range).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -51,12 +87,12 @@ pub mod error;
 mod types;
 
 pub use anchor::{Anchor, MIN_COMPANION_VERSION, min_cleanup_timeout};
-/// Re-exported for `erly-cover-blocking` (and future live-family consumers) that
-/// stash only the `anchor_pid` rather than the full `Anchor` handle to avoid
-/// borrow co-ownership with the session. The session calls `cleanup_anchor`
-/// and `update_anchor` directly from the stashed pid; re-exporting the
-/// argument builders avoids duplicating the 3-line term-building in each
-/// consumer.
+/// Argument builders re-exported for sibling crates (for example
+/// `erly-cover-blocking`) that stash only the `anchor_pid` rather than the
+/// full [`Anchor`] handle, to avoid sharing it across a session. Those
+/// consumers call `cleanup_anchor` / `update_anchor` over RPC directly;
+/// re-exporting the builders avoids duplicating the wire-shape
+/// construction in each one.
 pub use encoding::{args_cleanup_anchor, args_update_anchor};
 pub use erly_erldist::Adapter;
 pub use error::{

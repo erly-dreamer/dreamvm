@@ -14,7 +14,7 @@ use erly_symbols::Atom;
 /// companion's `run_actions/1` interpreter is closed over this set; arbitrary
 /// Erlang code cannot be injected.
 ///
-/// Wire encoding per `docs/crates/erly-anchor.md` Wire-shape protocol:
+/// Wire encoding:
 /// - `UncoverModule(m)` -> `{uncover, m}`
 /// - `StopTracer` -> `stop_tracer`
 /// - `UnregisterName(n)` -> `{unregister_name, n}`

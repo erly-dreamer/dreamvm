@@ -1,7 +1,8 @@
 //! Error types for `erly-anchor`.
 //!
-//! The canonical [`TermDescription`] type is re-exported from `erly-etf`
-//! per AGENTS.md's pitfall note -- no local redefinition.
+//! [`TermDescription`] is re-exported from `erly-etf` so consumers
+//! pattern-matching [`AnchorError::UnexpectedReply`] can name the type
+//! without adding `erly-etf` as a direct dependency.
 
 use erly_etf::Term;
 use erly_rpc::SpawnNotNegotiated;
@@ -40,9 +41,9 @@ pub use erly_etf::TermDescription;
 /// the scaled reply timeout for what would actually be a huge
 /// cleanup list.
 ///
-/// In practice this is unreachable -- registered action counts are
-/// small -- but the guard is the documentation: the wire type is
-/// `i32`, not `usize`. Returned by [`crate::args_cleanup_anchor`]
+/// In practice this is unreachable (registered action counts are
+/// small), but the guard is documentation: the wire type is `i32`,
+/// not `usize`. Returned by [`crate::args_cleanup_anchor`]
 /// when its `action_count` does not fit `i32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("action_count {action_count} exceeds i32::MAX")]
@@ -66,9 +67,9 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     #[error("companion error: {0}")]
     Companion(#[source] CompanionError),
 
-    /// The remote `rex` process returned `{badrpc, Reason}` --
-    /// `nodedown`, `undef` (companion not loaded), `system_limit`
-    /// on spawn, or a caught exception. Carries the call label and
+    /// The remote `rex` process returned `{badrpc, Reason}`
+    /// (`nodedown`, `undef` for an unloaded companion, `system_limit`
+    /// on spawn, or a caught exception). Carries the call label and
     /// the raw reason term verbatim so consumers can downcast for
     /// programmatic recovery.
     ///
@@ -93,8 +94,8 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     /// abandoned. `Status::Unknown` means the dist channel closed before
     /// the reply arrived.
     ///
-    /// NOTE: a timeout is no longer represented here; it surfaces as
-    /// [`AnchorError::Timeout`] instead, with the call label attached.
+    /// A timeout is represented by [`AnchorError::Timeout`] (with the
+    /// call label attached), not by this variant.
     #[error("rpc did not complete: {0:?}")]
     Rpc(erly_rpc::Status),
 
@@ -116,10 +117,10 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     #[error("adapter transport failed: {0}")]
     Adapter(#[source] E),
 
-    /// Spawn was not negotiated for this connection but an erpc call
-    /// was attempted when building the install / update / ping /
-    /// cleanup RPC. The wire layer never triggers this for standard
-    /// RPC calls (ADR 0012).
+    /// Spawn was not negotiated for this connection but the RPC layer
+    /// needed it while building the install / update / ping / cleanup
+    /// request. Standard `rex` RPC calls do not require spawn and do not
+    /// trigger this.
     #[error("rpc encode failed: {0}")]
     SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
@@ -141,8 +142,9 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     /// peer-side process, but the reply path failed before the Rust
     /// side observed `{ok, AnchorPid}`. The peer-side anchor is alive
     /// (or has already run its cleanup on disconnect) and is untracked
-    /// from the Rust side. See *Install failure semantics* in the scope
-    /// doc.
+    /// from the Rust side. The peer-side process monitors the
+    /// distribution channel and runs the registered actions when it
+    /// goes down.
     #[error("install completed on peer but reply was lost; orphan state: {last_known_state:?}")]
     OrphanedInstall {
         /// What the Rust side knows about the peer-side process state.
@@ -240,8 +242,10 @@ pub enum CompanionError {
         reason: Term,
     },
 
-    /// The peer already had a `erly_companion` loaded with a different
-    /// `vsn` than this build ships, and the peer refused to overwrite it.
+    /// The peer already has an `erly_companion` loaded whose version
+    /// differs from the one this build ships. The existing module is
+    /// left untouched: install probes the version before loading and
+    /// aborts on mismatch rather than overwriting a working companion.
     #[error("companion version mismatch: peer has vsn {peer_vsn}, we need {our_vsn}")]
     CompanionVsnMismatch {
         /// The version number reported by the already-loaded companion.
@@ -251,8 +255,8 @@ pub enum CompanionError {
     },
 
     /// The peer attempted to load the companion module but the module
-    /// is not present afterwards -- either the load failed silently or
-    /// a concurrent code-purge raced it. Distinct from
+    /// is not present afterwards: either the load failed silently or a
+    /// concurrent code-purge raced it. Distinct from
     /// [`CompanionError::CompanionVsnMismatch`], which fires only when
     /// the peer reports a concrete version that differs from ours.
     ///
@@ -261,9 +265,9 @@ pub enum CompanionError {
     /// `{badrpc, {'EXIT', {undef, _}}}` (module not loaded), the
     /// bundled `.beam` was sent via `code:load_binary/3` and the load
     /// reply reported `{module, erly_companion}`, but the follow-up
-    /// version probe STILL returned the `undef` shape. No concrete
-    /// `peer_vsn` is fabricated -- the condition is "no version
-    /// reported," not "wrong version reported."
+    /// version probe still returned the `undef` shape. No concrete
+    /// `peer_vsn` is fabricated; the condition is "no version
+    /// reported", not "wrong version reported."
     #[error("companion not loaded after load attempt; we need vsn {our_vsn}")]
     CompanionNotLoaded {
         /// The version this build expects (`COMPANION_PROTOCOL_VSN`).
@@ -296,12 +300,13 @@ pub enum CompanionError {
     /// The peer's cleanup reply did not arrive within the budgeted window,
     /// but the cleanup may still be running on the peer.
     ///
-    /// The companion's `request_reply_cleanup` timeout fired before the
-    /// anchor process sent its reply. The anchor process continues executing
-    /// actions after the timeout fires; it will complete and exit normally
-    /// once all actions have run or hit their per-action cap.
+    /// The companion's receive window for the cleanup reply expired
+    /// before the anchor process sent its reply. The anchor process
+    /// continues executing actions after the timeout fires; it completes
+    /// and exits normally once all actions have run or hit their
+    /// per-action cap.
     ///
-    /// **Recovery**: poll / retry after a delay rather than treating this
+    /// **Recovery**: poll or retry after a delay rather than treating this
     /// as a permanent failure. The peer-side state is not corrupted; the
     /// cleanup is in progress.
     #[error("cleanup reply timeout: peer may still be running actions (elapsed: {elapsed:?})")]

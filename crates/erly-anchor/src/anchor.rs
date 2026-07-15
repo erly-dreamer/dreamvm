@@ -1,7 +1,7 @@
-//! `Anchor<A>` -- peer-side cleanup-on-disconnect handle.
+//! [`Anchor`] handle: peer-side cleanup-on-disconnect primitive.
 //!
-//! Owns the peer-side anchor pid, borrows the `Rpc` state machine and
-//! `Adapter` for the lifetime of the install. The peer-side process is
+//! Owns the peer-side anchor pid and borrows the `Rpc` state machine and
+//! [`Adapter`] for the lifetime of the install. The peer-side process is
 //! the authoritative cleanup mechanism; this handle is the user-facing
 //! API for `update` / `ping` / `cleanup_now`.
 
@@ -36,12 +36,11 @@ pub const MIN_COMPANION_VERSION: u32 = COMPANION_PROTOCOL_VSN;
 /// registered actions.
 ///
 /// The companion enforces a per-action 5 s cap plus a 1 s dispatch margin
-/// (matching `ACTION_TIMEOUT_MS` and `DISPATCH_MARGIN_MS` in
-/// `crates/erly-companion-beams/companion/erly_companion.erl`'s
-/// `reply_timeout_for/1`). A caller-side timeout shorter than this
-/// guarantees the caller times out before the companion can report
-/// [`CompanionError::CleanupTimeoutStillRunning`], collapsing useful
-/// recovery signal into a generic caller-side timeout.
+/// (the `ACTION_TIMEOUT_MS` and `DISPATCH_MARGIN_MS` constants behind
+/// `reply_timeout_for/1` on the peer side). A caller-side timeout shorter
+/// than this guarantees the caller times out before the companion can
+/// report [`CompanionError::CleanupTimeoutStillRunning`], collapsing
+/// useful recovery signal into a generic caller-side timeout.
 ///
 /// [`Anchor::cleanup_now`] rejects timeouts shorter than this with
 /// [`AnchorError::CleanupTimeoutTooShort`].
@@ -361,7 +360,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
 }
 
 impl<A: Adapter> Drop for Anchor<'_, A> {
-    /// Best-effort fire-and-forget. Does not issue an RPC -- the peer-side
+    /// Best-effort fire-and-forget. Does not issue an RPC: the peer-side
     /// anchor process owns the cleanup-on-disconnect contract. The Rust
     /// handle going out of scope does not by itself drop the dist channel;
     /// the consumer's connection lifecycle owns that.
@@ -397,7 +396,7 @@ fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), AnchorE
 ///   closes before the reply arrives.
 /// - `Err(AnchorError::Timeout { call })` when the caller-side deadline
 ///   expires. `Rpc::cancel` runs before the error is returned, so the
-///   pending entry and its alias-index entry are gone -- a follow-up
+///   pending entry and its alias-index entry are gone; a follow-up
 ///   `poll` returns `Status::Unknown`, not `Status::Pending`.
 fn drive_pending<A: Adapter>(
     adapter: &mut A,
@@ -413,16 +412,17 @@ fn drive_pending<A: Adapter>(
     })
 }
 
-/// Drive the install_anchor pending with orphan-aware error semantics.
+/// Drive the `install_anchor` pending with orphan-aware error semantics.
 ///
 /// If the reply arrives, decode it normally. If the connection closes
 /// (`Status::Unknown`) before the reply arrives, return
 /// `OrphanedInstall { last_known_state: DisconnectFired }`. If the
-/// receive times out, return `OrphanedInstall { last_known_state: Unknown }`.
+/// receive times out, return
+/// `OrphanedInstall { last_known_state: Unknown }`.
 ///
-/// Note on the `|`-joined match arm pitfall (AGENTS.md): the disconnect
-/// and timeout paths are written as separate arms to avoid swallowing
-/// real errors with a guard.
+/// The disconnect and timeout paths are separate match arms rather than a
+/// single `|`-joined arm with a guard, so a real adapter error is not
+/// swallowed alongside the timeout path.
 fn drive_install_pending<A: Adapter>(
     adapter: &mut A,
     rpc: &mut Rpc,
@@ -511,8 +511,8 @@ fn drive_install_pending<A: Adapter>(
 enum ProbeOutcome {
     /// Companion responded with a version integer.
     Loaded { peer_vsn: u32 },
-    /// Companion responded with `{badrpc, {'EXIT', {undef, _}}}` --
-    /// the module is not loaded on the peer.
+    /// Companion responded with `{badrpc, {'EXIT', {undef, _}}}`,
+    /// meaning the module is not loaded on the peer.
     NotLoaded,
 }
 
@@ -551,7 +551,7 @@ fn probe_companion_version<A: Adapter>(
     }
 }
 
-/// `true` when `reason` matches `{'EXIT', {undef, _}}` -- the inner
+/// `true` when `reason` matches `{'EXIT', {undef, _}}`, the inner
 /// shape that OTP's `rpc:call/4` produces for a call to an undefined
 /// module (`code_server` raises `undef`, `rpcify_exception/1` wraps it
 /// with the `EXIT` envelope).

@@ -1,8 +1,6 @@
 //! Argument encoders for `erly_companion` RPC calls.
 //!
-//! Each function builds the `args` [`Term`] for one of the five companion
-//! RPCs. The wire shapes are documented in `docs/crates/erly-anchor.md`
-//! (Wire-shape protocol section).
+//! Each function builds the `args` [`Term`] for one companion RPC.
 
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid};
@@ -66,10 +64,10 @@ pub fn args_version() -> Term {
 /// Build the `args` term for `code:load_binary/3`.
 ///
 /// `code:load_binary(Module, Filename, Binary)` where Module is the atom
-/// `erly_companion`, Filename is a charlist `"erly_companion.beam"` (OTP's
-/// `code:load_binary/3` guard is `is_list(File) orelse is_atom(File)` at
-/// `kernel/src/code.erl:668`; we pass the charlist form), and Binary is
-/// the raw `.beam` bytes.
+/// `erly_companion`, Filename is a charlist `"erly_companion.beam"`
+/// (`code:load_binary/3` accepts a charlist or atom filename per its
+/// `is_list(File) orelse is_atom(File)` guard in `code.erl`; we pass the
+/// charlist form), and Binary is the raw `.beam` bytes.
 pub fn args_load_binary(bytes: &'static [u8]) -> Term {
     let module = atom("erly_companion");
     let filename = charlist("erly_companion.beam");
@@ -116,10 +114,10 @@ pub fn args_ping_anchor(anchor_pid: &Pid) -> Term {
 /// do not false-timeout while the peer is still running cleanup.
 ///
 /// Returns [`ActionCountOverflow`] if `action_count` does not fit in
-/// `i32` (the wire width the companion expects). In practice
-/// unreachable -- registered action counts are small -- but the guard
-/// is the documentation: silent truncation would either underflow or
-/// wrap to a tiny value, collapsing the scaled reply timeout.
+/// `i32` (the wire width the companion expects). In practice unreachable
+/// (registered action counts are small), but the guard is documentation:
+/// silent truncation would underflow or wrap to a tiny value, collapsing
+/// the scaled reply timeout.
 pub fn args_cleanup_anchor(
     anchor_pid: &Pid,
     action_count: usize,
