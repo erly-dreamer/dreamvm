@@ -20,7 +20,6 @@
 //! through the matching `parse_*_reply` decoder, and asserts the typed
 //! result against the scenario's declared shape.
 //!
-//! See ADR 0008 for the oracle discipline.
 
 use serde::{Deserialize, Serialize};
 
@@ -90,7 +89,7 @@ fn parse_line(input: &PortInfoInput, line: &str) -> Result<PortInfoEntry, String
 ///
 /// Requires the `mise.toml`-pinned OTP installed (`mise install`). The
 /// probe opens and queries a live `cat` port; no peer node or `epmd` is
-/// needed. See ADR 0008.
+/// needed.
 pub fn gen_port_info_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(PROBE_REL);

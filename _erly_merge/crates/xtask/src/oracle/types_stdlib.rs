@@ -686,7 +686,7 @@ fn emit_signature(ctx: &TypeCtx, spec: &erly_spec_lower::LoweredSpec) -> Result<
 /// reconstructs `t` against `ctx`.
 ///
 /// Walks `ctx.kind(t)` and matches every [`TypeKind`] / [`AtomKind`]
-/// variant. Any variant that cannot be reconstructed faithfully returns
+/// variant. Any variant that cannot be reconstructed returns an `Err`
 /// an `Err` rather than emitting a lossy approximation (per the
 /// no-fabrication discipline).
 ///

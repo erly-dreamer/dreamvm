@@ -61,7 +61,6 @@ fn parse_appup_line(input: &AppupInput, line: &str) -> Result<AppupEntry, String
 /// `oracles/appup/inputs.toml`.
 ///
 /// Requires OTP (`escript`) on `PATH` (pinned via `mise.toml`).
-/// See ADR 0008.
 pub fn gen_appup_fixtures() -> Result<(), String> {
     let dir = xtask_dir();
     let workspace_root = dir

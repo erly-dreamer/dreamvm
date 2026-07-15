@@ -11,7 +11,6 @@
 //! Rust side) keeps erly-io-lib dependency-free of any source parser: it
 //! depends only on `erly-etf`, which decodes the committed hex.
 //!
-//! See ADR 0008.
 
 use std::process::Command;
 
@@ -78,7 +77,7 @@ fn parse_io_lib_line(input: &IoLibInput, line: &str) -> Result<IoLibEntry, Strin
 /// `oracles/io-lib/probe.erl` over the curated cases in
 /// `oracles/io-lib/inputs.toml`.
 ///
-/// Requires OTP (`escript`) on `PATH` (pinned via `mise.toml`). See ADR 0008.
+/// Requires OTP (`escript`) on `PATH` (pinned via `mise.toml`).
 pub fn gen_io_lib_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(IO_LIB_PROBE_REL);

@@ -88,7 +88,7 @@ fn parse_rpc_line(input: &RpcInput, line: &str) -> Result<RpcEntry, String> {
 /// `oracles/rpc/probe.erl` against real OTP `erl` subprocesses.
 ///
 /// Requires OTP (`escript`, `erl`, `epmd`) on `PATH` (pinned via
-/// `mise.toml`). See ADR 0008.
+/// `mise.toml`).
 pub fn gen_rpc_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(RPC_PROBE_REL);

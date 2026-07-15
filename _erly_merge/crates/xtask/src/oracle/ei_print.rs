@@ -411,7 +411,7 @@ fn compile_probe(
 /// `Term` corpus built in this module.
 ///
 /// Requires the mise-pinned OTP (for `libei` headers + archive) and a
-/// C compiler (`cc`, or `$CC`). See ADR 0008.
+/// C compiler (`cc`, or `$CC`).
 pub fn gen_ei_print_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe_src = dir.join(EI_PRINT_PROBE_REL);

@@ -60,7 +60,6 @@ fn parse_relup_line(input: &RelupInput, line: &str) -> Result<RelupEntry, String
 /// `oracles/relup/inputs.toml`.
 ///
 /// Requires OTP (`escript`) on `PATH` (pinned via `mise.toml`).
-/// See ADR 0008.
 pub fn gen_relup_fixtures() -> Result<(), String> {
     let dir = xtask_dir();
     let workspace_root = dir

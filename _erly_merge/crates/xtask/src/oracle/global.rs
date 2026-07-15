@@ -18,7 +18,6 @@
 //! `parse_*_reply` decoder, and asserts typed results against the scenario's
 //! declared inputs.
 //!
-//! See ADR 0008 for the oracle discipline.
 
 use serde::{Deserialize, Serialize};
 
@@ -86,7 +85,7 @@ fn parse_line(input: &GlobalInput, line: &str) -> Result<GlobalEntry, String> {
 ///
 /// Requires the `mise.toml`-pinned OTP installed (`mise install`), a
 /// reachable `epmd` (the probe launches a daemon), and the `peer` module
-/// (available since OTP 25). See ADR 0008.
+/// (available since OTP 25).
 pub fn gen_global_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(PROBE_REL);

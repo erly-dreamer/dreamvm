@@ -1,7 +1,7 @@
 //! Oracle generation: drives canonical implementations against
 //! curated input sets and writes the committed oracle files.
 //!
-//! See ADR 0008 for the discipline. Per-language probe sources
+//! Per-language probe sources
 //! (`oracles/<crate>/probe.erl`, `probe.exs`, etc.) and curated
 //! input lists (`oracles/<crate>/inputs.toml`) live alongside this
 //! module so each language's logic stays in its own file.

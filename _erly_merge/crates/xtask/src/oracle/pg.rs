@@ -26,7 +26,7 @@
 //! byte-equal pids: it decodes the pids from the captured bytes and checks
 //! that the returned `Vec<Pid>` length matches the expected count. This is
 //! self-consistent (same captured bytes, same pids) and stable across
-//! regenerations. See ADR 0008 for the oracle discipline.
+//! regenerations.
 
 use serde::{Deserialize, Serialize};
 
@@ -96,7 +96,7 @@ fn parse_line(input: &PgInput, line: &str) -> Result<PgEntry, String> {
 /// long-lived member pids, and captures the raw `rpc:call` reply for each
 /// scenario. Requires the `mise.toml`-pinned OTP installed (`mise install`),
 /// a reachable `epmd` (the probe launches a daemon), and the `peer` module
-/// (available since OTP 25). See ADR 0008.
+/// (available since OTP 25).
 pub fn gen_pg_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(PROBE_REL);

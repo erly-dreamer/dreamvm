@@ -6,7 +6,6 @@
 //!   - `<name>.cmodule.etf.hex` -- hex-encoded `term_to_binary/1` of the c_module
 //!   - `<name>.core.txt`        -- `core_pp:format/1` of the c_module
 //!
-//! See ADR 0008.
 
 use std::fs;
 use std::process::Command;

@@ -137,7 +137,7 @@ fn compile_probe(
 /// snippets in `oracles/ei-term/inputs.toml`.
 ///
 /// Requires the mise-pinned OTP (for `libei` headers + archive) and a
-/// C compiler (`cc`, or `$CC`). See ADR 0008.
+/// C compiler (`cc`, or `$CC`).
 pub fn gen_ei_term_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe_src = dir.join(EI_TERM_PROBE_REL);

@@ -18,12 +18,11 @@
 //! The Rust oracle test (`crates/erly-config/tests/oracle.rs`) decodes
 //! the captured `reply_hex` via erly-etf, projects it to the
 //! init-visible `(name, [args])` flag list, and asserts that
-//! `parse_vm_args` over the same fixture recovers those flags faithfully
+//! `parse_vm_args` over the same fixture recovers those flags
 //! (leading `-` stripped, args grouped, source order preserved). The
 //! `content` is committed alongside so the test re-parses the exact
 //! bytes OTP saw.
 //!
-//! See ADR 0008 for the oracle discipline.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -90,7 +89,7 @@ fn parse_line(input: &VmArgsInput, line: &str) -> Result<VmArgsEntry, String> {
 ///
 /// Requires the `mise.toml`-pinned OTP installed (`mise install`). Each
 /// fixture boots a child `erl -args_file <file>` and captures
-/// `init:get_arguments/0`. See ADR 0008.
+/// `init:get_arguments/0`.
 pub fn gen_vm_args_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(PROBE_REL);

@@ -116,7 +116,7 @@ fn parse_erldist_line(input: &ErldistInput, line: &str) -> Result<ErldistEntry, 
 /// `oracles/erldist/probe.erl` against real OTP `erl` subprocesses.
 ///
 /// Requires OTP (`escript`, `erl`, `epmd`) on `PATH` (pinned via
-/// `mise.toml`). See ADR 0008.
+/// `mise.toml`).
 pub fn gen_erldist_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(ERLDIST_PROBE_REL);

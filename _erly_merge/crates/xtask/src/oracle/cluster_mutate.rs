@@ -15,7 +15,6 @@
 //! the captured `reply_hex` bytes with erly-etf, feeds them through the
 //! matching inline reply parser, and asserts typed results.
 //!
-//! See ADR 0008 for the oracle discipline.
 
 use serde::{Deserialize, Serialize};
 
@@ -93,7 +92,7 @@ fn parse_line(input: &ClusterMutateInput, line: &str) -> Result<ClusterMutateEnt
 ///
 /// Requires the `mise.toml`-pinned OTP installed (`mise install`), a
 /// reachable `epmd` (the probe launches a daemon), and the `peer` module
-/// (available since OTP 25). See ADR 0008.
+/// (available since OTP 25).
 pub fn gen_cluster_mutate_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(PROBE_REL);

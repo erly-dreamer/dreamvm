@@ -5,7 +5,7 @@
 //! `peer` module. Node A runs the OTP `pg` scope; we drive a join/leave
 //! sequence on it. Node B captures, in two passes:
 //!
-//!   1. The exact protocol terms A sends to a faithful recorder peer
+//!   1. The exact protocol terms A sends to a recorder peer
 //!      registered under the scope name (`discover` / `local_data` / `update`),
 //!      as `term_to_binary` hex.
 //!   2. The membership a *real* OTP B scope converges to after the same A
@@ -21,7 +21,7 @@
 //! protocol *message tags / shapes*, not byte-equal pids across passes. The
 //! Rust test checks `PgHost`'s members against the pids carried in the same
 //! captured bytes (identity is self-consistent there) and checks the group
-//! cardinality against OTP-B. See ADR 0008.
+//! cardinality against OTP-B.
 
 use serde::{Deserialize, Serialize};
 
@@ -92,7 +92,7 @@ fn parse_line(input: &PgHostInput, line: &str) -> Result<PgHostEntry, String> {
 /// Requires the `mise.toml`-pinned OTP installed (`mise install`) and an
 /// `epmd` reachable (the probe launches a daemon). The `pg` /
 /// `data_publisher` protocol form is OTP 29+, so the canonical pin must be
-/// OTP 29 or later. See ADR 0008.
+/// OTP 29 or later.
 pub fn gen_pg_host_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(PROBE_REL);

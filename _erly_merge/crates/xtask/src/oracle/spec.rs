@@ -72,7 +72,7 @@ fn parse_spec_line(input: &SpecInput, line: &str) -> Result<SpecEntry, String> {
 /// Regenerate the erly-spec structural oracle by driving
 /// `oracles/spec/probe.erl` over the curated Erlang source modules in
 /// `oracles/spec/inputs.toml`. Requires OTP on `PATH` (pinned via
-/// `mise.toml`). See ADR 0008.
+/// `mise.toml`).
 pub fn gen_spec_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(SPEC_PROBE_REL);

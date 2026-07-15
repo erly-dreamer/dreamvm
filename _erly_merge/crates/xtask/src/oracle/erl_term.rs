@@ -62,7 +62,6 @@ fn parse_erl_term_line(input: &ErlTermInput, line: &str) -> Result<ErlTermEntry,
 /// `oracles/erl-term/inputs.toml`.
 ///
 /// Requires OTP (`escript`) on `PATH` (pinned via `mise.toml`).
-/// See ADR 0008.
 pub fn gen_erl_term_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(ERL_TERM_PROBE_REL);

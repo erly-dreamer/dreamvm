@@ -28,7 +28,6 @@
 //! specific); the test verifies SHAPE (which StartedKind, which NameDomain,
 //! whether name is Some/None) rather than pinning the exact atom value.
 //!
-//! See ADR 0008 for the oracle discipline.
 
 use serde::{Deserialize, Serialize};
 
@@ -104,7 +103,7 @@ fn parse_line(input: &NetKernelInput, line: &str) -> Result<NetKernelEntry, Stri
 ///
 /// Requires the `mise.toml`-pinned OTP installed (`mise install`), a
 /// reachable `epmd` (the probe launches a daemon), and the `peer` module
-/// (available since OTP 25). See ADR 0008.
+/// (available since OTP 25).
 pub fn gen_net_kernel_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(PROBE_REL);

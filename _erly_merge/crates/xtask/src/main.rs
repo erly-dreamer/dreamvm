@@ -1,4 +1,77 @@
-//! xtask: repository maintenance commands for the erly workspace.
+//! Repository maintenance commands for the erly workspace.
+//!
+//! Run the CI gates, regenerate differential-test oracles and fixtures
+//! against the pinned OTP/Elixir/Gleam toolchain, and check internal
+//! scope-doc coherence. Invoked as `cargo xtask <subcommand>` via the
+//! alias in `.cargo/config.toml`.
+//!
+//! ```text
+//! # run every CI gate locally, stopping at the first failure
+//! cargo xtask preflight
+//!
+//! # regenerate a differential oracle against the pinned OTP
+//! cargo xtask gen-etf-oracle
+//!
+//! # verify a committed corpus has not drifted
+//! cargo xtask check-types-stdlib
+//! ```
+//!
+//! # Background
+//!
+//! `xtask` is the Cargo convention for repo-specific automation: a
+//! binary crate aliased as `cargo xtask` that lives outside the
+//! published crate graph. It is build-time tooling; nothing in the
+//! runtime layer depends on it, and it is exempt from the layer rule
+//! that `check-layers` enforces.
+//!
+//! Most commands drive a canonical implementation (real OTP, Elixir, or
+//! Gleam, pinned via `mise`) over a curated input set and write the
+//! captured output into a crate's `tests/fixtures/` as a committed
+//! oracle or fixture. The matching Rust test then decodes that
+//! committed data and asserts typed results, so format and protocol
+//! crates test against real bytes rather than hand-rolled models.
+//!
+//! # Main entry points
+//!
+//! The commands fall into four groups (the per-command reference below
+//! gives the full inventory):
+//!
+//! - **Gates and drift checks** (`preflight`, `check-layers`,
+//!   `check-msrv`, `check-scope-docs`, `check-roadmap-status`,
+//!   `check-deferrals`, ...): verify formatting, layering, MSRV, and
+//!   scope-doc coherence. Cargo only.
+//! - **Oracle generation** (`gen-*-oracle`): drive a probe against a
+//!   real toolchain peer and write a committed oracle file that a Rust
+//!   test decodes.
+//! - **Fixture generation** (`gen-*-fixtures`): drive a toolchain to
+//!   emit committed binary or text fixtures (BEAM blobs, ETF, crash
+//!   dumps, ...).
+//! - **Corpus generation** (`gen-types-stdlib`, `gen-companion-beams`):
+//!   emit committed Rust source or per-matrix BEAM blobs consumed by a
+//!   crate's `src/`.
+//!
+//! # Related crates
+//!
+//! `xtask` feeds the runtime crates under `crates/erly-*` by
+//! regenerating their committed `tests/fixtures/` oracles and (for
+//! `erly-types-stdlib`) their `src/generated/` builder source. It does
+//! not follow the codec/client triplet shape used by the runtime
+//! crates.
+//!
+//! # Runtime stance and limitations
+//!
+//! Binary, build-time, not published. Oracle and fixture commands need
+//! the toolchain pinned in `mise.toml` (OTP, Elixir, Gleam) on `PATH`;
+//! `gen-ei-term-oracle` and `gen-ei-print-oracle` also need a C
+//! compiler, and oracles that start distributed peer nodes need a
+//! reachable `epmd`. Gate commands (`preflight`, `check-layers`,
+//! `check-scope-docs`, ...) need only Cargo; `check-msrv` additionally
+//! needs the rustup-managed MSRV toolchain.
+//!
+//! Runtime crates declare their layer in `layer_map`; `xtask` itself is
+//! exempt via the `excluded` set in `check-layers`.
+//!
+//! # Subcommand reference
 //!
 //! ```text
 //! Usage: cargo xtask <subcommand>
@@ -10,14 +83,13 @@
 //!   check-otp-matrix           Validate otp-matrix.toml and installed Erlang
 //!                              versions.
 //!   check-layers               Verify no crate depends upward on a higher-layer
-//!                              workspace crate. Same-layer DAGs are allowed per
-//!                              ADR 0009. The layer map below is authoritative.
+//!                              workspace crate. Same-layer DAGs are allowed.
+//!                              The layer map below is authoritative.
 //!   check-msrv                 Enforce the workspace-declared MSRV by running
 //!                              `cargo +<rust-version> check --workspace --exclude xtask`.
 //!                              The toolchain must be installed via rustup; xtask
 //!                              is excluded because it is build-time tooling not
 //!                              part of the published surface. Part of `preflight`.
-//!                              See ADR 0033.
 //!   check-roadmap-status       Verify every scope doc's Status: line matches
 //!                              the at-a-glance table in docs/design/02-roadmap.md,
 //!                              AND that no `ready` crate still lists pending
@@ -53,42 +125,41 @@
 //!                              None for unknown app). Runs under the mise-pinned OTP.
 //!                              Writes `app_runtime_oracle.toml` under
 //!                              `crates/erly-app-runtime/tests/fixtures/`. Requires `mise`
-//!                              and a reachable `epmd`. See ADR 0008.
+//!                              and a reachable `epmd`.
 //!   gen-atom-oracle            Regenerate the erly-symbols atom oracle by driving
 //!                              `oracles/atom/probe.erl` against the curated input set
 //!                              in `oracles/atom/inputs.toml`. Requires OTP on PATH
-//!                              (pinned via `mise.toml`). See ADR 0008.
+//!                              (pinned via `mise.toml`).
 //!   gen-elixir-module-oracle   Regenerate the erly-symbols Elixir-module oracle by
 //!                              driving `oracles/elixir-module/probe.exs` against the
 //!                              curated input set in `oracles/elixir-module/inputs.toml`.
-//!                              Requires Elixir on PATH (pinned via `mise.toml`). See
-//!                              ADR 0008.
+//!                              Requires Elixir on PATH (pinned via `mise.toml`).
 //!   gen-elixir-dbgi-oracle     Regenerate the erly-elixir-dbgi differential oracle by
 //!                              driving `oracles/elixir-dbgi/probe.exs` over the curated
 //!                              .ex fixtures in `oracles/elixir-dbgi/inputs.toml`. The
 //!                              probe compiles each .ex file with the pinned Elixir and
 //!                              extracts the Dbgi chunk structural fingerprint. Requires
-//!                              Elixir on PATH (pinned via `mise.toml`). See ADR 0008.
+//!                              Elixir on PATH (pinned via `mise.toml`).
 //!   gen-etf-oracle             Regenerate the erly-etf differential oracle by driving
 //!                              `oracles/etf/probe.erl` against the curated Erlang term
 //!                              sources in `oracles/etf/inputs.toml`. Requires OTP on
-//!                              PATH (pinned via `mise.toml`). See ADR 0008.
+//!                              PATH (pinned via `mise.toml`).
 //!   gen-beam-format-oracle     Regenerate the erly-beam-format structural oracle by
 //!                              driving `oracles/beam-format/probe.erl` against the
 //!                              curated BEAM fixtures in
 //!                              `oracles/beam-format/inputs.toml`. Requires OTP on
-//!                              PATH (pinned via `mise.toml`). See ADR 0008.
+//!                              PATH (pinned via `mise.toml`).
 //!   gen-beam-disasm-oracle     Regenerate the erly-beam-disasm differential oracle by
 //!                              driving `oracles/beam-disasm/probe.erl`
 //!                              (beam_disasm:file/1) against the curated BEAM fixtures in
 //!                              `oracles/beam-disasm/inputs.toml`. Requires OTP on
-//!                              PATH (pinned via `mise.toml`). See ADR 0008.
+//!                              PATH (pinned via `mise.toml`).
 //!   gen-cookie-oracle          Regenerate the erly-cookie validation oracle by
 //!                              driving `oracles/cookie/probe.erl` (verbatim copy of
 //!                              OTP auth.erl's check_cookie / check_attributes
 //!                              functions) against curated content+mode inputs in
 //!                              `oracles/cookie/inputs.toml`. Requires OTP on PATH
-//!                              (pinned via `mise.toml`). See ADR 0008.
+//!                              (pinned via `mise.toml`).
 //!   gen-code-oracle            Regenerate the erly-code BIF-decoder oracle by driving
 //!                              `oracles/code/probe.erl`: starts one real OTP peer node
 //!                              (all kernel/stdlib modules loaded at boot), loads two
@@ -103,7 +174,7 @@
 //!                              SoftPurgeResult Purged). Runs under the mise-pinned OTP.
 //!                              Writes `code_oracle.toml` under
 //!                              `crates/erly-code/tests/fixtures/`. Requires `mise`
-//!                              and a reachable `epmd`. See ADR 0008.
+//!                              and a reachable `epmd`.
 //!   gen-companion-beams        Compile `erly_companion.erl` against every OTP major
 //!                              in the supported matrix and write the resulting .beam
 //!                              blobs to `crates/erly-companion-beams/beams/`.
@@ -117,28 +188,27 @@
 //!                              Erlang source modules in `oracles/erl-ast/inputs.toml`.
 //!                              The probe compiles each module with debug_info and
 //!                              extracts the absform list. Requires OTP on PATH
-//!                              (pinned via `mise.toml`). See ADR 0008.
+//!                              (pinned via `mise.toml`).
 //!   gen-epmd-oracle            Regenerate the erly-epmd differential oracle by
 //!                              driving `oracles/epmd/probe.erl` against a real EPMD
 //!                              daemon on port 14369. The probe exercises each curated
 //!                              scenario (register, port_please, names, kill) and
 //!                              captures the exact wire bytes exchanged. Requires OTP
 //!                              (`escript`, `epmd`) on PATH (pinned via `mise.toml`).
-//!                              See ADR 0008.
 //!   gen-erldist-oracle         Regenerate the erly-erldist differential oracle by
 //!                              driving `oracles/erldist/probe.erl` against real OTP
 //!                              `erl` subprocesses. The probe acts as a TCP acceptor,
 //!                              completes or rejects the distribution handshake, and
 //!                              captures the raw byte streams in both directions.
 //!                              Requires OTP (`escript`, `erl`, `epmd`) on PATH
-//!                              (pinned via `mise.toml`). See ADR 0008.
+//!                              (pinned via `mise.toml`).
 //!   gen-spec-oracle            Regenerate the erly-spec structural oracle by
 //!                              driving `oracles/spec/probe.erl` over the curated
 //!                              Erlang source modules in `oracles/spec/inputs.toml`.
 //!                              The probe compiles each module with debug_info and
 //!                              extracts the absform list, then computes a
 //!                              spec-focused fingerprint. Requires OTP on PATH
-//!                              (pinned via `mise.toml`). See ADR 0008.
+//!                              (pinned via `mise.toml`).
 //!   gen-system-info-oracle     Regenerate the erly-system-info BIF-decoder oracle
 //!                              by driving `oracles/system-info/probe.erl`: starts
 //!                              one real OTP peer node, invokes each curated BIF
@@ -154,7 +224,7 @@
 //!                              u64, nodes/0 empty list). Runs under the mise-pinned
 //!                              OTP. Writes `system_info_oracle.toml` under
 //!                              `crates/erly-system-info/tests/fixtures/`. Requires
-//!                              `mise` and a reachable `epmd`. See ADR 0008.
+//!                              `mise` and a reachable `epmd`.
 //!   gen-types-stdlib           Generate the erly-types-stdlib signature corpus:
 //!                              drive the spec-lowering pipeline over the pinned
 //!                              OTP stdlib/kernel/erlang module set and emit
@@ -173,17 +243,17 @@
 //!                              -> tests/fixtures/. The Rust oracle test then
 //!                              compares FunctionType / TypeExpr bodies from both
 //!                              parse paths after anno erasure. Requires Elixir and
-//!                              OTP on PATH (pinned via `mise.toml`). See ADR 0008.
+//!                              OTP on PATH (pinned via `mise.toml`).
 //!   gen-appup-fixtures         Regenerate the erly-appup fixture ETF files by
 //!                              driving `oracles/appup/probe.erl` against the
 //!                              curated `.appup` source files in
 //!                              `oracles/appup/inputs.toml`. Requires OTP on PATH
-//!                              (pinned via `mise.toml`). See ADR 0008.
+//!                              (pinned via `mise.toml`).
 //!   gen-relup-fixtures         Regenerate the erly-relup fixture ETF files by
 //!                              driving `oracles/relup/probe.erl` against the
 //!                              curated `.relup` source files in
 //!                              `oracles/relup/inputs.toml`. Requires OTP on PATH
-//!                              (pinned via `mise.toml`). See ADR 0008.
+//!                              (pinned via `mise.toml`).
 //!   gen-release-fixtures       Regenerate the erly-release test fixture tarballs.
 //!                              Deletes the existing fixture tarballs and runs
 //!                              `cargo build -p erly-release` so that `build.rs`
@@ -196,27 +266,26 @@
 //!                              REG_SEND frame carrying the gen_call or gen_cast
 //!                              envelope for each curated rpc:call / rpc:cast
 //!                              scenario. Requires OTP (`escript`, `erl`, `epmd`)
-//!                              on PATH (pinned via `mise.toml`). See ADR 0008.
+//!                              on PATH (pinned via `mise.toml`).
 //!   gen-erl-term-oracle        Regenerate the erly-erl-term differential oracle by
 //!                              driving `oracles/erl-term/probe.erl` over the curated
 //!                              Erlang source snippets in `oracles/erl-term/inputs.toml`.
 //!                              The probe calls erl_parse:parse_term/1 on each snippet
 //!                              and emits term_to_binary/1 as ETF hex. Requires OTP
-//!                              (`escript`) on PATH (pinned via `mise.toml`). See ADR 0008.
+//!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!   gen-ei-term-oracle         Regenerate the erly-ei-term differential oracle by
 //!                              compiling `oracles/ei-term/probe.c` against the pinned
 //!                              OTP libei and driving the real ei_x_format_wo_ver (the
 //!                              erl_call -a parser) over `oracles/ei-term/inputs.toml`.
 //!                              Emits the ei_x_buff bytes as hex (or ERR on rejection).
 //!                              Requires the pinned OTP (libei) and a C compiler (`cc`).
-//!                              See ADR 0008.
 //!   gen-ei-print-oracle        Regenerate the erly-ei-print differential oracle by
 //!                              compiling `oracles/ei-print/probe.c` against the pinned
 //!                              OTP libei and driving the real ei_print_term (the
 //!                              erl_call result printer) over the curated Term corpus in
 //!                              `oracle/ei_print.rs`. Emits the printed text (or ERR on
 //!                              rejection). Requires the pinned OTP (libei) and a C
-//!                              compiler (`cc`). See ADR 0008.
+//!                              compiler (`cc`).
 //!   sync-fixture-cache         Populate or update the project-local OTP source cache
 //!                              at `target/fixture-cache/otp/`. Clones the repo on first
 //!                              use (full clone); runs `git pull --ff-only` on subsequent
@@ -267,7 +336,6 @@
 //!                              text file (`.core.txt`) into
 //!                              `oracles/core-erlang/outputs/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
-//!                              See ADR 0008.
 //!   gen-trace-events-fixtures  Generate the erly-trace-events test fixture binary trace
 //!                              files. Spins up ephemeral OTP nodes with `-noshell
 //!                              -no_epmd`, runs four known trace scenarios through
@@ -281,14 +349,12 @@
 //!                              Emits a per-fixture TOML digest covering frame count,
 //!                              drop count, tag set, and timestamp presence. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
-//!                              See ADR 0008.
 //!   gen-crashdump-oracle       Regenerate the erly-crashdump differential oracle by
 //!                              driving `oracles/crashdump/probe.erl` against each
 //!                              fixture in `crates/erly-crashdump/tests/fixtures/`.
 //!                              Emits a TOML digest of per-fixture header, process,
 //!                              port, ETS, distribution, and memory fields. Requires
 //!                              OTP (`escript`) on PATH (pinned via `mise.toml`).
-//!                              See ADR 0008.
 //!   gen-dets-fixtures          Regenerate the committed DETS binary fixtures
 //!                              (set / bag / duplicate_bag) under
 //!                              `crates/erly-dets/tests/fixtures/`. Drives `erl`
@@ -299,13 +365,13 @@
 //!                              under crates/erly-disk-log/tests/fixtures/.
 //!   gen-disk-log-oracle        Regenerate the erly-disk-log differential
 //!                              oracle by driving oracles/disk-log/probe.erl
-//!                              over each fixture. See ADR 0008.
+//!                              over each fixture.
 //!   gen-dets-oracle            Regenerate the erly-dets differential oracle by
 //!                              driving `oracles/dets/probe.erl` against each
 //!                              fixture. Emits a per-fixture TOML digest of
 //!                              (table_type, keypos, no_objects, no_keys,
 //!                              sorted-hex-encoded objects). Requires OTP
-//!                              (`escript`) on PATH. See ADR 0008.
+//!                              (`escript`) on PATH.
 //!   gen-mnesia-fixtures        Regenerate mnesia data-directory fixtures
 //!                              under crates/erly-mnesia/tests/fixtures/
 //!                              by driving real mnesia through curated
@@ -314,8 +380,7 @@
 //!   gen-mnesia-oracle          Regenerate the erly-mnesia differential
 //!                              oracle by driving oracles/mnesia/probe.erl
 //!                              against each fixture directory. Emits a
-//!                              per-table TOML digest plus a directory
-//!                              summary. See ADR 0008 / 0010.
+//!                              per-table TOML digest plus a directory summary.
 //!   gen-ttb-fixtures           Regenerate the erly-ttb test fixture binary
 //!                              trace files by driving ttb against the curated
 //!                              scenarios and copying the resulting binary trace
@@ -326,7 +391,7 @@
 //!                              driving `oracles/ttb/probe.erl` against each
 //!                              fixture and emitting a per-fixture TOML digest.
 //!                              Requires OTP (`escript`) on PATH (pinned via
-//!                              `mise.toml`). See ADR 0008.
+//!                              `mise.toml`).
 //!   gen-eprof-fixtures         Regenerate the erly-eprof test fixture analysis text
 //!                              files. Drives eprof against five curated workloads
 //!                              (procs-typical, total-typical, multi-process, empty,
@@ -339,7 +404,6 @@
 //!                              Writes `eprof_oracle.toml` under
 //!                              `crates/erly-eprof/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
-//!                              See ADR 0008.
 //!   gen-cprof-fixtures         Regenerate the erly-cprof test fixture ETF files.
 //!                              Drives cprof against three curated workloads
 //!                              (typical-analyse-1, single-module, empty) and writes
@@ -360,14 +424,13 @@
 //!                              Runs under the mise-pinned OTP. Writes
 //!                              `cluster_ets_oracle.toml` under
 //!                              `crates/erly-cluster/tests/fixtures/`. Requires `mise`
-//!                              and a reachable `epmd`. See ADR 0008.
+//!                              and a reachable `epmd`.
 //!   gen-cprof-oracle           Regenerate the erly-cprof differential oracle by
 //!                              driving `oracles/cprof/probe.erl` against the
 //!                              `cprof.etf` files in each fixture directory.
 //!                              Writes `cprof_oracle.toml` under
 //!                              `crates/erly-cprof/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
-//!                              See ADR 0008.
 //!   gen-project-lock-fixtures  Copy the four lock-file fixtures (rebar.lock and
 //!                              mix.lock from external repos in ~/github/) into
 //!                              `crates/erly-project-lock/tests/fixtures/`. No
@@ -380,7 +443,6 @@
 //!                              Writes verbatim stdout to the corresponding oracle
 //!                              file under `crates/erly-project-probe/tests/fixtures/oracle/`.
 //!                              Requires mix, rebar3, and gleam on PATH (mise-pinned).
-//!                              See ADR 0008.
 //!   gen-ets-snapshot-fixtures  Regenerate the erly-ets-snapshot test fixture binary
 //!                              files. Drives ets:new + ets:insert + ets:tab2file for
 //!                              five curated scenarios (set-typical, ordered-set-typical,
@@ -394,7 +456,6 @@
 //!                              the trailer via disk_log. Writes `ets_oracle.toml` under
 //!                              `crates/erly-ets-snapshot/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
-//!                              See ADR 0008.
 //!   gen-cover-fixtures         Regenerate the erly-cover .coverdata fixtures. Drives
 //!                              `cover:start` + `cover:compile` on hand-built worker
 //!                              modules with deterministic workloads, then `cover:export/1`.
@@ -404,13 +465,13 @@
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!   gen-cover-oracle           Regenerate the erly-cover differential oracle by driving
 //!                              `oracles/cover/probe.erl` against each .coverdata fixture.
-//!                              The probe is a faithful reimplementation of
+//!                              The probe reimplements
 //!                              `cover.erl::get_term/1` (1-byte prefix + optional `$size`
 //!                              indirection + `binary_to_term/1`); it emits per-fixture
 //!                              bump rows lex-sorted by (module, function, arity, clause,
 //!                              line). Writes `cover_oracle.toml` under
 //!                              `crates/erly-cover/tests/fixtures/`. Requires OTP
-//!                              (`escript`) on PATH (pinned via `mise.toml`). See ADR 0008.
+//!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!   gen-msacc-fixtures         Regenerate the erly-msacc fixture ETF files. Drives
 //!                              `erlang:system_flag(microstate_accounting, _)` plus a
 //!                              deterministic 16-process workload, then captures
@@ -424,7 +485,7 @@
 //!                              (kind, thread_count, type_histogram, state_keys) -- counter
 //!                              VALUES drift run-to-run and are not compared. Writes
 //!                              `msacc_oracle.toml` under `crates/erly-msacc/tests/fixtures/`.
-//!                              Requires OTP (`escript`) on PATH. See ADR 0008.
+//!                              Requires OTP (`escript`) on PATH.
 //!   gen-net-kernel-oracle      Regenerate the erly-net-kernel BIF-decoder oracle by
 //!                              driving `oracles/net-kernel/probe.erl`: starts one
 //!                              distributed peer (longnames, 127.0.0.1) and one
@@ -438,7 +499,7 @@
 //!                              allowed Open/Restricted/Ignored). Writes
 //!                              `net_kernel_oracle.toml` under
 //!                              `crates/erly-net-kernel/tests/fixtures/`. Requires `mise`
-//!                              and a reachable `epmd`. See ADR 0008.
+//!                              and a reachable `epmd`.
 //!   gen-persistent-term-oracle Regenerate the erly-persistent-term BIF-decoder oracle by
 //!                              driving `oracles/persistent-term/probe.erl`: starts one real
 //!                              OTP peer node, erases persistent_term state between scenarios,
@@ -449,7 +510,7 @@
 //!                              info/0). Runs under the mise-pinned OTP. Writes
 //!                              `persistent_term_oracle.toml` under
 //!                              `crates/erly-persistent-term/tests/fixtures/`. Requires `mise`
-//!                              and a reachable `epmd`. See ADR 0008.
+//!                              and a reachable `epmd`.
 //!   gen-process-info-oracle    Regenerate the erly-process-info BIF-decoder oracle by
 //!                              driving `oracles/process-info/probe.erl`: starts one real
 //!                              OTP peer node, spawns three long-lived target pids (anonymous,
@@ -461,7 +522,7 @@
 //!                              vs present, non-empty dictionary, dead-pid undefined). Writes
 //!                              `process_info_oracle.toml` under
 //!                              `crates/erly-process-info/tests/fixtures/`. Requires `mise`
-//!                              and a reachable `epmd`. See ADR 0008.
+//!                              and a reachable `epmd`.
 //!   gen-port-info-oracle       Regenerate the erly-port-info BIF-decoder oracle by
 //!                              driving `oracles/port-info/probe.erl`: opens one live
 //!                              `cat` port (spawned, real os_pid), answers ports/0,
@@ -473,7 +534,6 @@
 //!                              raw replies as `term_to_binary` hex. No peer node or
 //!                              `epmd` is needed. Writes `port_info_oracle.toml` under
 //!                              `crates/erly-port-info/tests/fixtures/`. Requires `mise`.
-//!                              See ADR 0008.
 //!   gen-vm-args-oracle         Regenerate the erly-config vm.args oracle by driving
 //!                              `oracles/vm-args/probe.erl`: for each curated vm.args
 //!                              fixture, boots a child `erl -args_file <file> -boot
@@ -483,7 +543,6 @@
 //!                              `parse_vm_args` against the init-visible flag subset.
 //!                              Writes `vm_args_oracle.toml` under
 //!                              `crates/erly-config/tests/fixtures/`. Requires `mise`.
-//!                              See ADR 0008.
 //!   gen-cluster-mutate-oracle  Regenerate the erly-cluster-mutate inline verb reply-
 //!                              parser oracle by driving
 //!                              `oracles/cluster-mutate/probe.erl`: starts one real
@@ -499,7 +558,7 @@
 //!                              application stop ok/not_started). Runs under the mise-pinned
 //!                              OTP. Writes `cluster_mutate_oracle.toml` under
 //!                              `crates/erly-cluster-mutate/tests/fixtures/`. Requires
-//!                              `mise` and a reachable `epmd`. See ADR 0008.
+//!                              `mise` and a reachable `epmd`.
 //!   gen-supervisor-oracle      Regenerate the erly-supervisor BIF-decoder oracle by
 //!                              driving `oracles/supervisor/probe.erl`: starts one real
 //!                              OTP peer node, compiles and loads an inline supervisor
@@ -514,7 +573,7 @@
 //!                              Runs under the mise-pinned OTP. Writes
 //!                              `supervisor_oracle.toml` under
 //!                              `crates/erly-supervisor/tests/fixtures/`. Requires `mise`
-//!                              and a reachable `epmd`. See ADR 0008.
+//!                              and a reachable `epmd`.
 //!   gen-pg-oracle              Regenerate the erly-pg BIF-decoder oracle by driving
 //!                              `oracles/pg/probe.erl`: starts one real OTP peer node, starts
 //!                              a named pg scope, spawns two long-lived member pids, joins them
@@ -524,7 +583,7 @@
 //!                              multi/single/absent/unknown-scope, get_local_members
 //!                              populated/absent). Writes `pg_oracle.toml` under
 //!                              `crates/erly-pg/tests/fixtures/`. Requires `mise` and a
-//!                              reachable `epmd`. See ADR 0008.
+//!                              reachable `epmd`.
 //!   gen-pg-host-oracle         Regenerate the erly-pg-host peer-broadcast oracle by driving
 //!                              `oracles/pg-host/probe.erl`: two `peer`-started OTP nodes run
 //!                              the real `pg` / `data_publisher` protocol; captures the
@@ -533,8 +592,7 @@
 //!                              the mise-pinned OTP (29+; the data_publisher form is OTP 29+).
 //!                              Writes `pg_host_oracle.toml` under
 //!                              `crates/erly-pg-host-core/tests/fixtures/`. Requires `mise`
-//!                              and a reachable `epmd` (the probe launches a daemon). See
-//!                              ADR 0008.
+//!                              and a reachable `epmd` (the probe launches a daemon).
 //!   gen-global-oracle          Regenerate the erly-global BIF-decoder oracle by driving
 //!                              `oracles/global/probe.erl`: starts one real OTP peer node,
 //!                              compiles and loads a long-lived looper module (`oracle_looper`),
@@ -546,7 +604,7 @@
 //!                              atom/tuple/integer names; None for the `undefined` sentinel).
 //!                              Runs under the mise-pinned OTP. Writes `global_oracle.toml`
 //!                              under `crates/erly-global/tests/fixtures/`. Requires `mise`
-//!                              and a reachable `epmd`. See ADR 0008.
+//!                              and a reachable `epmd`.
 //!   gen-instrument-fixtures    Regenerate the erly-instrument fixture ETF files. Drives an
 //!                              `erl +Muatags true` runtime to enable allocator-block tagging,
 //!                              then captures `term_to_binary` of
@@ -559,12 +617,12 @@
 //!                              counter / size VALUES are not compared. Writes
 //!                              `instrument_oracle.toml` under
 //!                              `crates/erly-instrument/tests/fixtures/`. Requires OTP
-//!                              (`escript`) on PATH. See ADR 0008.
+//!                              (`escript`) on PATH.
 //!   gen-io-lib-oracle          Regenerate the erly-io-lib differential oracle by driving
 //!                              `oracles/io-lib/probe.erl` over io_lib:format/2 and
 //!                              io_lib:write/1 cases. Writes `io_lib_oracle.toml` under
 //!                              `crates/erly-io-lib/tests/fixtures/`. Requires OTP
-//!                              (`escript`) on PATH. See ADR 0008.
+//!                              (`escript`) on PATH.
 //!   gen-edoc-fixtures          Copy OTP stdlib `lists.erl` and `gen_server.erl` from
 //!                              `~/github/erlang/otp/lib/stdlib/src/` into
 //!                              `crates/erly-edoc/tests/fixtures/`. No OTP toolchain
@@ -581,11 +639,7 @@
 //!                              source files (pub fn / pub struct / pub enum, or
 //!                              more than 20 substantive lines). A crate with no
 //!                              src/ directory at all is a genuine stub and passes.
-//!                              Wired into the default preflight (2026-06: the
-//!                              6 flagged crates from the anticipated-stub
-//!                              survey were walked through ADR-0005 and
-//!                              flipped to ready (v0.1); only `erly-app-control`
-//!                              remains as a genuine stub).
+//!                              Part of `preflight`.
 //!   check-fixtures-compile     Compile every hand-rolled source fixture under
 //!                              `crates/*/tests/fixtures/` against the mise.toml-pinned
 //!                              toolchain. Catches drift where a fixture is syntactically
@@ -2208,7 +2262,7 @@ fn extract_test_path(line: &str) -> Option<String> {
 /// fenced code section of the scope doc lists variant identifiers. Each one is
 /// looked up against the actual `pub enum <Name>Error` in the crate's `src/`.
 /// A doc-claimed variant absent from code is a contradiction (renamed, removed,
-/// or typo'd variant -- the bulk of the manual-sweep class) and is flagged.
+/// or typo'd variant) and is flagged.
 ///
 /// **What this deliberately does NOT catch (low-false-positive posture).**
 /// - The reverse direction (a code variant missing from the doc block). The
@@ -2222,7 +2276,7 @@ fn extract_test_path(line: &str) -> Option<String> {
 /// - Enums whose name is not found in `src/` (lives in a dep, re-exported, or
 ///   the doc names a type the crate does not own). Skipped rather than flagged.
 /// - Non-`*Error` enums. Scoped to error enums because that is the highest-
-///   signal, lowest-ambiguity surface and where the manual sweep found drift.
+///   signal, lowest-ambiguity surface.
 fn cross_check_error_variants(
     doc_path: &Path,
     content: &str,
@@ -2491,11 +2545,11 @@ fn parse_path_deps_from_toml(content: &str) -> Vec<String> {
 /// Build-time crates (`xtask`) are exempt via the `excluded` set in
 /// `cmd_check_layers`.
 ///
-/// Layer convention (planned; see docs/design/01-architecture.md):
+/// Layer convention:
 ///   Layer 1: identity foundation (`erly-symbols`).
 ///   Layer 2: format readers (`erly-etf`, `erly-beam-format`,
 ///            `erly-erl-ast`, `erly-cookie`, `erly-source`)
-///            Same-layer DAGs are allowed per ADR 0009.
+///            Same-layer DAGs are allowed.
 ///   Layer 3: project introspection, EPMD client.
 ///   Layer 4: distribution state machine, RPC, runtime adapters.
 ///   Layer 5+: blocking adapters and analysis-tier model crates.
@@ -2839,10 +2893,6 @@ fn cmd_check_layers() -> Result<(), String> {
 /// current stable rustc; xtask is build-time tooling, not part of
 /// the published surface, so it has no MSRV obligation.
 ///
-/// Closes ADR 0033's recommended follow-up: the floor was previously
-/// asserted in `[workspace.package]` but never enforced, which is how
-/// the 1.85 -> 1.88 drift went unnoticed until ADR 0034.
-///
 /// Assumes rustup's proxy shims are on `PATH` so `cargo +<msrv>` routes
 /// through them (true under both bare invocation and `mise exec --
 /// cargo xtask check-msrv`, since `mise.toml` does not manage Rust). If
@@ -2941,11 +2991,7 @@ fn parse_workspace_msrv(cargo_toml: &str) -> Option<String> {
 ///    at-a-glance status column in `docs/design/02-roadmap.md`.
 /// 2. **Ready/must-build coherence**: no `Status: ready` crate still lists
 ///    pending items under "### Must build before ready" -- that section must
-///    be absent or carry only a "(None outstanding)" sentinel. This enforces
-///    the scope-and-completeness axis mechanically; historically, several
-///    crates shipped `ready` with outstanding must-build items because the
-///    Status flag was flipped without walking the section back (ADR 0005's
-///    release-readiness checklist is the prose discipline; this is its teeth).
+///    be absent or carry only a "(None outstanding)" sentinel.
 ///
 /// Both are drift vectors caught before they accumulate by running in
 /// `preflight`.
@@ -3239,8 +3285,7 @@ fn normalise_scope_status(status: &str, release: Option<&str>, is_pair: bool) ->
 // check-deferrals
 // ---------------------------------------------------------------------------
 
-/// Enforce the deferral-bar discipline from `docs/stewardship/scope-and-completeness.md`
-/// and ADR 0005's release-readiness checklist.
+/// Reject deferred scope-doc entries that lack a real engineering reason.
 ///
 /// For each `docs/crates/*.md` file: find the `### Deferred (with engineering
 /// reason)` section, parse every `- **...` bullet entry, and reject any entry
@@ -3255,7 +3300,7 @@ fn normalise_scope_status(status: &str, release: Option<&str>, is_pair: bool) ->
 /// genuinely speculative ergonomics (serde convenience, a Display impl) and
 /// legitimately carries "no consumer yet" without a concrete blocker.
 ///
-/// Anti-pattern phrases (from scope-and-completeness.md § deferred bar):
+/// Anti-pattern phrases that count as non-reasons:
 /// - "no internal erly crate consumes" / "no erly consumer"
 /// - "we will get to it" / "get to it later" / "later phase"
 /// - "api shape is uncertain" / "we need a consumer to anchor"

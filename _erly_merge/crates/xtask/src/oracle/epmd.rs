@@ -136,7 +136,7 @@ fn parse_epmd_line(input: &EpmdInput, line: &str) -> Result<EpmdEntry, String> {
 /// Regenerate the erly-epmd differential oracle by driving
 /// `oracles/epmd/probe.erl` against a real EPMD daemon on a non-default
 /// port. Requires OTP (`escript`, `epmd`) on `PATH` (pinned via
-/// `mise.toml`). See ADR 0008.
+/// `mise.toml`).
 pub fn gen_epmd_oracle() -> Result<(), String> {
     let dir = xtask_dir();
     let probe = dir.join(EPMD_PROBE_REL);

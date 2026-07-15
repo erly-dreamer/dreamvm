@@ -13,7 +13,7 @@
 //! emits per-fixture: type, keypos, no_objects, no_keys, and a sorted list
 //! of `term_to_binary(Object)` hex strings. The Rust side encodes its own
 //! decoded objects via erly_etf::encode_with_prefix and asserts the sorted
-//! hex sequences match. See ADR 0008.
+//! hex sequences match.
 
 use std::fs;
 use std::path::{Path, PathBuf};
