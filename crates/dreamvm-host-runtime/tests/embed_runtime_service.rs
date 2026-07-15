@@ -209,7 +209,7 @@ fn application_boot_failure_aborts_a_service_created_before_applications() {
         configured_service(None, Arc::clone(&events)).start_application("missing_application"),
     ));
 
-    assert!(matches!(error, BootError::ApplicationBoot { .. }));
+    assert!(matches!(error, BootError::KernelApplication { .. }));
     assert_eq!(
         *events.lock().expect("events lock"),
         vec!["factory", "abort", "drop"],

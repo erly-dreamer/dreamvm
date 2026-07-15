@@ -50,6 +50,17 @@ particular VM loads. `VmConfig::new()` starts with an empty application
 bundle and no filesystem code path. Add a `RuntimeBundle`, library directories,
 or both when that VM should load BEAM modules.
 
+Embedded startup errors remain matchable through the facade. `BootError`
+separates runtime metadata and application-name failures from the live
+`BootExecError`. When BEAM code raises during startup, the executor variant
+retains an `OwnedTerm` reason that application code can decode without parsing
+the error message. Driver wedges, crashes, and resource watchdogs have their
+own variants because they are runtime diagnostics rather than BEAM terms. The
+`embed` module names `BootExecError`, `BootScriptError`, and
+`AppKeysLoadError`; `OwnedTerm` and `AtomError` remain available from their
+ordinary `codec` and `process` homes. Matching an error source therefore does
+not require a dependency on an implementation crate.
+
 `Fiber::eval*` is the deliberate exception to compile-time removal in a
 native-only build. A fiber records an evaluation request without depending on
 the interpreter crates, and receives `FiberEvalError::Unavailable` when its VM

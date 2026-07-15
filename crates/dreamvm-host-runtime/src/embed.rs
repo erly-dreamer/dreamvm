@@ -64,6 +64,8 @@ use crate::scheduler_runtime::{RuntimeService, SchedulerRuntime, SchedulerRuntim
 pub use dreamvm_code_server::ApplicationBundle;
 /// Validation failure while binding an already-built application archive.
 pub use dreamvm_code_server::ApplicationBundleError;
+/// Invalid structure in a parsed OTP boot script.
+pub use dreamvm_code_server::BootScriptError;
 /// One validated OTP application archive, ready to add to an
 /// [`ApplicationBundle`].
 pub use dreamvm_code_server::EmbeddedApplication;
@@ -71,6 +73,11 @@ pub use dreamvm_code_server::EmbeddedApplication;
 pub use dreamvm_code_server::{
     RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
 };
+/// Failure while reading the `kernel.app` descriptor required for OTP boot.
+pub use dreamvm_sched::AppKeysLoadError;
+/// Failure produced while the live BEAM boot driver executes application
+/// startup instructions.
+pub use dreamvm_sched::BootExecError;
 
 /// Initial environment visible to BEAM code and VM-spawned child programs.
 ///
@@ -327,14 +334,30 @@ pub enum BootError {
     BootPanicked,
 
     /// The selected runtime profile or an explicitly requested application
-    /// could not start through OTP's application controller. The boot executor
-    /// currently exposes the underlying application exit reason as diagnostic
-    /// text, so this boundary cannot recover a structured BEAM value.
-    #[error("DREAM could not start its embedded applications: {reason}")]
+    /// could not start through OTP's application controller.
+    #[error("DREAM could not start its embedded applications: {source}")]
     ApplicationBoot {
-        /// The application-level boot failure without scheduler internals in
-        /// the public error shape.
-        reason: String,
+        /// The typed executor failure. BEAM reasons remain inspectable terms.
+        #[source]
+        source: BootExecError,
+    },
+
+    /// The configured code path did not provide valid `kernel.app` metadata.
+    #[error("DREAM could not prepare the kernel application: {source}")]
+    KernelApplication {
+        /// The application-resource lookup or parse failure.
+        #[source]
+        source: AppKeysLoadError,
+    },
+
+    /// An application name could not be represented as a BEAM atom.
+    #[error("DREAM cannot start application {name:?}: {source}")]
+    InvalidApplicationName {
+        /// The rejected application name.
+        name: String,
+        /// Why atom construction failed.
+        #[source]
+        source: erly_symbols::AtomError,
     },
 
     /// A typed import names a loaded BEAM module which does not export the
@@ -720,6 +743,9 @@ impl Vm {
     /// - [`BootError::ApplicationBoot`] if a runtime-profile application or an
     ///   application requested through [`VmConfig::start_application`] cannot
     ///   start.
+    /// - [`BootError::KernelApplication`] if `kernel.app` is absent or invalid.
+    /// - [`BootError::InvalidApplicationName`] if a requested application name
+    ///   cannot be represented as a BEAM atom.
     /// - [`BootError::ChildCommands`] if the configured child-command entries
     ///   cannot be installed for this VM.
     /// - [`BootError::MissingNativeImports`] if a typed import names an export
@@ -937,17 +963,14 @@ fn boot_applications(
     seed_prim_loader_config(scheduler);
     scheduler.remove_synthetic_otp_logger_ets();
     let atoms = scheduler.arc_atom_table();
-    let kernel_keys =
-        kernel_app_keys_from_code_path(&scheduler.code_path(), &atoms).map_err(|error| {
-            BootError::ApplicationBoot {
-                reason: format!("kernel.app is not available on the configured code path: {error}"),
-            }
-        })?;
+    let kernel_keys = kernel_app_keys_from_code_path(&scheduler.code_path(), &atoms)
+        .map_err(|error| BootError::KernelApplication { source: error })?;
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 
     let atom = |name: &str| {
-        Atom::from_utf8(name.as_bytes()).map_err(|error| BootError::ApplicationBoot {
-            reason: format!("invalid application name {name:?}: {error}"),
+        Atom::from_utf8(name.as_bytes()).map_err(|source| BootError::InvalidApplicationName {
+            name: name.to_owned(),
+            source,
         })
     };
     let mut instructions = vec![BootInstruction::KernelProcess(KernelProcessEntry {
@@ -971,9 +994,7 @@ fn boot_applications(
             version: "1.0".into(),
             instructions,
         })
-        .map_err(|error| BootError::ApplicationBoot {
-            reason: error.to_string(),
-        })
+        .map_err(|source| BootError::ApplicationBoot { source })
 }
 
 fn seed_prim_loader_config(scheduler: &mut dreamvm_sched::Scheduler) {

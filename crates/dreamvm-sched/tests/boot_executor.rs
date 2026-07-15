@@ -23,6 +23,7 @@ use dreamvm_code_server::{
     BootInstruction, BootScript, KernelProcessEntry as CsKernelProcessEntry,
 };
 use dreamvm_config::BootMode;
+use dreamvm_nif::OwnedTerm;
 use dreamvm_sched::{BootExecError, BootExecutor, Scheduler};
 use erly_symbols::Atom;
 
@@ -159,9 +160,9 @@ fn phase2_executor_surfaces_primload_nofile_loudly() {
             // `code.erl::ensure_loaded/1` which returns the same shape from
             // `code_server::handle_call`); the executor surfaces the reason
             // verbatim from the driver's exit envelope.
-            assert!(
-                reason.contains("nofile"),
-                "prim_load NoFile must surface a nofile reason, got: {reason}"
+            assert_eq!(
+                reason.decode::<Atom>().expect("nofile reason is an atom"),
+                atom("nofile")
             );
         }
         other => panic!("expected BootExecError::PrimLoad, got {other:?}"),
@@ -208,19 +209,12 @@ fn phase2_executor_surfaces_apply_crash() {
             assert_eq!(module, "boot_apply_crasher");
             assert_eq!(function, "go");
             assert_eq!(arity, 0);
-            // The driver's `Class:Reason:Stack` catch puts the OTP-shaped
-            // stacktrace list in the third element of the inner reason
-            // tuple. The reason is rendered via `Display` (OTP `~p` term
-            // notation), so the raising frame appears as the bare tuple
-            // `{boot_apply_crasher,go,0,...}` -- not a Rust `Debug` dump. We
-            // expect at least the apply'd function's frame
-            // (`boot_apply_crasher:go/0`) -- richer chains land as the
-            // interpreter starts pushing frames for non-cross-module
-            // intermediate calls.
-            assert!(
-                reason.contains("{boot_apply_crasher,go,0"),
-                "stacktrace must name the raising MFA in OTP term notation; got: {reason}"
-            );
+            let (class, exception, stack): (Atom, Atom, Vec<OwnedTerm>) = reason
+                .decode()
+                .expect("the caught exception remains structurally decodable");
+            assert_eq!(class, atom("error"));
+            assert_eq!(exception, atom("boot_crash_under_test"));
+            assert!(!stack.is_empty(), "the caught exception retains its stack");
         }
         other => panic!("expected BootExecError::ApplyFailed, got {other:?}"),
     }
@@ -416,10 +410,11 @@ fn phase2_executor_apply_undef_surfaces_dead_on_arrival() {
         } => {
             assert_eq!(module, "boot_apply_undef");
             assert_eq!(function, "nonexistent_function");
-            assert!(
-                reason.contains("undef") || reason.contains("Undef"),
-                "non-resolving MFA must surface a 'undef'/Undef reason, got: {reason}"
-            );
+            let (class, exception, _stack): (Atom, Atom, Vec<OwnedTerm>) = reason
+                .decode()
+                .expect("the caught exception remains structurally decodable");
+            assert_eq!(class, atom("error"));
+            assert_eq!(exception, atom("undef"));
         }
         other => panic!("expected BootExecError::ApplyFailed, got {other:?}"),
     }

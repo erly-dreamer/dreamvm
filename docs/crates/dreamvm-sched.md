@@ -467,6 +467,13 @@ Malformed bytecode, external terms, distribution input, host requests, and
 runtime configuration should return typed errors or terminate the affected
 process through BEAM semantics. A user-controlled input must not panic the VM.
 
+The boot executor preserves the same distinction. A recognized `primLoad`,
+`kernelProcess`, or `apply` failure carries its detached BEAM reason in
+`BootExecError`; node termination retains the controller's term as well.
+Missing driver wiring, interpreter crashes, drained-run-queue wedges, slot
+budgets, and spawn-loop watchdogs use separate diagnostic variants. Callers
+must not infer a failure class by parsing `Display` output.
+
 Internal ownership failures are different. Missing task records, duplicate run
 queue membership, impossible migration payloads, cross-thread fiber polling,
 and lock-order inversions are runtime invariant violations. Fail loudly in

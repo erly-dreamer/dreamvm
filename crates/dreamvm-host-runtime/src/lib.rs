@@ -205,9 +205,10 @@ pub use scheduler_runtime::{DEFAULT_SHUTDOWN_TIMEOUT, SchedulerRuntimeService, S
 pub use dreamvm_node_substrate::EvalDispatchError;
 #[cfg(feature = "beam")]
 pub use embed::{
-    ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError, BootError,
-    EmbeddedApplication, NativeImportTargets, RuntimeArchiveError, RuntimeBundle,
-    RuntimeBundleError, RuntimeProfile, Vm, VmConfig,
+    AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
+    BeamEnvironmentError, BootError, BootExecError, BootScriptError, EmbeddedApplication,
+    NativeImportTargets, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+    Vm, VmConfig,
 };
 #[cfg(not(feature = "beam"))]
 pub use embed::{BootError, Vm, VmConfig};

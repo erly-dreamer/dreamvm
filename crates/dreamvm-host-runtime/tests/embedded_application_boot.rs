@@ -10,6 +10,8 @@ use dreamvm_host_runtime::{
     ApplicationBundle, BootError, RuntimeBundle, ShutdownOutcome, Vm, VmConfig,
 };
 use dreamvm_nif::OwnedTerm;
+use dreamvm_sched::BootExecError;
+use erly_symbols::Atom;
 
 fn otp_root() -> Option<PathBuf> {
     if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
@@ -70,6 +72,10 @@ fn library_dirs() -> Option<[PathBuf; 2]> {
 }
 
 fn runtime_archive(path: &str) -> Vec<u8> {
+    runtime_archive_with(path, b"profile marker")
+}
+
+fn runtime_archive_with(path: &str, contents: &[u8]) -> Vec<u8> {
     use std::io::{Cursor, Write};
 
     let mut archive = Vec::new();
@@ -77,10 +83,57 @@ fn runtime_archive(path: &str) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(Cursor::new(&mut archive));
         zip.start_file(path, zip::write::FileOptions::default())
             .unwrap();
-        zip.write_all(b"profile marker").unwrap();
+        zip.write_all(contents).unwrap();
         zip.finish().unwrap();
     }
     archive
+}
+
+#[test]
+fn application_boot_preserves_the_executor_and_beam_failure_reason() {
+    let runtime = RuntimeBundle::otp(
+        runtime_archive_with(
+            "lib/kernel-1/ebin/kernel.app",
+            br#"{application,kernel,
+                 [{description,"test kernel"},
+                  {vsn,"1"},
+                  {modules,[]},
+                  {registered,[]},
+                  {applications,[]},
+                  {env,[]}]}.
+"#,
+        ),
+        ApplicationBundle::empty(),
+    )
+    .unwrap();
+
+    let error = match Vm::start_blocking(VmConfig::new().runtime_bundle(runtime)) {
+        Ok(vm) => {
+            let _ = vm.stop_blocking();
+            panic!("an OTP profile without application_controller.beam must fail");
+        }
+        Err(error) => error,
+    };
+    let BootError::ApplicationBoot {
+        source:
+            BootExecError::KernelProcess {
+                module,
+                function,
+                reason,
+                ..
+            },
+    } = error
+    else {
+        panic!("expected a typed kernel-process boot failure, got {error:?}");
+    };
+    assert_eq!(module, "application_controller");
+    assert_eq!(function, "start");
+
+    let (class, exception, _stack): (Atom, Atom, Vec<OwnedTerm>) = reason
+        .decode()
+        .expect("the caught BEAM exception remains structurally decodable");
+    assert_eq!(class.as_str(), "error");
+    assert_eq!(exception.as_str(), "undef");
 }
 
 fn embedded_otp_profile(root: &Path) -> RuntimeBundle {
@@ -208,7 +261,7 @@ fn otp_profile_reports_a_missing_kernel_application_at_boot() {
         }
         Err(error) => error,
     };
-    assert!(matches!(error, BootError::ApplicationBoot { .. }));
+    assert!(matches!(error, BootError::KernelApplication { .. }));
     assert!(
         error.to_string().contains("kernel.app"),
         "the error should explain the missing runtime prerequisite: {error}"

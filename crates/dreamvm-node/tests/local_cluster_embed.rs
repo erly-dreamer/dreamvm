@@ -190,7 +190,7 @@ fn partial_node_boot_failure_rolls_back_vms_and_shared_epmd() {
         error,
         LocalClusterStartError::NodeBoot {
             node,
-            source: BootError::ApplicationBoot { .. },
+            source: BootError::KernelApplication { .. },
         } if node == "rollback_beta@127.0.0.1"
     ));
     TcpListener::bind(epmd).expect("rollback released the cluster-owned EPMD");

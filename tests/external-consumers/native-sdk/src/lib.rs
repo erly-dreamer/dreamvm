@@ -5,10 +5,11 @@ use sdk::codec::{
 };
 use sdk::config::{AppEnvError, AppEnvLookupError, app_env};
 use sdk::embed::{
-    ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError, BootError,
-    ChildCommandInstallError, ChildCommandPolicyError, EmbeddedApplication, EpmdStrategy,
-    LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
-    NativeImportTargets, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, VmConfigNodeExt,
+    AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
+    BeamEnvironmentError, BootError, BootExecError, BootScriptError, ChildCommandInstallError,
+    ChildCommandPolicyError, EmbeddedApplication, EpmdStrategy, LocalClusterConfig,
+    LocalClusterStartError, NamedNodeBootError, NamedNodeConfig, NativeImportTargets,
+    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, VmConfigNodeExt,
 };
 use sdk::imports::{EnvImportHost, ImportError, beam_module};
 use sdk::interception::register_nif_interception;
@@ -610,11 +611,14 @@ pub fn assert_public_error_contracts() {
     assert_error::<AppEnvError>();
     assert_error::<AppEnvLookupError>();
     assert_error::<ApplicationBundleError>();
+    assert_error::<AppKeysLoadError>();
     assert_error::<AtomError>();
     assert_error::<AtomTableError>();
     assert_error::<BeamEnvironmentError>();
     assert_error::<BeamException>();
     assert_error::<BootError>();
+    assert_error::<BootExecError>();
+    assert_error::<BootScriptError>();
     assert_error::<CallError>();
     assert_error::<ChildCommandInstallError>();
     assert_error::<ChildCommandPolicyError>();
@@ -718,6 +722,40 @@ pub fn missing_native_imports(error: &BootError) -> Option<&NativeImportTargets>
 
 pub fn first_missing_native_import(error: &BootError) -> Option<&Mfa> {
     missing_native_imports(error)?.iter().next()
+}
+
+/// Prove an embedded application's BEAM failure remains an inspectable term.
+pub fn application_boot_reason(error: &BootError) -> Option<&OwnedTerm> {
+    match error {
+        BootError::ApplicationBoot {
+            source: BootExecError::ApplyFailed { reason, .. },
+        }
+        | BootError::ApplicationBoot {
+            source: BootExecError::KernelProcess { reason, .. },
+        } => Some(reason),
+        _ => None,
+    }
+}
+
+pub fn kernel_application_source(error: &BootError) -> Option<&AppKeysLoadError> {
+    match error {
+        BootError::KernelApplication { source } => Some(source),
+        _ => None,
+    }
+}
+
+pub fn invalid_application_name_source(error: &BootError) -> Option<(&str, &AtomError)> {
+    match error {
+        BootError::InvalidApplicationName { name, source } => Some((name, source)),
+        _ => None,
+    }
+}
+
+pub fn boot_script_source(error: &BootExecError) -> Option<&BootScriptError> {
+    match error {
+        BootExecError::Script(source) => Some(source),
+        _ => None,
+    }
 }
 
 /// Prove the facade exposes the matchable embedded-shutdown outcome.

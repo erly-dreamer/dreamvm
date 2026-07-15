@@ -75,6 +75,34 @@ hands its worker off, but prefer the async method so the rest of the task can
 continue. A direct call on a current-thread runtime panics. DREAM scheduler
 slots and fibers reject blocking calls and use their scheduler-aware methods.
 
+## Inspect startup failures
+
+`BootError` identifies the stage that stopped startup. Missing or invalid
+`kernel.app` metadata and invalid application names have dedicated variants.
+When the live boot driver fails, `ApplicationBoot` retains the complete
+`BootExecError`. BEAM failures keep their detached reason term:
+
+```rust
+use dreamvm_native::codec::OwnedTerm;
+use dreamvm_native::embed::{BootError, BootExecError};
+
+fn beam_boot_reason(error: &BootError) -> Option<&OwnedTerm> {
+    match error {
+        BootError::ApplicationBoot {
+            source: BootExecError::ApplyFailed { reason, .. },
+        }
+        | BootError::ApplicationBoot {
+            source: BootExecError::KernelProcess { reason, .. },
+        } => Some(reason),
+        _ => None,
+    }
+}
+```
+
+Use the typed driver-crash, wedge, budget, and spawn-loop variants for runtime
+diagnostics. Their messages are useful for logs, but application logic does not
+need to parse them.
+
 ## Add BEAM modules during development
 
 This section requires the default `beam` feature.

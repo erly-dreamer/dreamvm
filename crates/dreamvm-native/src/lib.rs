@@ -342,12 +342,18 @@ pub mod embed {
     //! [`VmConfig`] selects what each VM actually loads. A fresh config has
     //! an empty code path and is ready for native Rust processes. Runtime
     //! bundles and library directories add BEAM code explicitly.
+    //!
+    //! [`BootError`] keeps startup stages distinct. With `beam` enabled,
+    //! [`BootError::ApplicationBoot`] carries the matching [`BootExecError`];
+    //! caught BEAM failures expose their reason as an
+    //! [`OwnedTerm`](crate::codec::OwnedTerm) instead of diagnostic text.
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
-        ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
-        BootError, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError,
-        EmbeddedApplication, NativeImportTargets, RuntimeArchiveError, RuntimeBundle,
-        RuntimeBundleError, RuntimeProfile, ShutdownOutcome, Vm, VmConfig,
+        AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
+        BeamEnvironmentError, BootError, BootExecError, BootScriptError, ChildCommandInstallError,
+        ChildCommandPolicy, ChildCommandPolicyError, EmbeddedApplication, NativeImportTargets,
+        RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
+        Vm, VmConfig,
     };
     #[cfg(not(feature = "beam"))]
     pub use dreamvm_host_runtime::{BootError, ShutdownOutcome, Vm, VmConfig};

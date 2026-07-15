@@ -179,7 +179,7 @@ fn application_boot_failure_releases_named_node_resources() {
             .named_node(private_node("failed_app@127.0.0.1", epmd))
             .start_application("missing_application"),
     );
-    assert!(matches!(error, BootError::ApplicationBoot { .. }));
+    assert!(matches!(error, BootError::KernelApplication { .. }));
     TcpListener::bind(epmd).expect("failed application boot released its embedded EPMD");
 }
 

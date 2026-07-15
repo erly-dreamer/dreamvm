@@ -43,9 +43,9 @@
 //!
 //! Typed [`BootExecError`] variants are extracted from the driver's exit
 //! reason: the driver `exit({boot_failed, Reason})` with a well-defined
-//! `Reason` shape; anything else (a panic during boot the driver did not
-//! catch) collapses to [`BootExecError::ApplyFailed`] with the formatted
-//! reason.
+//! `Reason` shape. BEAM reasons remain detached, inspectable terms. Driver
+//! crashes and wedges use separate diagnostic variants because they do not
+//! carry a BEAM exception term.
 //!
 //! ## Runtime path
 //!
@@ -58,6 +58,7 @@ use std::sync::Arc;
 
 use dreamvm_code_server::{BootInstruction, BootScript, BootScriptError};
 use dreamvm_etf::etf_to_dream;
+use dreamvm_nif::OwnedTerm;
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid};
@@ -101,17 +102,20 @@ pub enum BootExecError {
     Script(#[from] BootScriptError),
 
     /// `primLoad` could not resolve a module on the code path.
-    #[error("boot script: primLoad {module}: {reason}")]
+    #[error("boot script: primLoad {module}: {}", reason.borrow().raw())]
     PrimLoad {
         /// The module name whose preload failed.
         module: String,
-        /// The underlying reason (e.g. `not on code path (NoFile)`).
-        reason: String,
+        /// The exact reason returned by `code:ensure_loaded/1`.
+        reason: OwnedTerm,
     },
 
     /// `kernelProcess` could not start: the module/function did not resolve,
     /// or the spawn raised before producing a runnable pid.
-    #[error("boot script: kernelProcess {server}: {module}:{function}/{arity}: {reason}")]
+    #[error(
+        "boot script: kernelProcess {server}: {module}:{function}/{arity}: {}",
+        reason.borrow().raw()
+    )]
     KernelProcess {
         /// The server name the kernel process would have been registered under.
         server: String,
@@ -121,15 +125,15 @@ pub enum BootExecError {
         function: String,
         /// Argument count of the kernel-process MFA.
         arity: usize,
-        /// Underlying reason (load error, registration failure, ...).
-        reason: String,
+        /// The exact caught exception or bad-return reason.
+        reason: OwnedTerm,
     },
 
-    /// `apply` crashed (the spawned process exited abnormally or raised an
-    /// uncaught exception). The reason term is rendered via `Display` (OTP's
-    /// `~p` term notation) for diagnostic purposes only; downstream callers
-    /// should match on the variant, not on the formatted string.
-    #[error("boot script: apply {module}:{function}/{arity} failed: {reason}")]
+    /// `apply` raised an uncaught exception.
+    #[error(
+        "boot script: apply {module}:{function}/{arity} failed: {}",
+        reason.borrow().raw()
+    )]
     ApplyFailed {
         /// The module of the failed apply directive.
         module: String,
@@ -137,8 +141,8 @@ pub enum BootExecError {
         function: String,
         /// Argument count of the failed apply directive.
         arity: usize,
-        /// Crash reason (rendered for diagnostics).
-        reason: String,
+        /// The exact `{Class, Reason, Stacktrace}` caught by the boot driver.
+        reason: OwnedTerm,
     },
 
     /// `apply` did not reach a terminal state within the slot budget. A bound
@@ -157,15 +161,12 @@ pub enum BootExecError {
     },
 
     /// Spawn-rate watchdog tripped: the live process count grew past the
-    /// configured cap mid-boot, which strongly suggests a supervised
-    /// restart loop (e.g. the iter-49 25-GiB instance:
-    /// `rpc:start_nodes_observer` respawn cascade when a BIF returns the
-    /// wrong type and trips a guard in the spawned child's init body). A
-    /// fast-fail bound to keep a regression from OOM-ing the host while
-    /// the BootExecutor's outer `apply_slot_budget` is still counting up.
+    /// configured cap mid-boot, which strongly suggests a supervised restart
+    /// loop. This bound stops pathological growth before the executor's outer
+    /// slot budget is exhausted.
     #[error(
         "boot script: spawn-loop suspected: process count grew to {process_count} mid-boot \
-         (cap={cap}); see backlog.md *Known bugs (latent)* `Spawn-restart loop class`"
+         (cap={cap})"
     )]
     SpawnLoopSuspected {
         /// The live process count when the watchdog tripped.
@@ -179,6 +180,38 @@ pub enum BootExecError {
     /// shape (e.g. an unsupported reference form) becomes this.
     #[error("boot script: ETF arg conversion: {0}")]
     ArgConversion(String),
+
+    /// The embedded boot-driver module was absent from the scheduler.
+    #[error("boot script: embedded driver {module} is unavailable: {reason}")]
+    DriverUnavailable {
+        /// The embedded module expected by the executor.
+        module: String,
+        /// Wiring diagnostic supplied by the scheduler.
+        reason: String,
+    },
+
+    /// The boot driver exited abnormally without the `{boot_failed, Reason}`
+    /// envelope used by a recognized directive failure.
+    #[error("boot script: driver exited abnormally: {}", reason.borrow().raw())]
+    DriverFailed {
+        /// The exact unexpected exit reason.
+        reason: OwnedTerm,
+    },
+
+    /// Interpreter machinery crashed the driver without producing a BEAM
+    /// exit term.
+    #[error("boot script: driver crashed: {reason}")]
+    DriverCrashed {
+        /// Diagnostic emitted by the interpreter boundary.
+        reason: String,
+    },
+
+    /// The run queue drained while the boot driver was still alive.
+    #[error("boot script: driver wedged after the run queue drained\n{snapshot}")]
+    DriverWedged {
+        /// Snapshot of live processes at the drain point.
+        snapshot: String,
+    },
 
     /// `erlang:halt/0,1,2` (or `init:stop/0,1`) was called during the boot
     /// script, arming the scheduler's halt-drain. This is NOT a failure --
@@ -204,11 +237,13 @@ pub enum BootExecError {
     /// Callers that run a boot script on behalf of a full node (like
     /// `run_erl_shim_flags`) must reproduce that observable: exit code 1 and the
     /// `Kernel pid terminated (application_controller) (Reason)` line -- NOT a
-    /// generic boot-load error. The string is the reason rendered as OTP's `~p`
-    /// (`Display for Term`), matching what `init:crash`'s
-    /// `erts_internal:term_to_string` produces for the `things_to_string` slot.
-    #[error("Kernel pid terminated (application_controller) ({0})")]
-    NodeTerminated(String),
+    /// generic boot-load error. The reason remains inspectable; `Display`
+    /// renders it in OTP term notation for the launcher diagnostic.
+    #[error(
+        "Kernel pid terminated (application_controller) ({})",
+        .0.borrow().raw()
+    )]
+    NodeTerminated(OwnedTerm),
 }
 
 // ---------------------------------------------------------------------------
@@ -415,7 +450,7 @@ impl<'a> BootExecutor<'a> {
             match scheduler.module_table().get(&driver_idx) {
                 Some(m) => Arc::clone(m),
                 None => {
-                    return Err(BootExecError::PrimLoad {
+                    return Err(BootExecError::DriverUnavailable {
                         module: BOOT_DRIVER_MODULE.to_string(),
                         reason: "embedded boot driver not registered (Scheduler::new wiring bug)"
                             .to_string(),
@@ -524,26 +559,15 @@ impl<'a> BootExecutor<'a> {
             DriveOutcome::Returned(_value) => Ok(()),
             DriveOutcome::HaltRequested(code) => Err(BootExecError::HaltRequested(code)),
             DriveOutcome::Abnormal(reason_term) => Err(boot_failed_to_error(&reason_term)),
-            DriveOutcome::Crashed(reason) => Err(BootExecError::ApplyFailed {
-                module: BOOT_DRIVER_MODULE.to_string(),
-                function: BOOT_DRIVER_FUNCTION.to_string(),
-                arity: 1,
-                reason,
-            }),
+            DriveOutcome::Crashed(reason) => Err(BootExecError::DriverCrashed { reason }),
             DriveOutcome::NodeDown(reason) => {
-                // Render the reason as OTP's `~p` (Display for Term). For the
-                // real OTP AC path this is the flattened charlist
-                // `"{application_terminated,App,Reason}"`; for the native-AC
-                // shim it is the `{application_terminated, App, Reason}` tuple.
-                // Either way it matches OTP's `init:crash` terminal-line slot.
-                Err(BootExecError::NodeTerminated(format!("{reason}")))
+                // OTP's application controller supplies a flattened charlist
+                // here. Keep it as a term so embedders can inspect the value;
+                // BootExecError's Display still matches init:crash's terminal
+                // line.
+                Err(BootExecError::NodeTerminated(OwnedTerm::from_raw(&reason)))
             }
-            DriveOutcome::Wedged(snapshot) => Err(BootExecError::ApplyFailed {
-                module: BOOT_DRIVER_MODULE.to_string(),
-                function: BOOT_DRIVER_FUNCTION.to_string(),
-                arity: 1,
-                reason: format!("run queue drained while boot driver still alive\n{snapshot}"),
-            }),
+            DriveOutcome::Wedged(snapshot) => Err(BootExecError::DriverWedged { snapshot }),
             DriveOutcome::BudgetExceeded => Err(BootExecError::ApplyWedged {
                 module: BOOT_DRIVER_MODULE.to_string(),
                 function: BOOT_DRIVER_FUNCTION.to_string(),
@@ -765,7 +789,7 @@ fn build_mfa_term(
     );
     let arg_terms: Vec<Term> = args
         .iter()
-        .map(|a| etf_to_dream(a, atom_table).map_err(|e| e.to_string()))
+        .map(|a| etf_to_dream(a, atom_table).map_err(|error| error.to_string()))
         .collect::<Result<_, _>>()?;
     let arg_list = proper_list(arg_terms);
     Ok(tuple(vec![module_term, function_term, arg_list]))
@@ -806,15 +830,13 @@ enum DriveOutcome {
     /// non-`temporary` application's top process exited and the OTP
     /// `application_controller` (the `kernel` pid) stopped, halting the node.
     /// Carries the reason term OTP threads into `init:crash("Kernel pid
-    /// terminated", [application_controller, Reason])` -- the
-    /// `{application_terminated, App, Reason}` tuple (native-AC shim) or the
-    /// flattened `to_string(...)` charlist (real OTP AC). Surfaced as a typed
-    /// outcome so the caller can reproduce OTP's exit code (1) + terminal line
-    /// rather than collapsing to a generic boot-load error.
+    /// terminated", [application_controller, Reason])`. The OTP controller
+    /// supplies a flattened `to_string(...)` charlist. Surfaced as a typed
+    /// outcome so the caller can reproduce OTP's exit code and terminal line.
     NodeDown(Term),
     /// Scheduler drained with the target still alive (nothing else can wake it).
     /// Carries a rendered snapshot of every live process at the drain point
-    /// (`pid status module ip` per line) -- iter 36 wedge diagnostic.
+    /// (`pid status module ip` per line) for the wedge diagnostic.
     Wedged(String),
     /// Slot budget exhausted; the target did not reach a terminal state.
     BudgetExceeded,
@@ -1184,8 +1206,7 @@ fn drive_until_exit(
 /// Translate the driver's `exit({boot_failed, Reason})` envelope into a typed
 /// [`BootExecError`]. Anything that doesn't match the envelope (the driver
 /// crashed in an unanticipated way) collapses to
-/// [`BootExecError::ApplyFailed`] tagged against the driver itself, with the
-/// raw reason rendered for diagnostics.
+/// [`BootExecError::DriverFailed`] with the exact unexpected exit reason.
 fn boot_failed_to_error(reason: &Term) -> BootExecError {
     if let Some(inner) = unpack_boot_failed(reason) {
         if let Some(err) = decode_prim_load(inner) {
@@ -1198,11 +1219,8 @@ fn boot_failed_to_error(reason: &Term) -> BootExecError {
             return err;
         }
     }
-    BootExecError::ApplyFailed {
-        module: BOOT_DRIVER_MODULE.to_string(),
-        function: BOOT_DRIVER_FUNCTION.to_string(),
-        arity: 1,
-        reason: format!("{reason}"),
+    BootExecError::DriverFailed {
+        reason: OwnedTerm::from_raw(reason),
     }
 }
 
@@ -1230,7 +1248,7 @@ fn decode_prim_load(inner: &Term) -> Option<BootExecError> {
         return None;
     }
     let module = atom_str(&elems[1])?.to_string();
-    let reason = format!("{}", elems[2]);
+    let reason = OwnedTerm::from_raw(&elems[2]);
     Some(BootExecError::PrimLoad { module, reason })
 }
 
@@ -1246,7 +1264,7 @@ fn decode_kernel_process(inner: &Term) -> Option<BootExecError> {
     let module = atom_str(&elems[2])?.to_string();
     let function = atom_str(&elems[3])?.to_string();
     let arity = small_int(&elems[4])? as usize;
-    let reason = format!("{}", elems[5]);
+    let reason = OwnedTerm::from_raw(&elems[5]);
     Some(BootExecError::KernelProcess {
         server,
         module,
@@ -1267,7 +1285,7 @@ fn decode_apply(inner: &Term) -> Option<BootExecError> {
     let module = atom_str(&elems[1])?.to_string();
     let function = atom_str(&elems[2])?.to_string();
     let arity = small_int(&elems[3])? as usize;
-    let reason = format!("{}", elems[4]);
+    let reason = OwnedTerm::from_raw(&elems[4]);
     Some(BootExecError::ApplyFailed {
         module,
         function,
@@ -2082,13 +2100,11 @@ mod tests {
 
         match outcome {
             Ok(()) => {}
-            Err(BootExecError::ApplyFailed { reason, .. })
-                if reason.contains("run queue drained") =>
-            {
+            Err(BootExecError::DriverWedged { snapshot }) => {
                 panic!(
                     "spawn-port owner wedged: the run queue drained while the owner was \
                      parked on the port receive and the reader thread never delivered \
-                     (the port-drain retry regressed):\n{reason}"
+                     (the port-drain retry regressed):\n{snapshot}"
                 );
             }
             Err(BootExecError::ApplyWedged { .. }) => {
