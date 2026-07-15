@@ -174,8 +174,10 @@ synthesised string fallbacks (fabrication). The blocking error type
   safety-and-ownership design not appropriate for a read-only codec.
 - **Port ownership transfer.** `erlang:port_connect/2` is a side-
   effecting BIF; out of domain for a pure codec.
-- **Async / tokio.** ADR 0002 deferral. Foundation crates are sans-io.
-- **Salsa.** ADR 0003.
+- **Async / tokio.** ADR 0002. Foundation crates are sans-io; runtime
+  choice belongs to the client tier (`erly-port-info-blocking`,
+  `erly-port-info-tokio`).
+- **Salsa.** ADR 0003. Foundation crates are pure data.
 
 ### Deferred (with engineering reason)
 
