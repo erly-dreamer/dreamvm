@@ -1,6 +1,6 @@
 //! `jiffy:encode/1,2` -- Erlang term (EJSON) to JSON iodata.
 //!
-//! Walks the term by BORROW (`ReprView`) and writes JSON bytes into a buffer,
+//! Borrows the term through `ReprView` and writes JSON bytes into a buffer,
 //! honouring the active [`EncodeOptions`]. A bespoke writer (rather than routing
 //! through `serde_json::Value`) is required to reproduce jiffy faithfully:
 //!
@@ -8,7 +8,7 @@
 //! - lenient key stringification (integer / float keys -> `"123"` / `"1.5"`);
 //! - lenient bignum encode (decimal digits) and improper-list truncation;
 //! - the `{json, IoData}` pre-encoded splice;
-//! - jiffy's exact `pretty` / `uescape` / `escape_forward_slashes` byte output.
+//! - jiffy's `pretty` / `uescape` / `escape_forward_slashes` byte output.
 //!
 //! All option behaviours below are verified against the pinned jiffy 2.0.1 NIF.
 //!

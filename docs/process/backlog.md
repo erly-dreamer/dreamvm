@@ -252,6 +252,10 @@ Current quality-of-life candidates:
   starting with a differential latency/interleaving case that distinguishes a
   continuation from post-return charging. Keep each continuation's owned state
   explicit and charge only the work completed in that slice.
+  `jiffy:encode/{1,2}` and `decode/{1,2}` are a concrete compatibility case:
+  they accept `{bytes_per_red, N}` and `{bytes_per_iter, N}` today but still run
+  to completion under one fixed ten-reduction charge. Preserve their existing
+  value and error differentials while making those scheduling controls real.
 - **GC collector-contract gaps.** Close three correctness boundaries before
   treating every feature configuration and size report as interchangeable:
 

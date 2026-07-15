@@ -21,15 +21,8 @@
 #   notation (`dream_oracle_fmt:fmt/1`).
 #
 # - **Curated** (`curated = true` + `curated_reason`): read through verbatim.
-#   Two curation reasons appear here:
-#     1. **DREAM intentionally diverges from real jiffy** (documented v0.6
-#        compatibility items). The committed `expected_value` / `expected_reason`
-#        pins DREAM's behavior, NOT jiffy's, so authoring it from the NIF would
-#        change the oracle to disagree with DREAM (the ADR 0008 trap). These are
-#        the decode-object-to-map entries and the lenient-encode entries.
-#     2. **The value-only `jiffy_expr` harness cannot represent a raise.** Every
-#        `expected_exception` entry is curated (same carve-out the ets / counters
-#        regenerators use): the harness projects a value, not a raised reason.
+#   These cover faithful values the compact harness notation cannot drive and
+#   raised exceptions the value-only `jiffy_expr` harness cannot represent.
 #
 # # Build steps (regenerator)
 #
@@ -292,13 +285,8 @@ jiffy_expr = "dream_oracle_fmt:fmt(jiffy:decode(<<\"\\\"\\\\u00e9\\\"\">>))"
 expected_value = "<<195,169>>"
 
 # ---------------------------------------------------------------------------
-# CURATED: DREAM intentionally diverges from real jiffy (v0.6 compat items).
-#
-# The expected_value / expected_reason below pins DREAM's behavior, not jiffy's.
-# Authoring from the NIF would change the oracle to disagree with DREAM, which is
-# the ADR 0008 trap (do not edit the oracle to match a reference DREAM does not
-# match). Each curated_reason records the live jiffy 2.0.1 behavior probed at
-# regeneration time so the divergence stays honest.
+# CURATED: faithful values the compact argument/result notation cannot drive.
+# Each reason names the jiffy 2.0.1 result used for the committed expectation.
 # ---------------------------------------------------------------------------
 
 # FAITHFUL: a JSON object decodes to the EJSON tuple {[{<<"a">>,1}]} by default,
@@ -326,9 +314,8 @@ expected_value = "ejson_empty"
 #
 # Every expected_exception entry is curated -- the value-only jiffy_expr harness
 # cannot represent a raise (same carve-out the ets / counters regenerators use).
-# Several are ALSO divergences (the reason term differs from jiffy); those note
-# both facts in curated_reason. Reason atoms verified against davisp/jiffy
-# c_src/encoder.c + c_src/decoder.c.
+# Reason atoms are verified against davisp/jiffy
+# `c_src/encoder.c` and `c_src/decoder.c`.
 # ---------------------------------------------------------------------------
 
 # FAITHFUL: "not json" begins with `n`, so jiffy's decoder tries a `null`
