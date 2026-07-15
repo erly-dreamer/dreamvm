@@ -5,6 +5,8 @@
 //! variants use atoms, while variants with data use tagged tuples. Use
 //! `#[term(rename = "erl_name")]` for a field key or variant tag and
 //! `#[term(default)]` for a map field that should use `Default` when absent.
+//! A field containing `Vec<u8>` must use `#[term(byte_list)]` to confirm that
+//! its wire shape is a list of integers rather than a binary.
 //!
 //! `#[term(untagged)]` provides a decode-only union of newtype variants. The
 //! variants are tried in declaration order, so their wire shapes should be
@@ -119,6 +121,7 @@ struct TermAttrs {
     tuple: bool,
     untagged: bool,
     default: bool,
+    byte_list: bool,
 }
 
 impl TermAttrs {
@@ -128,6 +131,7 @@ impl TermAttrs {
             && !self.tuple
             && !self.untagged
             && !self.default
+            && !self.byte_list
     }
 }
 
@@ -153,6 +157,11 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
                     return Err(meta.error("duplicate `default` option"));
                 }
                 out.default = true;
+            } else if meta.path.is_ident("byte_list") {
+                if out.byte_list {
+                    return Err(meta.error("duplicate `byte_list` option"));
+                }
+                out.byte_list = true;
             } else if meta.path.is_ident("rename") {
                 if out.rename.is_some() {
                     return Err(meta.error("duplicate `rename` option"));
@@ -166,7 +175,8 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
             } else {
                 return Err(meta.error(
                     "unknown `#[term(...)]` option; expected one of: `tuple`, \
-                     `tag = \"...\"`, `untagged`, `rename = \"...\"`, `default`",
+                     `tag = \"...\"`, `untagged`, `rename = \"...\"`, `default`, \
+                     `byte_list`",
                 ));
             }
             Ok(())
@@ -231,10 +241,14 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
     let container = parse_term_attrs(&input.attrs)?;
     match &input.data {
         Data::Struct(data) => {
-            if container.rename.is_some() || container.default || container.untagged {
+            if container.rename.is_some()
+                || container.default
+                || container.untagged
+                || container.byte_list
+            {
                 return Err(syn::Error::new_spanned(
                     input,
-                    "a struct supports `#[term(tuple)]` or `#[term(tag = \"...\")]`; `rename` and `default` belong on map fields, and `untagged` belongs on an enum",
+                    "a struct supports `#[term(tuple)]` or `#[term(tag = \"...\")]`; `rename`, `default`, and `byte_list` belong on fields, and `untagged` belongs on an enum",
                 ));
             }
             validate_field_attribute_locations(
@@ -247,6 +261,7 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
                 || container.tag.is_some()
                 || container.tuple
                 || container.default
+                || container.byte_list
             {
                 return Err(syn::Error::new_spanned(
                     input,
@@ -261,7 +276,7 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
                         "variants inside an untagged enum do not have tags or field-layout options",
                     ));
                 }
-                if attrs.tag.is_some() || attrs.default || attrs.untagged {
+                if attrs.tag.is_some() || attrs.default || attrs.untagged || attrs.byte_list {
                     return Err(syn::Error::new_spanned(
                         variant,
                         "an enum variant supports `#[term(rename = \"...\")]` and, for a named variant, `#[term(tuple)]`",
@@ -287,11 +302,29 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
 fn validate_field_attribute_locations(fields: &Fields, tuple_shaped: bool) -> syn::Result<()> {
     for field in fields {
         let attrs = parse_term_attrs(&field.attrs)?;
+        let contains_vec_u8 = contains_vec_u8(&field.ty);
+        if contains_vec_u8 && !attrs.byte_list {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`Vec<u8>` has BEAM list semantics, not binary semantics; use `Bytes` for binary data, or add `#[term(byte_list)]` if the list shape is intentional",
+            ));
+        }
+        if attrs.byte_list && !contains_vec_u8 {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`#[term(byte_list)]` only applies to a field containing `Vec<u8>`",
+            ));
+        }
         if tuple_shaped {
-            if !attrs.is_empty() {
+            if attrs.rename.is_some()
+                || attrs.tag.is_some()
+                || attrs.tuple
+                || attrs.untagged
+                || attrs.default
+            {
                 return Err(syn::Error::new_spanned(
                     field,
-                    "`#[term(...)]` field options apply only to map fields; tuple fields are positional",
+                    "`rename` and `default` apply only to map fields; tuple fields are positional",
                 ));
             }
         } else if attrs.tuple || attrs.tag.is_some() || attrs.untagged {
@@ -302,6 +335,59 @@ fn validate_field_attribute_locations(fields: &Fields, tuple_shaped: bool) -> sy
         }
     }
     Ok(())
+}
+
+fn contains_vec_u8(ty: &Type) -> bool {
+    struct Visitor {
+        found: bool,
+    }
+
+    impl<'ast> Visit<'ast> for Visitor {
+        fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
+            if is_vec_u8(path) {
+                self.found = true;
+                return;
+            }
+            syn::visit::visit_type_path(self, path);
+        }
+    }
+
+    let mut visitor = Visitor { found: false };
+    visitor.visit_type(ty);
+    visitor.found
+}
+
+fn is_vec_u8(path: &syn::TypePath) -> bool {
+    if path.qself.is_some() {
+        return false;
+    }
+
+    let segments = &path.path.segments;
+    let is_standard_vec = match segments.len() {
+        1 => segments[0].ident == "Vec",
+        3 => {
+            (segments[0].ident == "std" || segments[0].ident == "alloc")
+                && segments[1].ident == "vec"
+                && segments[2].ident == "Vec"
+        }
+        _ => false,
+    };
+    if !is_standard_vec {
+        return false;
+    }
+
+    let Some(vec) = segments.last() else {
+        return false;
+    };
+    let syn::PathArguments::AngleBracketed(args) = &vec.arguments else {
+        return false;
+    };
+    let Some(syn::GenericArgument::Type(Type::Path(element))) = args.args.first() else {
+        return false;
+    };
+    element.qself.is_none()
+        && element.path.segments.len() == 1
+        && element.path.segments[0].ident == "u8"
 }
 
 /// The Rust spelling without a raw-identifier prefix.

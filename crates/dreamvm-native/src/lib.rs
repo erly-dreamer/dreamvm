@@ -192,7 +192,9 @@ pub mod codec {
     //!
     //! `#[derive(Encode, Decode)]` defines a term shape for a Rust type.
     //! `Vec<u8>` follows the generic list encoding; use [`Bytes`] when the
-    //! protocol expects a binary. [`IoData`] flattens iodata during decode.
+    //! protocol expects a binary. Derived byte-list fields require
+    //! `#[term(byte_list)]` so the list shape is intentional. [`IoData`]
+    //! flattens iodata during decode and can move that buffer into [`Bytes`].
     //! [`TermRef`] provides a borrowed view for [`DecodeRef`], while
     //! [`OwnedTerm`] carries an arbitrary detached term across threads or
     //! suspension. [`BigInt`] represents arbitrary-precision integers.

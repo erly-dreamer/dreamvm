@@ -403,6 +403,13 @@ struct Point {
     y: i64,
 }
 
+#[derive(Debug, PartialEq, Decode, Encode)]
+struct ByteShapes {
+    binary: Bytes,
+    #[term(byte_list)]
+    byte_list: Vec<u8>,
+}
+
 // `#[term(tuple)]` -> a TAGGED tuple `{pair, A, B}`; the tag defaults to
 // snake(TypeName). This is the frozen record shape (02): Erlang records are
 // tagged tuples, so a bare positional tuple is not a struct shape.
@@ -494,6 +501,31 @@ fn struct_map_default_round_trips() {
     let t = Point { x: 3, y: -4 }.to_term();
     assert!(t.is_map(), "struct defaults to a map");
     assert_eq!(Point::decode(TermRef::new(&t)), Ok(p));
+}
+
+#[test]
+fn derived_byte_fields_keep_binary_and_list_shapes_distinct() {
+    let value = ByteShapes {
+        binary: Bytes::from(vec![1, 2, 3]),
+        byte_list: vec![4, 5, 6],
+    };
+    let encoded = ByteShapes {
+        binary: Bytes::from(vec![1, 2, 3]),
+        byte_list: vec![4, 5, 6],
+    }
+    .into_term();
+
+    let binary = dreamvm_nif::__private::map_get(&encoded, "binary").expect("binary field");
+    assert_eq!(binary.as_binary(), Some([1, 2, 3].as_slice()));
+
+    let byte_list =
+        dreamvm_nif::__private::map_get(&encoded, "byte_list").expect("byte-list field");
+    assert_eq!(
+        Vec::<u8>::decode(TermRef::new(byte_list)),
+        Ok(vec![4, 5, 6])
+    );
+    assert!(!byte_list.is_binary());
+    assert_eq!(ByteShapes::decode(TermRef::new(&encoded)), Ok(value));
 }
 
 #[test]
@@ -1223,6 +1255,19 @@ fn iodata_flattens_binary_charlist_and_nested_iolist() {
         IoData::decode(TermRef::new(&t)).map(IoData::into_vec),
         Ok(b"xy".to_vec())
     );
+}
+
+#[test]
+fn iodata_borrows_like_bytes_and_moves_into_an_encodable_binary() {
+    let term = Term::binary(b"flattened".to_vec());
+    let iodata = IoData::decode(TermRef::new(&term)).expect("binary is iodata");
+    assert_eq!(iodata.as_ref(), b"flattened");
+    assert_eq!(&*iodata, b"flattened");
+
+    let allocation = iodata.as_ptr();
+    let bytes = iodata.into_bytes();
+    assert_eq!(bytes.as_ptr(), allocation, "the flattened buffer is moved");
+    assert_eq!(bytes.to_term().as_binary(), Some(b"flattened".as_slice()));
 }
 
 #[test]

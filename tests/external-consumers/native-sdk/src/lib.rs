@@ -418,6 +418,15 @@ pub struct BorrowedPair<'left, 'right> {
     pub right: &'right [u8],
 }
 
+/// Byte lists require an acknowledgement so they cannot be mistaken for
+/// binaries in a derived mixed-language protocol.
+#[derive(Debug, PartialEq, Decode, Encode)]
+pub struct ByteShapes {
+    pub binary: Bytes,
+    #[term(byte_list)]
+    pub byte_list: Vec<u8>,
+}
+
 /// Turning borrowed bytes into a BEAM binary makes the copy explicit.
 pub fn binary_from_borrowed(bytes: &[u8]) -> Bytes {
     Bytes::copy_from_slice(bytes)
@@ -427,16 +436,19 @@ pub fn binary_from_borrowed(bytes: &[u8]) -> Bytes {
 /// storage representation.
 pub fn binary_wrapper_contract(
     source: Vec<u8>,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), ConvError> {
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), ConvError> {
     let binary = Bytes::from(source);
     let borrowed = binary.as_ref().to_vec();
     let term = OwnedTerm::encode_owned(binary);
     let binary_round_trip: Bytes = term.decode()?;
     let iodata: IoData = term.decode()?;
+    let iodata_view = iodata.as_ref().to_vec();
+    let normalized_binary = iodata.into_bytes();
     Ok((
         borrowed,
         binary_round_trip.into_vec(),
-        iodata.into_vec(),
+        iodata_view,
+        normalized_binary.into_vec(),
     ))
 }
 
@@ -1014,8 +1026,8 @@ mod tests {
     use std::time::Duration;
 
     use crate::{
-        NestedNumbers, Ping, Pong, RawAdd, binary_wrapper_contract, is_first_row_value,
-        unique_terms,
+        ByteShapes, NestedNumbers, Ping, Pong, RawAdd, binary_wrapper_contract,
+        is_first_row_value, unique_terms,
     };
     use sdk::prelude::*;
     use sdk::bif::Term;
@@ -1041,12 +1053,26 @@ mod tests {
     #[test]
     fn binary_wrappers_preserve_bytes_across_the_public_codec() {
         let source = vec![0, 1, 127, 128, 255];
-        let (borrowed, binary, iodata) =
+        let (borrowed, binary, iodata, normalized) =
             binary_wrapper_contract(source.clone()).expect("binary codec round-trip");
 
         assert_eq!(borrowed, source);
         assert_eq!(binary, source);
         assert_eq!(iodata, source);
+        assert_eq!(normalized, source);
+
+        let shapes = ByteShapes {
+            binary: Bytes::from(source.clone()),
+            byte_list: source.clone(),
+        };
+        let encoded = OwnedTerm::encode_owned(shapes);
+        assert_eq!(
+            encoded.decode::<ByteShapes>(),
+            Ok(ByteShapes {
+                binary: Bytes::from(source.clone()),
+                byte_list: source,
+            })
+        );
     }
 
     #[test]

@@ -52,6 +52,9 @@ Some Rust defaults are worth calling out:
   foreign callbacks can choose another policy. A `ProcessSpec` receive loop
   gets `Delivery::Foreign` and decides explicitly.
 
+A `Vec<u8>` field inside a derived protocol needs `#[term(byte_list)]`. This
+confirms that an Erlang integer list is intended; use `Bytes` for `binary()`.
+
 See [Terms and codecs](02-terms-and-codec.md) for maps, structs, enums,
 borrowed values, large integers, and error paths.
 

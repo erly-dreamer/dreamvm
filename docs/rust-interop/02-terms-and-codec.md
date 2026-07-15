@@ -161,6 +161,22 @@ rule applies only to derived structs and named enum payloads.
 let payload = Bytes::from(vec![0x44, 0x52, 0x45, 0x41, 0x4d]);
 ```
 
+A derived protocol makes an intentional byte list explicit:
+
+```rust
+#[derive(Encode, Decode)]
+struct Payload {
+    body: Bytes,
+    #[term(byte_list)]
+    byte_values: Vec<u8>,
+}
+```
+
+Without `#[term(byte_list)]`, deriving `Encode` or `Decode` for a field that
+contains `Vec<u8>` reports the binary/list distinction at compile time. The
+marker only acknowledges the list shape; it does not provide another binary
+codec. Nested forms such as `Option<Vec<u8>>` require the same acknowledgement.
+
 Read the buffer through `as_slice()`, `AsRef<[u8]>`, or dereferencing. Use
 `into_vec()` when the next operation should take ownership of the bytes.
 
@@ -258,8 +274,15 @@ fn consume(body: IoData) -> Vec<u8> {
 }
 ```
 
-Use `as_slice()` instead when the consumer only needs to borrow the flattened
-bytes.
+Use `as_slice()`, `AsRef<[u8]>`, or dereferencing when the consumer only needs
+to borrow the flattened bytes. When a function accepts iodata and returns one
+binary, `into_bytes()` moves the flattened allocation into the binary wrapper:
+
+```rust
+fn normalize(body: IoData) -> Bytes {
+    body.into_bytes()
+}
+```
 
 Bytes must be in `0..=255`. A non-binary improper tail or any other invalid
 element returns a `WrongType` conversion error describing the expected iodata

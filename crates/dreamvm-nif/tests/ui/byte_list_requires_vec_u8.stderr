@@ -1,0 +1,6 @@
+error: `#[term(byte_list)]` only applies to a field containing `Vec<u8>`
+ --> tests/ui/byte_list_requires_vec_u8.rs:5:5
+  |
+5 | /     #[term(byte_list)]
+6 | |     values: Vec<u16>,
+  | |____________________^

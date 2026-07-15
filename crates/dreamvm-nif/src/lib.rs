@@ -27,8 +27,10 @@
 //!
 //! `Vec<T>` is a proper list, tuples retain their arity, `Option<T>` uses the
 //! atom `nil`, and `HashMap`/`BTreeMap` are maps. Binary data uses [`Bytes`] or
-//! borrowed `&[u8]`; `Vec<u8>` remains a list of integers. [`BigInt`] handles
-//! arbitrary-precision integers and [`IoData`] flattens iodata while decoding.
+//! borrowed `&[u8]`; `Vec<u8>` remains a list of integers. A derived field
+//! containing `Vec<u8>` requires `#[term(byte_list)]` to make that choice
+//! explicit. [`BigInt`] handles arbitrary-precision integers and [`IoData`]
+//! flattens iodata while decoding.
 
 extern crate self as dreamvm_nif;
 
@@ -1010,6 +1012,23 @@ where
 /// Use [`Bytes::as_slice`], [`AsRef<[u8]>`](AsRef), or dereferencing to inspect
 /// the contents, and [`Bytes::into_vec`] when ownership of a `Vec<u8>` is
 /// needed.
+///
+/// Derived protocols require an explicit marker for the less-common byte-list
+/// shape:
+///
+/// ```
+/// use dreamvm_nif::{Bytes, Decode, Encode};
+///
+/// #[derive(Encode, Decode)]
+/// struct Payload {
+///     binary: Bytes,
+///     #[term(byte_list)]
+///     integer_list: Vec<u8>,
+/// }
+/// ```
+///
+/// `#[term(byte_list)]` confirms the existing list semantics; it does not
+/// provide a second way to encode a binary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Bytes(Vec<u8>);
 
@@ -1172,8 +1191,9 @@ impl<T: Decode> Decode for Vec<T> {
 /// Encode `Vec<T>` as a proper list.
 ///
 /// A `Vec<u8>` follows the same rule and becomes a list of integers such as
-/// `[104, 105]`, not a BEAM binary. Use [`Bytes`] for an owned binary or
-/// `&[u8]` for a borrowed one.
+/// `[104, 105]`, not a BEAM binary. A derived field containing `Vec<u8>` must
+/// use `#[term(byte_list)]` to acknowledge that shape. Use [`Bytes`] for an
+/// owned binary or `&[u8]` for a borrowed one.
 impl<T: Encode> Encode for Vec<T> {
     fn encode(&self, b: &mut TermBuilder) {
         // Build tail-first so the resulting cons spine is in element order.
@@ -1441,8 +1461,10 @@ impl<K: Encode, V: Encode> Encode for BTreeMap<K, V> {
 /// any other element type is rejected as `WrongType { expected: "iodata" }` --
 /// matching the `badarg` a C NIF's `enif_inspect_iolist_as_binary` returns.
 /// This type is decode-only. Use [`Bytes`] when an API requires one binary
-/// rather than general iodata. Use [`IoData::as_slice`] to inspect the
-/// flattened bytes or [`IoData::into_vec`] to take ownership of them.
+/// rather than general iodata. Use [`IoData::as_slice`], [`AsRef<[u8]>`](AsRef),
+/// or dereferencing to inspect the flattened bytes. [`IoData::into_bytes`]
+/// turns the flattened buffer into an encodable binary without copying it;
+/// [`IoData::into_vec`] returns the ordinary Rust buffer instead.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct IoData(Vec<u8>);
 
@@ -1456,6 +1478,31 @@ impl IoData {
     #[inline]
     pub fn into_vec(self) -> Vec<u8> {
         self.0
+    }
+
+    /// Consume this decoded iodata as one owned BEAM binary value.
+    ///
+    /// This moves the already-flattened buffer without copying it. The
+    /// returned [`Bytes`] can be encoded; `IoData` itself remains decode-only.
+    #[inline]
+    pub fn into_bytes(self) -> Bytes {
+        Bytes(self.0)
+    }
+}
+
+impl std::ops::Deref for IoData {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for IoData {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
     }
 }
 

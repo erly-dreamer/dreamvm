@@ -218,7 +218,9 @@ use. There is no second transport format.
 | Derived struct | Map by default, or a tuple with `#[term(tuple)]` |
 
 `Vec<u8>` follows the generic list rule. Use `Bytes` when the protocol expects
-a binary. Borrowed `&[u8]` and `&str` decodes stay tied to the source term; use
+a binary. A derived field that intentionally represents a byte list uses
+`#[term(byte_list)]`; without it the derive points out the likely binary/list
+mix-up. Borrowed `&[u8]` and `&str` decodes stay tied to the source term; use
 owned values across suspension or thread boundaries.
 
 `#[reply(T)]` associates a request with its reply type. Typed receivers still

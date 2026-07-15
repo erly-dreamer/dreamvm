@@ -42,9 +42,13 @@ cannot depend on the SDK facade.
   the same bound onto its marker parameter. Redacted inspection fields need no
   codec implementation.
 - `Bytes` is an owned BEAM binary with slice access and an explicit
-  `into_vec` handoff. `Vec<T>`, including `Vec<u8>`, is a proper BEAM list.
+  `into_vec` handoff. `Vec<T>`, including `Vec<u8>`, is a proper BEAM list. A
+  derived field containing `Vec<u8>` requires `#[term(byte_list)]` to confirm
+  that the integer-list shape is intentional; `Bytes` remains the only owned
+  binary codec.
 - `IoData` decodes binaries, byte lists, and nested iodata into a flattened
-  buffer exposed through `as_slice` and `into_vec`.
+  buffer exposed through slice traits and `into_vec`. `into_bytes` moves that
+  flattened buffer into the encodable binary type without copying it.
 - `Resource<T>` and the resource derives expose typed native resources.
 - `decode_arg` and `encode_return` bridge synchronous BIF signatures to the
   typed codec. Application code normally imports them through `dreamvm-native`.
@@ -93,6 +97,9 @@ Struct map decoding ignores extra fields. An optional struct field may be
 absent and decodes as `None`. Tuple protocols have a fixed arity and should be
 used when the wire format is intentionally fixed. The derives reject map
 fields or same-shaped enum variants that resolve to the same wire name.
+`#[term(byte_list)]` is an acknowledgement rather than a conversion: it is
+accepted only on fields containing `Vec<u8>`, whose wire shape remains a proper
+list of integers.
 
 Inferred names use canonical snake case across codec fields and tags, imports,
 application-environment keys, inspection maps, and resources. Acronyms remain
