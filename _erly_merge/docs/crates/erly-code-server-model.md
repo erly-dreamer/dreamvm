@@ -22,9 +22,9 @@ brutal purge runs, when a soft purge fails. The analyzer one
 layer up combines these rules with diff data and upgrade intent
 to reach safety verdicts.
 
-This is the first crate of phase 7 (HCR safety primitives
-caller). It answers "if we load this new module while these
-processes hold references to the old one, what happens?"
+This crate answers a concrete question an HCR-safety analyzer
+asks first: "if we load this new module while these processes
+hold references to the old one, what happens?"
 
 Reference: `lib/kernel/src/code_server.erl` (the canonical
 implementation), `lib/kernel/src/code.erl` (the public-facing
@@ -397,12 +397,13 @@ node satisfy these invariants by construction.
   `erly-erldist` and compare. That comparison logic lives in
   the caller, not here.
 - **`-on_load` callback execution.** OTP's on-load handlers run
-  in a dedicated process during module load. The model knows
-  on-load can fail-and-prevent-load (because the docs say so)
-  but does not simulate the callback body. A failed on-load
-  is exposed at the `LoadOutcome` level via a future
-  `LoadFailed { reason: OnLoadFailed }` variant if a caller
-  needs it; v0.1 ships without on-load modelling.
+  in a dedicated process during module load and can fail, which
+  prevents the load. A static model cannot predict on-load
+  success or failure: the callback body is arbitrary Erlang code
+  whose outcome is a runtime property, not a code-server rule.
+  The model treats a load as structurally complete once the
+  bytes occupy the slot; whether the on-load callback would
+  accept or reject the module is out of domain.
 - **Code path resolution.** `code:load_file/1` walks `code:get_path/0`
   to find the `.beam` file. Path resolution is an I/O concern
   and lives one layer up (the caller that decided which beam
@@ -414,41 +415,43 @@ node satisfy these invariants by construction.
   caller (which decides the synthetic-id strategy).
   `ModuleVersion` here is opaque.
 - **Sticky directories.** OTP's sticky-directory mechanism
-  prevents reloading kernel/stdlib modules. Static analysis
-  doesn't need this -- the analyzer is reasoning about
-  user-application upgrades, not core-OTP internals.
+  prevents reloading path modules (kernel, stdlib, etc.) via
+  `code:stick_dir/1`. The sticky-module set is runtime state a
+  `Snapshot` does not carry; a tool builder analyzing upgrades
+  to OTP path modules adds the sticky check at the caller layer
+  where the sticky set is known.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
   No incremental-recomputation adapter at v0.1 (the
   workload is small enough that recomputation is fine).
-
-### Deferred (with engineering reason)
-
-- **Multi-node snapshot.** A real production cluster has many
-  nodes, each with its own code server state. Tool-builder
-  test: an HCR-safety analyzer wants to verify a release
-  upgrade across N nodes simultaneously. Engineering reason:
-  the per-node `Snapshot` shape composes (`BTreeMap<NodeName,
-  Snapshot>` is the obvious extension), and the analyzer
-  iterates per node. Multi-node modelling is a follow-on
-  enhancement, not a v0.1 closure bullet.
-- **`erlang:check_process_code/3` (with `RequestId`).** Out of
-  domain (permanent). OTP-21+ added an asynchronous variant; this
-  crate models the *synchronous* code-server state machine (the
-  static load / purge / check rules), and an async request-id
-  round-trip is runtime request/reply behaviour orthogonal to
-  static-snapshot modelling -- it belongs to a live/runtime
-  surface, not the static model. The synchronous
-  `check_process_code/2` rules are modelled.
-- **Trapping during purge.** `code:purge/1` can in principle
-  be interrupted. Static modelling of trap behaviour is
-  beyond v0.1's complexity budget. The model treats purges
-  as atomic.
+- **Multi-node snapshot.** The crate models one node's
+  code-server rules. Per-node composition
+  (`BTreeMap<NodeName, Snapshot>` plus per-node iteration) is a
+  caller-side concern with no additional code-server-rule content
+  to model. Distributed coordination (atomic loads across nodes,
+  partial-failure handling) belongs in a higher-layer
+  orchestration model, not in the per-node rule set.
+- **`erlang:check_process_code/3` (with `RequestId`).**
+  OTP-21+ added an asynchronous variant; this crate models the
+  *synchronous* code-server state machine (the static load /
+  purge / check rules), and an async request-id round-trip is
+  runtime request/reply behaviour orthogonal to static-snapshot
+  modelling. It belongs to a live/runtime surface, not the
+  static model. The synchronous `check_process_code/2` rules are
+  modelled.
+- **Trapping during purge.** Trap behaviour is a runtime
+  EXIT-signal protocol detail (the EXIT two-step with
+  `trap_exit`), not a code-server rule. The model reports which
+  pids would be killed; whether a process traps (and delays the
+  purge completion) is about signal timing, not version-slot
+  lifecycle.
 - **Process linking and exit-signal propagation on auto-purge.**
-  When an auto-purge kills a holder, that process's links
-  may propagate the exit signal to other processes. Modelling
-  the supervision-tree fallout is a higher-tier caller's job
-  (it knows the supervision tree from the appup / release
-  context); this crate just reports the directly-killed pids.
+  When an auto-purge kills a holder, that process's links may
+  propagate the exit signal to other processes. Exit-signal
+  propagation depends on the link graph and supervision tree,
+  neither of which the `Snapshot` carries. The model reports the
+  directly-killed pids; propagation fallout is a higher-tier
+  concern (the caller that knows the supervision tree from the
+  appup / release context).
 
 ## Definition of done for v0.1
 
@@ -577,22 +580,29 @@ input.
    to the caller; revisit when the caller settles on one.
 2. **`Snapshot::default()` semantics.** Empty snapshot vs.
    "core OTP loaded" snapshot. v0.1 ships empty (no modules
-   loaded). If a caller surfaces a need for "the default OTP
-   set" as a constructor, add `Snapshot::otp_default()`.
+   loaded). A `Snapshot::otp_default()` constructor that
+   pre-populates the OTP core module set is speculative
+   ergonomics; it waits for a concrete caller to justify the
+   shape.
 3. **`process_call` and `process_exit` transitions.**
    v0.1 does not include functions for "process X made an
    FQ call to module Y, transferring its hold to current"
    or "process X exited, releasing its old-code hold." The
    caller manages holder churn directly via the
-   `holders_of_old` field. If the manipulation pattern
-   becomes verbose, surface as named methods.
-4. **On-load failure modeling.** See Out of scope /
-   Deferred. Lands when a caller needs it.
+   `holders_of_old` field. Named methods for these
+   transitions are speculative ergonomics; they wait for a
+   caller pattern that justifies locking the shapes.
+4. **On-load failure modeling.** On-load failure depends on
+   the callback body (arbitrary Erlang code), which a static
+   model has no data to evaluate. Classified out of domain;
+   see Out of scope.
 5. **Snapshot diffing.** Two snapshots differ in which
    modules are loaded, which versions are current, who
    holds what. A `diff_snapshots` accessor would be useful
-   for rendering upgrade progress. Lands as a follow-on if
-   a caller asks.
+   for rendering upgrade progress. As speculative ergonomics
+   over the already-public fields, it waits for a concrete
+   caller to anchor the diff shape (field-level, set
+   operations, etc.) rather than guessing it now.
 
 ## Notes on design choices
 
