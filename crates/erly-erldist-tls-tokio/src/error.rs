@@ -193,8 +193,9 @@ pub enum TlsDistTokioError {
     /// is configured on `TlsAcceptOptions`, or the assigner returned `None`.
     ///
     /// OTP equivalent: the acceptor sends status `"snot_allowed"` and closes.
-    /// Reference: `dist_util.erl:recv_name/1` DFLAG_NAME_ME handling,
-    /// `dist_util.erl:1246-1270`.
+    /// Reference: `dist_util.erl:recv_name_new/1` dynamic-name arm
+    /// (`dist_util.erl:784-790`), dispatched from `recv_name/1`
+    /// (`dist_util.erl:741-749`).
     #[error(
         "dynamic-name peer rejected: no dynamic_name_assigner configured, \
          or assigner returned None"

@@ -136,6 +136,14 @@ impl TlsDistConnection {
     pub fn peer_certificate(&self)
         -> Option<&rustls::pki_types::CertificateDer<'static>>;
     pub fn pending_write_bytes(&self) -> usize;
+
+    /// Encode and queue a message without flushing (accumulating producer
+    /// seam; mirrors the plaintext `erly_erldist_tokio::DistConnection::enqueue`).
+    pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), TlsDistTokioError>;
+
+    /// Non-blocking partial flush over TLS; returns plaintext bytes drained.
+    pub fn try_flush(&mut self) -> Result<usize, TlsDistTokioError>;
+
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
     pub fn stats(&self) -> TlsDistConnectionStats;
     pub fn set_traffic_observer(&mut self, observer: Arc<dyn TrafficObserver>);
@@ -288,38 +296,37 @@ from a dedicated task.
   `tls_config_*_from_pem_files` constructors for operator code that
   loads TLS material from disk at startup. The lower-level
   `load_ca_store`, `load_cert_chain`, `load_private_key`, and
-  `parse_*_from_bytes` helpers remain private implementation details.
-  The crate-level allow in `src/lib.rs` covers those private helpers
-  and their imports until the file constructors are exercised by an
-  in-tree caller. Trigger to flip: a `erly-node-tokio` caller or a
-  node-management tool reads TLS material from disk via these helpers in
-  production code.
-- **TLS 1.2 fallback knob.** Default supports TLS 1.2 only (matching OTP
-  `inet_tls_dist` default); TLS 1.3 is an explicit opt-in. Fine-grained
-  version negotiation knobs deferred until a caller needs them.
+  `parse_*_from_bytes` helpers remain private implementation details
+  exercised only through those constructors. The crate-level allow in
+  `src/lib.rs` silences dead-code warnings for the private helpers and
+  their imports; remove the allow once an in-tree caller invokes the
+  helpers directly rather than through the public constructors.
 - **OTP-live TLS integration test.** The in-process `rcgen` harness covers
   the full handshake and lifecycle contract. A test against a real
   OTP-started TLS distribution peer (equivalent to the plaintext
-  `erly-erldist-tokio` OtpFixture tests) requires the `erly-otp-harness`
-  TLS fixture support, which is not yet wired for TLS peers. Deferred to
-  the harness-TLS buildout; the in-process tests cover protocol correctness
-  against the sans-io codec.
+  `erly-erldist-tokio` OtpFixture tests) requires `erly-otp-harness`
+  TLS fixture support, which is not yet wired for TLS peers. The
+  in-process tests cover protocol correctness against the sans-io codec.
+
+### Known gaps
+
 - **Acceptor `up_pending` (simultaneous-connect coordination).** (ADR 0015)
-  OTP `dist_util.erl:237-243` (`wait_pending`) and `dist_util.erl:344-359`
-  (`do_mark_pending`) implement a coordination phase the acceptor enters when
-  a simultaneous connection arrives: the acceptor sends `"alive"` and waits
-  for the initiator's `true`/`false` reply before resolving which connection
-  wins. The TLS acceptor in `run_acceptor_dist_handshake` does not call
-  `mark_pending`, so `AcceptorUpPending` and `WaitPending` events can fire
-  if the sans-io state machine enters that path; the adapter currently
-  returns `InvalidConfig` for those events rather than completing the
-  coordination. Impact: in a genuine simultaneous-connect race over TLS the
-  acceptor skips the OTP coordination phase; the existing "ok" + challenge
-  path runs instead, potentially admitting a duplicate connection where OTP
-  would have entered `up_pending`. The same limitation exists in the
-  blocking sibling (`erly-erldist-tls-blocking`). Trigger: a caller
-  surfaces a real "two nodes connecting at the same time over TLS" workload
-  that requires the OTP coordination semantics.
+  OTP's acceptor enters a coordination phase when a simultaneous
+  connection arrives: `mark_pending`'s `up_pending` arm
+  (`dist_util.erl:344-359`) calls `do_alive` (`dist_util.erl:383-388`),
+  which sends `"alive"` and waits for the initiator's `true`/`false`
+  reply before resolving which connection wins, then `wait_pending`
+  (`dist_util.erl:373-381`) waits for the old connection to die. The TLS
+  acceptor in `run_acceptor_dist_handshake` does not call `mark_pending`,
+  so `AcceptorUpPending` and `WaitPending` events can fire if the
+  sans-io state machine enters that path; the adapter currently returns
+  `InvalidConfig` for those events rather than completing the
+  coordination. Impact: in a genuine simultaneous-connect race over TLS
+  the acceptor skips the OTP coordination phase; the existing "ok" +
+  challenge path runs instead, potentially admitting a duplicate
+  connection where OTP would have entered `up_pending`. The same
+  limitation exists in the blocking sibling
+  (`erly-erldist-tls-blocking`).
 
 ## Definition of done
 
@@ -370,9 +377,10 @@ policy. Decode errors surface typed; format boundary errors do not panic.
   framing, and sans-io dist encode/decode work. Idle CPU is zero
   (parked tasks).
 - **Benchmarks.** Deferred for v0.1 per ADR 0015, matching the
-  plaintext tokio and TLS blocking siblings. The benchmark lands when
-  a caller provides a representative tokio TLS workload shape rather
-  than a synthetic number guessed from the test harness.
+  plaintext tokio and TLS blocking siblings. A meaningful budget
+  number requires a representative tokio TLS workload shape; the test
+  harness does not provide one, and a synthetic measurement would not
+  be an honest budget.
 
 ## Runtime stance
 
