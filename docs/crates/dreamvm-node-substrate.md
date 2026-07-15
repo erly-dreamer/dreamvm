@@ -90,7 +90,10 @@ queries (`IsProcessAlive`, `ProcessSummary`, and `KillProcess`) follow the pid's
 current residency, including after migration. The destination scheduler is
 woken after a forwarded query. A query that reaches the announced destination
 before a migration handoff is installed waits for the handoff instead of
-reporting a false miss.
+reporting a false miss. Taking a scheduler offline moves its parked, migratable
+processes as well as runnable ones; a query or delivery already queued at the
+prior owner is drained as control work and forwarded without running the target
+on that offline worker.
 
 The other variants ask about node state. `Whereis` and `Registered` read the
 shared node name registry, and `Nodes` reads shared connection state, so any
@@ -230,7 +233,9 @@ lifecycle policy do not belong in the substrate adapter.
   apply, alias, and distribution paths. Its deterministic quiescence cases
   cover local and sibling effects, transitive exit propagation, migration with
   an offline prior owner, stopped participants, and a node-wide aggregate held
-  open by a delayed sibling.
+  open by a delayed sibling. Its online-scheduler cases prove that a parked
+  receiver and a racing process query leave an offline owner without executing
+  a process reduction there.
 - `dreamvm-host-runtime` integration tests exercise the boundary with the file,
   code, I/O, global, network-kernel, erpc, and Rust supervisor hosts.
 

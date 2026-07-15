@@ -104,8 +104,10 @@ an optional initial online count `M` for `+S N:M`, and
 wires their inbox senders, wake notifies, run-queue observers, home resolver,
 and steal handles. `SchedulerId` is one-based, matching OTP's scheduler
 numbering. `erlang:system_info(schedulers)` and `schedulers_online` read the
-real per-VM counts; an offline sibling evacuates migratable work and continues
-to service pinned residue until none remains.
+real per-VM counts. An offline sibling evacuates every movable resident,
+including parked receivers, then forwards delivery and pid-query ingress that
+raced to its former table without dispatching ordinary process work there.
+Pinned residue remains its responsibility until none remains.
 
 The native-only `ProcessKernel` owns a single `ProcessTable`, native hosts,
 fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`

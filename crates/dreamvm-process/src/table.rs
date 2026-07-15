@@ -3841,10 +3841,21 @@ impl ProcessTable {
     /// fast path (one relaxed atomic load in `take_staged`); at `+S 1` no producer
     /// is ever written, so this is a no-op -- byte-identical to the pre-split path.
     pub fn ingest(&mut self, pid: &ErlPid) {
+        let _ = self.ingest_with_activity(pid);
+    }
+
+    /// Fold staged entries and report whether any were present.
+    ///
+    /// Scheduler migration uses the result to avoid spuriously waking an idle
+    /// process moved only because its prior scheduler went offline. Other
+    /// callers use [`Self::ingest`].
+    #[doc(hidden)]
+    pub fn ingest_with_activity(&mut self, pid: &ErlPid) -> bool {
         let staged = match self.processes.get(pid) {
             Some(proc) => proc.inbox.take_staged(),
-            None => return,
+            None => return false,
         };
+        let ingested = !staged.is_empty();
         for entry in staged {
             match entry {
                 StagedEntry::Message {
@@ -3874,6 +3885,7 @@ impl ProcessTable {
                 }
             }
         }
+        ingested
     }
 
     /// Ingest staged cross-scheduler entries for a cached local process key.

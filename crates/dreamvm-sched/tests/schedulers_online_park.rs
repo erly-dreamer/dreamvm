@@ -25,14 +25,16 @@
 //! work-pull gate, not a mock.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_node_substrate::{HostOp, SendDest, SubstrateQuery};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use erly_symbols::Pid as ErlPid;
+use dreamvm_term::{OffHeapTerm, Term};
+use erly_symbols::{Atom, Pid as ErlPid};
 
 /// A tight infinite CPU loop: `Label(1); Jump Label(1)`. Stays runnable across
 /// slots (yields on reduction-budget exhaustion, re-enqueues), so it is always
@@ -78,6 +80,57 @@ fn spawn_busy_loops(sched: &mut Scheduler, count: usize) -> Vec<ErlPid> {
         pids.push(pid);
     }
     pids
+}
+
+/// A one-message receiver: park while empty, consume one delivery, then return.
+fn receive_once_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let mod_name = atoms
+        .intern(&format!("receive_once_{suffix}"))
+        .expect("intern module name");
+    let func_name = atoms.intern("run").expect("intern function name");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::RemoveMessage,
+        Instruction::Return,
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 4);
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+fn spawn_receive_once(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+    let (module, function) = receive_once_module(sched.atom_table(), suffix);
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..16 {
+        if matches!(sched.run_one(), RunResult::Drained) {
+            return pid;
+        }
+    }
+    panic!("receive-once process did not park within the test budget");
 }
 
 /// Build an N-scheduler set with an explicit placement directory (the shared
@@ -219,6 +272,97 @@ fn offline_scheduler_evacuates_work_and_parks() {
             "migrant {pid:?} on online scheduler {owner_k} must run (reductions advanced), got {reds}"
         );
     }
+}
+
+#[test]
+fn offline_scheduler_evacuates_a_parked_receiver_and_forwards_racing_ingress() {
+    const ONLINE: usize = 0;
+    const OFFLINE: usize = 1;
+
+    let (mut scheds, placement) = build_set(2);
+    for scheduler in &mut scheds {
+        scheduler.set_steal_enabled(false);
+    }
+    let sender = spawn_receive_once(&mut scheds[ONLINE], "sender");
+    let receiver = spawn_receive_once(&mut scheds[OFFLINE], "receiver");
+    let idle_receiver = spawn_receive_once(&mut scheds[OFFLINE], "idle_receiver");
+    {
+        let mut placement = placement.lock().expect("placement poisoned");
+        placement.insert(sender.clone(), ONLINE);
+        placement.insert(receiver.clone(), OFFLINE);
+        placement.insert(idle_receiver.clone(), OFFLINE);
+    }
+    let reductions_before = scheds[OFFLINE]
+        .process_table()
+        .get(&receiver)
+        .expect("receiver is parked on its original owner")
+        .reductions;
+    let idle_reductions_before = scheds[OFFLINE]
+        .process_table()
+        .get(&idle_receiver)
+        .expect("idle receiver is parked on its original owner")
+        .reductions;
+
+    set_online(&scheds[ONLINE], 1);
+    assert!(!scheds[OFFLINE].is_online());
+
+    scheds[ONLINE]
+        .host_op_sender()
+        .send(HostOp::Send {
+            from: sender,
+            dest: SendDest::LocalPid(receiver.clone()),
+            msg: OffHeapTerm::detach(&Term::atom(Atom::known("wake_offline_receiver"))),
+        })
+        .expect("online host-op lane remains alive");
+    let (summary_tx, summary_rx) = mpsc::channel();
+    scheds[ONLINE]
+        .substrate_query_sender()
+        .send(SubstrateQuery::ProcessSummary {
+            pid: receiver.clone(),
+            reply: summary_tx.into(),
+        })
+        .expect("online query lane remains alive");
+    let _ = scheds[ONLINE].run_one();
+    assert!(
+        matches!(summary_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "the query is waiting at the receiver's old owner"
+    );
+
+    let gated = scheds[OFFLINE].run_one_gated();
+    assert!(matches!(gated, RunResult::Drained));
+    assert!(
+        scheds[OFFLINE].process_table().get(&receiver).is_none(),
+        "an offline worker must stop owning a movable parked receiver"
+    );
+
+    let _ = scheds[ONLINE].run_one();
+    let summary = summary_rx
+        .try_recv()
+        .expect("the query follows the receiver's migration")
+        .expect("the receiver is live when the new owner answers");
+    assert_eq!(
+        summary.reductions, reductions_before,
+        "the offline worker must not execute an ordinary receiver reduction"
+    );
+
+    for _ in 0..8 {
+        let _ = scheds[ONLINE].run_one();
+        if scheds[ONLINE].process_table().get(&receiver).is_none() {
+            break;
+        }
+    }
+    assert!(
+        scheds[ONLINE].process_table().get(&receiver).is_none(),
+        "the migrated receiver must consume the raced delivery and return on an online worker"
+    );
+    let idle = scheds[ONLINE]
+        .process_table()
+        .get(&idle_receiver)
+        .expect("an idle parked receiver also migrates to the online worker");
+    assert_eq!(
+        idle.reductions, idle_reductions_before,
+        "migration alone must not spuriously dispatch an idle parked receiver"
+    );
 }
 
 /// Raising `schedulers_online` back re-activates a parked scheduler: it resumes

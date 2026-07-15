@@ -497,7 +497,7 @@ impl Scheduler {
     /// `run_one`: the online schedulers carry all the work. When it is OFFLINE
     /// (`id > schedulers_online`, i.e. one of the surplus `N - M` schedulers a
     /// reduced online count parks) it does NOT pull the next process. Instead it
-    /// evacuates its runnable processes through
+    /// evacuates its movable resident processes through
     /// `Self::evacuate_offline_to_online` onto
     /// the online schedulers so none are stranded, then:
     ///
@@ -520,8 +520,23 @@ impl Scheduler {
         if (self.id.get() as usize) <= online {
             return self.run_one();
         }
-        // Offline (surplus scheduler under a reduced online count): shed work to
-        // the online schedulers instead of pulling the next process.
+        // Offline (surplus scheduler under a reduced online count): shed process
+        // ownership to the online schedulers instead of pulling the next process.
+        self.evacuate_offline_to_online(online);
+        // Delivery and pid-query ingress may have resolved this worker before
+        // the migration overrides above became visible. Drain those control
+        // lanes without entering the process dispatcher: migrated targets are
+        // forwarded to their new owner, while genuinely pinned residents remain
+        // answerable here. A handoff that raced IN while this worker went
+        // offline is installed by the scheduler-inbox drain, then evacuated by
+        // the second pass. Folding wakeups before that pass turns any locally
+        // applied delivery into an ordinary runnable migration candidate.
+        {
+            let _vm_global_guard = self.install_vm_globals();
+            self.drain_scheduler_inbox();
+            self.drain_substrate_queries();
+            self.drain_table_signal_wakeups();
+        }
         self.evacuate_offline_to_online(online);
         // Pinned residue and fence control work must still be serviced. The
         // dedicated wake bit does not make arbitrary host ingress pull work on

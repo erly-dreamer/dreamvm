@@ -1816,26 +1816,30 @@ impl Scheduler {
         }
     }
 
-    /// Evacuate this scheduler's runnable processes onto online schedulers when
-    /// it has gone OFFLINE (`schedulers_online` reduced below this scheduler's
-    /// id) -- the substrate half of `system_flag(schedulers_online, M)`.
+    /// Evacuate this scheduler's movable resident processes onto online
+    /// schedulers when it has gone OFFLINE (`schedulers_online` reduced below
+    /// this scheduler's id) -- the substrate half of
+    /// `system_flag(schedulers_online, M)`.
     ///
     /// OTP's `erts_set_schedulers_online` suspends a surplus scheduler and
     /// *evacuates* its run queue onto an online run queue so no process is
     /// stranded on the inactive scheduler (`erl_process.c`, `evacuate_run_queue`
     /// then `check_balance`). DREAM's run-queue entry is only a pid -- the
-    /// `Process` and `Task` records live in this scheduler's tables -- so a
-    /// coherent evacuation must *move the records*, which is exactly the
+    /// `Process` and `Task` records live in this scheduler's tables. Waiting
+    /// processes therefore remain ingress authorities even though they have no
+    /// run-queue entry: delivery wakes and pid-scoped queries continue to route
+    /// to their table. A coherent evacuation must move every eligible resident's
+    /// records, which is exactly the
     /// [`pack_and_route_migration`](Self::pack_and_route_migration) handoff the
-    /// steal / push paths already use. This reuses it: every runnable resident
-    /// process is packed and routed to an online scheduler, round-robin across
-    /// the online homes `0..online`, publishing the migration override so
-    /// subsequent sends find the moved process. A process that cannot migrate
-    /// (port owner or mid-trap -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue) is
-    /// re-enqueued locally by `pack_and_route_migration` and stays this
-    /// scheduler's responsibility; the caller keeps servicing that pinned
-    /// residue (see [`run_one_gated`](Scheduler::run_one_gated)) rather than
-    /// parking on top of it, so it is never stranded.
+    /// steal / push paths already use. This reuses it: every movable resident
+    /// with an execution task is packed and routed to an online scheduler,
+    /// round-robin across the online homes `0..online`, publishing the migration
+    /// override so subsequent delivery and queries find the moved process. A
+    /// process that cannot migrate (system process, port owner, fiber, or
+    /// mid-trap/introspection process -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue)
+    /// stays this scheduler's responsibility; the caller keeps servicing any
+    /// runnable pinned residue (see [`run_one_gated`](Scheduler::run_one_gated))
+    /// rather than parking on top of it, so it is never stranded.
     ///
     /// `online` is the current online count (`>= 1`, always at least the
     /// primary). Inert at `N == 1` / un-wired (no cross-scheduler outbox: a
@@ -1851,12 +1855,28 @@ impl Scheduler {
         if self.kernel.table.cross_sched_home().is_none() {
             return;
         }
-        // Snapshot the runnable set BEFORE mutating (packing removes records).
-        let runnable = self.pool.runnable_pids();
+        // Snapshot every movable resident BEFORE mutating (packing removes
+        // records). Task-less native/system placeholders cannot execute BEAM on
+        // another scheduler and are deliberately retained. Filtering here also
+        // avoids removing and reinstalling a declined task-less record on every
+        // offline control turn.
+        let residents: Vec<_> = self
+            .kernel
+            .table
+            .iter_pids()
+            .filter(|pid| self.pool.get_task(pid).is_some())
+            .filter(|pid| {
+                self.kernel
+                    .table
+                    .get(pid)
+                    .is_some_and(dreamvm_process::Process::is_migratable)
+            })
+            .filter(|pid| !self.holds_scheduler_bound_io(pid))
+            .collect();
         // Round-robin the online homes `0..online`. This scheduler's own home is
         // `id - 1 >= online` (it is offline), so a round-robin over `0..online`
         // never targets self.
-        for (i, pid) in runnable.into_iter().enumerate() {
+        for (i, pid) in residents.into_iter().enumerate() {
             let dest_home = i % online;
             // The pid moves off its previous home, so sends must follow it to
             // `dest_home`. Pinned or ineligible
@@ -2100,15 +2120,27 @@ impl Scheduler {
         // directory home only refreshes at THIS install, so ingesting on arrival is
         // what closes the stale-home Wake window. Idempotent (an empty producer is a
         // no-op; the wakeup gates on status).
-        self.kernel.table.ingest(&key);
-        // Default build: install_migration's re-wake is unconditional (hook-free).
+        let ingested_arrival = self.kernel.table.ingest_with_activity(&key);
+        // A handoff can also carry work already folded into the lifecycle
+        // record (notably an exit signal accepted by the prior owner before it
+        // packed the process). Wake for that carried observable work as well as
+        // newly-ingested staging. Do not wake solely because an old unmatched
+        // message remains below a selective-receive save pointer: that process
+        // was legitimately parked before migration and should stay parked.
+        let carried_arrival = self.kernel.table.get(&key).is_some_and(|process| {
+            process.inbox.has_unscanned_message() || !process.inbox.signal_is_empty()
+        });
+        let needs_wake = ingested_arrival || carried_arrival;
+        // Default build: install_migration's needed re-wake is hook-free.
         // Under `fault-inject` the negative-control swallow (see the `Wake`-drain arm
         // above) can drop it, leaving a reply ingested during the transit window
         // stranded -- the rig's teeth check.
         #[cfg(not(feature = "fault-inject"))]
-        self.kernel.table.pending_wakeups.push(key);
+        if needs_wake {
+            self.kernel.table.pending_wakeups.push(key);
+        }
         #[cfg(feature = "fault-inject")]
-        if !dreamvm_resources::fault_inject::swallow_migration_wakes() {
+        if needs_wake && !dreamvm_resources::fault_inject::swallow_migration_wakes() {
             self.kernel.table.pending_wakeups.push(key);
         }
         // M2: count the migration (the fairness oracle asserts a bounded ceiling;
