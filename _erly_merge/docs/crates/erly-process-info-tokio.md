@@ -36,14 +36,16 @@ wrapper:
   `DistBlockingError` and `DriverGone` added for async driver-task
   failure. Implements `From<DriveError<A::Error>>` and
   `From<ProcessInfoError>`.
-- **Node-bound construction** is deferred to `erly-node-tokio` per ADR
-  0025 (the layer rule blocks this crate at layer 5 from depending on
-  the node crate at layer 7).
+- **Node-bound construction** lives on `erly-node-tokio` (layer 7)
+  per ADR 0025; the layer rule blocks this crate (layer 5) from
+  depending on the node crate. The tokio equivalent has not yet
+  shipped on `erly-node-tokio`.
 
 Per ADR 0017, the sans-io codec is `erly-process-info`. The blocking
 alternative is `erly-process-info-blocking`.
 
-Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl`.
+Reference: `erts/preloaded/src/erlang.erl:5573-5601, 8684`
+(`process_info/1` at 5573, `processes/0` at 5598, `process_info/2` at 8684).
 
 ## Scope
 
@@ -138,17 +140,20 @@ live-client callers do not need a second dep to name these types.
   `erly-dist-pool-tokio`.
 - **TLS transport.** Out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
+- **Node-bound construction** (`Node::start_process_info_tokio`).
+  Belongs on `erly-node-tokio` (layer 7) per the layer rule; this
+  crate is layer 5 and cannot depend on the node crate. The
+  blocking sibling's `Node::start_process_info_blocking` has
+  shipped on `erly-node-blocking`; the tokio equivalent has not
+  yet been implemented on `erly-node-tokio`.
 
 ### Deferred (with engineering reason)
 
-- **Node-bound construction** (`Node::start_process_info_tokio`).
-  *Engineering reason:* the layer rule (this crate is layer 5;
-  `erly-node-tokio` is layer 7) prevents hosting the constructor here.
-  Per ADR 0025, it lands on `erly-node-tokio` when a Node-hosted caller
-  materialises.
-- **Streaming `list_processes`.** Same deferral as the blocking sibling:
-  no caller profile for sharded enumeration via
-  `erlang:processes_iterator/0` yet.
+- **Streaming `list_processes`.** Same deferral as the blocking
+  sibling: `erlang:processes_iterator/0` was introduced in OTP 28.0;
+  the supported peer-OTP floor is 26+. Calling a BIF absent on the
+  peer surfaces as a `badrpc` shape that varies by OTP version.
+  Unblocks when the peer floor moves to 28+.
 
 ## Definition of done for v0.1
 
@@ -217,8 +222,7 @@ multiple threads require wrapping in `Arc<tokio::sync::Mutex<...>>`).
 
 ## Open questions
 
-1. **Connection re-use across `-tokio` families.** Same pattern as the
-   rest of the live-node async family: not earned at v0.1.
+None at v0.1.
 
 ## Notes on design choices
 
