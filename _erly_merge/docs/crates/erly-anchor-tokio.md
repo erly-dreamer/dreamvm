@@ -144,20 +144,52 @@ carve-out applies honestly: this crate threads codec bytes through the
 
 ### Out of domain
 
-- Same as `erly-anchor`: reconnection after disconnect, peer discovery,
-  system-level cleanup actions, arbitrary code execution on the peer,
-  salsa, logging, backcompat before 1.0.
+The same surface cuts as the blocking sibling; reasoning stated
+inline rather than inherited by reference.
 
-### Deferred
+- **Reconnection after disconnect.** The dist-pool crate's job. The
+  anchor is moot once the channel is gone (peer-side cleanup has
+  fired or is firing); re-establishing a connection is a different
+  contract from cleanup-on-disconnect.
+- **Peer discovery.** Cluster-strategy concern. The caller brings a
+  `NodeName`; how they found the peer is out of scope.
+- **System-level cleanup actions** (`code:purge/1`,
+  `application:stop/1`, `init:stop/0`). Application-lifecycle
+  operations, not caller-scoped cleanup. Callers who need them use
+  `CleanupAction::Apply` with explicit intent.
+- **Arbitrary code execution on the peer.** The `CleanupAction` enum
+  is closed; `Apply` covers the long tail.
+- **Salsa.** ADR 0003. Operational crate, not a query layer.
+- **Logging.** Foundation rule. Errors are typed values surfaced
+  through `AnchorTokioClientError`.
+- **Backcompat before 1.0.** ADR 0007.
+- **Integration into sibling crates** (`erly-cover-tokio`'s form-patch
+  path, `ClusterCoverSession` fan-out). This crate ships the
+  `AsyncAnchorClient` surface; wiring it into a downstream session is
+  the consumer crate's scope. `erly-cover-tokio` already tracks the
+  form-patch deferral in its own scope doc.
 
-- **Form-patch path consumer in cover-tokio.** The `AsyncAnchorClient`
-  unblocks `erly-cover-tokio`'s form-patch and `ClusterCoverSession`
-  deferrals; consuming it is cover-tokio's buildout chunk, not this
-  crate's. The unblock-trigger is met by this crate reaching
-  `Status: ready`.
-- **Discover-and-adopt for orphan anchors.** Same engineering reason
-  as `erly-anchor`; deferred until a consumer profile surfaces.
-- **Batched install / update.** Same as `erly-anchor`.
+### Deferred (with engineering reason)
+
+- **Discover-and-adopt for orphan anchors.** A future
+  `AsyncAnchorClient::list_existing` would query the companion for
+  anchors already registered against the caller's `local_node` and
+  return reattached handles. *Engineering reason:* the discovery path
+  needs a new companion-side export (`erly_companion:list_anchors/1`)
+  that does not exist in the bundled `.beam` matrix; adding it is a
+  companion-version bump plus a per-OTP-major `.beam` rebuild. The
+  tokio client owns its adapter (no borrows to re-acquire, unlike the
+  blocking sibling), so the Rust-side reattachment surface is
+  straightforward once the companion side exists. The orphan-as-
+  safety-net posture already covers the cleanup contract without
+  interactive access to the orphan.
+- **Batched install / update.** Installing N anchors on the same peer
+  costs N round-trips today; a batched shape would amortise.
+  *Engineering reason:* the batched path needs a partial-success
+  protocol on the companion side (what happens when anchor 3 of 5
+  fails to spawn?) and a matching error-collation surface in Rust;
+  neither exists. The per-anchor `install` stays the canonical path;
+  the batch would be additive.
 
 ## Performance budget
 

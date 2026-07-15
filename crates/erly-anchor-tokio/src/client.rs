@@ -314,7 +314,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
             // are already covered by the `NodeDown` arm above, exactly as
             // they are in the blocking sibling (which maps `Adapter` errors
             // from the manual poll loop to `OrphanedInstall { DisconnectFired }`
-            // at `anchor.rs` lines 442-446 and 457-460). No explicit `Adapter`
+            // at `anchor.rs` lines 448-452 and 462-465). No explicit `Adapter`
             // arm is needed here; the semantics are equivalent.
             Err(e) => return Err(e),
         };
