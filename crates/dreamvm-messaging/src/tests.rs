@@ -396,6 +396,28 @@ fn scoped_classifier_binds_calls_without_exposing_runtime_storage() {
     assert_eq!(from.check_scope(&scope), Ok(()));
 }
 
+#[test]
+fn runtime_reply_target_seam_has_only_pid_and_alias_forms() {
+    let scope = crate::ReplyScope::new();
+    let (plain, _) = crate::runtime::into_scoped_reply_parts(
+        reply_to(false).bind_scope(&scope),
+        &scope,
+        Pong { seq: 1 },
+    )
+    .expect("plain reply target");
+    assert!(matches!(plain, crate::runtime::ReplyTarget::Pid(pid) if pid == erl_pid(5)));
+
+    let (alias, _) = crate::runtime::into_scoped_reply_parts(
+        reply_to(true).bind_scope(&scope),
+        &scope,
+        Pong { seq: 2 },
+    )
+    .expect("alias reply target");
+    assert!(
+        matches!(alias, crate::runtime::ReplyTarget::Alias(reference) if reference == erl_ref(7))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // gen_call_send
 // ---------------------------------------------------------------------------

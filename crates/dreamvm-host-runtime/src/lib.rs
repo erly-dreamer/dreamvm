@@ -218,9 +218,10 @@ pub use embed::{BootError, Vm, VmConfig};
 #[cfg(feature = "beam")]
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{
-    CallError, IntoNodeDest, IntrospectionError, MultiCallOutcome, Node, NodeDest, NodeDestError,
-    ProcessHandle, ProcessHome, RegisteredNameOwner, ResolveError, SendError, SpawnError,
-    SupervisorChild, SupervisorChildCounts, SupervisorChildStatus, SupervisorHandle,
+    CallError, DetachedReplyError, IntoNodeDest, IntrospectionError, MultiCallOutcome, Node,
+    NodeDest, NodeDestError, ProcessHandle, ProcessHome, RegisteredNameOwner, ResolveError,
+    SendError, SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStatus,
+    SupervisorHandle,
 };
 #[cfg(feature = "beam")]
 pub use node::{CompileError, EvalError};

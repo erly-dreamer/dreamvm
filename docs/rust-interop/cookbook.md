@@ -106,7 +106,7 @@ if let Some(Delivery::Call { msg, from }) = ctx.recv::<Lookup>().await {
     let reply_node = reply_node.clone();
     tokio::spawn(async move {
         let answer = fetch(msg).await;
-        let _ = reply_node.reply(from, answer);
+        let _ = reply_node.reply(from, answer).await;
     });
 }
 ```
@@ -114,10 +114,12 @@ if let Some(Delivery::Call { msg, from }) = ctx.recv::<Lookup>().await {
 A caller that has timed out has already cancelled its alias, so the late reply
 is dropped instead of becoming mailbox garbage. `Node::reply` also rejects a
 capability received by another VM, which matters when several unnamed VMs have
-overlapping local pid and reference values. The detached task is outside the
-process's failure boundary: if it panics or is cancelled, no reply is sent. For
-a `TypedGenServer`, prefer `TypedCallReply::defer`; DREAM then owns this pattern
-and keeps the service responsive while the future runs.
+overlapping local pid and reference values. The reply waits for bounded VM
+ingress capacity; dropping it before ingress accepts the operation sends
+nothing. The detached task is outside the process's failure boundary: if it
+panics or is cancelled, no reply is sent. For a `TypedGenServer`, prefer
+`TypedCallReply::defer`; DREAM then owns this pattern and keeps the service
+responsive while the future runs.
 
 ## Supervise a typed service
 

@@ -156,9 +156,10 @@ tracing and sequential-trace propagation. Code that already has an in-VM
 `Env` can use `from.reply(env, response)`.
 
 If ownership of the reply leaves the receiving process, move the `ReplyTo`
-into that work and use `node.reply(from, response)`. The node rejects a reply
-capability received by another VM. This form is for detached work, where there
-is no longer a process context to apply the effect.
+into that work and use `node.reply(from, response).await`. The node waits for
+bounded VM ingress capacity and rejects a reply capability received by another
+VM. An ordinary OS thread uses `reply_blocking`. These forms are for detached
+work, where there is no longer a process context to apply the effect.
 
 You can move a `ReplyTo` into state and answer later. While it is outstanding,
 do not block the receive loop on work that may call back into the same process;

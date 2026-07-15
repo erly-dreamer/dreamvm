@@ -330,6 +330,10 @@ Request/reply operations clean up the work governed by their explicit timeout:
   cleanup, and the target server is not killed.
 - `Node::call_blocking(..., timeout)` applies the same deadline and alias
   cleanup while parking an ordinary OS thread.
+- `Node::reply` waits for bounded ingress capacity. Dropping it before ingress
+  accepts the reply sends nothing; after `Ok(())`, the queued reply is
+  irrevocable. `Node::reply_blocking` applies the same queueing contract from an
+  ordinary OS thread.
 - `Node::eval_blocking(..., timeout)` and
   `Node::eval_blocking_terms(..., timeout)` unregister the reply alias and kill
   the transient runner on timeout.

@@ -139,9 +139,10 @@ revocation, and the additional BEAM cleanup when that feature is present.
 `AsyncCtx`, `ThreadCtx`, and `Fiber` expose `reply` alongside `send`. Replies
 use the process pid as their sender and pass through ordinary scheduler send
 routing, including tracing, sequential-trace propagation, and delivery to a
-process owned by another scheduler. `Node::reply(reply_to, value)` is the
+process owned by another scheduler. `Node::reply(reply_to, value).await` is the
 escape hatch when a process deliberately hands the reply capability to
-detached work. It rejects a capability bound to another VM.
+detached work. It waits for bounded ingress capacity and rejects a capability
+bound to another VM. Synchronous hosts use `Node::reply_blocking`.
 
 Fibers are the exception to off-scheduler execution. Their coroutine stacks
 run on the scheduler thread and cooperate through receive, send, call, and

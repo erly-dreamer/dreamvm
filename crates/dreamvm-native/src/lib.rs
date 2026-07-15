@@ -409,11 +409,13 @@ pub mod process {
     //! [`Resource::new_owned`](crate::resources::Resource::new_owned) and
     //! [`Resource::track_owner`](crate::resources::Resource::track_owner). A
     //! `ReplyTo` moved into detached work
-    //! can instead be answered with [`Node::reply`], which verifies that the
-    //! capability came from the same VM. [`ProcessMonitor`] is the typed handle
-    //! for lifecycle monitors, and [`ProcessEffectError`] reports effects that
-    //! could not be applied. Both live here with the contexts that produce
-    //! them; [`messaging`](crate::messaging) owns mailbox protocol shapes.
+    //! can instead be answered with [`Node::reply`], which waits for VM ingress
+    //! capacity and verifies that the capability came from the same VM.
+    //! Synchronous hosts use [`Node::reply_blocking`]. [`ProcessMonitor`] is the
+    //! typed handle for lifecycle monitors, and [`ProcessEffectError`] reports
+    //! effects that could not be applied. Both live here with the contexts that
+    //! produce them; [`messaging`](crate::messaging) owns mailbox protocol
+    //! shapes.
     //!
     //! Process bodies return `Result<(), `[`ExitReason`]`>`; the result becomes
     //! the process exit reason. [`ExitReasonExt`] supplies `shutdown` and `stop`
@@ -520,9 +522,9 @@ pub mod process {
     pub use crate::fixed_atom::atom;
     pub use dreamvm_host_runtime::AtomTableError;
     pub use dreamvm_host_runtime::{
-        AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, ExitReason,
-        ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node,
-        NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
+        AsyncCtx, AutoShutdown, CallError, Child, ChildType, DetachedReplyError, EvalDispatchError,
+        ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage,
+        Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
         ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout,
         RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceSpec, Shutdown,
         SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,

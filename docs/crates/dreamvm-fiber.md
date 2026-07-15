@@ -122,8 +122,9 @@ monitor was still active. `monitor_nodes` arms typed topology deliveries and
 returns the connected-node snapshot taken after subscription. A fiber answers
 a received call with `Fiber::reply`, preserving the fiber pid as the sender for
 tracing and sequential-trace propagation.
-`Node::reply` handles a reply capability that moves into detached work and
-rejects one received by another VM.
+`Node::reply` handles a reply capability that moves into detached work, waits
+for VM ingress capacity, and rejects one received by another VM. An ordinary
+OS thread uses `Node::reply_blocking`.
 
 ## Lifecycle and failure behavior
 

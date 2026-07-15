@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
+use dreamvm_messaging::runtime::{ReplyTarget, into_scoped_reply_parts};
 use dreamvm_messaging::{ReplyScopeError, ReplyTo, Request};
 #[cfg(feature = "beam")]
 use dreamvm_nif::BeamException;
@@ -979,7 +980,8 @@ impl Node {
         }
     }
 
-    /// Answer a gen call after its [`ReplyTo`] has left the receiving process.
+    /// Answer a gen call after its [`ReplyTo`] has left the receiving process,
+    /// waiting for VM ingress capacity.
     ///
     /// The capability must have been received by a process in this VM. Inside
     /// the receiving process, prefer its context's `reply` method so tracing
@@ -987,17 +989,49 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`SendError::ReplyScope`] when the capability was parsed from a
-    /// raw term or belongs to another VM. Dispatch failure is reported through
-    /// [`SendError::Dispatch`]. A spent alias accepts and drops the late reply,
-    /// matching OTP.
-    pub fn reply(&self, reply_to: ReplyTo, value: impl Encode) -> Result<(), SendError> {
-        let (target, msg) = reply_to
-            .into_reply_message_for(self.eval.reply_scope(), value)
-            .map_err(SendError::ReplyScope)?;
-        let dest = reply_target_to_send_dest(&target, self.eval.node())?;
-        let term = OffHeapTerm::detach(&msg).into_term();
-        self.eval.try_send(dest, term).map_err(SendError::Dispatch)
+    /// Returns [`DetachedReplyError::Scope`] when the capability was parsed
+    /// from a raw term or belongs to another VM. A spent alias accepts and
+    /// drops the late reply, matching OTP.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future before VM ingress accepts the reply abandons it.
+    /// After this method returns `Ok(())`, the reply is queued and cannot be
+    /// recalled.
+    pub async fn reply(
+        &self,
+        reply_to: ReplyTo,
+        value: impl Encode,
+    ) -> Result<(), DetachedReplyError> {
+        let (target, msg) = into_scoped_reply_parts(reply_to, self.eval.reply_scope(), value)
+            .map_err(DetachedReplyError::Scope)?;
+        let dest = reply_target_to_send_dest(target, self.eval.node());
+        self.eval
+            .send(dest, OffHeapTerm::detach(&msg))
+            .await
+            .map_err(|_| DetachedReplyError::VmStopped)
+    }
+
+    /// Blocking counterpart to [`Self::reply`]. It waits for VM ingress
+    /// capacity and returns once the reply is queued.
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    pub fn reply_blocking(
+        &self,
+        reply_to: ReplyTo,
+        value: impl Encode,
+    ) -> Result<(), DetachedReplyError> {
+        crate::blocking::run(|| {
+            let (target, msg) = into_scoped_reply_parts(reply_to, self.eval.reply_scope(), value)
+                .map_err(DetachedReplyError::Scope)?;
+            let dest = reply_target_to_send_dest(target, self.eval.node());
+            self.eval
+                .send_blocking(dest, msg)
+                .map_err(|_| DetachedReplyError::VmStopped)
+        })
     }
 
     /// Run `module:function(args)` on a fresh crash-isolated runner and decode
@@ -3137,25 +3171,21 @@ impl ProcessHome for home::Fiber {
     }
 }
 
-/// Map a detached-reply target term (a pid or an alias ref, per
-/// [`ReplyTo::into_reply_message`](dreamvm_messaging::ReplyTo)) to the substrate
-/// [`SendDest`], keyed on locality exactly as `reply_gen_call` is.
-fn reply_target_to_send_dest(target: &Term, local_node: &Atom) -> Result<SendDest, SendError> {
-    if let Some(pid) = target.as_pid() {
-        return Ok(pid_to_send_dest(pid.inner().clone(), local_node));
-    }
-    if let Some(r) = target.as_reference() {
-        let alias = r.inner().clone();
-        return Ok(if alias.node() == local_node {
-            SendDest::LocalAliasRef { alias_ref: alias }
-        } else {
-            SendDest::AliasRef {
-                peer_node: alias.node().clone(),
-                alias_ref: alias,
+/// Lower the two reply-capability target forms to the scheduler's routing type.
+fn reply_target_to_send_dest(target: ReplyTarget, local_node: &Atom) -> SendDest {
+    match target {
+        ReplyTarget::Pid(pid) => pid_to_send_dest(pid, local_node),
+        ReplyTarget::Alias(alias) => {
+            if alias.node() == local_node {
+                SendDest::LocalAliasRef { alias_ref: alias }
+            } else {
+                SendDest::AliasRef {
+                    peer_node: alias.node().clone(),
+                    alias_ref: alias,
+                }
             }
-        });
+        }
     }
-    Err(SendError::BadReplyTarget)
 }
 
 fn map_supervisor_spawn_error(error: ChildSpawnError) -> SpecError {
@@ -3478,6 +3508,34 @@ impl std::error::Error for CallError {
     }
 }
 
+/// Why a detached [`Node::reply`] could not be queued.
+#[derive(Debug)]
+pub enum DetachedReplyError {
+    /// The reply capability was parsed from a raw term or belongs to another
+    /// VM.
+    Scope(ReplyScopeError),
+    /// The VM stopped accepting external work before the reply was queued.
+    VmStopped,
+}
+
+impl std::fmt::Display for DetachedReplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scope(error) => error.fmt(f),
+            Self::VmStopped => f.write_str("VM stopped before the detached reply was queued"),
+        }
+    }
+}
+
+impl std::error::Error for DetachedReplyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Scope(error) => Some(error),
+            Self::VmStopped => None,
+        }
+    }
+}
+
 /// Why a [`Node::send`] or [`Node::cast`] could not be delivered.
 #[derive(Debug)]
 pub enum SendError {
@@ -3488,10 +3546,6 @@ pub enum SendError {
     /// The blocking path was given a destination that needs async resolution,
     /// or a process handle belonging to another VM.
     Destination(NodeDestError),
-    /// A detached-reply target term was neither a pid nor an alias reference.
-    BadReplyTarget,
-    /// The reply capability was not produced by this VM.
-    ReplyScope(ReplyScopeError),
 }
 
 impl std::fmt::Display for SendError {
@@ -3500,10 +3554,6 @@ impl std::fmt::Display for SendError {
             Self::Dispatch(e) => write!(f, "send dispatch failed: {e}"),
             Self::Resolve(error) => write!(f, "send destination resolution failed: {error}"),
             Self::Destination(error) => write!(f, "send destination invalid: {error}"),
-            Self::BadReplyTarget => {
-                write!(f, "reply target was neither a pid nor an alias ref")
-            }
-            Self::ReplyScope(error) => error.fmt(f),
         }
     }
 }
@@ -3514,8 +3564,6 @@ impl std::error::Error for SendError {
             Self::Dispatch(error) => Some(error),
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
-            Self::ReplyScope(error) => Some(error),
-            _ => None,
         }
     }
 }
@@ -4026,6 +4074,218 @@ mod destination_tests {
                 node: remote_node,
                 name: service,
             }
+        );
+    }
+}
+
+#[cfg(test)]
+mod detached_reply_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_messaging::{Delivery, KernelMask, ReplyScope, classify_with_kernel_scoped};
+    use dreamvm_node_substrate::{EvalHandle, EvalPending, HostOp, QueryHandle};
+
+    fn fixture() -> (
+        Node,
+        tokio::sync::mpsc::Sender<HostOp>,
+        tokio::sync::mpsc::Receiver<HostOp>,
+        ReplyScope,
+        Pid,
+    ) {
+        let node_name = Atom::known("reply_test@localhost");
+        let caller = Pid::new(node_name.clone(), 1, 0, 0);
+        let target = Pid::new(node_name.clone(), 2, 0, 0);
+        let scope = ReplyScope::new();
+        let (ingress, ingress_rx) = tokio::sync::mpsc::channel(1);
+        let (cleanup, _cleanup_rx) = std::sync::mpsc::channel();
+        let eval = EvalHandle::new(
+            ingress.clone(),
+            cleanup,
+            EvalPending::default(),
+            node_name,
+            caller,
+            Arc::new(tokio::sync::Notify::new()),
+            scope.clone(),
+        );
+        let (query, _query_rx) = std::sync::mpsc::channel();
+        let (spawn_child, _spawn_child_rx) = std::sync::mpsc::channel();
+        let node = Node::assemble(
+            eval,
+            QueryHandle::new(query),
+            spawn_child,
+            Arc::new(AtomTable::default()),
+            ThreadTierPool::new(1),
+        );
+        (node, ingress, ingress_rx, scope, target)
+    }
+
+    fn reply_to(scope: Option<&ReplyScope>, target: &Pid, tag: u32) -> ReplyTo {
+        let reference = Ref::new(target.node().clone(), 0, &[tag]).expect("valid reply ref");
+        let from = Term::tuple2(
+            Term::pid(DreamPid::new(target.clone())),
+            Term::reference(DreamRef::new(reference)),
+        );
+        let envelope = Term::tuple3(Term::atom(Atom::known("$gen_call")), from, Term::int(0));
+        let delivery = match scope {
+            Some(scope) => classify_with_kernel_scoped::<i64>(
+                OwnedTerm::from_raw(&envelope),
+                KernelMask::EMPTY,
+                scope,
+            ),
+            None => dreamvm_messaging::classify::<i64>(OwnedTerm::from_raw(&envelope)),
+        };
+        let Delivery::Call { from, .. } = delivery else {
+            panic!("valid gen-call envelope must classify as a call");
+        };
+        from
+    }
+
+    fn fill_ingress(ingress: &tokio::sync::mpsc::Sender<HostOp>) {
+        ingress
+            .try_send(HostOp::Unregister {
+                name: Atom::known("filler"),
+            })
+            .expect("one-slot ingress accepts filler");
+    }
+
+    fn assert_reply_op(op: HostOp, target: &Pid, value: i64) {
+        let HostOp::Send { dest, msg, .. } = op else {
+            panic!("expected reply send op, got {op:?}");
+        };
+        assert_eq!(dest, SendDest::LocalPid(target.clone()));
+        let msg = msg.into_term();
+        let ReprView::Tuple(fields) = msg.view() else {
+            panic!("reply is a tagged tuple");
+        };
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[1].as_int(), Some(value));
+    }
+
+    #[tokio::test]
+    async fn async_reply_waits_for_ingress_capacity() {
+        let (node, ingress, mut ingress_rx, scope, target) = fixture();
+        fill_ingress(&ingress);
+        let mut reply = Box::pin(node.reply(reply_to(Some(&scope), &target, 1), 42_i64));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut reply)
+                .await
+                .is_err(),
+            "a full ingress lane must keep the reply pending"
+        );
+        assert!(matches!(
+            ingress_rx.recv().await,
+            Some(HostOp::Unregister { .. })
+        ));
+        reply.await.expect("reply queues after capacity opens");
+        assert_reply_op(
+            ingress_rx.recv().await.expect("reply reaches ingress"),
+            &target,
+            42,
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_reply_before_ingress_acceptance_does_not_queue_it() {
+        let (node, ingress, mut ingress_rx, scope, target) = fixture();
+        fill_ingress(&ingress);
+        let mut reply = Box::pin(node.reply(reply_to(Some(&scope), &target, 2), 42_i64));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut reply)
+                .await
+                .is_err()
+        );
+        drop(reply);
+        assert!(matches!(
+            ingress_rx.recv().await,
+            Some(HostOp::Unregister { .. })
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), ingress_rx.recv())
+                .await
+                .is_err(),
+            "a cancelled reply must not appear when capacity opens"
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_scope_and_stopped_vm_failures_remain_typed() {
+        let (node, _ingress, ingress_rx, scope, target) = fixture();
+        let foreign = ReplyScope::new();
+        assert!(matches!(
+            node.reply(reply_to(Some(&foreign), &target, 3), 1_i64)
+                .await,
+            Err(DetachedReplyError::Scope(ReplyScopeError::ForeignVm))
+        ));
+        assert!(matches!(
+            node.reply(reply_to(None, &target, 4), 1_i64).await,
+            Err(DetachedReplyError::Scope(ReplyScopeError::Unbound))
+        ));
+
+        drop(ingress_rx);
+        assert!(matches!(
+            node.reply(reply_to(Some(&scope), &target, 5), 1_i64).await,
+            Err(DetachedReplyError::VmStopped)
+        ));
+    }
+
+    #[test]
+    fn blocking_reply_waits_for_capacity_and_uses_the_same_route() {
+        let (node, ingress, mut ingress_rx, scope, target) = fixture();
+        fill_ingress(&ingress);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let expected = target.clone();
+        std::thread::spawn(move || {
+            let result = node.reply_blocking(reply_to(Some(&scope), &expected, 6), 42_i64);
+            result_tx.send(result).expect("report blocking result");
+        });
+
+        assert!(
+            matches!(
+                result_rx.recv_timeout(Duration::from_millis(20)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "blocking reply must wait while ingress is full"
+        );
+        assert!(matches!(
+            ingress_rx.blocking_recv(),
+            Some(HostOp::Unregister { .. })
+        ));
+        result_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("blocking reply completes")
+            .expect("blocking reply queues");
+        assert_reply_op(
+            ingress_rx.blocking_recv().expect("reply reaches ingress"),
+            &target,
+            42,
+        );
+    }
+
+    #[test]
+    fn blocking_reply_rejects_current_thread_runtime_and_fiber_context() {
+        let (node, _ingress, _ingress_rx, scope, target) = fixture();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime
+                .block_on(async { node.reply_blocking(reply_to(Some(&scope), &target, 7), 1_i64) })
+        }));
+        assert!(outcome.is_err(), "current-thread Tokio must not block");
+
+        dreamvm_fiber::channel::install_scoped(dreamvm_fiber::Resume::Start, scope.clone());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            node.reply_blocking(reply_to(Some(&scope), &target, 8), 1_i64)
+        }));
+        dreamvm_fiber::channel::take_down();
+        assert!(
+            outcome.is_err(),
+            "a DREAM fiber must not block its scheduler"
         );
     }
 }

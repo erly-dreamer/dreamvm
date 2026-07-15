@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (168 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (169 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -182,7 +182,7 @@ requires every prelude item to have a tiered named-module owner.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` -- tier `experimental` (83 items)
+### `dreamvm_native::process` -- tier `experimental` (84 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -199,6 +199,7 @@ requires every prelude item to have a tiered named-module owner.
 | `CompileError` | `dreamvm-host-runtime` |
 | `ContinueReply` | `erly-genserver-core` |
 | `Deadline` | `dreamvm-fiber` |
+| `DetachedReplyError` | `dreamvm-host-runtime` |
 | `EtfTerm` | `erly-etf` |
 | `EvalDispatchError` | `dreamvm-host-runtime` |
 | `EvalError` | `dreamvm-host-runtime` |

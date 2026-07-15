@@ -30,6 +30,7 @@ use dreamvm_fiber::{
 };
 
 use crate::node::{ProcessHandle, SpawnError, VmScopeId, registered_name_collision};
+use dreamvm_messaging::runtime::{ReplyTarget, into_scoped_reply_parts};
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo,
     classify_with_kernel_scoped,
@@ -279,28 +280,26 @@ fn reply_from_process_home(
     reply_to: ReplyTo,
     value: impl Encode,
 ) -> Result<(), ProcessEffectError> {
-    let (target, msg) = reply_to
-        .into_reply_message_for(host_op_tx.reply_scope(), value)
+    let (target, msg) = into_scoped_reply_parts(reply_to, host_op_tx.reply_scope(), value)
         .map_err(ProcessEffectError::ReplyScope)?;
-    let dest = if let Some(pid) = target.as_pid() {
-        let pid = pid.inner().clone();
-        if pid.node() == from.node() {
-            SendDest::LocalPid(pid)
-        } else {
-            SendDest::RemotePid(pid)
-        }
-    } else if let Some(reference) = target.as_reference() {
-        let alias_ref = reference.inner().clone();
-        if alias_ref.node() == from.node() {
-            SendDest::LocalAliasRef { alias_ref }
-        } else {
-            SendDest::AliasRef {
-                peer_node: alias_ref.node().clone(),
-                alias_ref,
+    let dest = match target {
+        ReplyTarget::Pid(pid) => {
+            if pid.node() == from.node() {
+                SendDest::LocalPid(pid)
+            } else {
+                SendDest::RemotePid(pid)
             }
         }
-    } else {
-        unreachable!("ReplyTo produced a target that was neither a pid nor an alias")
+        ReplyTarget::Alias(alias_ref) => {
+            if alias_ref.node() == from.node() {
+                SendDest::LocalAliasRef { alias_ref }
+            } else {
+                SendDest::AliasRef {
+                    peer_node: alias_ref.node().clone(),
+                    alias_ref,
+                }
+            }
+        }
     };
     host_op_tx
         .send(HostOp::Send {

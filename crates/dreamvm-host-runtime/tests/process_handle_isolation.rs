@@ -10,8 +10,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, Child, HandleCall, IntoNodeDest, NoMessage, NodeDestError, ProcessSpec, RestartType,
-    SchedulerRuntime, SendError, SpawnError, SpecError, SupervisorChildStartError,
+    CallError, Child, DetachedReplyError, HandleCall, IntoNodeDest, NoMessage, NodeDestError,
+    ProcessSpec, RestartType, SchedulerRuntime, SpawnError, SpecError, SupervisorChildStartError,
     SupervisorOperationError, SupervisorSpec, SupervisorStartError, TypedCallReply, TypedGenServer,
     calls,
 };
@@ -469,8 +469,8 @@ fn detached_reply_capabilities_remain_bound_to_their_vm() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("server exposes first reply capability");
     assert!(matches!(
-        vm_b.node().reply(foreign_reply, 7_i64),
-        Err(SendError::ReplyScope(ReplyScopeError::ForeignVm))
+        vm_b.node().reply_blocking(foreign_reply, 7_i64),
+        Err(DetachedReplyError::Scope(ReplyScopeError::ForeignVm))
     ));
     assert!(matches!(
         foreign_call.join().expect("foreign call thread"),
@@ -535,9 +535,12 @@ fn detached_reply_capabilities_remain_bound_to_their_vm() {
     let local_reply = reply_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("server exposes second reply capability");
-    node_a
-        .reply(local_reply, 9_i64)
-        .expect("originating node accepts detached reply");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("detached reply runtime")
+        .block_on(node_a.reply(local_reply, 9_i64))
+        .expect("originating node accepts detached reply asynchronously");
     assert_eq!(
         local_call
             .join()
@@ -545,4 +548,29 @@ fn detached_reply_capabilities_remain_bound_to_their_vm() {
             .expect("local reply arrives"),
         9
     );
+
+    let late_call = {
+        let node = node_a.clone();
+        let server = server.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("call runtime");
+            runtime.block_on(node.call(&server, Add(10), std::time::Duration::from_millis(50)))
+        })
+    };
+    let late_reply = reply_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("server exposes late reply capability");
+    assert!(matches!(
+        late_call.join().expect("late call thread"),
+        Err(CallError::Timeout)
+    ));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("late reply runtime")
+        .block_on(node_a.reply(late_reply, 10_i64))
+        .expect("a reply to a spent alias is accepted and dropped");
 }

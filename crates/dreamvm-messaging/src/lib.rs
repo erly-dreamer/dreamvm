@@ -95,9 +95,11 @@ pub mod traits {
 /// encoded DREAM term.
 #[doc(hidden)]
 pub mod runtime {
+    use dreamvm_nif::Encode;
     use dreamvm_term::Term;
 
-    use super::{ReplyError, ReplyTo};
+    pub use super::reply::ReplyTarget;
+    use super::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
 
     /// Parse an OTP `{FromPid, Tag}` gen_call reply capability.
     #[must_use]
@@ -111,5 +113,14 @@ pub mod runtime {
         value: Term,
     ) -> Result<(Term, Term), ReplyError> {
         reply_to.into_unscoped_reply_term(value)
+    }
+
+    /// Verify the VM scope and build a typed reply target plus wire message.
+    pub fn into_scoped_reply_parts(
+        reply_to: ReplyTo,
+        scope: &ReplyScope,
+        value: impl Encode,
+    ) -> Result<(ReplyTarget, Term), ReplyScopeError> {
+        reply_to.into_scoped_reply_parts(scope, value)
     }
 }

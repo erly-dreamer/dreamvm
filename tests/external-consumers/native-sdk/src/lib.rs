@@ -18,13 +18,14 @@ use sdk::messaging::{
     Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo,
 };
 use sdk::process::{
-    AtomError, AtomTableError, CallError, CallReply, CastReply, Child, CompileError, EtfTerm,
-    EvalDispatchError, EvalError, Fiber, FiberCallError, FiberEvalError, FiberRecvTimeout,
+    AtomError, AtomTableError, CallError, CallReply, CastReply, Child, CompileError,
+    DetachedReplyError, EtfTerm, EvalDispatchError, EvalError, Fiber, FiberCallError,
+    FiberEvalError, FiberRecvTimeout,
     FiberUnroutableDest, GenCallEnvelope, GenServer, InfoReply, IntoNodeDest, Mfa, MfaParseError,
-    MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError,
-    ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, SpawnError,
-    SpecError, SupervisorChildStartError, SupervisorOperationError, SupervisorStartError,
-    TryRecvError, atom, register_native_fiber, register_native_gen_server,
+    MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError, ProcessMonitor,
+    RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, SpawnError, SpecError,
+    SupervisorChildStartError, SupervisorOperationError, SupervisorStartError, TryRecvError, atom,
+    register_native_fiber, register_native_gen_server,
     register_native_typed_gen_server,
 };
 use sdk::resources::{
@@ -305,12 +306,21 @@ pub fn unique_terms(
 }
 
 /// Detached work can answer only through the VM that received the call.
-pub fn reply_from_detached_work(
+pub async fn reply_from_detached_work(
     node: &Node,
     from: ReplyTo,
     value: Pong,
-) -> Result<(), SendError> {
-    node.reply(from, value)
+) -> Result<(), DetachedReplyError> {
+    node.reply(from, value).await
+}
+
+/// A synchronous host uses the explicit blocking twin.
+pub fn reply_from_detached_work_blocking(
+    node: &Node,
+    from: ReplyTo,
+    value: Pong,
+) -> Result<(), DetachedReplyError> {
+    node.reply_blocking(from, value)
 }
 
 #[derive(Debug, DecodeRef)]
@@ -643,6 +653,7 @@ pub fn assert_public_error_contracts() {
     assert_error::<CompileError>();
     assert_error::<ConvError>();
     assert_error::<DestError>();
+    assert_error::<DetachedReplyError>();
     assert_error::<EvalDispatchError>();
     assert_error::<EvalError>();
     assert_error::<FiberCallError>();

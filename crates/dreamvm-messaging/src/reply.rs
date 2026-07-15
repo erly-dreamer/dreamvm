@@ -71,6 +71,30 @@ pub struct ReplyTo {
     scope: Option<ReplyScope>,
 }
 
+/// The only two destinations an OTP reply capability can name.
+///
+/// Runtime adapters use this typed form to route a detached reply without
+/// rebuilding a generic term and parsing it again. It stays behind
+/// [`crate::runtime`]; native process authors use the opaque [`ReplyTo`]
+/// capability instead.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyTarget {
+    /// Reply to the caller pid used by the plain-reference gen-call form.
+    Pid(erly_symbols::Pid),
+    /// Reply through the process alias used by timeout-aware gen calls.
+    Alias(erly_symbols::Ref),
+}
+
+impl ReplyTarget {
+    fn into_term(self) -> Term {
+        match self {
+            Self::Pid(pid) => Term::pid(Pid::new(pid)),
+            Self::Alias(reference) => Term::reference(Ref::new(reference)),
+        }
+    }
+}
+
 /// Why a process-home reply capability could not be used with a runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyScopeError {
@@ -188,8 +212,17 @@ impl ReplyTo {
         scope: &ReplyScope,
         value: impl Encode,
     ) -> Result<(Term, Term), ReplyScopeError> {
+        let (target, message) = self.into_scoped_reply_parts(scope, value)?;
+        Ok((target.into_term(), message))
+    }
+
+    pub(crate) fn into_scoped_reply_parts(
+        self,
+        scope: &ReplyScope,
+        value: impl Encode,
+    ) -> Result<(ReplyTarget, Term), ReplyScopeError> {
         self.check_scope(scope)?;
-        Ok(self.build_reply_message(value))
+        Ok(self.build_reply_parts(value))
     }
 
     /// Build a reply from a capability parsed directly from a raw envelope.
@@ -225,22 +258,28 @@ impl ReplyTo {
     }
 
     fn build_reply_message(self, value: impl Encode) -> (Term, Term) {
-        self.build_reply_term(dreamvm_nif::encode_owned_to_term(value))
+        let (target, message) = self.build_reply_parts(value);
+        (target.into_term(), message)
+    }
+
+    fn build_reply_parts(self, value: impl Encode) -> (ReplyTarget, Term) {
+        let target = self.reply_target();
+        let tag = self.reply_tag.into_term();
+        let message = Term::tuple2(tag, dreamvm_nif::encode_owned_to_term(value));
+        (target, message)
     }
 
     fn build_reply_term(self, reply_term: Term) -> (Term, Term) {
-        let target = self.target_term();
+        let target = self.reply_target().into_term();
         let tag = self.reply_tag.into_term();
         (target, Term::tuple2(tag, reply_term))
     }
 
-    /// The send target: the alias ref (routed through the alias registry) or
-    /// the caller pid for the plain form.
-    fn target_term(&self) -> Term {
+    fn reply_target(&self) -> ReplyTarget {
         if self.alias {
-            Term::reference(self.reply_ref.clone())
+            ReplyTarget::Alias(self.reply_ref.inner().clone())
         } else {
-            Term::pid(self.from_pid.clone())
+            ReplyTarget::Pid(self.from_pid.inner().clone())
         }
     }
 }
