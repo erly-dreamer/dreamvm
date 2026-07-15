@@ -145,7 +145,7 @@ malformed regions. Callers wanting parse-error diagnostics use
 
 No public error type at v0.1. If a `parse_bytes(&[u8])` entry point
 is added in a future release (to match the format-crate pattern), an
-`ExdocError::NotUtf8` variant earns its place then.
+`ExdocError::NotUtf8` variant would be added alongside it.
 
 ### Behavioural guarantees
 
@@ -219,8 +219,8 @@ is added in a future release (to match the format-crate pattern), an
 - **`@spec` body grammar.** Elixir's type-spec mini-grammar
   (loosely parallel to the Erlang type syntax) is a real
   grammar but distinct. v0.1 surfaces the body as raw text
-  via `Other`; typed parsing earns its place when a caller
-  needs it.
+  via `Other`; typed parsing is a separate type-grammar
+  parser's domain, not this scanner's.
 - **Form correlation.** Matching `@doc` / `@spec` attributes
   with their adjacent `def` / `defmacro` form is line-
   number proximity work the caller does. Lifting that
@@ -228,35 +228,27 @@ is added in a future release (to match the format-crate pattern), an
   do not yet have.
 - **Recognition of `@callback`, `@macrocallback`, `@opaque`,
   `@type`, `@behaviour`.** Each carries semantics distinct
-  from the four doc-bearing names; a sibling
-  `erly-attribute-scan` (or per-name crates) covers them
-  when a caller surfaces the need.
+  from the four doc-bearing names; a focused sibling crate
+  (not yet scoped) is the right shape for them, not an
+  extension of this scanner's closed set.
 - **Erlang `%% @<tag>` EDoc.** That is `erly-edoc`'s
   domain. The two crates are siblings, not a unified
   doc-attribute reader.
 - **OTP 27+ Erlang `-doc(...)` attribute forms.** A
-  separate sibling crate (`erly-doc-attribute`) is
-  anticipated when a caller wants both formats unified.
+  separate sibling crate (not yet scoped) is the right
+  shape for unified Erlang doc reading; the attribute
+  syntax and compile-time semantics are distinct from
+  Elixir module attributes.
 - **Salsa, async, logging.** Sans-io per ADR 0002.
 
-### Deferred (with engineering reason)
+### Deferred (speculative ergonomics)
 
-- **Interpreted string-body content.** Surfacing
-  escape-decoded text would require an Elixir
-  string-literal decoder. *Engineering reason:* the
-  decoder has to handle `\xHH`, `\uHHHH`, Unicode
-  category-aware escapes, and sigil-specific rules; the
-  shape earns its scope doc when the first caller needs
-  interpreted bodies. Surfaces today as raw text via
-  `AttributeBody::String`.
-- **`@spec` body typed parsing.** As above for `@doc`
-  bodies. *Engineering reason:* a separate parser earns
-  its scope doc; not v0.1 work.
-- **`parse_bytes(&[u8])` entry point.** *Engineering
-  reason:* matches the format-crate pattern with
-  `ExdocError::NotUtf8`; adds value when callers reading
-  raw file bytes want a single conversion point. None do
-  yet.
+- **`parse_bytes(&[u8])` entry point.** The `&str` entry
+  point is complete; a bytes-accepting variant with
+  `ExdocError::NotUtf8` is a convenience layer with no
+  domain-completeness basis. Waits for a consumer per
+  `simplicity.md` (zero-user abstraction is worse than no
+  abstraction).
 
 ## Definition of done for v0.1
 
@@ -354,25 +346,26 @@ name strings if the shape grows in a future revision).
 ## Open questions
 
 1. **Sibling for the OTP 27+ `-doc` Erlang attribute.**
-   A `erly-doc-attribute` crate over Erlang `-doc(...)` /
+   A focused crate over Erlang `-doc(...)` /
    `-moduledoc(...)` attributes is the obvious next step
-   for unified Erlang doc reading. Earns its place when a
-   tool builder surfaces the need.
+   for unified Erlang doc reading. Not yet scoped; the
+   syntax and compile-time semantics are distinct from
+   Elixir module attributes.
 2. **Form correlation helper.** A future
    `correlate(attributes: &DocAttributes, module: &ElixirModule)
    -> HashMap<FunRef, &DocAttribute>` would do the line-proximity
    matching callers currently DIY. v0.1 leaves it to callers;
-   the helper earns its place when two callers independently
-   implement it and erly has an `ElixirModule` AST view to
-   correlate against.
+   the helper is speculative ergonomics (the raw line-number
+   data is complete) and waits for a second caller to justify
+   its shape. Also depends on an `ElixirModule` AST view erly
+   does not yet have.
 3. **Recognise the broader attribute-call set.** `@callback`,
    `@macrocallback`, `@opaque`, `@type`, `@behaviour`, and the
    long tail of compile-time attributes (`@derive`, `@enforce_keys`,
    `@deprecated`, ...) are all `unary_operator(@) > call(...)`
-   shapes. Lifting recognition into a sibling
-   `erly-elixir-attributes` crate is a natural next step; the
-   doc-bearing four were singled out for v0.1 because the
-   caller profile is sharper.
+   shapes. Lifting recognition into a focused sibling crate
+   is a natural next step; the doc-bearing four were singled
+   out for v0.1 because the caller profile is sharper.
 
 ## Notes on design choices
 
