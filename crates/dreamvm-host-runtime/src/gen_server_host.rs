@@ -520,7 +520,9 @@ where
 
 /// Scheduler-level assembly seam for a named hibernating Rust gen_server.
 ///
-/// Application code normally starts typed hibernating services through
+/// Application code starts raw hibernating services through
+/// [`Node::spawn_named_hibernating_gen_server`](crate::Node::spawn_named_hibernating_gen_server)
+/// and typed services through
 /// [`Node::spawn_named_hibernating_typed_gen_server`](crate::Node::spawn_named_hibernating_typed_gen_server).
 #[doc(hidden)]
 pub fn spawn_hibernating_gen_server<G: Hibernate>(
@@ -537,6 +539,17 @@ pub fn spawn_hibernating_gen_server<G: Hibernate>(
         hibernate_after,
         || G::init(init_args),
     )
+}
+
+pub(crate) fn spawn_anonymous_hibernating_gen_server<G: Hibernate>(
+    sched: &mut Scheduler,
+    init_args: EtfTerm,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+) -> Result<ErlPid, GenServerError<SubstrateError>> {
+    spawn_hibernating_gen_server_with_init::<G, _>(sched, None, runtime, hibernate_after, || {
+        G::init(init_args)
+    })
 }
 
 pub(crate) fn spawn_hibernating_gen_server_with_state_driver<G, D>(

@@ -501,11 +501,12 @@ pub mod process {
     //!
     //! Implement [`GenServer`] when the callback must inspect raw ETF terms,
     //! gen-call envelopes, or system messages. It uses the same
-    //! [`Node::spawn_gen_server`] entry point; scheduler-level spawn functions
-    //! are runtime implementation details and are not part of this SDK.
+    //! [`Node::spawn_gen_server`] entry point. Implement [`Hibernate`] and use
+    //! [`Node::spawn_hibernating_gen_server`] when its Rust state can be
+    //! compacted while idle. Scheduler-level spawn functions are runtime
+    //! implementation details and are not part of this SDK.
     pub use crate::fixed_atom::atom;
     pub use dreamvm_host_runtime::AtomTableError;
-    pub use dreamvm_host_runtime::HibernateAfter;
     pub use dreamvm_host_runtime::{
         AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, ExitReason,
         ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node,
@@ -518,6 +519,7 @@ pub mod process {
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{CompileError, EvalError, NativeFiber, register_native_fiber};
+    pub use dreamvm_host_runtime::{Hibernate, HibernateAfter};
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{register_native_gen_server, register_native_typed_gen_server};
     // The fiber timeout is re-exported under a distinct name. The thread

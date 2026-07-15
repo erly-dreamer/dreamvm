@@ -218,6 +218,11 @@ optional `HibernateAfter` policy provides the same transition after an idle
 period. `HibernateAfter::After` takes a `Duration`, and a failed
 `TypedHibernate::resume` returns its open reason as an `OwnedTerm`.
 
+Raw ETF callback services use the parallel `Hibernate` trait and
+`Node::spawn_hibernating_gen_server` methods. Their dormant state has the same
+idle and immediate-hibernate lifecycle, while callback messages, replies, and
+resume failures retain the raw `EtfTerm` vocabulary.
+
 Initialization failures from `Node::spawn_typed_gen_server` use
 `SpawnError::InitFailed { reason }`, retaining the `OwnedTerm` returned by the
 service constructor.

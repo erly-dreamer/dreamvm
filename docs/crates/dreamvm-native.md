@@ -164,6 +164,9 @@ envelopes, or system messages; it still starts through
 `Node::spawn_gen_server`. Both paths are anonymous by default. Registration is
 an explicit `.registered(name)` builder on `ProcessSpec`, or a
 `Node::spawn_named_gen_server` operation for the raw callback path.
+Raw callbacks with reconstructible state implement `Hibernate` and use
+`Node::spawn_hibernating_gen_server`; the named and blocking forms follow the
+same naming pattern as the ordinary raw service methods.
 When BEAM code must start that raw service through `dreamvm:spawn_native/2,3`,
 `register_native_gen_server!` adds its type to the executable's link-time
 registry. This is the raw counterpart to

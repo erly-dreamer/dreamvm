@@ -1,7 +1,6 @@
-//! v0.8 F1 proof: a Rust service on the default home sheds its working set when
-//! idle, and serves the next call from a rebuilt one.
+//! Hibernation behavior for Rust services on the default process home.
 //!
-//! # What is actually being proven
+//! # What these tests cover
 //!
 //! Hibernation for a native process is NOT about the BEAM heap. A native pid's
 //! messages are `off_heap`, so its BEAM-side heap holds nothing to sweep --
@@ -10,16 +9,10 @@
 //! holds is its RUST state, and no BEAM-level hibernate has ever been able to
 //! reach it.
 //!
-//! So the contract under test is the one that matters: after an idle stretch the
-//! working state is traded for a dormant one and DROPPED -- the allocations
-//! behind it genuinely freed -- and the next message rebuilds it. The service
-//! below holds a multi-megabyte cache precisely so "was it really dropped" is a
-//! question with a real answer: the cache carries a `Drop` impl that fires a
-//! counter, so the assertion is on the destructor running, not on a flag the
-//! callback set about itself.
-//!
-//! Nothing is mocked: a real `Scheduler`, the real `spawn_hibernating_gen_server`
-//! install path, a real tokio runtime, the real `erly-genserver-core` dispatch.
+//! After an idle stretch, the service trades its working state for a smaller
+//! dormant state. The cache below increments a counter from `Drop`, which proves
+//! the working allocation was released before the next message rebuilds it.
+//! Tests exercise both the scheduler-level seam and the public `Node` methods.
 
 #![cfg(feature = "beam")]
 
@@ -33,7 +26,7 @@ use dreamvm_host_runtime::{
     TypedGenServer, TypedHibernate, spawn_hibernating_gen_server,
 };
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, OwnedTerm};
+use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
@@ -99,8 +92,7 @@ struct Working {
     _cache: Cache,
 }
 
-/// The dormant state: the durable core, and nothing else. This is the whole
-/// point -- what survives the sleep is what could not be rebuilt.
+/// The dormant state keeps only the durable counter.
 struct Dormant {
     count: i64,
 }
@@ -163,9 +155,7 @@ impl Hibernate for Cached {
     }
 }
 
-// ===========================================================================
-// Harness (the same construction the C1 round-trip uses).
-// ===========================================================================
+// Scheduler-level call helpers.
 
 fn spawn_caller(sched: &mut Scheduler) -> ErlPid {
     sched.process_table_mut().spawn(SpawnOpts::default())
@@ -246,6 +236,18 @@ struct BumpAndHibernate {
     amount: i64,
 }
 
+struct RawBump;
+
+impl Encode for RawBump {
+    fn encode(&self, builder: &mut TermBuilder) {
+        atom("bump").encode(builder);
+    }
+}
+
+impl Request for RawBump {
+    type Reply = i64;
+}
+
 struct TypedCached {
     count: i64,
     _cache: Cache,
@@ -315,19 +317,7 @@ fn idle_for(sched: &mut Scheduler, ms: u64) {
     }
 }
 
-// ===========================================================================
-// The proofs.
-// ===========================================================================
-
-/// The whole contract in one run: the service answers a call, goes quiet, sheds
-/// its cache (destructor fires), and then answers the NEXT call correctly from a
-/// rebuilt working set -- with its durable state (the count) carried across the
-/// sleep intact.
-///
-/// The count is the load-bearing assertion. A hibernate that dropped the cache
-/// but lost the count would be a memory optimisation that ate the server's
-/// state; a hibernate that kept the count but never dropped the cache would be
-/// a no-op wearing a costume. Both are excluded here.
+/// An idle service releases its cache and retains durable state across resume.
 #[test]
 fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt_one() {
     let _counters = exclusive_counters();
@@ -345,7 +335,7 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
     )
     .expect("the hibernating service must start");
 
-    // Warm: one call, served from the initial working set. Nothing has slept.
+    // The first call uses the initial working state.
     assert_eq!(call_int(&mut sched, &server, "bump", 1), 1);
     assert_eq!(
         CACHE_DROPS.load(Ordering::SeqCst),
@@ -353,15 +343,13 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
         "a busy service must not hibernate"
     );
 
-    // Go quiet, well past the 60ms idle deadline.
+    // Leave the service idle past its 60ms hibernation deadline.
     idle_for(&mut sched, 400);
 
     assert_eq!(
         CACHE_DROPS.load(Ordering::SeqCst),
         1,
-        "an idle service must SHED its working set -- the cache's destructor must \
-         have run, which is the only evidence that the memory was actually freed \
-         (a `Dormant` that merely re-wrapped the same `Working` would leave this at 0)"
+        "hibernation must drop the working cache"
     );
     assert_eq!(
         RESUMES.load(Ordering::SeqCst),
@@ -369,14 +357,11 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
         "nothing has woken it yet"
     );
 
-    // The next call must be served correctly from a REBUILT working set, and the
-    // durable state must have survived the sleep: 1 + 1 == 2, not 1 (state lost)
-    // and not an error (server wedged).
+    // The next call rebuilds the cache and continues from the retained count.
     assert_eq!(
         call_int(&mut sched, &server, "bump", 2),
         2,
-        "the dormant state's count must survive the hibernation and the rebuilt \
-         working set must serve the call"
+        "the dormant state must retain the count"
     );
     assert_eq!(
         RESUMES.load(Ordering::SeqCst),
@@ -385,10 +370,7 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
     );
 }
 
-/// `HibernateAfter::Never` is a real answer, not a placeholder: the service runs
-/// exactly as `spawn_gen_server` would, and never sheds anything however long it
-/// sits. (OTP's own default for `hibernate_after`.) This is what lets a caller
-/// plumb the policy straight through from config without branching.
+/// `HibernateAfter::Never` keeps the working state across idle periods.
 #[test]
 fn hibernate_after_never_means_never() {
     let _counters = exclusive_counters();
@@ -500,6 +482,52 @@ fn named_hibernating_typed_service_is_reachable_through_the_registry() {
         )
         .expect("the registered name must reach the service");
     assert_eq!(count, 4);
+}
+
+#[test]
+fn raw_hibernating_services_start_through_node() {
+    let _counters = exclusive_counters();
+    CACHE_DROPS.store(0, Ordering::SeqCst);
+    RESUMES.store(0, Ordering::SeqCst);
+
+    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let vm = SchedulerRuntime::spawn(sched);
+    let anonymous = vm
+        .node()
+        .spawn_hibernating_gen_server_blocking::<Cached>(
+            EtfTerm::Nil,
+            HibernateAfter::After(Duration::from_millis(40)),
+        )
+        .expect("start anonymous raw hibernating service");
+
+    assert_eq!(
+        anonymous
+            .call_blocking(RawBump, Duration::from_secs(2))
+            .expect("call anonymous raw service"),
+        1
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(CACHE_DROPS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        anonymous
+            .call_blocking(RawBump, Duration::from_secs(2))
+            .expect("wake anonymous raw service"),
+        2
+    );
+    assert_eq!(RESUMES.load(Ordering::SeqCst), 1);
+
+    vm.node()
+        .spawn_named_hibernating_gen_server_blocking::<Cached>(
+            atom("raw_cached_service"),
+            EtfTerm::Nil,
+            HibernateAfter::Never,
+        )
+        .expect("start named raw hibernating service");
+    let count: i64 = vm
+        .node()
+        .call_blocking(atom("raw_cached_service"), RawBump, Duration::from_secs(2))
+        .expect("call named raw service");
+    assert_eq!(count, 1);
 }
 
 #[test]
