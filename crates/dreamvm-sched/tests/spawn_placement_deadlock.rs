@@ -149,6 +149,16 @@ fn run_placement_fanout_trial(n: usize, k: i64) -> usize {
             .collect(),
     );
 
+    // Production scheduler threads enter one concurrently-driven multithreaded
+    // Tokio runtime. Keep that runtime alive while the scheduler threads park
+    // so their notify/timer select has workers available to drive it.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(n.max(2))
+        .enable_all()
+        .build()
+        .expect("build placement test runtime");
+    let runtime_handle = runtime.handle().clone();
+
     // Run N real threads, each driving one scheduler. On `Drained` a thread parks
     // on its cross-scheduler inbox notify for up to PARK_INTERVAL_MS -- the wakeup
     // edge the placement handoff must poke. A LOST poke leaves a re-homed child's
@@ -158,20 +168,13 @@ fn run_placement_fanout_trial(n: usize, k: i64) -> usize {
         let stop = Arc::clone(&stop);
         let progressed = Arc::clone(&progressed);
         let parent = parent.clone();
+        let runtime_handle = runtime_handle.clone();
         let handle = std::thread::Builder::new()
             .name(format!("placement-deadlock-sched-{home}"))
             .spawn(move || {
-                // Enter a current-thread tokio runtime context so `park_for_io`'s
-                // notify-select arm is active (it needs `Handle::try_current()` to
-                // succeed; without a runtime it blind-`thread::sleep`s and ignores
-                // the cross-scheduler inbox notify entirely -- exactly the daemon's
-                // tokio-hosted condition where the wakeup poke matters). We hold the
-                // enter guard for the thread body but drive `run_one` synchronously.
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_time()
-                    .build()
-                    .expect("build per-thread tokio runtime");
-                let _enter = rt.enter();
+                // Match the daemon: each synchronous scheduler thread enters the
+                // shared multithreaded runtime while it drives `run_one`.
+                let _enter = runtime_handle.enter();
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         return sched;
