@@ -14,7 +14,7 @@
 //!   `escape_forward_slashes`, `{bytes_per_red, N}`, `{bytes_per_iter, N}`.
 //!
 //! `copy_strings` has no observable effect because DREAM always allocates fresh
-//! binaries. The encode scheduling controls select the same effective
+//! binaries. The scheduling controls select the same effective
 //! bytes-per-reduction value as jiffy: `bytes_per_red` is direct, while
 //! `bytes_per_iter` is divided by jiffy's 4,000-reduction slice size. Zero is
 //! clamped to one and later options win.
@@ -38,6 +38,8 @@ pub struct DecodeOptions {
     /// `dedupe_keys`: collapse repeated object keys, keeping each key at its
     /// last position with its last value.
     pub dedupe_keys: bool,
+    /// Approximate input bytes completed per reduction. Jiffy defaults to 10.
+    pub bytes_per_red: u32,
 }
 
 impl Default for DecodeOptions {
@@ -47,6 +49,7 @@ impl Default for DecodeOptions {
             null_term: atom("null"),
             return_trailer: false,
             dedupe_keys: false,
+            bytes_per_red: 10,
         }
     }
 }
@@ -100,9 +103,8 @@ pub fn parse_decode_options(opts: Term) -> Result<DecodeOptions, Exception> {
             },
             ReprOwned::Tuple(items) if items.len() == 2 => match atom_name(&items[0]).as_deref() {
                 Some("null_term") => o.null_term = items[1].clone(),
-                Some("bytes_per_red") | Some("bytes_per_iter") => {
-                    require_non_neg_int(&items[1])?;
-                }
+                Some("bytes_per_red") => o.bytes_per_red = scheduling_value(&items[1], false)?,
+                Some("bytes_per_iter") => o.bytes_per_red = scheduling_value(&items[1], true)?,
                 _ => return Err(jiffy_error::badarg()),
             },
             _ => return Err(jiffy_error::badarg()),

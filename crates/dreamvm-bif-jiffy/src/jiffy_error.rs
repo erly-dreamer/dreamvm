@@ -6,9 +6,8 @@
 //! term, never a bare `badarg`.
 //!
 //! These constructors build the reason terms the BEAM observes. Shapes are
-//! verified against the pinned jiffy 2.0.1 NIF (built from source in the
-//! scratchpad and driven via escript) and against `c_src/encoder.c` /
-//! `c_src/decoder.c`:
+//! verified by the crate's differential tests against the pinned jiffy 2.0.1
+//! NIF and against `c_src/encoder.c` / `c_src/decoder.c`:
 //!
 //! - Encode value errors (`encoder.c`): `{invalid_string, Bin}`,
 //!   `{invalid_object_member_key, Key}`, `{invalid_object_member, Item}`,
@@ -16,12 +15,8 @@
 //! - Decode parse errors (`decoder.c` `dec_error`): `{error, {Pos, Atom}}`
 //!   where `Pos` is a 1-based byte offset and `Atom` is one of
 //!   `invalid_literal`, `invalid_string`, `invalid_number`, `invalid_json`,
-//!   `invalid_trailing_data`, `truncated_json`. serde_json does not expose
-//!   jiffy's literal/string/number distinction, so on a serde parse error the
-//!   [`crate::decode_scan`] locator re-walks the input with jiffy's own decoder
-//!   state machine to recover the exact `{Pos, Atom}` byte-for-byte (verified
-//!   against the pinned jiffy 2.0.1 NIF). The successful-parse trailing-data
-//!   path stays serde-driven (its position already matches jiffy).
+//!   `invalid_trailing_data`, `truncated_json`. DREAM's resumable decoder keeps
+//!   the corresponding state and reports the fault as it encounters it.
 //! - Big-double range: `{range, Bin}` (`jiffy.erl` `finish_decode`).
 //! - Option-list faults and a non-iodata decode argument raise `badarg` /
 //!   `function_clause`, matching the jiffy wrapper's guard behaviour.
@@ -109,8 +104,7 @@ pub fn invalid_number(position: i64) -> Exception {
 }
 
 /// `error({Position, truncated_json})` -- the input ended before a complete
-/// JSON term was parsed (serde EOF). jiffy uses this atom for empty / truncated
-/// input.
+/// JSON term was parsed. jiffy uses this atom for empty or truncated input.
 pub fn truncated_json(position: i64) -> Exception {
     Exception::error(Term::tuple(vec![
         Term::from(position),

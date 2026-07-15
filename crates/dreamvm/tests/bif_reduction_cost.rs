@@ -215,6 +215,70 @@ fn spawned_yielding_jiffy_bif_runs_to_its_late_exception() {
     }
 }
 
+fn repeated_json_numbers(count: usize, valid: bool) -> dreamvm_term::Term {
+    let mut bytes = Vec::with_capacity(count * 2 + 8);
+    bytes.push(b'[');
+    for index in 0..count {
+        if index != 0 {
+            bytes.push(b',');
+        }
+        bytes.push(b'0');
+    }
+    if valid {
+        bytes.push(b']');
+    } else {
+        bytes.extend_from_slice(b",tru]");
+    }
+    dreamvm_term::Term::binary(bytes)
+}
+
+#[test]
+fn jiffy_decode_slices_interleave_before_the_bif_returns() {
+    let vm = build_vm();
+    let document = repeated_json_numbers(50_000, true);
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "jiffy_decode_interleave", &[document])
+        .expect("large decode completes");
+    let values = tuple(&result);
+    assert_eq!(
+        int(&values[0]),
+        50_000,
+        "the sliced decoder preserves its value"
+    );
+    assert!(
+        int(&values[1]) > 0,
+        "the sibling must run before one large jiffy:decode/2 returns"
+    );
+}
+
+#[test]
+fn yielding_jiffy_decode_preserves_tail_catch_and_spawn_control_flow() {
+    let vm = build_vm();
+    let valid = repeated_json_numbers(50_000, true);
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "jiffy_decode_tail", &[valid])
+        .expect("top-level tail decode completes");
+    match result.view() {
+        ReprView::Cons(_, _) => {}
+        other => panic!("expected decoded list, got {other:?}"),
+    }
+
+    let invalid = repeated_json_numbers(50_000, false);
+    for function in ["jiffy_decode_catch", "jiffy_decode_spawn_catch"] {
+        let result = vm
+            .run_scheduled(
+                "bif_reduction_cost",
+                function,
+                std::slice::from_ref(&invalid),
+            )
+            .unwrap_or_else(|error| panic!("{function}/1 failed: {error:?}"));
+        match result.view() {
+            ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+            other => panic!("expected caught atom from {function}, got {other:?}"),
+        }
+    }
+}
+
 /// The same slope contract for classically trapping BIFs: `lists:reverse/1`,
 /// `lists:member/2`, `--`/`lists:subtract/2`, `maps:from_list/1`,
 /// `maps:keys/1`, and `maps:values/1`. OTP 29 charges these in proportion to

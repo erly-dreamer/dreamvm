@@ -4,10 +4,8 @@
 //! `error({Pos, Atom})` where `Atom` distinguishes the fault class
 //! (`invalid_literal` / `invalid_string` / `invalid_number` / `invalid_json` /
 //! `truncated_json` / `invalid_trailing_data`) and `Pos` is a 1-based byte
-//! offset. `serde_json` collapses this to one opaque error, so DREAM re-derives
-//! the exact reason via the `decode_scan` locator (a port of jiffy's decoder
-//! state machine) for parse errors, and via the trailing-data path for a
-//! completed value followed by junk.
+//! offset. DREAM's resumable decoder carries the same token and container state
+//! across scheduler turns and reports that reason at the point of failure.
 //!
 //! # Provenance
 //!
@@ -184,8 +182,7 @@ fn truncated_json_cases() {
 
 // ---------------------------------------------------------------------------
 // invalid_trailing_data: a complete value followed by non-whitespace junk.
-// Position is the first trailing non-whitespace byte. (serde parses the value;
-// DREAM's trailing path computes the offset.)
+// Position is the first trailing non-whitespace byte.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -208,4 +205,21 @@ fn invalid_trailing_data_cases() {
     assert_reason(b"[]x", 3, "invalid_trailing_data");
     assert_reason(b"{}x", 3, "invalid_trailing_data");
     assert_reason(br#""ab"cd"#, 5, "invalid_trailing_data");
+}
+
+// These faults sit immediately after jiffy's 4,000-reduction iteration
+// boundary. The expected rows were driven through the real 2.0.1 NIF just like
+// the compact cases above; they also guard DREAM's resumable parser state.
+#[test]
+fn slice_boundary_cases() {
+    let invalid_string = [vec![b'"'], vec![b'a'; 3_998], br#"\x""#.to_vec()].concat();
+    assert_reason(&invalid_string, 4_001, "invalid_string");
+
+    let invalid_number = [vec![b' '; 3_998], b"1.".to_vec()].concat();
+    assert_reason(&invalid_number, 4_001, "invalid_number");
+
+    let invalid_literal = [vec![b' '; 3_999], b"t".to_vec()].concat();
+    assert_reason(&invalid_literal, 4_000, "invalid_literal");
+
+    assert_reason(br#""\udc00""#, 8, "invalid_string");
 }

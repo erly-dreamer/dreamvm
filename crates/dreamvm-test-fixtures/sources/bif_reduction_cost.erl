@@ -39,7 +39,9 @@
 -module(bif_reduction_cost).
 -export([slope/0, interleave/0, slope_trapping/0, slope_deep/0,
          jiffy_encode_interleave/1, jiffy_encode_tail/1,
-         jiffy_encode_catch/1, jiffy_encode_spawn_catch/1]).
+         jiffy_encode_catch/1, jiffy_encode_spawn_catch/1,
+         jiffy_decode_interleave/1, jiffy_decode_tail/1,
+         jiffy_decode_catch/1, jiffy_decode_spawn_catch/1]).
 
 %% Sizes chosen large enough that the proportional charge dominates the loop's
 %% own per-iteration baseline reductions, so the slope is unambiguous, but small
@@ -180,6 +182,37 @@ jiffy_encode_spawn_catch(Document) ->
                                [Document, [{bytes_per_red, 1}]]),
     receive
         {'DOWN', Ref, process, Pid, {{invalid_ejson, _}, _}} -> caught;
+        {'DOWN', Ref, process, Pid, normal} -> premature_normal;
+        {'DOWN', Ref, process, Pid, Reason} -> {unexpected, Reason}
+    end.
+
+%% Decode uses the same process-owned continuation seam as encode. Building the
+%% binary in the Rust test keeps the setup from yielding before decode starts.
+jiffy_decode_interleave(Json) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Decoded = jiffy:decode(Json, [{bytes_per_red, 1}]),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {length(Decoded), drain_markers(0)}.
+
+jiffy_decode_tail(Json) ->
+    jiffy:decode(Json, [{bytes_per_red, 1}]).
+
+jiffy_decode_catch(Json) ->
+    try jiffy:decode(Json, [{bytes_per_red, 1}]) of
+        _ -> unexpected_success
+    catch
+        error:{_, invalid_literal} -> caught
+    end.
+
+jiffy_decode_spawn_catch(Json) ->
+    {Pid, Ref} = spawn_monitor(jiffy, decode,
+                               [Json, [{bytes_per_red, 1}]]),
+    receive
+        {'DOWN', Ref, process, Pid, {{_, invalid_literal}, _}} -> caught;
         {'DOWN', Ref, process, Pid, normal} -> premature_normal;
         {'DOWN', Ref, process, Pid, Reason} -> {unexpected, Reason}
     end.

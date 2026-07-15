@@ -70,11 +70,10 @@ Unknown, malformed, or improper option lists raise `badarg`. The byte-count
 options validate a non-negative integer. `copy_strings` has no observable
 effect because DREAM already creates owned binaries.
 
-Encode uses the byte-count options to set its resumable slice size. The default
-is ten bytes per reduction; `bytes_per_iter` is converted using jiffy's
-4,000-reduction iteration size. Zero clamps to one, and when an option appears
-more than once the last value wins. Decode validates the same options but does
-not yet split parsing into resumable slices.
+Encode and decode use the byte-count options to set their resumable slice size.
+The default is ten bytes per reduction; `bytes_per_iter` is converted using
+jiffy's 4,000-reduction iteration size. Zero clamps to one, and when an option
+appears more than once the last value wins.
 
 ## Errors
 
@@ -96,8 +95,8 @@ the same error class and reason shapes:
 
 `FaultAtom` distinguishes `invalid_literal`, `invalid_string`,
 `invalid_number`, and `invalid_json`. `Position` is jiffy's one-based byte
-position. The happy path is parsed with `serde_json`; parse failures are
-reclassified by `decode_scan`, which follows jiffy's decoder state machine.
+position. The resumable parser carries token and container state across
+scheduler turns, so it reports a late fault without re-reading the prefix.
 
 ## Implementation
 
@@ -107,10 +106,22 @@ them as collector roots. It does not create an intermediate JSON value tree.
 Small and HAMT maps share the same observable object behavior; HAMT entries are
 sorted before encoding to keep deterministic key order.
 
-Default decoding builds DREAM terms directly from serde parse events. Options
-that change object or null handling use an order- and duplicate-preserving
-`JVal` tree. Parse failures also take that slower path so the crate can recover
-jiffy's error taxonomy and byte positions.
+The decoder builds DREAM terms directly with an explicit byte parser. Arrays,
+default EJSON objects, deduplication, strings, trailers, and nested iolist
+flattening all keep resumable state. The continuation roots its input, custom
+null term, container members, and partially assembled output through the VM's
+yielding-BIF contract.
+
+`return_maps` preserves every object member until the object closes, then calls
+the term layer's canonical sorted-map constructor so duplicate keys retain
+last-write-wins behavior. Parsing that object is sliced, but this final map
+construction is one operation with `O(m log m)` sorting work for `m` members.
+Likewise, scanning a numeric token is sliced, while converting its completed
+digits to a bignum or float is one `O(d)` operation for `d` digits. With
+`dedupe_keys`, hashing and copying one completed key is one `O(k)` operation for
+`k` key bytes. Removing these remaining indivisible steps requires resumable
+numeric and map builders, plus incremental key hashing, rather than a second
+JSON value tree here.
 
 The one known value-level formatting difference is finite floats: DREAM uses
 `serde_json`'s ryu formatter, while jiffy uses its own variant. Some equivalent
@@ -124,10 +135,11 @@ application-facing Rust SDK.
 ## Verification
 
 - Unit tests cover the mapping, options, structured errors, iodata, Unicode,
-  duplicate keys, trailers, and both map representations.
-- A real-BEAM scheduler test proves that a sibling process runs during a large
-  encode with `{bytes_per_red, 1}`. Tail-call, catch, and spawned-target cases
-  cover the continuation's control-flow edges.
+  duplicate keys, trailers, scheduling boundaries, and both map
+  representations.
+- Real-BEAM scheduler tests prove that a sibling process runs during large
+  encode and decode calls with `{bytes_per_red, 1}`. Tail-call, catch, and
+  spawned-target cases cover the continuation's control-flow edges.
 - `tests/decode_error_atoms.rs` pins malformed-input atoms and positions against
   the jiffy 2.0.1 NIF.
 - `tests/oracles/jiffy_oracle.toml` covers deterministic values and errors.
@@ -145,7 +157,7 @@ differential, not only a constructed expected value.
 - `dreamvm-term` supplies the EJSON term representation;
 - `dreamvm-error` supplies BIF exceptions;
 - `dreamvm-bif-macro` and `dreamvm-bif-traits` supply BIF registration;
-- `serde` and `serde_json` supply the parser and float formatter;
+- `serde_json` supplies the float formatter; `serde` is used by the test oracle;
 - `num-bigint`, `num-traits`, and `itoa` support exact number conversion;
 - `erly-symbols` supplies canonical atom identity;
 - `inventory` collects the BIF registrations.

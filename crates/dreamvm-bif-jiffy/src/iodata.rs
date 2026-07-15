@@ -1,7 +1,7 @@
 //! Shared `iolist_to_binary/1`-equivalent flattening.
 //!
-//! Used by `decode` (which accepts `iolist() | binary()` input) and by
-//! `encode`'s `{json, IoData}` pre-encoded splice.
+//! Used by `encode`'s `{json, IoData}` pre-encoded splice. Decode has its own
+//! resumable traversal because flattening a large iolist must yield.
 
 use dreamvm_term::{ReprView, Term};
 

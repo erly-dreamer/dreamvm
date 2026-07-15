@@ -320,7 +320,7 @@ expected_value = "ejson_empty"
 
 # FAITHFUL: "not json" begins with `n`, so jiffy's decoder tries a `null`
 # literal, fails, and raises error:{1, invalid_literal} -- NOT invalid_json.
-# DREAM's decode_scan locator reproduces this byte-for-byte. Verified against the
+# DREAM's resumable decoder reproduces this byte-for-byte. Verified against the
 # jiffy 2.0.1 NIF. (The full decode-fault taxonomy is pinned in
 # tests/decode_error_atoms.rs.)
 [[entries]]

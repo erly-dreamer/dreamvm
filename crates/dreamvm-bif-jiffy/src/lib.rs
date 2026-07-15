@@ -2,8 +2,8 @@
 //!
 //! DREAM implements these functions in Rust rather than loading jiffy's C NIF.
 //! Observable behavior is compared with jiffy 2.0.1, the version pinned by the
-//! differential oracle. Parsing uses `serde_json`; the EJSON surface, option
-//! matrix, and jiffy-specific output modes are handled directly.
+//! differential oracle. Explicit resumable state machines handle the EJSON
+//! surface, option matrix, scheduling controls, and jiffy-specific output.
 //!
 //! ## EJSON <-> JSON mapping (jiffy 2.0.1)
 //!
@@ -37,19 +37,22 @@
 //!
 //! On malformed input DREAM returns jiffy's `{Pos, Atom}` decode fault
 //! (`invalid_literal` / `invalid_string` / `invalid_number` / `invalid_json` /
-//! `truncated_json` / `invalid_trailing_data`), byte-for-byte on both position
-//! and atom. serde_json parses the happy path; on a parse error the
-//! `decode_scan` locator re-walks the bytes with a port of jiffy's decoder state
-//! machine (see that module). Verified against the pinned jiffy 2.0.1 NIF.
+//! `truncated_json` / `invalid_trailing_data`) with the exact reason atom and
+//! one-based byte position. The decoder identifies the fault while parsing, so
+//! an error after a scheduler yield does not need to re-read the prefix.
+//! Verified against the pinned jiffy 2.0.1 NIF.
 //!
 //! ## Residual divergences from real jiffy
 //!
 //! - **Float formatting.** Floats go through serde_json (ryu); jiffy's own ryu
 //!   differs on some values (`1.0e10` vs `10000000000.0`). Both are valid JSON
 //!   for the same number.
-//! - **Decode scheduling.** Decode validates `{bytes_per_red, N}` and
-//!   `{bytes_per_iter, N}`, but does not yet split parsing into resumable
-//!   slices. Encode does: it yields between bounded output-producing slices.
+//! - **Large scalar/object finalization.** Input scanning, iolist flattening,
+//!   and ordinary list/EJSON construction are sliced. Converting one numeric
+//!   token to a bignum/float remains one operation linear in its digits.
+//!   `dedupe_keys` hashes and copies one completed key in one operation linear
+//!   in that key's bytes. Turning one `return_maps` object into DREAM's sorted
+//!   map remains one operation proportional to its members and sorting cost.
 //!
 //! ## Layer
 //!
@@ -62,7 +65,6 @@
 //! Sans-io. Pure function calls; no I/O, no async, no `tokio`. Per ADR 0002.
 
 mod decode;
-mod decode_scan;
 mod encode;
 mod iodata;
 mod jiffy_error;
@@ -158,13 +160,19 @@ pub fn bif_encode2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
 ///
 /// By default a JSON object decodes to the EJSON tuple `{[{K, V}, ...]}`
 /// (document order, duplicate keys preserved), matching jiffy. The
-/// `return_maps` option (via [`bif_decode2`]) returns a `#{}` map instead.
+/// `return_maps` option (via `bif_decode2_dispatch`) returns a `#{}` map instead.
 ///
 /// ## Options
 ///
-/// The option-bearing variant is `jiffy:decode/2` (see [`bif_decode2`]).
+/// The option-bearing variant is `jiffy:decode/2` (see `bif_decode2_dispatch`).
 #[dreamvm_bif_macro::bif(module = "jiffy", name = "decode", arity = 1, cost = 10)]
-pub fn bif_decode(term: Term) -> Result<Term, Exception> {
+pub fn bif_decode_dispatch(term: Term) -> Result<dreamvm_error::NativeOutcome, Exception> {
+    decode::start(term, options::DecodeOptions::default())
+}
+
+/// Synchronous decode helper used by direct Rust callers and differential
+/// tests. Scheduled BEAM calls use `bif_decode_dispatch` so they can yield.
+pub fn bif_decode_inner(term: Term) -> Result<Term, Exception> {
     decode::decode_default(term)
 }
 
@@ -180,13 +188,22 @@ pub fn bif_decode(term: Term) -> Result<Term, Exception> {
 /// `return_maps`, `use_nil`, `{null_term, Term}`, `return_trailer`,
 /// `dedupe_keys`, `copy_strings` (accepted; no observable effect for DREAM),
 /// and the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls. An
-/// unrecognised option raises `error:badarg`. The scheduling controls are
-/// validated, but decode does not yet yield between parser slices. See
+/// unrecognised option raises `error:badarg`. Decode resumes between bounded
+/// parser slices using the same 4,000-reduction iteration size as jiffy. See
 /// `crate::options`.
 #[dreamvm_bif_macro::bif(module = "jiffy", name = "decode", arity = 2, cost = 10)]
-pub fn bif_decode2(term: Term, opts: Term) -> Result<Term, Exception> {
+pub fn bif_decode2_dispatch(
+    term: Term,
+    opts: Term,
+) -> Result<dreamvm_error::NativeOutcome, Exception> {
     let opts = options::parse_decode_options(opts)?;
-    decode::decode_with(term, &opts)
+    decode::start(term, opts)
+}
+
+/// Synchronous option-bearing decode helper for direct Rust callers.
+pub fn bif_decode2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
+    let opts = options::parse_decode_options(opts)?;
+    decode::decode_with(term, opts)
 }
 
 // ---------------------------------------------------------------------------
@@ -239,25 +256,25 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "decode",
         arity: 1,
         cost: DECODE_COST,
-        func: bif_decode_shim,
+        func: bif_decode_dispatch_shim,
     },
     BifEntry {
         module: "jiffy",
         function: "decode",
         arity: 2,
         cost: DECODE_COST,
-        func: bif_decode2_shim,
+        func: bif_decode2_dispatch_shim,
     },
 ];
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_error::{Exception, NativeOutcome};
+    use dreamvm_error::{Exception, NativeOutcome, YieldingBifStep};
     use dreamvm_term::{ReprOwned, ReprView, Term};
 
     use super::{
-        bif_decode_inner, bif_decode2_inner, bif_encode_inner, bif_encode2_dispatch_inner,
-        bif_encode2_inner,
+        bif_decode_inner, bif_decode2_dispatch_inner, bif_decode2_inner, bif_encode_inner,
+        bif_encode2_dispatch_inner, bif_encode2_inner,
     };
 
     // -----------------------------------------------------------------------
@@ -317,6 +334,34 @@ mod tests {
         let outcome = bif_encode2_dispatch_inner(term, options).expect("valid encode options");
         let _ = dreamvm_error::extra_reductions::take_extra_reductions();
         outcome
+    }
+
+    fn decode2_outcome(term: Term, options: Term) -> NativeOutcome {
+        let outcome = bif_decode2_dispatch_inner(term, options).expect("valid decode options");
+        let _ = dreamvm_error::extra_reductions::take_extra_reductions();
+        outcome
+    }
+
+    fn finish_yielding(mut outcome: NativeOutcome) -> Result<Term, Exception> {
+        loop {
+            match outcome {
+                NativeOutcome::Return(value) => return Ok(value),
+                NativeOutcome::Except(exception) => return Err(exception),
+                NativeOutcome::Yielding(mut continuation) => {
+                    outcome = match continuation.resume() {
+                        YieldingBifStep::Yielded { .. } => NativeOutcome::Yielding(continuation),
+                        YieldingBifStep::Complete { result, .. } => match result {
+                            Ok(value) => NativeOutcome::Return(value),
+                            Err(exception) => NativeOutcome::Except(exception),
+                        },
+                    };
+                }
+                NativeOutcome::Trap(_) | NativeOutcome::AwaitMailbox(_) => {
+                    panic!("jiffy CPU work does not wait on asynchronous events")
+                }
+                _ => panic!("jiffy returned an unsupported native outcome"),
+            }
+        }
     }
 
     fn expect_binary(t: Term) -> Vec<u8> {
@@ -1425,6 +1470,123 @@ mod tests {
             ]),
         );
         assert!(matches!(outcome, NativeOutcome::Yielding(_)));
+    }
+
+    #[test]
+    fn decode_scheduling_options_resume_the_real_parser() {
+        let json = format!("[{}]", "0,".repeat(4_999) + "0");
+        let expected = bif_decode_inner(binary(json.as_bytes())).unwrap();
+        let outcome = decode2_outcome(
+            binary(json.as_bytes()),
+            opts(vec![opt_tuple("bytes_per_red", Term::from(1i64))]),
+        );
+        let NativeOutcome::Yielding(continuation) = &outcome else {
+            panic!("a ten-kilobyte decode at one byte per reduction must yield");
+        };
+        assert!(
+            continuation.term_root_count() > 1,
+            "the continuation roots its input and partial terms"
+        );
+        assert_eq!(finish_yielding(outcome).unwrap(), expected);
+    }
+
+    #[test]
+    fn decode_flattens_large_iodata_across_scheduler_slices() {
+        let mut input = Term::cons(Term::from(b'1' as i64), Term::nil());
+        for _ in 0..5_000 {
+            input = Term::cons(Term::from(b' ' as i64), input);
+        }
+        let outcome = decode2_outcome(
+            input,
+            opts(vec![opt_tuple("bytes_per_red", Term::from(1i64))]),
+        );
+        assert!(matches!(outcome, NativeOutcome::Yielding(_)));
+        assert_eq!(finish_yielding(outcome).unwrap(), Term::from(1i64));
+    }
+
+    #[test]
+    fn decode_rejects_an_integer_improper_iolist_tail_like_iolist_to_binary() {
+        let input = Term::cons(Term::from(b'1' as i64), Term::from(b'2' as i64));
+        let reason = error_reason(bif_decode_inner(input));
+        assert_eq!(reason, atom("badarg"));
+    }
+
+    #[test]
+    fn return_maps_still_yields_while_parsing_a_large_object() {
+        let members = (0..2_000)
+            .map(|index| format!(r#""k{index}":{index}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!("{{{members}}}");
+        let outcome = decode2_outcome(
+            binary(json.as_bytes()),
+            opts(vec![
+                atom("return_maps"),
+                opt_tuple("bytes_per_red", Term::from(1i64)),
+            ]),
+        );
+        assert!(matches!(outcome, NativeOutcome::Yielding(_)));
+        let result = finish_yielding(outcome).unwrap();
+        match result.view() {
+            ReprView::HamtMap(map) => assert_eq!(map.len(), 2_000),
+            other => panic!("expected a large decoded map, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_large_numeric_token_yields_while_its_digits_are_scanned() {
+        let json = vec![b'9'; 10_000];
+        let outcome = decode2_outcome(
+            Term::binary(json),
+            opts(vec![opt_tuple("bytes_per_red", Term::from(1i64))]),
+        );
+        assert!(matches!(outcome, NativeOutcome::Yielding(_)));
+        match finish_yielding(outcome).unwrap().view() {
+            ReprView::BigInt(_) => {}
+            other => panic!("expected a decoded bignum, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_errors_keep_their_jiffy_position_across_slice_boundaries() {
+        let cases = [
+            (
+                [vec![b'"'], vec![b'a'; 3_998], br#"\x""#.to_vec()].concat(),
+                4_001,
+                "invalid_string",
+            ),
+            (
+                [vec![b' '; 3_998], b"1.".to_vec()].concat(),
+                4_001,
+                "invalid_number",
+            ),
+            (
+                [vec![b' '; 3_999], b"t".to_vec()].concat(),
+                4_000,
+                "invalid_literal",
+            ),
+        ];
+        for (json, position, reason_atom) in cases {
+            let outcome = decode2_outcome(
+                Term::binary(json),
+                opts(vec![opt_tuple("bytes_per_red", Term::from(1i64))]),
+            );
+            assert!(matches!(outcome, NativeOutcome::Yielding(_)));
+            let reason = error_reason(finish_yielding(outcome));
+            assert_eq!(
+                reason,
+                Term::tuple2(Term::from(position), atom(reason_atom))
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_low_surrogate_matches_jiffy_error_location() {
+        let reason = error_reason(bif_decode_inner(binary(br#""\udc00""#)));
+        assert_eq!(
+            reason,
+            Term::tuple2(Term::from(8i64), atom("invalid_string"))
+        );
     }
 
     // -- decode/2 round-trip through EJSON encode ---------------------------
