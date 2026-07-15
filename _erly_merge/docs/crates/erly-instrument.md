@@ -322,6 +322,13 @@ retrying.
   crate is read-only post-mortem. Triggering and collection
   belong to `erly-instrument-blocking` (live-node, ready;
   pairs with this crate).
+- **Cross-snapshot diffing.** Computing a delta between two
+  `instrument` captures (per-origin allocation drift, carrier
+  growth, free-block fragmentation change) is an analysis
+  layer on top of decoded values, not decoding. Belongs in a
+  future focused `erly-instrument-diff` view-crate (the same
+  split as `erly-msacc`'s diff entry); the decoder surface is
+  complete without it.
 - **Pretty-printing.** OTP's example `instrument(3)` output
   is presentation work; callers render their own tables /
   flame graphs.
@@ -339,14 +346,6 @@ retrying.
 
 ### Deferred (with engineering reason)
 
-- **Cross-snapshot diffing.** Computing a delta between two
-  `instrument` captures (per-origin allocation drift, carrier
-  growth, free-block fragmentation change) is the natural
-  follow-on. *Engineering reason:* not earned at v0.1; a
-  `erly-instrument-diff` view-crate is the right shape but
-  waits for a caller's diff semantics (paired-by-origin vs
-  aggregated-across-types) to be concrete, paralleling the
-  same deferral on `erly-msacc`.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern. *Engineering reason:* parse cost is dominated by
   ETF decode of small terms; sibling profiler crates establish
@@ -472,9 +471,9 @@ Std-only at the public surface plus `erly-etf`,
   arity verbatim.
 - **`AllocationOrigin::Named` carries `Atom`, not a closed
   enum.** Origin atoms include user NIF / driver names that
-  are not knowable at compile time; the closed-enum approach
-  prior-art analysers that took on similar shapes landed the wrong
-  design.
+  are not knowable at compile time; prior-art analysers that
+  took a closed-enum approach for similar open atom sets got
+  the design wrong.
 - **`NotEnabled` as a distinct error variant.**
   `{error, not_enabled}` is documented and operationally
   expected (the caller flips
