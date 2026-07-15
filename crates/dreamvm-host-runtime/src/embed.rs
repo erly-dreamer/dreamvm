@@ -754,12 +754,13 @@ impl Dream {
     /// Run a bounded graceful drain, join the scheduler thread, and release an
     /// owned Tokio runtime.
     ///
-    /// The scheduler first applies the kernel `shutdown_func` and
-    /// `shutdown_timeout` hooks, then sends `shutdown` to registered application
-    /// masters and drives runnable work until it quiesces or the deadline
-    /// expires. [`ShutdownOutcome::TimedOut`] means remaining work was abandoned.
-    /// This is an application-master drain, not a promise that every detached or
-    /// unsupervised process ran a termination callback.
+    /// The scheduler first settles work which is already runnable, then applies
+    /// the kernel `shutdown_func` and `shutdown_timeout` hooks. It sends
+    /// `shutdown` to registered application masters and drives the teardown
+    /// until it quiesces or the deadline expires. [`ShutdownOutcome::TimedOut`]
+    /// means remaining work was abandoned. This is an application-master drain,
+    /// not a promise that every detached or unsupervised process ran a
+    /// termination callback.
     ///
     /// Consuming `self` makes the graceful shutdown point explicit in the
     /// host's `main`. In contrast, [`Drop`] performs immediate teardown without

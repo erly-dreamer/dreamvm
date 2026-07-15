@@ -44,9 +44,10 @@ pub enum ShutdownOutcome {
 /// dependency to host-runtime. The scheduler runtime owns the service after
 /// boot and invokes its lifecycle in this order:
 ///
-/// 1. [`drive`](Self::drive) after each scheduler slot;
-/// 2. [`begin_shutdown`](Self::begin_shutdown) before the graceful scheduler
-///    drain;
+/// 1. [`drive`](Self::drive) after each scheduler slot, including while the
+///    runtime settles already-runnable work at the start of shutdown;
+/// 2. [`begin_shutdown`](Self::begin_shutdown) before kernel hooks and the
+///    application teardown drain;
 /// 3. [`finish_shutdown`](Self::finish_shutdown) after that drain; or
 /// 4. [`abort`](Self::abort) when the runtime is dropped without a graceful
 ///    shutdown.
@@ -384,9 +385,6 @@ impl SchedulerRuntime {
                 };
                 while !stop_thread.load(Ordering::Relaxed) {
                     if let Ok(request) = shutdown_rx.try_recv() {
-                        if let Some(service) = service.as_mut() {
-                            service.begin_shutdown(&mut scheduler, &drive_handle);
-                        }
                         let outcome = drain_for_shutdown(
                             &mut scheduler,
                             service.as_deref_mut(),
@@ -508,7 +506,8 @@ impl SchedulerRuntime {
         reply_rx.recv().ok()
     }
 
-    /// Run the bounded embedded shutdown drain, then join the scheduler thread.
+    /// Settle already-runnable work, run the bounded embedded shutdown drain,
+    /// then join the scheduler thread.
     pub fn shutdown(mut self) -> ShutdownOutcome {
         self.shutdown_with_timeout(None)
     }
@@ -566,6 +565,26 @@ fn drain_for_shutdown(
         if timeout.is_zero() { 0 } else { millis.max(1) }
     });
     let fallback_ms = u64::try_from(DEFAULT_SHUTDOWN_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+    scheduler.apply_kernel_shutdown_timeout(&mut timeout_ms);
+    let timeout = timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT);
+    let deadline = started.checked_add(timeout);
+
+    // Shutdown arrives on a control channel separate from ordinary VM work.
+    // Let work which was already runnable finish first so that the control
+    // message cannot overtake, for example, a logger handler event queued by a
+    // host eval which just returned. This settling pass shares the graceful
+    // shutdown deadline and therefore cannot turn a bounded stop into an
+    // unbounded wait for a busy process.
+    let settled = drive_until_terminal(scheduler, service.as_deref_mut(), runtime, deadline);
+    if let Some(service) = service.as_deref_mut() {
+        service.begin_shutdown(scheduler, runtime);
+    }
+    if !settled {
+        return ShutdownOutcome::TimedOut;
+    }
+
     let hooks_completed =
         scheduler.apply_kernel_shutdown_hooks_bounded(&mut timeout_ms, started, fallback_ms);
     scheduler.begin_shutdown_drain();
@@ -573,13 +592,22 @@ fn drain_for_shutdown(
         return ShutdownOutcome::TimedOut;
     }
 
-    let timeout = timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT);
-    let deadline = started.checked_add(timeout);
+    if drive_until_terminal(scheduler, service, runtime, deadline) {
+        ShutdownOutcome::Drained
+    } else {
+        ShutdownOutcome::TimedOut
+    }
+}
+
+fn drive_until_terminal(
+    scheduler: &mut Scheduler,
+    mut service: Option<&mut dyn SchedulerRuntimeService>,
+    runtime: &tokio::runtime::Handle,
+    deadline: Option<Instant>,
+) -> bool {
     loop {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return ShutdownOutcome::TimedOut;
+            return false;
         }
         let result = scheduler.run_one();
         if let Some(service) = service.as_deref_mut() {
@@ -590,7 +618,7 @@ fn drain_for_shutdown(
             // slot reported `Drained`. Recheck once before declaring the whole
             // VM quiescent; a non-terminal result returns to the ordinary loop.
             if service.is_none() || run_is_terminal(scheduler.run_one()) {
-                return ShutdownOutcome::Drained;
+                return true;
             }
         }
     }
@@ -637,3 +665,5 @@ impl Drop for SchedulerRuntime {
 mod cancellation_tests;
 #[cfg(test)]
 mod idle_wake_tests;
+#[cfg(all(test, feature = "beam"))]
+mod shutdown_order_tests;

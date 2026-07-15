@@ -420,6 +420,9 @@ impl ProcessKernel {
         true
     }
 
+    /// Native-only runtimes have no kernel application environment deadline.
+    pub fn apply_kernel_shutdown_timeout(&self, _timeout_ms: &mut Option<u64>) {}
+
     /// Begin native shutdown by delivering a normal exit to every installed host.
     pub fn begin_shutdown_drain(&mut self) {
         let pids = self.rust_host_pids();

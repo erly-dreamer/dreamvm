@@ -146,7 +146,8 @@ impl Dream {
         self.runtime.node()
     }
 
-    /// Drain the process system and join its scheduler thread.
+    /// Settle already-runnable work, drain the process system, and join its
+    /// scheduler thread.
     ///
     /// [`ShutdownOutcome::TimedOut`] means remaining work was abandoned at the
     /// configured deadline. [`ShutdownOutcome::SchedulerStopped`] means the

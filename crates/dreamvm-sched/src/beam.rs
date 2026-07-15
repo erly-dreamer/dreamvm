@@ -3117,16 +3117,13 @@ impl Scheduler {
         self.apply_kernel_shutdown_hooks_inner(shutdown_time_ms, Some((started, fallback_ms)))
     }
 
-    fn apply_kernel_shutdown_hooks_inner(
-        &mut self,
-        shutdown_time_ms: &mut Option<u64>,
-        bounded: Option<(Instant, u64)>,
-    ) -> bool {
-        // 1. Read shutdown_timeout: if set as a positive integer, override the
-        //    `-shutdown_time` CLI value.  OTP uses it as a per-app wait in the
-        //    AC terminate foreach loop; here we apply it to the overall drain
-        //    deadline when no CLI value was provided (matching the intent of
-        //    giving operators control via the kernel env).
+    /// Apply the kernel environment's shutdown deadline when the caller did
+    /// not provide one explicitly.
+    ///
+    /// Runtime owners use this before settling already-runnable work so the
+    /// kernel deadline covers the whole graceful shutdown, not only the
+    /// application-master teardown which follows it.
+    pub fn apply_kernel_shutdown_timeout(&self, shutdown_time_ms: &mut Option<u64>) {
         let timeout_val = self
             .application_env_value("kernel", "shutdown_timeout")
             .and_then(|value| match value.view() {
@@ -3142,6 +3139,19 @@ impl Scheduler {
             );
             *shutdown_time_ms = Some(ms);
         }
+    }
+
+    fn apply_kernel_shutdown_hooks_inner(
+        &mut self,
+        shutdown_time_ms: &mut Option<u64>,
+        bounded: Option<(Instant, u64)>,
+    ) -> bool {
+        // 1. Read shutdown_timeout: if set as a positive integer, override the
+        //    `-shutdown_time` CLI value.  OTP uses it as a per-app wait in the
+        //    AC terminate foreach loop; here we apply it to the overall drain
+        //    deadline when no CLI value was provided (matching the intent of
+        //    giving operators control via the kernel env).
+        self.apply_kernel_shutdown_timeout(shutdown_time_ms);
 
         // 2. Read shutdown_func: {Mod, Fun}.  If present and valid, spawn a
         //    BEAM process that calls Mod:Fun(shutdown) and drive it to
