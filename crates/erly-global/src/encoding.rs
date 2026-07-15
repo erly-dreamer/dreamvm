@@ -2,8 +2,8 @@
 //!
 //! One entry point per public `GlobalClient` method:
 //!
-//! - [`encode_registered_names_call`] -- `global:registered_names()`
-//! - [`encode_whereis_name_call`] -- `global:whereis_name(Name)`
+//! - [`encode_registered_names_call`] (`global:registered_names()`)
+//! - [`encode_whereis_name_call`] (`global:whereis_name(Name)`)
 //!
 //! Both always encode the exact arity defined in OTP's `global` module.
 //! Names are arbitrary `term()` per the OTP type definition; callers

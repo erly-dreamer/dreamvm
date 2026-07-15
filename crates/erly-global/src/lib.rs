@@ -53,14 +53,14 @@
 //! ## Main entry points
 //!
 //! **Encoding** (build call terms):
-//! - [`encode_registered_names_call`] -- list all globally-registered
+//! - [`encode_registered_names_call`] lists all globally-registered
 //!   names.
-//! - [`encode_whereis_name_call`] -- look up the pid for a given name.
+//! - [`encode_whereis_name_call`] looks up the pid for a given name.
 //!
 //! **Decoding** (parse reply terms):
-//! - [`parse_registered_names_reply`] -- decode the name list into
+//! - [`parse_registered_names_reply`] decodes the name list into
 //!   `Vec<Term>`.
-//! - [`parse_whereis_name_reply`] -- decode a pid-or-`undefined` reply
+//! - [`parse_whereis_name_reply`] decodes a pid-or-`undefined` reply
 //!   into `Option<Pid>`.
 //!
 //! **Errors**: [`GlobalError`] carries typed failures: `BadRpc` (the
