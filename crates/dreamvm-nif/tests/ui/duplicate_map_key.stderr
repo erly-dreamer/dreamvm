@@ -1,0 +1,6 @@
+error: more than one field uses the BEAM map key `value`; give each field a unique `#[term(rename = "...")]`
+ --> tests/ui/duplicate_map_key.rs:6:5
+  |
+6 | /     #[term(rename = "value")]
+7 | |     replacement: u32,
+  | |____________________^

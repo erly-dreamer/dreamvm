@@ -1,0 +1,5 @@
+error: duplicate `#[env]` attribute on one function
+ --> tests/ui/app_env_duplicate_attribute.rs:6:5
+  |
+6 |     #[env("other")]
+  |     ^^^^^^^^^^^^^^^

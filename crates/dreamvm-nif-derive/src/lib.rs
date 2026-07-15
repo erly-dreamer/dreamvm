@@ -1,30 +1,18 @@
 //! Derive macros for DREAM's typed Rust and BEAM boundary.
 //!
-//! The codec derives use these wire shapes:
+//! Named structs use maps by default. `#[term(tuple)]` or
+//! `#[term(tag = "name")]` selects a fixed tagged tuple instead. Enum unit
+//! variants use atoms, while variants with data use tagged tuples. Use
+//! `#[term(rename = "erl_name")]` for a field key or variant tag and
+//! `#[term(default)]` for a map field that should use `Default` when absent.
 //!
-//! - **struct with named fields -> map** (`#{field => value}`, the default).
-//!   Map-shaped protocols tolerate field addition: an `Option<T>` field decodes
-//!   an ABSENT key as `None` and OMITS the key on encode when `None`, so adding
-//!   fields on either side is non-breaking by construction.
-//! - **`#[term(tuple)]` / `#[term(tag = "name")]` -> tagged tuple**
-//!   (`{tag, f0, f1, ...}`), the record shape where the wire layout is fixed.
-//!   `tag` defaults to `snake(TypeName)`. A tuple struct (unnamed fields) is
-//!   tagged-tuple by default too.
-//! - **enum -> tagged tuple / bare atom**: a unit variant is a bare atom
-//!   (`stop`); a data variant is `{tag, ...}`. Variant tag atoms are minted at
-//!   EXPANSION time -- never from decoded input.
-//! - **`#[term(untagged)]` -> a decode-ONLY union** over structurally distinct
-//!   NEWTYPE variants (first-match structural decode). Encoding is ambiguous by
-//!   construction, so `Encode` on an untagged enum is a compile error.
-//! - Encodings use canonical, ETF-compatible shapes.
+//! `#[term(untagged)]` provides a decode-only union of newtype variants. The
+//! variants are tried in declaration order, so their wire shapes should be
+//! distinct.
 //!
-//! Field / variant `#[term(...)]` overrides: `rename = "erl_name"` (map key or
-//! variant tag), `default` (missing map key -> `Default::default()`),
-//! `tuple` (on a struct variant: positional payload instead of a map).
-//!
-//! The generated decode compares atom tags/keys by **string content** (via the
-//! `dreamvm_nif::__private` helpers), so it never interns -- the atom-safety
-//! invariant holds in generated code exactly as in the hand impls.
+//! Generated decoders compare fixed atom names without interning input. They
+//! also reject duplicate map keys and duplicate tags when the Rust type is
+//! compiled.
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
@@ -116,9 +104,7 @@ fn found_crate_path(found: FoundCrate, canonical: &str) -> TokenStream2 {
     quote!(::#ident)
 }
 
-/// Parsed `#[term(...)]` options on a container, field, or variant. Not every
-/// option is meaningful in every position; the expansion reads the ones it
-/// needs and the frozen grammar documents where each applies.
+/// Parsed `#[term(...)]` options on a container, field, or variant.
 #[derive(Default)]
 struct TermAttrs {
     rename: Option<String>,
@@ -126,6 +112,16 @@ struct TermAttrs {
     tuple: bool,
     untagged: bool,
     default: bool,
+}
+
+impl TermAttrs {
+    fn is_empty(&self) -> bool {
+        self.rename.is_none()
+            && self.tag.is_none()
+            && !self.tuple
+            && !self.untagged
+            && !self.default
+    }
 }
 
 fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
@@ -136,14 +132,29 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
         }
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("tuple") {
+                if out.tuple {
+                    return Err(meta.error("duplicate `tuple` option"));
+                }
                 out.tuple = true;
             } else if meta.path.is_ident("untagged") {
+                if out.untagged {
+                    return Err(meta.error("duplicate `untagged` option"));
+                }
                 out.untagged = true;
             } else if meta.path.is_ident("default") {
+                if out.default {
+                    return Err(meta.error("duplicate `default` option"));
+                }
                 out.default = true;
             } else if meta.path.is_ident("rename") {
+                if out.rename.is_some() {
+                    return Err(meta.error("duplicate `rename` option"));
+                }
                 out.rename = Some(meta.value()?.parse::<syn::LitStr>()?.value());
             } else if meta.path.is_ident("tag") {
+                if out.tag.is_some() {
+                    return Err(meta.error("duplicate `tag` option"));
+                }
                 out.tag = Some(meta.value()?.parse::<syn::LitStr>()?.value());
             } else {
                 return Err(meta.error(
@@ -155,6 +166,135 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
         })?;
     }
     Ok(out)
+}
+
+fn validate_unique_map_fields(
+    fields: &syn::punctuated::Punctuated<syn::Field, Token![,]>,
+) -> syn::Result<()> {
+    let mut names = std::collections::HashSet::new();
+    for field in fields {
+        let ident = field.ident.as_ref().expect("named field has an identifier");
+        let attrs = parse_term_attrs(&field.attrs)?;
+        let name = attrs.rename.unwrap_or_else(|| ident.to_string());
+        if !names.insert(name.clone()) {
+            return Err(syn::Error::new_spanned(
+                field,
+                format!(
+                    "more than one field uses the BEAM map key `{name}`; give each field a unique `#[term(rename = \"...\")]`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_unique_variant_tags(
+    variants: &syn::punctuated::Punctuated<syn::Variant, Token![,]>,
+) -> syn::Result<()> {
+    let mut atoms = std::collections::HashSet::new();
+    let mut tuples = std::collections::HashSet::new();
+    for variant in variants {
+        let attrs = parse_term_attrs(&variant.attrs)?;
+        let tag = attrs
+            .rename
+            .unwrap_or_else(|| to_snake_case(&variant.ident.to_string()));
+        let names = if matches!(variant.fields, Fields::Unit) {
+            &mut atoms
+        } else {
+            &mut tuples
+        };
+        if !names.insert(tag.clone()) {
+            let shape = if matches!(variant.fields, Fields::Unit) {
+                "atom"
+            } else {
+                "tagged-tuple"
+            };
+            return Err(syn::Error::new_spanned(
+                variant,
+                format!(
+                    "more than one {shape} variant uses the BEAM tag `{tag}`; give each variant a unique `#[term(rename = \"...\")]`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
+    let container = parse_term_attrs(&input.attrs)?;
+    match &input.data {
+        Data::Struct(data) => {
+            if container.rename.is_some() || container.default || container.untagged {
+                return Err(syn::Error::new_spanned(
+                    input,
+                    "a struct supports `#[term(tuple)]` or `#[term(tag = \"...\")]`; `rename` and `default` belong on map fields, and `untagged` belongs on an enum",
+                ));
+            }
+            validate_field_attribute_locations(
+                &data.fields,
+                is_tuple_shaped(&container, &data.fields),
+            )?;
+        }
+        Data::Enum(data) => {
+            if container.rename.is_some()
+                || container.tag.is_some()
+                || container.tuple
+                || container.default
+            {
+                return Err(syn::Error::new_spanned(
+                    input,
+                    "an enum container supports only `#[term(untagged)]`; put `rename` or `tuple` on individual variants",
+                ));
+            }
+            for variant in &data.variants {
+                let attrs = parse_term_attrs(&variant.attrs)?;
+                if container.untagged && !attrs.is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        variant,
+                        "variants inside an untagged enum do not have tags or field-layout options",
+                    ));
+                }
+                if attrs.tag.is_some() || attrs.default || attrs.untagged {
+                    return Err(syn::Error::new_spanned(
+                        variant,
+                        "an enum variant supports `#[term(rename = \"...\")]` and, for a named variant, `#[term(tuple)]`",
+                    ));
+                }
+                if attrs.tuple && !matches!(variant.fields, Fields::Named(_)) {
+                    return Err(syn::Error::new_spanned(
+                        variant,
+                        "`#[term(tuple)]` is only needed on a named enum variant; unnamed variants are already tagged tuples",
+                    ));
+                }
+                validate_field_attribute_locations(
+                    &variant.fields,
+                    attrs.tuple || !matches!(variant.fields, Fields::Named(_)),
+                )?;
+            }
+        }
+        Data::Union(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_field_attribute_locations(fields: &Fields, tuple_shaped: bool) -> syn::Result<()> {
+    for field in fields {
+        let attrs = parse_term_attrs(&field.attrs)?;
+        if tuple_shaped {
+            if !attrs.is_empty() {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "`#[term(...)]` field options apply only to map fields; tuple fields are positional",
+                ));
+            }
+        } else if attrs.tuple || attrs.tag.is_some() || attrs.untagged {
+            return Err(syn::Error::new_spanned(
+                field,
+                "a map field supports `#[term(rename = \"...\")]` or `#[term(default)]`",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `Ping` -> `ping`, `DataFrame` -> `data_frame`. Acronyms split per-letter
@@ -176,8 +316,8 @@ fn to_snake_case(s: &str) -> String {
 }
 
 /// The inner type of a surface `Option<..>`, else `None`. Map decode treats an
-/// ABSENT field of this type as `None` (field-addition tolerance), distinct
-/// from a present value; map encode OMITS the key when the field is `None`.
+/// absent field of this type as `None`, distinct from a present value; map
+/// encoding omits the key when the field is `None`.
 fn option_inner(ty: &Type) -> Option<&Type> {
     let Type::Path(tp) = ty else { return None };
     let seg = tp.path.segments.last()?;
@@ -241,6 +381,7 @@ pub fn derive_native_encode(input: TokenStream) -> TokenStream {
 }
 
 fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<TokenStream2> {
+    validate_term_attribute_locations(&input)?;
     let ident = &input.ident;
     let container = parse_term_attrs(&input.attrs)?;
     let nif_path = sdk_component_path(SdkComponent::Nif, target);
@@ -248,11 +389,9 @@ fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
     if container.untagged {
         return Err(syn::Error::new_spanned(
             ident,
-            "`#[term(untagged)]` is DECODE-ONLY: untagged encoding is ambiguous \
-             by construction (two variants can share a wire shape, so there is no \
-             way to pick one on the way out). Remove `Encode` from the derive \
-             list, or drop `#[term(untagged)]` and use a tagged enum if you need \
-             to encode.",
+            "`#[term(untagged)]` supports decoding only because its output shape \
+             would be ambiguous. Remove `Encode` from the derive list, or use a \
+             tagged enum when values also need to be encoded.",
         ));
     }
 
@@ -325,6 +464,10 @@ fn encode_struct_body(
         Ok(quote! { __b.produce(dreamvm_nif::__private::tuple(::std::vec![ #(#elems),* ])) })
     } else {
         // struct -> map (default), with Option-field key omission.
+        let Fields::Named(named) = fields else {
+            unreachable!("non-tuple-shaped structs always have named fields")
+        };
+        validate_unique_map_fields(&named.named)?;
         let mut pushes = Vec::new();
         for f in fields {
             let id = f.ident.as_ref().unwrap();
@@ -402,6 +545,7 @@ fn encode_struct_owned_body(
         let Fields::Named(named) = fields else {
             unreachable!("non-tuple-shaped structs always have named fields")
         };
+        validate_unique_map_fields(&named.named)?;
         let mut pushes = Vec::new();
         for field in &named.named {
             let id = field.ident.as_ref().expect("named field");
@@ -556,6 +700,7 @@ fn field_inspect_redacts(attrs: &[syn::Attribute]) -> syn::Result<bool> {
 }
 
 fn encode_enum_body(e: &syn::DataEnum, owned: bool) -> syn::Result<TokenStream2> {
+    validate_unique_variant_tags(&e.variants)?;
     let encode = if owned {
         format_ident!("encode_owned")
     } else {
@@ -599,6 +744,7 @@ fn encode_enum_body(e: &syn::DataEnum, owned: bool) -> syn::Result<TokenStream2>
                         ]),
                     }
                 } else {
+                    validate_unique_map_fields(&named.named)?;
                     let mut pushes = Vec::new();
                     for f in &named.named {
                         let id = f.ident.as_ref().unwrap();
@@ -692,7 +838,7 @@ impl Mode {
     }
 }
 
-/// Derive `Decode`: decode an OWNED value out of a borrowed term view.
+/// Derive `dreamvm_nif::Decode` for an owned Rust value.
 #[proc_macro_derive(Decode, attributes(term))]
 pub fn derive_decode(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -711,9 +857,10 @@ pub fn derive_native_decode(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Derive `DecodeRef`: decode a BORROWED value zero-copy. Compiles only when
-/// every field is itself `DecodeRef` (a `Decode`-only field type is a clear
-/// trait-bound compile error naming it).
+/// Derive `dreamvm_nif::DecodeRef` for a value that borrows its term backing.
+///
+/// Every field must also implement `DecodeRef`; owned-only fields such as
+/// `String` produce a trait-bound diagnostic.
 #[proc_macro_derive(DecodeRef, attributes(term))]
 pub fn derive_decode_ref(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -737,22 +884,40 @@ fn expand_decode(
     mode: Mode,
     target: ExpansionTarget,
 ) -> syn::Result<TokenStream2> {
+    validate_term_attribute_locations(&input)?;
     let ident = &input.ident;
     let container = parse_term_attrs(&input.attrs)?;
     let nif_path = sdk_component_path(SdkComponent::Nif, target);
 
-    // The source lifetime for DecodeRef: reuse the type's own (`Borrowed<'a>`
-    // -> `impl<'a> DecodeRef<'a> for Borrowed<'a>`) or inject a fresh one.
-    let (life, inject) = match input.generics.lifetimes().next() {
-        Some(lt) => (lt.lifetime.clone(), false),
-        None => (Lifetime::new("'__de", Span::call_site()), true),
-    };
+    let used_lifetimes = input
+        .generics
+        .lifetimes()
+        .map(|param| param.lifetime.ident.to_string())
+        .collect::<std::collections::HashSet<_>>();
+    let mut decode_lifetime_name = "__dreamvm_term".to_owned();
+    let mut suffix = 0_u32;
+    while used_lifetimes.contains(&decode_lifetime_name) {
+        suffix += 1;
+        decode_lifetime_name = format!("__dreamvm_term_{suffix}");
+    }
+    let life = Lifetime::new(&format!("'{decode_lifetime_name}"), Span::call_site());
 
     let mut impl_generics_src = input.generics.clone();
-    if mode == Mode::Ref && inject {
+    if mode == Mode::Ref {
         impl_generics_src
             .params
             .insert(0, GenericParam::Lifetime(LifetimeParam::new(life.clone())));
+        let output_lifetimes = input
+            .generics
+            .lifetimes()
+            .map(|param| param.lifetime.clone())
+            .collect::<Vec<_>>();
+        let where_clause = impl_generics_src.make_where_clause();
+        for output_lifetime in output_lifetimes {
+            where_clause
+                .predicates
+                .push(syn::parse_quote!(#life: #output_lifetime));
+        }
     }
     let trait_path = match mode {
         Mode::Owned => quote!(dreamvm_nif::Decode),
@@ -760,8 +925,8 @@ fn expand_decode(
     };
     bound_type_params(&mut impl_generics_src, &trait_path);
 
-    let (impl_generics, _, _) = impl_generics_src.split_for_impl();
-    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
+    let (impl_generics, _, where_clause) = impl_generics_src.split_for_impl();
+    let (_, ty_generics, _) = input.generics.split_for_impl();
     let method = match mode {
         Mode::Owned => quote!(decode),
         Mode::Ref => quote!(decode_ref),
@@ -846,6 +1011,10 @@ fn decode_struct_body(
         })
     } else {
         // struct -> map (default), with Option absent-key tolerance.
+        let Fields::Named(named) = fields else {
+            unreachable!("non-tuple-shaped structs always have named fields")
+        };
+        validate_unique_map_fields(&named.named)?;
         let mut inits = Vec::new();
         for f in fields {
             let id = f.ident.as_ref().unwrap();
@@ -874,6 +1043,7 @@ fn decode_enum_body(
     variants: &syn::punctuated::Punctuated<syn::Variant, syn::Token![,]>,
     mode: Mode,
 ) -> syn::Result<TokenStream2> {
+    validate_unique_variant_tags(variants)?;
     let elem_helper = mode.elem_helper();
     let req_helper = mode.req_helper();
     let default_helper = mode.default_helper();
@@ -934,6 +1104,7 @@ fn decode_enum_body(
                         }
                     });
                 } else {
+                    validate_unique_map_fields(&named.named)?;
                     let mut inits = Vec::new();
                     for f in &named.named {
                         let id = f.ident.as_ref().unwrap();
@@ -1048,7 +1219,7 @@ fn decode_untagged_body(
 }
 
 // ===========================================================================
-// #[derive(Request)] + #[reply(Type)] (v0.8 C2) -- the typed-request marker.
+// #[derive(Request)] + #[reply(Type)] -- the typed-request marker.
 // ===========================================================================
 
 /// Derive `dreamvm_messaging::Request`: mark a type as a typed synchronous
@@ -1140,8 +1311,7 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 /// boilerplate) and is created via `Resource::new_owned`.
 ///
 /// Generated code resolves through `dreamvm-native` when the attribute comes
-/// from the SDK facade. Component-crate users can continue to depend on
-/// `dreamvm-resources` directly.
+/// from the SDK facade and through `dreamvm-nif` for component-crate users.
 ///
 /// [`NifResource`]: ../dreamvm_resources/trait.NifResource.html
 /// [`OnOwnerDown`]: ../dreamvm_resources/trait.OnOwnerDown.html
@@ -1186,6 +1356,9 @@ fn expand_resource(
     if !args.is_empty() {
         let parser = syn::meta::parser(|meta| {
             if meta.path.is_ident("name") {
+                if name.is_some() {
+                    return Err(meta.error("duplicate `name` option"));
+                }
                 name = Some(meta.value()?.parse::<syn::LitStr>()?.value());
                 Ok(())
             } else {
@@ -1442,17 +1615,23 @@ fn expand_beam_module(
 
     let mut items = Vec::new();
     for f in &module.fns {
-        let import_attr = f
+        let mut import_attrs = f
             .attrs
             .iter()
-            .find(|a| a.path().is_ident("import"))
-            .ok_or_else(|| {
-                syn::Error::new_spanned(
-                    &f.sig.ident,
-                    "every function inside `#[beam_module]` must carry `#[import]` \
+            .filter(|attribute| attribute.path().is_ident("import"));
+        let import_attr = import_attrs.next().ok_or_else(|| {
+            syn::Error::new_spanned(
+                &f.sig.ident,
+                "every function inside `#[beam_module]` must carry `#[import]` \
                      or `#[import(inline)]`",
-                )
-            })?;
+            )
+        })?;
+        if let Some(duplicate) = import_attrs.next() {
+            return Err(syn::Error::new_spanned(
+                duplicate,
+                "duplicate `#[import]` attribute on one function",
+            ));
+        }
         let inline = parse_import_attr(import_attr)?;
         check_import_signature(f)?;
 
@@ -1623,7 +1802,7 @@ fn expand_beam_module(
 }
 
 // ---------------------------------------------------------------------------
-// #[app_env] -- typed application:get_env accessors (v0.8 C6)
+// #[app_env] -- typed application:get_env accessors
 // ---------------------------------------------------------------------------
 //
 // The config twin of #[beam_module]. The grammar mirrors it:
@@ -1644,7 +1823,10 @@ fn expand_beam_module(
 /// `#[app_env("app")]` on a `mod` of `#[env]` accessor signatures.
 ///
 /// The generated module and accessors keep their declared visibility and
-/// documentation. Registration statics are private implementation details.
+/// documentation. Each accessor takes the current environment host and returns
+/// `Result<T, AppEnvError>`, where `T` is its declared return type. The macro
+/// also registers the application and key for boot diagnostics; registration
+/// statics remain private.
 #[proc_macro_attribute]
 pub fn app_env(attr: TokenStream, item: TokenStream) -> TokenStream {
     let lit = parse_macro_input!(attr as LitStr);
@@ -1750,7 +1932,21 @@ fn check_env_signature(f: &ForeignItemFn) -> syn::Result<()> {
 /// return type is an error (a config read must produce a value to decode into).
 fn env_return_type(f: &ForeignItemFn) -> syn::Result<&Type> {
     match &f.sig.output {
-        ReturnType::Type(_, ty) => Ok(ty),
+        ReturnType::Type(_, ty) => {
+            if let Type::Path(path) = ty.as_ref()
+                && path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "Result")
+            {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "an app-env accessor declares the value type, not its boundary error; use `-> T` and handle the generated `Result<T, AppEnvError>`",
+                ));
+            }
+            Ok(ty)
+        }
         ReturnType::Default => Err(syn::Error::new_spanned(
             &f.sig,
             "an app-env accessor must declare its decoded type (`-> u32`): the \
@@ -1773,17 +1969,23 @@ fn expand_app_env(
 
     let mut items = Vec::new();
     for f in &module.fns {
-        let env_attr = f
+        let mut env_attrs = f
             .attrs
             .iter()
-            .find(|a| a.path().is_ident("env"))
-            .ok_or_else(|| {
-                syn::Error::new_spanned(
-                    &f.sig.ident,
-                    "every function inside `#[app_env]` must carry `#[env]` or \
+            .filter(|attribute| attribute.path().is_ident("env"));
+        let env_attr = env_attrs.next().ok_or_else(|| {
+            syn::Error::new_spanned(
+                &f.sig.ident,
+                "every function inside `#[app_env]` must carry `#[env]` or \
                      `#[env(\"key\")]`",
-                )
-            })?;
+            )
+        })?;
+        if let Some(duplicate) = env_attrs.next() {
+            return Err(syn::Error::new_spanned(
+                duplicate,
+                "duplicate `#[env]` attribute on one function",
+            ));
+        }
         let fn_name = &f.sig.ident;
         let fn_vis = &f.vis;
         let fn_docs = f.attrs.iter().filter(|attr| attr.path().is_ident("doc"));

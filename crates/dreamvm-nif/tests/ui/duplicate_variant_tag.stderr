@@ -1,0 +1,6 @@
+error: more than one tagged-tuple variant uses the BEAM tag `ready`; give each variant a unique `#[term(rename = "...")]`
+ --> tests/ui/duplicate_variant_tag.rs:6:5
+  |
+6 | /     #[term(rename = "ready")]
+7 | |     AlsoReady(String),
+  | |_____________________^

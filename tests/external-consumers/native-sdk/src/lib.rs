@@ -241,6 +241,24 @@ pub struct BorrowedLabel<'a> {
     pub label: &'a str,
 }
 
+/// Generic protocol types receive their codec bounds from the facade derives.
+#[derive(Debug, Decode, Encode)]
+pub struct Envelope<T> {
+    pub value: T,
+}
+
+/// A borrowed view may expose fields with distinct output lifetimes.
+#[derive(Debug, DecodeRef)]
+pub struct BorrowedPair<'left, 'right> {
+    pub left: &'left str,
+    pub right: &'right [u8],
+}
+
+/// Turning borrowed bytes into a BEAM binary makes the copy explicit.
+pub fn binary_from_borrowed(bytes: &[u8]) -> Bytes {
+    Bytes::copy_from_slice(bytes)
+}
+
 #[beam_module("erlang")]
 pub mod beam {
     #[import]

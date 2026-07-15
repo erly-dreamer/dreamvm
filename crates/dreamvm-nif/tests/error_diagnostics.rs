@@ -99,9 +99,10 @@ fn improper_list_and_struct_key_errors_report_the_offending_shape() {
     let improper = Term::cons(1_i64.into_term(), atom("tail"));
     let list_error = Vec::<i64>::decode(TermRef::new(&improper))
         .expect_err("an atom tail makes an improper list");
+    assert_eq!(list_error.path(), Some("[1]"));
     assert_eq!(
         list_error.to_string(),
-        "expected proper list, got improper tail atom \"tail\""
+        "at [1]: expected proper list, got improper tail atom \"tail\""
     );
 
     let bad_map = Term::map_from_pairs(vec![

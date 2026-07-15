@@ -40,12 +40,16 @@ pub trait DecodeRef<'a>: Sized {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be encoded into a term",
     label = "not an `Encode` type",
-    note = "derive it with `#[derive(Encode)]`. Borrowed bytes (`&[u8]`, `&str`) \
-            are deliberately not encodable -- the copy must be visible: pass an \
-            owned `Vec<u8>` / `String` (`.to_vec()` / `.to_owned()`)"
+    note = "derive it with `#[derive(Encode)]`. Encoding must own term storage: \
+            pass `String` for text or `Bytes` for a BEAM binary. `Vec<u8>` is a \
+            BEAM list of integers, not a binary"
 )]
 pub trait Encode {
-    /// Encode `self` into the sink. Implementations produce exactly one term.
+    /// Encode `self` into the sink.
+    ///
+    /// Implementations must call the sink exactly once. Producing no term or
+    /// more than one term is a programmer error and panics when the result is
+    /// finished.
     fn encode(&self, builder: &mut TermBuilder);
 
     /// Encode by value. Buffer-owning types move their storage, and composite

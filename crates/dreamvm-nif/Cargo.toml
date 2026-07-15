@@ -7,43 +7,29 @@ license.workspace = true
 description = "Typed conversion layer of the native boundary: TermRef + Decode/DecodeRef/Encode"
 
 [features]
-# On by default: the #[derive(FromTerm, IntoTerm)] container macros. Opt out
-# with `default-features = false` for a scalar-only build (drops the proc-macro
-# dep). Mirrors serde's `derive` feature; the derive machinery is compile-time
-# only and `syn`/`quote` are already in the workspace build graph.
+# The default derives are compile-time only. Disable default features when a
+# lower-level consumer needs only the hand-written scalar codec.
 default = ["derive"]
 derive = ["dep:dreamvm-nif-derive"]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
-# dreamvm-resources (same layer 5, same-layer DAG): the typed `Resource<T>`
-# downcast (`FromTerm for Resource<T>`, NIF-3) lives here, so this crate -- the
-# public NIF-author prelude -- re-exports the resource surface. dreamvm-resources
-# does not depend on dreamvm-nif, so the edge is acyclic.
+# Typed resource conversion and the resource-author surface live together here.
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif-derive = { path = "../dreamvm-nif-derive", optional = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
-# inventory (v0.8 C4): the `#[import]` macro submits each `BeamImportRegistration`
-# to a global set so boot/reload validation walks the whole registered import
-# surface with no init call -- the same collection mechanism `#[resource]` uses.
+# Import and resource macros submit immutable registration records at link time.
 inventory = { workspace = true }
 
 [dev-dependencies]
-# B2/B3 conversion regression net (NIF-2): decode/encode throughput PLUS a
-# counting global allocator (bench-binary-only) asserting the zero-copy
-# borrowing set allocates nothing and the owned paths hold a fixed alloc count.
+# Conversion benchmarks also check allocation counts for borrowed and owned paths.
 criterion = { workspace = true }
-# stats_alloc gives the counting `#[global_allocator]` WITHOUT any `unsafe` in
-# this crate: the `GlobalAlloc` impl lives in stats_alloc, the `#[global_allocator]`
-# attribute + `Region` API are safe, so `dreamvm-nif` keeps `unsafe_code = "forbid"`
-# intact. Bench-only (dev-dependency): never linked into a library build. Zero
-# transitive dependencies.
+# The benchmark uses this safe allocator wrapper without adding unsafe code here.
 stats_alloc = "0.1"
-# The derive error-quality matrix (B1): compile-fail snapshots asserting misuse
-# of `#[derive(Decode/DecodeRef/Encode)]` fails with the documented message.
+# Compile-fail snapshots keep derive diagnostics useful to application authors.
 trybuild = { workspace = true }
 
 [[bench]]

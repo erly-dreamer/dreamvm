@@ -164,7 +164,7 @@ pub enum AppEnvKeyStatus {
     /// The application is loaded and the key is set.
     Set,
     /// The application is loaded but the key is unset (`get_env` -> `undefined`).
-    /// NOT a boot failure -- a legal OTP state -- but reported so a typo'd key
+    /// This is a legal OTP state, but it is reported so a misspelled key
     /// surfaces at boot, not at a first native read deep in init.
     Unset,
     /// The application is not loaded yet: defer and re-check when it starts.

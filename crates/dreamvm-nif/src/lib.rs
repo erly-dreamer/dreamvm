@@ -128,9 +128,7 @@ pub struct TermRef<'a> {
 }
 
 impl<'a> TermRef<'a> {
-    /// Wrap a VM-internal term word. The seam the dispatch layer, the
-    /// derives, and the test facade use -- NOT a stable public API (the
-    /// public surface never names `Term`).
+    /// Wrap a VM-internal term word for dispatch, derives, and test support.
     #[doc(hidden)]
     #[inline]
     pub fn new(term: &'a Term) -> Self {
@@ -290,8 +288,8 @@ impl std::error::Error for BeamException {}
 
 /// The opaque term-construction sink [`Encode`] writes into.
 ///
-/// Keeps the "no public bare term" rule airtight: an `Encode` impl produces
-/// its term through this sink without naming the underlying word. Most
+/// An `Encode` implementation produces its term through this sink without
+/// naming the VM's underlying term word. Most
 /// structured types should derive [`Encode`]. A transparent wrapper can
 /// implement it by delegating to its inner value:
 ///
@@ -307,8 +305,9 @@ impl std::error::Error for BeamException {}
 /// }
 /// ```
 ///
-/// Construction allocates through the ambient per-slot arena (see the
-/// crate-level "arena precondition").
+/// Construction allocates through the ambient term arena. Native callbacks and
+/// scheduler threads install it; tests initialize safe thread-local storage on
+/// first use.
 pub struct TermBuilder {
     out: Option<Term>,
 }
@@ -327,7 +326,7 @@ impl TermBuilder {
     #[doc(hidden)]
     #[inline]
     pub fn produce(&mut self, term: Term) {
-        debug_assert!(self.out.is_none(), "Encode must produce exactly one term");
+        assert!(self.out.is_none(), "Encode must produce exactly one term");
         self.out = Some(term);
     }
 
@@ -769,8 +768,8 @@ impl_int!(u64, "u64", to_u64, |s| Term::bigint(
 impl_int!(usize, "usize", to_usize, |s| Term::bigint(
     num_bigint::BigInt::from(s)
 ));
-// The 128-bit targets (v0.8 B2 bignums): the term repr is already arbitrary-
-// precision, so these route through the SAME `narrow_int` (from the smallint
+// The term representation already supports arbitrary precision, so 128-bit
+// targets route through the same `narrow_int` (from the smallint
 // band) / `ToPrimitive` (from a true bignum) path as the word-width scalars.
 // Encode via `Term::bigint`, which demotes back to an immediate when the value
 // fits i61 -- so `1i128` still lands as a smallint, `i128::MAX` as a bignum.
@@ -892,22 +891,28 @@ impl Encode for erly_symbols::Atom {
 // --- the zero-copy borrowing set (DecodeRef ONLY -- owned decode is Decode,
 // --- and borrowed ENCODE is deliberately absent: the copy must be visible) --
 
-impl<'a> DecodeRef<'a> for &'a [u8] {
+impl<'term, 'borrow> DecodeRef<'term> for &'borrow [u8]
+where
+    'term: 'borrow,
+{
     /// **Zero-copy**: aliases the term's byte backing. A sub-byte (non
     /// byte-aligned) bitstring or a non-binary term is `WrongType`.
     #[inline]
-    fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError> {
+    fn decode_ref(t: TermRef<'term>) -> Result<Self, ConvError> {
         t.raw()
             .as_binary()
             .ok_or_else(|| ConvError::wrong_type("binary", t))
     }
 }
 
-impl<'a> DecodeRef<'a> for &'a str {
+impl<'term, 'borrow> DecodeRef<'term> for &'borrow str
+where
+    'term: 'borrow,
+{
     /// **Zero-copy**: aliases the term's byte backing, then validates UTF-8
     /// (invalid -> `Utf8`).
     #[inline]
-    fn decode_ref(t: TermRef<'a>) -> Result<Self, ConvError> {
+    fn decode_ref(t: TermRef<'term>) -> Result<Self, ConvError> {
         let bytes = t
             .raw()
             .as_binary()
@@ -921,7 +926,7 @@ impl<'a> DecodeRef<'a> for &'a str {
 // A binary decodes OWNED as [`Bytes`], not `Vec<u8>`: `Vec<T>` is the proper-
 // list container (see below), so the byte-buffer type must be distinct
 // (the serde `ByteBuf` split). `String` decodes a UTF-8 binary -- Elixir text
-// is a binary, so this convention is unchanged from B1.
+// is a binary.
 
 /// An owned byte buffer that decodes from / encodes to a BEAM **binary**
 /// (`<<...>>`).
@@ -934,6 +939,12 @@ impl<'a> DecodeRef<'a> for &'a str {
 pub struct Bytes(pub Vec<u8>);
 
 impl Bytes {
+    /// Copy a byte slice into an owned BEAM binary value.
+    #[inline]
+    pub fn copy_from_slice(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+
     /// View the bytes as a slice.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
@@ -1017,7 +1028,7 @@ impl Encode for String {
     }
 }
 
-// --- arbitrary-precision integers (v0.8 B2) --------------------------------
+// --- arbitrary-precision integers ------------------------------------------
 //
 // `i128`/`u128` route through the fixed-width `impl_int!` macro above; the
 // unbounded `BigInt` target is hand-written. All three read either integer
@@ -1046,15 +1057,15 @@ impl Encode for BigInt {
     }
 }
 
-// --- containers (v0.8 B2 -- the demo-blocking build) -----------------------
+// --- containers -------------------------------------------------------------
 //
 // DecodeRef is deliberately not implemented for Vec<T>, maps, or bignums:
 // they allocate owned output. Tuples and Option borrow when their elements do.
 
 /// `Vec<T>` <-> a proper Erlang list (`[e0, e1, ...]`). Decode walks the cons
-/// spine ITERATIVELY (no native recursion, so a 10M-element list cannot blow
-/// the Rust stack); encode builds the spine. A byte vector is a LIST of small
-/// integers, NOT a binary -- decode a binary as [`Bytes`] / `&[u8]`.
+/// spine iteratively, so deeply nested input cannot overflow the Rust stack;
+/// encode builds the spine. A byte vector is a list of small integers, not a
+/// binary -- decode a binary as [`Bytes`] or `&[u8]`.
 impl<T: Decode> Decode for Vec<T> {
     fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
         let head = t.raw();
@@ -1070,12 +1081,12 @@ impl<T: Decode> Decode for Vec<T> {
                 }
                 // A non-nil, non-cons term. If we never advanced past the head
                 // it was not a list at all; otherwise the proper-list spine
-                // ended in an improper tail -- rejected, never truncated (B6).
+                // ended in an improper tail, which must not be truncated.
                 _ => {
                     return Err(if std::ptr::eq(cursor, head) {
                         ConvError::wrong_type("list", t)
                     } else {
-                        ConvError::improper_list(TermRef::new(cursor))
+                        ConvError::improper_list(TermRef::new(cursor)).at_index(out.len())
                     });
                 }
             }
@@ -1108,7 +1119,7 @@ impl<T: Encode> Encode for Vec<T> {
 }
 
 /// Tuples `(A,)`..`(A, .., H)` <-> Erlang tuples `{A}`..`{A, .., H}` of the
-/// same arity. Decode requires the EXACT arity (a tuple slot cannot be
+/// same arity. Decode requires the exact arity (a tuple slot cannot be
 /// omitted, unlike a map field). A tuple borrows where its elements do, so it
 /// carries `DecodeRef` alongside `Decode`.
 macro_rules! impl_tuple {
@@ -1175,8 +1186,8 @@ fn is_nil_atom(t: &Term) -> bool {
 /// `None`.
 ///
 /// This is distinct from a derived struct FIELD `Option<T>`, which is the
-/// absent-KEY field-addition mechanism the derive handles (an absent map key
-/// -> `None`, `None` -> key OMITTED); that path is intentionally NOT routed
+/// absent-key field-addition mechanism the derive handles (an absent map key
+/// -> `None`, `None` -> key omitted); that path is intentionally not routed
 /// through this container impl. A `Some` holding
 /// a value that is itself the atom `nil` is the one ambiguous case -- avoid
 /// `Option<Atom>` over an atom that may be `nil`.
@@ -1317,7 +1328,7 @@ impl<K: Encode, V: Encode> Encode for BTreeMap<K, V> {
     }
 }
 
-// --- iodata (v0.8 B2, decode-only) -----------------------------------------
+// --- iodata (decode-only) ---------------------------------------------------
 
 /// An `iodata` decode target: a flattened byte buffer accepting a binary, a
 /// charlist, or an arbitrarily nested iolist -- the shape Elixir passes
@@ -1357,7 +1368,7 @@ impl Decode for IoData {
 }
 
 /// Flatten `iodata` into `out`. Iterative with an explicit work-stack of list
-/// cursors, so a deeply NESTED iolist (`[[[...]]]`) grows the heap stack, never
+/// cursors, so a deeply nested iolist (`[[[...]]]`) grows the heap stack, never
 /// the native call stack -- the same bounded-traversal discipline the VM's own
 /// iolist BIFs follow.
 fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), ConvError> {
@@ -1416,7 +1427,7 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), ConvError> {
     Ok(())
 }
 
-// --- resource handles (NIF-3) ----------------------------------------------
+// --- resource handles -------------------------------------------------------
 
 /// Decode a typed [`Resource<T>`] out of a resource term (`enif_get_resource`
 /// analog). Fails with `WrongType` if the term is not a resource, or if its

@@ -9,8 +9,10 @@ help: the trait `DecodeRef<'_>` is not implemented for `std::string::String`
       but it is implemented for `&str`
  --> src/lib.rs
   |
-  | impl<'a> DecodeRef<'a> for &'a str {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  | / impl<'term, 'borrow> DecodeRef<'term> for &'borrow str
+  | | where
+  | |     'term: 'borrow,
+  | |___________________^
   = help: for that trait implementation, expected `&str`, found `std::string::String`
 note: required by a bound in `map_field_ref`
  --> src/lib.rs

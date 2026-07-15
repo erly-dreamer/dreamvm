@@ -45,7 +45,8 @@ struct User {
 `Default::default()` when the key is absent. An absent `Option<T>` field decodes
 as `None`; encoding `None` omits the key. Extra atom-keyed fields are ignored.
 A non-atom key is rejected with `ConvErrorKind::NonAtomKey` because derived
-field names are atoms.
+field names are atoms. A derive also rejects two fields that resolve to the
+same map key, so a rename cannot silently overwrite another field.
 
 Use a tagged tuple when the protocol has a fixed, record-like layout:
 
@@ -87,7 +88,8 @@ enum Command {
 
 Names are converted to snake case. Initialisms split one letter at a time, so
 `TCPReady` becomes `t_c_p_ready`; use `rename` or `tag` when that is not the
-wire name you want.
+wire name you want. Two unit variants cannot share an atom tag, and two data
+variants cannot share a tagged-tuple tag.
 
 An untagged enum is available for a decode-only union of newtype variants:
 
@@ -132,7 +134,8 @@ different: `None` means that the key is absent. `Some(atom("nil"))` and
 difference matters.
 
 `Vec<T>` accepts only proper lists. Decoding `[a | b]` returns
-`ConvErrorKind::ImproperList` instead of silently dropping the tail. Collection
+`ConvErrorKind::ImproperList` instead of silently dropping the tail. Its error
+path names the list position where the improper tail begins. Collection
 map keys are ordinary codec values and may have any BEAM shape; the atom-key
 rule applies only to derived structs and named enum payloads.
 

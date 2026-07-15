@@ -23,6 +23,72 @@ where
     );
 }
 
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct Envelope<T> {
+    value: T,
+}
+
+#[derive(Debug, PartialEq, DecodeRef)]
+struct BorrowedEnvelope<T> {
+    value: T,
+}
+
+#[derive(Debug, PartialEq, DecodeRef)]
+struct BorrowedPair<'left, 'right> {
+    left: &'left str,
+    right: &'right [u8],
+}
+
+#[test]
+fn generic_derives_add_their_own_codec_bounds() {
+    let encoded = Envelope { value: 42_i64 }.into_term();
+    assert_eq!(
+        Envelope::<i64>::decode(TermRef::new(&encoded)),
+        Ok(Envelope { value: 42 })
+    );
+
+    let encoded = Envelope {
+        value: "hello".to_owned(),
+    }
+    .into_term();
+    let borrowed = BorrowedEnvelope::<&str>::decode_ref(TermRef::new(&encoded));
+    assert_eq!(borrowed, Ok(BorrowedEnvelope { value: "hello" }));
+}
+
+#[test]
+fn borrowed_derives_support_more_than_one_output_lifetime() {
+    let encoded = Term::map_from_pairs(vec![
+        (atom_key("left"), "left".to_owned().into_term()),
+        (
+            atom_key("right"),
+            Bytes::copy_from_slice(b"right").into_term(),
+        ),
+    ]);
+    let borrowed = BorrowedPair::decode_ref(TermRef::new(&encoded));
+    assert_eq!(
+        borrowed,
+        Ok(BorrowedPair {
+            left: "left",
+            right: b"right",
+        })
+    );
+}
+
+struct EncodesTwice;
+
+impl Encode for EncodesTwice {
+    fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
+        1_u8.encode(builder);
+        2_u8.encode(builder);
+    }
+}
+
+#[test]
+#[should_panic(expected = "Encode must produce exactly one term")]
+fn a_custom_encoder_cannot_silently_replace_its_first_term() {
+    let _ = EncodesTwice.into_term();
+}
+
 #[test]
 fn integer_matrix_round_trips_including_the_bignum_band() {
     roundtrip_int(0i8);
@@ -118,7 +184,7 @@ fn canonical_process_identities_round_trip() {
 
 #[test]
 fn borrowing_set_round_trips() {
-    let bin = Bytes(b"hello".to_vec()).to_term();
+    let bin = Bytes::copy_from_slice(b"hello").to_term();
     assert_eq!(
         <&[u8]>::decode_ref(TermRef::new(&bin)),
         Ok(b"hello".as_slice())
@@ -643,7 +709,7 @@ fn vec_decode_rejects_improper_list_never_truncates() {
     let tail = 2i64.to_term();
     assert_eq!(
         Vec::<i64>::decode(TermRef::new(&improper)),
-        Err(ConvError::improper_list(TermRef::new(&tail))),
+        Err(ConvError::improper_list(TermRef::new(&tail)).at_index(1)),
         "an improper tail is rejected, not silently dropped"
     );
 
@@ -652,7 +718,7 @@ fn vec_decode_rejects_improper_list_never_truncates() {
     let tail = 3i64.to_term();
     assert_eq!(
         Vec::<i64>::decode(TermRef::new(&improper2)),
-        Err(ConvError::improper_list(TermRef::new(&tail)))
+        Err(ConvError::improper_list(TermRef::new(&tail)).at_index(2))
     );
 }
 
@@ -682,7 +748,9 @@ fn derived_struct_vec_field_rejects_improper_list() {
     let map = Term::map_from_pairs(vec![(atom_key("xs"), improper)]);
     assert_eq!(
         HasList::decode(TermRef::new(&map)),
-        Err(ConvError::improper_list(TermRef::new(&tail)).at_field("xs"))
+        Err(ConvError::improper_list(TermRef::new(&tail))
+            .at_index(2)
+            .at_field("xs"))
     );
 
     // The proper-list control decodes fine.

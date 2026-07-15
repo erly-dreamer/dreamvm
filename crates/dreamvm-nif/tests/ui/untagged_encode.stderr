@@ -1,4 +1,4 @@
-error: `#[term(untagged)]` is DECODE-ONLY: untagged encoding is ambiguous by construction (two variants can share a wire shape, so there is no way to pick one on the way out). Remove `Encode` from the derive list, or drop `#[term(untagged)]` and use a tagged enum if you need to encode.
+error: `#[term(untagged)]` supports decoding only because its output shape would be ambiguous. Remove `Encode` from the derive list, or use a tagged enum when values also need to be encoded.
  --> tests/ui/untagged_encode.rs:7:6
   |
 7 | enum Inbound {

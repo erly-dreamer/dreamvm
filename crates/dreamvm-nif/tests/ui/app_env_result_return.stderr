@@ -1,0 +1,5 @@
+error: an app-env accessor declares the value type, not its boundary error; use `-> T` and handle the generated `Result<T, AppEnvError>`
+ --> tests/ui/app_env_result_return.rs:6:21
+  |
+6 |     fn retries() -> Result<u32, String>;
+  |                     ^^^^^^^^^^^^^^^^^^^

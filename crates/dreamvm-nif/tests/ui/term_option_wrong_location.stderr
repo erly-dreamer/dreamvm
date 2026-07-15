@@ -1,0 +1,8 @@
+error: a struct supports `#[term(tuple)]` or `#[term(tag = "...")]`; `rename` and `default` belong on map fields, and `untagged` belongs on an enum
+ --> tests/ui/term_option_wrong_location.rs:4:1
+  |
+4 | / #[term(default)]
+5 | | struct Config {
+6 | |     retries: u32,
+7 | | }
+  | |_^

@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn boot_defers_a_not_yet_loaded_module() {
-        // `arith` is not loaded yet: deferred (warn), NOT a boot failure.
+        // `arith` is not loaded yet, so validation is deferred rather than failed.
         let report = validate(&set(), |m, _, _| {
             if m == "arith" {
                 ImportTargetStatus::ModuleNotLoaded

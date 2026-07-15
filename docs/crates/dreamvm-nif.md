@@ -36,7 +36,7 @@ cannot depend on the SDK facade.
 - `Inspect` produces the developer-facing state view used by native process
   inspection.
 - `#[derive(Encode, Decode, DecodeRef, Inspect)]` implements those traits for
-  protocol types.
+  protocol types. Generic derives add the required codec bounds themselves.
 - `Bytes` is an owned BEAM binary. `Vec<T>`, including `Vec<u8>`, is a proper
   BEAM list.
 - `IoData` decodes binaries, byte lists, and nested iodata into bytes.
@@ -84,11 +84,14 @@ The derives use these default shapes:
 
 Struct map decoding ignores extra fields. An optional struct field may be
 absent and decodes as `None`. Tuple protocols have a fixed arity and should be
-used when the wire format is intentionally fixed.
+used when the wire format is intentionally fixed. The derives reject map
+fields or same-shaped enum variants that resolve to the same wire name.
 
 Borrowed byte slices and strings decode without copying. Encoding borrowed
 buffers is intentionally unsupported because term construction must own the
-result. Use `Bytes`, `String`, or make the copy explicit.
+result. Use `Bytes::copy_from_slice`, `String`, or another explicit owned
+conversion. A derived borrowed view may use several output lifetimes; each is
+bounded by the source term's lifetime.
 
 ## Atom safety
 
