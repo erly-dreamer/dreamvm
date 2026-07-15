@@ -8,9 +8,9 @@ Most developers use this crate through `dreamvm-native`:
 
 ```rust,ignore
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::SpawnProcessError;
+use dreamvm_native::process::SpawnError;
 
-async fn start_worker(node: &Node) -> Result<ProcessHandle, SpawnProcessError> {
+async fn start_worker(node: &Node) -> Result<ProcessHandle, SpawnError> {
     let spec = ProcessSpec::fiber(|fiber| {
         loop {
             match fiber.recv::<Command>() {

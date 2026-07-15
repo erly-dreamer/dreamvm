@@ -29,7 +29,7 @@ use dreamvm_fiber::{
     Fiber, FiberBuild, FiberFuture, FiberOutcome, exit_outcome, normal_result_term,
 };
 
-use crate::node::SpawnProcessError;
+use crate::node::{SpawnError, registered_name_collision};
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo,
     classify_with_kernel_scoped,
@@ -1093,7 +1093,7 @@ impl ProcessSpec<crate::home::Thread> {
     /// Choose this home for blocking libraries, FFI, or thread-affine work. The
     /// body receives with `ctx.recv()` or `ctx.recv_timeout(..)` and returns
     /// `Result<(), ExitReason>`. Spawning past the configured thread ceiling
-    /// returns [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError)
+    /// returns [`SpawnError::ThreadPoolSaturated`](crate::SpawnError)
     /// instead of queueing an unbounded thread.
     pub fn thread<F>(body: F) -> Self
     where
@@ -1249,7 +1249,11 @@ impl SupervisedProcessHome for crate::home::Thread {
         Arc::new(move |sched| {
             let permit = thread_pool
                 .try_acquire()
-                .ok_or_else(|| -> ChildSpawnError { "thread process pool is saturated".into() })?;
+                .ok_or_else(|| -> ChildSpawnError {
+                    Box::new(SpawnError::ThreadPoolSaturated {
+                        ceiling: thread_pool.ceiling(),
+                    })
+                })?;
             let ProcessSpec {
                 registration,
                 home,
@@ -1330,12 +1334,10 @@ fn install_tier_bridge(
             .register_name(name_idx.clone(), pid.clone())
             .is_err()
         {
-            let holder = match sched.process_table().whereis_name(&name_idx) {
-                Some(dreamvm_process::RegName::Pid(p)) => format!("{p:?}"),
-                _ => "undefined".to_string(),
-            };
             sched.terminate_process(&pid, dreamvm_process::ExitReason::Normal);
-            return Err(format!("{{already_started, {holder}}}: name '{name}' is taken").into());
+            let error = registered_name_collision(sched, name)
+                .expect("a failed name registration retains its existing owner");
+            return Err(Box::new(error));
         }
     }
     if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
@@ -1387,11 +1389,12 @@ pub(crate) fn async_spawn_factory(
                 Ok(fut) => fut,
                 Err(payload) => {
                     sched.reap_failed_process_home_spawn(&pid);
-                    return Err(format!(
-                        "async process body constructor panicked: {}",
-                        payload_string(payload)
-                    )
-                    .into());
+                    return Err(Box::new(SpawnError::FactoryPanicked {
+                        message: dreamvm_resources::truncate_panic_message(&payload_string(
+                            payload,
+                        ))
+                        .to_owned(),
+                    }));
                 }
             };
             // The drive task rides the VM's own runtime (Handle::current() resolves
@@ -1420,9 +1423,10 @@ pub(crate) fn async_spawn_factory(
 /// Each process owns one named OS thread while it runs. A hard permit ceiling
 /// prevents unbounded thread creation, and a permit returns to the pool when
 /// its process exits. Spawning at capacity returns
-/// [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError).
+/// [`SpawnError::ThreadPoolSaturated`](crate::SpawnError).
 pub struct ThreadTierPool {
     permits: Arc<Semaphore>,
+    ceiling: usize,
 }
 
 /// The default thread-tier ceiling when the embedder names none.
@@ -1433,6 +1437,7 @@ impl ThreadTierPool {
     pub fn new(ceiling: usize) -> Arc<Self> {
         Arc::new(Self {
             permits: Arc::new(Semaphore::new(ceiling)),
+            ceiling,
         })
     }
 
@@ -1441,6 +1446,10 @@ impl ThreadTierPool {
     /// (returned) when it exits.
     pub(crate) fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.permits).try_acquire_owned().ok()
+    }
+
+    pub(crate) fn ceiling(&self) -> usize {
+        self.ceiling
     }
 }
 
@@ -1483,6 +1492,15 @@ pub(crate) fn thread_spawn_factory(
                 || "dreamvm-native-thread".to_owned(),
                 |name| name.as_str().to_owned(),
             );
+            if service.as_bytes().contains(&0) {
+                sched.reap_failed_process_home_spawn(&pid);
+                return Err(Box::new(SpawnError::ThreadCreation {
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "thread name contains a NUL byte",
+                    ),
+                }));
+            }
             let thread_pid = pid.clone();
             let spawned = std::thread::Builder::new()
                 .name(service.clone())
@@ -1495,7 +1513,7 @@ pub(crate) fn thread_spawn_factory(
                 });
             if let Err(error) = spawned {
                 sched.reap_failed_process_home_spawn(&pid);
-                return Err(format!("thread-tier OS thread spawn failed: {error}").into());
+                return Err(Box::new(SpawnError::ThreadCreation { source: error }));
             }
             Ok(pid)
         },
@@ -1551,7 +1569,15 @@ pub(crate) fn sync_spawn_factory(
     trap_exit: bool,
     stack_bytes: usize,
     latch: AckLatch,
-) -> Result<SpawnChildFactory, SpawnProcessError> {
+) -> Result<SpawnChildFactory, SpawnError> {
+    if stack_bytes > isize::MAX as usize {
+        return Err(SpawnError::FiberStackAllocation {
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "fiber stack size exceeds the platform address range",
+            ),
+        });
+    }
     let service = registration.as_ref().map_or_else(
         || "fiber process".to_owned(),
         |name| name.as_str().to_owned(),
@@ -1582,7 +1608,7 @@ pub(crate) fn sync_spawn_factory(
             }
         }
     })
-    .map_err(|e| SpawnProcessError::Spawn(format!("fiber stack allocation failed: {e}").into()))?;
+    .map_err(|source| SpawnError::FiberStackAllocation { source })?;
     let install_resource_owner = fiber.resource_owner_setter();
 
     Ok(Box::new(
@@ -1590,20 +1616,11 @@ pub(crate) fn sync_spawn_factory(
             let name_idx = registration
                 .as_ref()
                 .map(|name| dreamvm_term::AtomIndex::pack(name.clone(), 0, 0));
-            if let Some(name_idx) = &name_idx {
+            if let Some(name) = registration.as_ref() {
                 // Check before spawning so a collision cannot leave an orphan
                 // fiber behind.
-                if let Some(holder) = sched.process_table().whereis_name(name_idx) {
-                    let who = match holder {
-                        dreamvm_process::RegName::Pid(p) => format!("{p:?}"),
-                        _ => "undefined".to_string(),
-                    };
-                    let name = registration
-                        .as_ref()
-                        .expect("name index requires registration");
-                    return Err(
-                        format!("{{already_started, {who}}}: name '{name}' is taken").into(),
-                    );
+                if let Some(error) = registered_name_collision(sched, name) {
+                    return Err(Box::new(error));
                 }
             }
             let pid = dreamvm_sched::fiber::spawn_fiber(sched, fiber);

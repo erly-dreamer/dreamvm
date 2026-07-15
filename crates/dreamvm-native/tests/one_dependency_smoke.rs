@@ -34,8 +34,8 @@ mod author_surface {
     use dreamvm_native::prelude::*;
     use dreamvm_native::process::{
         AsyncCtx, CallReply, CastReply, ContinueReply, Deadline, EtfTerm, Fiber, FiberRecvTimeout,
-        GenCallEnvelope, GenServer, InfoReply, RecvTimeout, SpawnProcessError, SysReply,
-        SystemMessage, ThreadCtx, Timeout, TypedDeferredReply,
+        GenCallEnvelope, GenServer, InfoReply, RecvTimeout, SpawnError, SysReply, SystemMessage,
+        ThreadCtx, Timeout, TypedDeferredReply,
     };
     use dreamvm_native::resources::{
         OnOwnerDown, Resource, ResourceOwner, ResourceOwnerError, resource,
@@ -128,7 +128,7 @@ mod author_surface {
     type NamesThreadCtx = ThreadCtx;
     type NamesRecvTimeout = RecvTimeout;
     type NamesExitReason = ExitReason;
-    type NamesSpawnProcessError = SpawnProcessError;
+    type NamesSpawnError = SpawnError;
     fn names_exit_reason_ext<R: ExitReasonExt>() {}
 
     // The scheduler-fiber process home. Receive operations are inherent methods

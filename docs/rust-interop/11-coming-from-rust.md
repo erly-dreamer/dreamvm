@@ -191,8 +191,8 @@ reason, and supervision behavior.
 `ProcessSpec` when the body reads more naturally as a receive loop.
 
 Set `VmConfig::thread_ceiling` before using thread homes. A spawn beyond the
-ceiling returns `SpawnProcessError::PoolSaturated` instead of queuing work or
-creating an unbounded thread.
+ceiling returns `SpawnError::ThreadPoolSaturated { ceiling }` instead of
+queuing work or creating an unbounded thread.
 
 Fibers cooperate only through `Fiber` operations such as `recv`, `send`,
 `call`, and `sleep`. An ordinary blocking call inside a fiber blocks its

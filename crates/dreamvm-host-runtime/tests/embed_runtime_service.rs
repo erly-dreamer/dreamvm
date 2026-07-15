@@ -9,8 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
-    BootError, ProcessSpec, SchedulerRuntimeService, ShutdownOutcome, SpawnProcessError, Vm,
-    VmConfig,
+    BootError, ProcessSpec, SchedulerRuntimeService, ShutdownOutcome, SpawnError, Vm, VmConfig,
 };
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -118,7 +117,10 @@ fn assert_thread_ceiling(vm: &Vm) {
         })
         .registered(atom("overflow")),
     );
-    assert!(matches!(overflow, Err(SpawnProcessError::PoolSaturated)));
+    assert!(matches!(
+        overflow,
+        Err(SpawnError::ThreadPoolSaturated { ceiling: 1 })
+    ));
     release_tx.send(()).expect("release first thread home");
 }
 

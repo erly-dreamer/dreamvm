@@ -413,8 +413,9 @@ pub mod process {
     //!
     //! Process bodies return `Result<(), `[`ExitReason`]`>`; the result becomes
     //! the process exit reason. [`ExitReasonExt`] supplies `shutdown` and `stop`
-    //! constructors. [`Node::spawn_process`] returns [`SpawnProcessError`] for
-    //! initialization failures, timeouts, and a saturated thread pool.
+    //! constructors. Every service and process home returns [`SpawnError`], so
+    //! initialization, registration, admission, and allocation failures use
+    //! one structurally matchable contract.
     //!
     //! ## Supervision
     //!
@@ -513,8 +514,8 @@ pub mod process {
         AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, ExitReason,
         ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node,
         NodeDest, NodeDestError, ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec,
-        RecvTimeout, ResolveError, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError,
-        SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
+        RecvTimeout, RegisteredNameOwner, ResolveError, RestartType, SendError, Shutdown,
+        SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
         SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
         SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
         TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, calls,

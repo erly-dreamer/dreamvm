@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::{
-    Child, RestartType, SpecError, SupervisorChildStartError, SupervisorHandle, SupervisorSpec,
-    SupervisorStartError,
+    Child, RestartType, SpawnError, SpecError, SupervisorChildStartError, SupervisorHandle,
+    SupervisorSpec, SupervisorStartError,
 };
 
 #[derive(Clone, Decode, Encode, Request)]
@@ -65,7 +65,10 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
             source:
                 SupervisorStartError::InitialChild {
                     id,
-                    source: SupervisorChildStartError::InitFailed { reason },
+                    source:
+                        SupervisorChildStartError::Spawn {
+                            source: SpawnError::InitFailed { reason },
+                        },
                 },
         } => {
             assert_eq!(id, atom("cannot_start"));

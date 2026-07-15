@@ -12,10 +12,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     AutoShutdown, Child, ChildType, Modules, ProcessSpec, RestartType, SchedulerRuntime, Shutdown,
-    SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+    SpawnError, SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
     SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
 };
-use dreamvm_node_substrate::SubstrateError;
 use dreamvm_process::{ExitReason, RegName};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::AtomIndex;
@@ -161,14 +160,10 @@ fn node_start_preserves_the_gen_server_init_error_source() {
         panic!("expected a typed initial gen_server failure, got {error:?}");
     };
     assert_eq!(id, atom("failing_worker"));
-    let source = source
-        .downcast::<erly_genserver_core::GenServerError<SubstrateError>>()
-        .expect("the concrete gen_server error remains downcastable");
     assert!(matches!(
-        *source,
-        erly_genserver_core::GenServerError::InitFailed {
-            reason: EtfTerm::Atom(ref reason)
-        } if reason == &atom("bad_configuration")
+        source,
+        SpawnError::InitFailed { reason }
+            if reason.decode::<Atom>() == Ok(atom("bad_configuration"))
     ));
 
     drop(vm);
@@ -206,8 +201,12 @@ fn nested_initial_failure_reaches_the_top_level_start_call() {
         } if id == atom("nested")
             && matches!(
                 *source,
-                SupervisorStartError::InitialChild { ref id, .. }
-                    if id == &atom("bad_grandchild")
+                SupervisorStartError::InitialChild {
+                    ref id,
+                    source: SupervisorChildStartError::Spawn {
+                        source: SpawnError::InitFailed { .. },
+                    },
+                } if id == &atom("bad_grandchild")
             )
     ));
 

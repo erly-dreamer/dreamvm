@@ -17,9 +17,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::Deadline;
 #[cfg(not(feature = "beam"))]
 use dreamvm_fiber::EvalError as FiberEvalError;
-use dreamvm_host_runtime::{
-    ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnProcessError,
-};
+use dreamvm_host_runtime::{ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnError};
 #[cfg(feature = "beam")]
 use dreamvm_messaging::Dest;
 use dreamvm_messaging::{Delivery, Request};
@@ -351,7 +349,7 @@ fn sync_init_err_before_ack_is_a_typed_init_failure() {
         .registered(atom("bad_init"));
 
     match node.spawn_process_blocking(spec) {
-        Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
+        Err(SpawnError::InitFailed { reason }) => assert_eq!(
             reason.decode::<Shutdown>(),
             Ok(Shutdown {
                 reason: "boom".to_owned()
@@ -378,7 +376,7 @@ fn sync_init_panic_before_ack_is_a_typed_init_failure() {
 
     let outcome = node.spawn_process_blocking(spec);
     match outcome {
-        Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
+        Err(SpawnError::InitFailed { reason }) => assert_eq!(
             reason.decode::<RustPanic>(),
             Ok(RustPanic {
                 message: Bytes::from(b"kaboom in fiber init".to_vec())
@@ -410,7 +408,11 @@ fn sync_finite_init_timeout_kills_the_pid_and_reports_timeout() {
 
     let outcome = node.spawn_process_blocking(spec);
     assert!(
-        matches!(outcome, Err(SpawnProcessError::InitTimeout)),
+        matches!(
+            outcome,
+            Err(SpawnError::InitTimeout { timeout })
+                if timeout == Duration::from_millis(150)
+        ),
         "a body that never acks within the window must be InitTimeout, got {outcome:?}"
     );
     drop(vm);
@@ -643,16 +645,33 @@ fn a_fiber_name_collision_fails_the_spawn_loudly() {
         .registered(atom(name))
     };
 
-    node.spawn_process_blocking(looper("singleton_fiber"))
+    let first = node
+        .spawn_process_blocking(looper("singleton_fiber"))
         .expect("first spawn");
 
     let outcome = node.spawn_process_blocking(looper("singleton_fiber"));
     match outcome {
-        Err(SpawnProcessError::Spawn(error)) => assert!(
-            error.to_string().contains("already_started"),
-            "the failure must carry already_started, got: {error}"
-        ),
-        other => panic!("expected Spawn(already_started..), got {other:?}"),
+        Err(SpawnError::AlreadyStarted { name, existing }) => {
+            assert_eq!(name, atom("singleton_fiber"));
+            assert_eq!(existing, dreamvm_process::RegName::Pid(first.pid().clone()));
+        }
+        other => panic!("expected AlreadyStarted, got {other:?}"),
     }
     drop(vm);
+}
+
+#[test]
+fn impossible_fiber_stack_size_preserves_the_allocation_error() {
+    let vm = booted_vm();
+    let error = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(|_| Ok(())).stack_size(usize::MAX))
+        .expect_err("an impossible stack size must fail before spawning");
+
+    match error {
+        SpawnError::FiberStackAllocation { source } => {
+            assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        other => panic!("expected FiberStackAllocation, got {other:?}"),
+    }
 }

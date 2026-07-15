@@ -64,7 +64,7 @@ impl VmConfig {
     /// Set the maximum number of concurrent thread-home processes.
     ///
     /// Spawning at the limit returns
-    /// [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError). A ceiling
+    /// [`SpawnError::ThreadPoolSaturated`](crate::SpawnError). A ceiling
     /// of zero disables thread homes while leaving async and fiber homes
     /// available.
     #[must_use]

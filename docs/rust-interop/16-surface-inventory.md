@@ -225,12 +225,12 @@ requires every prelude item to have a tiered named-module owner.
 | `ProcessSpec` | `dreamvm-host-runtime` |
 | `RecvTimeout` | `dreamvm-host-runtime` |
 | `Ref` | `erly-symbols` |
+| `RegisteredNameOwner` | `dreamvm-host-runtime` |
 | `ResolveError` | `dreamvm-host-runtime` |
 | `RestartType` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
 | `Shutdown` | `dreamvm-host-runtime` |
 | `SpawnError` | `dreamvm-host-runtime` |
-| `SpawnProcessError` | `dreamvm-host-runtime` |
 | `SpecError` | `dreamvm-host-runtime` |
 | `SupervisorChild` | `dreamvm-host-runtime` |
 | `SupervisorChildCounts` | `dreamvm-host-runtime` |

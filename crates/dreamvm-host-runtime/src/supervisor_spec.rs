@@ -29,7 +29,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use dreamvm_nif::OwnedTerm;
 use dreamvm_sched::{ChildSpawnError, Scheduler};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServer;
@@ -45,6 +44,7 @@ use crate::gen_supervisor_host::{
     ChildFactory, DynamicChildLowerer, StartedChild, StartedSupervisor, SupervisedChildSpec,
     spawn_supervisor_initializing,
 };
+use crate::node::{SpawnError, map_spawn_error, registered_name_collision};
 use crate::process_tier::{
     DEFAULT_THREAD_CEILING, ProcessSpec, SupervisedProcessHome, ThreadTierPool,
 };
@@ -131,15 +131,12 @@ pub enum SpecError {
 /// Why a validated supervisor tree could not finish starting.
 #[derive(Debug, Error)]
 pub enum SupervisorStartError {
-    /// The VM stopped before it could run or answer the supervisor start.
-    #[error("the VM stopped during supervisor startup")]
-    VmStopped,
     /// The supervisor process itself could not be installed or registered.
     #[error("the supervisor process could not start")]
     Process {
         /// The process-spawn or registration failure.
         #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+        source: SpawnError,
     },
     /// An initial child failed before the tree became live.
     #[error("initial child `{}` failed to start", id.as_str())]
@@ -150,36 +147,18 @@ pub enum SupervisorStartError {
         #[source]
         source: SupervisorChildStartError,
     },
-    /// The supervisor drive ended without reporting whether startup succeeded.
-    #[error("the supervisor startup acknowledgement was lost")]
-    AcknowledgementLost,
 }
 
 /// Why one supervised child did not finish its initial start.
 #[derive(Debug, Error)]
 pub enum SupervisorChildStartError {
-    /// The scheduler-side child factory failed before producing a process.
+    /// The child did not finish spawning or initializing.
     #[error("the child process could not be spawned")]
     Spawn {
-        /// The original factory error, retained for downcasting and diagnostics.
+        /// The same structured failure returned by an unsupervised spawn.
         #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
+        source: SpawnError,
     },
-    /// A process-home body failed before acknowledging initialization.
-    #[error("the child process rejected initialization: {reason:?}")]
-    InitFailed {
-        /// The exact owned BEAM reason returned by the process body.
-        reason: OwnedTerm,
-    },
-    /// A process-home body exceeded its configured initialization timeout.
-    #[error("the child process did not initialize within {timeout:?}")]
-    InitTimeout {
-        /// The configured initialization timeout.
-        timeout: std::time::Duration,
-    },
-    /// The process disappeared without acknowledging initialization.
-    #[error("the child initialization acknowledgement was lost")]
-    AcknowledgementLost,
     /// A nested Rust supervisor failed while starting its own initial children.
     #[error("the nested supervisor failed to start")]
     NestedSupervisor {
@@ -314,6 +293,9 @@ impl Child {
             let init_args = init_args.clone();
             let rt = rt.clone();
             let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
+                if let Some(error) = registered_name_collision(sched, &name) {
+                    return Err(Box::new(error));
+                }
                 spawn_gen_server::<G>(sched, name.clone(), init_args.clone(), &rt)
                     .map_err(|e| -> ChildSpawnError { Box::new(e) })
                     .map(StartedChild::ready)
@@ -609,7 +591,7 @@ impl SupervisorSpec {
         )
         .map_err(|e| SpecError::StartFailed {
             source: SupervisorStartError::Process {
-                source: Box::new(e),
+                source: map_spawn_error(Box::new(e)),
             },
         })
     }

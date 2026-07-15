@@ -436,8 +436,8 @@ migrate workloads between VMs.
 
 `VmConfig::thread_ceiling(n)` limits concurrent `ProcessSpec::thread`
 processes. A spawn beyond the limit returns
-`SpawnProcessError::PoolSaturated`; it is not queued. The default is 128 per
-`Vm`.
+`SpawnError::ThreadPoolSaturated { ceiling }`; it is not queued. The default is
+128 per `Vm`.
 
 The limit does not apply to Tokio tasks, scheduler fibers, or Tokio's own
 blocking pool.

@@ -18,7 +18,7 @@ use sdk::process::{
     AtomError, AtomTableError, CallError, CompileError, EtfTerm, EvalDispatchError, EvalError,
     Fiber, FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
     MfaParseError, MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError,
-    ProcessMonitor, RecvTimeout, Ref, ResolveError, SendError, SpawnError, SpawnProcessError,
+    ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, SpawnError,
     SpecError, SupervisorChildStartError, SupervisorOperationError, SupervisorStartError,
     TryRecvError, atom, register_native_fiber, register_native_typed_gen_server,
 };
@@ -53,6 +53,29 @@ pub fn process_facade_contract(
     monitor: ProcessMonitor,
 ) -> (Atom, ProcessEffectError, ProcessMonitor) {
     (atom("native_sdk_consumer"), error, monitor)
+}
+
+/// Classify every public process-start failure without parsing display text.
+pub fn classify_spawn_error(error: &SpawnError) -> &'static str {
+    match error {
+        SpawnError::VmStopped => "vm_stopped",
+        SpawnError::AlreadyStarted {
+            existing: RegisteredNameOwner::Pid(_),
+            ..
+        } => "pid_already_started",
+        SpawnError::AlreadyStarted {
+            existing: RegisteredNameOwner::Port(_),
+            ..
+        } => "port_already_started",
+        SpawnError::InitFailed { .. } => "init_failed",
+        SpawnError::InitTimeout { .. } => "init_timeout",
+        SpawnError::AcknowledgementLost => "acknowledgement_lost",
+        SpawnError::ThreadPoolSaturated { .. } => "thread_pool_saturated",
+        SpawnError::ThreadCreation { .. } => "thread_creation",
+        SpawnError::FiberStackAllocation { .. } => "fiber_stack_allocation",
+        SpawnError::FactoryPanicked { .. } => "factory_panicked",
+        SpawnError::Other { .. } => "other",
+    }
 }
 
 #[bif(
@@ -571,7 +594,6 @@ pub fn assert_public_error_contracts() {
     assert_error::<RuntimeBundleError>();
     assert_error::<SendError>();
     assert_error::<SpawnError>();
-    assert_error::<SpawnProcessError>();
     assert_error::<SpecError>();
     assert_error::<SupervisorChildStartError>();
     assert_error::<SupervisorOperationError>();
@@ -942,7 +964,9 @@ mod tests {
                 .is_some_and(|error| error.is::<EvalError>())
         );
 
-        let spawn = SpawnError::Spawn(Box::new(std::io::Error::other("child init failed")));
+        let spawn = SpawnError::Other {
+            source: Box::new(std::io::Error::other("child init failed")),
+        };
         assert!(
             spawn
                 .source()

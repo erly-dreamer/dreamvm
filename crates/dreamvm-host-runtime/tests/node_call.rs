@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, IntoNodeDest, MultiCallOutcome, Node, NodeDest, SchedulerRuntime, SpawnError,
-    ThreadTierPool, spawn_gen_server,
+    CallError, IntoNodeDest, MultiCallOutcome, Node, NodeDest, RegisteredNameOwner,
+    SchedulerRuntime, SpawnError, ThreadTierPool, spawn_gen_server,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
@@ -24,7 +24,7 @@ use dreamvm_term::{AtomIndex, Term};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Port};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -634,14 +634,72 @@ fn node_spawn_preserves_the_gen_server_init_reason() {
         .node()
         .spawn_named_gen_server_blocking::<FailsInit>(atom("fails_init"), EtfTerm::Nil);
 
-    let expected = EtfTerm::Tuple(vec![
-        EtfTerm::Atom(atom("bad_config")),
-        EtfTerm::Atom(atom("missing_port")),
-    ]);
+    let expected = OwnedTerm::encode(&(atom("bad_config"), atom("missing_port")));
     assert!(
         matches!(result, Err(SpawnError::InitFailed { ref reason }) if *reason == expected),
         "the Node boundary must retain the exact BEAM init reason; got {result:?}"
     );
+}
+
+#[test]
+fn raw_service_collision_reports_a_registered_port_owner() {
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let name = atom("port_owned_service");
+    let port = Port::new(atom(NODE), 7, 0);
+    sched
+        .process_table_mut()
+        .register_port(AtomIndex::pack(name.clone(), 0, 0), port.clone())
+        .expect("register port fixture");
+    let vm = SchedulerRuntime::spawn(sched);
+
+    let error = vm
+        .node()
+        .spawn_named_gen_server_blocking::<Sum>(name.clone(), EtfTerm::Nil)
+        .expect_err("a service cannot replace a registered port");
+
+    assert!(matches!(
+        error,
+        SpawnError::AlreadyStarted {
+            name: conflicting,
+            existing: RegisteredNameOwner::Port(existing),
+        } if conflicting == name && existing == port
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_and_blocking_service_spawns_report_the_same_collision() {
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let vm = SchedulerRuntime::spawn(sched);
+    let node = vm.node().clone();
+    let name = atom("one_service_owner");
+    let first = node
+        .spawn_named_gen_server::<Sum>(name.clone(), EtfTerm::Nil)
+        .await
+        .expect("start the first service");
+
+    let async_error = node
+        .spawn_named_gen_server::<Sum>(name.clone(), EtfTerm::Nil)
+        .await
+        .expect_err("the async start sees the occupied name");
+    let blocking_node = node.clone();
+    let blocking_name = name.clone();
+    let blocking_error = tokio::task::spawn_blocking(move || {
+        blocking_node
+            .spawn_named_gen_server_blocking::<Sum>(blocking_name, EtfTerm::Nil)
+            .expect_err("the blocking start sees the occupied name")
+    })
+    .await
+    .expect("blocking task joins");
+
+    for error in [async_error, blocking_error] {
+        assert!(matches!(
+            error,
+            SpawnError::AlreadyStarted {
+                name: conflicting,
+                existing: RegisteredNameOwner::Pid(pid),
+            } if conflicting == name && pid == *first.pid()
+        ));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

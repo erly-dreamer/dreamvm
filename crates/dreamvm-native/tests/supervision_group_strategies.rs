@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::{
-    Child, RestartType, Shutdown, SpecError, SupervisorChildStartError, SupervisorSpec,
+    Child, RestartType, Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorSpec,
     SupervisorStartError, SupervisorStrategy,
 };
 
@@ -155,7 +155,9 @@ fn group_strategies_keep_transactional_initial_start() {
             SpecError::StartFailed {
                 source: SupervisorStartError::InitialChild {
                     id,
-                    source: SupervisorChildStartError::InitFailed { .. },
+                    source: SupervisorChildStartError::Spawn {
+                        source: SpawnError::InitFailed { .. },
+                    },
                 },
             } if id == failed_id
         ));

@@ -62,7 +62,7 @@ pub fn process_specs() {
 mod tests {
     use std::time::Duration;
 
-    use sdk::process::{CallError, NodeDestError};
+    use sdk::process::{CallError, NodeDestError, RegisteredNameOwner, SpawnError};
 
     use super::*;
 
@@ -78,6 +78,17 @@ mod tests {
             .node()
             .spawn_named_typed_gen_server_blocking(atom("echo"), Echo)
             .expect("start second echo service");
+        let duplicate = second
+            .node()
+            .spawn_named_typed_gen_server_blocking(atom("echo"), Echo)
+            .expect_err("typed services expose registered-name collisions");
+        assert!(matches!(
+            duplicate,
+            SpawnError::AlreadyStarted {
+                name,
+                existing: RegisteredNameOwner::Pid(pid),
+            } if name == atom("echo") && pid == *second_echo.pid()
+        ));
 
         assert_eq!(first_echo.pid(), second_echo.pid());
         assert_eq!(
@@ -113,5 +124,37 @@ mod tests {
             Pong { sequence: 4 }
         );
         assert_eq!(second.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn named_process_collisions_expose_the_existing_owner() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+        let name = atom("one_owner");
+        let first = vm
+            .node()
+            .spawn_process_blocking(
+                ProcessSpec::async_task(|mut ctx| async move {
+                    let _ = ctx.recv::<Ping>().await;
+                    Ok(())
+                })
+                .registered(name.clone()),
+            )
+            .expect("start first named process");
+
+        let error = vm
+            .node()
+            .spawn_process_blocking(
+                ProcessSpec::async_task(|_ctx| async { Ok(()) }).registered(name.clone()),
+            )
+            .expect_err("the same registered name cannot be started twice");
+
+        assert!(matches!(
+            error,
+            SpawnError::AlreadyStarted {
+                name: conflicting,
+                existing: RegisteredNameOwner::Pid(pid),
+            } if conflicting == name && pid == *first.pid()
+        ));
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 }

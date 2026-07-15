@@ -176,10 +176,10 @@ supervisor shutdown shape.
 Initialization has a separate result boundary. A process acknowledges startup
 when it calls `ctx.ready()`, reaches its first receive, or completes. An error or
 panic before that acknowledgement returns
-`SpawnProcessError::InitFailed { reason }` to the spawner. After acknowledgement,
+`SpawnError::InitFailed { reason }` to the spawner. After acknowledgement,
 the same failure is a normal process exit observed through links, monitors, and
 supervision. `ProcessSpec::init_timeout` kills a process that never
-acknowledges and returns `SpawnProcessError::InitTimeout`.
+acknowledges and returns `SpawnError::InitTimeout { timeout }`.
 
 ### Typed services
 
@@ -274,7 +274,7 @@ DREAM catches unwinding panics at its supported native boundaries:
 - A typed or raw gen_server callback panic exits its backing process with the
   same tuple.
 - A panic before process initialization is acknowledged returns that tuple in
-  `SpawnProcessError::InitFailed`.
+  `SpawnError::InitFailed`.
 
 The process panic message is a UTF-8 binary capped at 256 bytes. Links,
 monitors, and supervisors observe the resulting exit reason.
@@ -357,7 +357,7 @@ Prefer matching the public enum and decoding owned BEAM reasons:
 
 ```rust
 match node.spawn_process_blocking(spec) {
-    Err(SpawnProcessError::InitFailed { reason }) => {
+    Err(SpawnError::InitFailed { reason }) => {
         let failure: InitFailure = reason.decode()?;
         assert_eq!(failure.code, 42);
     }

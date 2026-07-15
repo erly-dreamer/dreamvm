@@ -12,8 +12,7 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    ExitReason, ExitReasonExt, ProcessSpec, RecvTimeout, SchedulerRuntime, SpawnProcessError,
-    TryRecvError,
+    ExitReason, ExitReasonExt, ProcessSpec, RecvTimeout, SchedulerRuntime, SpawnError, TryRecvError,
 };
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
@@ -383,8 +382,8 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
     .registered(atom("hog"));
     node.spawn_process_blocking(hog).expect("spawn the hog");
 
-    // A second spawn while the hog holds the only permit: a loud PoolSaturated,
-    // not silent queueing.
+    // A second spawn while the hog holds the only permit reports the ceiling
+    // directly instead of queueing silently.
     let overflow = ProcessSpec::thread(|mut ctx| {
         ctx.ready();
         Ok(())
@@ -393,9 +392,9 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
     assert!(
         matches!(
             node.spawn_process_blocking(overflow),
-            Err(SpawnProcessError::PoolSaturated)
+            Err(SpawnError::ThreadPoolSaturated { ceiling: 1 })
         ),
-        "spawning past the ceiling must be PoolSaturated"
+        "spawning past the ceiling must report ThreadPoolSaturated"
     );
 
     // Release the hog; its permit frees and a later spawn succeeds.
@@ -413,7 +412,9 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
                 freed = true;
                 break;
             }
-            Err(SpawnProcessError::PoolSaturated) => std::thread::sleep(Duration::from_millis(20)),
+            Err(SpawnError::ThreadPoolSaturated { ceiling: 1 }) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             Err(other) => panic!("unexpected spawn error: {other:?}"),
         }
     }
@@ -435,7 +436,7 @@ fn thread_body_err_before_ack_is_a_typed_init_failure() {
     let spec = ProcessSpec::thread(|_ctx| Err(ExitReason::stop(InitFailure { code: 42 })))
         .registered(atom("bad_thread_init"));
     match node.spawn_process_blocking(spec) {
-        Err(SpawnProcessError::InitFailed { reason }) => {
+        Err(SpawnError::InitFailed { reason }) => {
             assert_eq!(reason.decode::<InitFailure>(), Ok(InitFailure { code: 42 }))
         }
         other => panic!("a thread body Err before ack must be InitFailed, got {other:?}"),
@@ -454,7 +455,7 @@ fn thread_body_panic_before_ack_preserves_the_rust_panic_reason() {
     })
     .registered(atom("panic_thread_init"));
     match node.spawn_process_blocking(spec) {
-        Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
+        Err(SpawnError::InitFailed { reason }) => assert_eq!(
             reason.decode::<RustPanic>(),
             Ok(RustPanic {
                 message: Bytes::from(b"kaboom in thread init".to_vec())
@@ -463,5 +464,32 @@ fn thread_body_panic_before_ack_preserves_the_rust_panic_reason() {
         other => panic!("a pre-ack thread panic must be InitFailed, got {other:?}"),
     }
 
+    drop(vm);
+}
+
+#[test]
+fn thread_creation_failure_preserves_io_source_and_releases_the_name() {
+    let vm = vm_with_ceiling(1);
+    let node = vm.node().clone();
+    let name = Atom::from_utf8(b"invalid\0thread").expect("NUL is valid in an atom");
+    let error = node
+        .spawn_process_blocking(
+            ProcessSpec::thread(|mut ctx| {
+                ctx.ready();
+                Ok(())
+            })
+            .registered(name.clone()),
+        )
+        .expect_err("OS thread names reject NUL bytes");
+
+    match error {
+        SpawnError::ThreadCreation { source } => {
+            assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        other => panic!("expected ThreadCreation, got {other:?}"),
+    }
+
+    node.spawn_process_blocking(ProcessSpec::async_task(|_| async { Ok(()) }).registered(name))
+        .expect("failed thread creation releases its provisional process and name");
     drop(vm);
 }

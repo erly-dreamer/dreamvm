@@ -11,7 +11,7 @@
 //! running scheduler thread, both runtime-ownership modes serve calls, and
 //! concurrent starts produce independent VMs.
 
-use dreamvm_host_runtime::{ProcessSpec, ShutdownOutcome, SpawnProcessError, Vm, VmConfig};
+use dreamvm_host_runtime::{ProcessSpec, ShutdownOutcome, SpawnError, Vm, VmConfig};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use erly_etf::Term as EtfTerm;
@@ -264,7 +264,7 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
             .registered(atom("overflow"));
             assert!(matches!(
                 vm.node().spawn_process_blocking(overflow),
-                Err(SpawnProcessError::PoolSaturated)
+                Err(SpawnError::ThreadPoolSaturated { ceiling: 1 })
             ));
 
             release_tx.send(()).expect("release first thread");

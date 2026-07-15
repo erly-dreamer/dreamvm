@@ -137,7 +137,7 @@ impl SchedulerRuntime {
     ///
     /// The ceiling is the maximum number of concurrent
     /// [`Node::spawn_process`](crate::Node) OS-thread processes. Further spawns
-    /// return `PoolSaturated`. [`spawn`](Self::spawn) uses `128`.
+    /// return `ThreadPoolSaturated`. [`spawn`](Self::spawn) uses `128`.
     pub fn spawn_with_thread_ceiling(scheduler: Scheduler, thread_ceiling: usize) -> Self {
         Self::try_spawn_with_thread_ceiling(scheduler, thread_ceiling, |_, _| {
             Ok::<(), std::convert::Infallible>(())

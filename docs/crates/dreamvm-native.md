@@ -162,6 +162,13 @@ capability binds the live process to its VM and passes directly to
 `Resource::new_owned` or `track_owner`. A clone retained by detached work is
 revoked when the process exits rather than reviving ownership behind cleanup.
 
+Every Rust-started service and process home uses the same `SpawnError`.
+Applications can match a registered-name collision and inspect its existing
+pid or port, decode an exact `OwnedTerm` initialization reason, read the
+configured timeout or thread ceiling, and retain the `io::Error` behind thread
+or fiber allocation failures. A supervised child wraps that same value instead
+of translating it into a second set of startup variants.
+
 ## Facade invariants
 
 - Public macros generate dependency paths through the facade's hidden

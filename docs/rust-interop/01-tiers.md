@@ -127,8 +127,8 @@ host, prefer their async siblings or move synchronous composition to
 
 Each live thread process consumes one permit from
 `VmConfig::thread_ceiling`. Once the ceiling is reached, spawning another
-thread process returns `SpawnProcessError::PoolSaturated`. DREAM does not queue
-it or create an unbounded fallback thread.
+thread process returns `SpawnError::ThreadPoolSaturated { ceiling }`. DREAM
+does not queue it or create an unbounded fallback thread.
 
 ## Use a fiber for scheduler-coupled control flow
 

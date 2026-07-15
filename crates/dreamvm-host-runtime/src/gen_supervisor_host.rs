@@ -49,6 +49,7 @@ use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::node::{SpawnError, map_spawn_error};
 use crate::process_tier::InitAck;
 use crate::supervisor_spec::{
     Child, SupervisorChildStartError, SupervisorOperationError, SupervisorStartError,
@@ -315,7 +316,9 @@ impl StartedSupervisor {
         match self.init.blocking_recv() {
             Ok(Ok(())) => Ok((self.pid, self.control)),
             Ok(Err(error)) => Err(error),
-            Err(_) => Err(SupervisorStartError::AcknowledgementLost),
+            Err(_) => Err(SupervisorStartError::Process {
+                source: SpawnError::AcknowledgementLost,
+            }),
         }
     }
 
@@ -325,7 +328,9 @@ impl StartedSupervisor {
         match self.init.await {
             Ok(Ok(())) => Ok((self.pid, self.control)),
             Ok(Err(error)) => Err(error),
-            Err(_) => Err(SupervisorStartError::AcknowledgementLost),
+            Err(_) => Err(SupervisorStartError::Process {
+                source: SpawnError::AcknowledgementLost,
+            }),
         }
     }
 }
@@ -596,25 +601,33 @@ async fn spawn_child_via_scheduler(
     }));
     if spawn_child_tx.send(request).is_err() {
         return Err(SupervisorChildStartError::Spawn {
-            source: "scheduler spawn-child channel closed".into(),
+            source: SpawnError::VmStopped,
         });
     }
     let lease = tokio::select! {
         reply = reply => reply
             .map_err(|_| SupervisorChildStartError::Spawn {
-                source: "scheduler dropped the spawn-child reply".into(),
+                source: SpawnError::AcknowledgementLost,
             })?
-            .map_err(|source| SupervisorChildStartError::Spawn { source })?,
+            .map_err(|source| SupervisorChildStartError::Spawn {
+                source: map_spawn_error(source),
+            })?,
         _ = cancel_rx.changed() => {
-            return Err(SupervisorChildStartError::AcknowledgementLost);
+            return Err(SupervisorChildStartError::Spawn {
+                source: SpawnError::AcknowledgementLost,
+            });
         }
     };
     let pid = lease.pid().clone();
     let started = tokio::select! {
         started = started_rx => started
-            .map_err(|_| SupervisorChildStartError::AcknowledgementLost)?,
+            .map_err(|_| SupervisorChildStartError::Spawn {
+                source: SpawnError::AcknowledgementLost,
+            })?,
         _ = cancel_rx.changed() => {
-            return Err(SupervisorChildStartError::AcknowledgementLost);
+            return Err(SupervisorChildStartError::Spawn {
+                source: SpawnError::AcknowledgementLost,
+            });
         }
     };
     let mut spawned = SpawnedChild {
@@ -633,26 +646,36 @@ async fn spawn_child_via_scheduler(
                 Some(timeout) => tokio::select! {
                     result = tokio::time::timeout(timeout, init) => match result {
                         Ok(Ok(ack)) => Ok(ack),
-                        Ok(Err(_)) => Err(SupervisorChildStartError::AcknowledgementLost),
-                        Err(_) => Err(SupervisorChildStartError::InitTimeout { timeout }),
+                        Ok(Err(_)) => Err(SupervisorChildStartError::Spawn {
+                            source: SpawnError::AcknowledgementLost,
+                        }),
+                        Err(_) => Err(SupervisorChildStartError::Spawn {
+                            source: SpawnError::InitTimeout { timeout },
+                        }),
                     },
                     _ = cancel_rx.changed() => {
-                        Err(SupervisorChildStartError::AcknowledgementLost)
+                        Err(SupervisorChildStartError::Spawn {
+                            source: SpawnError::AcknowledgementLost,
+                        })
                     }
                 },
                 None => tokio::select! {
                     result = init => result
-                        .map_err(|_| SupervisorChildStartError::AcknowledgementLost),
+                        .map_err(|_| SupervisorChildStartError::Spawn {
+                            source: SpawnError::AcknowledgementLost,
+                        }),
                     _ = cancel_rx.changed() => {
-                        Err(SupervisorChildStartError::AcknowledgementLost)
+                        Err(SupervisorChildStartError::Spawn {
+                            source: SpawnError::AcknowledgementLost,
+                        })
                     }
                 },
             };
             match ack {
                 Ok(InitAck::Ready) => Ok(()),
-                Ok(InitAck::Failed(reason)) => {
-                    Err(SupervisorChildStartError::InitFailed { reason })
-                }
+                Ok(InitAck::Failed(reason)) => Err(SupervisorChildStartError::Spawn {
+                    source: SpawnError::InitFailed { reason },
+                }),
                 Err(error) => Err(error),
             }
         }
@@ -662,10 +685,14 @@ async fn spawn_child_via_scheduler(
                 Ok(Err(source)) => Err(SupervisorChildStartError::NestedSupervisor {
                     source: Box::new(source),
                 }),
-                Err(_) => Err(SupervisorChildStartError::AcknowledgementLost),
+                Err(_) => Err(SupervisorChildStartError::Spawn {
+                    source: SpawnError::AcknowledgementLost,
+                }),
             },
             _ = cancel_rx.changed() => {
-                Err(SupervisorChildStartError::AcknowledgementLost)
+                Err(SupervisorChildStartError::Spawn {
+                    source: SpawnError::AcknowledgementLost,
+                })
             }
         },
     };
@@ -685,12 +712,14 @@ fn initial_start_error(
         SupervisorHostError::ChildStartFailed { id, source } => {
             let source = match source.downcast::<SupervisorChildStartError>() {
                 Ok(source) => *source,
-                Err(source) => SupervisorChildStartError::Spawn { source },
+                Err(source) => SupervisorChildStartError::Spawn {
+                    source: map_spawn_error(source),
+                },
             };
             SupervisorStartError::InitialChild { id, source }
         }
         other => SupervisorStartError::Process {
-            source: Box::new(other),
+            source: map_spawn_error(Box::new(other)),
         },
     }
 }
@@ -861,7 +890,9 @@ fn operation_error(
         SupervisorHostError::ChildStartFailed { id, source } => {
             let source = match source.downcast::<SupervisorChildStartError>() {
                 Ok(source) => *source,
-                Err(source) => SupervisorChildStartError::Spawn { source },
+                Err(source) => SupervisorChildStartError::Spawn {
+                    source: map_spawn_error(source),
+                },
             };
             SupervisorOperationError::StartFailed { id, source }
         }
@@ -1218,7 +1249,7 @@ async fn drive(
         sup.set_auto_shutdown::<dreamvm_node_substrate::SubstrateError>(auto_shutdown)
     {
         let error = SupervisorStartError::Process {
-            source: Box::new(error),
+            source: map_spawn_error(Box::new(error)),
         };
         let _ = terminate_initial_supervisor_via_scheduler(&spawn_child_tx, sup_pid_for_stop).await;
         let _ = startup_tx.send(Err(error));

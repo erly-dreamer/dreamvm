@@ -12,7 +12,7 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnProcessError, TryRecvError,
+    ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnError, TryRecvError,
 };
 use dreamvm_messaging::{Delivery, ProcessEffectError, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
@@ -359,7 +359,7 @@ fn init_err_before_ack_is_a_typed_init_failure() {
         .registered(atom("bad_init"));
 
     match node.spawn_process_blocking(spec) {
-        Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
+        Err(SpawnError::InitFailed { reason }) => assert_eq!(
             reason.decode::<Shutdown>(),
             Ok(Shutdown {
                 reason: "boom".to_owned()
@@ -387,7 +387,7 @@ fn init_panic_before_ack_is_a_typed_init_failure() {
 
     let outcome = node.spawn_process_blocking(spec);
     match outcome {
-        Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
+        Err(SpawnError::InitFailed { reason }) => assert_eq!(
             reason.decode::<RustPanic>(),
             Ok(RustPanic {
                 message: Bytes::from(b"kaboom in init".to_vec())
@@ -644,7 +644,11 @@ fn finite_init_timeout_kills_the_pid_and_reports_timeout() {
 
     let outcome = node.spawn_process_blocking(spec);
     assert!(
-        matches!(outcome, Err(SpawnProcessError::InitTimeout)),
+        matches!(
+            outcome,
+            Err(SpawnError::InitTimeout { timeout })
+                if timeout == Duration::from_millis(150)
+        ),
         "a body that never acks within the window must be InitTimeout, got {outcome:?}"
     );
     drop(vm);
@@ -663,7 +667,8 @@ fn a_tier_name_collision_fails_the_spawn_loudly() {
         }
     };
 
-    node.spawn_process_blocking(ProcessSpec::async_task(looper).registered(atom("singleton")))
+    let first = node
+        .spawn_process_blocking(ProcessSpec::async_task(looper).registered(atom("singleton")))
         .expect("first spawn");
 
     // The second spawn under the same name must FAIL loudly (the OTP
@@ -673,13 +678,11 @@ fn a_tier_name_collision_fails_the_spawn_loudly() {
     let outcome =
         node.spawn_process_blocking(ProcessSpec::async_task(looper).registered(atom("singleton")));
     match outcome {
-        Err(SpawnProcessError::Spawn(error)) => {
-            assert!(
-                error.to_string().contains("already_started"),
-                "the failure must carry already_started, got: {error}"
-            );
+        Err(SpawnError::AlreadyStarted { name, existing }) => {
+            assert_eq!(name, atom("singleton"));
+            assert_eq!(existing, dreamvm_process::RegName::Pid(first.pid().clone()));
         }
-        other => panic!("expected Spawn(already_started..), got {other:?}"),
+        other => panic!("expected AlreadyStarted, got {other:?}"),
     }
     drop(vm);
 }

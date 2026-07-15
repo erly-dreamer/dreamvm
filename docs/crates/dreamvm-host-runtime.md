@@ -331,9 +331,12 @@ their current view without a gap. A concurrent connection may also arrive as a
 node-up event; consumers should treat that duplicate as idempotent.
 
 Process bodies return `Result<(), ExitReason>`. Panics are caught at native
-process boundaries and become abnormal exits. Thread homes fail with
-`PoolSaturated` when the configured ceiling is full; they do not queue an
-unbounded number of OS threads.
+process boundaries and become abnormal exits. Every service and process home
+uses `SpawnError`: name collisions retain the existing pid or port,
+initialization failures retain an `OwnedTerm`, and thread or fiber allocation
+failures retain their `io::Error` source. Thread homes report
+`ThreadPoolSaturated { ceiling }` when full rather than queueing an unbounded
+number of OS threads. Supervisors wrap this same error for child startup.
 
 ### BEAM runtime plumbing
 

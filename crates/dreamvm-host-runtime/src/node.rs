@@ -63,8 +63,10 @@ use dreamvm_nif::{
 use dreamvm_nif::{ExceptionClass, encode_to_term};
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryError, QueryHandle, SendDest};
 use dreamvm_process::CompletionSender;
+pub use dreamvm_process::RegName as RegisteredNameOwner;
 use dreamvm_sched::{
-    ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildLease, SpawnChildRequest,
+    ChildFactoryPanic, ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildLease,
+    SpawnChildRequest,
 };
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
@@ -822,13 +824,13 @@ pub trait ProcessHome: sealed_process_home::Sealed + Sized {
     fn spawn_leased<'a>(
         node: &'a Node,
         spec: ProcessSpec<Self>,
-    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnProcessError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnError>> + Send + 'a>>;
 
     #[doc(hidden)]
     fn spawn_leased_blocking(
         node: &Node,
         spec: ProcessSpec<Self>,
-    ) -> Result<SpawnChildLease, SpawnProcessError>;
+    ) -> Result<SpawnChildLease, SpawnError>;
 }
 
 impl Node {
@@ -2172,6 +2174,11 @@ impl Node {
         G: GenServer + 'static,
     {
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            if let Some(name) = registration.as_ref()
+                && let Some(error) = registered_name_collision(scheduler, name)
+            {
+                return Err(Box::new(error));
+            }
             match registration {
                 Some(name) => spawn_gen_server::<G>(
                     scheduler,
@@ -2200,6 +2207,11 @@ impl Node {
         G: GenServer + 'static,
     {
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            if let Some(name) = registration.as_ref()
+                && let Some(error) = registered_name_collision(scheduler, name)
+            {
+                return Err(Box::new(error));
+            }
             match registration {
                 Some(name) => spawn_gen_server::<G>(
                     scheduler,
@@ -2228,6 +2240,11 @@ impl Node {
         T: TypedGenServer,
     {
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            if let Some(name) = registration.as_ref()
+                && let Some(error) = registered_name_collision(scheduler, name)
+            {
+                return Err(Box::new(error));
+            }
             match registration {
                 Some(name) => crate::spawn_typed_gen_server(
                     scheduler,
@@ -2256,6 +2273,11 @@ impl Node {
         T: TypedGenServer,
     {
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            if let Some(name) = registration.as_ref()
+                && let Some(error) = registered_name_collision(scheduler, name)
+            {
+                return Err(Box::new(error));
+            }
             match registration {
                 Some(name) => crate::spawn_typed_gen_server(
                     scheduler,
@@ -2285,6 +2307,11 @@ impl Node {
         T: TypedHibernate,
     {
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            if let Some(name) = registration.as_ref()
+                && let Some(error) = registered_name_collision(scheduler, name)
+            {
+                return Err(Box::new(error));
+            }
             match registration {
                 Some(name) => crate::spawn_hibernating_typed_gen_server(
                     scheduler,
@@ -2316,6 +2343,11 @@ impl Node {
         T: TypedHibernate,
     {
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            if let Some(name) = registration.as_ref()
+                && let Some(error) = registered_name_collision(scheduler, name)
+            {
+                return Err(Box::new(error));
+            }
             match registration {
                 Some(name) => crate::spawn_hibernating_typed_gen_server(
                     scheduler,
@@ -2344,10 +2376,10 @@ impl Node {
         let (request, reply) = SpawnChildRequest::new_async(factory);
         self.spawn_child
             .send(request)
-            .map_err(|_| SpawnError::SchedulerGone)?;
+            .map_err(|_| SpawnError::VmStopped)?;
         reply
             .await
-            .map_err(|_| SpawnError::SchedulerGone)?
+            .map_err(|_| SpawnError::AcknowledgementLost)?
             .map_err(map_gen_server_spawn_error)
     }
 
@@ -2358,10 +2390,10 @@ impl Node {
         let (request, reply) = SpawnChildRequest::new_blocking(factory);
         self.spawn_child
             .send(request)
-            .map_err(|_| SpawnError::SchedulerGone)?;
+            .map_err(|_| SpawnError::VmStopped)?;
         reply
             .recv()
-            .map_err(|_| SpawnError::SchedulerGone)?
+            .map_err(|_| SpawnError::AcknowledgementLost)?
             .map_err(map_gen_server_spawn_error)
     }
 
@@ -2394,6 +2426,11 @@ impl Node {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<StartedSupervisor>();
         let thread_pool = Arc::clone(&self.thread_pool);
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            if let Some(name) = spec.name()
+                && let Some(error) = registered_name_collision(scheduler, name)
+            {
+                return Err(Box::new(error));
+            }
             let started = spec
                 .start_with_thread_pool(scheduler, &tokio::runtime::Handle::current(), thread_pool)
                 .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
@@ -2407,16 +2444,22 @@ impl Node {
         self.spawn_child
             .send(request)
             .map_err(|_| SpecError::StartFailed {
-                source: SupervisorStartError::VmStopped,
+                source: SupervisorStartError::Process {
+                    source: SpawnError::VmStopped,
+                },
             })?;
         let lease = reply
             .await
             .map_err(|_| SpecError::StartFailed {
-                source: SupervisorStartError::VmStopped,
+                source: SupervisorStartError::Process {
+                    source: SpawnError::AcknowledgementLost,
+                },
             })?
             .map_err(map_supervisor_spawn_error)?;
         let started = started_rx.await.map_err(|_| SpecError::StartFailed {
-            source: SupervisorStartError::AcknowledgementLost,
+            source: SupervisorStartError::Process {
+                source: SpawnError::AcknowledgementLost,
+            },
         })?;
         let (pid, control) = started
             .wait_async()
@@ -2456,6 +2499,11 @@ impl Node {
         let (started_tx, started_rx) = std::sync::mpsc::channel::<StartedSupervisor>();
         let thread_pool = Arc::clone(&self.thread_pool);
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            if let Some(name) = spec.name()
+                && let Some(error) = registered_name_collision(scheduler, name)
+            {
+                return Err(Box::new(error));
+            }
             let started = spec
                 .start_with_thread_pool(scheduler, &tokio::runtime::Handle::current(), thread_pool)
                 .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
@@ -2467,16 +2515,22 @@ impl Node {
         self.spawn_child
             .send(request)
             .map_err(|_| SpecError::StartFailed {
-                source: SupervisorStartError::VmStopped,
+                source: SupervisorStartError::Process {
+                    source: SpawnError::VmStopped,
+                },
             })?;
         let lease = reply_rx
             .recv()
             .map_err(|_| SpecError::StartFailed {
-                source: SupervisorStartError::VmStopped,
+                source: SupervisorStartError::Process {
+                    source: SpawnError::AcknowledgementLost,
+                },
             })?
             .map_err(map_supervisor_spawn_error)?;
         let started = started_rx.recv().map_err(|_| SpecError::StartFailed {
-            source: SupervisorStartError::AcknowledgementLost,
+            source: SupervisorStartError::Process {
+                source: SpawnError::AcknowledgementLost,
+            },
         })?;
         let (pid, control) = started
             .wait()
@@ -2505,7 +2559,7 @@ impl Node {
     pub async fn spawn_process<H: ProcessHome>(
         &self,
         spec: ProcessSpec<H>,
-    ) -> Result<ProcessHandle, SpawnProcessError> {
+    ) -> Result<ProcessHandle, SpawnError> {
         let lease = H::spawn_leased(self, spec).await?;
         Ok(self.assume_pid_scope(lease.claim()))
     }
@@ -2519,7 +2573,7 @@ impl Node {
     pub fn spawn_process_blocking<H: ProcessHome>(
         &self,
         spec: ProcessSpec<H>,
-    ) -> Result<ProcessHandle, SpawnProcessError> {
+    ) -> Result<ProcessHandle, SpawnError> {
         crate::blocking::run(|| {
             H::spawn_leased_blocking(self, spec).map(|lease| self.assume_pid_scope(lease.claim()))
         })
@@ -2531,29 +2585,29 @@ impl Node {
     fn run_process_spawn_factory_blocking(
         &self,
         factory: SpawnChildFactory,
-    ) -> Result<SpawnChildLease, SpawnProcessError> {
+    ) -> Result<SpawnChildLease, SpawnError> {
         let (request, reply_rx) = SpawnChildRequest::new_blocking(factory);
         self.spawn_child
             .send(request)
-            .map_err(|_| SpawnProcessError::SchedulerGone)?;
+            .map_err(|_| SpawnError::VmStopped)?;
         reply_rx
             .recv()
-            .map_err(|_| SpawnProcessError::SchedulerGone)?
-            .map_err(SpawnProcessError::Spawn)
+            .map_err(|_| SpawnError::AcknowledgementLost)?
+            .map_err(map_spawn_error)
     }
 
     async fn run_process_spawn_factory(
         &self,
         factory: SpawnChildFactory,
-    ) -> Result<SpawnChildLease, SpawnProcessError> {
+    ) -> Result<SpawnChildLease, SpawnError> {
         let (request, reply) = SpawnChildRequest::new_async(factory);
         self.spawn_child
             .send(request)
-            .map_err(|_| SpawnProcessError::SchedulerGone)?;
+            .map_err(|_| SpawnError::VmStopped)?;
         reply
             .await
-            .map_err(|_| SpawnProcessError::SchedulerGone)?
-            .map_err(SpawnProcessError::Spawn)
+            .map_err(|_| SpawnError::AcknowledgementLost)?
+            .map_err(map_spawn_error)
     }
 
     async fn await_init_async(
@@ -2561,18 +2615,18 @@ impl Node {
         lease: SpawnChildLease,
         ack_rx: tokio::sync::oneshot::Receiver<InitAck>,
         init_timeout: Option<Duration>,
-    ) -> Result<SpawnChildLease, SpawnProcessError> {
+    ) -> Result<SpawnChildLease, SpawnError> {
         let ack = match init_timeout {
-            None => ack_rx.await.map_err(|_| SpawnProcessError::SchedulerGone)?,
+            None => ack_rx.await.map_err(|_| SpawnError::AcknowledgementLost)?,
             Some(duration) => match tokio::time::timeout(duration, ack_rx).await {
                 Ok(Ok(ack)) => ack,
-                Ok(Err(_)) => return Err(SpawnProcessError::SchedulerGone),
-                Err(_) => return Err(SpawnProcessError::InitTimeout),
+                Ok(Err(_)) => return Err(SpawnError::AcknowledgementLost),
+                Err(_) => return Err(SpawnError::InitTimeout { timeout: duration }),
             },
         };
         match ack {
             InitAck::Ready => Ok(lease),
-            InitAck::Failed(reason) => Err(SpawnProcessError::InitFailed { reason }),
+            InitAck::Failed(reason) => Err(SpawnError::InitFailed { reason }),
         }
     }
 
@@ -2582,24 +2636,22 @@ impl Node {
         lease: SpawnChildLease,
         ack_rx: std::sync::mpsc::Receiver<InitAck>,
         init_timeout: Option<Duration>,
-    ) -> Result<SpawnChildLease, SpawnProcessError> {
+    ) -> Result<SpawnChildLease, SpawnError> {
         let ack = match init_timeout {
-            None => ack_rx
-                .recv()
-                .map_err(|_| SpawnProcessError::SchedulerGone)?,
+            None => ack_rx.recv().map_err(|_| SpawnError::AcknowledgementLost)?,
             Some(dur) => match ack_rx.recv_timeout(dur) {
                 Ok(ack) => ack,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(SpawnProcessError::InitTimeout);
+                    return Err(SpawnError::InitTimeout { timeout: dur });
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(SpawnProcessError::SchedulerGone);
+                    return Err(SpawnError::AcknowledgementLost);
                 }
             },
         };
         match ack {
             InitAck::Ready => Ok(lease),
-            InitAck::Failed(reason) => Err(SpawnProcessError::InitFailed { reason }),
+            InitAck::Failed(reason) => Err(SpawnError::InitFailed { reason }),
         }
     }
 }
@@ -2608,7 +2660,7 @@ impl ProcessHome for home::AsyncTask {
     fn spawn_leased<'a>(
         node: &'a Node,
         spec: ProcessSpec<Self>,
-    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnProcessError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnError>> + Send + 'a>> {
         Box::pin(async move {
             let ProcessSpec {
                 registration,
@@ -2633,7 +2685,7 @@ impl ProcessHome for home::AsyncTask {
     fn spawn_leased_blocking(
         node: &Node,
         spec: ProcessSpec<Self>,
-    ) -> Result<SpawnChildLease, SpawnProcessError> {
+    ) -> Result<SpawnChildLease, SpawnError> {
         let ProcessSpec {
             registration,
             home,
@@ -2654,12 +2706,14 @@ impl ProcessHome for home::Thread {
     fn spawn_leased<'a>(
         node: &'a Node,
         spec: ProcessSpec<Self>,
-    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnProcessError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnError>> + Send + 'a>> {
         Box::pin(async move {
-            let permit = node
-                .thread_pool
-                .try_acquire()
-                .ok_or(SpawnProcessError::PoolSaturated)?;
+            let permit =
+                node.thread_pool
+                    .try_acquire()
+                    .ok_or_else(|| SpawnError::ThreadPoolSaturated {
+                        ceiling: node.thread_pool.ceiling(),
+                    })?;
             let ProcessSpec {
                 registration,
                 home,
@@ -2684,11 +2738,13 @@ impl ProcessHome for home::Thread {
     fn spawn_leased_blocking(
         node: &Node,
         spec: ProcessSpec<Self>,
-    ) -> Result<SpawnChildLease, SpawnProcessError> {
-        let permit = node
-            .thread_pool
-            .try_acquire()
-            .ok_or(SpawnProcessError::PoolSaturated)?;
+    ) -> Result<SpawnChildLease, SpawnError> {
+        let permit =
+            node.thread_pool
+                .try_acquire()
+                .ok_or_else(|| SpawnError::ThreadPoolSaturated {
+                    ceiling: node.thread_pool.ceiling(),
+                })?;
         let ProcessSpec {
             registration,
             home,
@@ -2715,7 +2771,7 @@ impl ProcessHome for home::Fiber {
     fn spawn_leased<'a>(
         node: &'a Node,
         spec: ProcessSpec<Self>,
-    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnProcessError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnError>> + Send + 'a>> {
         Box::pin(async move {
             let ProcessSpec {
                 registration,
@@ -2744,7 +2800,7 @@ impl ProcessHome for home::Fiber {
     fn spawn_leased_blocking(
         node: &Node,
         spec: ProcessSpec<Self>,
-    ) -> Result<SpawnChildLease, SpawnProcessError> {
+    ) -> Result<SpawnChildLease, SpawnError> {
         let ProcessSpec {
             registration,
             home,
@@ -2798,90 +2854,142 @@ fn map_supervisor_spawn_error(error: ChildSpawnError) -> SpecError {
     };
     let source = match error.downcast::<SupervisorStartError>() {
         Ok(source) => *source,
-        Err(source) => SupervisorStartError::Process { source },
+        Err(source) => SupervisorStartError::Process {
+            source: map_spawn_error(source),
+        },
     };
     SpecError::StartFailed { source }
 }
 
-/// Why [`Node::spawn_process`] did not produce a live process.
-#[derive(Debug)]
-pub enum SpawnProcessError {
-    /// The scheduler's child-spawn channel is closed, or it dropped the reply
-    /// (the VM is gone).
-    SchedulerGone,
-    /// The spawn factory failed on the scheduler thread (a caught panic, or a
-    /// setup error building the process).
-    Spawn(ChildSpawnError),
-    /// The body raised or panicked BEFORE acking init: a typed init failure,
-    /// distinct from a running child that crashed.
-    InitFailed {
-        /// The exact BEAM reason the body failed init with.
-        reason: OwnedTerm,
-    },
-    /// The init timeout elapsed before the body acked. The pid has been killed.
-    InitTimeout,
-    /// The thread-tier pool is at its ceiling: no permit was free to spawn the
-    /// OS thread (a loud correctness bound -- never silent queueing). Retry after
-    /// a thread-tier process exits and returns its permit.
-    PoolSaturated,
-}
-
-impl std::fmt::Display for SpawnProcessError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SchedulerGone => write!(f, "spawn scheduler channel closed"),
-            Self::Spawn(error) => write!(f, "tier process spawn failed: {error}"),
-            Self::InitFailed { reason } => write!(f, "tier process init failed: {reason:?}"),
-            Self::InitTimeout => write!(f, "tier process init timed out (pid killed)"),
-            Self::PoolSaturated => write!(f, "thread tier pool saturated"),
-        }
-    }
-}
-
-impl std::error::Error for SpawnProcessError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Spawn(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
-}
-
-/// Why a [`Node::spawn_gen_server`] failed.
+/// Why a Rust service or receive-loop process could not be spawned.
 #[derive(Debug)]
 pub enum SpawnError {
-    /// The scheduler's child-spawn channel is closed, or it dropped the reply
-    /// (the VM is gone).
-    SchedulerGone,
-    /// The service's constructor or `GenServer::init` callback returned a BEAM
-    /// reason term. The exact term is retained so callers can inspect or relay
-    /// it without parsing an error message.
-    InitFailed {
-        /// The reason returned by the service.
-        reason: EtfTerm,
+    /// The VM stopped accepting child-spawn requests.
+    VmStopped,
+    /// A requested registered name already belongs to a live process or port.
+    AlreadyStarted {
+        /// The name requested by the failed spawn.
+        name: Atom,
+        /// The process or port which retained the name.
+        existing: RegisteredNameOwner,
     },
-    /// The spawn ran but failed (init raised, name already registered, ...).
-    Spawn(ChildSpawnError),
+    /// A service constructor or process body rejected initialization.
+    InitFailed {
+        /// The exact detached DREAM reason, suitable for decoding or relaying.
+        reason: OwnedTerm,
+    },
+    /// A process body exceeded its configured initialization deadline.
+    InitTimeout {
+        /// The exact timeout configured on the process specification.
+        timeout: Duration,
+    },
+    /// A scheduler or initialization reply sender disappeared before replying.
+    AcknowledgementLost,
+    /// The bounded OS-thread home has no free admission permit.
+    ThreadPoolSaturated {
+        /// The configured maximum number of concurrent thread-home processes.
+        ceiling: usize,
+    },
+    /// The OS rejected creation of a process-home thread.
+    ThreadCreation {
+        /// The original operating-system error.
+        source: std::io::Error,
+    },
+    /// The OS rejected allocation of a fiber's coroutine stack.
+    FiberStackAllocation {
+        /// The original stack allocation error.
+        source: std::io::Error,
+    },
+    /// A child factory panicked before it produced a live process.
+    FactoryPanicked {
+        /// The bounded panic payload captured at the scheduler boundary.
+        message: String,
+    },
+    /// A custom factory or lower runtime returned an otherwise opaque error.
+    Other {
+        /// The original typed error, retained for downcasting and diagnostics.
+        source: ChildSpawnError,
+    },
+}
+
+pub(crate) fn map_spawn_error(error: ChildSpawnError) -> SpawnError {
+    let error = match error.downcast::<SpawnError>() {
+        Ok(error) => return *error,
+        Err(error) => error,
+    };
+    let error = match error.downcast::<ChildFactoryPanic>() {
+        Ok(error) => {
+            return SpawnError::FactoryPanicked {
+                message: error.message().to_owned(),
+            };
+        }
+        Err(error) => error,
+    };
+    match error.downcast::<GenServerError<dreamvm_node_substrate::SubstrateError>>() {
+        Ok(error) => match *error {
+            GenServerError::InitFailed { reason } => {
+                let reason = dreamvm_etf::etf_to_dream_unindexed(&reason)
+                    .expect("gen_server startup reasons are representable DREAM terms");
+                SpawnError::InitFailed {
+                    reason: OwnedTerm::from_raw(&reason),
+                }
+            }
+            other => SpawnError::Other {
+                source: Box::new(other),
+            },
+        },
+        Err(source) => SpawnError::Other { source },
+    }
 }
 
 fn map_gen_server_spawn_error(error: ChildSpawnError) -> SpawnError {
-    match error.downcast::<GenServerError<dreamvm_node_substrate::SubstrateError>>() {
-        Ok(error) => match *error {
-            GenServerError::InitFailed { reason } => SpawnError::InitFailed { reason },
-            other => SpawnError::Spawn(Box::new(other)),
-        },
-        Err(error) => SpawnError::Spawn(error),
-    }
+    map_spawn_error(error)
+}
+
+pub(crate) fn registered_name_collision(scheduler: &Scheduler, name: &Atom) -> Option<SpawnError> {
+    let name_index = AtomIndex::pack(name.clone(), 0, 0);
+    scheduler
+        .process_table()
+        .whereis_name(&name_index)
+        .map(|existing| SpawnError::AlreadyStarted {
+            name: name.clone(),
+            existing,
+        })
 }
 
 impl std::fmt::Display for SpawnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SchedulerGone => write!(f, "spawn scheduler channel closed"),
-            Self::InitFailed { reason } => {
-                write!(f, "gen_server init failed: {reason:?}")
+            Self::VmStopped => write!(f, "the VM stopped during process startup"),
+            Self::AlreadyStarted { name, existing } => {
+                write!(
+                    f,
+                    "name `{}` is already owned by {existing:?}",
+                    name.as_str()
+                )
             }
-            Self::Spawn(error) => write!(f, "gen_server spawn failed: {error}"),
+            Self::InitFailed { reason } => {
+                write!(f, "process initialization failed: {reason:?}")
+            }
+            Self::InitTimeout { timeout } => {
+                write!(f, "process initialization exceeded {timeout:?}")
+            }
+            Self::AcknowledgementLost => {
+                write!(f, "the process startup acknowledgement was lost")
+            }
+            Self::ThreadPoolSaturated { ceiling } => {
+                write!(f, "the thread process pool is full (ceiling {ceiling})")
+            }
+            Self::ThreadCreation { source } => {
+                write!(f, "the process thread could not be created: {source}")
+            }
+            Self::FiberStackAllocation { source } => {
+                write!(f, "the fiber stack could not be allocated: {source}")
+            }
+            Self::FactoryPanicked { message } => {
+                write!(f, "the process factory panicked: {message}")
+            }
+            Self::Other { source } => write!(f, "process startup failed: {source}"),
         }
     }
 }
@@ -2889,8 +2997,15 @@ impl std::fmt::Display for SpawnError {
 impl std::error::Error for SpawnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Spawn(error) => Some(error.as_ref()),
-            Self::SchedulerGone | Self::InitFailed { .. } => None,
+            Self::ThreadCreation { source } | Self::FiberStackAllocation { source } => Some(source),
+            Self::Other { source } => Some(source.as_ref()),
+            Self::VmStopped
+            | Self::AlreadyStarted { .. }
+            | Self::InitFailed { .. }
+            | Self::InitTimeout { .. }
+            | Self::AcknowledgementLost
+            | Self::ThreadPoolSaturated { .. }
+            | Self::FactoryPanicked { .. } => None,
         }
     }
 }

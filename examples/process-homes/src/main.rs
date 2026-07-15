@@ -2,9 +2,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::{
-    Child, Deadline, RestartType, SpawnProcessError, SupervisorSpec,
-};
+use dreamvm_native::process::{Child, Deadline, RestartType, SpawnError, SupervisorSpec};
 
 #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
 #[term(tuple)]
@@ -159,7 +157,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     });
     let thread_overflow_rejected = matches!(
         node.spawn_process_blocking(overflow),
-        Err(SpawnProcessError::PoolSaturated)
+        Err(SpawnError::ThreadPoolSaturated { ceiling: 1 })
     );
 
     let async_node = node.clone();

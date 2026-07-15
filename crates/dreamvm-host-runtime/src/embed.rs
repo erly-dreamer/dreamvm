@@ -609,7 +609,7 @@ impl VmConfig {
     /// Set the maximum number of concurrent thread-home processes.
     ///
     /// The default is [`DEFAULT_THREAD_CEILING`]. Once the pool reaches this
-    /// limit, [`Node::spawn_process`] returns `PoolSaturated`. A ceiling of zero
+    /// limit, [`Node::spawn_process`] returns `ThreadPoolSaturated`. A ceiling of zero
     /// disables the thread home while leaving async tasks and fibers available.
     #[must_use]
     pub fn thread_ceiling(mut self, ceiling: usize) -> Self {

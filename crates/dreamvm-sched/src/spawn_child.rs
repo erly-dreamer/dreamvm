@@ -17,6 +17,36 @@ pub type SpawnChildFactory =
 /// A typed failure returned by a child factory.
 pub type ChildSpawnError = Box<dyn std::error::Error + Send + Sync>;
 
+/// A child factory panicked while running on the scheduler thread.
+///
+/// The scheduler catches the unwind so one native child cannot take down the
+/// VM. Higher runtime layers map this typed failure into their public spawn
+/// error without asking callers to parse a diagnostic string.
+#[derive(Debug)]
+pub struct ChildFactoryPanic {
+    message: String,
+}
+
+impl ChildFactoryPanic {
+    pub(crate) fn new(message: String) -> Self {
+        Self { message }
+    }
+
+    /// The bounded panic payload captured at the scheduler boundary.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for ChildFactoryPanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "child factory panicked: {}", self.message)
+    }
+}
+
+impl std::error::Error for ChildFactoryPanic {}
+
 /// Result delivered for a scheduler-owned child spawn.
 pub type SpawnChildResult = Result<SpawnChildLease, ChildSpawnError>;
 

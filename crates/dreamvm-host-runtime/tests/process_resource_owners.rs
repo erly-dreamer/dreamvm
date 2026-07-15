@@ -8,7 +8,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime, SpawnProcessError};
+use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime, SpawnError};
 #[cfg(feature = "beam")]
 use dreamvm_node_substrate::query_kill_process;
 use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwnerError};
@@ -175,8 +175,8 @@ fn async_constructor_panic_revokes_the_owner_and_releases_the_name() {
     );
     assert!(matches!(
         result,
-        Err(SpawnProcessError::Spawn(error))
-            if error.to_string().contains("constructor failed before returning its future")
+        Err(SpawnError::FactoryPanicked { message })
+            if message.contains("constructor failed before returning its future")
     ));
 
     let capability = owner_rx

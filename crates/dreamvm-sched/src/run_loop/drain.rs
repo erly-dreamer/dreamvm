@@ -2330,7 +2330,8 @@ impl Scheduler {
                     .map(|s| (*s).to_owned())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "<non-string panic payload>".to_owned());
-                Err(format!("child factory panicked: {msg}").into())
+                let msg = dreamvm_resources::truncate_panic_message(&msg).to_owned();
+                Err(Box::new(crate::ChildFactoryPanic::new(msg)))
             });
             reply.send(result.map(|pid| crate::SpawnChildLease::new(pid, cleanup.clone())));
         }
