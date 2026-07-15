@@ -1,6 +1,5 @@
 # dreamvm-code-server-cluster
 
-Status: ready
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

@@ -1,6 +1,5 @@
 # dreamvm-logging
 
-Status: ready
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

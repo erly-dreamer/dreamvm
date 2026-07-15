@@ -1,6 +1,5 @@
 # `dreamvm-term`
 
-Status: active foundation crate (layer 4).
 
 ## Purpose
 

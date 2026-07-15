@@ -1,6 +1,5 @@
 # dreamvm-loader
 
-Status: ready
 Layer: 4 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

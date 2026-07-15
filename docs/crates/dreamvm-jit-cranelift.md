@@ -13,7 +13,6 @@ deopts when it differs from the compile-time value. A load or purge in one VM
 therefore invalidates only that VM's cache and generated guards. Sibling
 schedulers share the epoch through their common scheduler environment.
 
-Status: ready
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

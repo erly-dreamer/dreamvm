@@ -1,6 +1,5 @@
 # dreamvm-test-harness
 
-Status: ready
 Layer: exempt -- test infra (per ADR 0001)
 
 ## What this crate is

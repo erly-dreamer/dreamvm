@@ -1,6 +1,5 @@
 # dreamvm-messaging
 
-Status: active
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 

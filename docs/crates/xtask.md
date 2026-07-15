@@ -1,6 +1,5 @@
 # xtask
 
-Status: ready
 Layer: exempt -- dev tooling (per ADR 0001)
 
 ## What this crate is

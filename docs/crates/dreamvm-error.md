@@ -1,6 +1,5 @@
 # dreamvm-error
 
-Status: ready
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

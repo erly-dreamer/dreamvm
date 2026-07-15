@@ -1,6 +1,5 @@
 # dreamvm-test-macro
 
-Status: ready
 Layer: exempt -- proc-macro (compile-time tooling), same stance as
 `dreamvm-nif-derive` / `dreamvm-bif-macro` (ADR 0001). Registered in the
 `layer_excluded_crates` set in `crates/xtask/src/main.rs`.

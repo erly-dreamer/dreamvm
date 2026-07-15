@@ -1,6 +1,5 @@
 # dreamvm-bench (layout reference)
 
-Status: ready
 
 ## Layout decision
 

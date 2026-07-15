@@ -1,6 +1,5 @@
 # dreamvm
 
-Status: ready
 
 Layer: 7
 

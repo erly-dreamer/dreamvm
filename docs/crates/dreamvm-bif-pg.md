@@ -1,6 +1,5 @@
 # dreamvm-bif-pg
 
-Status: ready
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
