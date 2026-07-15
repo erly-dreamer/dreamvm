@@ -234,6 +234,13 @@ let reply = fiber.call(worker_pid, request, Deadline::ms(2_000))?;
 `Fiber::call` monitors the target while it waits. It returns `ServerDown` when
 the target fails and `Timeout` when its deadline expires.
 
+`Fiber::multi_call` sends the same typed request to several pids under one
+shared deadline. It returns one `FiberMultiCallOutcome` per input pid, in input
+order. Repeated pids keep separate slots, and replies arriving out of order do
+not reorder the result. Each slot contains either the decoded reply or the same
+`FiberCallError` a single call would return: the exact server-down reason,
+timeout, unroutable destination, or decoding error.
+
 ## Choose the right destination type
 
 There are two destination families because off-VM calls must also identify the

@@ -19,8 +19,9 @@ use sdk::messaging::{
 };
 use sdk::process::{
     AtomError, AtomTableError, CallError, Child, CompileError, DetachedReplyError, EvalError, Fiber,
-    FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
-    MfaParseError, MultiCallOutcome, NodeDest, NodeDestError, Port, ProcessEffectError,
+    FiberCallError, FiberEvalError, FiberMultiCallOutcome, FiberRecvTimeout,
+    FiberUnroutableDest, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome, NodeDest,
+    NodeDestError, Port, ProcessEffectError,
     ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart,
     SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
     SupervisorStartError, TryRecvError, WaitError, atom, register_native_typed_gen_server,
@@ -607,6 +608,14 @@ pub fn spawned_process_as_destination(process: ProcessHandle) -> NodeDest {
 /// A one-dependency consumer can inspect a multi-call outcome without naming
 /// the lower host-runtime crate.
 pub fn inspect_multi_call<T>(outcome: MultiCallOutcome<T>) -> (NodeDest, Result<T, CallError>) {
+    outcome.into_parts()
+}
+
+/// A one-dependency consumer can inspect the fiber-specific ordered outcome
+/// without naming the lower fiber crate.
+pub fn inspect_fiber_multi_call<T>(
+    outcome: FiberMultiCallOutcome<T>,
+) -> (Pid, Result<T, FiberCallError>) {
     outcome.into_parts()
 }
 

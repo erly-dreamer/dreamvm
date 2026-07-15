@@ -544,7 +544,8 @@ pub mod process {
     // mailbox does not close.
     pub use dreamvm_fiber::{
         CallError as FiberCallError, Deadline, EvalError as FiberEvalError, Fiber,
-        RecvTimeout as FiberRecvTimeout, UnroutableDest as FiberUnroutableDest,
+        MultiCallOutcome as FiberMultiCallOutcome, RecvTimeout as FiberRecvTimeout,
+        UnroutableDest as FiberUnroutableDest,
     };
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
 

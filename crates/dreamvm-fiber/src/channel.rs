@@ -16,6 +16,24 @@ use dreamvm_nif::ExceptionClass;
 use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
+/// One scheduler-side result from a fiber multi-call.
+///
+/// This is the internal hand-off between the scheduler and [`Fiber`](crate::Fiber).
+/// Application code receives [`MultiCallOutcome`](crate::MultiCallOutcome)
+/// instead.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum MultiCallCompletion {
+    /// The server returned this detached reply value.
+    Reply(OffHeapTerm),
+    /// The server could not be monitored or exited with this exact reason.
+    ServerDown(OffHeapTerm),
+    /// The shared deadline elapsed before this server answered.
+    Timeout,
+    /// The runtime cannot route this destination.
+    Unroutable,
+}
+
 /// The result the scheduler provides when resuming a parked fiber operation.
 #[derive(Debug)]
 pub enum Resume {
@@ -72,19 +90,12 @@ pub enum Resume {
     /// The runtime does not provide the routing mechanism required by the call
     /// destination (for example, a remote name in a native-only process kernel).
     CallUnroutable,
-    /// A `multi_call` scatter/gather finished: the poller accumulated every
-    /// reply and failure over the shared deadline (`gen_server:multi_call`
-    /// shape). `replies` carries each answering server + its bare reply term
-    /// (the verb decodes `R::Reply`); `failed` carries the servers that were
-    /// unmonitorable, died, or did not answer in time.
+    /// A `multi_call` scatter/gather finished with one result per input server,
+    /// in input order.
     MultiCallDone {
-        /// `(server, detached bare reply term)` per answered call, in arrival
-        /// order. The reply is carried as an [`OffHeapTerm`] so its backing
-        /// survives the multi-slot gather AND the resume hand-off -- the verb
-        /// decodes `R::Reply` from it while it still owns it.
-        replies: Vec<(Pid, OffHeapTerm)>,
-        /// Servers with no usable reply (noproc / `DOWN` / deadline).
-        failed: Vec<Pid>,
+        /// The server and its complete scheduler-side result. Duplicate input
+        /// pids retain distinct entries.
+        outcomes: Vec<(Pid, MultiCallCompletion)>,
     },
 }
 

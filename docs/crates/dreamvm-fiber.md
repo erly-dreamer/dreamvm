@@ -68,7 +68,7 @@ Fiber processes also use off-heap message queues for the same ownership reason.
   one-shot timers;
 - typed `call` to local or remote pids, local names, and local or remote
   `{Name, Node}`, `global`, and `via` destinations;
-- typed local `multi_call`;
+- typed `multi_call` to local or remote pids;
 - `monitor_nodes`, with typed node-up and node-down deliveries;
 - crash-isolated `eval` and `eval_terms` with a finite deadline, plus `*_mfa`
   forms for a reusable canonical target;
@@ -80,6 +80,9 @@ pid sends, and remote `{Name, Node}` destinations become `REG_SEND` operations.
 `call` uses the same distributed monitor, send, reply-correlation, and
 demonitor paths as BEAM code. A remote registered name stays a name target on
 `MONITOR_P`, `REG_SEND`, and `DEMONITOR_P`; DREAM does not invent a pid for it.
+`multi_call` returns one ordered outcome per input pid, including duplicates,
+and retains the exact server-down reason, timeout, unroutable destination, or
+reply-decoding error for each slot.
 A peer disconnect or remote process exit returns `CallError::ServerDown` with
 the BEAM reason as an `OwnedTerm`; a deadline returns `CallError::Timeout`. A native-only
 runtime returns `CallError::Unroutable` for remote destinations because it has

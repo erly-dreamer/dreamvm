@@ -279,13 +279,18 @@ pub enum FiberPark {
     /// fail). Replies are held detached off-heap so they survive the multi-slot
     /// gather regardless of GC.
     MultiCall {
-        /// Servers still awaited, by correlation ref (the reply tag / `DOWN`
-        /// ref). Drained as each answers.
-        pending: Vec<(ErlRef, ErlPid)>,
-        /// Answered servers + their (detached) bare reply term, in arrival order.
-        replies: Vec<(ErlPid, dreamvm_term::OffHeapTerm)>,
-        /// Servers that failed up front (unmonitorable) or via `DOWN` / deadline.
-        failed: Vec<ErlPid>,
+        /// Input servers in caller order. Repeated pids retain separate slots.
+        servers: Vec<ErlPid>,
+        /// Slots still awaited, by input index, correlation ref, and server.
+        pending: Vec<(usize, ErlRef, ErlPid)>,
+        /// Answered slots and their detached bare reply terms.
+        replies: Vec<(usize, dreamvm_term::OffHeapTerm)>,
+        /// Slots whose server monitor produced an exact `DOWN` reason.
+        server_down: Vec<(usize, dreamvm_term::OffHeapTerm)>,
+        /// Slots whose destinations could not be routed by this runtime.
+        unroutable: Vec<usize>,
+        /// Slots still pending when the shared deadline elapsed.
+        timed_out: Vec<usize>,
         /// Absolute monotonic-ms deadline shared by the whole gather, or `None`
         /// for `infinity`. Checked per poll (like [`RecvAny`](Self::RecvAny)); on
         /// expiry every still-`pending` server fails.

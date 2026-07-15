@@ -129,10 +129,20 @@ impl Scheduler {
         if observable_exit {
             self.interrupt_trap_with_exit_signal(pid);
         } else if wake_eligible || runnable {
+            // Monitor DOWN and trapping-link EXIT arrive as signals. A fiber
+            // has no interpreter receive loop to fold them before its parked
+            // operation scans the mailbox, so do that owner-thread work at
+            // the wake boundary. Without this step a gen_call or multi_call
+            // awakened by its server's real exit polls once against an empty
+            // mailbox and becomes event-idle forever with the DOWN still
+            // queued as a signal.
+            self.drain_native_process_signals(pid);
             if let Some(process) = self.kernel.table.get_mut(pid) {
                 process.status = ProcessStatus::TrapWaiting;
             }
-            self.kernel.table.publish_pending_trap(pid);
+            if self.kernel.table.get(pid).is_some() {
+                self.kernel.table.publish_pending_trap(pid);
+            }
         }
         true
     }
@@ -5754,22 +5764,37 @@ impl Scheduler {
                 FiberDeliver::CallUnroutable => Resume::CallUnroutable,
             }),
             FiberPark::MultiCall {
+                servers,
                 mut pending,
                 mut replies,
-                mut failed,
+                mut server_down,
+                unroutable,
+                mut timed_out,
                 deadline_abs,
             } => {
                 // Shared-deadline check, per poll (like RecvAny -- no wheel timer):
                 // every still-pending server fails.
                 if deadline_abs.is_some_and(|d| now >= d) {
-                    for (mref, server) in pending.drain(..) {
-                        self.kernel.table.demonitor(pid, &server, &MonitorRef(mref), true);
-                        failed.push(server);
+                    for (index, mref, server) in pending.drain(..) {
+                        self.cleanup_fiber_gen_call_monitor(
+                            pid,
+                            &FiberCallTarget::Pid(server),
+                            mref,
+                            true,
+                            true,
+                        );
+                        timed_out.push(index);
                     }
                 }
                 if pending.is_empty() {
                     self.kernel.table.clear_fiber_wake(pid);
-                    return Some(build_multi_call_done(replies, failed));
+                    return Some(build_multi_call_done(
+                        servers,
+                        replies,
+                        server_down,
+                        unroutable,
+                        timed_out,
+                    ));
                 }
                 // Drain the next matched reply / DOWN off the shared await.
                 let resolution = {
@@ -5799,36 +5824,54 @@ impl Scheduler {
                         token,
                     );
                     if let Some((mref, matched)) = split_gen_call_match(&unwrap_ok_reply(reply))
-                        && let Some(pos) = pending.iter().position(|(r, _)| r == &mref)
+                        && let Some(pos) = pending.iter().position(|(_, r, _)| r == &mref)
                     {
-                        let (mref, server) = pending.remove(pos);
+                        let (index, mref, server) = pending.remove(pos);
                         match matched {
                             // A DOWN already consumed the monitor.
-                            MultiMatch::Down => failed.push(server),
+                            MultiMatch::Down(reason) => server_down.push((
+                                index,
+                                dreamvm_term::OffHeapTerm::detach(&reason),
+                            )),
                             MultiMatch::Reply(body) => {
-                                self.kernel.table.demonitor(pid, &server, &MonitorRef(mref), true);
-                                replies.push((server, dreamvm_term::OffHeapTerm::detach(&body)));
+                                self.cleanup_fiber_gen_call_monitor(
+                                    pid,
+                                    &FiberCallTarget::Pid(server),
+                                    mref,
+                                    true,
+                                    true,
+                                );
+                                replies.push((index, dreamvm_term::OffHeapTerm::detach(&body)));
                             }
                         }
                     }
                 }
                 if pending.is_empty() {
                     self.kernel.table.clear_fiber_wake(pid);
-                    Some(build_multi_call_done(replies, failed))
+                    Some(build_multi_call_done(
+                        servers,
+                        replies,
+                        server_down,
+                        unroutable,
+                        timed_out,
+                    ))
                 } else {
                     // Re-arm the scan on the shrunk ref set (Matched cleared it) +
                     // re-park; the deadline stays the same absolute instant.
                     let refs = pending
                         .iter()
-                        .map(|(r, _)| DreamRef::new(r.clone()))
+                        .map(|(_, r, _)| DreamRef::new(r.clone()))
                         .collect();
                     self.install_fiber_ref_await(pid, refs);
                     self.kernel.table
                         .get_mut(pid)?
                         .set_fiber_park(FiberPark::MultiCall {
+                            servers,
                             pending,
                             replies,
-                            failed,
+                            server_down,
+                            unroutable,
+                            timed_out,
                             deadline_abs,
                         });
                     // More than one reply may already be queued. A consumed
@@ -6303,27 +6346,37 @@ impl Scheduler {
         req: Term,
         deadline_ms: Option<u64>,
     ) {
-        let mut pending: Vec<(ErlRef, ErlPid)> = Vec::with_capacity(servers.len());
-        let mut failed: Vec<ErlPid> = Vec::new();
+        let mut input_servers = Vec::with_capacity(servers.len());
+        let mut pending: Vec<(usize, ErlRef, ErlPid)> = Vec::with_capacity(servers.len());
+        let mut server_down = Vec::new();
+        let mut unroutable = Vec::new();
         for server in servers {
             // `multi_call` addresses servers by pid, so resolution never needs
             // whereis -- an unresolvable term is skipped defensively.
             let Ok(FiberCallTarget::Pid(server_pid)) = self.resolve_fiber_dest(&server) else {
                 continue;
             };
+            let index = input_servers.len();
+            input_servers.push(server_pid.clone());
             match self.wire_out_gen_call(
                 pid,
                 &FiberCallTarget::Pid(server_pid.clone()),
                 req.clone(),
             ) {
-                Some(mref) => pending.push((mref, server_pid)),
-                None => failed.push(server_pid),
+                Some(mref) => pending.push((index, mref, server_pid)),
+                None if self.kernel.table.is_local_node(server_pid.node()) => {
+                    let reason = Term::atom(
+                        erly_symbols::Atom::from_utf8(b"noproc").expect("static ascii atom"),
+                    );
+                    server_down.push((index, dreamvm_term::OffHeapTerm::detach(&reason)));
+                }
+                None => unroutable.push(index),
             }
         }
         let deadline_abs = deadline_ms.map(|ms| dreamvm_timer::now_ms().saturating_add(ms));
         let refs: Vec<DreamRef> = pending
             .iter()
-            .map(|(r, _)| DreamRef::new(r.clone()))
+            .map(|(_, r, _)| DreamRef::new(r.clone()))
             .collect();
         if !refs.is_empty() {
             self.install_fiber_ref_await(pid, refs);
@@ -6335,9 +6388,12 @@ impl Scheduler {
         }
         if let Some(proc) = self.kernel.table.get_mut(pid) {
             proc.set_fiber_park(FiberPark::MultiCall {
+                servers: input_servers,
                 pending,
                 replies: Vec::new(),
-                failed,
+                server_down,
+                unroutable,
+                timed_out: Vec::new(),
                 deadline_abs,
             });
         }
@@ -7605,7 +7661,7 @@ enum MultiMatch {
     /// A gen_call reply `{Mref, Reply}` -- the bare `Reply` body.
     Reply(Term),
     /// A monitor `{'DOWN', Mref, ..}` -- the server died mid-call.
-    Down,
+    Down(Term),
 }
 
 /// Split a `multi_call` gather match (the A5 `{ok, _}` wrap already stripped)
@@ -7620,7 +7676,10 @@ fn split_gen_call_match(msg: &Term) -> Option<(ErlRef, MultiMatch)> {
         && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")
         && let ReprView::Ref(r) = elems[1].view()
     {
-        return Some((r.inner().clone(), MultiMatch::Down));
+        return Some((
+            r.inner().clone(),
+            MultiMatch::Down(elems[4].clone()),
+        ));
     }
     // {Mref, Reply} -- ref at element 0.
     if elems.len() == 2
@@ -7635,15 +7694,39 @@ fn split_gen_call_match(msg: &Term) -> Option<(ErlRef, MultiMatch)> {
 /// to their term-level pids (the replies stay [`dreamvm_term::OffHeapTerm`] so
 /// their backing survives the resume hand-off into the verb).
 fn build_multi_call_done(
-    replies: Vec<(ErlPid, dreamvm_term::OffHeapTerm)>,
-    failed: Vec<ErlPid>,
+    servers: Vec<ErlPid>,
+    replies: Vec<(usize, dreamvm_term::OffHeapTerm)>,
+    server_down: Vec<(usize, dreamvm_term::OffHeapTerm)>,
+    unroutable: Vec<usize>,
+    timed_out: Vec<usize>,
 ) -> Resume {
+    use dreamvm_fiber::channel::MultiCallCompletion;
+
+    let mut completions: Vec<Option<MultiCallCompletion>> =
+        std::iter::repeat_with(|| None).take(servers.len()).collect();
+    for (index, reply) in replies {
+        completions[index] = Some(MultiCallCompletion::Reply(reply));
+    }
+    for (index, reason) in server_down {
+        completions[index] = Some(MultiCallCompletion::ServerDown(reason));
+    }
+    for index in unroutable {
+        completions[index] = Some(MultiCallCompletion::Unroutable);
+    }
+    for index in timed_out {
+        completions[index] = Some(MultiCallCompletion::Timeout);
+    }
     Resume::MultiCallDone {
-        replies: replies
+        outcomes: servers
             .into_iter()
-            .map(|(p, t)| (DreamPid::new(p), t))
+            .zip(completions)
+            .map(|(pid, completion)| {
+                (
+                    DreamPid::new(pid),
+                    completion.expect("every fiber multi-call slot must complete"),
+                )
+            })
             .collect(),
-        failed: failed.into_iter().map(DreamPid::new).collect(),
     }
 }
 

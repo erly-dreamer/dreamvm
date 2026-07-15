@@ -51,7 +51,7 @@ use erly_symbols::{Atom, AtomError, Mfa, NodeName, Pid, Ref};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::channel::{self, Desire, Resume};
+use crate::channel::{self, Desire, MultiCallCompletion, Resume};
 use crate::future::FiberOutcome;
 
 /// A relative deadline for the deadline-bearing receive verbs
@@ -151,6 +151,34 @@ impl std::error::Error for CallError {
             Self::Decode(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+/// One server's result from [`Fiber::multi_call`].
+///
+/// Multi-call returns one outcome per input pid in the same order, including
+/// repeated pids. Each failure keeps the same [`CallError`] information as an
+/// individual [`Fiber::call`].
+#[derive(Debug)]
+pub struct MultiCallOutcome<T> {
+    destination: Pid,
+    result: Result<T, CallError>,
+}
+
+impl<T> MultiCallOutcome<T> {
+    /// The server this outcome belongs to.
+    pub fn destination(&self) -> &Pid {
+        &self.destination
+    }
+
+    /// Borrow the decoded reply or its complete call failure.
+    pub fn result(&self) -> Result<&T, &CallError> {
+        self.result.as_ref()
+    }
+
+    /// Consume the outcome into its server pid and reply result.
+    pub fn into_parts(self) -> (Pid, Result<T, CallError>) {
+        (self.destination, self.result)
     }
 }
 
@@ -725,20 +753,15 @@ impl<'y> Fiber<'y> {
     ///
     /// Each server gets its own gen_call wire-out ([`call`](Self::call)'s
     /// machinery); the scheduler accumulates replies across polls and
-    /// demonitors each server as it answers.
-    /// Returns `(replies, failed)`: `replies` pairs each answering server with
-    /// its decoded `R::Reply` (arrival order); `failed` lists the servers that
-    /// were unmonitorable (dead), died mid-call (a `DOWN`), missed the deadline,
-    /// or answered a shape that did not decode. `servers` are addressed by
-    /// pid. The owning scheduler classifies each destination against the VM's
-    /// complete local identity (including an embedded wire alias) and uses
-    /// distribution for genuinely remote pids when available.
+    /// demonitors each server as it answers. The returned outcomes follow
+    /// `servers` in input order, including duplicates. A failure retains its
+    /// exact server-down reason, timeout, routing, or reply-decoding error.
     pub fn multi_call<R: Request>(
         &mut self,
         servers: &[Pid],
         req: R,
         deadline: Deadline,
-    ) -> (Vec<(Pid, R::Reply)>, Vec<Pid>) {
+    ) -> Vec<MultiCallOutcome<R::Reply>> {
         let servers = servers
             .iter()
             .map(|pid| Term::pid(DreamPid::new(pid.clone())))
@@ -751,21 +774,27 @@ impl<'y> Fiber<'y> {
         });
         self.yielder.suspend(());
         match channel::take_resume() {
-            Resume::MultiCallDone { replies, failed } => {
-                let mut good = Vec::with_capacity(replies.len());
-                let mut bad: Vec<Pid> = failed.into_iter().map(|pid| pid.inner().clone()).collect();
-                for (pid, reply) in replies {
-                    // `reply` (an OffHeapTerm) owns its backing here on the stack,
-                    // so the decode view is sound.
-                    match TermRef::new(reply.as_term()).decode::<R::Reply>() {
-                        Ok(reply) => good.push((pid.inner().clone(), reply)),
-                        // A reply that does not decode is a failed call (the
-                        // server answered a shape the caller does not expect).
-                        Err(_) => bad.push(pid.inner().clone()),
+            Resume::MultiCallDone { outcomes } => outcomes
+                .into_iter()
+                .map(|(pid, completion)| {
+                    let result = match completion {
+                        MultiCallCompletion::Reply(reply) => TermRef::new(reply.as_term())
+                            .decode::<R::Reply>()
+                            .map_err(CallError::Decode),
+                        MultiCallCompletion::ServerDown(reason) => {
+                            Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
+                        }
+                        MultiCallCompletion::Timeout => Err(CallError::Timeout),
+                        MultiCallCompletion::Unroutable => {
+                            Err(CallError::Unroutable(UnroutableDest))
+                        }
+                    };
+                    MultiCallOutcome {
+                        destination: pid.inner().clone(),
+                        result,
                     }
-                }
-                (good, bad)
-            }
+                })
+                .collect(),
             other => unreachable!("multi_call resumed with {other:?}, expected MultiCallDone"),
         }
     }

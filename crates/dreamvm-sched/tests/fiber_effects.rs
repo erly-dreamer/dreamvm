@@ -36,6 +36,13 @@ struct Pong {
     seq: u32,
 }
 
+#[derive(Encode, Debug)]
+#[term(tuple)]
+struct WrongPong {
+    seq: u32,
+    extra: u32,
+}
+
 impl Request for Ping {
     type Reply = Pong;
 }
@@ -1418,13 +1425,137 @@ fn dropping_parked_remote_call_after_flush_queues_demonitor() {
     assert_eq!(demonitors[0].ref_, monitor.ref_);
 }
 
+#[test]
+fn dropping_parked_multi_call_removes_every_local_monitor() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let first = sched.process_table_mut().spawn(SpawnOpts::default());
+    let second = sched.process_table_mut().spawn(SpawnOpts::default());
+    let servers = [first.clone(), second.clone()];
+
+    let client = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("multi-drop-local"), move |fiber| {
+            let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        let monitored = |server: &erly_symbols::Pid| {
+            sched
+                .process_table()
+                .get(server)
+                .and_then(|process| process.rare_opt())
+                .is_some_and(|rare| !rare.monitors_in.is_empty())
+        };
+        if monitored(&first) && monitored(&second) {
+            break;
+        }
+    }
+
+    sched
+        .process_table_mut()
+        .exit_process(&client, ExitReason::Kill);
+    for server in [&first, &second] {
+        assert!(
+            sched
+                .process_table()
+                .get(server)
+                .and_then(|process| process.rare_opt())
+                .is_none_or(|rare| rare.monitors_in.is_empty()),
+            "dropping the gathering fiber must remove every local monitor"
+        );
+    }
+}
+
+#[test]
+fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let first = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 53, 0, 1);
+    let second = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 54, 0, 1);
+    let servers = [first, second];
+
+    let client = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("multi-drop-remote"), move |fiber| {
+            let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if sched.process_table().pending_dist_monitors.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(sched.process_table().pending_dist_sends.len(), 2);
+
+    sched
+        .process_table_mut()
+        .exit_process(&client, ExitReason::Kill);
+    assert!(sched.process_table().pending_dist_monitors.is_empty());
+    assert!(sched.process_table().pending_dist_sends.is_empty());
+    assert!(sched.process_table().pending_dist_demonitors.is_empty());
+}
+
+#[test]
+fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let first = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 55, 0, 1);
+    let second = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 56, 0, 1);
+    let servers = [first, second];
+
+    let client = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("multi-drop-remote-flushed"), move |fiber| {
+            let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if sched.process_table().pending_dist_monitors.len() == 2 {
+            break;
+        }
+    }
+    let monitors = sched.process_table_mut().take_pending_dist_monitors();
+    assert_eq!(monitors.len(), 2);
+    assert_eq!(sched.process_table_mut().take_pending_dist_sends().len(), 2);
+
+    sched
+        .process_table_mut()
+        .exit_process(&client, ExitReason::Kill);
+    let demonitors = sched.process_table_mut().take_pending_dist_demonitors();
+    assert_eq!(demonitors.len(), 2);
+    for monitor in monitors {
+        assert!(
+            demonitors
+                .iter()
+                .any(|demonitor| demonitor.ref_ == monitor.ref_),
+            "every flushed remote monitor needs a matching DEMONITOR_P"
+        );
+    }
+}
+
 /// Read the `$gen_call` envelope from `server`'s mailbox, and answer it to
 /// `client` through the REAL ReplyTo wire (`{Mref, Pong}`).
-fn answer(sched: &mut Scheduler, server: &erly_symbols::Pid, client: &erly_symbols::Pid, seq: u32) {
+fn answer_at<T: Encode + ?Sized>(
+    sched: &mut Scheduler,
+    server: &erly_symbols::Pid,
+    client: &erly_symbols::Pid,
+    mailbox_index: usize,
+    reply: &T,
+) {
     let envelope = sched
         .process_table()
         .get(server)
-        .and_then(|p| p.inbox.peek_all().first().cloned())
+        .and_then(|p| p.inbox.peek_all().get(mailbox_index).cloned())
         .expect("the server received a $gen_call envelope");
     let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope)) {
         Delivery::Call { msg, from } => {
@@ -1434,7 +1565,7 @@ fn answer(sched: &mut Scheduler, server: &erly_symbols::Pid, client: &erly_symbo
         _ => panic!("the scattered request must classify as Delivery::Call"),
     };
     let (_target, reply_msg) = from
-        .into_unscoped_reply_message(&Pong { seq })
+        .into_unscoped_reply_message(reply)
         .expect("the raw test envelope produces an unbound reply");
     assert!(
         sched.process_table_mut().deliver_routed(client, reply_msg),
@@ -1450,15 +1581,26 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
     // Two plain-process servers.
     let s1 = sched.process_table_mut().spawn(SpawnOpts::default());
     let s2 = sched.process_table_mut().spawn(SpawnOpts::default());
-    let servers = [s1.clone(), s2.clone()];
+    let servers = [s1.clone(), s2.clone(), s1.clone()];
+    let expected_servers = servers.clone();
 
     let body = move |fib: &mut Fiber| -> FiberOutcome {
-        let (replies, failed) = fib.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
-        assert!(failed.is_empty(), "both servers answered: {failed:?}");
-        assert_eq!(replies.len(), 2, "one reply per server");
-        assert!(
-            replies.iter().all(|(_, pong)| *pong == Pong { seq: 7 }),
-            "every gathered reply decodes to the typed Pong"
+        let outcomes = fib.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
+        let actual: Vec<_> = outcomes
+            .into_iter()
+            .map(|outcome| {
+                let (server, result) = outcome.into_parts();
+                (server, result.expect("every server answered"))
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                (expected_servers[0].clone(), Pong { seq: 1 }),
+                (expected_servers[1].clone(), Pong { seq: 2 }),
+                (expected_servers[2].clone(), Pong { seq: 3 }),
+            ],
+            "outcomes follow input order even when replies arrive out of order and a pid repeats"
         );
         Ok(normal_result_term())
     };
@@ -1477,24 +1619,232 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
                 .get(s)
                 .is_some_and(|p| !p.inbox.peek_all().is_empty())
         };
-        if has(&s1) && has(&s2) {
+        if sched
+            .process_table()
+            .get(&s1)
+            .is_some_and(|p| p.inbox.peek_all().len() == 2)
+            && has(&s2)
+        {
             scattered = true;
             break;
         }
     }
     assert!(scattered, "the scatter never reached both servers");
 
-    // Answer both; the fiber gathers them across polls.
-    answer(&mut sched, &s1, &client, 7);
-    answer(&mut sched, &s2, &client, 7);
+    // Answer in a different order from the input. The gather still reports
+    // one slot per input position, including both calls to s1.
+    answer_at(&mut sched, &s1, &client, 1, &Pong { seq: 3 });
+    answer_at(&mut sched, &s2, &client, 0, &Pong { seq: 2 });
+    answer_at(&mut sched, &s1, &client, 0, &Pong { seq: 1 });
 
     let (reason, _val) = drive_until_exit(&mut sched, &client, 200_000)
         .expect("the fiber must complete once both replies arrive");
     assert_eq!(
         reason,
         ExitReason::Normal,
-        "multi_call gathered both typed replies"
+        "multi_call gathered every typed reply in input order"
     );
+}
+
+#[test]
+fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 12_000_000);
+
+    let missing = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .exit_process(&missing, ExitReason::Normal);
+    let doomed = sched.process_table_mut().spawn(SpawnOpts::default());
+    let bad_reply = sched.process_table_mut().spawn(SpawnOpts::default());
+    let servers = [missing.clone(), doomed.clone(), bad_reply.clone()];
+    let expected_servers = servers.clone();
+
+    let body = move |fib: &mut Fiber| -> FiberOutcome {
+        let mut outcomes = fib
+            .multi_call(&servers, Ping { seq: 7 }, Deadline::infinity())
+            .into_iter();
+
+        let (server, result) = outcomes.next().expect("missing slot").into_parts();
+        assert_eq!(server, expected_servers[0]);
+        let Err(CallError::ServerDown(reason)) = result else {
+            panic!("a dead local pid must return ServerDown(noproc): {result:?}");
+        };
+        assert!(matches!(
+            reason.borrow().raw().view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "noproc"
+        ));
+
+        let (server, result) = outcomes.next().expect("doomed slot").into_parts();
+        assert_eq!(server, expected_servers[1]);
+        let Err(CallError::ServerDown(reason)) = result else {
+            panic!("the exiting server must return its exact reason: {result:?}");
+        };
+        assert!(matches!(
+            reason.borrow().raw().view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "shutdown"
+        ));
+
+        let (server, result) = outcomes.next().expect("decode slot").into_parts();
+        assert_eq!(server, expected_servers[2]);
+        assert!(matches!(result, Err(CallError::Decode(_))));
+        assert!(outcomes.next().is_none());
+        Ok(normal_result_term())
+    };
+    let client = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("multi-errors"), body).expect("stack alloc"),
+    );
+
+    for _ in 0..40_000 {
+        let _ = sched.run_one();
+        let doomed_received = sched
+            .process_table()
+            .get(&doomed)
+            .is_some_and(|p| !p.inbox.peek_all().is_empty());
+        let bad_received = sched
+            .process_table()
+            .get(&bad_reply)
+            .is_some_and(|p| !p.inbox.peek_all().is_empty());
+        if doomed_received && bad_received {
+            break;
+        }
+    }
+    assert!(
+        sched
+            .process_table()
+            .get(&doomed)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| !rare.monitors_in.is_empty()),
+        "multi-call must monitor a live server before sending"
+    );
+    sched
+        .process_table_mut()
+        .exit_process(&doomed, ExitReason::Abnormal(atom_b(b"shutdown")));
+    for _ in 0..1_000 {
+        let _ = sched.run_one();
+        if sched
+            .process_table()
+            .get(&client)
+            .is_some_and(|process| process.pending_signal_len() == 0)
+        {
+            break;
+        }
+    }
+    answer_at(
+        &mut sched,
+        &bad_reply,
+        &client,
+        0,
+        &WrongPong { seq: 7, extra: 1 },
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &client, 200_000)
+        .expect("every multi-call failure must complete its input slot");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_multi_call_reports_timeout_for_each_unanswered_input() {
+    let (mut sched, _sibling_mod) = build_fiber_sched();
+    let silent = sched.process_table_mut().spawn(SpawnOpts::default());
+    let servers = [silent.clone(), silent.clone()];
+
+    let body = move |fib: &mut Fiber| -> FiberOutcome {
+        let outcomes = fib.multi_call(&servers, Ping { seq: 7 }, Deadline::ms(0));
+        assert_eq!(outcomes.len(), 2, "a repeated pid still owns two slots");
+        for outcome in outcomes {
+            let (server, result) = outcome.into_parts();
+            assert_eq!(server, silent);
+            assert!(matches!(result, Err(CallError::Timeout)));
+        }
+        Ok(normal_result_term())
+    };
+    let client = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("multi-timeout"), body).expect("stack alloc"),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &client, 200_000)
+        .expect("the zero-deadline multi-call must complete");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_multi_call_empty_input_completes_immediately() {
+    let (mut sched, _sibling_mod) = build_fiber_sched();
+    let body = |fib: &mut Fiber| -> FiberOutcome {
+        let outcomes = fib.multi_call::<Ping>(&[], Ping { seq: 7 }, Deadline::infinity());
+        assert!(outcomes.is_empty());
+        Ok(normal_result_term())
+    };
+    let client = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("multi-empty"), body).expect("stack alloc"),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &client, 20_000)
+        .expect("an empty multi-call must not park indefinitely");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 52, 0, 1);
+    let expected_remote = remote.clone();
+
+    let client = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("multi-remote-down"), move |fib| {
+            let outcomes = fib.multi_call(
+                std::slice::from_ref(&expected_remote),
+                Ping { seq: 7 },
+                Deadline::infinity(),
+            );
+            let (server, result) = outcomes
+                .into_iter()
+                .next()
+                .expect("remote slot")
+                .into_parts();
+            assert_eq!(server, expected_remote);
+            let Err(CallError::ServerDown(reason)) = result else {
+                panic!("BEAM distribution failure must be ServerDown: {result:?}");
+            };
+            assert!(matches!(
+                reason.borrow().raw().view(),
+                ReprView::Atom(atom) if atom.atom().as_str() == "noconnection"
+            ));
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if !sched.process_table().pending_dist_monitors.is_empty() {
+            break;
+        }
+    }
+    let monitor = sched
+        .process_table_mut()
+        .take_pending_dist_monitors()
+        .pop()
+        .expect("remote multi-call monitor queued");
+    let _request = sched.process_table_mut().take_pending_dist_sends();
+    let down = Term::tuple(vec![
+        atom_b(b"DOWN"),
+        Term::reference(dreamvm_term::Ref::new(monitor.ref_)),
+        atom_b(b"process"),
+        Term::pid(DreamPid::new(remote)),
+        atom_b(b"noconnection"),
+    ]);
+    assert!(sched.process_table_mut().deliver_routed(&client, down));
+
+    let (reason, _) = drive_until_exit(&mut sched, &client, 200_000)
+        .expect("noconnection must complete the remote slot");
+    assert_eq!(reason, ExitReason::Normal);
 }
 
 fn atom_b(s: &[u8]) -> Term {

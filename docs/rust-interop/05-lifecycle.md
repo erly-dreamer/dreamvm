@@ -18,6 +18,7 @@ selection and supervision setup, see [Where Rust code runs](01-tiers.md).
 | Typed BEAM import | Declared Rust return type | `ImportError` |
 | `Node::call` | `Request::Reply` | `CallError` |
 | `Node::multi_call` | Ordered `MultiCallOutcome` values | One `CallError` per failed destination |
+| `Fiber::multi_call` | Ordered `FiberMultiCallOutcome` values | One `FiberCallError` per input pid |
 | `ProcessHandle::wait` | Exact BEAM monitor reason | `WaitError` if the VM closes first or the completion route is invalid |
 | `ProcessSpec` body | `Ok(())` exits `normal` | `Err(ExitReason)` exits the process |
 | `Node::spawn_supervisor` | Settled initial tree | `SpecError::StartFailed` with a typed cause |
@@ -132,10 +133,17 @@ so sharing an existing collection does not require a second allocation or a
 manual clone loop.
 
 The result keeps the full `CallError`, including resolution, destination,
-timeout, VM shutdown, invalid-reply, and decode failures. `multi_call_blocking` has
-the same ordered shape, but `global` and `via` destinations return
+timeout, VM shutdown, invalid-reply, and decode failures. `multi_call_blocking`
+has the same ordered shape, but `global` and `via` destinations return
 `CallError::Destination(NodeDestError::NeedsAsyncResolver)` because registry
 lookup requires the async BEAM resolver.
+
+Inside a scheduler-owned process, `Fiber::multi_call` provides the same
+ordered, one-outcome-per-input contract for pids. Its
+`FiberMultiCallOutcome` keeps repeated pids distinct and retains the exact
+`FiberCallError` for each slot. A remote connection failure in a BEAM runtime
+is `ServerDown(noconnection)`; the same remote pid is `Unroutable` in a
+native-only runtime because no distribution driver is present.
 
 Server exit is a process-lifecycle outcome, not a `BeamException`: exceptions
 describe BEAM code that raised inside an eval or import. `Node::call` and

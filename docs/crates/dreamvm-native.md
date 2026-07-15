@@ -152,6 +152,11 @@ The blocking form reports `global` and `via` destinations as
 `NodeDestError::NeedsAsyncResolver`; it does not hide them among generic
 non-repliers.
 
+`Fiber::multi_call` is the scheduler-owned counterpart for pid destinations.
+It returns an ordered `Vec<FiberMultiCallOutcome<_>>`, including one slot for
+each repeated pid, and keeps the same exact `FiberCallError` information as an
+individual fiber call.
+
 When a service may be started again, describe it with `ServiceSpec` and start
 it through `Node::spawn_service` or `Child::service`. `typed` accepts a factory
 that returns either the service or `Result<T, E>` with an encodable error. Raw

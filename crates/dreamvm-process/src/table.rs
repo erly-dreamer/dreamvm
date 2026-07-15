@@ -6178,15 +6178,28 @@ impl ProcessTable {
         // the daemon drains the monitor/request queues. Cancel those unsent
         // halves together. Once the queues have drained, DreamNode's ordinary
         // watcher-exit walk owns the distributed DEMONITOR_P cleanup instead.
-        let abandoned_remote_call = self.processes.get(pid).and_then(|proc| {
-            let FiberPark::GenCall { reply_ref, server } = proc.fiber_park()? else {
-                return None;
-            };
-            (!self.is_local_node(server.node())).then(|| (reply_ref.clone(), server.clone()))
-        });
-        if let Some((reply_ref, server)) = abandoned_remote_call
-            && !self.cancel_pending_dist_gen_call(pid, &server, &reply_ref)
-        {
+        let abandoned_remote_calls: Vec<_> = self
+            .processes
+            .get(pid)
+            .and_then(|proc| proc.fiber_park())
+            .map(|park| match park {
+                FiberPark::GenCall { reply_ref, server } if !self.is_local_node(server.node()) => {
+                    vec![(reply_ref.clone(), server.clone())]
+                }
+                FiberPark::MultiCall { pending, .. } => pending
+                    .iter()
+                    .filter(|(_, _, server)| !self.is_local_node(server.node()))
+                    .map(|(_, reply_ref, server)| {
+                        (reply_ref.clone(), FiberCallTarget::Pid(server.clone()))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        for (reply_ref, server) in abandoned_remote_calls {
+            if self.cancel_pending_dist_gen_call(pid, &server, &reply_ref) {
+                continue;
+            }
             // The setup already reached the daemon. Use the canonical
             // distributed demonitor queue; the daemon removes the
             // connection-side local-monitor entry and emits DEMONITOR_P.
