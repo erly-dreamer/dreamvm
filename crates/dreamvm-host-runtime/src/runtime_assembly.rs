@@ -1,0 +1,51 @@
+//! Internal composition seams for runtime crates above `dreamvm-host-runtime`.
+//!
+//! Application code uses subsystem-specific configuration such as
+//! `dreamvm_node::VmConfigNodeExt`. This module is public only so a higher
+//! workspace layer can attach that subsystem without putting type-erased
+//! assembly methods on [`VmConfig`](crate::VmConfig) or [`Node`](crate::Node).
+
+#[cfg(feature = "beam")]
+use crate::{Node, SchedulerRuntimeService, ThreadTierPool, VmConfig};
+
+/// Attach one VM-local runtime service factory.
+///
+/// The factory runs on the scheduler thread after the VM substrate is wired
+/// and before OTP applications start. Its error becomes
+/// [`BootError::RuntimeService`](crate::BootError::RuntimeService). The factory
+/// owns cleanup of resources it creates before returning an error.
+#[cfg(feature = "beam")]
+pub fn attach_runtime_service<F, S, E>(config: VmConfig, factory: F) -> VmConfig
+where
+    F: Fn(&mut dreamvm_sched::Scheduler, &tokio::runtime::Handle) -> Result<S, E>
+        + Send
+        + Sync
+        + 'static,
+    S: SchedulerRuntimeService,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    config.attach_runtime_service(factory)
+}
+
+/// Whether a higher runtime layer already attached a VM-local service.
+#[cfg(feature = "beam")]
+#[must_use]
+pub fn has_runtime_service(config: &VmConfig) -> bool {
+    config.carries_runtime_service()
+}
+
+/// Assemble a node handle from one scheduler's runtime parts.
+///
+/// This supports focused integration tests for bounded ingress and manual
+/// scheduler driving. Production runtime construction stays inside
+/// [`SchedulerRuntime`](crate::SchedulerRuntime).
+#[cfg(feature = "beam")]
+pub fn node_from_runtime_parts(
+    eval: dreamvm_node_substrate::EvalHandle,
+    query: dreamvm_node_substrate::QueryHandle,
+    spawn_child: std::sync::mpsc::Sender<dreamvm_sched::SpawnChildRequest>,
+    atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
+    thread_pool: std::sync::Arc<ThreadTierPool>,
+) -> Node {
+    Node::assemble(eval, query, spawn_child, atom_table, thread_pool)
+}

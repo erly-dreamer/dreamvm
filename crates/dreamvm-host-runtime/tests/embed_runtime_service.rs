@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
     BootError, ProcessSpec, SchedulerRuntimeService, ShutdownOutcome, SpawnError, Vm, VmConfig,
+    runtime_assembly,
 };
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -83,14 +84,13 @@ impl SchedulerRuntimeService for RecordingService {
 }
 
 fn configured_service(handle: Option<tokio::runtime::Handle>, events: Events) -> VmConfig {
-    let config = VmConfig::new()
-        .thread_ceiling(1)
-        .with_runtime_service_factory(move |_, _| {
-            record(&events, "factory");
-            Ok::<_, Infallible>(RecordingService {
-                events: Arc::clone(&events),
-            })
-        });
+    let config = VmConfig::new().thread_ceiling(1);
+    let config = runtime_assembly::attach_runtime_service(config, move |_, _| {
+        record(&events, "factory");
+        Ok::<_, Infallible>(RecordingService {
+            events: Arc::clone(&events),
+        })
+    });
     match handle {
         Some(handle) => config.tokio_handle(handle),
         None => config,
@@ -265,7 +265,8 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
     let owned_events = Arc::new(Mutex::new(Vec::new()));
     let factory_events = Arc::clone(&owned_events);
     let error = expect_boot_error(Vm::start_blocking(
-        VmConfig::new().with_runtime_service_factory(
+        runtime_assembly::attach_runtime_service(
+            VmConfig::new(),
             move |_, _| -> Result<RecordingService, FactoryFailure> {
                 record(&factory_events, "factory");
                 #[cfg(target_os = "linux")]
@@ -327,23 +328,23 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
     let factory_events = Arc::clone(&lent_events);
     #[cfg(target_os = "linux")]
     let (lent_task_tx, lent_task_rx) = std::sync::mpsc::sync_channel(1);
+    let config = VmConfig::new().tokio_handle(host_runtime.handle().clone());
     let error = expect_boot_error(Vm::start_blocking(
-        VmConfig::new()
-            .tokio_handle(host_runtime.handle().clone())
-            .with_runtime_service_factory(
-                move |_, _| -> Result<RecordingService, FactoryFailure> {
-                    record(&factory_events, "factory");
-                    #[cfg(target_os = "linux")]
-                    lent_task_tx
-                        .send(current_task_path())
-                        .expect("test receives the failed boot's scheduler task");
-                    let _factory_resource = DropEvent {
-                        events: Arc::clone(&factory_events),
-                        event: "factory-resource-drop",
-                    };
-                    Err(FactoryFailure)
-                },
-            ),
+        runtime_assembly::attach_runtime_service(
+            config,
+            move |_, _| -> Result<RecordingService, FactoryFailure> {
+                record(&factory_events, "factory");
+                #[cfg(target_os = "linux")]
+                lent_task_tx
+                    .send(current_task_path())
+                    .expect("test receives the failed boot's scheduler task");
+                let _factory_resource = DropEvent {
+                    events: Arc::clone(&factory_events),
+                    event: "factory-resource-drop",
+                };
+                Err(FactoryFailure)
+            },
+        ),
     ));
     match error {
         BootError::RuntimeService { source } => {

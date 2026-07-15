@@ -190,6 +190,9 @@ of translating it into a second set of startup variants.
 - The prelude is a curated subset of the public facade. Every prelude item has
   one named-module home; the surface inventory rejects unowned entries and
   lists both the curated prelude and complete module surface.
+- Re-exported `VmConfig` and `Node` types do not carry type-erased runtime
+  service hooks or raw runtime-parts constructors. Higher runtime crates use a
+  lower-layer assembly module that this facade does not re-export.
 - A `ProcessHandle` stays attached to the VM that created it. Its canonical pid
   still encodes as an ordinary BEAM pid, but another VM's `Node` rejects the
   handle before delivery. Equality and hashing include that private VM scope,

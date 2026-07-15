@@ -1,0 +1,5 @@
+error[E0599]: no method named `has_runtime_service` found for struct `VmConfig` in the current scope
+ --> tests/ui/facade_boundary/vm_config_has_runtime_service.rs:4:29
+  |
+4 |     let _ = VmConfig::new().has_runtime_service();
+  |                             ^^^^^^^^^^^^^^^^^^^ method not found in `VmConfig`

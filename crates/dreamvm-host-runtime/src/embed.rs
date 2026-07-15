@@ -629,20 +629,7 @@ impl VmConfig {
         self
     }
 
-    /// Attach a VM-local service factory for a higher runtime assembly layer.
-    ///
-    /// The factory runs once on the scheduler thread after the VM substrate is
-    /// wired and before OTP applications start. This lets a VM-local service
-    /// establish identity and other boot invariants that application callbacks
-    /// must observe. Applications should use a subsystem-specific configuration
-    /// API rather than this type-erased hook.
-    ///
-    /// # Errors
-    ///
-    /// A factory error becomes [`BootError::RuntimeService`]. The factory owns
-    /// cleanup of resources created before it returns an error.
-    #[doc(hidden)]
-    pub fn with_runtime_service_factory<F, S, E>(mut self, factory: F) -> Self
+    pub(crate) fn attach_runtime_service<F, S, E>(mut self, factory: F) -> Self
     where
         F: Fn(&mut dreamvm_sched::Scheduler, &tokio::runtime::Handle) -> Result<S, E>
             + Send
@@ -659,13 +646,7 @@ impl VmConfig {
         self
     }
 
-    /// Whether a higher runtime layer already attached the VM-local service.
-    ///
-    /// This is runtime assembly plumbing used to reject compositions which
-    /// would otherwise replace one service factory with another silently.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn has_runtime_service(&self) -> bool {
+    pub(crate) fn carries_runtime_service(&self) -> bool {
         self.runtime_service_factory.is_some()
     }
 }

@@ -2065,6 +2065,7 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "tokio",
+ "trybuild",
 ]
 
 [[package]]

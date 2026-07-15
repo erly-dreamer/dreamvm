@@ -77,6 +77,8 @@ mod native_validation;
 mod net_kernel_host;
 mod node;
 mod process_tier;
+#[doc(hidden)]
+pub mod runtime_assembly;
 mod scheduler_runtime;
 mod supervise;
 mod supervisor_spec;

@@ -551,7 +551,7 @@ fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartE
                 node: member.name.clone(),
             });
         }
-        if member.config.has_runtime_service() {
+        if dreamvm_host_runtime::runtime_assembly::has_runtime_service(&member.config) {
             return Err(LocalClusterStartError::RuntimeServiceAlreadyConfigured {
                 node: member.name.clone(),
             });

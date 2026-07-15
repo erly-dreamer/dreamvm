@@ -834,13 +834,7 @@ pub trait ProcessHome: sealed_process_home::Sealed + Sized {
 }
 
 impl Node {
-    /// Assemble a node handle from one scheduler's runtime parts.
-    ///
-    /// This is low-level VM wiring for [`SchedulerRuntime`](crate::SchedulerRuntime)
-    /// and focused integration tests. Application code receives a `Node` from
-    /// [`Vm::node`](crate::Vm::node) instead.
-    #[doc(hidden)]
-    pub fn from_runtime_parts(
+    pub(crate) fn assemble(
         eval: EvalHandle,
         query: QueryHandle,
         spawn_child: StdSender<SpawnChildRequest>,

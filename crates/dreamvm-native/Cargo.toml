@@ -64,6 +64,7 @@ tokio = { workspace = true }
 # paths as external consumers.
 dreamvm-test = { path = "../dreamvm-test" }
 criterion = { workspace = true }
+trybuild = { workspace = true }
 
 [[bench]]
 name = "native_boundary"

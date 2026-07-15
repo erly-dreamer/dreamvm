@@ -80,6 +80,10 @@ callbacks observe the final node identity. If application boot subsequently
 fails, host-runtime invokes the service abort path and waits for listener and
 owned-EPMD release before returning the boot error.
 
+The implementation attaches this service through host-runtime's doc-hidden
+assembly seam. That seam is not re-exported by `dreamvm-native`; application
+code sees only `VmConfigNodeExt::named_node` and its typed configuration.
+
 `LocalClusterConfig::new(cookie).node(name, vm_config)` declares a full
 mesh. The cluster root acquires one EPMD lease, lends its actual address and one
 Tokio runtime to every member, boots members in declaration order, and dials

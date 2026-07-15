@@ -3,7 +3,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::SyncSender;
 
-use dreamvm_host_runtime::{VmConfig, install_net_kernel_host};
+use dreamvm_host_runtime::{VmConfig, install_net_kernel_host, runtime_assembly};
 use dreamvm_term::AtomIndex;
 use erly_symbols::{Atom, NodeName};
 
@@ -121,7 +121,7 @@ pub trait VmConfigNodeExt {
 
 impl VmConfigNodeExt for VmConfig {
     fn named_node(self, config: NamedNodeConfig) -> Self {
-        self.with_runtime_service_factory(move |scheduler, runtime| {
+        runtime_assembly::attach_runtime_service(self, move |scheduler, runtime| {
             build_named_node(config.clone(), scheduler, runtime)
         })
     }

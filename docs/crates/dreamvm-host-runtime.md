@@ -208,9 +208,10 @@ embedded VMs never share one accidentally.
 
 The BEAM `VmConfig` carries one type-erased service factory through both
 owned and borrowed Tokio runtime boot. Factory failure joins the scheduler
-before returning a typed boot error. The hook is hidden runtime assembly
-plumbing; `dreamvm-node` supplies the public named-node configuration built on
-it.
+before returning a typed boot error. The doc-hidden `runtime_assembly` module
+lets a higher workspace layer attach and inspect that service without placing
+type-erased methods on `VmConfig` or `Node`. `dreamvm-node` supplies the public
+named-node configuration built on this lower-layer seam.
 
 ### Services and supervision
 

@@ -14,7 +14,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     CallError, IntoNodeDest, MultiCallOutcome, Node, NodeDest, RegisteredNameOwner,
-    SchedulerRuntime, SpawnError, ThreadTierPool, spawn_gen_server,
+    SchedulerRuntime, SpawnError, ThreadTierPool, runtime_assembly, spawn_gen_server,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
@@ -113,7 +113,7 @@ fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
         }
     }
 
-    Node::from_runtime_parts(
+    runtime_assembly::node_from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
@@ -378,7 +378,7 @@ async fn multi_call_scatters_and_gathers_partial_results() {
 #[tokio::test]
 async fn multi_call_retains_a_closed_ingress_dispatch_error() {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let node = Node::from_runtime_parts(
+    let node = runtime_assembly::node_from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
