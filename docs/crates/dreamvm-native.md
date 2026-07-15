@@ -160,6 +160,14 @@ idle policy. Registration and pending-work limits live on the specification,
 and every supervised replacement receives fresh state. The supervisor child id
 is always explicit and independent of registration.
 
+Use `typed_async` when that fresh state needs async setup. Its future runs on
+the VM-owned Tokio runtime after DREAM reserves the pid, optional name, and
+mailbox, so the scheduler remains available and early messages wait in order.
+`hibernating_typed_async` combines that setup with a hibernation policy.
+`.init_timeout(duration)` bounds only asynchronous initialization and defaults
+to infinity; synchronous factories and raw `GenServer::init` callbacks remain
+short scheduler-thread work.
+
 When the Rust value already exists or cannot be reconstructed, use
 `ServiceStart::typed(value)` and `Node::spawn_service_once`. `ServiceStart` is
 move-only and cannot be supervised. `Node::spawn_typed_gen_server` is the

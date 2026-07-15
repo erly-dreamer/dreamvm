@@ -9,6 +9,7 @@
 //! removes the registered name and process slot. Callback panics become BEAM
 //! exit reasons so links, monitors, and supervisors observe the failure.
 
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,11 +34,14 @@ use erly_node_substrate::{
     try_decode_system_message,
 };
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use futures_util::FutureExt;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::SubstrateWiring;
+use crate::gen_supervisor_host::StartedChild;
 use crate::hibernate::{Hibernate, HibernateAfter};
+use crate::process_tier::InitAck;
 use crate::raw_gen_server::{self as raw, GenServer as RawGenServer};
 
 /// The `RustProcess` that supervises a hosted gen_server's drive task.
@@ -54,11 +58,13 @@ pub struct SupervisedGenServer {
     /// The inbound bridge to the drive task.
     inbound_tx: UnboundedSender<GenServerInboundEvent>,
     pending: PendingMessageTracker,
+    _cancel_tx: tokio::sync::watch::Sender<()>,
 }
 
 /// The receiver half of the inbound bridge, handed to the drive task.
 struct GenServerInbound {
     rx: UnboundedReceiver<GenServerInboundEvent>,
+    cancel_rx: tokio::sync::watch::Receiver<()>,
 }
 
 /// Scheduler-to-task events. A terminal event carries the exact reason while
@@ -71,12 +77,14 @@ enum GenServerInboundEvent {
 impl SupervisedGenServer {
     fn new() -> (Self, GenServerInbound) {
         let (inbound_tx, rx) = unbounded_channel::<GenServerInboundEvent>();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(());
         (
             Self {
                 inbound_tx,
                 pending: PendingMessageTracker::new(),
+                _cancel_tx: cancel_tx,
             },
-            GenServerInbound { rx },
+            GenServerInbound { rx, cancel_rx },
         )
     }
 }
@@ -215,6 +223,47 @@ where
     F: FnOnce() -> Result<G::State, R>,
     R: InitFailureReason,
 {
+    let prepared = prepare_gen_server::<G, R>(sched, registration, pending_work_limits)?;
+
+    // Sync constructors retain their established scheduler-thread contract.
+    // The pid, name, and mailbox are already live, matching the async path's
+    // ordering, but the scheduler cannot run callbacks until this returns.
+    let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = init()?;
+        let init_timeout = G::init_timeout(&state);
+        let init_continue = G::init_continue(&state);
+        Ok((state, init_timeout, init_continue))
+    }))
+    .unwrap_or_else(|payload| Err(R::from_etf(startup_panic_reason(payload))));
+    let (state, init_timeout, init_continue) = match startup {
+        Ok(startup) => startup,
+        Err(reason) => {
+            abort_prepared_gen_server(sched, &prepared);
+            return Err(GenServerBootError::Init(reason));
+        }
+    };
+
+    Ok(GenServerBoot {
+        pid: prepared.pid,
+        inbound: prepared.inbound,
+        wiring: prepared.wiring,
+        state,
+        init_timeout,
+        init_continue,
+    })
+}
+
+/// Reserve the process identity and install its pending-accounted mailbox
+/// bridge without invoking user initialization.
+fn prepare_gen_server<G, R>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    pending_work_limits: PendingWorkLimits,
+) -> Result<PreparedGenServer, GenServerBootError<R>>
+where
+    G: GenServer,
+    R: InitFailureReason,
+{
     // Resolve `G::trap_exit` before allocation so a panic cannot leave an
     // unreachable slot behind. The state factory intentionally runs later,
     // after registration, inside the caught initialization closure.
@@ -276,36 +325,8 @@ where
         }
     }
 
-    // Run init on the caller's thread (the core's documented simplification --
-    // a BYO substrate has no proc_lib pid handshake). On failure, tear the
-    // process down exactly as gen_server:init_it/6 does (unregister + exit),
-    // freeing the mailbox slot rather than leaking it.
-    // The init call is USER code, and through the SpawnChildRequest seam this
-    // function runs ON THE SCHEDULER THREAD -- a panicking init must become a
-    // typed start failure with the same teardown, never a scheduler death
-    // (the P-family rule extended to the child-spawn seam).
-    let startup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let state = init()?;
-        let init_timeout = G::init_timeout(&state);
-        let init_continue = G::init_continue(&state);
-        Ok((state, init_timeout, init_continue))
-    }))
-    .unwrap_or_else(|payload| Err(R::from_etf(startup_panic_reason(payload))));
-    let (state, init_timeout, init_continue) = match startup {
-        Ok(startup) => startup,
-        Err(reason) => {
-            if let Some(name_idx) = &name_idx {
-                sched.process_table_mut().unregister_name(name_idx);
-            }
-            sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
-            return Err(GenServerBootError::Init(reason));
-        }
-    };
-
-    // Install the host so the scheduler drives its mailbox, then launch the
-    // drive task. The inbound channel buffers, so ordering between the two is
-    // immaterial: a call forwarded before the task is polling waits in the
-    // channel.
+    // Install before async initialization starts. The channel buffers without
+    // consuming, so calls arriving during init stay ordered and accounted.
     sched.install_rust_host(Box::new(host), "gen_server");
 
     let wiring = SubstrateWiring {
@@ -315,27 +336,36 @@ where
         // Push-only: a gen_server answers from its own state.
         query_tx: None,
     };
-    Ok(GenServerBoot {
+    Ok(PreparedGenServer {
         pid: supervisor_pid,
         inbound,
         wiring,
-        state,
-        init_timeout,
-        init_continue,
+        name_idx,
     })
 }
 
+fn abort_prepared_gen_server(sched: &mut Scheduler, prepared: &PreparedGenServer) {
+    if let Some(name_idx) = &prepared.name_idx {
+        sched.process_table_mut().unregister_name(name_idx);
+    }
+    sched.terminate_process(&prepared.pid, dreamvm_process::ExitReason::Normal);
+}
+
 fn startup_panic_reason(payload: Box<dyn std::any::Any + Send>) -> EtfTerm {
-    let msg = payload
+    let message = startup_panic_message(payload);
+    EtfTerm::Tuple(vec![
+        EtfTerm::Atom(Atom::known("rust_panic")),
+        EtfTerm::Binary(message.into_bytes()),
+    ])
+}
+
+fn startup_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    let message = payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_owned())
         .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "non-string panic payload".to_owned());
-    EtfTerm::Binary(
-        dreamvm_resources::truncate_panic_message(&format!("startup panicked: {msg}"))
-            .as_bytes()
-            .to_vec(),
-    )
+        .unwrap_or_else(|| "<non-string panic payload>".to_owned());
+    dreamvm_resources::truncate_panic_message(&message).to_owned()
 }
 
 /// Everything `boot_gen_server` produced: a live, mailbox-backed pid
@@ -349,6 +379,13 @@ struct GenServerBoot<S> {
     state: S,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
+}
+
+struct PreparedGenServer {
+    pid: ErlPid,
+    inbound: GenServerInbound,
+    wiring: SubstrateWiring,
+    name_idx: Option<dreamvm_term::AtomIndex>,
 }
 
 /// Callback-specific work run inside the shared hosted-service lifecycle.
@@ -778,6 +815,118 @@ where
     Ok(pid)
 }
 
+/// Prepare a typed host on the scheduler, then initialize and drive it on the
+/// VM-owned Tokio runtime. The returned child retains its init acknowledgement
+/// so direct starts and supervisors keep their cleanup lease armed.
+pub(crate) fn spawn_gen_server_with_async_owned_init_driver<G, D, F, Fut>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    pending_work_limits: PendingWorkLimits,
+    init_timeout: Option<Duration>,
+    init: F,
+) -> Result<StartedChild, GenServerBootError<OffHeapTerm>>
+where
+    G: GenServer<State = D::State>,
+    D: HostedDriver,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<D::State, OffHeapTerm>> + Send + 'static,
+{
+    let prepared = prepare_gen_server::<G, OffHeapTerm>(sched, registration, pending_work_limits)?;
+    let pid = prepared.pid.clone();
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    let exit_route = Some(crate::supervise::HostExitRoute {
+        pid: pid.clone(),
+        host_op_tx: prepared.wiring.host_op_tx.clone(),
+    });
+    crate::supervise::spawn_supervised(runtime, "gen_server", exit_route, async move {
+        let Some(result) = await_async_owned_init(prepared.inbound.cancel_rx.clone(), init).await
+        else {
+            return;
+        };
+        let mut state = match result {
+            Ok(state) => state,
+            Err(reason) => {
+                fail_async_init(&prepared.wiring.host_op_tx, &prepared.pid, reason, ack_tx);
+                return;
+            }
+        };
+
+        // A reap or VM stop wins if it became visible with initialization.
+        // The mailbox receiver has not been polled, so queued work remains
+        // pending-accounted for the drive loop below.
+        if init_cancelled(&prepared.inbound.cancel_rx) {
+            return;
+        }
+        D::bind_pid(&mut state, &prepared.pid);
+        if init_cancelled(&prepared.inbound.cancel_rx) {
+            return;
+        }
+        let drive = drive::<D>(
+            prepared.inbound.rx,
+            prepared.wiring.host_op_tx,
+            prepared.wiring.pid_gen,
+            prepared.wiring.atom_table,
+            prepared.pid,
+            state,
+            Timeout::Infinity,
+            None,
+        );
+        if ack_tx.send(InitAck::Ready).is_err() {
+            return;
+        }
+        drive.await;
+    });
+    Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+}
+
+async fn await_async_owned_init<S, F, Fut>(
+    mut cancel_rx: tokio::sync::watch::Receiver<()>,
+    init: F,
+) -> Option<Result<S, OffHeapTerm>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<S, OffHeapTerm>>,
+{
+    let initialization = std::panic::AssertUnwindSafe(async move { init().await }).catch_unwind();
+    let result = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => return None,
+        result = initialization => result,
+    };
+    if init_cancelled(&cancel_rx) {
+        return None;
+    }
+    Some(match result {
+        Ok(result) => result,
+        Err(payload) => Err(async_init_panic_reason(payload)),
+    })
+}
+
+fn init_cancelled(cancel_rx: &tokio::sync::watch::Receiver<()>) -> bool {
+    cancel_rx.has_changed().unwrap_or(true)
+}
+
+fn async_init_panic_reason(payload: Box<dyn std::any::Any + Send>) -> OffHeapTerm {
+    let message = startup_panic_message(payload);
+    OffHeapTerm::detach(&dreamvm_resources::rust_panic_reason(&message))
+}
+
+fn fail_async_init(
+    host_op_tx: &HostOpSender,
+    pid: &ErlPid,
+    reason: OffHeapTerm,
+    ack_tx: tokio::sync::oneshot::Sender<InitAck>,
+) {
+    let _ = host_op_tx.send(dreamvm_node_substrate::HostOp::TerminateLocal {
+        pid: pid.clone(),
+        reason: Some(reason.clone()),
+    });
+    let _ = ack_tx.send(InitAck::Failed(dreamvm_nif::OwnedTerm::from_off_heap(
+        reason,
+    )));
+}
+
 fn spawn_gen_server_with_init_driver<G, D, F>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
@@ -911,6 +1060,66 @@ where
         ),
     );
     Ok(pid)
+}
+
+pub(crate) fn spawn_hibernating_gen_server_with_async_owned_init_driver<G, D, F, Fut>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+    pending_work_limits: PendingWorkLimits,
+    init_timeout: Option<Duration>,
+    init: F,
+) -> Result<StartedChild, GenServerBootError<OffHeapTerm>>
+where
+    G: Hibernate<State = D::State>,
+    D: HostedHibernateDriver,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<D::State, OffHeapTerm>> + Send + 'static,
+{
+    let prepared = prepare_gen_server::<G, OffHeapTerm>(sched, registration, pending_work_limits)?;
+    let pid = prepared.pid.clone();
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    let exit_route = Some(crate::supervise::HostExitRoute {
+        pid: pid.clone(),
+        host_op_tx: prepared.wiring.host_op_tx.clone(),
+    });
+    crate::supervise::spawn_supervised(runtime, "gen_server", exit_route, async move {
+        let Some(result) = await_async_owned_init(prepared.inbound.cancel_rx.clone(), init).await
+        else {
+            return;
+        };
+        let mut state = match result {
+            Ok(state) => state,
+            Err(reason) => {
+                fail_async_init(&prepared.wiring.host_op_tx, &prepared.pid, reason, ack_tx);
+                return;
+            }
+        };
+        if init_cancelled(&prepared.inbound.cancel_rx) {
+            return;
+        }
+        D::bind_pid(&mut state, &prepared.pid);
+        if init_cancelled(&prepared.inbound.cancel_rx) {
+            return;
+        }
+        let drive = drive_hibernating::<D>(
+            prepared.inbound.rx,
+            prepared.wiring.host_op_tx,
+            prepared.wiring.pid_gen,
+            prepared.wiring.atom_table,
+            prepared.pid,
+            state,
+            Timeout::Infinity,
+            None,
+            hibernate_after,
+        );
+        if ack_tx.send(InitAck::Ready).is_err() {
+            return;
+        }
+        drive.await;
+    });
+    Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
 }
 
 /// Decode one inbound mailbox term (already converted to `erly_etf`) into the

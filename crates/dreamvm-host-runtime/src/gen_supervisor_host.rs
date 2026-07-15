@@ -271,6 +271,22 @@ impl StartedChild {
         }
     }
 
+    pub(crate) fn pid(&self) -> &ErlPid {
+        &self.pid
+    }
+
+    pub(crate) fn into_process_initialization(
+        self,
+    ) -> Option<(tokio::sync::oneshot::Receiver<InitAck>, Option<Duration>)> {
+        match self.init {
+            None => None,
+            Some(ChildInitialization::Process(init, timeout)) => Some((init, timeout)),
+            Some(ChildInitialization::Supervisor(_)) => {
+                unreachable!("a service start cannot contain supervisor initialization")
+            }
+        }
+    }
+
     fn set_nested_parent(&self, parent: ErlPid) {
         if let Some(slot) = &self.nested_parent {
             // A started child belongs to exactly one supervisor. Treat a

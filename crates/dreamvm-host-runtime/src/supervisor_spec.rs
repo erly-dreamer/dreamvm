@@ -37,7 +37,7 @@ use thiserror::Error;
 use tokio::runtime::Handle;
 
 use crate::gen_supervisor_host::{
-    ChildFactory, DynamicChildLowerer, StartedChild, StartedSupervisor, SupervisedChildSpec,
+    ChildFactory, DynamicChildLowerer, StartedSupervisor, SupervisedChildSpec,
     spawn_supervisor_initializing,
 };
 use crate::node::{SpawnError, VmScopeId, map_spawn_error};
@@ -263,7 +263,7 @@ impl Child {
         let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool, _scope| {
             let spec = spec.clone();
             let runtime = runtime.clone();
-            Arc::new(move |sched| spec.start(sched, &runtime).map(StartedChild::ready))
+            Arc::new(move |sched| spec.start(sched, &runtime))
         });
         Self {
             spec: default_child_spec(id, ChildType::Worker),

@@ -265,17 +265,23 @@ hibernate action. Typed services opt in with `TypedHibernate` and start through
 
 `ServiceSpec` is the reusable application-facing start description for raw and
 typed services. Its constructors select typed or raw callbacks and optional
-hibernation; `.registered(name)` and `.pending_work_limits(limits)` carry the
-remaining process policy. The same value starts directly through
+hibernation; `.registered(name)`, `.pending_work_limits(limits)`, and the
+async-only `.init_timeout(duration)` carry the remaining process policy. The
+same value starts directly through
 `Node::spawn_service` or under `Child::service(id, spec)`, so a supervisor child
 id stays independent of process registration. A typed factory may return the
 service directly or `Result<T, E>` where `E: Encode`. The factory runs inside
 the caught initialization step after name registration; a collision does not
 invoke it, and an encoded error reaches `SpawnError::InitFailed` unchanged.
-Factories and raw `GenServer::init` callbacks run on a scheduler thread and
-must remain short and nonblocking. Applications can construct expensive or
-blocking state beforehand and use `ServiceStart`, or choose a process home
-suited to that work.
+`ServiceSpec::typed_async` and `hibernating_typed_async` reserve the pid, name,
+and pending-accounted mailbox first, then run their future on the VM-owned
+Tokio runtime. Calls that arrive during initialization remain queued in mailbox
+order. Direct and supervised starts return only after initialization is ready;
+cancellation, timeout, supervisor stop, and VM shutdown drop the future and
+reap the provisional process. Every supervised replacement invokes the factory
+again. Synchronous factories and raw `GenServer::init` callbacks still run on
+a scheduler thread and must remain short and nonblocking; `.init_timeout` does
+not attempt to preempt them.
 
 `ServiceStart` is the move-only counterpart for an already-constructed typed
 value. It carries optional registration, hibernation, and pending-work policy

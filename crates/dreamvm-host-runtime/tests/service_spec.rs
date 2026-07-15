@@ -1,7 +1,10 @@
 //! Public `ServiceSpec` lifecycle and policy coverage.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "beam")]
@@ -20,9 +23,9 @@ use dreamvm_host_runtime::{
     TypedHibernate, calls,
 };
 use dreamvm_messaging::Request;
+use dreamvm_nif::{Bytes, Decode, Encode};
 #[cfg(feature = "beam")]
-use dreamvm_nif::{Bytes, Resource, resource};
-use dreamvm_nif::{Decode, Encode};
+use dreamvm_nif::{Resource, resource};
 use dreamvm_sched::Scheduler;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -52,6 +55,12 @@ fn limits(messages: u64, signals: u64) -> PendingWorkLimits {
 struct InitReason {
     stage: Atom,
     code: i64,
+}
+
+#[derive(Debug, Decode, PartialEq, Eq)]
+#[term(tuple)]
+struct RustPanic {
+    message: Bytes,
 }
 
 struct IdleService;
@@ -578,4 +587,429 @@ fn one_shot_name_collision_drops_the_unstarted_value_without_leaking_a_process()
             .is_some(),
         "the collision leaves only the original service alive",
     );
+}
+
+#[test]
+fn sync_and_async_factory_panics_use_the_same_structured_reason() {
+    let vm = runtime();
+
+    let sync = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| -> IdleService {
+            panic!("service factory panic")
+        }))
+        .expect_err("sync factory panic must reject startup");
+    let async_invocation = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed_async(
+            || -> std::future::Ready<IdleService> { panic!("service factory panic") },
+        ))
+        .expect_err("async factory invocation panic must reject startup");
+    let async_poll = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed_async(|| async {
+            panic!("service factory panic");
+            #[allow(unreachable_code)]
+            IdleService
+        }))
+        .expect_err("async factory panic must reject startup");
+
+    let decode = |error| match error {
+        SpawnError::InitFailed { reason } => reason.decode::<RustPanic>().expect("panic reason"),
+        other => panic!("expected InitFailed, got {other:?}"),
+    };
+    let expected = RustPanic {
+        message: Bytes::copy_from_slice(b"service factory panic"),
+    };
+    assert_eq!(decode(sync), expected);
+    assert_eq!(decode(async_invocation), expected);
+    assert_eq!(decode(async_poll), expected);
+}
+
+#[test]
+fn async_factory_errors_preserve_the_exact_encoded_reason() {
+    let vm = runtime();
+    let expected = InitReason {
+        stage: atom("async_init"),
+        code: 73,
+    };
+    let reason = expected.clone();
+    let error = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed_async(move || {
+            let reason = reason.clone();
+            async move { Err::<IdleService, _>(reason) }
+        }))
+        .expect_err("fallible async factory must reject startup");
+    assert_init_reason(error, &expected);
+}
+
+#[test]
+fn async_name_collision_is_detected_before_factory_invocation() {
+    let vm = runtime();
+    let name = atom("occupied_async_name");
+    let _existing = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| IdleService).registered(name.clone()))
+        .expect("occupy registered name");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory_calls = Arc::clone(&calls);
+
+    let error = vm
+        .node()
+        .spawn_service_blocking(
+            ServiceSpec::typed_async(move || {
+                factory_calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(IdleService)
+            })
+            .registered(name),
+        )
+        .expect_err("occupied name must reject async service");
+    assert!(matches!(error, SpawnError::AlreadyStarted { .. }));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+async fn wait_until_async(mut condition: impl FnMut() -> bool, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !condition() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_keeps_moving_and_calls_queue_during_async_initialization() {
+    let vm = runtime();
+    let node = vm.node().clone();
+    let name = atom("delayed_async_service");
+    let started = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let factory_started = Arc::clone(&started);
+    let factory_release = Arc::clone(&release);
+    let spawn_node = node.clone();
+    let spawn_name = name.clone();
+    let spawn = tokio::spawn(async move {
+        spawn_node
+            .spawn_service(
+                ServiceSpec::typed_async(move || {
+                    let started = Arc::clone(&factory_started);
+                    let release = Arc::clone(&factory_release);
+                    async move {
+                        started.store(1, Ordering::SeqCst);
+                        release.notified().await;
+                        RestartingService {
+                            generation: 91,
+                            hibernations: Arc::new(AtomicUsize::new(0)),
+                        }
+                    }
+                })
+                .registered(spawn_name),
+            )
+            .await
+    });
+    wait_until_async(|| started.load(Ordering::SeqCst) == 1, "factory poll").await;
+
+    let other = node
+        .spawn_service(ServiceSpec::typed(|| IdleService))
+        .await
+        .expect("another scheduler start completes while init is pending");
+    assert!(other.summary().await.expect("read other service").is_some());
+
+    let call_node = node.clone();
+    let call_name = name.clone();
+    let queued_call =
+        tokio::spawn(async move { call_node.call(call_name, Generation, TIMEOUT).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !queued_call.is_finished(),
+        "call waits for initialized state"
+    );
+    release.notify_one();
+
+    let service = spawn
+        .await
+        .expect("spawn task")
+        .expect("async service starts");
+    assert_eq!(
+        queued_call
+            .await
+            .expect("call task")
+            .expect("queued call replies"),
+        91
+    );
+    assert!(service.summary().await.expect("read service").is_some());
+}
+
+struct PendingInit {
+    started: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl Future for PendingInit {
+    type Output = IdleService;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.started.store(1, Ordering::SeqCst);
+        Poll::Pending
+    }
+}
+
+impl Drop for PendingInit {
+    fn drop(&mut self) {
+        self.dropped.store(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_async_start_drops_the_factory_future_and_releases_the_name() {
+    let vm = runtime();
+    let node = vm.node().clone();
+    let name = atom("cancelled_async_service");
+    let started = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let future_started = Arc::clone(&started);
+    let future_dropped = Arc::clone(&dropped);
+    let spawn_node = node.clone();
+    let spawn_name = name.clone();
+    let spawn = tokio::spawn(async move {
+        spawn_node
+            .spawn_service(
+                ServiceSpec::typed_async(move || PendingInit {
+                    started: Arc::clone(&future_started),
+                    dropped: Arc::clone(&future_dropped),
+                })
+                .registered(spawn_name),
+            )
+            .await
+    });
+    wait_until_async(|| started.load(Ordering::SeqCst) == 1, "pending init").await;
+    spawn.abort();
+    assert!(
+        spawn
+            .await
+            .expect_err("spawn task was cancelled")
+            .is_cancelled()
+    );
+    wait_until_async(|| dropped.load(Ordering::SeqCst) == 1, "init future drop").await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match node
+            .spawn_service(ServiceSpec::typed(|| IdleService).registered(name.clone()))
+            .await
+        {
+            Ok(_) => break,
+            Err(SpawnError::AlreadyStarted { .. }) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "name was not released"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("unexpected replacement error: {error:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_supervisor_start_cancels_its_async_child_initialization() {
+    let vm = runtime();
+    let node = vm.node().clone();
+    let name = atom("cancelled_supervised_async_service");
+    let started = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let future_started = Arc::clone(&started);
+    let future_dropped = Arc::clone(&dropped);
+    let spawn_node = node.clone();
+    let spawn_name = name.clone();
+    let spawn = tokio::spawn(async move {
+        spawn_node
+            .spawn_supervisor(
+                SupervisorSpec::new().child(Child::service(
+                    atom("pending_async_child"),
+                    ServiceSpec::typed_async(move || PendingInit {
+                        started: Arc::clone(&future_started),
+                        dropped: Arc::clone(&future_dropped),
+                    })
+                    .registered(spawn_name),
+                )),
+            )
+            .await
+    });
+    wait_until_async(
+        || started.load(Ordering::SeqCst) == 1,
+        "supervised pending init",
+    )
+    .await;
+    spawn.abort();
+    assert!(
+        spawn
+            .await
+            .expect_err("supervisor start was cancelled")
+            .is_cancelled()
+    );
+    wait_until_async(
+        || dropped.load(Ordering::SeqCst) == 1,
+        "supervised init future drop",
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match node
+            .spawn_service(ServiceSpec::typed(|| IdleService).registered(name.clone()))
+            .await
+        {
+            Ok(_) => break,
+            Err(SpawnError::AlreadyStarted { .. }) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "supervised name was not released"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("unexpected replacement error: {error:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_shutdown_drops_an_async_service_factory_future() {
+    let vm = runtime();
+    let node = vm.node().clone();
+    let started = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let future_started = Arc::clone(&started);
+    let future_dropped = Arc::clone(&dropped);
+    let spawn = tokio::spawn(async move {
+        node.spawn_service(ServiceSpec::typed_async(move || PendingInit {
+            started: Arc::clone(&future_started),
+            dropped: Arc::clone(&future_dropped),
+        }))
+        .await
+    });
+    wait_until_async(
+        || started.load(Ordering::SeqCst) == 1,
+        "shutdown pending init",
+    )
+    .await;
+
+    let _ = vm.shutdown();
+    let outcome = tokio::time::timeout(TIMEOUT, spawn)
+        .await
+        .expect("spawn waiter settles on VM shutdown")
+        .expect("spawn task joins");
+    assert!(
+        outcome.is_err(),
+        "service cannot become ready after VM shutdown"
+    );
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn async_init_timeout_drops_the_future_and_releases_the_name() {
+    let vm = runtime();
+    let name = atom("timed_out_async_service");
+    let started = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let future_started = Arc::clone(&started);
+    let future_dropped = Arc::clone(&dropped);
+    let timeout = Duration::from_millis(40);
+
+    let error = vm
+        .node()
+        .spawn_service_blocking(
+            ServiceSpec::typed_async(move || PendingInit {
+                started: Arc::clone(&future_started),
+                dropped: Arc::clone(&future_dropped),
+            })
+            .registered(name.clone())
+            .init_timeout(timeout),
+        )
+        .expect_err("pending init must time out");
+    assert!(matches!(error, SpawnError::InitTimeout { timeout: got } if got == timeout));
+    wait_until(
+        || dropped.load(Ordering::SeqCst) == 1,
+        "timed-out init drop",
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::typed(|| IdleService).registered(name.clone()))
+        {
+            Ok(_) => break,
+            Err(SpawnError::AlreadyStarted { .. }) => {
+                assert!(Instant::now() < deadline, "timed-out name was not released");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("unexpected replacement error: {error:?}"),
+        }
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn supervised_hibernating_async_service_restarts_with_fresh_state() {
+    let vm = runtime();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let hibernations = Arc::new(AtomicUsize::new(0));
+    let factory_starts = Arc::clone(&starts);
+    let factory_hibernations = Arc::clone(&hibernations);
+    let name = atom("async_restartable_service");
+    let service = ServiceSpec::hibernating_typed_async(
+        move || {
+            let generation = factory_starts.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            let hibernations = Arc::clone(&factory_hibernations);
+            async move {
+                RestartingService {
+                    generation,
+                    hibernations,
+                }
+            }
+        },
+        HibernateAfter::After(Duration::from_millis(20)),
+    )
+    .registered(name.clone());
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(SupervisorSpec::new().intensity(3, 5).child(
+            Child::service(atom("async_service_slot"), service).restart(RestartType::Permanent),
+        ))
+        .expect("start async service tree");
+
+    wait_until(
+        || hibernations.load(Ordering::SeqCst) >= 1,
+        "async hibernation",
+    );
+    assert_eq!(
+        vm.node()
+            .call_blocking(name.clone(), Generation, TIMEOUT)
+            .expect("call initial async generation"),
+        1
+    );
+    let _: bool = vm
+        .node()
+        .call_blocking(name, Restart, TIMEOUT)
+        .expect("request async restart");
+    wait_until(|| starts.load(Ordering::SeqCst) >= 2, "fresh async factory");
+
+    loop {
+        let child = supervisor
+            .children_blocking()
+            .expect("read children")
+            .remove(0);
+        if let SupervisorChildStatus::Running(process) = child.status
+            && process
+                .call_blocking(Generation, TIMEOUT)
+                .is_ok_and(|generation| generation == 2)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

@@ -78,7 +78,7 @@ use erly_symbols::{Atom, Pid, Ref};
 #[cfg(feature = "beam")]
 use erly_symbols::{AtomError, Mfa};
 
-use crate::gen_supervisor_host::{StartedSupervisor, SupervisorControl};
+use crate::gen_supervisor_host::{StartedChild, StartedSupervisor, SupervisorControl};
 use crate::home;
 use crate::process_tier::{
     AckLatch, InitAck, ProcessSpec, ThreadTierPool, async_spawn_factory, resolve_link_parent,
@@ -2182,10 +2182,18 @@ impl Node {
         &self,
         spec: crate::ServiceSpec,
     ) -> Result<ProcessHandle, SpawnError> {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            spec.start(scheduler, &tokio::runtime::Handle::current())
+            let started = spec.start(scheduler, &tokio::runtime::Handle::current())?;
+            let pid = started.pid().clone();
+            let _ = started_tx.send(started);
+            Ok(pid)
         });
         let lease = self.run_spawn_factory(factory).await?;
+        let started = started_rx
+            .await
+            .map_err(|_| SpawnError::AcknowledgementLost)?;
+        let lease = self.await_service_initialization(lease, started).await?;
         Ok(self.assume_pid_scope(lease.claim()))
     }
 
@@ -2200,10 +2208,18 @@ impl Node {
         spec: crate::ServiceSpec,
     ) -> Result<ProcessHandle, SpawnError> {
         crate::blocking::run(|| {
+            let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
             let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-                spec.start(scheduler, &tokio::runtime::Handle::current())
+                let started = spec.start(scheduler, &tokio::runtime::Handle::current())?;
+                let pid = started.pid().clone();
+                let _ = started_tx.send(started);
+                Ok(pid)
             });
             let lease = self.run_spawn_factory_blocking(factory)?;
+            let started = started_rx
+                .recv()
+                .map_err(|_| SpawnError::AcknowledgementLost)?;
+            let lease = self.await_service_initialization_blocking(lease, started)?;
             Ok(self.assume_pid_scope(lease.claim()))
         })
     }
@@ -2307,6 +2323,43 @@ impl Node {
             .recv()
             .map_err(|_| SpawnError::AcknowledgementLost)?
             .map_err(map_gen_server_spawn_error)
+    }
+
+    async fn await_service_initialization(
+        &self,
+        lease: SpawnChildLease,
+        started: StartedChild,
+    ) -> Result<SpawnChildLease, SpawnError> {
+        debug_assert_eq!(lease.pid(), started.pid());
+        match started.into_process_initialization() {
+            None => Ok(lease),
+            Some((ack, timeout)) => self.await_init_async(lease, ack, timeout).await,
+        }
+    }
+
+    fn await_service_initialization_blocking(
+        &self,
+        lease: SpawnChildLease,
+        started: StartedChild,
+    ) -> Result<SpawnChildLease, SpawnError> {
+        debug_assert_eq!(lease.pid(), started.pid());
+        let Some((ack, timeout)) = started.into_process_initialization() else {
+            return Ok(lease);
+        };
+        let ack = match timeout {
+            None => ack
+                .blocking_recv()
+                .map_err(|_| SpawnError::AcknowledgementLost)?,
+            Some(duration) => match BlockingDeadline::new(duration).run(ack) {
+                Some(Ok(ack)) => ack,
+                Some(Err(_)) => return Err(SpawnError::AcknowledgementLost),
+                None => return Err(SpawnError::InitTimeout { timeout: duration }),
+            },
+        };
+        match ack {
+            InitAck::Ready => Ok(lease),
+            InitAck::Failed(reason) => Err(SpawnError::InitFailed { reason }),
+        }
     }
 
     /// Start a Rust-authored supervision tree in this VM.

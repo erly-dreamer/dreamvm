@@ -82,6 +82,17 @@ pub fn pending_work_facade_contract() -> (VmConfig, ServiceSpec, ServiceStart, C
     )
 }
 
+/// Async service initialization remains available through the curated facade.
+pub fn async_service_facade_contract() -> (ServiceSpec, Child) {
+    let spec = ServiceSpec::typed_async(|| async { Counter { calls: 0 } })
+        .registered(atom("async_sdk_counter"))
+        .init_timeout(std::time::Duration::from_secs(5));
+    (
+        spec.clone(),
+        Child::service(atom("async_counter_slot"), spec),
+    )
+}
+
 /// Classify every public process-start failure without parsing display text.
 pub fn classify_spawn_error(error: &SpawnError) -> &'static str {
     match error {

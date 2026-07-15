@@ -748,6 +748,43 @@ where
     })
 }
 
+pub(crate) fn spawn_typed_gen_server_with_async_init<T, F, Fut>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    pending_work_limits: dreamvm_process::PendingWorkLimits,
+    init_timeout: Option<Duration>,
+    init: F,
+) -> Result<
+    crate::gen_supervisor_host::StartedChild,
+    crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>,
+>
+where
+    T: TypedGenServer,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, dreamvm_term::OffHeapTerm>> + Send + 'static,
+{
+    let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
+    crate::gen_server_host::spawn_gen_server_with_async_owned_init_driver::<
+        TypedAdapter<T>,
+        TypedDriver<T>,
+        _,
+        _,
+    >(
+        sched,
+        registration,
+        runtime,
+        pending_work_limits,
+        init_timeout,
+        move || async move {
+            init().await.map(|service| TypedState {
+                service,
+                reply_router,
+            })
+        },
+    )
+}
+
 pub(crate) fn spawn_hibernating_typed_gen_server_with_init<T, F>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
@@ -774,6 +811,45 @@ where
         pending_work_limits,
         || {
             init().map(|service| TypedState {
+                service,
+                reply_router,
+            })
+        },
+    )
+}
+
+pub(crate) fn spawn_hibernating_typed_gen_server_with_async_init<T, F, Fut>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+    pending_work_limits: dreamvm_process::PendingWorkLimits,
+    init_timeout: Option<Duration>,
+    init: F,
+) -> Result<
+    crate::gen_supervisor_host::StartedChild,
+    crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>,
+>
+where
+    T: TypedHibernate,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, dreamvm_term::OffHeapTerm>> + Send + 'static,
+{
+    let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
+    crate::gen_server_host::spawn_hibernating_gen_server_with_async_owned_init_driver::<
+        TypedAdapter<T>,
+        TypedDriver<T>,
+        _,
+        _,
+    >(
+        sched,
+        registration,
+        runtime,
+        hibernate_after,
+        pending_work_limits,
+        init_timeout,
+        move || async move {
+            init().await.map(|service| TypedState {
                 service,
                 reply_router,
             })
