@@ -36,13 +36,6 @@ inspection of a suspended process's saved registers and stack-frame slots is
 not. DREAM does not currently retain the x-register snapshot and executable
 line table needed by those debugger operations.
 
-### Allocator detail from `system_info(info)`
-
-`erlang:system_info(info)` returns `badarg`. OTP's result depends on ERTS
-allocator carrier and block accounting. DREAM uses Rust allocation machinery
-and does not fabricate an incomplete equivalent. The `loaded` and `dist` text
-reports are implemented.
-
 ### Default regular-expression backend
 
 The default `re` implementation uses the pure-Rust `fancy-regex` backend and

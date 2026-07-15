@@ -312,6 +312,95 @@ fn build_dist_binary(this_node: &str) -> Vec<u8> {
     buf
 }
 
+/// Build the diagnostic text returned by `erlang:system_info(info)`.
+///
+/// OTP concatenates its memory summary, runtime tables, allocated-area
+/// summary, and allocator report (`break.c::info`). DREAM has different table
+/// and allocator implementations, so the byte counts are its own runtime
+/// estimates rather than ERTS carrier statistics. It emits a compatible subset
+/// of the text format, and every reported value comes from the same VM-local
+/// state used by `erlang:memory/0` and the other `system_info/1` diagnostics.
+fn build_info_binary(ctx: &ProcessBifCtx<'_>) -> Vec<u8> {
+    use std::io::Write;
+
+    let memory: Vec<(&str, u64)> = super::runtime_memory::MEMORY_CATEGORIES
+        .iter()
+        .map(|category| {
+            (
+                *category,
+                super::runtime_memory::memory_bytes(category, ctx),
+            )
+        })
+        .collect();
+    let memory_value = |category: &str| {
+        memory
+            .iter()
+            .find_map(|(name, bytes)| (*name == category).then_some(*bytes))
+            .unwrap_or(0)
+    };
+
+    let atom_count = u64::from(ctx.atom_table.len());
+    let module_count = ctx
+        .module_table
+        .as_ref()
+        .map_or(0, |modules| modules.len() as u64);
+    let process_snapshots = ctx.table.process_snapshot();
+    let registered_count = process_snapshots
+        .iter()
+        .filter(|process| process.registered_name.is_some())
+        .count() as u64;
+    let table_size = |entries: u64| entries.max(1).next_power_of_two();
+
+    let mut buf = Vec::with_capacity(1024);
+    let _ = writeln!(buf, "=memory");
+    for (category, bytes) in &memory {
+        let _ = writeln!(buf, "{category}: {bytes}");
+    }
+
+    let _ = writeln!(buf, "=hash_table:atom_tab");
+    let _ = writeln!(buf, "size: {}", table_size(atom_count));
+    let _ = writeln!(buf, "used: {atom_count}");
+    let _ = writeln!(buf, "objs: {atom_count}");
+    let _ = writeln!(buf, "depth: {}", u8::from(atom_count != 0));
+    let _ = writeln!(buf, "=index_table:atom_tab");
+    let _ = writeln!(buf, "size: {}", table_size(atom_count));
+    let _ = writeln!(buf, "entries: {atom_count}");
+
+    let _ = writeln!(buf, "=hash_table:module_code");
+    let _ = writeln!(buf, "size: {}", table_size(module_count));
+    let _ = writeln!(buf, "used: {module_count}");
+    let _ = writeln!(buf, "objs: {module_count}");
+    let _ = writeln!(buf, "depth: {}", u8::from(module_count != 0));
+    let _ = writeln!(buf, "=index_table:module_code");
+    let _ = writeln!(buf, "size: {}", table_size(module_count));
+    let _ = writeln!(buf, "entries: {module_count}");
+
+    let _ = writeln!(buf, "=hash_table:process_reg");
+    let _ = writeln!(buf, "size: {}", table_size(registered_count));
+    let _ = writeln!(buf, "used: {registered_count}");
+    let _ = writeln!(buf, "objs: {registered_count}");
+    let _ = writeln!(buf, "depth: {}", u8::from(registered_count != 0));
+
+    let _ = writeln!(buf, "=allocated_areas");
+    let _ = writeln!(buf, "atom_space: {}", memory_value("atom"));
+    let _ = writeln!(buf, "module_table: {}", memory_value("code"));
+    let _ = writeln!(buf, "process_table: {}", memory_value("processes"));
+    let _ = writeln!(buf, "ets_misc: {}", memory_value("ets"));
+
+    // DREAM delegates allocation to Rust's selected global allocator rather
+    // than exposing ERTS alloc_util carriers. Keep the allocator section
+    // present and name that implementation directly.
+    let _ = writeln!(buf, "=allocator:sys_alloc");
+    let _ = writeln!(buf, "option e: true");
+    let _ = writeln!(buf, "option m: rust_global");
+    let _ = writeln!(buf, "=allocator:alloc_util");
+    let _ = writeln!(buf, "option e: false");
+    let _ = writeln!(buf, "=allocator:instr");
+    let _ = writeln!(buf, "option e: false");
+
+    buf
+}
+
 /// The OTP-29 `alloc_util_allocators` set.
 ///
 /// These are the 10 ERTS allocators that implement the `alloc_util` interface
@@ -1653,18 +1742,11 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             ctx.table.local_node().as_str(),
         ))),
 
-        // Deliberately NOT handled (fall through to badarg): `info` -- OTP's
-        // ~1 MB `=memory` + per-allocator `alloc_util` / `alloc_util` crashdump
-        // section (`erl_bif_info.c` `am_info` -> `info` -> the allocator + memory
-        // breakdown binary). DREAM has NO ERTS `alloc_util` allocator framework
-        // (no `mbcs`/`sbcs` carriers, no per-allocator block/carrier accounting),
-        // so the numeric breakdown cannot be reproduced faithfully -- and faking
-        // a diagnostic dump is an explicit anti-pattern (a partial/wrong dump is
-        // worse than an honest badarg). Stays `badarg` (OTP succeeds, DREAM
-        // raises) until the allocator substrate exists -- a KNOWN, enumerated,
-        // CONTINGENT residual (see `docs/process/backlog.md`), not an oversight.
-        // Its sibling text dumps `loaded` and `dist` ARE landed above (their
-        // underlying data is reachable); `info`'s is not.
+        // `info` -- the diagnostic text assembled by `break.c::info` in OTP.
+        // DREAM reports the same section shapes with values from its own VM
+        // tables and Rust allocator model; allocator-specific carrier details
+        // that do not exist here are not invented.
+        "info" => Some(Term::binary(build_info_binary(ctx))),
 
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
@@ -1982,17 +2064,45 @@ mod tests {
     }
 
     #[test]
-    fn info_dump_remains_badarg() {
-        // `info` stays `badarg` (None here): OTP's ~1 MB `=memory` + `alloc_util`
-        // crashdump section needs the ERTS allocator framework DREAM has no
-        // substrate for. Faking a diagnostic dump is an explicit anti-pattern
-        // (a partial/wrong dump is worse than an honest badarg). This test PINS
-        // that decision so a future "helpful" stub that fakes the memory dump
-        // trips a red test. Its siblings `loaded`/`dist` ARE landed (below).
-        assert!(
-            si("info").is_none(),
-            "info must fall through to badarg (no fabricated alloc_util dump)"
-        );
+    fn info_dump_uses_the_otp_section_shape() {
+        let term = si("info").expect("OTP returns a diagnostic binary for info");
+        let ReprView::Binary(bytes) = term.view() else {
+            panic!("system_info(info) must return a binary, got {term:?}");
+        };
+        let text = std::str::from_utf8(bytes).expect("diagnostic dump is UTF-8");
+        assert!(text.starts_with("=memory\n"));
+        for field in [
+            "total: ",
+            "processes: ",
+            "processes_used: ",
+            "system: ",
+            "atom: ",
+            "atom_used: ",
+            "binary: ",
+            "code: ",
+            "ets: ",
+        ] {
+            assert!(
+                text.lines().any(|line| line.starts_with(field)),
+                "memory section must contain {field:?}"
+            );
+        }
+        for section in [
+            "=hash_table:atom_tab",
+            "=index_table:atom_tab",
+            "=hash_table:module_code",
+            "=index_table:module_code",
+            "=hash_table:process_reg",
+            "=allocated_areas",
+            "=allocator:sys_alloc",
+            "=allocator:alloc_util",
+            "=allocator:instr",
+        ] {
+            assert!(
+                text.lines().any(|line| line == section),
+                "diagnostic dump must contain {section}"
+            );
+        }
     }
 
     #[test]

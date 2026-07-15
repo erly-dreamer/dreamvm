@@ -712,6 +712,43 @@ fn erlang_system_info_unknown_key_raises_badarg() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `erlang:system_info(info)` succeeds with the diagnostic binary shape that
+/// OTP exposes. The numeric values describe DREAM's runtime rather than ERTS
+/// allocator carriers.
+#[test]
+fn erlang_system_info_info_returns_a_diagnostic_binary() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("system-info-info");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_sysinfo_info",
+        "-module(erlang_runtime_sysinfo_info).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             B = erlang:system_info(info),\n\
+             case {is_binary(B),\n\
+                   binary:match(B, <<\"=memory\\n\">>),\n\
+                   binary:match(B, <<\"=allocated_areas\\n\">>),\n\
+                   binary:match(B, <<\"=allocator:sys_alloc\\n\">>)} of\n\
+                 {true, {0, _}, {_, _}, {_, _}} -> ok;\n\
+                 Other -> {unexpected_info_shape, Other}\n\
+             end.\n",
+    );
+
+    let value = drive_caller(&dir, "erlang_runtime_sysinfo_info");
+    match value.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "ok"),
+        other => panic!("system_info(info) must return the OTP diagnostic shape, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `erlang:system_info/1` new v0.6 keys: `atom_count`, `atom_limit`,
 /// `ets_count`, `ets_limit`, `port_count`, `port_limit`, `run_queues`,
 /// `min_heap_size`, `fullsweep_after`, `time_warp_mode`, `time_correction`.

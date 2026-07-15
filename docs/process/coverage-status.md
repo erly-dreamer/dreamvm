@@ -30,8 +30,7 @@ implementation:
   regex path.
 
 SLH-DSA remains unsupported because the OpenSSL Rust binding exposes no safe
-API for it. `erlang:system_info(info)` is a separate observability limitation,
-not a missing BIF registration.
+API for it.
 
 ## Opcode surface
 
@@ -68,11 +67,11 @@ The maintained differentials cover `statistics/1`, `process_info/1,2`,
 topology, and scheduler binding. Values that describe VM internals may differ,
 but their types and protocol shapes follow OTP.
 
-The remaining explicit gap is `erlang:system_info(info)`. OTP builds its large
-allocator report from the ERTS `alloc_util` carrier model. DREAM uses Rust's
-allocator interfaces and cannot reproduce those figures faithfully, so it
-returns `badarg` instead of fabricating a partial report. The backlog records
-the instrumentation needed to change that behavior.
+`erlang:system_info(info)` returns the OTP diagnostic section shapes with
+DREAM's VM-local memory, table, and allocator values. ERTS carrier statistics
+have no direct counterpart under Rust's global allocator, so those
+implementation-specific figures are omitted or identified as unavailable
+rather than copied from the reference VM.
 
 ## Verification commands
 

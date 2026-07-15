@@ -3075,10 +3075,8 @@ impl Scheduler {
             .collect();
 
         // Memory totals (`=memory`). DREAM has no `alloc_util` carrier
-        // accounting, so it reports only the keys it can compose from real
-        // state; every other key stays `None` and the encoder omits its line
-        // (honest absence, matching the `system_info` badarg posture -- no
-        // fabricated breakdown).
+        // accounting, so it reports only the keys it can compose from VM state;
+        // every other key stays `None` and the encoder omits its line.
         //
         // - `processes`: sum of per-process stack+heap words x 8 (the same
         //   heap lens the `=proc` sections report). A real aggregate of real
