@@ -80,8 +80,8 @@ pub enum PortInfoError {
 
     /// An unexpected locking atom value.
     ///
-    /// OTP currently emits `port_level` or `driver_level`; a future OTP
-    /// version might introduce new values.
+    /// OTP emits `port_level` or `driver_level`; a future OTP version
+    /// might introduce new values.
     #[error("unknown locking value `{value}` in {call} reply")]
     UnknownLockingValue {
         /// The unrecognised locking atom.

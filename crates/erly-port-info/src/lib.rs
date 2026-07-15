@@ -14,6 +14,9 @@
 //! use erly_symbols::Atom;
 //!
 //! let call = encode_ports_call();
+//! // `call` is an `RpcEnvelope` with module=erlang, function=ports.
+//! // Hand it to your RPC driver; feed the reply back through
+//! // `parse_ports_reply`.
 //! assert_eq!(call.module, Atom::known("erlang"));
 //! assert_eq!(call.function, Atom::known("ports"));
 //!
