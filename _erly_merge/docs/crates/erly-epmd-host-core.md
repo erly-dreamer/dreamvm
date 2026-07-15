@@ -14,10 +14,12 @@ encodes, and emits exactly the responses that client decodes. It owns no
 sockets, no timers, no clock beyond an injected creation seed -- the tokio
 listener (`erly-epmd-host-tokio`) drives the wire.
 
-This is the caller's CB-5 (the caller design docs
-workspace): a drop-in BEAM replacement that *requires* a system OTP epmd
-to be installed is not actually drop-in, so erly ships the daemon, and
-the caller wraps it.
+A drop-in BEAM replacement that *requires* a system OTP epmd
+to be installed is not actually drop-in, so erly ships the
+daemon. A BYO-substrate runtime embeds this host (via
+`erly-epmd-host-tokio`) the way `erlexec` starts `epmd` on
+port 4369, removing the hard dependency on a system OTP
+install.
 
 **Dependencies:** `erly-epmd` (the EPMD client crate; this crate reuses
 its shared wire tags `erly_epmd::tags` and the `NodeType` / `Protocol`
@@ -32,7 +34,7 @@ semantics whatsoever: it is a pure TCP-protocol registry. It consumes the
 layer-3 client crate for shared constants and types, so it sits at layer 4
 next to the distribution-protocol crates (`erly-erldist`). The `-host-core`
 suffix marks it as the daemon (server) half of the `erly-epmd` family,
-per the naming convention (ADR 0032) and the caller's CB-5 naming.
+per the naming convention (ADR 0032).
 
 Reference: `erts/epmd/src/epmd_srv.c` (the OTP daemon) and
 `erts/doc/guides/erl_dist_protocol.md` (the EPMD wire-format spec). Every
@@ -156,11 +158,12 @@ lookups per node lifetime; the table is a `HashMap` keyed by node name.
   matching the stock daemon's default (`epmd_srv.c:1018-1037`); the
   relaxed-command-check mode that lets `KILL`/`STOP` run with nodes
   present is an operator escape hatch, not protocol behaviour a BYO-substrate runtime needs.
-- **`DUMP_REQ`** (deferred): the local-only full-registry dump
-  (`epmd_srv.c:952`) is a debug surface (`epmd -dump`); the tag constant
-  is exposed in `erly_epmd::tags::DUMP_REQ` for completeness but the
-  daemon does not serve it. No caller (the caller's CB-5 needs
-  register/lookup/names/stop); add on demand.
+- **`DUMP_REQ`** (out-of-domain): the local-only full-registry
+  dump (`epmd_srv.c:952`) is a debug surface for the `epmd
+  -dump` CLI. A tool builder embedding this daemon reads the
+  table via `Registry::iter()` rather than parsing the
+  human-readable DUMP wire shape. The tag constant stays
+  exposed in `erly_epmd::tags::DUMP_REQ` for completeness.
 - **Local-peer enforcement** (lives in the driver): OTP's `s->local_peer`
   checks that gate `ALIVE2`/`STOP`/`KILL`/`DUMP` to local addresses
   (`epmd_srv.c:762,1019,1041`) are an address-family concern, so they

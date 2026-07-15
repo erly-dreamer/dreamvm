@@ -26,8 +26,8 @@ pub struct ConnId(pub u64);
 
 /// A registered node, as held in the table and echoed in `PORT2_RESP`.
 ///
-/// Field set mirrors `epmd_srv.c`'s `Node` struct (`epmd_int.h:308-324`)
-/// for the fields that cross the wire.
+/// Field set mirrors `epmd_srv.c`'s `Node` struct (`epmd_int.h:315-327`,
+/// the `struct enode` definition) for the fields that cross the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRecord {
     /// Distribution-protocol listen port.
