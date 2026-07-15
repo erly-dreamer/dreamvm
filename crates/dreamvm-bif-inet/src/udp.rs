@@ -659,6 +659,11 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
                         None => return Err(badarg()),
                     }
                 }
+                // `packet_size` is a TCP open option. OTP's `udp_options/2`
+                // rejects it before opening the driver socket, even though a
+                // later `inet:setopts/2` accepts and stores the common driver
+                // option without limiting datagram delivery.
+                "packet_size" => return Err(badarg()),
                 _ => {} // unknown option: accept-and-ignore
             }
         }
@@ -2643,6 +2648,17 @@ mod tests {
         assert!(
             bif_udp_open_2_inner(int(0), opts).is_err(),
             "{{active, foo}} must badarg, matching OTP einval -> badarg"
+        );
+    }
+
+    #[test]
+    fn udp_open_rejects_tcp_packet_size_option() {
+        let rt = rt();
+        let _g = rt.enter();
+        let opts = list(vec![tuple(vec![atom_term("packet_size"), int(3)])]);
+        assert!(
+            bif_udp_open_2_inner(int(0), opts).is_err(),
+            "packet_size is not a UDP open option"
         );
     }
 

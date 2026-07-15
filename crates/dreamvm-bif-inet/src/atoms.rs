@@ -36,6 +36,7 @@ cached_atom!(atom_binary, "binary");
 cached_atom!(atom_list, "list");
 cached_atom!(atom_eafnosupport, "eafnosupport");
 cached_atom!(atom_emfile, "emfile");
+cached_atom!(atom_emsgsize, "emsgsize");
 cached_atom!(atom_etimedout, "etimedout");
 cached_atom!(atom_enotconn, "enotconn");
 cached_atom!(atom_eacces, "eacces");

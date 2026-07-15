@@ -54,8 +54,8 @@ use tokio::net::TcpListener;
 
 use crate::atoms::{
     atom_badarg, atom_closed, atom_eacces, atom_eaddrinuse, atom_econnrefused, atom_einval,
-    atom_emfile, atom_enotconn, atom_error, atom_etimedout, atom_inet_async, atom_no_runtime,
-    atom_ok, atom_timeout,
+    atom_emfile, atom_emsgsize, atom_enotconn, atom_error, atom_etimedout, atom_inet_async,
+    atom_no_runtime, atom_ok, atom_timeout,
 };
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
@@ -354,6 +354,12 @@ fn io_error_term(e: &std::io::Error) -> Term {
             #[cfg(unix)]
             if let Some(24) = e.raw_os_error() {
                 return Term::atom(atom_emfile());
+            }
+            #[cfg(unix)]
+            if let Some(code) = e.raw_os_error()
+                && code == libc::EMSGSIZE
+            {
+                return Term::atom(atom_emsgsize());
             }
             atom_closed()
         }
@@ -3072,9 +3078,10 @@ pub(crate) enum SetoptsEntry {
     /// OTP: `INET_LOPT_EXITONCLOSE` in
     /// `erts/emulator/drivers/common/inet_drv.c:7009`.
     ExitOnClose(bool),
-    /// A soft inet-driver option (`mode`/`binary`/`list`, `packet`, `buffer`,
-    /// `delay_send`, `packet_size`) that DREAM stores on the `SocketState` and
-    /// round-trips via `getopts`, but does not act on against its tokio stream.
+    /// An inet-driver userspace option (`mode`, `packet`, `buffer`,
+    /// `delay_send`, `packet_size`, and related framing controls). DREAM stores
+    /// every value for `getopts` and applies the modeled receive behavior from
+    /// the same state.
     Soft(SoftOptSet),
     /// A recognised-by-OTP but DREAM-unmodelled option entry: accepted (either
     /// kernel-applied in `inet_apply_kernel_opt` or accepted-and-ignored).
@@ -3098,7 +3105,7 @@ pub(crate) enum SetoptsEntry {
 ///
 /// Each variant carries the new value for one `INET_LOPT_*` field. Applied to
 /// the `SoftOpts` store; round-tripped by `getopts`. See [`crate::resource::SoftOpts`]
-/// for the per-field OTP citations and the rationale for store-only handling.
+/// for the per-field OTP citations and modeled behavior.
 pub(crate) enum SoftOptSet {
     /// `{mode, binary|list}` / bare `binary` / bare `list`. `true` == binary.
     BinaryMode(bool),
@@ -8157,6 +8164,13 @@ mod tests {
             "emfile",
             "EMFILE (errno 24) must map to the atom emfile"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn io_error_term_message_too_large_maps_to_emsgsize_atom() {
+        let t = io_error_term(&os_error(libc::EMSGSIZE));
+        assert_eq!(error_reason_of(t), "emsgsize");
     }
 
     /// `EACCES` / `PermissionDenied` -> `eacces`.

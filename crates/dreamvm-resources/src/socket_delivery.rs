@@ -157,6 +157,13 @@ pub enum SocketMessage {
     Closed,
     /// A read error occurred; the string is the POSIX-style reason atom name.
     Error(String),
+    /// A classic TCP framing error that emits `{tcp_error, Socket, Reason}`
+    /// followed by `{tcp_closed, Socket}` in the same scheduler drain.
+    ///
+    /// OTP's inet driver sends both messages when packet decoding fails in
+    /// active mode. Keeping this distinct from [`Self::Error`] avoids changing
+    /// the established TLS and generic read-error contract.
+    ErrorThenClosed(String),
     /// An immediate `{tcp_passive, Socket}` / `{ssl_passive, Socket}` /
     /// `{udp_passive, Socket}` notification caused by a numeric active-count
     /// update reaching zero.
@@ -689,6 +696,24 @@ impl SocketDeliveryRegistry {
                             emit_passive,
                         });
                     }
+                    SocketMessage::ErrorThenClosed(reason) => {
+                        out.push(PendingDelivery {
+                            owner: s.owner.clone(),
+                            socket_term: s.socket_term.as_term().clone(),
+                            kind: s.kind,
+                            message: SocketMessage::Error(reason),
+                            emit_passive: false,
+                        });
+                        out.push(PendingDelivery {
+                            owner: s.owner.clone(),
+                            socket_term: s.socket_term.as_term().clone(),
+                            kind: s.kind,
+                            message: SocketMessage::Closed,
+                            emit_passive: false,
+                        });
+                        s.finished = true;
+                        break;
+                    }
                     close_or_err @ (SocketMessage::Closed | SocketMessage::Error(_)) => {
                         // A close/error is terminal: deliver once, mark
                         // finished, and stop pulling. OTP delivers
@@ -981,6 +1006,9 @@ where
             delivery.socket_term.clone(),
             atom(reason),
         ]),
+        SocketMessage::ErrorThenClosed(_) => {
+            unreachable!("ErrorThenClosed expands during registry drain")
+        }
         SocketMessage::Passive => passive_term(delivery, atom),
     }
 }
@@ -1164,6 +1192,26 @@ mod tests {
         // Subsequent drains yield nothing (finished).
         let after = reg.drain();
         assert!(after.is_empty());
+    }
+
+    #[test]
+    fn framing_error_expands_to_error_then_closed() {
+        let reg = SocketDeliveryRegistry::new();
+        let (tx, rx) = channel();
+        let id = reg.register(test_pid(6), dummy_socket_term(), SocketKind::Tcp);
+        reg.arm(id, ActiveMode::True, test_pid(6), Some(rx));
+        tx.send(SocketMessage::ErrorThenClosed("emsgsize".into()))
+            .unwrap();
+        tx.send(SocketMessage::Data(b"never".to_vec())).unwrap();
+
+        let delivered = reg.drain();
+        assert_eq!(delivered.len(), 2);
+        assert!(matches!(
+            &delivered[0].message,
+            SocketMessage::Error(reason) if reason == "emsgsize"
+        ));
+        assert!(matches!(delivered[1].message, SocketMessage::Closed));
+        assert!(reg.drain().is_empty());
     }
 
     /// The delivery depth metrics (item #203) track a flood: a burst of buffered

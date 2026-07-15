@@ -409,6 +409,14 @@ pub(crate) struct SocketInner {
     /// cannot reach `SocketState`. Default `\n` (0x0a), matching
     /// `SoftOpts::default().line_delimiter`.
     pub(crate) line_delimiter: Arc<std::sync::atomic::AtomicU8>,
+    /// Live `{packet_size, N}` receive limit. `0` means unlimited.
+    ///
+    /// The framing paths inspect this before waiting for a declared packet
+    /// body, so an oversized length header fails immediately with `emsgsize`
+    /// instead of growing `recv_buf` toward an attacker-controlled length.
+    /// Kept in lock-step with `SoftOpts::packet_size` by
+    /// [`SocketState::update_soft_opts`].
+    pub(crate) packet_size: Arc<std::sync::atomic::AtomicU32>,
     /// Live byte / packet counters backing `inet:getstat/1,2`.
     ///
     /// Lives on `SocketInner` (not `SocketState`) because both the passive
@@ -653,8 +661,10 @@ pub struct SoftOpts {
     ///
     /// OTP: `prim_inet:type_opt_1(delay_send)` -> `bool` (`prim_inet.erl:1778`).
     pub delay_send: bool,
-    /// `{packet_size, N}` -- max packet size for framed modes. The value
-    /// round-trips but is not yet enforced. Default 0 (unlimited).
+    /// `{packet_size, N}` -- maximum packet body size for framed TCP receives.
+    /// A non-zero limit is checked as soon as the framing header reveals the
+    /// body length; line-oriented modes check the full line. Oversized packets
+    /// fail with `emsgsize` and close the read side. Default 0 (unlimited).
     ///
     /// OTP: `prim_inet:type_opt_1(packet_size)` -> `uint` (`prim_inet.erl:1779`).
     pub packet_size: u32,
@@ -786,13 +796,12 @@ pub struct SocketState {
     /// is closed (not just the BIF returning `{error, timeout}`) so the
     /// connection is definitively torn down after a send stall.
     pub(crate) send_timeout_close: std::sync::Mutex<bool>,
-    /// Soft inet-driver options that DREAM stores but does not act on against
-    /// its tokio-backed socket. These are the `INET_LOPT_*` flags (`buffer`,
-    /// `packet`, `mode`, `header`, `packet_size`, `delay_send`) that live in the
-    /// inet driver's userspace state rather than as a kernel `setsockopt`. Real
-    /// consumers (ranch/cowboy/Thousand Island) pass them and then read them back
-    /// via `getopts`; DREAM honours the store/round-trip contract even where the
-    /// option has no observable effect on a tokio stream.
+    /// Inet-driver userspace options rather than kernel `setsockopt` values.
+    /// DREAM applies framing, mode, header, line-delimiter, and packet-size
+    /// behavior from this state. Options without a Tokio equivalent, such as
+    /// `delay_send`, still retain their OTP round-trip value. Real consumers
+    /// (ranch/cowboy/Thousand Island) both rely on the behavior and inspect the
+    /// values through `getopts`.
     ///
     /// See [`SoftOpts`] for per-field OTP citations.
     pub(crate) soft_opts: std::sync::Mutex<SoftOpts>,
@@ -854,6 +863,7 @@ impl SocketState {
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 // Default '\n', mirroring SoftOpts::default().line_delimiter.
                 line_delimiter: Arc::new(std::sync::atomic::AtomicU8::new(b'\n')),
+                packet_size: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 stats: Arc::new(SocketStats::new(io_accounting)),
                 // Passive until the first active arm sets the budget from the
                 // requested ActiveMode.
@@ -998,9 +1008,8 @@ impl SocketState {
 
     /// Apply a mutation to the stored soft inet-driver options.
     ///
-    /// Mirrors the resulting `packet` mode, `binary | list` mode, and
-    /// `{header, N}` into the shared [`SocketInner::packet_mode`] /
-    /// [`SocketInner::binary_mode`] / [`SocketInner::header`] so the active-mode
+    /// Mirrors the resulting `packet` mode, `binary | list` mode,
+    /// `{header, N}`, and `{packet_size, N}` into the shared reader state so the active-mode
     /// reader task observes a mid-stream `setopts({packet, _})` /
     /// `setopts({mode, _})` / `setopts({header, _})` on its next frame. The
     /// copies are kept in lock-step here (the single write point), so the reader
@@ -1022,6 +1031,9 @@ impl SocketState {
         self.inner
             .line_delimiter
             .store(opts.line_delimiter, std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .packet_size
+            .store(opts.packet_size, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Return the current `exit_on_close` value.
@@ -1137,6 +1149,14 @@ pub fn spawn_socket_reader(
                 _ = shutdown.notified() => break,
                 _ = rearm.notified() => {
                     let outcome = drain_active_frames(&inner, &[], &tx);
+                    if outcome.packet_error {
+                        let _ = tx.send(SocketMessage::ErrorThenClosed("emsgsize".to_string()));
+                        waker.wake();
+                        if inner.exit_on_close.load(std::sync::atomic::Ordering::Relaxed) {
+                            let _ = inner.write_half.lock().await.take();
+                        }
+                        break;
+                    }
                     if !outcome.alive {
                         break; // receiver dropped: socket deregistered.
                     }
@@ -1189,6 +1209,17 @@ pub fn spawn_socket_reader(
                     // the next frame), and framing stops at the active-mode
                     // budget so any remainder is held raw for a later re-frame.
                     let outcome = drain_active_frames(&inner, &buf[..n], &tx);
+                    if outcome.packet_error {
+                        let _ = tx.send(SocketMessage::ErrorThenClosed("emsgsize".to_string()));
+                        waker.wake();
+                        if inner
+                            .exit_on_close
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            let _ = inner.write_half.lock().await.take();
+                        }
+                        break;
+                    }
                     if !outcome.alive {
                         break; // receiver dropped: socket deregistered.
                     }
@@ -1227,6 +1258,8 @@ struct DrainOutcome {
     /// reader should wake a parked scheduler. `false` when the pass only buffered
     /// bytes raw (budget exhausted) -- no wake needed.
     delivered: bool,
+    /// The current framing header or line exceeded `packet_size`.
+    packet_error: bool,
 }
 
 /// Frame the socket's buffered stream (any `recv_buf` remainder plus
@@ -1312,11 +1345,13 @@ fn drain_active_frames(
                 return DrainOutcome {
                     alive: true,
                     delivered: false,
+                    packet_error: false,
                 };
             }
             return DrainOutcome {
                 alive: tx.send(SocketMessage::Data(new_bytes.to_vec())).is_ok(),
                 delivered: true,
+                packet_error: false,
             };
         }
     };
@@ -1328,6 +1363,7 @@ fn drain_active_frames(
         return DrainOutcome {
             alive: true,
             delivered: false,
+            packet_error: false,
         };
     }
 
@@ -1347,6 +1383,7 @@ fn drain_active_frames(
             return DrainOutcome {
                 alive: true,
                 delivered: false,
+                packet_error: false,
             };
         }
         let msg = if binary_mode {
@@ -1370,19 +1407,35 @@ fn drain_active_frames(
         return DrainOutcome {
             alive,
             delivered: true,
+            packet_error: false,
         };
     };
 
     // Read the current line delimiter live (a mid-stream setopts may have
     // changed it). HTTP always uses '\n'; line-mode uses the socket's delimiter.
     let line_delim = inner.line_delimiter.load(Ordering::Relaxed);
+    let packet_size = inner.packet_size.load(Ordering::Relaxed);
 
     match mode {
         FrameMode::Http { binary } => {
             use crate::http_parser::{HttpState, parse_line};
             while remaining > 0 {
-                let Some(line) = try_extract_line(&mut leftover, b'\n') else {
-                    break;
+                let line = match try_extract_frame_limited(
+                    &mut leftover,
+                    &FrameMode::Http { binary },
+                    b'\n',
+                    packet_size,
+                ) {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(FrameError::PacketTooLarge) => {
+                        leftover.clear();
+                        return DrainOutcome {
+                            alive: true,
+                            delivered,
+                            packet_error: true,
+                        };
+                    }
                 };
                 let state = match inner.http_state.load(Ordering::Relaxed) {
                     0 => HttpState::StartLine,
@@ -1419,9 +1472,20 @@ fn drain_active_frames(
         }
         other => {
             while remaining > 0 {
-                let Some(frame) = try_extract_frame(&mut leftover, &other, line_delim) else {
-                    break;
-                };
+                let frame =
+                    match try_extract_frame_limited(&mut leftover, &other, line_delim, packet_size)
+                    {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => break,
+                        Err(FrameError::PacketTooLarge) => {
+                            leftover.clear();
+                            return DrainOutcome {
+                                alive: true,
+                                delivered,
+                                packet_error: true,
+                            };
+                        }
+                    };
                 // Binary mode: pre-build the (Arc-backed) binary payload. List
                 // mode: carry raw bytes so the charlist is consed in-slot at
                 // delivery, not off-slot here.
@@ -1449,7 +1513,11 @@ fn drain_active_frames(
         inner.active_budget.store(remaining, Ordering::SeqCst);
     }
 
-    DrainOutcome { alive, delivered }
+    DrainOutcome {
+        alive,
+        delivered,
+        packet_error: false,
+    }
 }
 
 /// Build an Erlang string term (proper list of byte integers) from raw bytes,
@@ -1776,7 +1844,129 @@ pub(crate) fn try_buffered_frame(inner: &SocketInner, mode: &FrameMode) -> Optio
     }
     let mut leftover = inner.recv_buf.try_lock().ok()?;
     let delim = inner.line_delimiter.load(Ordering::Relaxed);
-    try_extract_frame(&mut leftover, mode, delim)
+    let packet_size = inner.packet_size.load(Ordering::Relaxed);
+    try_extract_frame_limited(&mut leftover, mode, delim, packet_size)
+        .ok()
+        .flatten()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrameError {
+    PacketTooLarge,
+}
+
+/// Extract one frame after applying OTP's `packet_size` rule.
+///
+/// The limit is checked from the framing header before the body is buffered.
+/// That is both the inet-driver behavior and an important allocation bound:
+/// a peer cannot make DREAM retain gigabytes merely by declaring a huge frame.
+fn try_extract_frame_limited(
+    buf: &mut Vec<u8>,
+    mode: &FrameMode,
+    delim: u8,
+    packet_size: u32,
+) -> Result<Option<Vec<u8>>, FrameError> {
+    if packet_size != 0 && packet_size_exceeded(buf, mode, delim, packet_size as usize) {
+        return Err(FrameError::PacketTooLarge);
+    }
+    Ok(try_extract_frame(buf, mode, delim))
+}
+
+fn packet_size_exceeded(buf: &[u8], mode: &FrameMode, delim: u8, max: usize) -> bool {
+    match mode {
+        FrameMode::Line => line_size_exceeded(buf, delim, max, false),
+        FrameMode::Http { .. } => line_size_exceeded(buf, b'\n', max, true),
+        FrameMode::LenPrefix(width) => {
+            declared_be_len(buf, *width as usize).is_some_and(|n| n > max)
+        }
+        FrameMode::Sunrm => (buf.len() >= 4)
+            .then(|| (be32(buf, 0) & 0x7fff_ffff) as usize)
+            .is_some_and(|n| n > max),
+        FrameMode::Tpkt => {
+            if buf.len() < 4 || buf[0] != 3 {
+                false
+            } else {
+                let total = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                total >= 4 && total - 4 > max
+            }
+        }
+        FrameMode::Asn1 => asn1_body_len(buf).is_some_and(|n| n > max),
+        FrameMode::Cdr => {
+            if buf.len() < 12 || &buf[..4] != b"GIOP" {
+                false
+            } else {
+                let bytes = [buf[8], buf[9], buf[10], buf[11]];
+                let n = if buf[6] & 1 == 1 {
+                    u32::from_le_bytes(bytes)
+                } else {
+                    u32::from_be_bytes(bytes)
+                };
+                n as usize > max
+            }
+        }
+        FrameMode::Fcgi => {
+            if buf.len() < 8 || buf[0] != 1 {
+                false
+            } else {
+                let content = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+                content + buf[6] as usize > max
+            }
+        }
+    }
+}
+
+fn line_size_exceeded(buf: &[u8], delim: u8, max: usize, http: bool) -> bool {
+    match buf.iter().position(|&b| b == delim) {
+        Some(pos) => pos + 1 > max,
+        // `packet_parser.c` uses `n > max_plen` for line mode, but `n >=
+        // max_plen` for HTTP while it waits for a newline.
+        None => {
+            if http {
+                buf.len() >= max
+            } else {
+                buf.len() > max
+            }
+        }
+    }
+}
+
+fn declared_be_len(buf: &[u8], width: usize) -> Option<usize> {
+    if buf.len() < width {
+        return None;
+    }
+    Some(
+        buf[..width]
+            .iter()
+            .fold(0usize, |length, &byte| (length << 8) | byte as usize),
+    )
+}
+
+fn asn1_body_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let mut idx = 0;
+    if buf[idx] & 0x1f == 0x1f {
+        idx += 1;
+        while idx < buf.len() && buf[idx] & 0x80 != 0 {
+            idx += 1;
+        }
+        if idx + 1 >= buf.len() {
+            return None;
+        }
+        idx += 1;
+    } else {
+        idx += 1;
+    }
+    let first = *buf.get(idx)?;
+    if first & 0x80 == 0 {
+        return Some(first as usize);
+    }
+    let width = (first & 0x7f) as usize;
+    if width > 4 || idx + 1 + width > buf.len() {
+        return None;
+    }
+    declared_be_len(&buf[idx + 1..], width)
 }
 
 fn try_extract_frame(buf: &mut Vec<u8>, mode: &FrameMode, delim: u8) -> Option<Vec<u8>> {
@@ -1993,10 +2183,24 @@ pub async fn socket_recv_framed(
     let delim = inner
         .line_delimiter
         .load(std::sync::atomic::Ordering::Relaxed);
+    let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
 
     // Fast path: a complete frame is already buffered from a prior read.
-    if let Some(frame) = try_extract_frame(&mut leftover, &mode, delim) {
-        return Ok(frame);
+    match try_extract_frame_limited(&mut leftover, &mode, delim, packet_size) {
+        Ok(Some(frame)) => return Ok(frame),
+        Ok(None) => {}
+        Err(FrameError::PacketTooLarge) => {
+            leftover.clear();
+            let mut rh = inner.read_half.lock().await;
+            *rh = None;
+            if inner
+                .exit_on_close
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let _ = inner.write_half.lock().await.take();
+            }
+            return Err(packet_too_large_error());
+        }
     }
 
     let mut rh = inner.read_half.lock().await;
@@ -2024,10 +2228,31 @@ pub async fn socket_recv_framed(
         }
         inner.stats.record_recv(n);
         leftover.extend_from_slice(&chunk[..n]);
-        if let Some(frame) = try_extract_frame(&mut leftover, &mode, delim) {
-            return Ok(frame);
+        let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
+        match try_extract_frame_limited(&mut leftover, &mode, delim, packet_size) {
+            Ok(Some(frame)) => return Ok(frame),
+            Ok(None) => {}
+            Err(FrameError::PacketTooLarge) => {
+                leftover.clear();
+                *rh = None;
+                if inner
+                    .exit_on_close
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    let _ = inner.write_half.lock().await.take();
+                }
+                return Err(packet_too_large_error());
+            }
         }
     }
+}
+
+fn packet_too_large_error() -> std::io::Error {
+    #[cfg(unix)]
+    return std::io::Error::from_raw_os_error(libc::EMSGSIZE);
+
+    #[cfg(not(unix))]
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "packet too large")
 }
 
 /// Receive and parse one HTTP line under `{packet, http | http_bin}`.
@@ -2056,34 +2281,71 @@ pub(crate) async fn socket_recv_http(
 
     // Resolve one complete line, reading more bytes only if needed.
     // HTTP always splits on '\n' regardless of the socket's line_delimiter.
-    let line = if let Some(l) = try_extract_line(&mut leftover, b'\n') {
-        l
-    } else {
-        let mut rh = inner.read_half.lock().await;
-        let s = match &mut *rh {
-            Some(s) => s,
-            None => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    "socket is closed",
-                ));
+    let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
+    let line = match try_extract_frame_limited(
+        &mut leftover,
+        &FrameMode::Http { binary: false },
+        b'\n',
+        packet_size,
+    ) {
+        Ok(Some(line)) => line,
+        Err(FrameError::PacketTooLarge) => {
+            leftover.clear();
+            let mut rh = inner.read_half.lock().await;
+            *rh = None;
+            if inner
+                .exit_on_close
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let _ = inner.write_half.lock().await.take();
             }
-        };
-        let mut chunk = vec![0u8; 4096];
-        loop {
-            let n = s.read(&mut chunk).await?;
-            if n == 0 {
-                // Peer closed mid-line: discard the partial, return closed.
-                leftover.clear();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "connection closed",
-                ));
-            }
-            inner.stats.record_recv(n);
-            leftover.extend_from_slice(&chunk[..n]);
-            if let Some(l) = try_extract_line(&mut leftover, b'\n') {
-                break l;
+            return Err(packet_too_large_error());
+        }
+        Ok(None) => {
+            let mut rh = inner.read_half.lock().await;
+            let s = match &mut *rh {
+                Some(s) => s,
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "socket is closed",
+                    ));
+                }
+            };
+            let mut chunk = vec![0u8; 4096];
+            loop {
+                let n = s.read(&mut chunk).await?;
+                if n == 0 {
+                    // Peer closed mid-line: discard the partial, return closed.
+                    leftover.clear();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "connection closed",
+                    ));
+                }
+                inner.stats.record_recv(n);
+                leftover.extend_from_slice(&chunk[..n]);
+                let packet_size = inner.packet_size.load(std::sync::atomic::Ordering::Relaxed);
+                match try_extract_frame_limited(
+                    &mut leftover,
+                    &FrameMode::Http { binary: false },
+                    b'\n',
+                    packet_size,
+                ) {
+                    Ok(Some(line)) => break line,
+                    Ok(None) => {}
+                    Err(FrameError::PacketTooLarge) => {
+                        leftover.clear();
+                        *rh = None;
+                        if inner
+                            .exit_on_close
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            let _ = inner.write_half.lock().await.take();
+                        }
+                        return Err(packet_too_large_error());
+                    }
+                }
             }
         }
     };
@@ -2760,5 +3022,67 @@ mod tests {
         let mut buf = vec![1, 1, 0, 1, 0, 7, 3, 0, b'C', b'O']; // only 2 of 7+3
         assert!(try_extract_frame(&mut buf, &FrameMode::Fcgi, b'\n').is_none());
         assert_eq!(buf.len(), 10);
+    }
+
+    #[test]
+    fn packet_size_rejects_declared_bodies_before_payload_arrives() {
+        let cases = [
+            (FrameMode::LenPrefix(2), vec![0, 4]),
+            (FrameMode::Sunrm, vec![0, 0, 0, 4]),
+            (FrameMode::Tpkt, vec![3, 0, 0, 8]),
+            (FrameMode::Asn1, vec![0x30, 4]),
+            (
+                FrameMode::Cdr,
+                vec![b'G', b'I', b'O', b'P', 1, 0, 0, 0, 0, 0, 0, 4],
+            ),
+            (FrameMode::Fcgi, vec![1, 1, 0, 1, 0, 3, 1, 0]),
+        ];
+
+        for (mode, bytes) in cases {
+            let mut buf = bytes.clone();
+            assert_eq!(
+                try_extract_frame_limited(&mut buf, &mode, b'\n', 3),
+                Err(FrameError::PacketTooLarge),
+                "framing mode must reject a four-byte body from its header"
+            );
+            assert_eq!(buf, bytes, "size inspection must not consume input");
+        }
+    }
+
+    #[test]
+    fn packet_size_line_and_http_boundaries_match_otp() {
+        let mut exact_without_delimiter = b"abc".to_vec();
+        assert_eq!(
+            try_extract_frame_limited(&mut exact_without_delimiter, &FrameMode::Line, b'\n', 3,),
+            Ok(None),
+            "line mode waits when exactly packet_size bytes lack a delimiter"
+        );
+
+        let mut line_too_long = b"abc\n".to_vec();
+        assert_eq!(
+            try_extract_frame_limited(&mut line_too_long, &FrameMode::Line, b'\n', 3),
+            Err(FrameError::PacketTooLarge)
+        );
+
+        let mut http_at_limit = b"abc".to_vec();
+        assert_eq!(
+            try_extract_frame_limited(
+                &mut http_at_limit,
+                &FrameMode::Http { binary: true },
+                b'\n',
+                3,
+            ),
+            Err(FrameError::PacketTooLarge),
+            "HTTP uses OTP's stricter n >= packet_size incomplete-line check"
+        );
+    }
+
+    #[test]
+    fn zero_packet_size_remains_unlimited() {
+        let mut buf = vec![0, 4, b'a', b'b', b'c', b'd'];
+        assert_eq!(
+            try_extract_frame_limited(&mut buf, &FrameMode::LenPrefix(2), b'\n', 0),
+            Ok(Some(b"abcd".to_vec()))
+        );
     }
 }

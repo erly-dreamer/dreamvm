@@ -95,7 +95,12 @@ OTP's default key order, selected-key order and duplicates, and error shapes.
 TCP framing supports raw packets; 1-, 2-, and 4-byte length prefixes; line
 mode; HTTP and HTTP header parsing; ASN.1; CDR; FCGI; TPKT; and Sun RPC. Binary
 and list delivery, header splitting, custom line delimiters, passive buffering,
-and active budgets share the same framing implementation.
+active budgets, and `packet_size` limits share the same framing implementation.
+An oversized framed TCP packet returns `{error, emsgsize}` in passive mode or
+delivers `tcp_error` followed by `tcp_closed` in active mode, then closes the
+read side. DREAM checks a non-zero limit from the framing header before it
+allocates or waits for the declared body. As in OTP, `packet_size` is not a UDP
+open option; setting the common option later does not limit whole datagrams.
 
 The commonly used inet option surface is implemented with live host behavior
 where an equivalent host option exists. Raw `{raw, Protocol, Option, Bytes}`
@@ -151,9 +156,12 @@ claims that the behavior is permanently out of scope.
   `gen_udp:send/5` rejects non-empty ancillary data with `{error, einval}`.
 - IPv6 multicast membership and interface selection return
   `{error, einval}`. IPv4 multicast operations are implemented.
-- Several accepted options are not behaviorally complete. `packet_size` is
-  not enforced; `{deliver, port}` is reported by `getopts` but delivery keeps
-  the term-message shape; `priority` is stored rather than applied as
+- `gen_tcp:listen/2` binds the IPv4 unspecified address even when passed
+  `inet6` or an IPv6 `{ip, Address}` option. Outbound IPv6 connections work,
+  but this entry point cannot yet accept one.
+- Several accepted options are not behaviorally complete. `{deliver, port}`
+  is reported by `getopts` but delivery keeps the term-message shape;
+  `priority` is stored rather than applied as
   `SO_PRIORITY`; and `delay_send` and watermark options are not modeled.
 
 ### Resolution and host integration
