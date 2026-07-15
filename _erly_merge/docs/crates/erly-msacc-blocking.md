@@ -76,7 +76,7 @@ References:
 
 This crate is the blocking client half of the `erly-msacc` capability
 triplet (ADR 0029). The sans-io codec is `erly-msacc`; the tokio sibling
-is `erly-msacc-tokio` (Wave 4 work). All three share the same wire shape
+is `erly-msacc-tokio`. All three share the same wire shape
 and method names.
 
 See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
@@ -292,23 +292,22 @@ pub enum MsaccClientError {
   global flag we do not own. Callers who need the primitives
   use `sample(duration)` (self-contained window) or accept
   responsibility for `start`/`stop` calls themselves via the
-  raw RPC layer. Deferred listing below covers the case where
-  a caller surfaces a workload that needs the standalone
-  primitives.
+  raw RPC layer. See the Deferred entry below for the
+  lifecycle-owned variant that addresses the global-flag
+  coordination problem.
 - **`stats/2` analysis transformations
   (`system_realtime`, `runtime`, `realtime`, `type`).** These
-  are pure data manipulations over an `MsaccData` value and
-  fit naturally in a caller's analysis pipeline. Wrapping
-  them as RPC calls would round-trip data we already have
-  client-side. `erly-msacc` does not currently surface these
-  analyses either; that is the right place for them when a
-  caller surfaces the need.
+  are pure data manipulations over an `MsaccData` value.
+  Wrapping them as RPC calls would round-trip data we
+  already have client-side. The caller can compute them from
+  the typed counters without a round-trip; `erly-msacc`
+  classifies them as out-of-domain for the same reason.
 - **`to_file` / `from_file` / `print*` helpers.** I/O and
   formatting; out-of-domain for a live RPC adapter. Saved
   files are read by `erly-msacc` from disk; pretty-printing
   is caller-side. **Additional constraint on `print/N`:**
-  `msacc.erl:258` calls `io:format(group_leader(), ...)`
-  against the worker's group leader. If this crate ever
+  `msacc.erl:258` passes `group_leader()` as the output
+  device to `print/3`. If this crate ever
   exposed `print/N` as RPC, the worker's `group_leader()`
   defaults to erly-rpc's synthesised `self_pid` (a dead
   pid) and the call would hang forever; the crate would
@@ -338,35 +337,28 @@ pub enum MsaccClientError {
   RAII alone. Either we ship without that property (callers
   trample each other) or we layer in a coordination protocol
   that turns this into a phase-10-flavoured analysis crate.
-  Lands when a caller surfaces a workload that pressures
-  the `sample(duration)` model -- e.g. "control accounting
-  across a 60-second profiling pass while doing other RPC
-  work in between."
+  *Unblock trigger:* a workload that requires interleaving
+  RPC work within the measurement window (e.g. a 60-second
+  profiling pass with other queries in between).
 - **Differential reset.** "Read counters, reset, return" as
   a single atomic primitive (the `msacc:start(Tmo)` BIF
   resets implicitly inside its window). *Engineering reason:*
   this requires `reset()` exposure that the standalone
   lifecycle deferral covers. Lands with that work.
-- **`erly-msacc-tokio`.** Async sibling. Planned Wave 4
-  work per ADR 0028 / ADR 0029 (the capability triplet); not
-  deferred.
 - **Criterion benchmarks.** Per ADR 0015. The hot path is
   per-call ETF decode owned by `erly-etf` and
   `erly-msacc`; the wrapper's overhead is one RPC envelope
   per call. Trigger: a caller with a high-frequency
   snapshot workload that pressures wrapper overhead.
-- **`stats/2`-style analysis on the live path.** The static
-  parser does not expose the analysis transformations
-  either; the right home is `erly-msacc` or a caller-side
-  helper. Lands when `erly-msacc` adds those.
 
 ## Definition of done for v0.1
 
 - `MsaccClient::connect`, `MsaccClient::available`,
   `MsaccClient::sample`, `MsaccClient::stats`, `MsaccClient::peer`,
   `MsaccClient::close` implemented as documented.
-- `Adapter` trait copied from instrument-blocking (production
-  `DistConnection` impl, test mock recorded under `tests/`).
+- `Adapter` trait re-exported from `erly-erldist`
+  (`pub use erly_erldist::Adapter;`); production
+  `DistConnection` impl, test mock from `erly-otp-harness`.
 - `MsaccClientError` defined with all listed variants.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`
   with explicit edges to `erly-rpc` (4),
@@ -492,9 +484,11 @@ tokio, no async-std, no salsa, no logging. `Send`; not
    honest signal that the caller skipped the composition.
 2. **Per-call configurable timeout knob.** Like
    instrument-blocking, v0.1 uses a fixed envelope-timeout
-   constant (plus the window adjustment for `sample`). The
-   trigger to expose this is the same: a caller surfaces a
-   workload that pressures the default.
+   constant (plus the window adjustment for `sample`).
+   Exposing a public knob is a small API widening; the fixed
+   default (5s) covers the measurement-window use case.
+   Unblocks when a deployment needs timeouts outside the
+   typical 1-60s range.
 3. **Surface `MsaccKind::Stats` results.** The static parser
    accepts both `msacc_data` (raw counters) and `msacc_stats`
    (percentages). The BIFs we wrap (`stats/0`) only produce
@@ -511,11 +505,8 @@ tokio, no async-std, no salsa, no logging. `Send`; not
    windows overlap. The BIF's `stop, reset, start, sleep,
    stop` sequence is not atomic across operators -- this is
    a remote-side property, not something we can fix in the
-   wrapper. Lands as a documented constraint when an
-   observability tool surfaces a workload where two
-   independent processes might sample the same node
-   simultaneously; the deferred standalone-primitives entry
-   covers the same coordination question.
+   wrapper. The same coordination question underlies the
+   deferred standalone-primitives entry.
 
 ## Notes on design choices
 
