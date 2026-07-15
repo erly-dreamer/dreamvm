@@ -1085,9 +1085,9 @@ mod tests {
 
     #[test]
     fn which_returns_first_dir_holding_the_beam() {
-        let tmp = tempdir();
-        let dir_a = tmp.join("a");
-        let dir_b = tmp.join("b");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
         fs::create_dir_all(&dir_a).unwrap();
         fs::create_dir_all(&dir_b).unwrap();
         // Put mymod.beam in BOTH dirs; the first on the path must win.
@@ -1100,14 +1100,13 @@ mod tests {
             Some(dir_a.join("mymod.beam")),
             "which must return the first directory on the path holding the file"
         );
-        cleanup(&tmp);
     }
 
     #[test]
     fn where_is_file_resolves_arbitrary_filename_first_match_wins() {
-        let tmp = tempdir();
-        let dir_a = tmp.join("a");
-        let dir_b = tmp.join("b");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
         fs::create_dir_all(&dir_a).unwrap();
         fs::create_dir_all(&dir_b).unwrap();
         // An app resource (not a .beam) in both dirs; first on the path wins.
@@ -1123,30 +1122,26 @@ mod tests {
         // The filename is taken verbatim -- no .beam extension is appended.
         assert_eq!(path.where_is_file("foo"), None);
         assert_eq!(path.where_is_file("ghost.app"), None);
-        cleanup(&tmp);
     }
 
     #[test]
     fn which_returns_none_for_absent_module() {
-        let tmp = tempdir();
-        fs::create_dir_all(&tmp).unwrap();
-        let path = CodePath::from_dirs([tmp.clone()]);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = CodePath::from_dirs([tmp.path().to_path_buf()]);
         assert_eq!(path.which(&atom("ghost")), None);
-        cleanup(&tmp);
     }
 
     #[test]
     fn which_skips_dir_without_the_beam_and_finds_later_one() {
-        let tmp = tempdir();
-        let empty = tmp.join("empty");
-        let real = tmp.join("real");
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        let real = tmp.path().join("real");
         fs::create_dir_all(&empty).unwrap();
         fs::create_dir_all(&real).unwrap();
         fs::write(real.join("found.beam"), b"x").unwrap();
 
         let path = CodePath::from_dirs([empty, real.clone()]);
         assert_eq!(path.which(&atom("found")), Some(real.join("found.beam")));
-        cleanup(&tmp);
     }
 
     // -----------------------------------------------------------------------
@@ -1155,9 +1150,9 @@ mod tests {
 
     #[test]
     fn erl_libs_expands_to_app_ebin_children() {
-        let tmp = tempdir();
+        let tmp = tempfile::tempdir().unwrap();
         // Layout: <lib>/appfoo/ebin, <lib>/appbar/ebin, <lib>/noebin/src.
-        let lib = tmp.join("lib");
+        let lib = tmp.path().join("lib");
         let foo_ebin = lib.join("appfoo").join("ebin");
         let bar_ebin = lib.join("appbar").join("ebin");
         let no_ebin = lib.join("noebin").join("src");
@@ -1175,14 +1170,13 @@ mod tests {
         assert!(got.contains(&bar_ebin), "appbar/ebin must be on the path");
         assert!(got.contains(&foo_ebin), "appfoo/ebin must be on the path");
         assert_eq!(got.len(), 2, "only the two */ebin dirs, not noebin/src");
-        cleanup(&tmp);
     }
 
     #[test]
     fn programmatic_library_dirs_expand_without_string_conversion() {
-        let tmp = tempdir();
-        let first = tmp.join("first");
-        let second = tmp.join("second");
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
         let first_ebin = first.join("alpha-1.0").join("ebin");
         let second_ebin = second.join("beta-1.0").join("ebin");
         fs::create_dir_all(&first_ebin).unwrap();
@@ -1197,14 +1191,13 @@ mod tests {
             CodePath::from_sources(&sources).get_path(),
             &[first_ebin, second_ebin]
         );
-        cleanup(&tmp);
     }
 
     #[test]
     fn erl_libs_uses_the_platform_path_separator() {
-        let tmp = tempdir();
-        let first = tmp.join("first");
-        let second = tmp.join("second");
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
         let first_ebin = first.join("alpha-1.0").join("ebin");
         let second_ebin = second.join("beta-1.0").join("ebin");
         fs::create_dir_all(&first_ebin).unwrap();
@@ -1220,7 +1213,6 @@ mod tests {
             CodePath::from_sources(&sources).get_path(),
             &[first_ebin, second_ebin]
         );
-        cleanup(&tmp);
     }
 
     #[test]
@@ -1235,28 +1227,6 @@ mod tests {
             path.is_empty(),
             "missing ERL_LIBS dirs must be silently skipped (OTP list_dir error -> drop)"
         );
-    }
-
-    // -----------------------------------------------------------------------
-    // tiny tmpdir helpers (avoid a tempfile dep for this crate)
-    // -----------------------------------------------------------------------
-
-    fn tempdir() -> PathBuf {
-        let mut p = std::env::temp_dir();
-        let unique = format!(
-            "dreamvm-code-path-test-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        p.push(unique);
-        p
-    }
-
-    fn cleanup(p: &Path) {
-        let _ = fs::remove_dir_all(p);
     }
 
     // -----------------------------------------------------------------------
