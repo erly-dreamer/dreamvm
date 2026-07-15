@@ -1,8 +1,6 @@
 //! Cross-scheduler signal transport: [`CrossSchedSignal`] and its MPSC
 //! [`Channel`].
 //!
-//! # What this is
-//!
 //! `ProcessTable` is per-scheduler:
 //! scheduler A owns the `HashMap<ErlPid, Process>` for the processes *it* runs.
 //! A send/signal targeting a pid owned by scheduler B cannot reach B's table
@@ -11,18 +9,15 @@
 //! at slot boundaries. The scheduler set supplies the residency-aware routing
 //! policy, including migration overrides.
 //!
-//! # Layer placement (why here, not in `dreamvm-sched`)
+//! # Layer placement
 //!
-//! This is the *same* placement decision as [`crate::dist_inbox`]:
-//! `dreamvm-resources` (layer 5) is the lowest layer both the cross-scheduler
-//! payload's producers (BIFs at layer 6, the scheduler at layer 7, tokio I/O
-//! tasks) and its single consumer (the owning scheduler) already reach down to.
-//! `DistEvent`/`DistInbox` live here for exactly this reason -- a cross-thread
-//! payload carried by detached terms plus `Pid`/`Ref` identities (layer 4) with
-//! no upward edge.
+//! `dreamvm-resources` is the lowest layer shared by the signal producers and
+//! the owning scheduler. Transport values contain only layer-4 identities and
+//! detached terms, so this module introduces no upward dependency.
 //!
-//! It also keeps the transport **loom-buildable**: `dreamvm-sched` transitively
-//! depends on `tokio::net` (via `dreamvm-bif-inet`/`-ssl`/`-port`), and
+//! Keeping the transport here also makes it loom-buildable: `dreamvm-sched`
+//! transitively depends on `tokio::net` (via
+//! `dreamvm-bif-inet`/`-ssl`/`-port`), and
 //! `tokio/src/net/mod.rs` is `#![cfg(not(loom))]` -- so the whole `dreamvm-sched`
 //! crate cannot compile under `RUSTFLAGS="--cfg loom"`. `dreamvm-resources` has
 //! no tokio dependency, so its loom suite (`tests/loom_*.rs`) compiles cleanly;
@@ -58,12 +53,12 @@ use loom::sync::{
 /// carries, in the layer-4 transport shape.
 ///
 /// OTP models a message's token (`ERL_MESSAGE_TOKEN`, `erl_message.h`) as one of
-/// three states -- `am_undefined` (PRESERVE the receiver's active token on
-/// receive), `NIL` (RESET it to `[]`), or a live 5-tuple (INSTALL it) -- and
+/// three states: `am_undefined` preserves the receiver's active token, `NIL`
+/// resets it to `[]`, and a live 5-tuple installs the carried token. OTP's
 /// `remove_message` branches on that state. `dreamvm-process`'s `MsgToken` is the
-/// runtime (layer-6) form of exactly those three states.
+/// runtime form of those three states.
 ///
-/// This enum is the layer-4 TRANSPORT projection of that three-state token, so
+/// This enum is the layer-4 transport projection of that three-state token, so
 /// the cross-scheduler envelope can carry it without depending on the layer-6
 /// `MsgToken` (which would invert the layer DAG). It mirrors the established
 /// idiom where [`CrossSchedSignal::Exit`] carries a detached term reason and the
@@ -71,18 +66,13 @@ use loom::sync::{
 /// `MsgToken` <-> `StagedToken` at the process boundary. The `Install` payload is
 /// the token's canonical 5-tuple wire term (the same form `DOP_SEND_TT` carries),
 /// off-heap-detached like every other cross-scheduler `Term`.
-///
-/// The prior envelope carried NO token at all, so a cross-scheduler user send
-/// dropped the sender's token entirely and the receiver PRESERVED -- diverging
-/// from the resident `N = 1` path, which RESETS a tokenless user send and
-/// INSTALLS an active one. This carrier closes that seam.
 #[derive(Debug, Clone)]
 pub enum StagedToken {
     /// `am_undefined`: preserve the receiver's active token on receive. The
     /// system-delivery default.
     Preserve,
-    /// `NIL`: reset the receiver's active token to `[]` on receive. A tokenless
-    /// USER send (`!` / `erlang:send`) crossing the scheduler seam.
+    /// `NIL`: reset the receiver's active token to `[]` on receive. Used by a
+    /// tokenless user send (`!` / `erlang:send`) crossing the scheduler seam.
     Reset,
     /// A live 5-tuple wire token: install it (and emit the RECEIVE event) on
     /// receive. Carried as its canonical `{Flags, Label, Serial, Sender, LastCnt}`
@@ -96,11 +86,8 @@ pub enum StagedToken {
 /// path. With sibling schedulers, the residency resolver sends this envelope
 /// to the current owner and wakes that scheduler's inbox drain.
 ///
-/// The variant set mirrors the signal surface the design enumerates as crossing
-/// schedulers ("link/unlink, monitor DOWN, exit, group-leader, port-data, timer
-/// fire targeting a remote-scheduler pid", `multi-scheduler-runtime.md` H4). It
-/// is the same logical surface `dreamvm_process::Signal` carries within one
-/// scheduler; `CrossSchedSignal` is the transport envelope that carries it to
+/// The variant set mirrors the signal surface `dreamvm_process::Signal` carries
+/// within one scheduler. `CrossSchedSignal` carries it to
 /// the owning scheduler, where it is applied into the local
 /// `Process.signal_queue` / mailbox under that scheduler's `&mut`.
 ///
@@ -108,8 +95,8 @@ pub enum StagedToken {
 ///
 /// Payloads use layer-4 identities plus [`OffHeapTerm`] and never the layer-6
 /// `ExitReason` / `Signal` types: `CrossSchedSignal` must stay `Send` and cheap
-/// to move across the inbox, exactly as [`crate::dist_inbox::DistEvent`] carries
-/// a detached exit reason and converts it at the drain site. The R2 drain
+/// to move across the inbox. Like [`crate::dist_inbox::DistEvent`], it carries
+/// a detached exit reason that is converted at the drain site. The scheduler drain
 /// materializes the term and converts it to `ExitReason` before writing to the
 /// table.
 #[derive(Debug, Clone)]
@@ -121,10 +108,10 @@ pub enum CrossSchedSignal {
         target: Pid,
         /// The message term.
         msg: OffHeapTerm,
-        /// The three-state seq_trace message token (PRESERVE / RESET / INSTALL),
+        /// The three-state seq_trace message token (preserve, reset, or install),
         /// in the layer-4 transport shape. `dreamvm-process` converts the sender's
         /// `MsgToken` into this at the routing site and back at the drain, so a
-        /// tokenless USER send RESETS (and an active one INSTALLS) across the
+        /// tokenless user send resets (and an active one installs) across the
         /// scheduler seam exactly as the resident `N = 1` path does.
         token: StagedToken,
         /// EEP-76 priority flag: `true` when this is an
@@ -259,8 +246,8 @@ pub enum CrossSchedSignal {
     /// sender delivers by staging DIRECTLY into the receiver's migration-stable
     /// `Arc<InboxProducer>` (ordered, FIFO-safe) and then emits this `Wake` onto
     /// the receiver's CURRENT owning-scheduler inbox so that scheduler ingests the
-    /// producer + marks `target` runnable. UNLIKE the delivery signals this
-    /// replaced, a `Wake` carries NO payload and NO ordering obligation -- it is
+    /// producer and marks `target` runnable. Unlike delivery signals, a `Wake`
+    /// carries no payload or ordering obligation. It is
     /// idempotent ("ingest whatever is staged"), so a `Wake` that races migration,
     /// arrives stale, or is dropped can never reorder messages; it only affects
     /// wake latency (recovered by the next reduction-boundary ingest and by
@@ -272,27 +259,24 @@ pub enum CrossSchedSignal {
         target: Pid,
     },
     /// An introspection request (`erlang:process_info(OtherPid, Key)` for a
-    /// snapshot key) routed to the target's owning scheduler (observability
-    /// O4a, ADR 0016 / `docs/design/observability-o4-introspection.md`).
+    /// snapshot key) routed to the target's owning scheduler. See ADR 0016 and
+    /// `docs/design/observability-o4-introspection.md`.
     ///
-    /// Unlike every other variant -- all fire-and-forget -- this is the first
-    /// *request/reply* signal. The target's owning scheduler does NOT answer it
-    /// at the drain (the live `call_stack`/`pdict`/`ip` live in the layer-7
+    /// Unlike the fire-and-forget variants, this is a request/reply signal. The
+    /// target's owning scheduler does not answer it at the drain (the live
+    /// `call_stack`/`pdict`/`ip` live in the layer-7
     /// `ProcessImpl`, materialised only when the interpreter runs the target's
-    /// slot). Instead the drain PARKS it onto the target `Process`'s
+    /// slot). Instead the drain parks it on the target `Process`'s
     /// `pending_introspect` field; the interpreter drains that at the target's
     /// next slot, snapshots its own state via `process_info_self_exec_state`
-    /// (the SAME builder the self-case uses -- one builder, two entry points,
-    /// OTP's invariant), and delivers the result back.
+    /// (the same builder the self-case uses), and delivers the result back.
     ///
     /// This variant carries only the layer-4 `Pid`/`Ref` identity + a compact
-    /// item set, so it stays `Send` + `Clone` and cheap on the inbox (the
-    /// layer-note discipline). The reply transport is NOT in this enum: at N=1
-    /// the interpreter elides the inbox hop and parks directly onto the local
-    /// target with an [`IntrospectReply`] cell the trapped requester polls; the
-    /// N>1 reply-routing (a mailbox `{req_ref, Result}` via `table.send`) is the
-    /// R6 pickup (the drain arm + this variant lie dormant at N=1, exactly as
-    /// the other variants do today).
+    /// item set, so it stays `Send` + `Clone` and cheap on the inbox. With one
+    /// scheduler, the interpreter elides the inbox hop and parks directly on
+    /// the local target with an [`IntrospectReply`] cell. With
+    /// multiple schedulers, the request and reply both use the owning scheduler's
+    /// inbox.
     IntrospectRequest {
         /// The process to introspect (owning-scheduler-local).
         target: Pid,
@@ -303,8 +287,7 @@ pub enum CrossSchedSignal {
         /// Which snapshot keys to compute.
         items: IntrospectItems,
     },
-    /// An introspection *reply* (the N>1 request/reply RESUME leg, K-A 5f):
-    /// the result the target's owning scheduler computed for an
+    /// The result the target's owning scheduler computed for an
     /// [`Self::IntrospectRequest`] (or [`Self::CheckProcessCode`]) routed back to
     /// the *requester*'s home scheduler so the trapped requester resumes.
     ///
@@ -312,20 +295,20 @@ pub enum CrossSchedSignal {
     /// scheduler thread, so the serve point fills the request's local
     /// [`IntrospectReply`] poll-cell directly (the inbox hop is elided, exactly as
     /// [`Self::IntrospectRequest`] is). At N>1 the requester traps on a per-`req_ref`
-    /// reply SLOT (the mechanism `io_reply` uses: a `HashMap<Ref, Arc<Mutex<..>>>`
+    /// reply slot (the mechanism `io_reply` uses: a `HashMap<Ref, Arc<Mutex<..>>>`
     /// on the requester `Process`); the owner serve point routes this variant to
     /// the requester's home, whose drain fills that slot and the requester's trap
     /// future resolves on its next poll.
     ///
-    /// `target` is the REQUESTER (so the router picks the requester's home, not the
-    /// introspected process's). `req_ref` correlates to the trapped requester's
+    /// `target` is the requester, so the router picks its home rather than the
+    /// introspected process's. `req_ref` correlates to the trapped requester's
     /// reply slot; `result` is the already-built layer-4 reply term (a snapshot
     /// proplist/tuple or a `check_process_code` boolean), detached off-heap by the
     /// serve point before it leaves the target's arena -- so it stays `Send` +
     /// `Clone` on the inbox like every other payload.
     IntrospectReply {
         /// The trapped requester receiving the reply (owning-scheduler-local on
-        /// its own home -- the router resolves THIS pid's home, not the target's).
+        /// its own home; the router resolves this pid's home, not the target's).
         target: Pid,
         /// Correlates the reply to the requester's trapped `process_info` /
         /// `check_process_code` BIF (its `introspect_reply_waiters` slot key).
@@ -334,27 +317,26 @@ pub enum CrossSchedSignal {
         /// `check_process_code` boolean), built by the owner serve point.
         result: OffHeapTerm,
     },
-    /// A `check_process_code` live-frame request (`soft_purge` / `purge`,
-    /// observability O4d, ADR 0016 / `docs/design/observability-o4-introspection.md`).
+    /// A `check_process_code` live-frame request (`soft_purge` / `purge`). See
+    /// ADR 0016 and `docs/design/observability-o4-introspection.md`.
     ///
     /// The same self-serve-at-next-slot shape as [`Self::IntrospectRequest`],
-    /// but the target's per-process op is a BOOLEAN frame scan, not a key-term
-    /// build: "does this process have a live frame (continuation pointer / return
-    /// address) into the OLD instance of `module`?" The DREAM analogue of OTP's
+    /// but the target's per-process operation is a boolean frame scan, not a
+    /// key-term build: "does this process have a live frame (continuation pointer / return
+    /// address) into the old instance of `module`?" The DREAM analogue of OTP's
     /// `ERTS_PSTT_CPC` system task (`erl_process.c`, `beam_bif_load.c`
     /// `check_process_code`). The purge orchestrator fans these out across every
     /// process and collects: `soft_purge` refuses iff any process answers `true`.
     ///
-    /// `module` is the layer-4 module-name atom (a `Term`); the OLD-instance
+    /// `module` is the layer-4 module-name atom (a `Term`); the old-instance
     /// identity itself (the `Arc<DreamModule>` generation) lives at the interp
     /// layer and is resolved at the serve point from the code server, so it
     /// cannot ride this layer-5 envelope -- only the name does. The reply rides
     /// the same [`IntrospectReply`] cell (a boolean `Term`).
     ///
-    /// Dormant at N=1 (the purge orchestrator elides the inbox hop and parks the
-    /// request directly onto each local target); the cross-scheduler fan-out is
-    /// the R6 pickup, co-designed with the N>1 quiesce barrier (the one
-    /// genuinely-new N>1 primitive O4d needs -- see the O4 design doc section 6).
+    /// With one scheduler the purge orchestrator parks the request directly on
+    /// each local target. Multi-scheduler fan-out uses the same reply transport
+    /// and its quiesce barrier.
     CheckProcessCode {
         /// The process to scan (owning-scheduler-local).
         target: Pid,
@@ -362,12 +344,12 @@ pub enum CrossSchedSignal {
         requester: Pid,
         /// Correlates the reply to the trapped purge BIF.
         req_ref: Ref,
-        /// The module whose OLD instance the scan looks for (name atom).
+        /// The module whose old instance the scan looks for (name atom).
         module: OffHeapTerm,
     },
 
     /// A `suspend_process` request routed to the owning scheduler of a
-    /// SIBLING-owned target (`erlang:suspend_process/1,2` /
+    /// sibling-owned target (`erlang:suspend_process/1,2` /
     /// `erts_internal:suspend_process/2` at N>1).
     ///
     /// The per-suspender suspend COUNT lives on the target's `Process` record
@@ -376,7 +358,7 @@ pub enum CrossSchedSignal {
     /// apply the suspend itself; it routes this request to the owner, whose drain
     /// applies `ProcessTable::suspend_target` (incrementing the count, flipping
     /// the target to `Suspended`) and acks the boolean result back via the shared
-    /// [`Self::IntrospectReply`] reply leg (K-A 5f) so the trapped synchronous
+    /// [`Self::IntrospectReply`] reply path so the trapped synchronous
     /// caller resumes. The `unless_suspending` opt is resolved at the owner
     /// because the count it consults is owner-side state.
     ///
@@ -400,7 +382,7 @@ pub enum CrossSchedSignal {
     },
 
     /// A `resume_process` request routed to the owning scheduler of a
-    /// SIBLING-owned target (`erlang:resume_process/1` at N>1). The mirror of
+    /// sibling-owned target (`erlang:resume_process/1` at N>1). The mirror of
     /// [`Self::SuspendProcess`]: the owner applies `ProcessTable::resume_target`
     /// (decrementing this suspender's count, re-enqueuing the target when the
     /// total hits zero) and acks the result -- `true`, or `badarg` when the
@@ -416,21 +398,21 @@ pub enum CrossSchedSignal {
         req_ref: Ref,
     },
 
-    /// An on-exit release of a suspend a now-DEAD suspender held on a
-    /// SIBLING-owned target (#138), routed to the target's owning scheduler.
+    /// An on-exit release of a suspend a dead suspender held on a sibling-owned
+    /// target, routed to the target's owning scheduler.
     ///
     /// The mirror of [`Self::SuspendProcess`] for the exit-cleanup path. When a
     /// process exits, its owning scheduler releases the suspends it held. The
     /// per-suspender count lives on each target's `Process` record, mutable only
     /// under the target's owning `&mut`; for a co-resident target the exit path
     /// releases it inline (`ProcessTable::release_suspends_by`), but for a
-    /// SIBLING-owned target it cannot -- so it routes this signal to the owner,
+    /// sibling-owned target it cannot, so it routes this signal to the owner,
     /// whose drain applies `ProcessTable::release_suspend_of` (dropping the dead
-    /// suspender's WHOLE nested count on the target and resuming the target if its
+    /// suspender's full nested count on the target and resuming the target if its
     /// total thereby reaches zero).
     ///
-    /// UNLIKE [`Self::SuspendProcess`] / [`Self::ResumeProcess`] this is
-    /// FIRE-AND-FORGET: the suspender is already dead, so there is no trapped
+    /// Unlike [`Self::SuspendProcess`] / [`Self::ResumeProcess`], this is
+    /// fire-and-forget: the suspender is already dead, so there is no trapped
     /// caller to ack and no reply leg. It is idempotent -- an entry the target no
     /// longer carries (the suspender resumed it before dying, or it never took
     /// effect) is a harmless no-op at the owner -- matching OTP's suspend-monitor
@@ -444,29 +426,29 @@ pub enum CrossSchedSignal {
     },
 
     /// A cross-scheduler `erlang:cancel_timer/1,2` / `read_timer/1,2` routed to
-    /// the scheduler that ARMED the timer (#126).
+    /// the scheduler that armed the timer.
     ///
     /// A timer lives in the wheel of the scheduler it was armed on; that wheel is
     /// single-owner (`&mut ProcessTable`), so a caller on a different scheduler
     /// (its process migrated after arming) cannot consult it. The timer ref
-    /// carries the arming scheduler's home (its third id word -- see
-    /// `dreamvm_timer::arming_home_of_ref`), so the BIF routes THIS request to
-    /// that home. The owner consults ITS wheel under its `&mut` (the SAME
-    /// `TimerWheel::cancel` / `read` the local path uses) and replies:
+    /// carries the arming scheduler's home (its third id word; see
+    /// `dreamvm_timer::arming_home_of_ref`), so the BIF routes the request to
+    /// that home. The owner consults its wheel under `&mut` using the same
+    /// `TimerWheel::cancel` / `read` operations as the local path and replies:
     ///
     /// - `cancel = true`: remove the timer, reply the remaining ms (or `false`).
     /// - `cancel = false`: peek the remaining ms (or `false`) without removing.
     ///
-    /// The reply leg mirrors [`Self::SuspendProcess`]: a SYNC request
+    /// The reply path mirrors [`Self::SuspendProcess`]: a synchronous request
     /// (`async_mode = false`) traps the caller on its `introspect_reply_waiters`
     /// slot, and the owner routes a [`Self::IntrospectReply`] back carrying the
     /// result term (`ok` when `info = false`, else the remaining ms / `false`).
-    /// An ASYNC request (`async_mode = true`) has already returned `ok` on the
-    /// caller's scheduler; the owner instead delivers the `{cancel_timer | \
+    /// An asynchronous request (`async_mode = true`) has already returned `ok`
+    /// on the caller's scheduler; the owner instead delivers the `{cancel_timer | \
     /// read_timer, Ref, Result}` info message to `requester` (unless
     /// `info = false`), matching OTP `access_sched_local_btm`'s remote arm.
     ///
-    /// This is a COORDINATION signal routed by HOME index (via
+    /// This is a coordination signal routed by home index (via
     /// `ProcessTable::route_migration_to`), not by target pid: the arming
     /// scheduler owns the wheel regardless of where `requester` currently lives.
     /// It is never enqueued at N=1 / for a self-armed timer (the BIF consults its
@@ -546,85 +528,79 @@ pub enum CrossSchedSignal {
 /// asks the target to compute -- the DREAM analogue of OTP's `item_ix[]` array
 /// (`erl_proc_sig_queue.c` process-info request).
 ///
-/// O4a ships exactly one key (`current_stacktrace`) to prove the request /
-/// serve / reply round-trip end-to-end. O4b adds the stack + dictionary keys
-/// (`dictionary`, `{dictionary, Key}`, `stack_size`, `catchlevel`, `label`,
-/// `backtrace`); O4c extends further (`current_function`,
-/// `garbage_collection_info`, ...). The variant is `#[non_exhaustive]`-free
-/// per ADR 0007 (pre-1.0, no API hardening) and grows additively.
+/// The variant is intentionally not `#[non_exhaustive]`; ADR 0007 defers API
+/// hardening until the coordinated 1.0 review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntrospectItems {
-    /// `process_info(Pid, current_stacktrace)` -- the O4a proof key.
+    /// `process_info(Pid, current_stacktrace)`.
     CurrentStacktrace,
     /// `process_info(Pid, dictionary)` -- the full process dictionary as a
-    /// `[{K, V}]` list (O4b). OTP `ERTS_PI_IX_DICTIONARY`.
+    /// `[{K, V}]` list. OTP `ERTS_PI_IX_DICTIONARY`.
     Dictionary,
     /// `process_info(Pid, {dictionary, Key})` -- a single dictionary entry,
-    /// `undefined` when absent (O4b). The looked-up key rides in the request
+    /// `undefined` when absent. The looked-up key rides in the request
     /// (OTP `ERTS_PI_IX_DICTIONARY_LOOKUP`, the `ERTS_PI_FLAG_KEY_TUPLE2`
     /// arm). It is a plain `Term` carried by the layer-4 envelope, exactly as
     /// [`CrossSchedSignal::Send`]'s `msg` is -- it stays `Send` + `Clone`.
     DictionaryKey(OffHeapTerm),
-    /// `process_info(Pid, stack_size)` -- the target's stack size in words
-    /// (O4b). OTP `ERTS_PI_IX_STACK_SIZE` (`STACK_START - stop`); DREAM serves
+    /// `process_info(Pid, stack_size)` -- the target's stack size in words.
+    /// OTP `ERTS_PI_IX_STACK_SIZE` (`STACK_START - stop`); DREAM serves
     /// it via the snapshot because the Y-stack lives in the layer-7
     /// `ProcessImpl` (the observable `{stack_size, N}` term is identical).
     StackSize,
     /// `process_info(Pid, catchlevel)` -- the depth of active `catch`/`try`
-    /// frames (O4b). OTP `ERTS_PI_IX_CATCHLEVEL` (`make_small(catchlevel(rp))`);
+    /// frames. OTP `ERTS_PI_IX_CATCHLEVEL` (`make_small(catchlevel(rp))`);
     /// DREAM's catch stack lives in the layer-7 `ProcessImpl`, so it routes via
     /// the snapshot (the `{catchlevel, N}` term is identical).
     CatchLevel,
     /// `process_info(Pid, label)` -- the `'$process_label'` pdict entry, or
-    /// `undefined` when unset (O4b). OTP `ERTS_PI_IX_LABEL`.
+    /// `undefined` when unset. OTP `ERTS_PI_IX_LABEL`.
     Label,
-    /// `process_info(Pid, backtrace)` -- the text stack dump as a binary
-    /// (O4b). OTP `ERTS_PI_IX_BACKTRACE` (`erts_stack_dump`).
+    /// `process_info(Pid, backtrace)` -- the text stack dump as a binary.
+    /// OTP `ERTS_PI_IX_BACKTRACE` (`erts_stack_dump`).
     Backtrace,
     /// `process_info(Pid, current_function)` -- the target's currently-executing
-    /// `{M, F, A}` (or `undefined`) (O4c). OTP `ERTS_PI_IX_CURRENT_FUNCTION`
+    /// `{M, F, A}` (or `undefined`). OTP `ERTS_PI_IX_CURRENT_FUNCTION`
     /// (`current_function`, `erl_bif_info.c:2341`); the MFA is derived from the
     /// target's live `ip` + `call_stack`, which live in the layer-7
     /// `ProcessImpl`, so it routes via the snapshot.
     CurrentFunction,
     /// `process_info(Pid, current_location)` -- the target's current
-    /// `{M, F, A, Loc}` with location info (O4c). OTP
+    /// `{M, F, A, Loc}` with location info. OTP
     /// `ERTS_PI_IX_CURRENT_LOCATION` (the `full_info` arm of
-    /// `current_function`). DREAM has no source locations at v0.6, so `Loc` is
-    /// `[]` (the additive structural difference O4a documented for
-    /// `current_stacktrace` frames); the observable 4-tuple shape is identical.
+    /// `current_function`). DREAM currently has no source locations, so `Loc`
+    /// is `[]`; the observable 4-tuple shape is otherwise identical.
     CurrentLocation,
     /// `process_info(Pid, garbage_collection_info)` -- the 11-key GC-counter
-    /// proplist in OTP's fixed order (O4c). OTP
+    /// proplist in OTP's fixed order. OTP
     /// `ERTS_PI_IX_GARBAGE_COLLECTION_INFO` (`erts_process_gc_info`,
     /// `erl_gc.c:3627-3695`). One element (`stack_size`) needs the layer-7
     /// Y-stack, so the whole key routes via the snapshot for a consistent
     /// point-in-time view (the values come from `Process::gc_info_snapshot`
     /// plus the interp's `y_top`; allocator-dependent counts are pinned
-    /// structurally, not byte-exact -- the O4 design's section-8 rule).
+    /// structurally rather than byte-for-byte).
     GcInfo,
-    /// `check_process_code` live-frame scan (`soft_purge` / `purge`, O4d). NOT a
-    /// `process_info` key-term build: the per-process op is a BOOLEAN -- "does
-    /// this process hold a live frame (continuation pointer / return address)
-    /// into the OLD instance of the carried module?" -- the DREAM analogue of
+    /// `check_process_code` live-frame scan (`soft_purge` / `purge`). This is not
+    /// a `process_info` key-term build: the per-process operation asks whether
+    /// this process holds a live frame (continuation pointer / return address)
+    /// into the old instance of the carried module. This is the DREAM analogue of
     /// OTP's `check_process_code` `is_CP` stack scan (`beam_bif_load.c:1175`).
     /// The carried `Term` is the module-name atom; the serve point resolves the
-    /// OLD-instance `Arc<DreamModule>` (the generation identity, layer 6/7) from
+    /// old-instance `Arc<DreamModule>` (the generation identity, layer 6/7) from
     /// the code server and scans this process's `cur_module` / `dispatch_module`
     /// / `call_stack` frame modules by `Arc::ptr_eq`. The reply is a boolean
     /// `Term` (`true` / `false`) on the shared [`IntrospectReply`] cell. Unlike
-    /// the `process_info` snapshot keys, this one fans out to EVERY process and
-    /// the orchestrator collects (a barrier over N replies), not a single-target
-    /// request/reply (O4 design section 3).
+    /// the `process_info` snapshot keys, this one fans out to every process and
+    /// the orchestrator collects a barrier over all replies.
     CheckProcessCode(OffHeapTerm),
-    /// `process_info(Pid, [Key, ...])` -- the LIST-of-keys form (DT-CT-3). The
-    /// carried `Vec` holds one [`KeyListItem`] per requested key, IN REQUEST
-    /// ORDER. Each item is either a layer-7 [`Snapshot`](KeyListItem::Snapshot)
+    /// `process_info(Pid, [Key, ...])` -- the list-of-keys form. The carried
+    /// `Vec` holds one [`KeyListItem`] per requested key in request order. Each
+    /// item is either a layer-7 [`Snapshot`](KeyListItem::Snapshot)
     /// key (served at the target's serve point against its live `ProcessImpl`)
-    /// or an already-`Resolved` layer-6 entry (computed by the REQUESTER at
+    /// or an already-`Resolved` layer-6 entry (computed by the requester at
     /// request time, while the target was still parked -- so layer-6 keys whose
     /// value depends on the target's scheduling state, e.g. `status`, observe
-    /// the parked state, NOT the transient `running` the serve slot would show;
+    /// the parked state, not the transient `running` the serve slot would show;
     /// OTP `erl_bif_info.c:1665-1685` makes the same correction for a
     /// request-for-other).
     ///
@@ -633,28 +609,27 @@ pub enum IntrospectItems {
     /// `ERTS_PI_FLAG_ALWAYS_WRAP` (every entry wrapped, so `{registered_name,
     /// []}` appears even where the single-key form returns a bare `[]`).
     ///
-    /// Routing the WHOLE list through one parked request (rather than N parked
+    /// Routing the whole list through one parked request (rather than N parked
     /// requests) gives a single point-in-time snapshot + a single trap/resume,
     /// matching OTP's single-pass `process_info_bif` over the item array.
     /// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif` (the
     /// list arm + the `for (item_ix_ix = item_len - 1; ...)` result builder).
     KeyList(Vec<KeyListItem>),
-    /// A single LAYER-6 `process_info` key routed to a SIBLING-owned target's
-    /// owning scheduler for resolution (the cross-scheduler request/reply RESUME
-    /// leg, K-A 5f). The carried `Term` is the raw key (`status`, `links`,
-    /// `message_queue_len`, `memory`, `registered_name`, ...).
+    /// A single layer-6 `process_info` key routed to a sibling-owned target's
+    /// owning scheduler for resolution. The carried `Term` is the raw key
+    /// (`status`, `links`, `message_queue_len`, `memory`, `registered_name`, ...).
     ///
     /// The owning scheduler resolves it via the layer-6 `process_info` BIF
     /// against its table at request-arrival time -- while the target is still
     /// parked, so the answer reflects the parked scheduling state (OTP's
-    /// request-for-other correction). The reply is the BARE single-key value
-    /// (NOT `{Key, Value}`-wrapped), matching the single-key `process_info/2`
+    /// request-for-other correction). The reply is the bare single-key value,
+    /// not `{Key, Value}`-wrapped, matching the single-key `process_info/2`
     /// shape. Never appears at N=1 / for a self-owned target (the requester reads
     /// its own table directly there -- the local fast path / generic BIF).
     OwnerLayer6(OffHeapTerm),
 }
 
-/// One element of a [`IntrospectItems::KeyList`] (DT-CT-3), in request order.
+/// One element of a [`IntrospectItems::KeyList`], in request order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyListItem {
     /// A layer-7 snapshot key: the carried [`IntrospectItems`] is served at the
@@ -662,43 +637,40 @@ pub enum KeyListItem {
     /// `KeyList` -- one level only.)
     Snapshot(IntrospectItems),
     /// A layer-6 key the requester already resolved (while the target was
-    /// parked). The carried `Term` is the FINAL `{Key, Value}` entry, emitted
-    /// verbatim by the serve point. Used on the LOCAL/self path, where the
+    /// parked). The carried `Term` is the final `{Key, Value}` entry, emitted
+    /// verbatim by the serve point. Used on the local/self path, where the
     /// requester's table holds the target's record.
     Resolved(OffHeapTerm),
-    /// A layer-6 key routed to a SIBLING-owned target's owning scheduler for
-    /// resolution (K-A 5f). The carried `Term` is the raw key; the owning
-    /// scheduler resolves it (via the layer-6 BIF, ALWAYS_WRAP) against its table
+    /// A layer-6 key routed to a sibling-owned target's owning scheduler for
+    /// resolution. The carried `Term` is the raw key; the owning scheduler
+    /// resolves it via the layer-6 BIF in always-wrap mode against its table
     /// at request-arrival time -- while the target is parked -- and folds it into
     /// the list. The requester cannot pre-resolve it (its table lacks the sibling
     /// target's record), so unlike `Resolved` the value is filled at the owner.
     OwnerResolve(OffHeapTerm),
 }
-/// (observability O4a).
+
+/// A pollable reply cell for scheduler-owned process introspection.
 ///
-/// At N=1 the requester and target share one scheduler thread. The requester's
+/// With one scheduler, the requester and target share a thread. The requester's
 /// `process_info` BIF traps on a future that polls this cell; the target's
 /// interpreter slot fills it via [`IntrospectReply::deliver`]. The scheduler
-/// polls the trap future at each slot boundary (`resume_completed_traps`, the
-/// landed trap substrate) with a noop waker, so no real waker wiring is needed
-/// -- a filled cell is observed on the next poll.
+/// polls the trap future at each slot boundary with a no-op waker, so a filled
+/// cell is observed on the next poll.
 ///
-/// # Why a hand-rolled `Arc<Mutex<Option<OffHeapTerm>>>` and not `tokio::sync::oneshot`
+/// # Why this is not a Tokio oneshot
 ///
 /// `dreamvm-resources` is layer 5 and stays tokio-free so its loom suite
 /// compiles under `--cfg loom` (the same reason `CrossSchedSignal` lives here).
 /// A `std::sync::Mutex` cell is loom-model-checkable; a tokio oneshot is not.
 /// The cell is the reply analogue of the [`Channel`] request transport.
 ///
-/// # N>1 (R6) note
+/// # Multiple schedulers
 ///
-/// At N>1 a cross-scheduler requester cannot share an `Arc` poll-cell with a
+/// A cross-scheduler requester cannot share an `Arc` poll-cell with a
 /// target on another thread and have the trap resume cheaply (the requester's
-/// scheduler must observe the fill). The N>1 reply route is a mailbox
-/// `{req_ref, Result}` message via `table.send` (the existing cross-sched Send
-/// path) plus a `req_ref` -> trapped-requester resume registry. That wiring is
-/// the documented R6 pickup; O4a's cell is the N=1-correct transport and the
-/// loom round-trip proof.
+/// scheduler must observe the fill). The reply instead returns through the
+/// requester scheduler's inbox and its `req_ref`-keyed resume registry.
 #[derive(Clone)]
 pub struct IntrospectReply {
     cell: Arc<Mutex<Option<OffHeapTerm>>>,
@@ -733,10 +705,10 @@ impl IntrospectReply {
             .map(OffHeapTerm::into_term)
     }
 
-    /// `true` once the serve point has filled the cell, WITHOUT consuming it.
+    /// `true` once the serve point has filled the cell, without consuming it.
     ///
-    /// The O4d purge fan-out (observability O4d) polls many cells to decide
-    /// when every candidate has replied; the trapped orchestrator then `take`s
+    /// Purge fan-out polls many cells to decide when every candidate has
+    /// replied; the trapped orchestrator then `take`s
     /// each verdict exactly once on resume. A non-consuming peek is needed so
     /// the readiness check and the verdict read are separate steps.
     pub fn is_delivered(&self) -> bool {
@@ -882,48 +854,46 @@ impl std::fmt::Debug for MigratePayload {
 }
 
 // ---------------------------------------------------------------------------
-// MigrationOverride -- the post-migration pid -> home directory (M1).
+// MigrationOverride -- the post-migration pid -> home directory.
 // ---------------------------------------------------------------------------
 
 /// Number of shards in the [`MigrationOverride`] map. A small power of two keeps
-/// the index (`pid.id() % SHARDS`) a cheap mask and bounds lock contention; at
-/// v0.6 migration frequency contention is effectively nil, so this is generous.
+/// the index (`pid.id() % SHARDS`) a cheap mask and bounds lock contention.
 const OVERRIDE_SHARDS: usize = 16;
 
 /// The post-migration `pid -> home-scheduler-index` override directory
-/// (multi-scheduler M1, the "sharded override" ADR 0014 reserved).
+/// described by ADR 0014.
 ///
-/// R6's home resolver is the pure function `pid.id() % N`. Migration breaks its
-/// premise: a migrated process no longer lives where `pid.id() % N` says, so the
-/// resolver must consult this directory *after* the pure function:
+/// The normal home resolver is the pure function `pid.id() % N`. Migration
+/// breaks its premise: a migrated process no longer lives where the formula
+/// says, so the resolver must consult this directory after the pure function:
 ///
 /// ```text
 /// home_of(pid) = override.get(pid).unwrap_or_else(|| pid.id() % N)
 /// ```
 ///
-/// # The N=1 byte-identical guarantee
+/// # Single-scheduler fast path
 ///
 /// The directory is **empty until the first migration**. The fast path is an
 /// `is_empty()`-guarded read: with no entries, [`Self::get`] returns `None`
 /// without touching a shard lock, so the resolver collapses back to the pure
 /// `pid.id() % N` function. At N=1 nothing ever migrates, so no entry is ever
 /// written, the `is_empty()` guard is always `true`, and the resolver is
-/// byte-identical to R6's. (The guard reads one `AtomicUsize`; the per-shard
-/// `RwLock`s are touched only once a migration has actually registered an entry.)
+/// equivalent to the pure resolver. The guard reads one `AtomicUsize`; the
+/// per-shard `RwLock`s are touched only after a migration registers an entry.
 ///
 /// # Structure
 ///
 /// `OVERRIDE_SHARDS` independent `RwLock<HashMap<ErlPid, usize>>` shards, indexed
 /// by `pid.id() % SHARDS`. The sharded-`RwLock` choice (over `dashmap`) avoids a
-/// new dependency, mirroring [`Channel`]'s hand-rolled `Arc<Mutex<Vec>>` -- and
-/// at v0.6 migration frequency a `dashmap` would buy nothing measurable (the
-/// design's open-question default). The map is `Arc`-shared across all schedulers
+/// new dependency, mirroring [`Channel`]'s hand-rolled `Arc<Mutex<Vec>>`.
+/// The map is `Arc`-shared across all schedulers
 /// via `Environment`, the one place the N schedulers coordinate.
 ///
 /// # Entry lifecycle
 ///
-/// Written at migration (`V` publishes `pid -> thief_home` when it packs the
-/// process), overwritten on a subsequent migration, and *scrubbed at process
+/// Written when a process is packed for migration, overwritten on a subsequent
+/// migration, and removed at process
 /// exit* (the owning scheduler removes the entry in the same exit path that
 /// removes the `Process` from its table). The map's size is bounded by the count
 /// of currently-migrated-live processes, not total migrations.
@@ -935,7 +905,8 @@ pub struct MigrationOverride {
     shards: Vec<RwLock<std::collections::HashMap<erly_symbols::Pid, usize>>>,
     /// Total live entries across all shards. The `is_empty()` fast-path guard:
     /// `home_of` reads this one atomic and skips the shard lock entirely when it
-    /// is zero -- so the no-migration case (every N=1 run, every un-migrated pid)
+    /// is zero -- so the no-migration case (every one-scheduler run and every
+    /// unmigrated pid)
     /// pays one relaxed atomic load, never a lock.
     len: AtomicUsize,
 }
@@ -960,8 +931,7 @@ impl MigrationOverride {
     }
 
     /// `true` when no override entry exists -- the pure `pid.id() % N` resolver is
-    /// authoritative. One relaxed atomic load; no shard lock. This is the
-    /// N=1-byte-identical fast-path guard.
+    /// authoritative. One relaxed atomic load; no shard lock.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len.load(Ordering::Acquire) == 0
@@ -1025,7 +995,7 @@ impl std::fmt::Debug for MigrationOverride {
 }
 
 // ---------------------------------------------------------------------------
-// Channel<T> -- the MPSC transport the per-scheduler inbox (R2) is built on.
+// Channel<T> -- the MPSC transport for each scheduler inbox.
 // ---------------------------------------------------------------------------
 
 struct ChannelInner<T> {
@@ -1037,18 +1007,13 @@ type Inner<T> = Arc<ChannelInner<T>>;
 
 /// A minimal multi-producer / single-consumer FIFO channel.
 ///
-/// This is the transport the per-scheduler cross-scheduler inbox (R2) is built
-/// on. It generalises the proven [`crate::dist_inbox::DistInbox`] pattern: an
+/// This is the transport for each cross-scheduler inbox. It follows the
+/// [`crate::dist_inbox::DistInbox`] pattern: an
 /// `Arc<Mutex<Vec<T>>>` plus a pending count, split into a cloneable [`Sender`]
 /// (producers push) and a single [`Receiver`] (the owning scheduler drains the
 /// whole buffer at a slot boundary). The whole-buffer drain keeps the lock
 /// all-but-uncontended (one `Vec::push` per producer, one `mem::take` per
 /// consumer), and the pending count lets empty scheduler slots skip the lock.
-///
-/// Landed in R1 -- ahead of the R2 inbox wiring -- so loom harness #1 can model
-/// FIFO + no-loss of [`CrossSchedSignal`] values across concurrent producers
-/// now, per the R1 DoD ("loom harness #1 (inbox) lands against a
-/// `Channel<CrossSchedSignal>` even though only one scheduler exists").
 ///
 /// Generic over the payload so the inbox can carry `CrossSchedSignal` and the
 /// loom harness can also exercise it with a cheap stand-in payload. `Channel` is
@@ -1185,7 +1150,7 @@ mod tests {
 
     #[test]
     fn introspect_items_dictionary_key_carries_lookup_key() {
-        // The `{dictionary, Key}` form (O4b) carries the looked-up key in the
+        // The `{dictionary, Key}` form carries the looked-up key in the
         // request envelope -- a plain `Term`, like `Send`'s `msg`. The variant
         // stays `Clone` + `PartialEq` so the request can be parked and compared.
         let lookup_key = off(Term::atom(
@@ -1202,7 +1167,7 @@ mod tests {
 
     #[test]
     fn check_process_code_target_matches_constructed_pid() {
-        // O4d: the purge orchestrator fans out a CheckProcessCode per process;
+        // The purge orchestrator fans out a CheckProcessCode per process;
         // the router still picks the SCANNED target's home scheduler, never the
         // orchestrator's (same `target()` contract as every other variant).
         let target = test_pid(11);
@@ -1230,7 +1195,7 @@ mod tests {
     #[test]
     fn check_process_code_item_carries_module_name() {
         // The boolean op carries only the layer-4 module-name atom; the
-        // OLD-instance Arc identity is resolved at the interp serve point.
+        // Old-instance Arc identity is resolved at the interpreter serve point.
         let m = off(Term::atom(
             erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"),
         ));

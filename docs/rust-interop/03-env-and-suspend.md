@@ -44,7 +44,7 @@ fn notify_later(
     message: Term,
 ) -> Result<Term, Exception> {
     let timer = env.send_after(&destination, delay_ms, message)?;
-    Ok(Term::reference(dreamvm_term::Ref::new(timer)))
+    Ok(Term::reference(timer))
 }
 ```
 

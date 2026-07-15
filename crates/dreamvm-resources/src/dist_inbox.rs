@@ -1,6 +1,4 @@
-//! Dist-to-scheduler event inbox (task #5).
-//!
-//! # What this is
+//! Distribution-to-scheduler event inbox.
 //!
 //! A thread-safe, non-blocking channel that the distribution coordinator
 //! pushes [`DistEvent`]s onto and the scheduler drains at slot entry.
@@ -16,7 +14,7 @@
 //! an inverted edge. The same placement logic applies as
 //! [`crate::socket_delivery`] and [`crate::async_bif`].
 //!
-//! # Type choices
+//! # Payloads
 //!
 //! - [`DistEvent::Exit`] / [`DistEvent::MonitorPExit`] carry a detached
 //!   [`OffHeapTerm`] for the exit reason rather than `dreamvm-process`'s
@@ -34,13 +32,9 @@
 //!   from layer 5 to layer 8. The variants are stable (each maps to an
 //!   OTP `nodedown_reason` atom); they are reproduced here by value.
 //!
-//! # Multi-scheduler readiness (v0.6)
-//!
-//! [`DistInboxRouter`] presents the stable interface that chunks 2-5
-//! wire up. For v0.5 single-scheduler it routes all events to
-//! `shards[0]`. For v0.6 the `route` body swaps to pid-affinity
-//! routing across multiple shards. `NodeDown` always fans out to every
-//! shard (all schedulers must process nodedown signals).
+//! [`DistInboxRouter`] routes targeted events to a scheduler shard. `NodeDown`
+//! always fans out to every shard because each scheduler must process the
+//! resulting node-down signals.
 //!
 //! # Sans-IO
 //!
@@ -53,17 +47,17 @@ use std::sync::{Arc, Mutex};
 use dreamvm_term::{OffHeapTerm, Pid, Port, Ref};
 
 /// Soft-cap depth at which the dist inbox flags backlog on the `soft_cap_hits`
-/// counter (resilience metric, item #203).
+/// counter.
 ///
-/// This is a *depth metric threshold*, NOT a hard bound: crossing it never
+/// This is a depth metric threshold, not a hard bound: crossing it never
 /// drops or blocks. Inbound dist events are framed protocol data decoded off
 /// the wire -- dropping one corrupts the peer's link/monitor/message state, and
 /// blocking the producer risks a self-deadlock in the synchronous
 /// no-runtime `run_scheduled` path, where the frame decoder and the scheduler
-/// drain can be the SAME thread. So the inbox stays unbounded-but-observed: it
-/// records a high-water gauge and counts every push that lands while at/over
-/// this depth, so an operator (or a future flow-control gate) can see the
-/// backlog. A true hard bound belongs upstream as inbound TCP flow control --
+/// drain can be the same thread. The inbox therefore remains unbounded but
+/// observed: it records a high-water gauge and counts every push that lands at
+/// or over this depth, so an operator (or a future flow-control gate) can see
+/// the backlog. A true hard bound belongs upstream as inbound TCP flow control --
 /// the dist frame reader stops reading (closing the peer's send window) when
 /// [`DistInboxReceiver::depth`] is over the cap -- which is a distribution-layer
 /// change beyond this event-inbox seam.
@@ -515,8 +509,8 @@ pub enum DistEvent {
         msg: OffHeapTerm,
         /// EEP-76 priority flag. `true` only when the message arrived via
         /// `DOP_ALTACT_SIG_SEND` (op 37) with the `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
-        /// bit set. The apply site delivers it as a priority message ONLY when
-        /// the resolved alias is ALSO an active priority alias
+        /// bit set. The apply site delivers it as a priority message only when
+        /// the resolved alias is also an active priority alias
         /// (`erlang:alias([priority])`) -- matching OTP's receiver-side gate
         /// `prio & (flags & ERTS_ML_FLG_PRIO_ALIAS)` in
         /// `erl_proc_sig_queue.c`. Always `false` for the legacy `DOP_ALIAS_SEND`
@@ -799,13 +793,12 @@ impl DistInboxReceiver {
     ///
     /// Used by the daemon loop to gate the idle-poll sleep: if
     /// `is_empty()` the loop can sleep; if not, it should drive the
-    /// scheduler immediately. See chunk 5.
+    /// scheduler immediately.
     pub fn is_empty(&self) -> bool {
         self.inner.queued.load(Ordering::Acquire) == 0
     }
 
-    /// Current number of undrained events -- the live inbox depth (resilience
-    /// metric, item #203).
+    /// Current number of undrained events: the live inbox depth.
     pub fn depth(&self) -> usize {
         self.inner.queued.load(Ordering::Acquire)
     }
@@ -825,16 +818,8 @@ impl DistInboxReceiver {
 
 /// Routes dist events to per-scheduler [`DistInboxSender`] shards.
 ///
-/// # v0.5 behaviour
-///
-/// Single-scheduler: `shards` has exactly one entry; all events go to
-/// `shards[0]`. [`DistEvent::NodeDown`] fans out to every shard (there
-/// is only one in v0.5, so this is a no-op difference).
-///
-/// # v0.6 upgrade path
-///
-/// Swap the body of `target_shard` to route by target pid (e.g.
-/// `pid.id() % shards.len()`). The public interface is stable now.
+/// Targeted events currently enter the first shard. [`DistEvent::NodeDown`]
+/// fans out to every shard so each scheduler can clean up its affected state.
 pub struct DistInboxRouter {
     shards: Vec<DistInboxSender>,
 }
@@ -854,7 +839,7 @@ impl DistInboxRouter {
 
     /// Route one event to the appropriate shard.
     ///
-    /// For v0.5 single-scheduler, all events go to `shards[0]`.
+    /// Targeted events currently go to `shards[0]`.
     /// [`DistEvent::NodeDown`] is an exception: it is cloned and pushed
     /// to every shard so all schedulers process the nodedown fan-out.
     pub fn route(&self, event: DistEvent) {
@@ -993,7 +978,7 @@ mod tests {
     }
 
     /// Flooding past the soft cap keeps the depth metric honest: the high-water
-    /// gauge tracks the peak, the soft-cap counter fires, and NOTHING is lost --
+    /// gauge tracks the peak, the soft-cap counter fires, and no event is lost:
     /// a full drain returns every framed event (no wire corruption). No block, no
     /// deadlock: a single-threaded push loop that returns is the liveness proof.
     #[test]

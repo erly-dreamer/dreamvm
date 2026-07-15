@@ -1,7 +1,5 @@
 //! Active-mode socket-message delivery registry.
 //!
-//! # What this is
-//!
 //! A per-VM registry that bridges socket reader tasks (which live in the socket
 //! BIF crates `dreamvm-bif-inet` /
 //! `dreamvm-bif-ssl`, where the `OwnedReadHalf` / TLS `ReadHalf` are owned) to
@@ -16,7 +14,7 @@
 //! messages, and never cross-deliver. Off-slot callers use a per-thread
 //! fallback.
 //!
-//! # Why it lives here (layer placement)
+//! # Layer placement
 //!
 //! Active-mode delivery has two ends in different layers:
 //!
@@ -29,21 +27,15 @@
 //!   (`{tcp, Socket, Data}`, ...), enqueues it to the owner's mailbox, and wakes
 //!   a parked owner.
 //!
-//! The producer and consumer crates do not (and must not) depend on each other:
+//! The producer and consumer crates cannot depend on each other:
 //! `dreamvm-bif-inet` (6) cannot depend on `dreamvm-sched` (7), and the
 //! scheduler should not pull `tokio-rustls` in by depending on
 //! `dreamvm-bif-ssl`. `dreamvm-resources` (layer 5) is the lowest crate both
-//! sides already depend on -- and a socket is exactly the kind of long-lived
+//! sides already depend on. A socket is a long-lived
 //! `Resource<T>` whose async lifecycle this crate already exists to coordinate
 //! (see the crate-level docs on the explicit-close / Drop hook). The registry
 //! is therefore the layer-correct shared home: producers (6/7) and the consumer
 //! (7) all reach it downward, with no inverted edge.
-//!
-//! The literal "put the table where `PortTable` lives" suggestion does not work
-//! here: `PortTable` is in `dreamvm-port` (layer 7), which `dreamvm-bif-inet`
-//! (layer 6) cannot depend on. Ports are opened by the runtime (layer 7);
-//! sockets are opened inside the BIF crates, so the shared registry must sit
-//! below them, not beside `PortTable`.
 //!
 //! # Sans-IO
 //!
@@ -1238,7 +1230,7 @@ mod tests {
         assert!(reg.drain().is_empty());
     }
 
-    /// The delivery depth metrics (item #203) track a flood: a burst of buffered
+    /// The delivery depth metrics track a flood: a burst of buffered
     /// messages on an `{active, true}` socket is pulled in one drain, so the
     /// burst high-water equals the backlog and the delivered total accumulates.
     /// The gauge is monotonic -- a later, smaller burst does not lower it.

@@ -1,6 +1,6 @@
 //! Parsed-HTTP delivery model for the `{packet, http | http_bin}` inet modes.
 //!
-//! A socket in `http`/`http_bin` mode parses ONE HTTP line per packet into a
+//! A socket in `http`/`http_bin` mode parses one HTTP line per packet into a
 //! [`HttpParsed`] structure (raw byte slices, mode-agnostic) and then renders it
 //! as the Erlang tuple `gen_tcp:recv` / active `{http, S, _}` delivers. The
 //! parser itself lives in `dreamvm-bif-inet` (`http_parser.rs`, a faithful port
@@ -8,18 +8,16 @@
 //! and the term *build* (`http_*_inetdrv` shapes,
 //! `erts/emulator/drivers/common/inet_drv.c`).
 //!
-//! # Why the data model + build live here (layer placement)
+//! # Layer placement
 //!
 //! These types cross the active-mode reader-task boundary inside a
 //! [`crate::socket_delivery::SocketMessage::FramedHttp`]: the reader task
 //! (`dreamvm-bif-inet`, layer 6) parses each line but ships the `HttpParsed`
-//! structure as raw data, and the `{http_request, ...}` tuple -- with its
-//! charlist string fields -- is built at delivery in
-//! [`crate::socket_delivery::message_term`], ON the scheduler thread with the
-//! owner process's young `Region` installed (task #60). That defers the charlist
-//! cons spine off the reader task, where -- with no process arena installed -- it
-//! would take the immortal `Box`-RAII fallback the Cheney GC never reclaims (the
-//! active-mode analogue of the passive-recv list-mode leak, task #47).
+//! structure as raw data. [`crate::socket_delivery::message_term`] builds the
+//! `{http_request, ...}` tuple on the scheduler thread while the owner process's
+//! young `Region` is installed. Building its charlist fields in the reader task
+//! would allocate outside the process arena, where the Cheney collector could
+//! not reclaim them.
 //!
 //! `dreamvm-resources` (layer 5) is the lowest crate the producer (bif-inet,
 //! layer 6) and the consumer (`dreamvm-sched`, layer 7) both already depend on,
@@ -104,20 +102,20 @@ pub enum HttpParsed {
     },
     /// `{http_header, FieldNum, Field, Reserved, Value}`. `field` is
     /// `Ok((field_num, atom_name))` for a known header, `Err(name_bytes)` for
-    /// an unknown one (with `FieldNum = 0`). `reserved` is the ORIGINAL-case
+    /// an unknown one (with `FieldNum = 0`). `reserved` keeps the original-case
     /// header name as received. `value` is the trimmed-leading value bytes.
     Header {
         /// `Ok((field_num, atom_name))` for a known header, `Err(name_bytes)`
         /// for an unknown one (`FieldNum = 0`).
         field: Result<(usize, &'static str), Vec<u8>>,
-        /// The ORIGINAL-case header name as received (the `Reserved` field).
+        /// The original-case header name as received (the `Reserved` field).
         reserved: Vec<u8>,
         /// The header value with leading whitespace trimmed.
         value: Vec<u8>,
     },
     /// `http_eoh` -- the blank line ending the header block.
     Eoh,
-    /// `{http_error, Line}` -- a malformed line. `line` is the ORIGINAL line
+    /// `{http_error, Line}` -- a malformed line. `line` is the original line
     /// bytes including any trailing CRLF, exactly as OTP returns them.
     Error(Vec<u8>),
 }
