@@ -142,9 +142,8 @@ pub fn bif_dreamvm_internal_emit_log_event_1(log_event: Term) -> Result<Term, Ex
 /// directly because the `BifFn` calling convention carries no ETS / process
 /// handle. The boot path seeds the target scheduler's settings immediately
 /// after consuming `sys.config`, so the BIF sees the live
-/// configured integer or the `unlimited` default. The current settings type
-/// cannot preserve an invalid non-integer value; OTP raises `case_clause` for
-/// that input, and the compatibility fix is tracked in the project backlog.
+/// configured value or the `unlimited` default. Invalid terms are retained so
+/// this BIF raises the same `case_clause` as OTP.
 #[dreamvm_bif_macro::bif(
     module = "error_logger",
     name = "get_format_depth",
@@ -152,8 +151,8 @@ pub fn bif_dreamvm_internal_emit_log_event_1(log_event: Term) -> Result<Term, Ex
     cost = 1
 )]
 pub fn bif_error_logger_get_format_depth_0() -> Result<Term, Exception> {
-    match effective_format_depth() {
-        Some(depth) => Ok(Term::int(depth)),
+    match effective_format_depth()? {
+        Some(depth) => Ok(depth),
         None => Ok(Term::atom(
             Atom::from_utf8(b"unlimited").expect("static atom"),
         )),
@@ -163,8 +162,8 @@ pub fn bif_error_logger_get_format_depth_0() -> Result<Term, Exception> {
 /// The configured format depth after OTP's `max(10, Depth)` clamp, or `None`
 /// for `unlimited`.
 ///
-/// Implements the integer and absent-setting branches of
-/// `error_logger.erl:get_format_depth/0`:
+/// Implements all branches of `error_logger.erl:get_format_depth/0`, including
+/// the implicit `case_clause` for an invalid value:
 ///
 /// ```erlang
 /// get_format_depth() ->
@@ -179,9 +178,27 @@ pub fn bif_error_logger_get_format_depth_0() -> Result<Term, Exception> {
 /// BIF cannot reach `application:get_env` live (the `BifFn` calling convention
 /// carries no ETS / process handle; the live env lives in the `ac_tab` ETS
 /// table reached only from the interp/process layer).
-fn effective_format_depth() -> Option<i64> {
-    // OTP clamp: max(10, Depth). An absent setting is `unlimited` (`None`).
-    crate::backend::format_depth().map(|d| d.max(10))
+fn effective_format_depth() -> Result<Option<Term>, Exception> {
+    use dreamvm_resources::vm_settings::ErrorLoggerFormatDepth;
+
+    match crate::backend::format_depth() {
+        ErrorLoggerFormatDepth::Unset => Ok(None),
+        ErrorLoggerFormatDepth::Value(value) => {
+            let value = value.as_term();
+            if value.is_integer() {
+                let minimum = Term::int(10);
+                Ok(Some(if value.cmp_arith(&minimum).is_lt() {
+                    minimum
+                } else {
+                    value.clone()
+                }))
+            } else if as_atom_str(value) == Some("unlimited") {
+                Ok(None)
+            } else {
+                Err(Exception::case_clause_no_interner(value.clone()))
+            }
+        }
+    }
 }
 
 /// `error_logger:limit_term/1` -> `Term`.
@@ -206,9 +223,15 @@ fn effective_format_depth() -> Option<i64> {
 /// depth is `unlimited` (the OTP default) this is identity.
 #[dreamvm_bif_macro::bif(module = "error_logger", name = "limit_term", arity = 1, cost = 1)]
 pub fn bif_error_logger_limit_term_1(term: Term) -> Result<Term, Exception> {
-    match effective_format_depth() {
+    match effective_format_depth()? {
         None => Ok(term),
-        Some(depth) => Ok(limit::limit_term(term, depth)),
+        Some(depth) => match depth.as_int() {
+            Some(depth) => Ok(limit::limit_term(term, depth)),
+            // The only non-i64 integer that survives max(10, Depth) is a large
+            // positive bignum. It exceeds the size of any representable term,
+            // so limiting is an identity operation.
+            None => Ok(term),
+        },
     }
 }
 
@@ -591,6 +614,28 @@ mod tests {
             ReprView::Int(n) => assert_eq!(n, 10, "expected 10 (OTP floor)"),
             other => panic!("expected integer 10, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn get_format_depth_preserves_unlimited_and_raises_on_invalid_values() {
+        let _g = DEPTH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let unlimited = Term::atom(Atom::from_utf8(b"unlimited").unwrap());
+        crate::backend::set_format_depth_term(Some(&unlimited));
+        let got = bif_error_logger_get_format_depth_0_inner().expect("explicit unlimited");
+        assert_eq!(as_atom_str(&got), Some("unlimited"));
+
+        let invalid = Term::atom(Atom::from_utf8(b"invalid_depth").unwrap());
+        crate::backend::set_format_depth_term(Some(&invalid));
+        let error = bif_error_logger_get_format_depth_0_inner().unwrap_err();
+        assert_eq!(
+            error.value,
+            Term::tuple(vec![
+                Term::atom(Atom::from_utf8(b"case_clause").unwrap()),
+                invalid,
+            ])
+        );
+
+        crate::backend::set_format_depth(None);
     }
 
     /// `error_logger:limit_term/1` is identity while the format depth is

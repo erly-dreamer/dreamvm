@@ -1619,6 +1619,7 @@ dependencies = [
  "dreamvm-config",
  "dreamvm-distribution",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-host-runtime",
  "dreamvm-interp",
  "dreamvm-ir",

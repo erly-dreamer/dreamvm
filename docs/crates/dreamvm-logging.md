@@ -32,7 +32,9 @@ readable representation; logging must not crash the VM.
 The crate provides the native `error_logger` accessors that need VM settings:
 `get_format_depth/0`, `limit_term/1`, and `warning_map/0`. Legacy report and
 message calls run through OTP's `error_logger.beam`, which feeds the normal
-logger chain.
+logger chain. Format-depth settings retain the exact application-environment
+term: integers are clamped to OTP's minimum, `unlimited` stays unbounded, and
+invalid values raise `case_clause` with the original value.
 
 ### Per-VM backend
 
@@ -166,8 +168,6 @@ need `just gate`.
 
 The remaining cross-crate items are tracked in `docs/process/backlog.md`:
 
-- preserve invalid `error_logger_format_depth` values long enough to reproduce
-  OTP's error behavior;
 - report the actual triggering scheduler in OTP text crashdumps.
 
 The Rust backend's compatibility-only handler-config storage has no production

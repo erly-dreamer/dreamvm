@@ -191,6 +191,14 @@ fn error_logger_format_depth_reflects_post_boot_set_env() {
                          %% OTP clamp: max(10, 5) = 10 (error_logger.erl:989).\n\
                          ok = application:set_env(kernel, error_logger_format_depth, 5),\n\
                          10 = error_logger:get_format_depth(),\n\
+                         %% Invalid values raise the unmatched case value.\n\
+                         ok = application:set_env(kernel, error_logger_format_depth, invalid_depth),\n\
+                         invalid_raised =\n\
+                             try error_logger:get_format_depth() of\n\
+                                 Other -> {unexpected,Other}\n\
+                             catch\n\
+                                 error:{case_clause,invalid_depth}:_ -> invalid_raised\n\
+                             end,\n\
                          %% limit_term truncates a 16-deep tuple at the live depth 15.\n\
                          ok = application:set_env(kernel, error_logger_format_depth, 15),\n\
                          Deep = {a,{b,{c,{d,{e,{f,{g,{h,{i,{j,{k,{l,{m,{n,{o,{p,deep}}}}}}}}}}}}}}}},\n\
@@ -239,6 +247,7 @@ fn error_logger_format_depth_reflects_post_boot_set_env() {
              - unlimited = error_logger:get_format_depth()            (boot default)\n\
              - 15 = error_logger:get_format_depth()  after set_env 15 (live read)\n\
              - 10 = error_logger:get_format_depth()  after set_env 5  (max(10,5) clamp)\n\
+             - invalid_depth raises {{case_clause, invalid_depth}}\n\
              - {{a,{{b,...{{g,{{'...'}}}}...}}}} = error_logger:limit_term(Deep) @ 15\n\
              \n\
              OTP source: error_logger.erl:964,986. Oracle: `mise exec -- erl`."

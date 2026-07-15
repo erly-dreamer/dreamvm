@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::vm_services::VmServices;
+use dreamvm_term::{OffHeapTerm, Term};
 
 /// Encoding reported by `file:native_name_encoding/0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,19 @@ pub enum WarningMapMode {
     Error = 2,
 }
 
+/// Raw `kernel.error_logger_format_depth` state for one VM.
+///
+/// The value is retained rather than normalized because OTP distinguishes the
+/// atom `unlimited`, integers, and every other term at read time. The detached
+/// wrapper makes arbitrary invalid values safe to keep in VM-shared settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorLoggerFormatDepth {
+    /// The application environment does not contain the key.
+    Unset,
+    /// The exact configured term, including `unlimited` or an invalid value.
+    Value(OffHeapTerm),
+}
+
 /// Scalar settings belonging to one VM.
 pub struct VmSettings {
     native_name_encoding: AtomicU8,
@@ -72,7 +86,7 @@ pub struct VmSettings {
     stdio_encoding: AtomicU8,
     printable_range: AtomicU8,
     warning_map: AtomicU8,
-    format_depth: Mutex<Option<i64>>,
+    format_depth: Mutex<ErrorLoggerFormatDepth>,
 }
 
 impl Default for VmSettings {
@@ -93,7 +107,7 @@ impl VmSettings {
             stdio_encoding: AtomicU8::new(StdioEncoding::Latin1 as u8),
             printable_range: AtomicU8::new(PrintableRange::Latin1 as u8),
             warning_map: AtomicU8::new(WarningMapMode::Warning as u8),
-            format_depth: Mutex::new(None),
+            format_depth: Mutex::new(ErrorLoggerFormatDepth::Unset),
         }
     }
 
@@ -176,19 +190,28 @@ impl VmSettings {
 
     /// Set the configured error logger format depth.
     pub fn set_format_depth(&self, depth: Option<i64>) {
+        let depth = depth.map(Term::int);
+        self.set_format_depth_term(depth.as_ref());
+    }
+
+    /// Store the exact configured `error_logger_format_depth` term.
+    pub fn set_format_depth_term(&self, value: Option<&Term>) {
         *self
             .format_depth
             .lock()
-            .expect("VM settings format-depth lock poisoned") = depth;
+            .expect("VM settings format-depth lock poisoned") = value
+            .map_or(ErrorLoggerFormatDepth::Unset, |term| {
+                ErrorLoggerFormatDepth::Value(OffHeapTerm::detach(term))
+            });
     }
 
     #[must_use]
-    /// Return the configured format depth, or `None` for unlimited.
-    pub fn format_depth(&self) -> Option<i64> {
-        *self
-            .format_depth
+    /// Return the exact configured format-depth state.
+    pub fn format_depth(&self) -> ErrorLoggerFormatDepth {
+        self.format_depth
             .lock()
             .expect("VM settings format-depth lock poisoned")
+            .clone()
     }
 }
 

@@ -163,12 +163,6 @@ implementation plan.
 
 Current quality-of-life candidates:
 
-- **FIX-NOW: preserve invalid `error_logger_format_depth` values.** OTP 29.0.1
-  raises a `case_clause` from `error_logger:get_format_depth/0` when the kernel
-  environment contains a non-integer. DREAM's config and interpreter paths
-  currently collapse every non-integer to `None`, which reports `unlimited`.
-  Carry the original value (or an explicit invalid state) through `VmSettings`
-  and pin unset, integer, and invalid cases against OTP.
 - **FIX-NOW: identify the real triggering scheduler in text crashdumps.** The
   OTP text mapper currently writes `scheduler:1` regardless of where capture
   was requested. Thread the capture context into the model and differential the

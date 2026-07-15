@@ -2966,11 +2966,22 @@ async fn run_node(
     // reports the configured value (the BIF applies OTP's `max(10, _)` clamp).
     // `None` keeps the OTP default `unlimited`.
     // OTP source: `lib/kernel/src/error_logger.erl::get_format_depth/0`.
-    let format_depth = extract_format_depth_config(&args, release_layout.as_ref());
-    scheduler.vm_settings().set_format_depth(format_depth);
-    if let Some(d) = format_depth {
+    let raw_format_depth = extract_format_depth_config(&args, release_layout.as_ref());
+    let format_depth = raw_format_depth
+        .as_ref()
+        .map(|value| dreamvm_etf::etf_to_dream(value, scheduler.atom_table()))
+        .transpose()
+        .map_err(|error| {
+            DaemonError::load(format!(
+                "cannot import kernel.error_logger_format_depth: {error}"
+            ))
+        })?;
+    scheduler
+        .vm_settings()
+        .set_format_depth_term(format_depth.as_ref());
+    if let Some(value) = raw_format_depth {
         tracing::info!(
-            error_logger_format_depth = d,
+            error_logger_format_depth = ?value,
             "error_logger_format_depth configured from sys.config"
         );
     }
@@ -8291,11 +8302,11 @@ fn extract_sync_nodes_config(
 /// depth seen by the BIF matches the env the application controller seeds.
 /// Last-wins: a later file's `error_logger_format_depth` overrides earlier ones.
 ///
-/// Returns `None` (the OTP default `unlimited`) when no sys.config configures
-/// the key. A malformed value (non-integer) is *not* a boot error here -- OTP's
-/// `get_format_depth/0` simply falls through to `unlimited` -- so an
-/// unreadable / unparseable file is skipped, matching `extract_sync_nodes_config`
-/// (the error was already surfaced by `collect_daemon_env_tuples`).
+/// Returns `None` when no sys.config configures the key. Configured terms are
+/// preserved exactly; `get_format_depth/0` later clamps integers, recognizes
+/// `unlimited`, or raises `case_clause` for an invalid value. An unreadable or
+/// unparseable file is skipped here because `collect_daemon_env_tuples` already
+/// surfaced that error.
 ///
 /// ## OTP reference
 ///
@@ -8303,7 +8314,7 @@ fn extract_sync_nodes_config(
 fn extract_format_depth_config(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
-) -> Option<i64> {
+) -> Option<erly_etf::Term> {
     use dreamvm_config::extract_kernel_format_depth;
 
     let fallback;
@@ -8315,10 +8326,10 @@ fn extract_format_depth_config(
     };
 
     // Last-wins: walk every source and keep the last one that sets the key.
-    let mut depth: Option<i64> = None;
+    let mut depth = None;
     for loaded in configs {
-        if let Some(d) = extract_kernel_format_depth(&loaded.config) {
-            depth = Some(d);
+        if let Some(value) = extract_kernel_format_depth(&loaded.config) {
+            depth = Some(value);
         }
     }
     depth
@@ -14435,11 +14446,23 @@ mod tests {
         let sched = test_scheduler();
         let settings = sched.vm_settings();
         dreamvm_bif_erlang::set_current_vm(sched.vm_registries());
+        let install = |raw: Option<erly_etf::Term>| {
+            let value = raw
+                .as_ref()
+                .map(|term| dreamvm_etf::etf_to_dream(term, sched.atom_table()))
+                .transpose()
+                .unwrap();
+            settings.set_format_depth_term(value.as_ref());
+        };
 
         // Boot wiring: extract from sys.config + push into the backend.
         let depth = extract_format_depth_config(&args, None);
-        assert_eq!(depth, Some(30), "config value must be extracted");
-        settings.set_format_depth(depth);
+        assert_eq!(
+            depth,
+            Some(erly_etf::Term::SmallInteger(30)),
+            "config value must be extracted"
+        );
+        install(depth);
         assert_eq!(
             report(),
             "30",
@@ -14451,12 +14474,12 @@ mod tests {
         std::fs::write(&cfg_lo, b"[{kernel, [{error_logger_format_depth, 3}]}].").unwrap();
         let mut args_lo = bare_daemon_args();
         args_lo.sys_config = vec![cfg_lo];
-        settings.set_format_depth(extract_format_depth_config(&args_lo, None));
+        install(extract_format_depth_config(&args_lo, None));
         assert_eq!(report(), "10", "depth below 10 must clamp to the OTP floor");
 
         // No setting -> backend default `unlimited`.
         let args_none = bare_daemon_args();
-        settings.set_format_depth(extract_format_depth_config(&args_none, None));
+        install(extract_format_depth_config(&args_none, None));
         assert_eq!(
             report(),
             "unlimited",

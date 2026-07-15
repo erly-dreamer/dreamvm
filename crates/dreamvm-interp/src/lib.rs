@@ -17398,9 +17398,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// paths) the setting is left at its boot-seeded value: the CLI seeds it
     /// from `sys.config` at boot, so the pre-AC / no-AC read is already correct.
     ///
-    /// The clamp (`max(10, Depth)`) and the `unlimited` (`None`) mapping are
-    /// applied by the `dreamvm-logging` reader; this only stores the raw
-    /// integer env value (or `None` when the key is absent or non-integer).
+    /// The logging reader applies the integer clamp, recognizes `unlimited`,
+    /// and raises `case_clause` for any other value. This refresh preserves the
+    /// exact term so all three branches remain observable.
     fn refresh_error_logger_format_depth(&self) {
         let Some(ctx) = self.proc_ctx.as_ref() else {
             return;
@@ -17424,19 +17424,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ]);
         let caller = self.process.pid.inner().clone();
         // `ac_tab` is a `set`: `lookup` returns `[]` (key absent) or
-        // `[{Key, Val}]`. Extract the integer `Val`; anything else (absent key,
-        // the `unlimited` atom, a bignum) maps to `None` = unlimited.
+        // `[{Key, Val}]`. Preserve `Val` exactly: OTP distinguishes the atom
+        // `unlimited`, every integer (including bignums), and invalid terms.
         let depth = ets
             .lookup(&tab, &caller, key)
             .ok()
             .and_then(|list| match list.view() {
                 ReprView::Cons(obj, _) => match obj.view() {
-                    ReprView::Tuple(elems) if elems.len() == 2 => elems[1].as_int(),
+                    ReprView::Tuple(elems) if elems.len() == 2 => Some(elems[1].clone()),
                     _ => None,
                 },
                 _ => None,
             });
-        dreamvm_logging::backend::set_format_depth(depth);
+        dreamvm_logging::backend::set_format_depth_term(depth.as_ref());
     }
 
     /// DREAM installs `dreamvm_user_io` as `standard_error` before kernel boot,

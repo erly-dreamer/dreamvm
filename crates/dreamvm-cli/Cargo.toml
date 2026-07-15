@@ -32,6 +32,7 @@ dreamvm-build = { path = "../dreamvm-build" }
 # Config surface (B2): the flag->VmConfig mapping + dream.toml parse +
 # precedence resolution live here so the CLI stays a thin shell.
 dreamvm-config = { path = "../dreamvm-config" }
+dreamvm-etf = { path = "../dreamvm-etf" }
 # Logging configure seam (B3): the resolved VmConfig logging knobs are applied
 # at startup via dreamvm_logging::configure.
 dreamvm-logging = { path = "../dreamvm-logging" }
