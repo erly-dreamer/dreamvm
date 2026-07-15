@@ -141,14 +141,14 @@ thread. [Environment and suspension](03-env-and-suspend.md) owns that contract.
 Async, thread, and fiber process bodies return `Result<(), ExitReason>`:
 
 ```rust
-let worker = ProcessSpec::thread(name, move |mut ctx| {
+let worker = ProcessSpec::thread(move |mut ctx| {
     ctx.ready();
 
     run_blocking_worker(&mut ctx)
         .map_err(|error| ExitReason::stop(error.to_string()))?;
 
     Ok(())
-});
+}).registered(name);
 
 let handle = node.spawn_process_blocking(worker)?;
 ```

@@ -416,7 +416,6 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
     let server = vm
         .node()
         .spawn_hibernating_typed_gen_server_blocking(
-            atom("typed_cached_service"),
             TypedCached {
                 count: 0,
                 _cache: Cache::build(),
@@ -453,4 +452,32 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
         "the next call must wake the service with its durable state intact"
     );
     assert_eq!(RESUMES.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn named_hibernating_typed_service_is_reachable_through_the_registry() {
+    let _counters = exclusive_counters();
+    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let vm = SchedulerRuntime::spawn(sched);
+
+    vm.node()
+        .spawn_named_hibernating_typed_gen_server_blocking(
+            atom("typed_cached_service"),
+            TypedCached {
+                count: 0,
+                _cache: Cache::build(),
+            },
+            HibernateAfter::Never,
+        )
+        .expect("the named hibernating service must start");
+
+    let count: i64 = vm
+        .node()
+        .call_blocking(
+            atom("typed_cached_service"),
+            BumpAndHibernate { amount: 4 },
+            Duration::from_secs(2),
+        )
+        .expect("the registered name must reach the service");
+    assert_eq!(count, 4);
 }

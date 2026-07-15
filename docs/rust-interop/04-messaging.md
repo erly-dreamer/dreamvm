@@ -54,9 +54,7 @@ struct Add {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = Vm::start_blocking(VmConfig::new())?;
     let node = vm.node();
-    let adder = node.spawn_process_blocking(ProcessSpec::async_task(
-        atom("adder"),
-        move |mut ctx| async move {
+    let adder = node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
             while let Some(delivery) = ctx.recv::<Add>().await {
                 match delivery {
                     Delivery::Call { msg, from } => {
@@ -72,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         },
-    ))?;
+    ).registered(atom("adder")))?;
 
     let answer = adder.call_blocking(
         Add { left: 20, right: 22 },
@@ -90,7 +88,7 @@ process has been torn down and the body should finish. A fiber is the VM-side
 process, so `Fiber::recv` returns a `Delivery<T>` directly:
 
 ```rust
-let spec = ProcessSpec::fiber(atom("adder"), move |fiber| {
+let spec = ProcessSpec::fiber(move |fiber| {
     loop {
         match fiber.recv::<Add>() {
             Delivery::Call { msg, from } => {
@@ -102,7 +100,7 @@ let spec = ProcessSpec::fiber(atom("adder"), move |fiber| {
             _ => {}
         }
     }
-});
+}).registered(atom("adder"));
 ```
 
 Thread processes use the same match with `ctx.recv::<Add>()`. Their receive
@@ -310,7 +308,7 @@ call, and supervise them without a separate Rust protocol.
 Rust code can create a spawn-time link with `ProcessSpec::link_to_parent`:
 
 ```rust
-let worker = ProcessSpec::thread(atom("worker"), body)
+let worker = ProcessSpec::thread(body).registered(atom("worker"))
     .link_to_parent(supervisor_pid)
     .trap_exit(true);
 ```

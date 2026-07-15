@@ -225,7 +225,7 @@ pub fn spawn_native_fiber<F: NativeFiber>(
     let (ack_tx, ack_rx) = std::sync::mpsc::channel();
     let factory = crate::process_tier::sync_spawn_factory(
         Box::new(move |fib: &mut dreamvm_fiber::Fiber<'_>| F::run(fib, node, init_args)),
-        name,
+        Some(name),
         // The spawn bridge links the child to its caller after this factory
         // returns, so the spec adds no link of its own.
         None,

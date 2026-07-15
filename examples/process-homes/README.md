@@ -49,10 +49,11 @@ The blocking worker is a transient supervisor child:
 
 ```rust
 let child = Child::process(atom("blocking_worker"), move || {
-    ProcessSpec::thread(atom("blocking_worker"), move |mut ctx| {
+    ProcessSpec::thread(move |mut ctx| {
         // ... receive one job ...
         Err(ExitReason::stop("job_worker_retired".to_owned()))
     })
+    .registered(atom("blocking_worker"))
 })
 .restart(RestartType::Transient);
 

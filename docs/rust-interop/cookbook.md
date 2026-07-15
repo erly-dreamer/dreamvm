@@ -128,12 +128,12 @@ fresh process body because the body closure is consumed when it starts:
 use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
 
 let worker = Child::process(atom("worker"), || {
-    ProcessSpec::async_task(atom("worker"), |mut ctx| async move {
+    ProcessSpec::async_task(|mut ctx| async move {
         while let Some(delivery) = ctx.recv::<Command>().await {
             handle(delivery, &ctx)?;
         }
         Ok(())
-    })
+    }).registered(atom("worker"))
     .init_timeout(Duration::from_secs(1))
 })
 .restart(RestartType::Transient);

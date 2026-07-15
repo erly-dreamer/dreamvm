@@ -111,9 +111,8 @@ fn generated_fiber_import_parks_and_preserves_the_import_error_contract() {
     let (tx, rx) = channel();
 
     vm.node()
-        .spawn_process_blocking(ProcessSpec::fiber(
-            erly_symbols::Atom::from_utf8(b"typed_import_fiber").expect("valid atom"),
-            move |fiber| {
+        .spawn_process_blocking(
+            ProcessSpec::fiber(move |fiber| {
                 // Complete the spawn handshake before the body parks in its
                 // first outbound import.
                 let _ = fiber.try_recv::<u8>();
@@ -136,8 +135,9 @@ fn generated_fiber_import_parks_and_preserves_the_import_error_contract() {
                 tx.send((sum, missing, deep_undef, timed_out))
                     .expect("test receiver remains alive");
                 Ok(())
-            },
-        ))
+            })
+            .registered(erly_symbols::Atom::from_utf8(b"typed_import_fiber").expect("valid atom")),
+        )
         .expect("spawn fiber import caller");
 
     assert_eq!(

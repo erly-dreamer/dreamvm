@@ -11,7 +11,7 @@ use dreamvm_native::prelude::*;
 use dreamvm_native::process::SpawnProcessError;
 
 async fn start_worker(node: &Node) -> Result<ProcessHandle, SpawnProcessError> {
-    let spec = ProcessSpec::fiber("worker".parse().unwrap(), |fiber| {
+    let spec = ProcessSpec::fiber(|fiber| {
         loop {
             match fiber.recv::<Command>() {
                 Delivery::Info(Command::Stop) => return Ok(()),
@@ -19,7 +19,7 @@ async fn start_worker(node: &Node) -> Result<ProcessHandle, SpawnProcessError> {
                 _ => {}
             }
         }
-    });
+    }).registered("worker".parse().unwrap());
 
     node.spawn_process(spec).await
 }

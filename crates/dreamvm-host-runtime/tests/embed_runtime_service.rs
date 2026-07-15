@@ -101,19 +101,23 @@ fn configured_service(handle: Option<tokio::runtime::Handle>, events: Events) ->
 fn assert_thread_ceiling(vm: &Vm) {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     vm.node()
-        .spawn_process_blocking(ProcessSpec::thread(atom("first"), move |mut ctx| {
-            ctx.ready();
-            let _ = release_rx.recv();
-            Ok(())
-        }))
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                let _ = release_rx.recv();
+                Ok(())
+            })
+            .registered(atom("first")),
+        )
         .expect("first thread-home process starts");
 
-    let overflow =
-        vm.node()
-            .spawn_process_blocking(ProcessSpec::thread(atom("overflow"), |mut ctx| {
-                ctx.ready();
-                Ok(())
-            }));
+    let overflow = vm.node().spawn_process_blocking(
+        ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            Ok(())
+        })
+        .registered(atom("overflow")),
+    );
     assert!(matches!(overflow, Err(SpawnProcessError::PoolSaturated)));
     release_tx.send(()).expect("release first thread home");
 }

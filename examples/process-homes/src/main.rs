@@ -39,9 +39,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     // This pair exercises the fiber-side gen_call machinery in the native-only
     // kernel. The fiber parks while the async process handles the request; no
     // BEAM interpreter is linked into this example.
-    let echo = node.spawn_process_blocking(ProcessSpec::async_task(
-        atom("echo"),
-        move |mut ctx| async move {
+    let echo = node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
             loop {
                 match ctx.recv::<JobProtocol>().await {
                     Some(Delivery::Call {
@@ -58,7 +56,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     ))?;
     let echo_pid = echo.pid().clone();
     let (fiber_call_tx, fiber_call_rx) = mpsc::channel();
-    let _fiber_call = node.spawn_process_blocking(ProcessSpec::fiber(atom("fiber_call"), move |fiber| {
+    let _fiber_call = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
         let result = fiber
             .call(echo_pid, JobProtocol::Run(41), Deadline::ms(1_000))
             .expect("native fiber call succeeds");
@@ -74,7 +72,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     let (worker_exit_tx, worker_exit_rx) = mpsc::channel();
     let (worker_started_tx, worker_started_rx) = mpsc::channel();
     let result_board = node.spawn_process_blocking(
-        ProcessSpec::fiber(atom("result_board"), move |fiber| {
+        ProcessSpec::fiber(move |fiber| {
             loop {
                 if let Delivery::Call {
                     msg: JobProtocol::Await,
@@ -116,7 +114,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     let worker_child = Child::process(atom("blocking_worker"), move || {
         let result_board_pid = result_board_pid.clone();
         let worker_started_tx = worker_started_tx.clone();
-        ProcessSpec::thread(atom("blocking_worker"), move |mut ctx| {
+        ProcessSpec::thread(move |mut ctx| {
             ctx.ready();
             worker_started_tx.send(()).ok();
             loop {
@@ -140,7 +138,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                     None => return Ok(()),
                 }
             }
-        })
+        }).registered(atom("blocking_worker"))
         .link_to_parent(result_board_pid)
         .init_timeout(Duration::from_secs(1))
     })
@@ -155,7 +153,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
 
     // The worker holds the only thread permit for its lifetime. Admission is
     // immediate and explicit: this second process is rejected, not queued.
-    let overflow = ProcessSpec::thread(atom("overflow"), |mut ctx| {
+    let overflow = ProcessSpec::thread(|mut ctx| {
         ctx.ready();
         Ok(())
     });
@@ -167,7 +165,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     let async_node = node.clone();
     let async_result_board = result_board.clone();
     let coordinator = node.spawn_process_blocking(
-        ProcessSpec::async_task(atom("coordinator"), move |mut ctx| async move {
+        ProcessSpec::async_task(move |mut ctx| async move {
             loop {
                 match ctx.recv::<JobProtocol>().await {
                     Some(Delivery::Call {

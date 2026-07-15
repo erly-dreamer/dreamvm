@@ -71,14 +71,15 @@ struct TraceReq {
 
 fn spawn_trace_sink(node: &dreamvm_host_runtime::Node) -> (ProcessHandle, Receiver<OwnedTerm>) {
     let (tx, rx) = channel();
-    let spec = ProcessSpec::async_task(atom("native_receive_tracer"), move |mut ctx| async move {
+    let spec = ProcessSpec::async_task(move |mut ctx| async move {
         while let Some(delivery) = ctx.recv::<OwnedTerm>().await {
             if let Delivery::Info(event) = delivery {
                 tx.send(event).expect("trace receiver remains live");
             }
         }
         Ok(())
-    });
+    })
+    .registered(atom("native_receive_tracer"));
     let tracer = node.spawn_process_blocking(spec).expect("spawn trace sink");
     (tracer, rx)
 }
@@ -175,9 +176,8 @@ fn async_home_emits_receive_events_in_enqueue_order() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let target = node
-        .spawn_process_blocking(ProcessSpec::async_task(
-            atom("traced_async"),
-            move |mut ctx| async move {
+        .spawn_process_blocking(
+            ProcessSpec::async_task(move |mut ctx| async move {
                 loop {
                     match ctx.recv::<TraceReq>().await {
                         Some(Delivery::Call { msg, from }) => {
@@ -187,8 +187,9 @@ fn async_home_emits_receive_events_in_enqueue_order() {
                         None => return Ok(()),
                     }
                 }
-            },
-        ))
+            })
+            .registered(atom("traced_async")),
+        )
         .expect("spawn async target");
     let (tracer, trace_rx) = spawn_trace_sink(&node);
     enable_receive_trace(&node, &target, &tracer);
@@ -200,9 +201,8 @@ fn context_reply_uses_the_native_process_as_trace_sender() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let target = node
-        .spawn_process_blocking(ProcessSpec::async_task(
-            atom("reply_trace_sender"),
-            move |mut ctx| async move {
+        .spawn_process_blocking(
+            ProcessSpec::async_task(move |mut ctx| async move {
                 loop {
                     match ctx.recv::<TraceReq>().await {
                         Some(Delivery::Call { msg, from }) => {
@@ -212,8 +212,9 @@ fn context_reply_uses_the_native_process_as_trace_sender() {
                         None => return Ok(()),
                     }
                 }
-            },
-        ))
+            })
+            .registered(atom("reply_trace_sender")),
+        )
         .expect("spawn traced reply target");
     let (tracer, trace_rx) = spawn_trace_sink(&node);
     enable_send_trace(&node, &target, &tracer);
@@ -247,9 +248,8 @@ fn thread_home_emits_receive_events_in_enqueue_order() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let target = node
-        .spawn_process_blocking(ProcessSpec::thread(
-            atom("traced_thread"),
-            move |mut ctx| {
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
                 loop {
                     match ctx.recv::<TraceReq>() {
                         Some(Delivery::Call { msg, from }) => {
@@ -259,8 +259,9 @@ fn thread_home_emits_receive_events_in_enqueue_order() {
                         None => return Ok(()),
                     }
                 }
-            },
-        ))
+            })
+            .registered(atom("traced_thread")),
+        )
         .expect("spawn thread target");
     let (tracer, trace_rx) = spawn_trace_sink(&node);
     enable_receive_trace(&node, &target, &tracer);
@@ -272,13 +273,16 @@ fn fiber_home_emits_receive_events_in_enqueue_order() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let target = node
-        .spawn_process_blocking(ProcessSpec::fiber(atom("traced_fiber"), move |fiber| {
-            loop {
-                if let Delivery::Call { msg, from } = fiber.recv::<TraceReq>() {
-                    fiber.reply(from, msg.sequence).ok();
+        .spawn_process_blocking(
+            ProcessSpec::fiber(move |fiber| {
+                loop {
+                    if let Delivery::Call { msg, from } = fiber.recv::<TraceReq>() {
+                        fiber.reply(from, msg.sequence).ok();
+                    }
                 }
-            }
-        }))
+            })
+            .registered(atom("traced_fiber")),
+        )
         .expect("spawn fiber target");
     let (tracer, trace_rx) = spawn_trace_sink(&node);
     enable_receive_trace(&node, &target, &tracer);

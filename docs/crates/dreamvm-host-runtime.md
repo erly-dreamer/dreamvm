@@ -197,6 +197,13 @@ or immediately after a callback returns a hibernate action. Typed services opt
 in with `TypedHibernate` and
 `Node::spawn_hibernating_typed_gen_server`.
 
+The `Node` spawn methods return anonymous services by default because Rust
+callers already receive a VM-scoped `ProcessHandle`. The corresponding
+`spawn_named_*` methods opt into registry ownership for services addressed by
+BEAM code or independently started processes. Supervisor child IDs are also
+separate from registration: `Child::gen_server` is anonymous, while
+`Child::named_gen_server` requests a registered process.
+
 `SupervisorSpec` and `Child` provide Rust authoring over
 `erly-supervisor-host-core`. They apply OTP defaults, validate the tree, and
 support named-child `one_for_one`, `one_for_all`, and `rest_for_one` trees
@@ -247,8 +254,9 @@ handshake. A BEAM supervisor can still own a registered Rust service through
 | `ProcessSpec::thread` | Admission-controlled OS thread | Blocking libraries, FFI, and thread-affine work |
 | `ProcessSpec::fiber` | VM-owned coroutine stack | Short, latency-coupled receive loops with straight-line control flow |
 
-Every home has a pid, mailbox, registration, links, monitors, exit reason, and
-the shared `link_to_parent`, `trap_exit`, and `init_timeout` options. Async and
+Every home has a pid, mailbox, links, monitors, exit reason, optional
+registration through `.registered(name)`, and the shared `link_to_parent`,
+`trap_exit`, and `init_timeout` options. Async and
 thread bodies acknowledge initialization with `ready()` or their first
 receive; fibers use the corresponding receive handshake. A failed or timed-out
 initialization fails the spawn rather than leaving an unowned process behind.

@@ -304,8 +304,7 @@ fn test_rs(package_name: &str) -> String {
          #[test]\n\
          fn calculator_serves_a_typed_request() -> Result<(), Box<dyn std::error::Error>> {{\n\
              let vm = LiveVm::new();\n\
-             let name = atom(\"calculator\");\n\
-             let calculator = vm.node().spawn_typed_gen_server_blocking(name, Calculator)?;\n\
+             let calculator = vm.node().spawn_typed_gen_server_blocking(Calculator)?;\n\
          \n\
              let reply = calculator.call_blocking(\n\
                  CalculatorCall::Add(20, 22),\n\

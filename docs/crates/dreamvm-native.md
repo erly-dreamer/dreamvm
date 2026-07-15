@@ -125,7 +125,10 @@ The blocking form reports `global` and `via` destinations as
 non-repliers.
 
 Rust code starts a constructed service through
-`Node::spawn_typed_gen_server`. A service that BEAM code starts through
+`Node::spawn_typed_gen_server`. This ordinary path is anonymous: the returned
+`ProcessHandle` is its address. Use `Node::spawn_named_typed_gen_server` when
+BEAM code or an independently started process needs to find the service by a
+registered name. A service that BEAM code starts through
 `dreamvm:spawn_native/2,3` also supplies a fallible constructor from its
 initialization term and registers with
 `register_native_typed_gen_server!`.
@@ -140,7 +143,9 @@ Use `ProcessSpec` instead when the process is better expressed as an async,
 blocking-thread, or scheduler-fiber receive loop. Implement `GenServer` from
 the same `process` module when a service needs raw ETF terms, gen-call
 envelopes, or system messages; it still starts through
-`Node::spawn_gen_server`.
+`Node::spawn_gen_server`. Both paths are anonymous by default. Registration is
+an explicit `.registered(name)` builder on `ProcessSpec`, or a
+`Node::spawn_named_gen_server` operation for the raw callback path.
 
 ## Facade invariants
 

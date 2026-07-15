@@ -49,10 +49,9 @@ async fn run() -> Result<RunReport, Error> {
         VmConfig::new().tokio_handle(tokio::runtime::Handle::current()),
     )
     .await?;
-    let name = atom("multiplier");
     let multiplier = vm
         .node()
-        .spawn_typed_gen_server(name, Multiplier)
+        .spawn_typed_gen_server(Multiplier)
         .await?;
 
     // Calls from a Tokio task use the async method and an explicit deadline.

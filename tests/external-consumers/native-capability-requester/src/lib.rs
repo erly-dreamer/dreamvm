@@ -42,9 +42,11 @@ impl HandleCall<Ping> for Echo {
 
 /// Construct every native receive-loop home through the facade.
 pub fn process_specs() {
-    let _async = ProcessSpec::async_task(atom("native_async"), |_ctx| async { Ok(()) });
-    let _thread = ProcessSpec::thread(atom("native_thread"), |_ctx| Ok(()));
-    let _fiber = ProcessSpec::fiber(atom("native_fiber"), |_fiber| Ok(()));
+    let _async = ProcessSpec::async_task(|_ctx| async { Ok(()) });
+    let _thread = ProcessSpec::thread(|_ctx| Ok(()));
+    let _fiber = ProcessSpec::fiber(|_fiber| Ok(()));
+    let _named = ProcessSpec::async_task(|_ctx| async { Ok(()) })
+        .registered(atom("native_async"));
 }
 
 #[cfg(test)]
@@ -61,11 +63,11 @@ mod tests {
         let second = Vm::start_blocking(VmConfig::new()).expect("start second native VM");
         let first_echo = first
             .node()
-            .spawn_typed_gen_server_blocking(atom("echo"), Echo)
+            .spawn_typed_gen_server_blocking(Echo)
             .expect("start first echo service");
         let second_echo = second
             .node()
-            .spawn_typed_gen_server_blocking(atom("echo"), Echo)
+            .spawn_named_typed_gen_server_blocking(atom("echo"), Echo)
             .expect("start second echo service");
 
         assert_eq!(first_echo.pid(), second_echo.pid());

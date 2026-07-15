@@ -279,11 +279,35 @@ pub struct Child {
 }
 
 impl Child {
-    /// A native Rust `gen_server` child registered under `name`. Defaults to
-    /// a `worker` (5000ms shutdown). The child id is `name`; override it with
-    /// [`Child::id`] if the registered name and the supervisor-internal id must
-    /// differ.
-    pub fn gen_server<G: GenServer>(name: Atom, init_args: EtfTerm) -> Self {
+    /// An anonymous native Rust `gen_server` child. `id` names the child inside
+    /// the supervisor; it does not register the process. Defaults to a `worker`
+    /// with a 5000ms shutdown timeout.
+    pub fn gen_server<G: GenServer>(id: Atom, init_args: EtfTerm) -> Self {
+        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool| {
+            let init_args = init_args.clone();
+            let rt = rt.clone();
+            let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
+                crate::gen_server_host::spawn_anonymous_gen_server::<G>(
+                    sched,
+                    init_args.clone(),
+                    &rt,
+                )
+                .map_err(|e| -> ChildSpawnError { Box::new(e) })
+                .map(StartedChild::ready)
+            });
+            factory
+        });
+        Self {
+            spec: default_child_spec(id, ChildType::Worker),
+            source: ChildSource::Native(start),
+        }
+    }
+
+    /// A native Rust `gen_server` child registered under `name`.
+    ///
+    /// The registered name is also used as the supervisor child id. Use
+    /// [`Child::id`] when those identities should differ.
+    pub fn named_gen_server<G: GenServer>(name: Atom, init_args: EtfTerm) -> Self {
         let reg_name = name.clone();
         let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool| {
             let name = reg_name.clone();

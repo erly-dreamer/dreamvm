@@ -324,9 +324,9 @@ mod end_to_end {
     /// exercised in `dreamvm-host-runtime`'s home-specific suites.
     #[allow(dead_code)]
     fn every_process_home_uses_spawn_process(node: &Node) {
-        let async_task = ProcessSpec::async_task(atom("async_home"), |_ctx| async { Ok(()) });
-        let thread = ProcessSpec::thread(atom("thread_home"), |_ctx| Ok(()));
-        let fiber = ProcessSpec::fiber(atom("fiber_home"), |_fiber| Ok(())).stack_size(64 * 1024);
+        let async_task = ProcessSpec::async_task(|_ctx| async { Ok(()) });
+        let thread = ProcessSpec::thread(|_ctx| Ok(()));
+        let fiber = ProcessSpec::fiber(|_fiber| Ok(())).stack_size(64 * 1024);
 
         let _ = node.spawn_process_blocking(async_task);
         let _ = node.spawn_process_blocking(thread);
@@ -343,23 +343,25 @@ mod end_to_end {
         let vm = dreamvm_test::LiveVm::new();
         let node = vm.node().clone();
 
-        node.spawn_gen_server_blocking::<Counter>(atom("counter"), EtfTerm::Nil)
+        let counter = node
+            .spawn_gen_server_blocking::<Counter>(EtfTerm::Nil)
             .expect("spawn counter through the Node");
 
         // {add, 5} -> 5, {add, 7} -> 12, get -> 12: real call round trips, typed.
         assert_eq!(
-            node.call_blocking(atom("counter"), Add { n: 5 }, CALL_TIMEOUT)
+            counter
+                .call_blocking(Add { n: 5 }, CALL_TIMEOUT)
                 .expect("add 5"),
             5_i64
         );
         assert_eq!(
-            node.call_blocking(atom("counter"), Add { n: 7 }, CALL_TIMEOUT)
+            counter
+                .call_blocking(Add { n: 7 }, CALL_TIMEOUT)
                 .expect("add 7"),
             12_i64
         );
         assert_eq!(
-            node.call_blocking(atom("counter"), Get {}, CALL_TIMEOUT)
-                .expect("get"),
+            counter.call_blocking(Get {}, CALL_TIMEOUT).expect("get"),
             12_i64
         );
     }
@@ -372,7 +374,7 @@ mod end_to_end {
         let node = vm.node().clone();
 
         let counter = node
-            .spawn_typed_gen_server_blocking(atom("typed_counter"), TypedCounter { total: 0 })
+            .spawn_typed_gen_server_blocking(TypedCounter { total: 0 })
             .expect("spawn typed counter through the Node");
 
         assert_eq!(
@@ -397,11 +399,11 @@ mod end_to_end {
         let dream_b = Vm::start_blocking(VmConfig::new()).expect("boot VM B");
         let counter_a = dream_a
             .node()
-            .spawn_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })
+            .spawn_named_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })
             .expect("spawn counter A");
         let counter_b = dream_b
             .node()
-            .spawn_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })
+            .spawn_named_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })
             .expect("spawn counter B");
 
         assert_eq!(
@@ -451,7 +453,7 @@ mod end_to_end {
         let dream_c = Vm::start_blocking(VmConfig::new()).expect("boot VM C after A stops");
         let counter_c = dream_c
             .node()
-            .spawn_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })
+            .spawn_named_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })
             .expect("spawn counter C");
         assert_eq!(counter_a.pid(), counter_c.pid());
 
@@ -494,7 +496,7 @@ mod end_to_end {
     fn a_prelude_defined_async_tier_process_answers_a_call() {
         let vm = dreamvm_test::LiveVm::new();
         let node = vm.node().clone();
-        let spec = ProcessSpec::async_task(atom("echo_adder"), move |mut ctx| async move {
+        let spec = ProcessSpec::async_task(move |mut ctx| async move {
             loop {
                 match ctx.recv::<AddPair>().await {
                     None => return Ok(()),
@@ -504,7 +506,8 @@ mod end_to_end {
                     Some(_) => {}
                 }
             }
-        });
+        })
+        .registered(atom("echo_adder"));
         node.spawn_process_blocking(spec)
             .expect("spawn echo_adder through the Node");
 

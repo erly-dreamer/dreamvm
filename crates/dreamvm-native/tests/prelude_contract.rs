@@ -53,7 +53,7 @@ impl HandleCall<Ping> for Echo {
 }
 
 fn process_body() {
-    let _spec = ProcessSpec::async_task(Atom::known("prelude_contract"), |mut ctx| async move {
+    let _spec = ProcessSpec::async_task(|mut ctx| async move {
         while let Some(delivery) = ctx.recv::<Ping>().await {
             if let Delivery::Call { msg, from } = delivery {
                 let _ = ctx.reply(
@@ -65,7 +65,8 @@ fn process_body() {
             }
         }
         Err(ExitReason::stop("mailbox_closed".to_owned()))
-    });
+    })
+    .registered(Atom::known("prelude_contract"));
 }
 
 fn host_handles(

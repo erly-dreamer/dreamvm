@@ -578,7 +578,7 @@ fn spawn_gen_server_through_the_node_then_call_it() {
 
     let pid = vm
         .node()
-        .spawn_gen_server_blocking::<Sum>(atom("sum2"), EtfTerm::Nil)
+        .spawn_named_gen_server_blocking::<Sum>(atom("sum2"), EtfTerm::Nil)
         .expect("spawn sum2 through the node");
     assert_eq!(
         pid.pid().node().as_str(),
@@ -606,7 +606,7 @@ fn node_spawn_preserves_the_gen_server_init_reason() {
 
     let result = vm
         .node()
-        .spawn_gen_server_blocking::<FailsInit>(atom("fails_init"), EtfTerm::Nil);
+        .spawn_named_gen_server_blocking::<FailsInit>(atom("fails_init"), EtfTerm::Nil);
 
     let expected = EtfTerm::Tuple(vec![
         EtfTerm::Atom(atom("bad_config")),

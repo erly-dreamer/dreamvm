@@ -52,17 +52,17 @@ async fn cancelling_fiber_initialization_reaps_the_child_before_shutdown() {
     let spawn = tokio::spawn({
         let node = node.clone();
         async move {
-            node.spawn_process(ProcessSpec::fiber(
-                atom("cancelled_fiber_init"),
-                move |fiber| {
+            node.spawn_process(
+                ProcessSpec::fiber(move |fiber| {
                     let _drop_signal = DropSignal(Some(dropped_tx));
                     let _ = started_tx.send(fiber.self_pid());
                     // Sleeping does not acknowledge initialization. The spawn
                     // future therefore retains its cleanup lease here.
                     fiber.sleep(60_000);
                     Ok(())
-                },
-            ))
+                })
+                .registered(atom("cancelled_fiber_init")),
+            )
             .await
         }
     });
@@ -98,11 +98,12 @@ async fn cancelling_supervisor_initialization_reaps_the_in_flight_child() {
 
     let child = Child::process(atom("slow_child"), move || {
         let started_tx = started_tx.clone();
-        ProcessSpec::fiber(atom("slow_child"), move |fiber| {
+        ProcessSpec::fiber(move |fiber| {
             let _ = started_tx.send(fiber.self_pid());
             fiber.sleep(60_000);
             Ok(())
         })
+        .registered(atom("slow_child"))
     });
     let spawn = tokio::spawn({
         let node = node.clone();

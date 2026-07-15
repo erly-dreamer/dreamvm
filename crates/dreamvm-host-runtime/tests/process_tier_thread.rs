@@ -62,7 +62,7 @@ fn thread_tier_serves_a_call_through_its_context_with_blocking_recv() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();
     // An OS-thread process: block on recv() and answer as that process.
-    let spec = ProcessSpec::thread(atom("multiplier"), move |mut ctx| {
+    let spec = ProcessSpec::thread(move |mut ctx| {
         loop {
             match ctx.recv::<MulReq>() {
                 None => return Ok(()),
@@ -92,22 +92,25 @@ fn thread_context_sends_a_typed_message() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-    node.spawn_process_blocking(ProcessSpec::thread(
-        atom("thread_send_target"),
-        move |mut ctx| {
+    node.spawn_process_blocking(
+        ProcessSpec::thread(move |mut ctx| {
             if let Some(Delivery::Info(value)) = ctx.recv::<u64>() {
                 seen_tx.send(value).expect("report received value");
             }
             Ok(())
-        },
-    ))
+        })
+        .registered(atom("thread_send_target")),
+    )
     .expect("spawn send target");
 
-    node.spawn_process_blocking(ProcessSpec::thread(atom("thread_sender"), move |ctx| {
-        ctx.send((atom("thread_send_target"), atom(NODE)), 42_u64)
-            .expect("send from thread body");
-        Ok(())
-    }))
+    node.spawn_process_blocking(
+        ProcessSpec::thread(move |ctx| {
+            ctx.send((atom("thread_send_target"), atom(NODE)), 42_u64)
+                .expect("send from thread body");
+            Ok(())
+        })
+        .registered(atom("thread_sender")),
+    )
     .expect("spawn thread sender");
 
     assert_eq!(
@@ -127,9 +130,8 @@ fn thread_context_try_recv_distinguishes_empty_and_queued_messages() {
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
 
     let process = node
-        .spawn_process_blocking(ProcessSpec::thread(
-            atom("thread_try_recv"),
-            move |mut ctx| {
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
                 assert!(matches!(ctx.try_recv::<u64>(), Err(TryRecvError::Empty)));
                 seen_tx.send("empty").expect("report empty mailbox");
                 release_rx.recv().expect("release receive poll");
@@ -143,8 +145,9 @@ fn thread_context_try_recv_distinguishes_empty_and_queued_messages() {
                 assert!(matches!(ctx.try_recv::<u64>(), Err(TryRecvError::Empty)));
                 seen_tx.send("drained").expect("report drained mailbox");
                 Ok(())
-            },
-        ))
+            })
+            .registered(atom("thread_try_recv")),
+        )
         .expect("spawn thread mailbox poller");
 
     assert_eq!(
@@ -165,9 +168,8 @@ fn thread_context_owns_scheduler_timers() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-    node.spawn_process_blocking(ProcessSpec::thread(
-        atom("thread_timer_owner"),
-        move |mut ctx| {
+    node.spawn_process_blocking(
+        ProcessSpec::thread(move |mut ctx| {
             let own = ctx.self_pid();
             let cancelled = ctx
                 .send_after(own.clone(), Duration::from_secs(60), 99_u64)
@@ -186,8 +188,9 @@ fn thread_context_owns_scheduler_timers() {
                 seen_tx.send(value).expect("report timer message");
             }
             Ok(())
-        },
-    ))
+        })
+        .registered(atom("thread_timer_owner")),
+    )
     .expect("spawn thread timer owner");
 
     assert_eq!(
@@ -205,32 +208,32 @@ fn thread_context_can_link_to_a_live_process() {
     let node = vm.node().clone();
     let (cancel_release_tx, cancel_release_rx) = std::sync::mpsc::channel::<()>();
     let cancelled = node
-        .spawn_process_blocking(ProcessSpec::thread(
-            atom("thread_monitor_target"),
-            move |mut ctx| {
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 let _ = cancel_release_rx.recv();
                 Err(ExitReason::shutdown("thread_monitor_done".to_owned()))
-            },
-        ))
+            })
+            .registered(atom("thread_monitor_target")),
+        )
         .expect("spawn thread monitor target");
     let (target_release_tx, target_release_rx) = std::sync::mpsc::channel::<()>();
     let target = node
-        .spawn_process_blocking(ProcessSpec::thread(
-            atom("thread_link_target"),
-            move |mut ctx| {
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 let _ = target_release_rx.recv();
                 Err(ExitReason::shutdown("thread_target_done".to_owned()))
-            },
-        ))
+            })
+            .registered(atom("thread_link_target")),
+        )
         .expect("spawn thread target");
 
     let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
     let (exit_tx, exit_rx) = std::sync::mpsc::channel::<()>();
     let cancelled_pid = cancelled.pid().clone();
     let target_pid = target.pid().clone();
-    let observer = ProcessSpec::thread(atom("thread_link_observer"), move |mut ctx| {
+    let observer = ProcessSpec::thread(move |mut ctx| {
         let monitor = ctx
             .monitor(cancelled_pid)
             .expect("monitor live thread process");
@@ -253,6 +256,7 @@ fn thread_context_can_link_to_a_live_process() {
             }
         }
     })
+    .registered(atom("thread_link_observer"))
     .trap_exit(true);
     node.spawn_process_blocking(observer)
         .expect("spawn thread observer");
@@ -276,21 +280,21 @@ fn thread_context_unlink_is_idempotent_and_stops_exit_delivery() {
     let node = vm.node().clone();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let target = node
-        .spawn_process_blocking(ProcessSpec::thread(
-            atom("thread_unlink_target"),
-            move |mut ctx| {
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 release_rx.recv().ok();
                 Err(ExitReason::shutdown("unlinked".to_owned()))
-            },
-        ))
+            })
+            .registered(atom("thread_unlink_target")),
+        )
         .expect("spawn unlink target");
 
     let target_pid = target.pid().clone();
     let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 12, 0, 0);
     let (armed_tx, armed_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let observer = ProcessSpec::thread(atom("thread_unlink_observer"), move |mut ctx| {
+    let observer = ProcessSpec::thread(move |mut ctx| {
         ctx.link(target_pid.clone()).expect("link target");
         ctx.unlink(target_pid).expect("unlink target");
         ctx.unlink(absent)
@@ -308,6 +312,7 @@ fn thread_context_unlink_is_idempotent_and_stops_exit_delivery() {
         done_tx.send(()).expect("report quiet mailbox");
         Ok(())
     })
+    .registered(atom("thread_unlink_observer"))
     .trap_exit(true);
     node.spawn_process_blocking(observer)
         .expect("spawn unlink observer");
@@ -328,7 +333,7 @@ fn thread_tier_recv_timeout_idiom_does_real_blocking_work() {
     let node = vm.node().clone();
     // The recv_timeout idiom: wake periodically to do real blocking work
     // (std::thread::sleep) and still answer a call when one arrives.
-    let spec = ProcessSpec::thread(atom("ticker"), move |mut ctx| {
+    let spec = ProcessSpec::thread(move |mut ctx| {
         loop {
             match ctx.recv_timeout::<MulReq>(Duration::from_millis(25)) {
                 Ok(Delivery::Call { msg, from }) => {
@@ -342,7 +347,8 @@ fn thread_tier_recv_timeout_idiom_does_real_blocking_work() {
                 Err(RecvTimeout::Closed) => return Ok(()),
             }
         }
-    });
+    })
+    .registered(atom("ticker"));
 
     let pid = node.spawn_process_blocking(spec).expect("spawn ticker");
     let reply: i64 = node
@@ -369,19 +375,21 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
     // hold window under heavy oversubscription -- the permit is provably still
     // held when `overflow` is spawned.
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let hog = ProcessSpec::thread(atom("hog"), move |mut ctx| {
+    let hog = ProcessSpec::thread(move |mut ctx| {
         ctx.ready();
         let _ = release_rx.recv();
         Ok(())
-    });
+    })
+    .registered(atom("hog"));
     node.spawn_process_blocking(hog).expect("spawn the hog");
 
     // A second spawn while the hog holds the only permit: a loud PoolSaturated,
     // not silent queueing.
-    let overflow = ProcessSpec::thread(atom("overflow"), |mut ctx| {
+    let overflow = ProcessSpec::thread(|mut ctx| {
         ctx.ready();
         Ok(())
-    });
+    })
+    .registered(atom("overflow"));
     assert!(
         matches!(
             node.spawn_process_blocking(overflow),
@@ -395,10 +403,11 @@ fn thread_pool_saturates_at_the_ceiling_then_frees_on_exit() {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut freed = false;
     while Instant::now() < deadline {
-        let after = ProcessSpec::thread(atom("after"), |mut ctx| {
+        let after = ProcessSpec::thread(|mut ctx| {
             ctx.ready();
             Ok(())
-        });
+        })
+        .registered(atom("after"));
         match node.spawn_process_blocking(after) {
             Ok(_) => {
                 freed = true;
@@ -423,9 +432,8 @@ fn thread_body_err_before_ack_is_a_typed_init_failure() {
 
     // The exit contract holds on the thread tier too: an Err before ack is a
     // typed InitFailed (P3), and the permit is returned.
-    let spec = ProcessSpec::thread(atom("bad_thread_init"), |_ctx| {
-        Err(ExitReason::stop(InitFailure { code: 42 }))
-    });
+    let spec = ProcessSpec::thread(|_ctx| Err(ExitReason::stop(InitFailure { code: 42 })))
+        .registered(atom("bad_thread_init"));
     match node.spawn_process_blocking(spec) {
         Err(SpawnProcessError::InitFailed { reason }) => {
             assert_eq!(reason.decode::<InitFailure>(), Ok(InitFailure { code: 42 }))
@@ -441,9 +449,10 @@ fn thread_body_panic_before_ack_preserves_the_rust_panic_reason() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();
 
-    let spec = ProcessSpec::thread(atom("panic_thread_init"), |_ctx| {
+    let spec = ProcessSpec::thread(|_ctx| {
         panic!("kaboom in thread init");
-    });
+    })
+    .registered(atom("panic_thread_init"));
     match node.spawn_process_blocking(spec) {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
             reason.decode::<RustPanic>(),

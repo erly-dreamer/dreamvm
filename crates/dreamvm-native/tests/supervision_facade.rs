@@ -32,23 +32,25 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
     let later_attempts = Arc::new(AtomicUsize::new(0));
 
     let started = Child::process(atom("started_before_failure"), || {
-        ProcessSpec::async_task(atom("started_before_failure"), |mut ctx| async move {
+        ProcessSpec::async_task(|mut ctx| async move {
             ctx.ready();
             while ctx.recv::<Stop>().await.is_some() {}
             Ok(())
         })
+        .registered(atom("started_before_failure"))
     });
 
     let cannot_start = Child::process(atom("cannot_start"), || {
-        ProcessSpec::async_task(atom("cannot_start"), |_ctx| async {
+        ProcessSpec::async_task(|_ctx| async {
             Err(ExitReason::stop("configuration_rejected".to_owned()))
         })
+        .registered(atom("cannot_start"))
     });
 
     let later_attempts_for_child = Arc::clone(&later_attempts);
     let must_not_start = Child::process(atom("must_not_start"), move || {
         later_attempts_for_child.fetch_add(1, Ordering::SeqCst);
-        ProcessSpec::async_task(atom("must_not_start"), |_ctx| async { Ok(()) })
+        ProcessSpec::async_task(|_ctx| async { Ok(()) }).registered(atom("must_not_start"))
     });
 
     let error = node
@@ -82,11 +84,12 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
     // proves the failed tree is gone, not merely failing later in an unobserved
     // drive task.
     let replacement_child = Child::process(atom("started_before_failure"), || {
-        ProcessSpec::async_task(atom("started_before_failure"), |mut ctx| async move {
+        ProcessSpec::async_task(|mut ctx| async move {
             ctx.ready();
             while ctx.recv::<Stop>().await.is_some() {}
             Ok(())
         })
+        .registered(atom("started_before_failure"))
     });
     let _replacement = node
         .spawn_supervisor_blocking(
@@ -110,7 +113,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
     let child = Child::process(atom("doubler"), move || {
         let started_tx = started_tx.clone();
         let attempt = child_attempts.fetch_add(1, Ordering::SeqCst);
-        ProcessSpec::thread(atom("doubler"), move |mut ctx| {
+        ProcessSpec::thread(move |mut ctx| {
             if attempt == 1 {
                 return Err(ExitReason::stop("init_failed_once".to_owned()));
             }
@@ -127,6 +130,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
                 }
             }
         })
+        .registered(atom("doubler"))
         .init_timeout(Duration::from_secs(1))
     })
     .restart(RestartType::Transient);
@@ -171,7 +175,7 @@ fn async_and_fiber_process_specs_are_restartable_children() {
     let async_started = started_tx.clone();
     let async_child = Child::process(atom("async_worker"), move || {
         let started = async_started.clone();
-        ProcessSpec::async_task(atom("async_worker"), move |mut ctx| async move {
+        ProcessSpec::async_task(move |mut ctx| async move {
             ctx.ready();
             started.send("async").ok();
             loop {
@@ -185,11 +189,12 @@ fn async_and_fiber_process_specs_are_restartable_children() {
                 }
             }
         })
+        .registered(atom("async_worker"))
     });
 
     let fiber_child = Child::process(atom("fiber_worker"), move || {
         let started = started_tx.clone();
-        ProcessSpec::fiber(atom("fiber_worker"), move |fiber| {
+        ProcessSpec::fiber(move |fiber| {
             started.send("fiber").ok();
             loop {
                 if let Delivery::Call { from, .. } = fiber.recv::<Stop>() {
@@ -198,6 +203,7 @@ fn async_and_fiber_process_specs_are_restartable_children() {
                 }
             }
         })
+        .registered(atom("fiber_worker"))
         .stack_size(128 * 1024)
     });
 

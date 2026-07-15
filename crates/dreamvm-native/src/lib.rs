@@ -63,8 +63,7 @@
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let vm = Vm::start_blocking(VmConfig::new())?;
-//!     let name = atom("calculator");
-//!     let calculator = vm.node().spawn_typed_gen_server_blocking(name, Calculator)?;
+//!     let calculator = vm.node().spawn_typed_gen_server_blocking(Calculator)?;
 //!     assert_eq!(
 //!         calculator.call_blocking(
 //!             Add { left: 20, right: 22 },

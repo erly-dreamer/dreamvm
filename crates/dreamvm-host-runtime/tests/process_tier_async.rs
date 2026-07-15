@@ -66,7 +66,7 @@ fn async_tier_serves_a_call_through_its_context() {
     // An async task that IS a pid: recv a Delivery::Call and answer as that
     // process. The first recv acks init, so spawn_process returns
     // as soon as the loop is live.
-    let spec = ProcessSpec::async_task(atom("adder"), move |mut ctx| async move {
+    let spec = ProcessSpec::async_task(move |mut ctx| async move {
         loop {
             match ctx.recv::<AddReq>().await {
                 None => return Ok(()),
@@ -107,25 +107,25 @@ fn async_context_sends_a_typed_message() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-    node.spawn_process_blocking(ProcessSpec::async_task(
-        atom("async_send_target"),
-        move |mut ctx| async move {
+    node.spawn_process_blocking(
+        ProcessSpec::async_task(move |mut ctx| async move {
             if let Some(Delivery::Info(value)) = ctx.recv::<u64>().await {
                 seen_tx.send(value).expect("report received value");
             }
             Ok(())
-        },
-    ))
+        })
+        .registered(atom("async_send_target")),
+    )
     .expect("spawn send target");
 
-    node.spawn_process_blocking(ProcessSpec::async_task(
-        atom("async_sender"),
-        move |ctx| async move {
+    node.spawn_process_blocking(
+        ProcessSpec::async_task(move |ctx| async move {
             ctx.send(atom("async_send_target"), 42_u64)
                 .expect("send from async body");
             Ok(())
-        },
-    ))
+        })
+        .registered(atom("async_sender")),
+    )
     .expect("spawn async sender");
 
     assert_eq!(
@@ -146,7 +146,7 @@ fn async_context_routes_remote_lifecycle_effects() {
     let remote = erly_symbols::Pid::new(atom("peer@127.0.0.1"), 42, 0, 1);
 
     node.spawn_process_blocking(
-        ProcessSpec::async_task(atom("async_remote_lifecycle"), move |mut ctx| async move {
+        ProcessSpec::async_task(move |mut ctx| async move {
             ctx.link(remote.clone()).await.expect("route remote link");
             ctx.unlink(remote.clone())
                 .await
@@ -160,6 +160,7 @@ fn async_context_routes_remote_lifecycle_effects() {
             seen_tx.send(()).expect("report lifecycle completion");
             Ok(())
         })
+        .registered(atom("async_remote_lifecycle"))
         .trap_exit(true),
     )
     .expect("spawn remote lifecycle process");
@@ -176,14 +177,14 @@ fn async_context_subscribes_to_node_events() {
     let node = vm.node().clone();
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
 
-    node.spawn_process_blocking(ProcessSpec::async_task(
-        atom("async_node_monitor"),
-        move |mut ctx| async move {
+    node.spawn_process_blocking(
+        ProcessSpec::async_task(move |mut ctx| async move {
             let snapshot = ctx.monitor_nodes().await.expect("monitor nodes");
             seen_tx.send(snapshot).expect("report node snapshot");
             Ok(())
-        },
-    ))
+        })
+        .registered(atom("async_node_monitor")),
+    )
     .expect("spawn node monitor");
 
     assert!(
@@ -204,9 +205,8 @@ fn async_context_try_recv_distinguishes_empty_and_queued_messages() {
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
 
     let process = node
-        .spawn_process_blocking(ProcessSpec::async_task(
-            atom("async_try_recv"),
-            move |mut ctx| async move {
+        .spawn_process_blocking(
+            ProcessSpec::async_task(move |mut ctx| async move {
                 assert!(matches!(ctx.try_recv::<u64>(), Err(TryRecvError::Empty)));
                 seen_tx.send("empty").expect("report empty mailbox");
                 release_rx.await.expect("release receive poll");
@@ -220,8 +220,9 @@ fn async_context_try_recv_distinguishes_empty_and_queued_messages() {
                 assert!(matches!(ctx.try_recv::<u64>(), Err(TryRecvError::Empty)));
                 seen_tx.send("drained").expect("report drained mailbox");
                 Ok(())
-            },
-        ))
+            })
+            .registered(atom("async_try_recv")),
+        )
         .expect("spawn async mailbox poller");
 
     assert_eq!(
@@ -242,9 +243,8 @@ fn async_context_owns_scheduler_timers() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-    node.spawn_process_blocking(ProcessSpec::async_task(
-        atom("async_timer_owner"),
-        move |mut ctx| async move {
+    node.spawn_process_blocking(
+        ProcessSpec::async_task(move |mut ctx| async move {
             let own = ctx.self_pid();
             let cancelled = ctx
                 .send_after(own.clone(), Duration::from_secs(60), 99_u64)
@@ -292,8 +292,9 @@ fn async_context_owns_scheduler_timers() {
                 _ => panic!("unexpected wrapped timer delivery"),
             }
             Ok(())
-        },
-    ))
+        })
+        .registered(atom("async_timer_owner")),
+    )
     .expect("spawn async timer owner");
 
     assert_eq!(
@@ -312,13 +313,14 @@ fn init_ack_on_ready_for_a_loopless_body() {
 
     // A body that never recvs: it acks explicitly with ready(), then parks. The
     // spawn must return Ok because ready() fired the ack.
-    let spec = ProcessSpec::async_task(atom("ready_only"), move |mut ctx| async move {
+    let spec = ProcessSpec::async_task(move |mut ctx| async move {
         ctx.ready();
         // Park forever; the test tears the VM down. (recv would also ack, so we
         // avoid it to prove ready() alone unblocks the spawner.)
         std::future::pending::<()>().await;
         Ok(())
-    });
+    })
+    .registered(atom("ready_only"));
 
     let pid = node
         .spawn_process_blocking(spec)
@@ -334,7 +336,8 @@ fn init_ack_on_completion_for_a_fire_and_forget_body() {
 
     // A body that completes immediately without recv/ready: completion acks init,
     // then the process exits normal. The spawn still returns Ok.
-    let spec = ProcessSpec::async_task(atom("fire_forget"), move |_ctx| async move { Ok(()) });
+    let spec =
+        ProcessSpec::async_task(move |_ctx| async move { Ok(()) }).registered(atom("fire_forget"));
 
     let pid = node
         .spawn_process_blocking(spec)
@@ -349,9 +352,11 @@ fn init_err_before_ack_is_a_typed_init_failure() {
     let node = vm.node().clone();
 
     // The body raises before acking: a typed InitFailed, NOT a generic crash.
-    let spec = ProcessSpec::async_task(atom("bad_init"), move |_ctx| async move {
-        Err(ExitReason::shutdown("boom".to_owned()))
-    });
+    let spec =
+        ProcessSpec::async_task(
+            move |_ctx| async move { Err(ExitReason::shutdown("boom".to_owned())) },
+        )
+        .registered(atom("bad_init"));
 
     match node.spawn_process_blocking(spec) {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
@@ -373,11 +378,12 @@ fn init_panic_before_ack_is_a_typed_init_failure() {
     // A panic before ack is caught at the drive boundary and surfaces as
     // InitFailed with the rust_panic reason -- not a lost task, not a generic
     // crash.
-    let spec = ProcessSpec::async_task(atom("panic_init"), move |_ctx| async move {
+    let spec = ProcessSpec::async_task(move |_ctx| async move {
         panic!("kaboom in init");
         #[allow(unreachable_code)]
         Ok(())
-    });
+    })
+    .registered(atom("panic_init"));
 
     let outcome = node.spawn_process_blocking(spec);
     match outcome {
@@ -401,7 +407,7 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
     // A trapping observer: on a linked EXIT it reads Delivery::Exit from its
     // mailbox (the signal folded in by drain_rust_host_signals), records the
     // reason, and returns. This is the P5 exit contract's trapping arm.
-    let obs_spec = ProcessSpec::async_task(atom("observer"), move |mut ctx| async move {
+    let obs_spec = ProcessSpec::async_task(move |mut ctx| async move {
         loop {
             match ctx.recv::<i64>().await {
                 None => return Ok(()),
@@ -413,6 +419,7 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
             }
         }
     })
+    .registered(atom("observer"))
     .trap_exit(true);
     let observer = node
         .spawn_process_blocking(obs_spec)
@@ -420,10 +427,11 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
 
     // A worker linked to the observer: it acks init, then exits abnormally
     // post-ack. The abnormal exit propagates to the linked trapping observer.
-    let worker_spec = ProcessSpec::async_task(atom("worker"), move |mut ctx| async move {
+    let worker_spec = ProcessSpec::async_task(move |mut ctx| async move {
         ctx.ready();
         Err(ExitReason::shutdown("worker_done".to_owned()))
     })
+    .registered(atom("worker"))
     .link_to_parent(observer.pid().clone());
     node.spawn_process_blocking(worker_spec)
         .expect("spawn worker");
@@ -446,33 +454,33 @@ fn async_context_links_monitors_and_demonitors_live_processes() {
 
     let (cancel_exit_tx, cancel_exit_rx) = tokio::sync::oneshot::channel::<()>();
     let cancel_target = node
-        .spawn_process_blocking(ProcessSpec::async_task(
-            atom("cancel_target"),
-            move |mut ctx| async move {
+        .spawn_process_blocking(
+            ProcessSpec::async_task(move |mut ctx| async move {
                 ctx.ready();
                 let _ = cancel_exit_rx.await;
                 Err(ExitReason::shutdown("cancelled_target".to_owned()))
-            },
-        ))
+            })
+            .registered(atom("cancel_target")),
+        )
         .expect("spawn target for demonitor");
 
     let (watched_exit_tx, watched_exit_rx) = tokio::sync::oneshot::channel::<()>();
     let watched_target = node
-        .spawn_process_blocking(ProcessSpec::async_task(
-            atom("watched_target"),
-            move |mut ctx| async move {
+        .spawn_process_blocking(
+            ProcessSpec::async_task(move |mut ctx| async move {
                 ctx.ready();
                 let _ = watched_exit_rx.await;
                 Err(ExitReason::shutdown("watched_target".to_owned()))
-            },
-        ))
+            })
+            .registered(atom("watched_target")),
+        )
         .expect("spawn linked and monitored target");
 
     let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
     let (seen_tx, seen_rx) = std::sync::mpsc::channel::<(bool, bool)>();
     let cancel_pid = cancel_target.pid().clone();
     let watched_pid = watched_target.pid().clone();
-    let observer = ProcessSpec::async_task(atom("lifecycle_observer"), move |mut ctx| async move {
+    let observer = ProcessSpec::async_task(move |mut ctx| async move {
         let cancelled = ctx.monitor(cancel_pid).await.expect("monitor live target");
         assert!(
             ctx.demonitor(&cancelled)
@@ -513,6 +521,7 @@ fn async_context_links_monitors_and_demonitors_live_processes() {
             .expect("report deliveries");
         Ok(())
     })
+    .registered(atom("lifecycle_observer"))
     .trap_exit(true);
     node.spawn_process_blocking(observer)
         .expect("spawn lifecycle observer");
@@ -540,28 +549,28 @@ fn async_context_reports_dead_link_and_delivers_dead_monitor_down() {
     let absent_for_body = absent.clone();
     let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
 
-    let observer =
-        ProcessSpec::async_task(atom("dead_target_observer"), move |mut ctx| async move {
-            assert_eq!(
-                ctx.link(absent_for_body.clone()).await,
-                Err(ProcessEffectError::NoProcess),
-                "link translates BEAM's noproc failure into a typed Rust error"
-            );
-            let monitor = ctx
-                .monitor(absent_for_body.clone())
-                .await
-                .expect("monitoring a dead pid still returns its ref");
-            match ctx.recv::<i64>().await {
-                Some(Delivery::Down { mref, pid, reason }) => {
-                    assert_eq!(mref, *monitor.as_ref());
-                    assert_eq!(pid, absent_for_body);
-                    assert!(format!("{:?}", reason.as_term()).contains("noproc"));
-                }
-                _ => panic!("dead target monitor must immediately deliver DOWN"),
+    let observer = ProcessSpec::async_task(move |mut ctx| async move {
+        assert_eq!(
+            ctx.link(absent_for_body.clone()).await,
+            Err(ProcessEffectError::NoProcess),
+            "link translates BEAM's noproc failure into a typed Rust error"
+        );
+        let monitor = ctx
+            .monitor(absent_for_body.clone())
+            .await
+            .expect("monitoring a dead pid still returns its ref");
+        match ctx.recv::<i64>().await {
+            Some(Delivery::Down { mref, pid, reason }) => {
+                assert_eq!(mref, *monitor.as_ref());
+                assert_eq!(pid, absent_for_body);
+                assert!(format!("{:?}", reason.as_term()).contains("noproc"));
             }
-            seen_tx.send(()).expect("report immediate DOWN");
-            Ok(())
-        });
+            _ => panic!("dead target monitor must immediately deliver DOWN"),
+        }
+        seen_tx.send(()).expect("report immediate DOWN");
+        Ok(())
+    })
+    .registered(atom("dead_target_observer"));
     node.spawn_process_blocking(observer)
         .expect("spawn dead-target observer");
     seen_rx
@@ -576,37 +585,36 @@ fn async_context_unlink_is_idempotent_and_stops_exit_delivery() {
     let node = vm.node().clone();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let target = node
-        .spawn_process_blocking(ProcessSpec::async_task(
-            atom("async_unlink_target"),
-            move |mut ctx| async move {
+        .spawn_process_blocking(
+            ProcessSpec::async_task(move |mut ctx| async move {
                 ctx.ready();
                 let _ = release_rx.await;
                 Err(ExitReason::shutdown("unlinked".to_owned()))
-            },
-        ))
+            })
+            .registered(atom("async_unlink_target")),
+        )
         .expect("spawn unlink target");
 
     let target_pid = target.pid().clone();
     let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 11, 0, 0);
     let (armed_tx, armed_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let observer =
-        ProcessSpec::async_task(atom("async_unlink_observer"), move |mut ctx| async move {
-            ctx.link(target_pid.clone()).await.expect("link target");
-            ctx.unlink(target_pid).await.expect("unlink target");
-            ctx.unlink(absent)
-                .await
-                .expect("unlinking a missing local pid is idempotent");
-            ctx.ready();
-            armed_tx.send(()).expect("report unlink complete");
+    let observer = ProcessSpec::async_task(move |mut ctx| async move {
+        ctx.link(target_pid.clone()).await.expect("link target");
+        ctx.unlink(target_pid).await.expect("unlink target");
+        ctx.unlink(absent)
+            .await
+            .expect("unlinking a missing local pid is idempotent");
+        ctx.ready();
+        armed_tx.send(()).expect("report unlink complete");
 
-            let received =
-                tokio::time::timeout(Duration::from_millis(200), ctx.recv::<i64>()).await;
-            assert!(received.is_err(), "the unlinked exit must not be delivered");
-            done_tx.send(()).expect("report quiet mailbox");
-            Ok(())
-        })
-        .trap_exit(true);
+        let received = tokio::time::timeout(Duration::from_millis(200), ctx.recv::<i64>()).await;
+        assert!(received.is_err(), "the unlinked exit must not be delivered");
+        done_tx.send(()).expect("report quiet mailbox");
+        Ok(())
+    })
+    .registered(atom("async_unlink_observer"))
+    .trap_exit(true);
     node.spawn_process_blocking(observer)
         .expect("spawn unlink observer");
 
@@ -627,10 +635,11 @@ fn finite_init_timeout_kills_the_pid_and_reports_timeout() {
 
     // A body that neither recvs, readies, nor completes within the window: the
     // spawner's finite init timeout fires, kills the pid, and returns InitTimeout.
-    let spec = ProcessSpec::async_task(atom("slow_init"), move |_ctx| async move {
+    let spec = ProcessSpec::async_task(move |_ctx| async move {
         tokio::time::sleep(Duration::from_secs(30)).await;
         Ok(())
     })
+    .registered(atom("slow_init"))
     .init_timeout(Duration::from_millis(150));
 
     let outcome = node.spawn_process_blocking(spec);
@@ -654,14 +663,15 @@ fn a_tier_name_collision_fails_the_spawn_loudly() {
         }
     };
 
-    node.spawn_process_blocking(ProcessSpec::async_task(atom("singleton"), looper))
+    node.spawn_process_blocking(ProcessSpec::async_task(looper).registered(atom("singleton")))
         .expect("first spawn");
 
     // The second spawn under the same name must FAIL loudly (the OTP
     // {already_started, Pid} posture) -- a silently unregistered process
     // would let call(name, ..) reach a different process than the one
     // this spawn returned.
-    let outcome = node.spawn_process_blocking(ProcessSpec::async_task(atom("singleton"), looper));
+    let outcome =
+        node.spawn_process_blocking(ProcessSpec::async_task(looper).registered(atom("singleton")));
     match outcome {
         Err(SpawnProcessError::Spawn(error)) => {
             assert!(

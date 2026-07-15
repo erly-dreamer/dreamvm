@@ -184,43 +184,50 @@ fn start_service(runtime: &Runtime, home: Home) -> (Vm, ProcessHandle) {
 
     let handle = match home {
         Home::TypedGenServer => node
-            .spawn_typed_gen_server_blocking(name, EchoService)
+            .spawn_named_typed_gen_server_blocking(name, EchoService)
             .expect("typed gen_server starts"),
         Home::AsyncTask => node
-            .spawn_process_blocking(ProcessSpec::async_task(name, move |mut ctx| async move {
-                loop {
-                    match ctx.recv::<BoundaryCall>().await {
-                        Some(Delivery::Call { msg, from }) => {
-                            let _ = ctx.reply(from, reply_for(msg));
+            .spawn_process_blocking(
+                ProcessSpec::async_task(move |mut ctx| async move {
+                    loop {
+                        match ctx.recv::<BoundaryCall>().await {
+                            Some(Delivery::Call { msg, from }) => {
+                                let _ = ctx.reply(from, reply_for(msg));
+                            }
+                            Some(_) => {}
+                            None => return Ok(()),
                         }
-                        Some(_) => {}
-                        None => return Ok(()),
                     }
-                }
-            }))
+                })
+                .registered(name),
+            )
             .expect("async process starts"),
         Home::Thread => node
-            .spawn_process_blocking(ProcessSpec::thread(name, move |mut ctx| {
-                loop {
-                    match ctx.recv::<BoundaryCall>() {
-                        Some(Delivery::Call { msg, from }) => {
-                            let _ = ctx.reply(from, reply_for(msg));
+            .spawn_process_blocking(
+                ProcessSpec::thread(move |mut ctx| {
+                    loop {
+                        match ctx.recv::<BoundaryCall>() {
+                            Some(Delivery::Call { msg, from }) => {
+                                let _ = ctx.reply(from, reply_for(msg));
+                            }
+                            Some(_) => {}
+                            None => return Ok(()),
                         }
-                        Some(_) => {}
-                        None => return Ok(()),
                     }
-                }
-            }))
+                })
+                .registered(name),
+            )
             .expect("thread process starts"),
         Home::Fiber => node
             .spawn_process_blocking(
-                ProcessSpec::fiber(name, move |fiber| {
+                ProcessSpec::fiber(move |fiber| {
                     loop {
                         if let Delivery::Call { msg, from } = fiber.recv::<BoundaryCall>() {
                             let _ = fiber.reply(from, reply_for(msg));
                         }
                     }
                 })
+                .registered(name)
                 .stack_size(128 * 1024),
             )
             .expect("fiber process starts"),

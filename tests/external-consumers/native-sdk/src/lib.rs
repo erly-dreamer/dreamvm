@@ -657,13 +657,11 @@ mod tests {
         let vm = Vm::start_blocking(VmConfig::new()).expect("start external consumer VM");
         let silent = vm
             .node()
-            .spawn_process_blocking(ProcessSpec::async_task(
-                Atom::known("silent_ping_server"),
-                |mut ctx| async move {
+            .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
                     while let Some(_delivery) = ctx.recv::<Ping>().await {}
                     Ok(())
                 },
-            ))
+            ).registered(Atom::known("silent_ping_server")))
             .expect("start unanswered-call process");
 
         let started = std::time::Instant::now();

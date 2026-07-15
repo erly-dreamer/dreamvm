@@ -155,7 +155,7 @@ The scheduler later supplies a result and execution continues after the method
 call:
 
 ```rust
-let spec = ProcessSpec::fiber(name, move |fiber| {
+let spec = ProcessSpec::fiber(move |fiber| {
     loop {
         match fiber.recv::<Command>() {
             Delivery::Info(Command::Check(server, request)) => {
@@ -169,7 +169,7 @@ let spec = ProcessSpec::fiber(name, move |fiber| {
             _ => {}
         }
     }
-});
+}).registered(name);
 ```
 
 The current `Fiber` surface provides receive, timed receive, reference-selective

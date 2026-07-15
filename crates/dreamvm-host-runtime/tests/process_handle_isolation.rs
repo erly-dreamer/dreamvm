@@ -70,11 +70,11 @@ fn colliding_pids_never_cross_vm_process_handles() {
     let vm_b = runtime();
     let process_a = vm_a
         .node()
-        .spawn_typed_gen_server_blocking(atom("counter"), Counter(0))
+        .spawn_named_typed_gen_server_blocking(atom("counter"), Counter(0))
         .expect("spawn A counter");
     let process_b = vm_b
         .node()
-        .spawn_typed_gen_server_blocking(atom("counter"), Counter(0))
+        .spawn_named_typed_gen_server_blocking(atom("counter"), Counter(0))
         .expect("spawn B counter");
 
     assert_eq!(
@@ -138,7 +138,7 @@ fn colliding_pids_never_cross_vm_process_handles() {
     let vm_c = runtime();
     let process_c = vm_c
         .node()
-        .spawn_typed_gen_server_blocking(atom("counter"), Counter(0))
+        .spawn_named_typed_gen_server_blocking(atom("counter"), Counter(0))
         .expect("spawn recreated counter");
     assert_eq!(process_a.pid(), process_c.pid());
 
@@ -169,17 +169,17 @@ fn detached_reply_capabilities_remain_bound_to_their_vm() {
     let node_a = vm_a.node().clone();
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let server = node_a
-        .spawn_process_blocking(ProcessSpec::async_task(
-            atom("reply_scope_server"),
-            move |mut ctx| async move {
+        .spawn_process_blocking(
+            ProcessSpec::async_task(move |mut ctx| async move {
                 while let Some(delivery) = ctx.recv::<Add>().await {
                     if let Delivery::Call { from, .. } = delivery {
                         reply_tx.send(from).expect("hand reply to detached work");
                     }
                 }
                 Ok(())
-            },
-        ))
+            })
+            .registered(atom("reply_scope_server")),
+        )
         .expect("spawn reply-scope server");
 
     let foreign_call = {
@@ -208,17 +208,17 @@ fn detached_reply_capabilities_remain_bound_to_their_vm() {
     let (cross_tx, cross_rx) = tokio::sync::oneshot::channel();
     let (cross_result_tx, cross_result_rx) = std::sync::mpsc::channel();
     vm_b.node()
-        .spawn_process_blocking(ProcessSpec::async_task(
-            atom("foreign_reply_context"),
-            move |mut ctx| async move {
+        .spawn_process_blocking(
+            ProcessSpec::async_task(move |mut ctx| async move {
                 ctx.ready();
                 let reply = cross_rx.await.expect("receive foreign reply capability");
                 cross_result_tx
                     .send(ctx.reply(reply, 8_i64))
                     .expect("report context reply result");
                 Ok(())
-            },
-        ))
+            })
+            .registered(atom("foreign_reply_context")),
+        )
         .expect("spawn foreign reply context");
     let context_call = {
         let node = node_a.clone();

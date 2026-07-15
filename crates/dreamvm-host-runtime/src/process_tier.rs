@@ -1034,7 +1034,7 @@ fn payload_string(payload: Box<dyn std::any::Any + Send>) -> String {
 /// and every spec is started through [`Node::spawn_process`](crate::Node::spawn_process)
 /// without repeating the home at the call site.
 pub struct ProcessSpec<H> {
-    pub(crate) name: Atom,
+    pub(crate) registration: Option<Atom>,
     pub(crate) home: H,
     pub(crate) link_to_parent: Option<ErlPid>,
     pub(crate) trap_exit: bool,
@@ -1045,16 +1045,17 @@ impl ProcessSpec<crate::home::AsyncTask> {
     /// Create a process whose body runs as a Tokio task.
     ///
     /// The body receives with `ctx.recv().await` and returns
-    /// `Result<(), ExitReason>`. `name` is registered so the process is addressable by name
-    /// (`Node::call(name, ..)`) as well as by the pid
-    /// [`Node::spawn_process`](crate::Node::spawn_process) returns.
-    pub fn async_task<F, Fut>(name: Atom, body: F) -> Self
+    /// `Result<(), ExitReason>`. The process is anonymous by default and is
+    /// addressed through the handle [`Node::spawn_process`](crate::Node::spawn_process)
+    /// returns. Use [`registered`](Self::registered) when BEAM code or another
+    /// process needs to find it by name.
+    pub fn async_task<F, Fut>(body: F) -> Self
     where
         F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), ExitReason>> + Send + 'static,
     {
         Self {
-            name,
+            registration: None,
             home: crate::home::AsyncTask {
                 body: Box::new(move |ctx| Box::pin(body(ctx))),
             },
@@ -1073,12 +1074,12 @@ impl ProcessSpec<crate::home::Thread> {
     /// `Result<(), ExitReason>`. Spawning past the configured thread ceiling
     /// returns [`SpawnProcessError::PoolSaturated`](crate::SpawnProcessError)
     /// instead of queueing an unbounded thread.
-    pub fn thread<F>(name: Atom, body: F) -> Self
+    pub fn thread<F>(body: F) -> Self
     where
         F: FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send + 'static,
     {
         Self {
-            name,
+            registration: None,
             home: crate::home::Thread {
                 body: Box::new(body),
             },
@@ -1099,9 +1100,8 @@ impl ProcessSpec<crate::home::Fiber> {
     /// receive loops that benefit from a straight-line
     /// stack rather than a callback state machine.
     ///
-    /// `name` is registered so the process is addressable by name
-    /// (`Node::call(name, ..)`), the same as the async/thread tiers. Spawn
-    /// through [`Node::spawn_process`](crate::Node::spawn_process). Builders: [`stack_size`](Self::stack_size),
+    /// The process is anonymous by default. Spawn through
+    /// [`Node::spawn_process`](crate::Node::spawn_process). Builders: [`registered`](Self::registered), [`stack_size`](Self::stack_size),
     /// [`link_to_parent`](Self::link_to_parent), [`trap_exit`](Self::trap_exit),
     /// [`init_timeout`](Self::init_timeout).
     ///
@@ -1109,12 +1109,12 @@ impl ProcessSpec<crate::home::Fiber> {
     /// monitor, demonitor, node monitoring, reply, and one-shot timer
     /// operations. Eval returns `dreamvm_fiber::EvalError::Unavailable` when
     /// the runtime was built without a BEAM engine.
-    pub fn fiber<F>(name: Atom, body: F) -> Self
+    pub fn fiber<F>(body: F) -> Self
     where
         F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send + 'static,
     {
         Self {
-            name,
+            registration: None,
             home: crate::home::Fiber {
                 body: Box::new(body),
                 stack_bytes: None,
@@ -1134,6 +1134,18 @@ impl ProcessSpec<crate::home::Fiber> {
 }
 
 impl<H> ProcessSpec<H> {
+    /// Register the process under `name` when it starts.
+    ///
+    /// Registration is explicit because most Rust callers already hold the
+    /// returned [`ProcessHandle`](crate::ProcessHandle). A name is useful when
+    /// BEAM code or independently started processes need a stable destination.
+    /// Starting a second process with the same name fails with an
+    /// `already_started` error.
+    pub fn registered(mut self, name: Atom) -> Self {
+        self.registration = Some(name);
+        self
+    }
+
     /// Link the spawned process to `parent` at spawn time, atomically (so a
     /// crash either way propagates from the first instant, as `spawn_link` does).
     pub fn link_to_parent(mut self, parent: ErlPid) -> Self {
@@ -1188,7 +1200,7 @@ impl SupervisedProcessHome for crate::home::AsyncTask {
     ) -> ChildFactory {
         Arc::new(move |sched| {
             let ProcessSpec {
-                name,
+                registration,
                 home,
                 link_to_parent,
                 trap_exit,
@@ -1197,7 +1209,7 @@ impl SupervisedProcessHome for crate::home::AsyncTask {
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = async_spawn_factory(
                 home.body,
-                name,
+                registration,
                 link_to_parent,
                 trap_exit,
                 AckLatch::new_async(ack_tx),
@@ -1218,7 +1230,7 @@ impl SupervisedProcessHome for crate::home::Thread {
                 .try_acquire()
                 .ok_or_else(|| -> ChildSpawnError { "thread process pool is saturated".into() })?;
             let ProcessSpec {
-                name,
+                registration,
                 home,
                 link_to_parent,
                 trap_exit,
@@ -1227,7 +1239,7 @@ impl SupervisedProcessHome for crate::home::Thread {
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = thread_spawn_factory(
                 home.body,
-                name,
+                registration,
                 link_to_parent,
                 trap_exit,
                 AckLatch::new_async(ack_tx),
@@ -1246,7 +1258,7 @@ impl SupervisedProcessHome for crate::home::Fiber {
     ) -> ChildFactory {
         Arc::new(move |sched| {
             let ProcessSpec {
-                name,
+                registration,
                 home,
                 link_to_parent,
                 trap_exit,
@@ -1255,7 +1267,7 @@ impl SupervisedProcessHome for crate::home::Fiber {
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = sync_spawn_factory(
                 home.body,
-                name,
+                registration,
                 link_to_parent,
                 trap_exit,
                 home.stack_bytes
@@ -1273,41 +1285,39 @@ impl SupervisedProcessHome for crate::home::Fiber {
 // The spawn factory (runs on the scheduler thread)
 // ---------------------------------------------------------------------------
 
-/// Mint the tier pid, register its `name` for addressability, set `trap_exit` +
+/// Mint the tier pid, optionally register it for addressability, set `trap_exit` +
 /// the optional parent link, install the bridge host so the scheduler drives its
 /// mailbox, and hand back the pid and the host-op sender. The shared
 /// scheduler-thread setup both tier factories run before launching their
 /// task/thread.
 ///
-/// The `name` is registered so a caller can address the process by name
-/// (`Node::call(name, ..)`), the same way `spawn_gen_server` registers its
-/// service name. A collision fails the spawn (the minted pid is torn
-/// down) -- OTP's `{already_started, Pid}` posture: a silently unregistered
-/// process would let `call(name, ..)` reach a different process than the one
-/// just spawned.
+/// When `registration` is present, a collision fails the spawn (the minted pid
+/// is torn down) with OTP's `{already_started, Pid}` posture.
 fn install_tier_bridge(
     sched: &mut Scheduler,
     bridge: TaskBridge,
-    name: &Atom,
+    registration: &Option<Atom>,
     link_to_parent: &Option<ErlPid>,
     trap_exit: bool,
     native_type: &'static str,
 ) -> Result<(ErlPid, HostOpSender), ChildSpawnError> {
     let (pid, host) = spawn_rust_process(bridge, SpawnOpts::default(), sched.process_table_mut());
-    let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
-    if sched
-        .process_table_mut()
-        .register_name(name_idx.clone(), pid.clone())
-        .is_err()
-    {
-        let holder = match sched.process_table().whereis_name(&name_idx) {
-            Some(dreamvm_process::RegName::Pid(p)) => format!("{p:?}"),
-            _ => "undefined".to_string(),
-        };
-        sched
+    if let Some(name) = registration {
+        let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
+        if sched
             .process_table_mut()
-            .exit_process(&pid, dreamvm_process::ExitReason::Normal);
-        return Err(format!("{{already_started, {holder}}}: name '{name}' is taken").into());
+            .register_name(name_idx.clone(), pid.clone())
+            .is_err()
+        {
+            let holder = match sched.process_table().whereis_name(&name_idx) {
+                Some(dreamvm_process::RegName::Pid(p)) => format!("{p:?}"),
+                _ => "undefined".to_string(),
+            };
+            sched
+                .process_table_mut()
+                .exit_process(&pid, dreamvm_process::ExitReason::Normal);
+            return Err(format!("{{already_started, {holder}}}: name '{name}' is taken").into());
+        }
     }
     if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
         proc.flags.trap_exit = trap_exit;
@@ -1327,7 +1337,7 @@ fn install_tier_bridge(
 /// init ack back to the spawner.
 pub(crate) fn async_spawn_factory(
     body: AsyncBody,
-    name: Atom,
+    registration: Option<Atom>,
     link_to_parent: Option<ErlPid>,
     trap_exit: bool,
     latch: AckLatch,
@@ -1338,7 +1348,7 @@ pub(crate) fn async_spawn_factory(
             let (pid, host_op_tx) = install_tier_bridge(
                 sched,
                 TaskBridge::Async(inbound_tx),
-                &name,
+                &registration,
                 &link_to_parent,
                 trap_exit,
                 "async",
@@ -1358,7 +1368,10 @@ pub(crate) fn async_spawn_factory(
                 latch.clone(),
                 host_op_tx,
                 pid.clone(),
-                name.as_str().to_owned(),
+                registration.as_ref().map_or_else(
+                    || "async process".to_owned(),
+                    |name| name.as_str().to_owned(),
+                ),
             ));
             Ok(pid)
         },
@@ -1405,7 +1418,7 @@ impl ThreadTierPool {
 /// the terminating host-op.
 pub(crate) fn thread_spawn_factory(
     body: ThreadBody,
-    name: Atom,
+    registration: Option<Atom>,
     link_to_parent: Option<ErlPid>,
     trap_exit: bool,
     latch: AckLatch,
@@ -1417,7 +1430,7 @@ pub(crate) fn thread_spawn_factory(
             let (pid, host_op_tx) = install_tier_bridge(
                 sched,
                 TaskBridge::Thread(Mutex::new(inbound_tx)),
-                &name,
+                &registration,
                 &link_to_parent,
                 trap_exit,
                 "thread",
@@ -1429,7 +1442,10 @@ pub(crate) fn thread_spawn_factory(
                 host_op_tx: host_op_tx.clone(),
                 kernel_mask: KernelMask::EMPTY,
             };
-            let service = name.as_str().to_owned();
+            let service = registration.as_ref().map_or_else(
+                || "dreamvm-native-thread".to_owned(),
+                |name| name.as_str().to_owned(),
+            );
             let thread_pid = pid.clone();
             std::thread::Builder::new()
                 .name(service.clone())
@@ -1492,13 +1508,16 @@ fn finalize_thread(
 /// Fails only if the coroutine stack allocation fails.
 pub(crate) fn sync_spawn_factory(
     body: FiberBody,
-    name: Atom,
+    registration: Option<Atom>,
     link_to_parent: Option<ErlPid>,
     trap_exit: bool,
     stack_bytes: usize,
     latch: AckLatch,
 ) -> Result<SpawnChildFactory, SpawnProcessError> {
-    let service = name.as_str().to_owned();
+    let service = registration.as_ref().map_or_else(
+        || "fiber process".to_owned(),
+        |name| name.as_str().to_owned(),
+    );
     let ack_hook = latch.clone();
     let fault_hook = latch.clone();
     let done_latch = latch;
@@ -1529,24 +1548,31 @@ pub(crate) fn sync_spawn_factory(
 
     Ok(Box::new(
         move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
-            let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
-            // Loud name-collision guard BEFORE spawning (single-threaded on the
-            // scheduler thread, so no TOCTOU) -- the OTP {already_started, Pid}
-            // posture, so `call(name, ..)` never reaches a different process
-            // than the one this spawn returns. Pre-checking (rather than
-            // register-then-unwind) also avoids depositing an orphan fiber.
-            if let Some(holder) = sched.process_table().whereis_name(&name_idx) {
-                let who = match holder {
-                    dreamvm_process::RegName::Pid(p) => format!("{p:?}"),
-                    _ => "undefined".to_string(),
-                };
-                return Err(format!("{{already_started, {who}}}: name '{name}' is taken").into());
+            let name_idx = registration
+                .as_ref()
+                .map(|name| dreamvm_term::AtomIndex::pack(name.clone(), 0, 0));
+            if let Some(name_idx) = &name_idx {
+                // Check before spawning so a collision cannot leave an orphan
+                // fiber behind.
+                if let Some(holder) = sched.process_table().whereis_name(name_idx) {
+                    let who = match holder {
+                        dreamvm_process::RegName::Pid(p) => format!("{p:?}"),
+                        _ => "undefined".to_string(),
+                    };
+                    let name = registration
+                        .as_ref()
+                        .expect("name index requires registration");
+                    return Err(
+                        format!("{{already_started, {who}}}: name '{name}' is taken").into(),
+                    );
+                }
             }
             let pid = dreamvm_sched::fiber::spawn_fiber(sched, fiber);
-            // Register the name (cannot collide -- pre-checked) + apply the spec.
-            let _ = sched
-                .process_table_mut()
-                .register_name(name_idx, pid.clone());
+            if let Some(name_idx) = name_idx {
+                let _ = sched
+                    .process_table_mut()
+                    .register_name(name_idx, pid.clone());
+            }
             if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
                 proc.flags.trap_exit = trap_exit;
             }

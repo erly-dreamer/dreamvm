@@ -51,8 +51,7 @@ impl HandleCall<Increment> for Counter {
 Spawn the service through the VM's `Node`:
 
 ```rust
-let counter =
-    node.spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
+let counter = node.spawn_typed_gen_server_blocking(Counter { value: 0 })?;
 let count = counter.call_blocking(
     Increment { by: 1 },
     std::time::Duration::from_secs(2),
@@ -80,12 +79,12 @@ from Elixir and lets an OTP supervisor own the service.
 `ProcessSpec::async_task` accepts an async receive-loop body:
 
 ```rust
-let spec = ProcessSpec::async_task(name, move |mut ctx| async move {
+let spec = ProcessSpec::async_task(move |mut ctx| async move {
     while let Some(delivery) = ctx.recv::<Command>().await {
         handle(delivery).await?;
     }
     Ok(())
-});
+}).registered(name);
 
 let worker = node.spawn_process_blocking(spec)?;
 ```
@@ -109,13 +108,13 @@ that runtime alive until the VM stops. See
 `ProcessSpec::thread` gives a blocking integration its own OS thread:
 
 ```rust
-let spec = ProcessSpec::thread(name, move |mut ctx| {
+let spec = ProcessSpec::thread(move |mut ctx| {
     ctx.ready();
     while let Some(delivery) = ctx.recv::<Command>() {
         handle_with_blocking_library(delivery)?;
     }
     Ok(())
-});
+}).registered(name);
 
 let worker = node.spawn_process_blocking(spec)?;
 ```
@@ -134,7 +133,7 @@ it or create an unbounded fallback thread.
 `ProcessSpec::fiber` runs a sequential body on a VM-owned coroutine stack:
 
 ```rust
-let spec = ProcessSpec::fiber(name, move |fiber| {
+let spec = ProcessSpec::fiber(move |fiber| {
     loop {
         match fiber.recv::<Command>() {
             Delivery::Info(Command::Stop) => return Ok(()),
@@ -142,7 +141,7 @@ let spec = ProcessSpec::fiber(name, move |fiber| {
             delivery => handle(delivery)?,
         }
     }
-})
+}).registered(name)
 .stack_size(128 * 1024);
 
 let worker = node.spawn_process_blocking(spec)?;
@@ -217,10 +216,10 @@ body:
 
 ```rust
 let child = Child::process(worker_id, move || {
-    ProcessSpec::thread(worker_name.clone(), move |mut ctx| {
+    ProcessSpec::thread(move |mut ctx| {
         ctx.ready();
         run_blocking_worker(&mut ctx)
-    })
+    }).registered(worker_name.clone())
 })
 .restart(RestartType::Transient);
 

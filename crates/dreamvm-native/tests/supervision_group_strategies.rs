@@ -46,7 +46,7 @@ fn process_child(
     Child::process(atom(id), move || {
         let events = events.clone();
         let generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
-        ProcessSpec::async_task(atom(id), move |mut ctx| async move {
+        ProcessSpec::async_task(move |mut ctx| async move {
             events.send(Event::Started(id, generation)).ok();
             ctx.ready();
             loop {
@@ -71,6 +71,7 @@ fn process_child(
                 }
             }
         })
+        .registered(atom(id))
         .trap_exit(true)
     })
     .shutdown(shutdown)
@@ -115,23 +116,26 @@ fn group_strategies_keep_transactional_initial_start() {
         let first_process_name = first_name.clone();
         let first = Child::process(first_name.clone(), move || {
             let name = first_process_name.clone();
-            ProcessSpec::async_task(name, |mut ctx| async move {
+            ProcessSpec::async_task(|mut ctx| async move {
                 ctx.ready();
                 while ctx.recv::<Crash>().await.is_some() {}
                 Ok(())
             })
+            .registered(name)
         });
         let failed_process_name = failed_id.clone();
         let failed = Child::process(failed_id.clone(), move || {
-            ProcessSpec::async_task(failed_process_name.clone(), |_ctx| async move {
+            ProcessSpec::async_task(|_ctx| async move {
                 Err(ExitReason::stop("invalid_configuration".to_owned()))
             })
+            .registered(failed_process_name.clone())
         });
         let attempts = Arc::clone(&later_attempts);
         let later_process_name = later_name.clone();
         let later = Child::process(later_name, move || {
             attempts.fetch_add(1, Ordering::SeqCst);
-            ProcessSpec::async_task(later_process_name.clone(), |_ctx| async move { Ok(()) })
+            ProcessSpec::async_task(|_ctx| async move { Ok(()) })
+                .registered(later_process_name.clone())
         });
 
         let error = node
@@ -155,11 +159,12 @@ fn group_strategies_keep_transactional_initial_start() {
 
         let replacement_name = first_name.clone();
         let replacement = Child::process(first_name, move || {
-            ProcessSpec::async_task(replacement_name.clone(), |mut ctx| async move {
+            ProcessSpec::async_task(|mut ctx| async move {
                 ctx.ready();
                 while ctx.recv::<Crash>().await.is_some() {}
                 Ok(())
             })
+            .registered(replacement_name.clone())
         });
         node.spawn_supervisor_blocking(
             SupervisorSpec::new()
@@ -194,9 +199,10 @@ fn failed_initial_start_rolls_back_a_started_nested_subtree() {
             .child(nested_worker),
     );
     let failed = Child::process(atom("rollback_failure"), || {
-        ProcessSpec::async_task(atom("rollback_failure"), |_ctx| async move {
+        ProcessSpec::async_task(|_ctx| async move {
             Err(ExitReason::stop("invalid_configuration".to_owned()))
         })
+        .registered(atom("rollback_failure"))
     });
 
     node.spawn_supervisor_blocking(
@@ -249,10 +255,11 @@ fn an_exit_from_an_unrelated_linked_process_does_not_stop_the_supervisor() {
     assert_started(&events_rx, &[("unrelated_exit_child", 1)]);
 
     node.spawn_process_blocking(
-        ProcessSpec::async_task(atom("unrelated_linked_peer"), |mut ctx| async move {
+        ProcessSpec::async_task(|mut ctx| async move {
             ctx.ready();
             Err(ExitReason::stop("peer_failed".to_owned()))
         })
+        .registered(atom("unrelated_linked_peer"))
         .link_to_parent(supervisor.pid().clone()),
     )
     .expect("linked peer reaches its ready acknowledgement");

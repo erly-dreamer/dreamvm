@@ -179,11 +179,11 @@ fn nested_initial_failure_reaches_the_top_level_start_call() {
     let vm = SchedulerRuntime::spawn(scheduler());
     let nested = SupervisorSpec::new()
         .named(atom("nested_supervisor"))
-        .child(Child::gen_server::<Worker>(
+        .child(Child::named_gen_server::<Worker>(
             atom("nested_started_child"),
             EtfTerm::Nil,
         ))
-        .child(Child::gen_server::<FailingWorker>(
+        .child(Child::named_gen_server::<FailingWorker>(
             atom("bad_grandchild"),
             EtfTerm::Nil,
         ));
@@ -216,7 +216,7 @@ fn nested_initial_failure_reaches_the_top_level_start_call() {
     // the nested cleanup is transactional, not an unobserved background stop.
     let replacement_nested = SupervisorSpec::new()
         .named(atom("nested_supervisor"))
-        .child(Child::gen_server::<Worker>(
+        .child(Child::named_gen_server::<Worker>(
             atom("nested_started_child"),
             EtfTerm::Nil,
         ));
@@ -323,10 +323,11 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
     let temporary_name = temporary_id.clone();
     let temporary = Child::process(temporary_id.clone(), move || {
         let _factory_owns_application_state = &factory_marker;
-        ProcessSpec::async_task(temporary_name.clone(), |mut ctx| async move {
+        ProcessSpec::async_task(|mut ctx| async move {
             ctx.ready();
             std::future::pending::<Result<(), ExitReason>>().await
         })
+        .registered(temporary_name.clone())
     })
     .restart(RestartType::Temporary)
     .shutdown(Shutdown::BrutalKill);
@@ -362,7 +363,7 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
     // supervisor whose child is another gen_server.
     let subtree = SupervisorSpec::new()
         .named(atom("subtree"))
-        .child(Child::gen_server::<Worker>(
+        .child(Child::named_gen_server::<Worker>(
             atom("sub_worker"),
             EtfTerm::Nil,
         ));
@@ -370,7 +371,7 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
     let spec = SupervisorSpec::new()
         .named(atom("top_sup"))
         .intensity(5, 60)
-        .child(Child::gen_server::<Worker>(
+        .child(Child::named_gen_server::<Worker>(
             atom("top_worker"),
             EtfTerm::Nil,
         ))

@@ -95,8 +95,8 @@ impl RustProcess for SupervisedGenServer {
     }
 }
 
-/// Bring a supervised Rust gen_server up to a live pid, registered name, and
-/// initialized host, ready for its drive task.
+/// Bring a supervised Rust gen_server up to a live pid and initialized host,
+/// optionally registered by name, ready for its drive task.
 ///
 /// The shared prologue of [`spawn_gen_server`] and
 /// [`spawn_hibernating_gen_server`]: the two differ only in which drive loop
@@ -104,10 +104,10 @@ impl RustProcess for SupervisedGenServer {
 /// below is delicate enough that it must not exist twice.
 ///
 /// Follows OTP's `gen_server:init_it/6` (`gen_server.erl:2249-2272`) with the
-/// core's documented simplifications: the pid is minted and `name` registered
-/// before initialization, so no caller can race a call to the name before the
-/// mailbox is live. `G::init(init_args)` then runs on the caller's thread. On
-/// initialization failure the process is torn down (name unregistered + slot
+/// core's documented simplifications: the pid is minted and any requested name
+/// is registered before initialization, so no caller can race a call to the
+/// name before the mailbox is live. `G::init(init_args)` then runs on the caller's thread. On
+/// initialization failure the process is torn down (registration removed + slot
 /// freed) and [`GenServerError::InitFailed`] is returned -- never leaking a slot
 /// under a supervisor restart loop.
 ///
@@ -116,7 +116,7 @@ impl RustProcess for SupervisedGenServer {
 /// liveness read, so it is push-only (`wiring.query_tx` unused).
 fn boot_gen_server<G, F>(
     sched: &mut Scheduler,
-    name: Atom,
+    registration: Option<Atom>,
     init: F,
 ) -> Result<GenServerBoot<G::State>, GenServerError<SubstrateError>>
 where
@@ -142,30 +142,31 @@ where
         proc.flags.trap_exit = trap_exit;
     }
 
-    // Register the name atomically onto the (real, mailbox-backed) supervisor
-    // pid BEFORE init, so no peer can race a `gen_server:call` to the name. A
-    // collision FAILS the start as OTP's gen:init_it does -- init_ack carries
-    // {error, {already_started, Pid}} without running init; a silently
-    // unregistered server would let callers-by-name reach the OLD process.
-    let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
-    if sched
-        .process_table_mut()
-        .register_name(name_idx.clone(), supervisor_pid.clone())
-        .is_err()
-    {
-        let holder = match sched.process_table().whereis_name(&name_idx) {
-            Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.clone()),
-            _ => erly_etf::Term::Atom(Atom::known("undefined")),
-        };
-        sched
+    let name_idx = registration
+        .as_ref()
+        .map(|name| dreamvm_term::AtomIndex::pack(name.clone(), 0, 0));
+    if let Some(name_idx) = &name_idx {
+        // Register before init so no peer can race a call to the name. A
+        // collision fails the start without running init, matching OTP.
+        if sched
             .process_table_mut()
-            .exit_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
-        return Err(GenServerError::InitFailed {
-            reason: erly_etf::Term::Tuple(vec![
-                erly_etf::Term::Atom(Atom::known("already_started")),
-                holder,
-            ]),
-        });
+            .register_name(name_idx.clone(), supervisor_pid.clone())
+            .is_err()
+        {
+            let holder = match sched.process_table().whereis_name(name_idx) {
+                Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.clone()),
+                _ => erly_etf::Term::Atom(Atom::known("undefined")),
+            };
+            sched
+                .process_table_mut()
+                .exit_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
+            return Err(GenServerError::InitFailed {
+                reason: erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(Atom::known("already_started")),
+                    holder,
+                ]),
+            });
+        }
     }
 
     // Run init on the caller's thread (the core's documented simplification --
@@ -186,7 +187,9 @@ where
     let (state, init_timeout, init_continue) = match startup {
         Ok(startup) => startup,
         Err(reason) => {
-            sched.process_table_mut().unregister_name(&name_idx);
+            if let Some(name_idx) = &name_idx {
+                sched.process_table_mut().unregister_name(name_idx);
+            }
             sched
                 .process_table_mut()
                 .exit_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
@@ -230,7 +233,7 @@ fn startup_panic_reason(payload: Box<dyn std::any::Any + Send>) -> EtfTerm {
     )
 }
 
-/// Everything `boot_gen_server` produced: a live, registered, mailbox-backed pid
+/// Everything `boot_gen_server` produced: a live, mailbox-backed pid
 /// whose drive task has not started yet. Split out so the plain and the
 /// hibernating spawn share one boot path (name registration, init, teardown on
 /// failure, host install) and differ only in which drive loop they launch.
@@ -256,7 +259,15 @@ pub fn spawn_gen_server<G: GenServer>(
     init_args: EtfTerm,
     runtime: &Handle,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_gen_server_with_init::<G, _>(sched, name, runtime, || G::init(init_args))
+    spawn_gen_server_with_init::<G, _>(sched, Some(name), runtime, || G::init(init_args))
+}
+
+pub(crate) fn spawn_anonymous_gen_server<G: GenServer>(
+    sched: &mut Scheduler,
+    init_args: EtfTerm,
+    runtime: &Handle,
+) -> Result<ErlPid, GenServerError<SubstrateError>> {
+    spawn_gen_server_with_init::<G, _>(sched, None, runtime, || G::init(init_args))
 }
 
 /// Spawn a gen_server from an already constructed callback state.
@@ -266,11 +277,11 @@ pub fn spawn_gen_server<G: GenServer>(
 /// simply does not decode a BEAM init term first.
 pub(crate) fn spawn_gen_server_with_state<G: GenServer>(
     sched: &mut Scheduler,
-    name: Atom,
+    registration: Option<Atom>,
     state: G::State,
     runtime: &Handle,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_gen_server_with_init::<G, _>(sched, name, runtime, || Ok(state))
+    spawn_gen_server_with_init::<G, _>(sched, registration, runtime, || Ok(state))
 }
 
 /// Spawn a gen_server with an explicit fallible state constructor.
@@ -279,7 +290,7 @@ pub(crate) fn spawn_gen_server_with_state<G: GenServer>(
 /// ordering. A returned error or panic removes the name and process slot.
 pub(crate) fn spawn_gen_server_with_init<G, F>(
     sched: &mut Scheduler,
-    name: Atom,
+    registration: Option<Atom>,
     runtime: &Handle,
     init: F,
 ) -> Result<ErlPid, GenServerError<SubstrateError>>
@@ -287,7 +298,7 @@ where
     G: GenServer,
     F: FnOnce() -> Result<G::State, EtfTerm>,
 {
-    let boot = boot_gen_server::<G, _>(sched, name, init)?;
+    let boot = boot_gen_server::<G, _>(sched, registration, init)?;
     let pid = boot.pid.clone();
     // P2 exit-to-peers: the supervisor pid was minted before the task starts, so
     // a callback panic exits it abnormally with `{rust_panic, Msg}`.
@@ -330,27 +341,35 @@ pub fn spawn_hibernating_gen_server<G: Hibernate>(
     runtime: &Handle,
     hibernate_after: HibernateAfter,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_hibernating_gen_server_with_init::<G, _>(sched, name, runtime, hibernate_after, || {
-        G::init(init_args)
-    })
+    spawn_hibernating_gen_server_with_init::<G, _>(
+        sched,
+        Some(name),
+        runtime,
+        hibernate_after,
+        || G::init(init_args),
+    )
 }
 
 /// Spawn a hibernating gen_server from an already constructed callback state.
 pub(crate) fn spawn_hibernating_gen_server_with_state<G: Hibernate>(
     sched: &mut Scheduler,
-    name: Atom,
+    registration: Option<Atom>,
     state: G::State,
     runtime: &Handle,
     hibernate_after: HibernateAfter,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_hibernating_gen_server_with_init::<G, _>(sched, name, runtime, hibernate_after, || {
-        Ok(state)
-    })
+    spawn_hibernating_gen_server_with_init::<G, _>(
+        sched,
+        registration,
+        runtime,
+        hibernate_after,
+        || Ok(state),
+    )
 }
 
 fn spawn_hibernating_gen_server_with_init<G, F>(
     sched: &mut Scheduler,
-    name: Atom,
+    registration: Option<Atom>,
     runtime: &Handle,
     hibernate_after: HibernateAfter,
     init: F,
@@ -359,7 +378,7 @@ where
     G: Hibernate,
     F: FnOnce() -> Result<G::State, EtfTerm>,
 {
-    let boot = boot_gen_server::<G, _>(sched, name, init)?;
+    let boot = boot_gen_server::<G, _>(sched, registration, init)?;
     let pid = boot.pid.clone();
     let exit_route = Some(crate::supervise::HostExitRoute {
         pid: boot.pid.clone(),

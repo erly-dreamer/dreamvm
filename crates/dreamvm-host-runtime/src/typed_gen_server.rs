@@ -572,7 +572,24 @@ pub fn spawn_typed_gen_server<T: TypedGenServer>(
         reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
     };
     crate::gen_server_host::spawn_gen_server_with_state::<TypedAdapter<T>>(
-        sched, name, state, runtime,
+        sched,
+        Some(name),
+        state,
+        runtime,
+    )
+}
+
+pub(crate) fn spawn_anonymous_typed_gen_server<T: TypedGenServer>(
+    sched: &mut Scheduler,
+    service: T,
+    runtime: &Handle,
+) -> Result<ErlPid, GenServerError<SubstrateError>> {
+    let state = TypedState {
+        service,
+        reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
+    };
+    crate::gen_server_host::spawn_gen_server_with_state::<TypedAdapter<T>>(
+        sched, None, state, runtime,
     )
 }
 
@@ -595,7 +612,26 @@ pub fn spawn_hibernating_typed_gen_server<T: TypedHibernate>(
     };
     crate::gen_server_host::spawn_hibernating_gen_server_with_state::<TypedAdapter<T>>(
         sched,
-        name,
+        Some(name),
+        state,
+        runtime,
+        hibernate_after,
+    )
+}
+
+pub(crate) fn spawn_anonymous_hibernating_typed_gen_server<T: TypedHibernate>(
+    sched: &mut Scheduler,
+    service: T,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+) -> Result<ErlPid, GenServerError<SubstrateError>> {
+    let state = TypedState {
+        service,
+        reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
+    };
+    crate::gen_server_host::spawn_hibernating_gen_server_with_state::<TypedAdapter<T>>(
+        sched,
+        None,
         state,
         runtime,
         hibernate_after,
@@ -623,7 +659,7 @@ where
     let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
     crate::gen_server_host::spawn_gen_server_with_init::<TypedAdapter<T>, _>(
         sched,
-        name,
+        Some(name),
         runtime,
         || {
             constructor(init_args).map(|service| TypedState {

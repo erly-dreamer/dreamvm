@@ -6,13 +6,17 @@ error[E0599]: no function or associated item named `beam` found for struct `drea
   |
 note: if you're trying to build a new `dreamvm_host_runtime::Child` consider using one of the following associated functions:
       dreamvm_host_runtime::Child::gen_server
+      dreamvm_host_runtime::Child::named_gen_server
       dreamvm_host_runtime::Child::native
       dreamvm_host_runtime::Child::process
       dreamvm_host_runtime::Child::supervisor
  --> src/supervisor_spec.rs
   |
-  |       pub fn gen_server<G: GenServer>(name: Atom, init_args: EtfTerm) -> Self {
-  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |       pub fn gen_server<G: GenServer>(id: Atom, init_args: EtfTerm) -> Self {
+  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  |       pub fn named_gen_server<G: GenServer>(name: Atom, init_args: EtfTerm) -> Self {
+  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 ...
   |       pub fn native(id: Atom, factory: ChildFactory) -> Self {
   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

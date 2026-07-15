@@ -208,7 +208,7 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
         .expect("embedded DREAM boots");
     let node = vm.node();
 
-    node.spawn_gen_server_blocking::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
+    node.spawn_named_gen_server_blocking::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
         .expect("spawn the native gen_server");
 
     let module = define_erlang_module(
@@ -257,7 +257,7 @@ fn compile_and_load_async_runs_the_complete_pipeline() {
         .expect("embedded DREAM boots with a code path");
     let node = vm.node();
 
-    node.spawn_gen_server_blocking::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
+    node.spawn_named_gen_server_blocking::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
         .expect("the native Rust gen_server starts");
 
     let runtime = tokio::runtime::Builder::new_current_thread()

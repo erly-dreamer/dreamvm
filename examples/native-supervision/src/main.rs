@@ -44,7 +44,7 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
         let generation = child_generations.fetch_add(1, Ordering::SeqCst) + 1;
         let started_tx = started_tx.clone();
 
-        ProcessSpec::async_task(atom("job_worker"), move |mut ctx| async move {
+        ProcessSpec::async_task(move |mut ctx| async move {
             ctx.ready();
             started_tx.send(generation).ok();
 
@@ -69,7 +69,7 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
                     None => return Ok(()),
                 }
             }
-        })
+        }).registered(atom("job_worker"))
         .init_timeout(Duration::from_secs(1))
     })
     .restart(RestartType::Transient);

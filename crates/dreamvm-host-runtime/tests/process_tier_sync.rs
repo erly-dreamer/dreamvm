@@ -107,13 +107,16 @@ fn native_only_fiber_eval_reports_that_beam_is_unavailable() {
     let vm = booted_vm();
     let (tx, rx) = channel();
     vm.node()
-        .spawn_process_blocking(ProcessSpec::fiber(atom("eval_unavailable"), move |fiber| {
-            let outcome: Result<i64, FiberEvalError> =
-                fiber.eval("erlang", "abs", &[-1_i64], Duration::from_secs(1));
-            tx.send(matches!(outcome, Err(FiberEvalError::Unavailable)))
-                .expect("test receiver remains alive");
-            Ok(())
-        }))
+        .spawn_process_blocking(
+            ProcessSpec::fiber(move |fiber| {
+                let outcome: Result<i64, FiberEvalError> =
+                    fiber.eval("erlang", "abs", &[-1_i64], Duration::from_secs(1));
+                tx.send(matches!(outcome, Err(FiberEvalError::Unavailable)))
+                    .expect("test receiver remains alive");
+                Ok(())
+            })
+            .registered(atom("eval_unavailable")),
+        )
         .expect("spawn native-only fiber");
 
     assert!(
@@ -129,7 +132,7 @@ fn sync_tier_serves_a_call_through_its_context() {
     // A straight-line fiber receive loop: recv a Delivery::Call and answer as
     // that process. The first recv acks init, so spawning
     // returns as soon as the loop is live.
-    let spec = ProcessSpec::fiber(atom("fib_adder"), move |fib| {
+    let spec = ProcessSpec::fiber(move |fib| {
         loop {
             if let Delivery::Call { msg, from } = fib.recv::<AddReq>() {
                 let _ = fib.reply(from, msg.a + msg.b);
@@ -167,7 +170,7 @@ fn fiber_name_on_node_send_and_call_use_the_registered_process() {
     let node = vm.node().clone();
     let (info_tx, info_rx) = channel();
 
-    let server = ProcessSpec::fiber(atom("named_fiber_server"), move |fib| {
+    let server = ProcessSpec::fiber(move |fib| {
         loop {
             match fib.recv::<AddReq>() {
                 Delivery::Call { msg, from } => {
@@ -180,12 +183,13 @@ fn fiber_name_on_node_send_and_call_use_the_registered_process() {
                 _ => {}
             }
         }
-    });
+    })
+    .registered(atom("named_fiber_server"));
     node.spawn_process_blocking(server)
         .expect("spawn named fiber server");
 
     let (reply_tx, reply_rx) = channel();
-    let caller = ProcessSpec::fiber(atom("name_on_node_caller"), move |fib| {
+    let caller = ProcessSpec::fiber(move |fib| {
         // Acknowledge startup before the body parks in its outbound call.
         let _ = fib.try_recv::<u8>();
         let destination = (atom("named_fiber_server"), atom(NODE));
@@ -196,7 +200,8 @@ fn fiber_name_on_node_send_and_call_use_the_registered_process() {
             .expect("the local {Name, Node} call routes");
         let _ = reply_tx.send(reply);
         Ok(())
-    });
+    })
+    .registered(atom("name_on_node_caller"));
     node.spawn_process_blocking(caller)
         .expect("spawn tuple-address caller");
 
@@ -223,9 +228,8 @@ fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
     let (events_tx, events_rx) = channel();
 
     let target = node
-        .spawn_process_blocking(ProcessSpec::async_task(
-            atom("resolver_target"),
-            move |mut ctx| async move {
+        .spawn_process_blocking(
+            ProcessSpec::async_task(move |mut ctx| async move {
                 loop {
                     match ctx.recv::<AddReq>().await {
                         Some(Delivery::Call { msg, from }) => {
@@ -237,28 +241,32 @@ fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
                         None => return Ok(()),
                     }
                 }
-            },
-        ))
+            })
+            .registered(atom("resolver_target")),
+        )
         .expect("spawn resolver target");
     let target_pid = target.pid().clone();
 
     let (done_tx, done_rx) = channel();
-    node.spawn_process_blocking(ProcessSpec::fiber(atom("resolver_caller"), move |fiber| {
-        let _ = fiber.try_recv::<u8>();
-        fiber
-            .send(
-                Dest::Global(resolver_name(target_pid.clone())),
-                AddReq { a: 10, b: 11 },
-            )
-            .expect("global send resolves");
-        let reply = fiber.call(
-            Dest::Via(atom("fiber_via_registry"), resolver_name(target_pid)),
-            AddReq { a: 20, b: 22 },
-            Deadline::ms(1_000),
-        );
-        done_tx.send(reply).expect("report reply");
-        Ok(())
-    }))
+    node.spawn_process_blocking(
+        ProcessSpec::fiber(move |fiber| {
+            let _ = fiber.try_recv::<u8>();
+            fiber
+                .send(
+                    Dest::Global(resolver_name(target_pid.clone())),
+                    AddReq { a: 10, b: 11 },
+                )
+                .expect("global send resolves");
+            let reply = fiber.call(
+                Dest::Via(atom("fiber_via_registry"), resolver_name(target_pid)),
+                AddReq { a: 20, b: 22 },
+                Deadline::ms(1_000),
+            );
+            done_tx.send(reply).expect("report reply");
+            Ok(())
+        })
+        .registered(atom("resolver_caller")),
+    )
     .expect("spawn resolver caller");
 
     let reply = done_rx
@@ -281,7 +289,7 @@ fn sync_recv_for_times_out_when_no_message_arrives() {
     let node = vm.node().clone();
     let (tx, rx) = channel::<&'static str>();
 
-    let spec = ProcessSpec::fiber(atom("waiter"), move |fib| {
+    let spec = ProcessSpec::fiber(move |fib| {
         // No one sends: the 50ms deadline elapses -> Err(RecvTimeout).
         match fib.recv_for::<i64>(Deadline::ms(50)) {
             Err(_timeout) => {
@@ -293,7 +301,8 @@ fn sync_recv_for_times_out_when_no_message_arrives() {
                 Ok(())
             }
         }
-    });
+    })
+    .registered(atom("waiter"));
 
     node.spawn_process_blocking(spec).expect("spawn waiter");
     let outcome = rx
@@ -314,11 +323,12 @@ fn sync_sleep_parks_then_the_body_completes() {
 
     // A sleep does NOT ack init, so spawn_process blocks until the body COMPLETES
     // (after the sleep) -- which is the completion ack.
-    let spec = ProcessSpec::fiber(atom("napper"), move |fib| {
+    let spec = ProcessSpec::fiber(move |fib| {
         fib.sleep(20);
         let _ = tx.send(());
         Ok(())
-    });
+    })
+    .registered(atom("napper"));
 
     node.spawn_process_blocking(spec)
         .expect("spawn napper (acked on completion)");
@@ -335,9 +345,8 @@ fn sync_init_err_before_ack_is_a_typed_init_failure() {
     let vm = booted_vm();
     let node = vm.node().clone();
 
-    let spec = ProcessSpec::fiber(atom("bad_init"), |_fib| {
-        Err(ExitReason::shutdown("boom".to_owned()))
-    });
+    let spec = ProcessSpec::fiber(|_fib| Err(ExitReason::shutdown("boom".to_owned())))
+        .registered(atom("bad_init"));
 
     match node.spawn_process_blocking(spec) {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
@@ -360,9 +369,10 @@ fn sync_init_panic_before_ack_is_a_typed_init_failure() {
     let vm = booted_vm();
     let node = vm.node().clone();
 
-    let spec = ProcessSpec::fiber(atom("panic_init"), |_fib| {
+    let spec = ProcessSpec::fiber(|_fib| {
         panic!("kaboom in fiber init");
-    });
+    })
+    .registered(atom("panic_init"));
 
     let outcome = node.spawn_process_blocking(spec);
     match outcome {
@@ -389,10 +399,11 @@ fn sync_finite_init_timeout_kills_the_pid_and_reports_timeout() {
     // The body sleeps far past the window before its first receive verb; a sleep
     // does NOT ack, and it parks (freeing the scheduler thread for the kill), so
     // the finite init timeout fires cleanly.
-    let spec = ProcessSpec::fiber(atom("slow_init"), |fib| {
+    let spec = ProcessSpec::fiber(|fib| {
         fib.sleep(30_000);
         Ok(())
     })
+    .registered(atom("slow_init"))
     .init_timeout(Duration::from_millis(150));
 
     let outcome = node.spawn_process_blocking(spec);
@@ -411,7 +422,7 @@ fn trapping_fiber_receives_a_linked_native_process_exit() {
 
     let observer = node
         .spawn_process_blocking(
-            ProcessSpec::fiber(atom("fiber_exit_observer"), move |fiber| {
+            ProcessSpec::fiber(move |fiber| {
                 loop {
                     if let Delivery::Exit { .. } = fiber.recv::<i64>() {
                         tx.send(()).ok();
@@ -419,6 +430,7 @@ fn trapping_fiber_receives_a_linked_native_process_exit() {
                     }
                 }
             })
+            .registered(atom("fiber_exit_observer"))
             .trap_exit(true),
         )
         .expect("spawn trapping fiber");
@@ -426,11 +438,12 @@ fn trapping_fiber_receives_a_linked_native_process_exit() {
     let (release_tx, release_rx) = channel::<()>();
 
     node.spawn_process_blocking(
-        ProcessSpec::thread(atom("failing_linked_task"), move |mut ctx| {
+        ProcessSpec::thread(move |mut ctx| {
             ctx.ready();
             release_rx.recv().expect("release linked worker");
             Err(ExitReason::shutdown("worker_failed".to_owned()))
         })
+        .registered(atom("failing_linked_task"))
         .link_to_parent(observer.pid().clone()),
     )
     .expect("spawn linked thread process");
@@ -447,32 +460,32 @@ fn fiber_context_links_monitors_and_demonitors_live_processes() {
     let node = vm.node().clone();
     let (cancel_release_tx, cancel_release_rx) = channel::<()>();
     let cancelled = node
-        .spawn_process_blocking(ProcessSpec::thread(
-            atom("fiber_cancel_target"),
-            move |mut ctx| {
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 cancel_release_rx.recv().ok();
                 Err(ExitReason::shutdown("cancelled".to_owned()))
-            },
-        ))
+            })
+            .registered(atom("fiber_cancel_target")),
+        )
         .expect("spawn demonitor target");
     let (watched_release_tx, watched_release_rx) = channel::<()>();
     let watched = node
-        .spawn_process_blocking(ProcessSpec::thread(
-            atom("fiber_watch_target"),
-            move |mut ctx| {
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 watched_release_rx.recv().ok();
                 Err(ExitReason::shutdown("watched".to_owned()))
-            },
-        ))
+            })
+            .registered(atom("fiber_watch_target")),
+        )
         .expect("spawn watched target");
 
     let cancelled_pid = cancelled.pid().clone();
     let watched_pid = watched.pid().clone();
     let (armed_tx, armed_rx) = channel::<()>();
     let (seen_tx, seen_rx) = channel::<()>();
-    let observer = ProcessSpec::fiber(atom("fiber_lifecycle_observer"), move |fiber| {
+    let observer = ProcessSpec::fiber(move |fiber| {
         let cancelled = fiber.monitor(cancelled_pid).expect("monitor live target");
         assert!(
             fiber
@@ -499,6 +512,7 @@ fn fiber_context_links_monitors_and_demonitors_live_processes() {
         seen_tx.send(()).expect("report lifecycle deliveries");
         Ok(())
     })
+    .registered(atom("fiber_lifecycle_observer"))
     .trap_exit(true);
     node.spawn_process_blocking(observer)
         .expect("spawn lifecycle fiber");
@@ -521,21 +535,21 @@ fn fiber_context_unlink_is_idempotent_and_stops_exit_delivery() {
     let node = vm.node().clone();
     let (release_tx, release_rx) = channel::<()>();
     let target = node
-        .spawn_process_blocking(ProcessSpec::thread(
-            atom("fiber_unlink_target"),
-            move |mut ctx| {
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 release_rx.recv().ok();
                 Err(ExitReason::shutdown("unlinked".to_owned()))
-            },
-        ))
+            })
+            .registered(atom("fiber_unlink_target")),
+        )
         .expect("spawn unlink target");
 
     let target_pid = target.pid().clone();
     let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 13, 0, 0);
     let (armed_tx, armed_rx) = channel();
     let (done_tx, done_rx) = channel();
-    let observer = ProcessSpec::fiber(atom("fiber_unlink_observer"), move |fiber| {
+    let observer = ProcessSpec::fiber(move |fiber| {
         fiber.link(target_pid.clone()).expect("link target");
         fiber.unlink(target_pid).expect("unlink target");
         fiber
@@ -550,6 +564,7 @@ fn fiber_context_unlink_is_idempotent_and_stops_exit_delivery() {
         done_tx.send(()).expect("report quiet mailbox");
         Ok(())
     })
+    .registered(atom("fiber_unlink_observer"))
     .trap_exit(true);
     node.spawn_process_blocking(observer)
         .expect("spawn unlink observer");
@@ -569,9 +584,8 @@ fn fiber_context_owns_scheduler_timers() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let (seen_tx, seen_rx) = channel();
-    node.spawn_process_blocking(ProcessSpec::fiber(
-        atom("fiber_timer_owner"),
-        move |fiber| {
+    node.spawn_process_blocking(
+        ProcessSpec::fiber(move |fiber| {
             let own = fiber.self_pid();
             let cancelled = fiber
                 .send_after(own.clone(), Duration::from_secs(60), 99_u64)
@@ -595,8 +609,9 @@ fn fiber_context_owns_scheduler_timers() {
                 seen_tx.send(value).expect("report timer message");
             }
             Ok(())
-        },
-    ))
+        })
+        .registered(atom("fiber_timer_owner")),
+    )
     .expect("spawn fiber timer owner");
 
     assert_eq!(
@@ -618,11 +633,12 @@ fn a_fiber_name_collision_fails_the_spawn_loudly() {
     let node = vm.node().clone();
 
     let looper = |name: &str| {
-        ProcessSpec::fiber(atom(name), |fib| {
+        ProcessSpec::fiber(|fib| {
             loop {
                 let _ = fib.recv::<i64>();
             }
         })
+        .registered(atom(name))
     };
 
     node.spawn_process_blocking(looper("singleton_fiber"))

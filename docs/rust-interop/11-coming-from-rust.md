@@ -71,10 +71,9 @@ The host starts the VM and service:
 
 ```rust
 let vm = Vm::start_blocking(VmConfig::new())?;
-let counter = vm.node().spawn_typed_gen_server_blocking(
-    atom("counter"),
-    Counter { value: 0 },
-)?;
+let counter = vm
+    .node()
+    .spawn_typed_gen_server_blocking(Counter { value: 0 })?;
 
 let count = counter.call_blocking(
     Increment { by: 42 },
@@ -84,8 +83,10 @@ assert_eq!(count.value, 42);
 assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 ```
 
-Use `atom("counter")` for fixed names written in the program. It accepts a
-`&'static str`; for a name supplied at runtime, use
+Most Rust code addresses the service through the returned handle. When BEAM
+code needs a registered name, use
+`spawn_named_typed_gen_server_blocking(atom("counter"), service)`. `atom`
+accepts a fixed `&'static str`; for a name supplied at runtime, use
 `vm.node().intern_atom(name)`. That method applies this VM's atom quota and
 returns `AtomTableError` when the name cannot be admitted. Inside a `#[bif]`
 body, use `env.intern_atom(name)`; capacity failures become the BEAM

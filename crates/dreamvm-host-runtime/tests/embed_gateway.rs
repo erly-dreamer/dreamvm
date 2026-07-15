@@ -98,7 +98,7 @@ fn embedded_vm_serves_a_native_gen_server_call_end_to_end() {
 
     // Spawn the service on the running VM off the caller thread, through the Node.
     vm.node()
-        .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
+        .spawn_named_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
         .expect("spawn sum");
 
     // Serve the typed call end-to-end and decode the reply.
@@ -159,11 +159,11 @@ fn embedded_vm_on_a_lent_runtime_serves_a_call() {
         let reply = tokio::task::spawn_blocking(move || {
             let sum_a = dream_a
                 .node()
-                .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
+                .spawn_named_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
                 .expect("spawn sum A");
             let sum_b = dream_b
                 .node()
-                .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
+                .spawn_named_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
                 .expect("spawn sum B");
             assert_eq!(sum_a.pid(), sum_b.pid());
             assert_eq!(
@@ -206,19 +206,21 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
 
         tokio::task::spawn_blocking(move || {
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-            let first = ProcessSpec::thread(atom("first"), move |mut ctx| {
+            let first = ProcessSpec::thread(move |mut ctx| {
                 ctx.ready();
                 let _ = release_rx.recv();
                 Ok(())
-            });
+            })
+            .registered(atom("first"));
             vm.node()
                 .spawn_process_blocking(first)
                 .expect("first thread starts");
 
-            let overflow = ProcessSpec::thread(atom("overflow"), |mut ctx| {
+            let overflow = ProcessSpec::thread(|mut ctx| {
                 ctx.ready();
                 Ok(())
-            });
+            })
+            .registered(atom("overflow"));
             assert!(matches!(
                 vm.node().spawn_process_blocking(overflow),
                 Err(SpawnProcessError::PoolSaturated)
@@ -244,15 +246,15 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         let vm = Vm::start_blocking(VmConfig::new()).expect("boot");
         let (task_tx, task_rx) = std::sync::mpsc::sync_channel(1);
         vm.node()
-            .spawn_process_blocking(ProcessSpec::fiber(
-                atom("scheduler_task_probe"),
-                move |_fiber| {
+            .spawn_process_blocking(
+                ProcessSpec::fiber(move |_fiber| {
                     task_tx
                         .send(current_task_path())
                         .expect("test receives this VM's scheduler task");
                     Ok(())
-                },
-            ))
+                })
+                .registered(atom("scheduler_task_probe")),
+            )
             .expect("scheduler task probe starts");
         let task = task_rx.recv().expect("probe reported its Linux task path");
         assert!(task.exists(), "this VM's scheduler task is live");
@@ -291,11 +293,11 @@ fn racing_starts_both_produce_live_vms() {
     let second = second.join().expect("second boot thread joins");
     first
         .node()
-        .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
+        .spawn_named_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
         .expect("first racing VM serves work");
     second
         .node()
-        .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
+        .spawn_named_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
         .expect("second racing VM serves work");
     assert_eq!(first.stop_blocking(), ShutdownOutcome::Drained);
     assert_eq!(second.stop_blocking(), ShutdownOutcome::Drained);

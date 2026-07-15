@@ -583,13 +583,13 @@ mod tests {
     fn l001_blocking_call_in_fiber() {
         let pos = r#"
             fn go() {
-                ProcessSpec::fiber("w", |env| { std::fs::read("x"); });
+                ProcessSpec::fiber(|env| { std::fs::read("x"); });
             }
         "#;
         assert!(fires(pos, "DVM-L001"), "std::fs::read in a fiber must fire");
         let pos_block_on = r#"
             fn go() {
-                ProcessSpec::fiber("w", |env| { handle.block_on(fut); });
+                ProcessSpec::fiber(|env| { handle.block_on(fut); });
             }
         "#;
         assert!(
@@ -609,7 +609,7 @@ mod tests {
         let pos = r#"
             thread_local! { static COUNTER: std::cell::Cell<u32> = std::cell::Cell::new(0); }
             fn go() {
-                ProcessSpec::fiber("w", |env| { COUNTER.with(|c| c.get()); });
+                ProcessSpec::fiber(|env| { COUNTER.with(|c| c.get()); });
             }
         "#;
         assert!(
@@ -642,7 +642,7 @@ mod tests {
 
     #[test]
     fn l011_process_exit_in_native() {
-        let pos = r#"fn f() { ProcessSpec::thread("x", |_| { std::process::exit(1); }); }"#;
+        let pos = r#"fn f() { ProcessSpec::thread(|_| { std::process::exit(1); }); }"#;
         assert!(fires(pos, "DVM-L011"), "process::exit must fire");
         let host = r#"fn main() { std::process::exit(1); }"#;
         assert!(
@@ -653,14 +653,14 @@ mod tests {
 
     #[test]
     fn l012_spawn_outside_the_model() {
-        let pos = r#"fn f() { ProcessSpec::fiber("x", |_| { std::thread::spawn(|| {}); }); }"#;
+        let pos = r#"fn f() { ProcessSpec::fiber(|_| { std::thread::spawn(|| {}); }); }"#;
         assert!(fires(pos, "DVM-L012"), "thread::spawn must fire");
         let host = r#"fn main() { std::thread::spawn(|| {}); }"#;
         assert!(
             !fires(host, "DVM-L012"),
             "host spawn is outside process code"
         );
-        let method = r#"fn f() { ProcessSpec::fiber("x", |_| pool.spawn(|| {})); }"#;
+        let method = r#"fn f() { ProcessSpec::fiber(|_| pool.spawn(|| {})); }"#;
         assert!(
             !fires(method, "DVM-L012"),
             "a .spawn() method must not fire"
@@ -696,8 +696,7 @@ mod tests {
     fn l021_ambient_clock_in_process() {
         let pos = r#"#[bif] fn f() { let _ = std::time::Instant::now(); }"#;
         assert!(fires(pos, "DVM-L021"), "Instant::now in a #[bif] must fire");
-        let pos_fiber =
-            r#"fn g() { ProcessSpec::fiber("w", |env| { let _ = SystemTime::now(); }); }"#;
+        let pos_fiber = r#"fn g() { ProcessSpec::fiber(|env| { let _ = SystemTime::now(); }); }"#;
         assert!(
             fires(pos_fiber, "DVM-L021"),
             "SystemTime::now in a fiber must fire"

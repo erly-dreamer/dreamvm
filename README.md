@@ -28,7 +28,7 @@ SDK:
 let vm = Vm::start_blocking(VmConfig::new())?;
 let node = vm.node();
 
-let counter = node.spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
+let counter = node.spawn_typed_gen_server_blocking(Counter { value: 0 })?;
 let count: Count = counter.call_blocking(
     Increment { by: 42 },
     std::time::Duration::from_secs(2),
