@@ -158,9 +158,33 @@ Old-code frame scans also carry their own work charge. A
 instruction-pointer probe it reaches, then one reduction per 32 logical stack
 words when it proceeds to the continuation stack. A self-query charges the
 caller; a cross-process query or purge scan charges the target process that
-walks its frames. Code metadata and loading operations remain baseline-only
-unless their OTP implementation reports additional reductions; a registry stub
-is not a cost source for these scheduler-owned operations.
+walks its frames.
+
+Direct code-index metadata BIFs remain baseline-only. OTP 29's
+`erlang:module_loaded/1`, `loaded/0`, `get_module_info/{1,2}`, and
+`check_old_code/1` neither bump reductions nor yield; the apparent size of a
+returned list is not itself a reason to invent a cost. `finish_loading/1`
+yields only while waiting for code-load permission or the code-index barrier,
+not as a proportional list walker.
+
+High-level `code:*` calls have a different owner in OTP: most run in the
+`code_server` process. `code:all_loaded/0` executes an `ets:select/2` over that
+process's module database, so the scan is reduction-accounted and can trap on
+the server while the caller waits. DREAM has no code-server process and scans
+its Rust registry in the caller. It therefore charges one additional reduction
+per code-server or preloaded record inspected, through the shared direct and
+external-fun intercept. A pinned OTP probe over 1,000 calls added 438,990
+code-server reductions after 500 more loaded modules, confirming that the
+server-side work is proportional even though the caller's wrapper is not.
+
+Filesystem-backed loading and whole-path queries are a separate async-boundary
+problem. `ensure_modules_loaded`, `all_available`, `module_status/0`,
+`modified_modules/0`, and the load/reload arms can read directories or BEAM
+files, parse code, and lower modules synchronously in DREAM. A post-return
+reduction charge would account for work but would not keep a scheduler thread
+from blocking. Move that work behind a scheduler-friendly code-service task or
+an explicit continuation before assigning detailed costs; do not disguise the
+boundary problem with guessed constants.
 
 Runtime-state intercepts follow the implementation they replace, not the
 apparent size of their result. OTP 29's C-backed atom-conversion bodies,

@@ -6799,6 +6799,16 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         ("all_loaded", 0) => {
             let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
             let server = server_guard.as_deref().unwrap();
+            // OTP serves this request in the code_server process, where
+            // `all_loaded/1` runs an `ets:select/2` over the module database.
+            // That scan is reduction-accounted (and may trap) on code_server,
+            // not on the caller waiting in `code_server:call/1`. DREAM has no
+            // separate code-server process: this caller performs the registry
+            // walk synchronously, so charge the records it actually inspects.
+            // This is deliberately based on the registry work rather than the
+            // result length: an old/pending-only entry is still visited even
+            // though it does not appear in the returned current-module list.
+            let mut entries_visited = server.len().min(u32::MAX as usize) as u32;
             // Collect {Module, Loaded} pairs for every module with a current
             // generation. Ordering is unspecified in OTP (ETS select order); we
             // produce a deterministic reverse-insertion order here by collecting
@@ -6841,6 +6851,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 })
                 .collect();
             for name in server.preloaded_names() {
+                entries_visited = entries_visited.saturating_add(1);
                 if !covered.contains(name.as_str()) {
                     let mod_term = Term::atom(name.clone());
                     pairs.push(Term::tuple(vec![mod_term, atom("preloaded")]));
@@ -6851,6 +6862,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             for pair in pairs.drain(..).rev() {
                 acc = Term::cons(pair, acc);
             }
+            process.charge_raw_reductions(entries_visited);
             Some(Ok(acc))
         }
 
@@ -46818,7 +46830,13 @@ mod tests {
         ctx.code_path = Some(std::sync::Arc::clone(&code_path));
         ctx.init_args = Some(Arc::new(init_args));
 
+        let reductions_before = process.fcalls;
         let result = dispatch_code_bif(&mut process, &mut ctx, "all_loaded", 0, &bif_resolver);
+        assert_eq!(
+            reductions_before - process.fcalls,
+            2,
+            "all_loaded charges each inspected preloaded registry record"
+        );
 
         let Some(Ok(list)) = result else {
             panic!("dispatch_code_bif must intercept all_loaded/0, got {result:?}");

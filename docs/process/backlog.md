@@ -226,10 +226,23 @@ Current quality-of-life candidates:
   baseline. Wall-time and microstate accounting construct one record per total
   normal scheduler, including offline schedulers, and charge the records they
   visit. Their snapshots are already locally available, so no synthetic
-  continuation or wait state is warranted. The remaining audit is code
-  metadata/loading and high-level `code:*` adapters outside the live-frame
-  scan; distinguish a baseline-only OTP operation from one that reports work
-  or yields, and do not substitute the cost of a registered fallback stub.
+  continuation or wait state is warranted. The code metadata/loading audit
+  distinguishes baseline-only OTP operations from work that is counted or
+  yields; registry fallback stubs are not used as cost evidence. The direct
+  code-index metadata audit is complete: OTP's
+  `module_loaded`, `loaded`, `get_module_info`, and `check_old_code` arms do
+  not bump reductions or trap, while `finish_loading` yields only for
+  code-load permission and the code-index commit barrier. The first high-level
+  `code:*` scan is accounted too: `code:all_loaded/0` charges every Rust
+  code-server and preloaded record it inspects. OTP performs the equivalent
+  proportional `ets:select` work in the code_server process; DREAM has no such
+  process, so the caller owns the charge. The remaining code residual is an
+  execution-boundary design, not a constants audit: whole-path queries and
+  load/reload adapters synchronously read directories or BEAM files, parse,
+  and lower on the scheduler thread. Move those operations to a
+  scheduler-friendly code-service task or continuation before refining their
+  costs; post-return debt alone would still allow them to monopolize or block a
+  scheduler.
 - **Bulk-BIF continuation residuals.** The process-owned CPU continuation seam
   and `jiffy:encode/{1,2}` and `jiffy:decode/{1,2}` are complete: slices charge
   completed work, retained terms are GC roots, and real-BEAM interleaving tests
