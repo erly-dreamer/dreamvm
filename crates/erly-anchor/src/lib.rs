@@ -40,8 +40,8 @@
 //! if I vanish" pattern. The BEAM equivalent is a monitor-linked process
 //! that runs a cleanup function on `{nodedown, Node}`; this crate ships
 //! that companion process (bundled as `.beam` bytes via
-//! `erly-companion-beams`) and drives the install, update, ping, and
-//! cleanup RPCs from Rust.
+//! `erly-companion-beams`) and drives the install, update, ping,
+//! cleanup, and dismiss RPCs from Rust.
 //!
 //! The handle borrows the caller's `Rpc` state machine and [`Adapter`] for
 //! the lifetime of the install; it does not own the connection.

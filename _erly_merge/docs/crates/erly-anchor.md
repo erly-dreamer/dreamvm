@@ -73,8 +73,9 @@ extension can publish the standalone OTP application from the
 same source tree.
 
 This is a lifecycle-oriented crate, single-crate per
-CLAUDE.md's "phase-9.5 crates whose value-add is *lifecycle*
-stay single-crate" guidance. ADR 0017's sans-io / -live split
+ADR 0017's guidance: crates whose value-add is *lifecycle*
+(a peer-side process, a monitor subscription, an action
+runner) stay single-crate. The sans-io / -live split
 does not apply -- the value-add is the lifecycle contract with
 the peer-side process, not BIF wrapping. The same shape sits
 alongside `erly-trace-blocking` and `erly-msacc-blocking`.
@@ -92,7 +93,7 @@ primitive that closes the loop.
 
 Tool builders reach for this crate when they need:
 
-- A safety harness under any of the phase-9.5 live wrappers
+- A safety harness under any of the live-node adapter wrappers
   that mutates peer-side state: cover, tracer, ETS,
   registered names. The wrapper's `Drop` runs the cleanup
   RPC on the graceful path; the anchor covers `kill -9`.
@@ -394,7 +395,7 @@ pub struct ActionFailure {
 ### Wire-shape protocol
 
 The Rust side calls into `erly_companion` via `erly-rpc`.
-Four RPCs plus a version probe make up the contract; the
+Five RPCs plus a version probe make up the contract; the
 wire shapes are this crate's own protocol (no OTP source
 line citations apply -- they are the companion library's
 exported functions).
@@ -711,8 +712,8 @@ are the consumer's responsibility per the scope contract.
 ## Companion library contract
 
 The peer-side library is `erly_companion`, in the
-top-level `companion/erly_companion/` directory of this
-repository (sibling of `crates/`). Its shipped scope doc is
+`crates/erly-companion-beams/companion/` directory of this
+repository. Its shipped scope doc is
 `docs/crates/erly-companion-beams.md` (the Rust crate that
 bundles the compiled `.beam` blobs). The library:
 
@@ -726,7 +727,7 @@ bundles the compiled `.beam` blobs). The library:
   The peer needs no rebar3 dep, no mix dep, no
   pre-deployed Erlang library; anchor brings its own
   companion.
-- Exports the five functions named in *Wire-shape
+- Exports the six functions named in *Wire-shape
   protocol*. Their signatures are part of the contract
   this scope doc declares; matching the companion's
   exported names and arities is a stability obligation
@@ -760,9 +761,9 @@ Permanent, principled scope cuts.
   do it; consumers needing more flexibility extend the
   enum upstream (the companion's `run_actions/1` is the
   closed interpreter).
-- **Async runtimes.** ADR 0002. The blocking surface is
-  the v0.1 shape; an async sibling lands as a separate
-  adapter crate if a consumer demands it.
+- **Async runtimes.** ADR 0002. This crate is the blocking
+  surface; the async sibling `erly-anchor-tokio` ships the
+  same API shape over a tokio adapter as a separate crate.
 - **Salsa.** ADR 0003. This crate is operational, not a
   query layer.
 - **Logging.** Foundation rule. Errors are typed values
@@ -816,24 +817,23 @@ Permanent, principled scope cuts.
   peer side (the Rust handle holds borrows; reattachment
   has to re-acquire them). The orphan-as-safety-net
   posture already covers the cleanup contract without
-  the rehandle surface; designing reattachment before
-  a consumer profile that needs to *interact* with the
-  orphan (call `update` or `cleanup_now` on it) is
-  premature. Trigger: a consumer surfaces a workflow
-  where post-failure `update` or explicit `cleanup_now`
-  on the orphan is load-bearing.
+  the rehandle surface, so the functional gap is narrow:
+  the ability to call `update` or `cleanup_now` on an
+  orphaned anchor. The companion-side export and
+  reattachment protocol are the preconditions; both are
+  unbuilt.
 - **Batched install / update.** Installing N anchors on the
   same peer today costs N RPC round trips; a batched
   `install_many(Vec<Vec<CleanupAction>>) -> Vec<Anchor>`
   would amortise. *Engineering reason:* the batched shape
   needs a partial-success protocol on the companion side
   (what happens when anchor 3 of 5 fails to spawn?) and a
-  matching error-collation surface in Rust; designing it
-  before a consumer profile that fans out hundreds of
-  anchors against the same peer is premature. Trigger: a
-  fan-out tool whose install latency dominates a measurable
-  workload. The existing per-anchor `install` stays the
-  canonical path; the batch would be an additive convenience.
+  matching error-collation surface in Rust. The companion
+  does not export a batched install entry point today;
+  adding one is a protocol-version bump on the peer side.
+  The existing per-anchor `install` stays the canonical
+  path; the batch is additive convenience, not a
+  functional gap.
 
 ## Definition of done for v0.1
 
@@ -937,8 +937,8 @@ Permanent, principled scope cuts.
 ## Trust model
 
 The peer is cookie-authenticated at the dist layer; same
-posture as the rest of the phase-9.5 live family. The
-consumer trusts the deployed `erly_companion` library
+posture as the rest of the live-node adapter family. The
+caller trusts the deployed `erly_companion` library
 is what it claims to be -- the operator deployed it, the
 same operator deployed the rest of the peer's code, and
 the trust boundary is the BEAM node's code path. A
@@ -973,8 +973,8 @@ scope.
 ## Runtime stance
 
 Blocking adapter, `!Send` (the underlying `DistConnection`
-is `!Send`); `!Sync` (one consumer per anchor handle).
-Matches the rest of the phase-9.5 live family.
+is `!Send`); `!Sync` (one caller per anchor handle).
+Matches the rest of the live-node adapter family.
 `std`-only plus `erly-symbols`, `erly-etf` (for `Term`
 and `TermDescription`), `erly-erldist`,
 `erly-erldist-blocking`, `erly-rpc`, `erly-rpc-blocking`,
@@ -990,10 +990,13 @@ and `TermDescription`), `erly-erldist`,
    peer-side code" mode would lift the deployment
    requirement, but at the cost of a limited
    `CleanupAction` set (only what can be expressed
-   without helper modules). Not earned at v0.1; revisit
-   if a consumer profile surfaces where the operator
-   cannot deploy the companion (e.g. a forensic tool
-   reaching into a production node it does not own).
+   without helper modules). Not earned at v0.1; the
+   bundled-companion path covers the normal case. The
+   mode earns its place when targeting locked-down
+   production nodes whose operators cannot or will not
+   accept a `code:load_binary` of a foreign module
+   (e.g. a forensic tool reaching into a node it does
+   not own).
 2. **Multiple-anchor coordination on the same peer.**
    v0.1 supports it trivially -- each `Anchor` is its
    own peer-side process with its own action list. A
@@ -1006,10 +1009,12 @@ and `TermDescription`), `erly-erldist`,
    codes 5 seconds per action in the companion's
    `run_actions/1`. A configurable per-action timeout
    (sent as part of the action tuple) would let
-   consumers tune for known-slow cleanup (e.g. a large
-   `cover:uncover/1` over a big module set). Trigger:
-   a consumer surfaces a workload where 5 seconds is
-   too short. The semantics of "skip on timeout"
+   callers tune for known-slow cleanup (e.g. a large
+   `cover:uncover/1` over a big module set). The
+   5-second cap is adequate for the typed variants
+   today; a workload where it is too short (large
+   module sets, slow peers) would justify adding the
+   parameter. The semantics of "skip on timeout"
    should be re-examined at the same time -- a long
    action may still complete; a configurable
    "best-effort vs strict" mode may earn its place.
@@ -1018,9 +1023,9 @@ and `TermDescription`), `erly-erldist`,
    `dismiss` exits the peer-side anchor process WITHOUT
    running its actions -- the graceful-completion
    counterpart to `cleanup_now`. The safe-destructive-verb
-   consumer profile triggered it: `supervisor:start_child`
+   workflow motivated it: `supervisor:start_child`
    registers a revert anchor (`terminate_child` +
-   `delete_child`); on success the consumer calls
+   `delete_child`); on success the caller calls
    `dismiss` (keep the child); on caller-death the anchor
    runs the revert. See *Recipe: anchor-guarded destructive
    verbs*.
@@ -1074,7 +1079,7 @@ alternatives are tempting:
   and the trace BIF cleanup in one shot. `Apply` is the
   escape valve for the cases we did not enumerate.
 - **Single crate, no codec / -live split.** Per ADR
-  0017, the split-crate pattern applies to phase-9.5
+  0017, the split-crate pattern applies to
   BIF-query wrappers where the codec is the value-add.
   This crate's value-add is the lifecycle contract --
   the peer-side process, the `{nodedown, _}`
