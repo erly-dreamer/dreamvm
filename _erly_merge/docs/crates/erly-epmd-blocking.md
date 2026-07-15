@@ -271,10 +271,9 @@ Permanent, principled scope cuts. A future release of this
 crate does not pick these up.
 
 - **Async runtimes.** `tokio`, `async-std`, `mio`, `socket2`
-  are banned at this layer. A `erly-epmd-tokio` adapter
-  crate is a focused crate with clear shape and purpose; per
-  ADR 0003 it ships when its scope doc is nailed down, not
-  on caller demand. This crate stays std-only.
+  are banned at this layer. The async sibling
+  `erly-epmd-tokio` is a separate crate per the ADR 0029
+  capability-triplet rule; this crate stays std-only.
 - **TLS.** EPMD has no TLS variant; the protocol is plaintext
   by spec. Network-level isolation (loopback + firewall) is
   the deployment-side concern, not a library feature.
@@ -295,10 +294,10 @@ crate does not pick these up.
   retry. Hardcoding a retry loop here would force the policy
   on every caller.
 - **Daemon implementation.** A reimplementation of the EPMD
-  daemon is a different project's responsibility. A
-  `erly-epmd-server` crate is anticipated but not on the
-  current roadmap; if it lands, it is a sibling of this one
-  rather than a subsystem.
+  daemon is a different responsibility and lives in the
+  `erly-epmd-host-core` / `-blocking` / `-tokio` host crates
+  (per ADR 0031 / 0032) rather than as a subsystem of this
+  client adapter.
 - **Salsa, async, logging.** Sans-io is the rule for protocol
   crates; adapter crates own the I/O but do not log. Per
   stewardship resilience: foundation and adapter crates do
@@ -335,18 +334,18 @@ crate does not pick these up.
   to the `EpmdRegistration` handle so callers can detect the
   boundary. v0.1 exposes `EpmdRegistration::poll_alive` so
   callers can notice a closed socket and re-register
-  manually; the automatic loop lands when the creation-drift
-  semantics are resolved.
-- **Custom DNS resolver injection.** Tool-builder test: a
-  caller running inside a sandbox with custom name
-  resolution (e.g. a CI environment with a mocked DNS) might
-  want to inject a resolver. Engineering reason: the
-  `Resolver` trait shape interacts with timeout semantics
-  (custom resolvers may not honour the connect timeout
-  cleanly), and v0.1's `ConnectOptions::address` already
-  serves the "I want to skip DNS" case. The trait lands when
-  a real caller surfaces with a workflow that
-  `address` does not cover.
+  manually; the automatic loop is deferred until the
+  creation-drift design is settled.
+- **Custom DNS resolver injection.** Speculative ergonomics.
+  The functional surface (resolve a host, connect, drive the
+  transaction) is complete via std's resolver plus the
+  `ConnectOptions::address` escape hatch for callers that
+  want to skip DNS entirely (e.g. a CI environment that
+  pre-resolves and passes an `IpAddr`). A `Resolver` trait
+  for injecting alternate resolution is sugar layered on
+  that complete surface; per `simplicity.md`'s
+  "zero-user abstraction is worse" rule it waits for a
+  concrete workflow that `address` does not cover.
 
 ## Definition of done for v0.1
 
@@ -428,8 +427,10 @@ crate does not pick these up.
     cluster size. A 1000-node cluster decodes in
     milliseconds.
   - Kill: two-byte read; trivial.
-- Benchmarks: not earned. The budget is workload-described,
-  not measured; revisit when a caller surfaces one.
+- Benchmarks: none. Cold-path per ADR 0015 shape 1; no
+  consumer presses a latency budget on a one-shot startup or
+  interactive operation. A measured workload would force the
+  issue.
 
 ## Test strategy
 
@@ -488,29 +489,30 @@ since the v0.1 codec surface accepts `&str` for node names.
 
 ## Open questions
 
-These are deferred design decisions, each with a concrete
-trigger for revisiting. Resolved questions are removed
+Deferred design decisions and speculative ergonomics, each
+with the reason it is waiting. Resolved questions are removed
 rather than kept for history.
 
 1. **Auto-reconnect for `EpmdRegistration`.** Deferred. See
-   Out of scope / Deferred. Trigger: a long-running caller
-   surfaces the need; the design has to settle the
-   creation-drift semantics first.
-2. **Custom DNS resolver.** Deferred. See Out of scope /
-   Deferred. Trigger: a caller with a workflow
-   `ConnectOptions::address` does not cover.
-3. **erly-symbols-typed inputs.** Deferred. The current
-   surface accepts `&str` for node names and hosts. A future
-   `register(node_name: &NodeName, ...)` overload (or trait)
-   would let callers carrying `NodeName` skip the
-   `.name()` extraction. Trigger: an adapter caller
-   surfaces the friction; the additive shape lands then.
-4. **Streaming names reader.** Deferred. v0.1 reads the
-   `NAMES_RESP` to EOF before parsing. A streaming
+   Out of scope / Deferred. The blocker is the creation-drift
+   design (the deferral reason articulates the choice the
+   erly identity-type surface has to make first).
+2. **Custom DNS resolver.** Speculative ergonomics on the
+   complete `&str`-host + `address: Option<IpAddr>` surface.
+   See Out of scope / Deferred.
+3. **erly-symbols-typed inputs.** Speculative ergonomics. The
+   current surface accepts `&str` for node names and hosts.
+   A `register(node_name: &NodeName, ...)` overload (or
+   trait) would let callers carrying `NodeName` skip the
+   `.name()` extraction. Per `simplicity.md` it waits for a
+   consumer to justify the shape.
+4. **Streaming names reader.** Speculative ergonomics. v0.1
+   reads the `NAMES_RESP` to EOF before parsing and returns
+   the full `Vec<NamesEntry>`. A streaming
    `names_iter(host: &str) -> impl Iterator<Item = NamesEntry>`
-   would let huge-cluster callers process entries as they
-   arrive. Trigger: a deployment with thousands of nodes
-   surfaces the latency cost of buffer-then-parse.
+   is an iteration-pattern alternative on that complete
+   surface; per `simplicity.md` it waits for a deployment
+   whose measured latency is dominated by buffer-then-parse.
 5. **Bound the names buffer.** v0.1 reads to EOF without an
    upper cap. A misbehaving (or malicious) EPMD could in
    principle stream forever; per stewardship trust model
@@ -541,8 +543,11 @@ alternatives are tempting:
   is fundamentally a struct of plain fields. The `Default`
   + struct-literal pattern (matching `RegisterRequest` in
   `erly-epmd`) is consistent with this workspace's
-  established shape. A builder lands if a future addition
-  produces invariants that struct-literal cannot enforce.
+  established shape. A builder is speculative ergonomics
+  today; the concrete trigger that would justify one is a
+  future field whose invariants struct-literal cannot
+  enforce (an enum-validated port, a non-trivial
+  cross-field constraint).
 - **`from_env` honours `ERL_EPMD_PORT` and
   `ERL_EPMD_ADDRESS` only.** The full set of EPMD-related
   env vars is large (`ERL_EPMD_DIST_HIGH`,
