@@ -932,10 +932,9 @@ each, with `cite` pointing at the implementation.
 
 ### Out of domain
 
-- **Production-grade OTP node lifecycle.** This crate is for
-  test scaffolding. A caller that wants to run an
-  embedded BEAM in production builds it themselves; nothing
-  here is `Send + Sync` for cross-thread reuse.
+- **Production OTP node lifecycle.** This crate is for test
+  scaffolding; a caller that wants to run an embedded BEAM in
+  production builds it themselves.
 - **Differential test assertions.** Each caller crate owns
   the assertions it makes against the booted node. The
   harness intentionally exposes plumbing only.
@@ -944,9 +943,11 @@ each, with `cite` pointing at the implementation.
   owns the BEAM-byte / ETF-capture / dist-recording
   regeneration tooling. This crate spawns *live* nodes
   callers query directly.
-- **Async / tokio.** This is integration-test scaffolding;
-  the callers are blocking by construction (every adapter
-  is layer 5+ blocking).
+- **Async live-OTP fixture.** The `OtpFixture` path (epmd +
+  `erl` spawn, EPMD readiness probe) is blocking-only: it
+  composes `erly-epmd-blocking` and the realotp callers are
+  blocking by construction. The async *mock* path is in scope
+  via the `mock-tokio` feature (`mock_async::MockAsyncAdapter`).
 
 ### Deferred (with engineering reason)
 
@@ -958,8 +959,8 @@ each, with `cite` pointing at the implementation.
 - **Cluster size > `MAX_CLUSTER_SIZE` (10).** Upper bound set
   conservatively as a guard against accidental resource
   exhaustion in tests (each node spawns an `erl` child, opens
-  a TCP listener, and registers with EPMD; lots of cluster
-  fixtures times lots of nodes per cluster can exhaust file
+  a TCP listener, and registers with EPMD; many concurrent
+  cluster fixtures, each with many nodes, can exhaust file
   descriptors). Lifts when measurements confirm safety at
   higher N.
 
@@ -1130,8 +1131,11 @@ logging. `Send`; not `Sync` (one fixture per test).
   maps directly onto "ready / not yet" without a substring
   search through the names listing. It is also the smaller
   EPMD round trip.
-- **No async API.** Every caller is blocking. An async
-  facade would add nothing but indirection.
+- **No async live-fixture API.** The live `OtpFixture` path is
+  blocking; every realotp caller is blocking. An async facade
+  would add indirection over `erly-epmd-blocking`. The async
+  *mock* path (`mock-tokio` feature) covers tokio-based callers
+  that need mock-driven unit tests.
 - **`OtpNodeSpec` is fluent, not builder-typestate.** The
   configuration surface is small (four fields). A typestate
   builder (`OtpNodeSpec::new(...).cookie(_).build()`) would
