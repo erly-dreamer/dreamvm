@@ -46,11 +46,12 @@ git update-ref "refs/heads/$slot_branch" "$main_sha"
 # override so the slot keeps its isolated cargo target dir (and the
 # incremental cache that goes with it).
 slot_target="$HOME/dream-slot-$slot-disk"
+slot_tmp="$slot_target/tmp"
 # HARD GUARD: a Rust workspace target is 40-60G and tmpfs is RAM-backed --
 # filling it exhausts HOST memory and crashes the box, not just the build.
 # Refuse loudly rather than degrade. (This regressed once via /tmp slot
 # targets; the leftovers held ~45G of RAM.)
-mkdir -p "$slot_target"
+mkdir -p "$slot_target" "$slot_tmp"
 fstype="$(stat -f -c %T "$slot_target")"
 case "$fstype" in
     tmpfs|ramfs)
@@ -80,6 +81,9 @@ target-dir = "$slot_target"
 
 [alias]
 xtask = "run --quiet -p xtask --"
+
+[env]
+TMPDIR = "$slot_tmp"
 EOF
     git update-index --assume-unchanged .cargo/config.toml
 )

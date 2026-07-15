@@ -67,3 +67,29 @@ case "$fstype" in
 esac
 
 [[ "$actual" == "$expected_real" ]] || fail "${source_name} resolves to ${actual}"
+
+expected_tmp="${expected_real}/tmp"
+configured_tmp="$(awk '
+    /^[[:space:]]*\[env\][[:space:]]*$/ { in_env = 1; next }
+    /^[[:space:]]*\[/ { in_env = 0 }
+    in_env && /^[[:space:]]*TMPDIR[[:space:]]*=/ {
+        value = $0
+        sub(/^[^=]*=[[:space:]]*/, "", value)
+        sub(/[[:space:]]*#.*/, "", value)
+        gsub(/^[[:space:]"\047]+|[[:space:]"\047]+$/, "", value)
+        print value
+        exit
+    }
+' "$config")"
+
+[[ -n "$configured_tmp" ]] || fail "no [env] TMPDIR in ${config}"
+actual_tmp="$(realpath -m "$configured_tmp")"
+[[ "$actual_tmp" == "$expected_tmp" ]] || fail "${config} sets TMPDIR to ${actual_tmp}"
+[[ -d "$actual_tmp" ]] || fail "temporary directory does not exist: ${actual_tmp}"
+
+tmp_fstype="$(stat -f -c %T "$actual_tmp")"
+case "$tmp_fstype" in
+    tmpfs|ramfs)
+        fail "temporary directory is on RAM-backed ${tmp_fstype}: ${actual_tmp}"
+        ;;
+esac

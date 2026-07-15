@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use support::{dream_bin, elixir_root, tempdir, tool_bin};
+use support::{TempDir, dream_bin, elixir_root, tempdir, tool_bin};
 
-fn build_elixir_application() -> (PathBuf, PathBuf) {
+fn build_elixir_application() -> (TempDir, PathBuf) {
     let workspace = tempdir("child-tools-build");
     let manifest = workspace.join("dream.build.toml");
     let output = workspace.join("dist/guide");

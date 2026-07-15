@@ -61,7 +61,8 @@ for ((i = 1; i <= slot_count; i++)); do
 
     # Per-slot cargo target dir so slots don't share build state with each other
     # or with main. Mirrors the existing init-worktree-cargo.sh pattern.
-    mkdir -p "$slot_target"
+    slot_tmp="$slot_target/tmp"
+    mkdir -p "$slot_target" "$slot_tmp"
     # HARD GUARD: a Rust workspace target is 40-60G and tmpfs is RAM-backed --
     # filling it exhausts HOST memory and crashes the box, not just the build.
     # Refuse loudly rather than degrade. (This regressed once via /tmp slot
@@ -80,6 +81,9 @@ target-dir = "$slot_target"
 
 [alias]
 xtask = "run --package xtask --"
+
+[env]
+TMPDIR = "$slot_tmp"
 EOF
 
     # Mark the file --assume-unchanged so it never appears in git status.

@@ -147,17 +147,36 @@ pub fn dream_bin() -> PathBuf {
     bin
 }
 
-/// A fresh, process- and time-unique temp directory under the system temp
-/// root, named `dream-<label>-<pid>-<nanos>`. Created before return.
-pub fn tempdir(label: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("dream-{label}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+/// A temporary test directory removed when its owner leaves scope.
+pub struct TempDir(tempfile::TempDir);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.path()
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.path().as_os_str()
+    }
+}
+
+/// Create a labelled temporary directory for a CLI integration test.
+pub fn tempdir(label: &str) -> TempDir {
+    let directory = tempfile::Builder::new()
+        .prefix(&format!("dream-{label}-"))
+        .tempdir()
+        .expect("create tempdir");
+    TempDir(directory)
 }
 
 /// Run `escript <script> <args...>` under the given OTP root, returning

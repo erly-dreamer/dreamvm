@@ -34,6 +34,13 @@
 # `just native-boundary-bench` -- release-profile codec and process-home
 #                     measurements through the public Rust facade.
 
+# Tests assemble sizeable runtimes and exercise external BEAM tools. Keep their
+# temporary files beside the current worktree's on-disk Cargo target: /tmp is a
+# RAM-backed tmpfs on development hosts, so leaked or interrupted test scratch
+# space there consumes memory. A target refresh now reclaims both artifacts and
+# abandoned scratch directories.
+export TMPDIR := `bash scripts/cargo-tmp-dir.sh`
+
 # Default recipe -- list recipes when `just` is invoked with no args.
 default:
     @just --list

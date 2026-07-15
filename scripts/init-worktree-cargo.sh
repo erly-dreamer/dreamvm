@@ -57,7 +57,8 @@ TARGET_DIR="${HOME}/dream-${WT_NAME}-disk"
 # filling it exhausts HOST memory and crashes the box, not just the build.
 # Refuse loudly rather than degrade. (This regressed once via /tmp slot
 # targets; the leftovers held ~45G of RAM.)
-mkdir -p "${TARGET_DIR}"
+TMP_DIR="${TARGET_DIR}/tmp"
+mkdir -p "${TARGET_DIR}" "${TMP_DIR}"
 fstype="$(stat -f -c %T "${TARGET_DIR}")"
 case "$fstype" in
     tmpfs|ramfs)
@@ -80,6 +81,11 @@ xtask = "run --quiet -p xtask --"
 # (called from the SessionStart hook in .claude/settings.json).  This file is
 # NOT committed; it overrides the committed .cargo/config.toml locally.
 target-dir = "${TARGET_DIR}"
+
+[env]
+# Keep test and tool scratch space off RAM-backed /tmp. Direct cargo commands
+# inherit this setting; the justfile applies the same policy in every checkout.
+TMPDIR = "${TMP_DIR}"
 EOF
 
 # Mark the file as assume-unchanged in the local worktree index so that

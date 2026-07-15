@@ -59,8 +59,9 @@ session log in the plan.
   Unix PTY support is missing. Seed the fixture cache once, while online, with
   `mise exec -- bash scripts/seed-hex-fixtures.sh`. Use
   `cargo xtask check-preflight-prerequisites` to check only that environment.
-- Verify that Cargo's target directory is on disk rather than the RAM-backed
-  `/tmp`; [AGENTS.md](../../AGENTS.md) documents worktree isolation.
+- Verify that Cargo's target and temporary directories are on disk rather than
+  the RAM-backed `/tmp`; [AGENTS.md](../../AGENTS.md) documents worktree
+  isolation. The `just` recipes set `TMPDIR` automatically.
 
 ## Find the right documentation
 

@@ -282,12 +282,15 @@ to fetch the pinned versions; `mise current` verifies what is active.
 
 Each agent worktree gets an isolated Cargo `target/` directory so that
 parallel agents never share build artifacts or clobber each other's
-incremental cache.
+incremental cache. Build and test scratch space lives under that target too;
+the development host's `/tmp` is RAM-backed and must not hold assembled
+runtimes or copied test binaries.
 
 **Mechanism:** `scripts/init-worktree-cargo.sh` overwrites
-`.cargo/config.toml` in the worktree with `[build] target-dir =
-"$HOME/dream-<worktree-name>-disk"`. The target lives on the
-on-disk home filesystem, NOT `/tmp`: `/tmp` is a RAM-backed tmpfs
+.cargo/config.toml` in the worktree with `[build] target-dir =
+"$HOME/dream-<worktree-name>-disk"` and `[env] TMPDIR =
+"$HOME/dream-<worktree-name>-disk/tmp"`. Both directories live on the on-disk
+home filesystem, NOT `/tmp`: `/tmp` is a RAM-backed tmpfs
 and a full workspace target is ~40-60G, so building there eats
 active memory and parallel agents can exhaust it. This runs
 automatically via the `SessionStart` hook in
@@ -302,8 +305,9 @@ per-worktree only.
 
 **Pre-build guard:** every top-level `just` recipe that compiles Rust runs
 `scripts/check-worktree-cargo-target.sh` first. In an agent-pool slot it rejects
-a missing target, an in-worktree target, a RAM-backed target, or any path other
-than `$HOME/dream-slot-N-disk`. This catches the important failure mode where
+a missing target or scratch directory, an in-worktree or RAM-backed target, or
+paths other than `$HOME/dream-slot-N-disk` and its `tmp` child. This catches the
+important failure mode where
 `git rebase` replaces the assume-unchanged local config with the committed
 alias-only file. Repair it before building:
 
@@ -311,9 +315,10 @@ alias-only file. Repair it before building:
 bash scripts/init-worktree-cargo.sh
 ```
 
-Direct `cargo ...` commands cannot be intercepted by the repository. After a
+Direct `cargo ...` commands cannot be guarded by the task runner. After a
 rebase/reset, either use the guarded `just` entrypoints or run the repair/guard
-scripts explicitly before invoking Cargo.
+scripts before invoking Cargo. The generated Cargo config still supplies the
+on-disk `TMPDIR` to direct Cargo commands once repaired.
 
 **Manual invocation** (if the hook did not fire):
 
