@@ -18,7 +18,7 @@
 //!   `/proc/loadavg`; `cpu_sup:nprocs/0` -> the loadavg `/`-denominator.
 //! - `cpu_sup:util/0,1` -> `{Cpus, Busy, NonBusy, []}` (and the `detailed` /
 //!   `per_cpu` variants) computed as a delta over `/proc/stat` per-CPU jiffy
-//!   counters (`crate::util`; each VM owns an independent previous sample).
+//!   counters (`crate::util`; each calling process owns its previous sample).
 //! - `memsup:get_system_memory_data/0` -> the `[{atom(), bytes}]` proplist
 //!   from `/proc/meminfo`; `memsup:get_memory_data/0` ->
 //!   `{Total, Allocated, undefined}`; `memsup:get_os_wordsize/0` -> 64.
@@ -57,11 +57,13 @@ pub use disksup::{
     usage_from_statvfs,
 };
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, OS_MON_MODULES};
-pub use nif::{OsMonitorEnv, config_from_env, memsup_memory_data_tuple};
+pub use nif::{OsMonitorEnv, config_from_env, cpu_sup_util_for_process, memsup_memory_data_tuple};
 pub use proc::{
     CpuStat, LoadAvg, MemInfo, parse_loadavg, parse_meminfo, parse_proc_stat, read_loadavg,
     read_meminfo, read_proc_stat, sunify,
 };
 pub use util::{
-    UtilResult, UtilValue, sample as sample_util, sample_snapshot as sample_util_snapshot, util_rel,
+    UtilResult, UtilValue, sample as sample_util, sample_snapshot as sample_util_snapshot,
+    sample_snapshot_with_previous as sample_util_snapshot_with_previous,
+    sample_with_previous as sample_util_with_previous, util_rel,
 };

@@ -48,8 +48,8 @@ Depends downward on:
 - `dreamvm-error` (layer 5) -- `Exception`, `BifReturn`, `BifFn`.
 - `dreamvm-bif-traits` (layer 5) -- `BifRef`, `BifResolver`.
 - `dreamvm-bif-macro` (layer 5) -- the `#[bif]` attribute macro (ADR 0003).
-- `dreamvm-resources` (layer 5) -- typed CPU counters and baseline access
-  through the existing current-VM context.
+- `dreamvm-resources` (layer 5) -- typed CPU counters, sampling generation, and
+  direct-dispatch fallback state through the current-VM context.
 - `erly-symbols` + `inventory` -- required by the `#[bif]` macro expansion.
 
 ## Public surface
@@ -80,7 +80,7 @@ exported via `BIF_REGISTRY` / `BifTable` (the same shape as
 aggregate `dreamvm-bif-erlang::BifTable` by `dreamvm::build_bif_table`.
 `OS_MON_MODULES` lists the recognised modules for the interp intercept.
 
-Landed (O-2..O-5):
+Supported metrics:
 
 - `cpu_sup:avg1/0`, `avg5/0`, `avg15/0` -> `round(LoadN * 256)`
   (`cpu_sup.erl::sunify/1`), `LoadN` from `/proc/loadavg` fields 1-3.
@@ -91,11 +91,12 @@ Landed (O-2..O-5):
   jiffy counters (`cpu_sup.erl::cpu_util_diff/2` + `cpu_util_rel/3`;
   busy = user+nice_user+kernel+hard_irq+soft_irq, non_busy =
   wait+idle+steal). `util/0` returns the bare `Busy` percentage. The
-  previous-sample state belongs to the current VM's typed `OsMonitorState`. A
-  `#[bif]` body does not carry the caller pid, so callers within that VM
-  share one delta window; independent VMs do not affect each other. The
-  first call diffs against an empty
-  snapshot (since-boot, OTP's documented garbage first value). The
+  interpreter keeps the previous sample on the calling process, matching OTP's
+  monitored per-pid state without a separate registry. The sample follows
+  scheduler migration, drops on process exit, and resets after an `os_mon`
+  restart. Direct BIF-table calls use the current VM's typed `OsMonitorState`
+  as a compatibility fallback. The first call diffs against an empty snapshot
+  (since-boot, OTP's documented garbage first value). The
   detailed state-list order matches OTP's prepend order exactly:
   busy `[soft_irq, hard_irq, kernel, nice_user, user]`, non_busy
   `[steal, idle, wait]` (`cpu_sup.erl::port_receive_cpu_util_entries`).
@@ -154,7 +155,7 @@ Landed (O-2..O-5):
   almost-full percentage. Values initialize from the `os_mon` application
   environment and remain isolated per VM.
 
-Landed (O-6 -- the `:os_mon` application no-op):
+Application startup:
 
 - `os_mon:init/1` -> `{ok, {{one_for_one, 4, 3600}, []}}`. This is the
   supervisor callback `os_mon:start/2` invokes via
@@ -203,10 +204,10 @@ project (`docs/design/os-mon.md`, Decision 4).
 
 ## Test strategy
 
-Every shape claim is driven through the **registered MFA** via
+Every return-shape claim is driven through the **registered MFA** via
 `BifTable::dispatch` -- the exact path the interp intercept takes --
 never an inner helper with a self-invented shape (the test-discipline
-anti-pattern). Two tiers:
+anti-pattern). The tests cover:
 
 - **Snapshot-deterministic** (`src/proc.rs`, `src/util.rs`,
   `src/disksup.rs` unit tests): a captured `/proc/loadavg` /
@@ -219,10 +220,14 @@ anti-pattern). Two tiers:
   -- the same bytes a real OTP node's parser would consume yield the
   same terms, no fabricated shape because the values are recomputed from
   a fixed input.
+- **Caller ownership** (`dreamvm-interp` unit tests): two interpreter processes
+  consume different counter sequences and retain independent delta windows.
+  Process-owned storage makes exit cleanup automatic rather than relying on a
+  pid-keyed side table.
 - **VM isolation** (`dreamvm-sched/tests/vm_os_mon_isolation.rs`): two
-  schedulers consume alternating parsed CPU-counter snapshots with different
-  first-sample values and delta windows. Dropping one scheduler and creating a
-  replacement proves the old baseline is not retained.
+  schedulers exercise the direct-dispatch fallback and configuration with
+  separate `OsMonitorState` handles. Dropping one scheduler and creating a
+  replacement proves the old VM state is not retained.
 - **Invariant-range** (`tests/os_mon_dispatch.rs`): drives the live
   registered MFAs on the host. Load/memory values drift, so these pin
   the SHAPE and invariant RANGES, not exact equality: `avg1` is a
@@ -239,14 +244,6 @@ anti-pattern). Two tiers:
   non-empty list of `{string, KiBTotal>0, 0..=100}` with the root mount
   `"/"` present; an invalid `get_disk_info(Path)` returns the zeroed
   `[{Path,0,0,0}]` dummy shape.
-
-## Known deviations from OTP
-
-- **`cpu_sup:util` is keyed per VM, not per caller.** OTP's `cpu_sup` keeps
-  the previous `/proc/stat` snapshot per calling pid in a monitored table.
-  DREAM's native BIF lacks caller context, so callers within one VM share that
-  VM's `OsMonitorState`. Independent VMs have separate first-sample and delta
-  windows. Full parity requires a process-aware BIF and pid-keyed sampler.
 
 ## Out of scope
 

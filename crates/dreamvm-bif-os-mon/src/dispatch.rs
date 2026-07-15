@@ -80,7 +80,7 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_cpu_sup_nprocs_0_shim,
     },
     // cpu_sup -- utilization deltas over /proc/stat (cpu_sup.erl cpu_util_diff
-    // / cpu_util_rel; one baseline per VM -- see crate::util).
+    // / cpu_util_rel; one baseline per calling process -- see crate::util).
     BifEntry {
         module: "cpu_sup",
         function: "util",

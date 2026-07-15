@@ -2525,6 +2525,16 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// OTP: `erts/emulator/beam/bif.c` -- `put_2`, `get_1`, `erase_1`,
     /// `get_keys_0`, `get_keys_1`.
     pub pdict: Vec<(Term, Term)>,
+    /// Previous CPU-counter sample for this process's `cpu_sup:util/0,1` calls.
+    ///
+    /// OTP keys this state by the calling pid and removes it when that process
+    /// exits (`cpu_sup.erl::measurement_server_loop/1`). Keeping it directly on
+    /// the interpreter process gives DREAM the same ownership and cleanup: the
+    /// sample follows scheduler migration, survives hibernation (which retains
+    /// this process record), and drops with the process.
+    cpu_util_previous: Arc<[dreamvm_bif_os_mon::CpuStat]>,
+    /// `os_mon` service generation associated with [`Self::cpu_util_previous`].
+    cpu_util_generation: u64,
     /// Current cross-module dispatch module.
     ///
     /// Tracks the module that `cur_module` was set to during cross-module
@@ -8066,6 +8076,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             code_load_epoch: None,
             dispatch_module: None,
             pdict: Vec::new(),
+            cpu_util_previous: Arc::from(Vec::<dreamvm_bif_os_mon::CpuStat>::new()),
+            cpu_util_generation: u64::MAX,
             apply_fun_depth: 0,
             fr_regs: Vec::new(),
             failed_autoload: None,
@@ -16681,6 +16693,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .map(|i| self.process.x_regs[i].clone())
             .collect();
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+
+        // OTP's measurement server keeps one previous CPU snapshot per calling
+        // pid and drops it when that process dies. The registered BIF's VM-owned
+        // fallback cannot express that ownership, so runtime calls use the
+        // sample stored on this interpreter process. This path still charges the
+        // registered BIF cost and uses the same term-shaping helper as the BIF.
+        //
+        // OTP: lib/os_mon/src/cpu_sup.erl:332-345, 671-692.
+        if module_name == "cpu_sup" && func_name == "util" {
+            let generation = dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+                state.cpu_sample_generation()
+            });
+            if self.process.cpu_util_generation != generation {
+                self.process.cpu_util_previous =
+                    Arc::from(Vec::<dreamvm_bif_os_mon::CpuStat>::new());
+                self.process.cpu_util_generation = generation;
+            }
+            self.process
+                .charge_raw_reductions(bif_table.reduction_cost(bif_ref, &args));
+            let opts = (dest_arity == 1).then(|| &args[0]);
+            let outcome =
+                with_caught_dispatch(|| {
+                    match dreamvm_bif_os_mon::cpu_sup_util_for_process(
+                        opts,
+                        &mut self.process.cpu_util_previous,
+                    ) {
+                        Ok(value) => NativeOutcome::Return(value),
+                        Err(exception) => NativeOutcome::Except(exception),
+                    }
+                });
+            self.process
+                .charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
+            return Some(match outcome {
+                NativeOutcome::Return(value) => self.finish_intercept_value(value, is_tail),
+                NativeOutcome::Except(exception) => Err(InterpError::Exception(exception)),
+                _ => unreachable!("cpu_sup utilization sampling is synchronous"),
+            });
+        }
 
         // `memsup:get_memory_data/0`'s `Worst` element is the live process
         // holding the most memory (`{WorstPid, Bytes}`) -- a process-table scan
@@ -29905,6 +29955,99 @@ mod tests {
 
     fn off(term: Term) -> dreamvm_term::OffHeapTerm {
         dreamvm_term::OffHeapTerm::detach(&term)
+    }
+
+    #[test]
+    fn cpu_util_samples_belong_to_the_calling_process() {
+        fn cpu(user: u64, idle: u64) -> dreamvm_bif_os_mon::CpuStat {
+            dreamvm_bif_os_mon::CpuStat {
+                id: 0,
+                user,
+                idle,
+                ..dreamvm_bif_os_mon::CpuStat::default()
+            }
+        }
+
+        fn busy(result: dreamvm_bif_os_mon::UtilResult) -> f64 {
+            let dreamvm_bif_os_mon::UtilResult::One(desc) = result else {
+                panic!("aggregate sample must return one descriptor");
+            };
+            let dreamvm_bif_os_mon::UtilValue::Summed(value) = desc.busy else {
+                panic!("plain aggregate must return a summed busy value");
+            };
+            value
+        }
+
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
+        let mut caller_a = Process::new(Pid::new(erly_symbols::Pid::new(node.clone(), 1, 0, 0)));
+        let mut caller_b = Process::new(Pid::new(erly_symbols::Pid::new(node, 2, 0, 0)));
+
+        let first_a = dreamvm_bif_os_mon::sample_util_snapshot_with_previous(
+            vec![cpu(100, 900)],
+            &mut caller_a.cpu_util_previous,
+            false,
+            false,
+        );
+        let first_b = dreamvm_bif_os_mon::sample_util_snapshot_with_previous(
+            vec![cpu(800, 200)],
+            &mut caller_b.cpu_util_previous,
+            false,
+            false,
+        );
+        assert!((busy(first_a) - 10.0).abs() < 1e-9);
+        assert!((busy(first_b) - 80.0).abs() < 1e-9);
+
+        let second_a = dreamvm_bif_os_mon::sample_util_snapshot_with_previous(
+            vec![cpu(200, 1_800)],
+            &mut caller_a.cpu_util_previous,
+            false,
+            false,
+        );
+        let second_b = dreamvm_bif_os_mon::sample_util_snapshot_with_previous(
+            vec![cpu(1_600, 400)],
+            &mut caller_b.cpu_util_previous,
+            false,
+            false,
+        );
+        assert!((busy(second_a) - 10.0).abs() < 1e-9);
+        assert!((busy(second_b) - 80.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cpu_util_dispatch_keeps_each_process_baseline_on_its_process() {
+        let atom_table = make_atom_table();
+        let cpu_sup = atom_table.intern("cpu_sup").unwrap();
+        let util = atom_table.intern("util").unwrap();
+        let module = minimal_module(vec![
+            Instruction::CallExt {
+                arity: 0,
+                dest: dreamvm_ir::ExtFunc {
+                    module: cpu_sup,
+                    function: util,
+                    arity: 0,
+                    bif_slot: None,
+                },
+            },
+            Instruction::Return,
+        ]);
+        let bif_table = BifTable::new();
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
+        let mut caller_a = Process::new(Pid::new(erly_symbols::Pid::new(node.clone(), 1, 0, 0)));
+        let mut caller_b = Process::new(Pid::new(erly_symbols::Pid::new(node, 2, 0, 0)));
+
+        run(&mut caller_a, &module, &bif_table, None).expect("caller A cpu_sup:util/0");
+        run(&mut caller_b, &module, &bif_table, None).expect("caller B cpu_sup:util/0");
+        assert!(!caller_a.cpu_util_previous.is_empty());
+        assert!(!caller_b.cpu_util_previous.is_empty());
+
+        let caller_b_baseline = Arc::clone(&caller_b.cpu_util_previous);
+        caller_a.ip = 0;
+        run(&mut caller_a, &module, &bif_table, None).expect("caller A second cpu_sup:util/0");
+
+        assert!(
+            Arc::ptr_eq(&caller_b.cpu_util_previous, &caller_b_baseline),
+            "dispatch for one caller must not replace another caller's baseline"
+        );
     }
 
     #[test]

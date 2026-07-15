@@ -675,6 +675,29 @@ fn util_result_term(r: &UtilResult) -> Term {
     }
 }
 
+/// Run `cpu_sup:util/0,1` against a calling process's previous sample.
+///
+/// The ordinary registered BIF remains useful for direct, off-interpreter
+/// dispatch. Runtime calls enter through the interpreter, which owns the
+/// caller's sample and uses this helper to match OTP's per-calling-process
+/// delta window.
+#[doc(hidden)]
+pub fn cpu_sup_util_for_process(
+    opts: Option<&Term>,
+    previous: &mut std::sync::Arc<[crate::CpuStat]>,
+) -> Result<Term, Exception> {
+    let (detailed, per_cpu) = match opts {
+        Some(opts) => parse_util_opts(opts)?,
+        None => (false, false),
+    };
+    match util::sample_with_previous(previous, detailed, per_cpu) {
+        Some(UtilResult::One(d)) if opts.is_none() => Ok(util_value_term(&d.busy)),
+        Some(result) => Ok(util_result_term(&result)),
+        None if opts.is_none() => Ok(Term::int(0)),
+        None => Ok(util_dummy()),
+    }
+}
+
 /// `cpu_sup:util() -> number()` -- the busy percentage of the `{all, Busy, _, _}`
 /// descriptor `util([])` returns (`cpu_sup.erl::util/0`). On a read failure
 /// returns `0` (the `Busy` of `dummy_reply`). Delta since the previous `util`

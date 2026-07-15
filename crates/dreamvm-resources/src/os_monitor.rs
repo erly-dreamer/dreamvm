@@ -1,10 +1,12 @@
 //! Typed per-VM state shared by OS-monitor BIFs.
 //!
-//! This module owns counters and baseline storage only. Reading host files and
-//! interpreting counter deltas remain the responsibility of
-//! `dreamvm-bif-os-mon`, keeping this foundation crate sans-I/O and free of
-//! OTP policy.
+//! This module owns the CPU-sampler generation, the direct-dispatch fallback
+//! baseline, and monitor configuration. Reading host files and interpreting
+//! counter deltas remain the responsibility of `dreamvm-bif-os-mon`, keeping
+//! this foundation crate sans-I/O and free of OTP policy. Normal interpreter
+//! calls keep their per-caller baseline on the interpreter process instead.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use num_bigint::BigInt;
@@ -79,6 +81,7 @@ struct ConfigState {
 #[derive(Default)]
 pub struct OsMonitorState {
     previous_cpu_snapshot: Mutex<Arc<[CpuCounters]>>,
+    cpu_sample_generation: AtomicU64,
     config: Mutex<ConfigState>,
 }
 
@@ -95,8 +98,13 @@ impl OsMonitorState {
     /// Install application-environment settings and mark `os_mon` running.
     pub fn start_config(&self, config: OsMonitorConfig) {
         let mut state = self.config_state();
+        let starting = !state.running;
         state.values = config;
         state.running = true;
+        drop(state);
+        if starting {
+            self.reset_cpu_samples();
+        }
     }
 
     /// Cache settings used by OTP's pre-start getter fallback.
@@ -113,6 +121,16 @@ impl OsMonitorState {
     /// application environment before returning them.
     pub fn stop_config(&self) {
         self.config_state().running = false;
+        self.reset_cpu_samples();
+    }
+
+    /// Generation of the active `cpu_sup` sampling service.
+    ///
+    /// Process-owned samplers reset their previous snapshot when this changes,
+    /// matching OTP's fresh measurement server after an `os_mon` restart.
+    #[must_use]
+    pub fn cpu_sample_generation(&self) -> u64 {
+        self.cpu_sample_generation.load(Ordering::Acquire)
     }
 
     /// Whether the native configuration service has been initialized.
@@ -218,5 +236,57 @@ impl OsMonitorState {
         self.config
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn reset_cpu_samples(&self) {
+        let mut previous = self
+            .previous_cpu_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *previous = Arc::from(Vec::<CpuCounters>::new());
+        self.cpu_sample_generation.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(user: u64) -> Arc<[CpuCounters]> {
+        Arc::from(vec![CpuCounters {
+            id: 0,
+            user,
+            ..CpuCounters::default()
+        }])
+    }
+
+    #[test]
+    fn service_restart_resets_cpu_sampling_generation_and_fallback() {
+        let state = OsMonitorState::default();
+        assert!(state.replace_cpu_snapshot(snapshot(10)).is_empty());
+
+        state.start_config(OsMonitorConfig::default());
+        assert_eq!(state.cpu_sample_generation(), 1);
+        assert!(state.replace_cpu_snapshot(snapshot(20)).is_empty());
+
+        state.start_config(OsMonitorConfig::default());
+        assert_eq!(
+            state.cpu_sample_generation(),
+            1,
+            "reapplying configuration to the running service is not a restart"
+        );
+        assert_eq!(
+            state.replace_cpu_snapshot(snapshot(30)).as_ref(),
+            snapshot(20).as_ref(),
+            "an idempotent start must preserve the active sampling baseline"
+        );
+
+        state.stop_config();
+        assert_eq!(state.cpu_sample_generation(), 2);
+        assert!(state.replace_cpu_snapshot(snapshot(40)).is_empty());
+
+        state.start_config(OsMonitorConfig::default());
+        assert_eq!(state.cpu_sample_generation(), 3);
+        assert!(state.replace_cpu_snapshot(snapshot(50)).is_empty());
     }
 }

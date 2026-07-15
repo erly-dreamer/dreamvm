@@ -7,11 +7,12 @@
 //! (`cpu_sup.erl::measurement_server_loop`'s `{?util, ...}` clause, the
 //! `{Client, Monitor, NewCpuUtil}` list in `#internal.util`).
 //!
-//! DREAM intercepts the public MFA below `cpu_sup`, so it currently shares one
-//! baseline among callers within a VM rather than keying by caller pid. Each VM
-//! owns an independent [`dreamvm_resources::os_monitor::OsMonitorState`]. The
-//! first call against that state diffs against zero, preserving OTP's
-//! documented garbage-first value.
+//! Runtime calls keep that baseline on the interpreter process, so it follows
+//! scheduler migration, survives hibernation, and is reclaimed on process
+//! exit. Direct BIF-table callers without an interpreter use the current VM's
+//! [`dreamvm_resources::os_monitor::OsMonitorState`] as a compatibility
+//! fallback. The first call diffs against zero, preserving OTP's documented
+//! garbage-first value.
 //!
 //! The diff + percentage math is a direct port of `cpu_util_diff/2` +
 //! `cpu_util_rel/3` (`cpu_sup.erl`): busy = user+nice_user+kernel+hard_irq+
@@ -286,6 +287,42 @@ pub fn sample(detailed: bool, per_cpu: bool) -> Option<UtilResult> {
     }
     let new = proc::read_proc_stat().ok()?;
     Some(sample_snapshot(new, detailed, per_cpu))
+}
+
+/// Read `/proc/stat` and advance a caller-owned previous sample.
+///
+/// The interpreter uses this path for `cpu_sup:util/0,1`, because OTP keeps a
+/// separate delta window for each calling process. Keeping the sample on the
+/// interpreter process also makes process exit reclaim it without a side
+/// registry or monitor callback.
+#[doc(hidden)]
+pub fn sample_with_previous(
+    previous: &mut std::sync::Arc<[CpuStat]>,
+    detailed: bool,
+    per_cpu: bool,
+) -> Option<UtilResult> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let new = proc::read_proc_stat().ok()?;
+    Some(sample_snapshot_with_previous(
+        new, previous, detailed, per_cpu,
+    ))
+}
+
+/// Advance a caller-owned sample using already parsed counters.
+///
+/// This is the deterministic counterpart to [`sample_with_previous`].
+#[doc(hidden)]
+pub fn sample_snapshot_with_previous(
+    new: Vec<CpuStat>,
+    previous: &mut std::sync::Arc<[CpuStat]>,
+    detailed: bool,
+    per_cpu: bool,
+) -> UtilResult {
+    let new = std::sync::Arc::<[CpuStat]>::from(new);
+    let old = std::mem::replace(previous, new.clone());
+    util_rel(&new, &old, detailed, per_cpu)
 }
 
 /// Sample a supplied `/proc/stat` parse result through the current VM state.

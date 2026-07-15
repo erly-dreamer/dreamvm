@@ -254,9 +254,9 @@ pub struct VmRegistries {
     /// Raw operating-system CA certificate bytes cached by this VM. Terms are
     /// rebuilt on demand for the calling process heap.
     pub cacerts: Arc<dreamvm_resources::cacerts_cache::CaCertsCache>,
-    /// CPU-counter sampling history owned by this VM. Synchronous BIFs borrow
-    /// it through the current-VM context; async samplers capture an explicit
-    /// clone rather than relying on scheduler-thread context.
+    /// OS-monitor settings, sampling generation, and off-interpreter fallback
+    /// state owned by this VM. Runtime CPU samples live on their calling
+    /// interpreter processes.
     pub os_monitor: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
     /// Socket-wire byte totals owned by this VM.
     pub io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,

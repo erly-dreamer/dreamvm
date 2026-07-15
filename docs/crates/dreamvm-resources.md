@@ -322,15 +322,17 @@ VM-owned handle.
 
 ## `os_monitor` -- typed per-VM monitoring state
 
-`OsMonitorState` owns the previous CPU-counter snapshot used for delta sampling
-and the mutable memsup/disksup configuration. `CpuCounters` and
+`OsMonitorState` owns the CPU-sampler generation, the fallback CPU-counter
+snapshot used by direct BIF-table dispatch, and mutable memsup/disksup
+configuration. The interpreter keeps the normal `cpu_sup:util/0,1` baseline on
+the calling process, matching OTP's per-pid ownership; the generation resets
+those baselines when the service stops and starts again. `CpuCounters` and
 `OsMonitorConfig` are the sans-I/O data models shared with the OS-monitor BIF
 crate. Host reads, parsing, validation, and OTP percentage policy stay above
 this foundation layer. `VmRegistries` owns an `Arc` to the state and carries it
-through the existing typed current-VM context, providing isolation without
-another thread-local registry or a type-erased service-locator slot.
-Direct no-scheduler tests use a thread-local standalone state; production BIFs
-resolve the `Arc` installed for the active VM.
+through the existing typed current-VM context. Direct no-scheduler tests use a
+thread-local standalone state; production BIFs resolve the `Arc` installed for
+the active VM.
 
 ## `io_accounting` -- per-VM wire-byte totals
 

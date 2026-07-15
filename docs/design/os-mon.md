@@ -68,11 +68,12 @@ are state/percentage lists. `per_cpu` returns one descriptor per CPU. The bare
 aggregate uses `all`; the detailed aggregate uses the ascending list of CPU
 indices, matching OTP's fold.
 
-Utilization is a delta over the previous sample. The first call after a VM
-starts measures counters since boot and should be treated as a priming sample,
-as OTP documents. OTP keeps a baseline per calling pid. DREAM currently keeps
-one baseline per VM, so independent VMs are isolated but callers inside one VM
-share a sampling window.
+Utilization is a delta over the calling process's previous sample. The first
+call by a process measures counters since boot and should be treated as a
+priming sample, as OTP documents. The sample follows that process when it moves
+between schedulers and is discarded when the process exits. Restarting
+`os_mon` resets the sampling generation, so every process primes again on its
+next call.
 
 ### Memory metrics
 
@@ -155,9 +156,9 @@ readers use those fallbacks on non-Linux hosts; platform-independent values
 such as the pointer width and default configuration getters remain available.
 There is no native metrics backend for another operating system.
 
-The CPU sampling baseline and mutable service configuration live in
-`VmRegistries::os_monitor`. Both are discarded with the VM, so independently
-embedded VMs do not share sampling windows or settings.
+Each interpreter process owns its CPU sampling baseline. The current sampling
+generation and mutable service configuration live in
+`VmRegistries::os_monitor`. Independent VMs do not share samples or settings.
 
 Configuration starts from the `os_mon` application environment. Invalid values
 fall back per key to OTP's defaults. Setters validate even before the
@@ -168,7 +169,6 @@ percentage, while disksup's threshold rounds.
 
 ## Current limitations
 
-- CPU utilization uses one previous sample per VM rather than one per caller.
 - The empty supervisor does not register the OTP service processes or run their
   periodic checks. Code that observes those processes differs from OTP.
 - Memory and disk alarms are not sent to `alarm_handler`.
@@ -184,16 +184,18 @@ The main ownership points are:
   `/proc` parsers, utilization math, disk enumeration, term builders, and MFA
   registry.
 - [`dreamvm-interp::try_intercept_os_mon`](../../crates/dreamvm-interp/src/lib.rs)
-  performs interpreter interception and supplies the largest-process result for
-  `memsup:get_memory_data/0`.
+  performs interpreter interception, owns each process's CPU sample, and
+  supplies the largest-process result for `memsup:get_memory_data/0`.
 - [`VmRegistries::os_monitor`](../../crates/dreamvm-bif-erlang/src/vm_registries.rs)
-  owns the per-VM CPU baseline and service settings, whose typed storage lives in
-  [`dreamvm-resources`](../../crates/dreamvm-resources/src/os_monitor.rs).
+  owns the sampling generation and service settings, whose typed storage lives
+  in [`dreamvm-resources`](../../crates/dreamvm-resources/src/os_monitor.rs).
 - [`os_mon_callback_probe.rs`](../../crates/dreamvm/tests/os_mon_callback_probe.rs)
   starts the application and drives the monitoring call sequence used by
   LiveDashboard through the full loader, interpreter, and native-dispatch path.
+- The interpreter unit regression proves that two calling processes keep
+  independent CPU windows.
 - [`vm_os_mon_isolation.rs`](../../crates/dreamvm-sched/tests/vm_os_mon_isolation.rs)
-  proves that CPU baselines do not cross VM boundaries.
+  covers the direct-dispatch fallback and VM configuration isolation.
 
 For compatibility research, use the OTP version pinned in `mise.toml`. The
 relevant upstream sources are:
@@ -213,5 +215,6 @@ cargo test -p dreamvm --test os_mon_callback_probe
 ```
 
 The first command covers fixed snapshots and live invariant checks. The second
-covers VM ownership. The third is the end-to-end application and callback
-probe. Use `just gate` before committing workspace changes.
+covers the direct-dispatch fallback and VM configuration. The third is the
+end-to-end application and callback probe. Use `just gate` before committing
+workspace changes.

@@ -40,6 +40,7 @@ thread while waiting for I/O, another process, or module loading.
 - the current module and instruction offset;
 - return, catch, trace, and exception state;
 - the mailbox cursor and pending higher-order-BIF continuations;
+- the previous CPU sample used by that process's `cpu_sup:util/0,1` calls;
 - reductions, receive timers, hibernation state, and scheduler handoff data.
 
 `Process` is the ordinary `LatencyPolicy` specialization. The scheduler keeps
