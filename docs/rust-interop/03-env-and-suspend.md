@@ -208,8 +208,7 @@ moving a process-heap view to another thread.
 
 Fiber receives return `Delivery<T>` values that own detached storage. Decoded
 protocol values use the owned `Decode` trait. `Down` and `Exit` reasons carry
-owned `OffHeapTerm` values, and `Delivery::Foreign` retains the original owned
-term.
+`OwnedTerm` values, and `Delivery::Foreign` retains the original owned term.
 
 `Delivery::as_foreign_term()` returns `Some(TermRef<'_>)` only for the `Foreign` arm.
 That view borrows the `Delivery`, not the fiber or a process heap, so it remains

@@ -7,7 +7,8 @@
 
 use dreamvm_bif_traits::KernelMask;
 use dreamvm_messaging::{Delivery, NodeDownReason, NodeType, classify, classify_with_kernel};
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_nif::OwnedTerm;
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 const TRANSCRIPT: &[u8] = include_bytes!("fixtures/messaging_oracle.etf");
@@ -66,7 +67,7 @@ fn gen_call_from_and_tag(message: &Term) -> (&Term, &Term) {
 fn assert_gen_call(transcript: &Term, name: &str, expected_tag: &str) {
     let envelope = entry(transcript, name);
     let (caller, original_tag) = gen_call_from_and_tag(envelope);
-    let Delivery::Call { msg, from } = classify::<Atom>(OffHeapTerm::detach(envelope)) else {
+    let Delivery::Call { msg, from } = classify::<Atom>(OwnedTerm::from_raw(envelope)) else {
         panic!("{name} must classify as a call");
     };
     assert_eq!(msg, request_atom(), "{name} payload");
@@ -130,11 +131,11 @@ fn otp_gen_reply_tags_classify_and_reply_without_losing_identity() {
 fn otp_pg_deltas_keep_the_monitor_subscription_and_member_identity() {
     let transcript = transcript();
     let join = classify_with_kernel::<Atom>(
-        OffHeapTerm::detach(entry(&transcript, "pg_join")),
+        OwnedTerm::from_raw(entry(&transcript, "pg_join")),
         KernelMask::PG,
     );
     let leave = classify_with_kernel::<Atom>(
-        OffHeapTerm::detach(entry(&transcript, "pg_leave")),
+        OwnedTerm::from_raw(entry(&transcript, "pg_leave")),
         KernelMask::PG,
     );
 
@@ -165,11 +166,11 @@ fn otp_pg_deltas_keep_the_monitor_subscription_and_member_identity() {
 fn otp_node_events_decode_the_map_info_form() {
     let transcript = transcript();
     let up = classify_with_kernel::<Atom>(
-        OffHeapTerm::detach(entry(&transcript, "nodeup")),
+        OwnedTerm::from_raw(entry(&transcript, "nodeup")),
         KernelMask::NODES,
     );
     let down = classify_with_kernel::<Atom>(
-        OffHeapTerm::detach(entry(&transcript, "nodedown")),
+        OwnedTerm::from_raw(entry(&transcript, "nodedown")),
         KernelMask::NODES,
     );
 

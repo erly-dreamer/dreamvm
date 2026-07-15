@@ -51,14 +51,15 @@ reply.
 
 ## Ownership and suspension
 
-Every `Delivery<T>` owns its data. `Foreign`, `Down`, and `Exit` contain
-detached `OffHeapTerm` values rather than borrows into a movable process heap.
-A native process can therefore keep a delivery across a cooperative suspension
-or move it to another task when `T` is `Send`.
+Every `Delivery<T>` owns its data. `Foreign`, `Down`, `Exit`, and pg group
+values use the application-facing `OwnedTerm` rather than borrowing from a
+movable process heap. A native process can therefore keep a delivery across a
+cooperative suspension or move it to another task when `T` is `Send`.
 
 `Delivery::as_foreign_term()` returns a `TermRef` only for
-`Delivery::Foreign`. Down and exit reasons are already exposed as owned
-fields; decoded variants contain `T`.
+`Delivery::Foreign`. Down and exit reasons are already exposed as `OwnedTerm`
+fields; decoded variants contain `T`. Unknown node-down reasons use the same
+owner through `NodeDownReason::Foreign`.
 
 Do not change `Delivery` to borrow from an `Env` or process heap. Doing so
 would make the ordinary receive, match, suspend, and resume flow unsound or

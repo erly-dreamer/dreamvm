@@ -7,7 +7,8 @@
 //! re-exports them alongside the decode-side [`NodeType`], [`NodeDownReason`],
 //! and [`NodeInfo`] values.
 
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_nif::OwnedTerm;
+use dreamvm_term::{ReprView, Term};
 
 /// The visibility class a monitored node reports in its topology `Info`
 /// (`net_kernel:monitor_nodes/2`'s `node_type`).
@@ -39,7 +40,7 @@ pub enum NodeDownReason {
     /// was malformed.
     ConnectionClosed,
     /// An unrecognised reason, its original term intact.
-    Foreign(OffHeapTerm),
+    Foreign(OwnedTerm),
 }
 
 impl NodeDownReason {
@@ -50,7 +51,7 @@ impl NodeDownReason {
             Some("net_tick_timeout") => NodeDownReason::NetTickTimeout,
             Some("send_net_tick_failed") => NodeDownReason::SendNetTickFailed,
             Some("connection_closed") => NodeDownReason::ConnectionClosed,
-            _ => NodeDownReason::Foreign(OffHeapTerm::detach(term)),
+            _ => NodeDownReason::Foreign(OwnedTerm::from_raw(term)),
         }
     }
 }

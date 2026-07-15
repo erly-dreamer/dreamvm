@@ -28,10 +28,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use dreamvm_error::{Exception, MailboxAwait, MailboxAwaitEvent, NativeOutcome};
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
 use dreamvm_messaging::{Delivery, classify};
-use dreamvm_nif::{Decode, Encode, TermBuilder, TermRef as NifTermRef};
+use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder, TermRef as NifTermRef};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as TermPid, Ref as TermRef, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as TermPid, Ref as TermRef, ReprView, Term};
 
 // --- the protocol -----------------------------------------------------------
 
@@ -244,7 +244,7 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
         .get(&server)
         .and_then(|p| p.inbox.peek_all().first().cloned())
         .expect("server received the request");
-    let from = match classify::<Ping>(OffHeapTerm::detach(&inbound)) {
+    let from = match classify::<Ping>(OwnedTerm::from_raw(&inbound)) {
         Delivery::Call { msg, from } => {
             assert_eq!(msg, Ping { seq: 7 }, "classify decodes the typed request");
             from

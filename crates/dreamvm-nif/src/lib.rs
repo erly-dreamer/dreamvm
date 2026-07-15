@@ -231,6 +231,27 @@ impl OwnedTerm {
         Self(OffHeapTerm::detach(term))
     }
 
+    /// Wrap detached VM storage without copying it.
+    ///
+    /// This is a cross-crate implementation seam. Application code should
+    /// construct owned values with [`OwnedTerm::encode`] or
+    /// [`OwnedTerm::encode_owned`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_off_heap(term: OffHeapTerm) -> Self {
+        Self(term)
+    }
+
+    /// Return the detached VM storage without copying it.
+    ///
+    /// This is a cross-crate implementation seam for runtime channels whose
+    /// internal storage predates the public [`OwnedTerm`] facade.
+    #[doc(hidden)]
+    #[inline]
+    pub fn into_off_heap(self) -> OffHeapTerm {
+        self.0
+    }
+
     /// Return the VM-internal term at a cross-crate implementation seam.
     #[doc(hidden)]
     #[inline]

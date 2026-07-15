@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (153 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (158 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -106,7 +106,7 @@ requires every prelude item to have a tiered named-module owner.
 | `TermBuilder` | `dreamvm-nif` |
 | `TermRef` | `dreamvm-nif` |
 
-### `dreamvm_native::messaging` -- tier `experimental` (10 items)
+### `dreamvm_native::messaging` -- tier `experimental` (15 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -114,12 +114,17 @@ requires every prelude item to have a tiered named-module owner.
 | `Dest` | `dreamvm-messaging` |
 | `DestError` | `dreamvm-messaging` |
 | `IntoDest` | `dreamvm-messaging` |
-| `OffHeapTerm` | `dreamvm-messaging` |
+| `KernelMask` | `dreamvm-messaging` |
+| `NodeDownReason` | `dreamvm-messaging` |
+| `NodeInfo` | `dreamvm-messaging` |
+| `NodeType` | `dreamvm-messaging` |
 | `ReplyError` | `dreamvm-messaging` |
 | `ReplyScopeError` | `dreamvm-messaging` |
 | `ReplyTo` | `dreamvm-messaging` |
 | `Request` | `dreamvm-messaging` |
+| `Sig` | `dreamvm-messaging` |
 | `classify` | `dreamvm-messaging` |
+| `classify_with_kernel` | `dreamvm-messaging` |
 
 ### `dreamvm_native::env` -- tier `candidate` (1 item)
 

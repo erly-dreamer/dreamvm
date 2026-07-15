@@ -412,7 +412,7 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
             match ctx.recv::<i64>().await {
                 None => return Ok(()),
                 Some(Delivery::Exit { reason, .. }) => {
-                    let _ = tx.send(format!("{:?}", reason.as_term()));
+                    let _ = tx.send(format!("{:?}", reason.borrow()));
                     return Ok(());
                 }
                 Some(_) => {}
@@ -563,7 +563,7 @@ fn async_context_reports_dead_link_and_delivers_dead_monitor_down() {
             Some(Delivery::Down { mref, pid, reason }) => {
                 assert_eq!(mref, *monitor.as_ref());
                 assert_eq!(pid, absent_for_body);
-                assert!(format!("{:?}", reason.as_term()).contains("noproc"));
+                assert!(format!("{:?}", reason.borrow()).contains("noproc"));
             }
             _ => panic!("dead target monitor must immediately deliver DOWN"),
         }

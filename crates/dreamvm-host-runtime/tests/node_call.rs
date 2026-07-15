@@ -17,9 +17,9 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode};
+use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
+use dreamvm_term::{AtomIndex, Term};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
@@ -41,7 +41,7 @@ impl AtomLowerer for TableLowerer<'_> {
 
 /// A `{via, Module, Name}` destination for the committed resolver fixture.
 fn via_dest(module: &str, target: &erly_symbols::Pid) -> NodeDest {
-    let name_term = OffHeapTerm::detach(&Term::tuple(vec![
+    let name_term = OwnedTerm::from_raw(&Term::tuple(vec![
         Term::pid(dreamvm_term::Pid::new(target.clone())),
         Term::atom_indexed(AtomIndex::pack(atom("resolver_probe"), 0, 0)),
     ]));
@@ -680,9 +680,7 @@ fn call_to_an_unresolved_global_dest_is_a_typed_error() {
     // `{global, Name}` needs an off-VM resolver (a follow-on) -- a typed error,
     // not a hang.
     let outcome: Result<i64, CallError> = vm.node().call_blocking(
-        NodeDest::Global(dreamvm_term::OffHeapTerm::detach(
-            &dreamvm_term::Term::atom_indexed(dreamvm_term::AtomIndex::pack(atom("svc"), 0, 0)),
-        )),
+        NodeDest::global(atom("svc")),
         SumReq { a: 1, b: 1 },
         std::time::Duration::from_secs(2),
     );

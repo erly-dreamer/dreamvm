@@ -19,7 +19,7 @@ use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{DistSendTarget, ExitReason, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 use erly_symbols::Mfa;
 
 // --- the protocol -----------------------------------------------------------
@@ -322,7 +322,7 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
 
     // The server unwraps the request with the REAL classify and answers through
     // the REAL ReplyTo wire (plain form -> the caller pid).
-    let from = match classify::<Ping>(OffHeapTerm::detach(&envelope)) {
+    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope)) {
         Delivery::Call { msg, from } => {
             assert_eq!(msg, Ping { seq: 7 }, "classify decodes the typed request");
             from
@@ -919,7 +919,7 @@ fn fiber_remote_registered_call_matches_name_target_down() {
         FiberFuture::from_body(build("remote-registered-down"), move |fib| {
             match fib.call(destination, Ping { seq: 9 }, Deadline::infinity()) {
                 Err(CallError::ServerDown(reason)) => assert!(
-                    matches!(reason.as_term().view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
+                    matches!(reason.borrow().raw().view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
                 ),
                 other => panic!("expected noconnection ServerDown, got {other:?}"),
             }
@@ -1134,7 +1134,7 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
         FiberFuture::from_body(build("remote-down"), move |fib| {
             match fib.call(remote_for_body, Ping { seq: 9 }, Deadline::infinity()) {
                 Err(CallError::ServerDown(reason)) => assert!(
-                    matches!(reason.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection")
+                    matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection")
                 ),
                 other => panic!("expected noconnection ServerDown, got {other:?}"),
             }
@@ -1185,7 +1185,7 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
         FiberFuture::from_body(build("remote-exit"), move |fib| {
             match fib.call(remote_for_body, Ping { seq: 12 }, Deadline::infinity()) {
                 Err(CallError::ServerDown(reason)) => assert!(
-                    matches!(reason.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown")
+                    matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown")
                 ),
                 other => panic!("expected remote ServerDown(shutdown), got {other:?}"),
             }
@@ -1295,7 +1295,7 @@ fn answer(sched: &mut Scheduler, server: &erly_symbols::Pid, client: &erly_symbo
         .get(server)
         .and_then(|p| p.inbox.peek_all().first().cloned())
         .expect("the server received a $gen_call envelope");
-    let from = match classify::<Ping>(OffHeapTerm::detach(&envelope)) {
+    let from = match classify::<Ping>(OwnedTerm::from_raw(&envelope)) {
         Delivery::Call { msg, from } => {
             assert_eq!(msg, Ping { seq: 7 });
             from

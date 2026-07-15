@@ -121,9 +121,8 @@ pub enum CallError {
     /// The destination is not supported by the fiber call path.
     Unroutable(UnroutableDest),
     /// The server could not be monitored (`noproc` or `noconnection`), or it
-    /// exited mid-call carrying `reason` (the gen_call `DOWN`). The reason term
-    /// is owned (detached off-heap).
-    ServerDown(OffHeapTerm),
+    /// exited mid-call carrying `reason` (the gen_call `DOWN`).
+    ServerDown(OwnedTerm),
     /// The reply arrived but did not decode into `R::Reply` (a protocol
     /// mismatch -- the server answered a shape the caller does not expect).
     Decode(dreamvm_nif::ConvError),
@@ -259,7 +258,7 @@ pub struct Fiber<'y> {
 
 impl<'y> Fiber<'y> {
     fn classify<T: Decode>(&self, term: Term) -> Delivery<T> {
-        let term = OffHeapTerm::detach(&term);
+        let term = OwnedTerm::from_raw(&term);
         match channel::reply_scope() {
             Some(scope) => classify_with_kernel_scoped(term, self.kernel_mask, &scope),
             None => classify_with_kernel(term, self.kernel_mask),
@@ -436,12 +435,12 @@ impl<'y> Fiber<'y> {
         let desire = match dest.into_dest() {
             Dest::Global(name) => Desire::ResolveSend {
                 module: erly_symbols::Atom::known("global"),
-                name,
+                name: name.into_off_heap(),
                 msg: OffHeapTerm::detach(&msg),
             },
             Dest::Via(module, name) => Desire::ResolveSend {
                 module,
-                name,
+                name: name.into_off_heap(),
                 msg: OffHeapTerm::detach(&msg),
             },
             dest => Desire::Send {
@@ -652,11 +651,13 @@ impl<'y> Fiber<'y> {
         let reply = match dest.into_dest() {
             Dest::Global(name) => self.resolved_gen_call_raw(
                 erly_symbols::Atom::known("global"),
-                name,
+                name.into_off_heap(),
                 req,
                 deadline,
             )?,
-            Dest::Via(module, name) => self.resolved_gen_call_raw(module, name, req, deadline)?,
+            Dest::Via(module, name) => {
+                self.resolved_gen_call_raw(module, name.into_off_heap(), req, deadline)?
+            }
             dest => {
                 let server = self
                     .call_dest_to_term(dest)
@@ -710,7 +711,7 @@ impl<'y> Fiber<'y> {
     fn gen_call_resume(&mut self) -> Result<Term, CallError> {
         match channel::take_resume() {
             Resume::Message(reply) => Ok(reply),
-            Resume::CallFailed(reason) => Err(CallError::ServerDown(OffHeapTerm::detach(&reason))),
+            Resume::CallFailed(reason) => Err(CallError::ServerDown(OwnedTerm::from_raw(&reason))),
             Resume::CallUnroutable => Err(CallError::Unroutable(UnroutableDest)),
             Resume::TimedOut => Err(CallError::Timeout),
             other => unreachable!(
@@ -1202,7 +1203,7 @@ mod tests {
     }
 
     /// The GC-roots invariant (`03`): everything a suspended fiber's stack holds
-    /// across a suspend is OWNED (a detached `Delivery`/`OffHeapTerm`), never a
+    /// across a suspend is owned (a detached `Delivery`/`OwnedTerm`), never a
     /// collectable heap reference. Here a `Delivery` recv'd BEFORE a sleep is
     /// borrowed AFTER the resume -- its detached backing is intact across the
     /// park, which is the invariant's directly observable form (a moving
@@ -1220,7 +1221,7 @@ mod tests {
             match held {
                 Delivery::Foreign(t) => {
                     assert!(
-                        matches!(t.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "kept"),
+                        matches!(t.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "kept"),
                         "the held Foreign delivery must survive the suspend intact"
                     );
                     Ok(normal_result_term())

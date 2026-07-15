@@ -1,8 +1,8 @@
 //! Decode received terms into typed mailbox deliveries.
 
 use dreamvm_bif_traits::{KernelMask, Sig};
-use dreamvm_nif::{Decode, TermRef};
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_nif::{Decode, OwnedTerm, TermRef};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::kernel::NodeInfo;
@@ -10,7 +10,7 @@ use crate::reply::{ReplyScope, ReplyTo};
 
 /// A received message after classifying its OTP envelope.
 ///
-/// The term-bearing variants own detached [`OffHeapTerm`] values. A delivery
+/// The term-bearing variants own detached [`OwnedTerm`] values. A delivery
 /// may therefore live across a cooperative suspension without borrowing from a
 /// process heap. [`Foreign`](Delivery::Foreign) preserves any message that did
 /// not decode as `T`, so protocol enums do not need their own catch-all variant.
@@ -39,15 +39,15 @@ pub enum Delivery<T> {
         mref: Ref,
         /// The pid that went down.
         pid: Pid,
-        /// The exit reason (owned, detached off-heap).
-        reason: OffHeapTerm,
+        /// The complete exit reason.
+        reason: OwnedTerm,
     },
     /// A `{'EXIT', Pid, Reason}` link exit (delivered to a `trap_exit` process).
     Exit {
         /// The pid that exited.
         pid: Pid,
-        /// The exit reason (owned, detached off-heap).
-        reason: OffHeapTerm,
+        /// The complete exit reason.
+        reason: OwnedTerm,
     },
     /// An OS signal the process trapped via `env.trap_signal` (the kernel
     /// `{notify, SigAtom}`). Only produced under [`KernelMask::SIGNALS`].
@@ -73,8 +73,8 @@ pub enum Delivery<T> {
     PgJoin {
         /// The subscription ref returned by `pg:monitor/2`.
         subscription: Ref,
-        /// The group (any term; owned off-heap).
-        group: OffHeapTerm,
+        /// The group, which may be any BEAM value.
+        group: OwnedTerm,
         /// The pids that joined.
         pids: Vec<Pid>,
     },
@@ -83,14 +83,14 @@ pub enum Delivery<T> {
     PgLeave {
         /// The subscription ref returned by `pg:monitor/2`.
         subscription: Ref,
-        /// The group (any term; owned off-heap).
-        group: OffHeapTerm,
+        /// The group, which may be any BEAM value.
+        group: OwnedTerm,
         /// The pids that left.
         pids: Vec<Pid>,
     },
     /// A term that matched neither an OTP envelope nor your protocol. The
     /// complete original term is retained.
-    Foreign(OffHeapTerm),
+    Foreign(OwnedTerm),
 }
 
 impl<T> Delivery<T> {
@@ -101,7 +101,7 @@ impl<T> Delivery<T> {
     #[inline]
     pub fn as_foreign_term(&self) -> Option<TermRef<'_>> {
         match self {
-            Delivery::Foreign(t) => Some(TermRef::new(t.as_term())),
+            Delivery::Foreign(t) => Some(t.borrow()),
             _ => None,
         }
     }
@@ -121,10 +121,10 @@ impl<T> Delivery<T> {
 /// - `{'EXIT', Pid, Reason}` -> [`Exit`](Delivery::Exit).
 /// - anything else: `Msg` decodes as `T` -> [`Info`](Delivery::Info); a decode
 ///   miss -> [`Foreign`](Delivery::Foreign) with the complete original term.
-pub fn classify<T: Decode>(msg: OffHeapTerm) -> Delivery<T> {
+pub fn classify<T: Decode>(msg: OwnedTerm) -> Delivery<T> {
     // Decide from a borrow, but produce only owned values. That lets the
     // `Foreign` arm retain `msg` without a borrow conflict.
-    match decide::<T>(msg.as_term()) {
+    match decide::<T>(msg.borrow().raw()) {
         Decision::Call { msg: m, from } => Delivery::Call { msg: m, from },
         Decision::Cast(m) => Delivery::Cast(m),
         Decision::Info(m) => Delivery::Info(m),
@@ -152,11 +152,11 @@ pub fn classify<T: Decode>(msg: OffHeapTerm) -> Delivery<T> {
 /// A user protocol may therefore use a kernel-like tuple without it becoming a
 /// kernel event unless the process subscribed to that source. Calling
 /// `classify(msg)` is equivalent to using an empty mask.
-pub fn classify_with_kernel<T: Decode>(msg: OffHeapTerm, mask: KernelMask) -> Delivery<T> {
+pub fn classify_with_kernel<T: Decode>(msg: OwnedTerm, mask: KernelMask) -> Delivery<T> {
     // Kernel decisions carry only owned values. A miss leaves `msg` untouched
     // for the ordinary classifier.
     if !mask.is_empty()
-        && let Some(kernel) = decide_kernel::<T>(msg.as_term(), mask)
+        && let Some(kernel) = decide_kernel::<T>(msg.borrow().raw(), mask)
     {
         return kernel;
     }
@@ -169,7 +169,7 @@ pub fn classify_with_kernel<T: Decode>(msg: OffHeapTerm, mask: KernelMask) -> De
 /// [`classify`] or [`classify_with_kernel`] instead.
 #[doc(hidden)]
 pub fn classify_with_kernel_scoped<T: Decode>(
-    msg: OffHeapTerm,
+    msg: OwnedTerm,
     mask: KernelMask,
     scope: &ReplyScope,
 ) -> Delivery<T> {
@@ -228,7 +228,7 @@ fn decide_kernel<T>(term: &Term, mask: KernelMask) -> Option<Delivery<T>> {
             Some("leave") => false,
             _ => return None,
         };
-        let group = OffHeapTerm::detach(&elems[2]);
+        let group = OwnedTerm::from_raw(&elems[2]);
         let pids = decode_pid_list(&elems[3])?;
         return Some(if join {
             Delivery::PgJoin {
@@ -277,11 +277,11 @@ enum Decision<T> {
     Down {
         mref: Ref,
         pid: Pid,
-        reason: OffHeapTerm,
+        reason: OwnedTerm,
     },
     Exit {
         pid: Pid,
-        reason: OffHeapTerm,
+        reason: OwnedTerm,
     },
     Foreign,
 }
@@ -314,7 +314,7 @@ fn decide<T: Decode>(term: &Term) -> Decision<T> {
                 (Some(mref), Some(pid)) => Decision::Down {
                     mref: mref.inner().clone(),
                     pid: pid.inner().clone(),
-                    reason: OffHeapTerm::detach(&elems[4]),
+                    reason: OwnedTerm::from_raw(&elems[4]),
                 },
                 _ => info_or_foreign::<T>(term),
             }
@@ -323,7 +323,7 @@ fn decide<T: Decode>(term: &Term) -> Decision<T> {
         (3, Some("EXIT")) => match elems[1].as_pid() {
             Some(pid) => Decision::Exit {
                 pid: pid.inner().clone(),
-                reason: OffHeapTerm::detach(&elems[2]),
+                reason: OwnedTerm::from_raw(&elems[2]),
             },
             None => info_or_foreign::<T>(term),
         },

@@ -1,7 +1,7 @@
 //! Destination forms used by native sends and calls.
 
 use dreamvm_bif_traits::EnvOps;
-use dreamvm_term::OffHeapTerm;
+use dreamvm_nif::{Encode, OwnedTerm};
 use erly_symbols::{Atom, Pid};
 
 /// An OTP process destination.
@@ -21,19 +21,17 @@ pub enum Dest {
     Name(Atom),
     /// A name registered on a specific node (`{Name, Node}`).
     NameOnNode(Atom, Atom),
-    /// A `global`-registered name. A global name is any term, so it is carried
-    /// owned off-heap (`global:whereis_name/1`).
-    Global(OffHeapTerm),
+    /// A `global`-registered name. A global name may be any BEAM value.
+    Global(OwnedTerm),
     /// A `{via, Module, Name}` destination: `Module:whereis_name(Name)`
-    /// resolves it. `Name` is any term, carried owned off-heap.
-    Via(Atom, OffHeapTerm),
+    /// resolves it. `Name` may be any BEAM value.
+    Via(Atom, OwnedTerm),
 }
 
 /// Convert a value into a [`Dest`]. Implemented for the unambiguous shapes
 /// (`Pid`, `Atom`, `(Atom, Atom)`, and borrowed versions of those values or a
-/// `Dest`). Construct `{global, _}` and `{via, _, _}` explicitly with
-/// [`Dest::Global`] and [`Dest::Via`]; the conversion does not guess from tuple
-/// contents.
+/// `Dest`). Construct `{global, _}` and `{via, _, _}` with [`Dest::global`]
+/// and [`Dest::via`]; the conversion does not guess from tuple contents.
 pub trait IntoDest {
     /// Produce the destination.
     fn into_dest(self) -> Dest;
@@ -116,6 +114,22 @@ impl std::fmt::Display for DestError {
 impl std::error::Error for DestError {}
 
 impl Dest {
+    /// Address a process through `global:whereis_name/1`.
+    ///
+    /// The name is encoded once into an owned BEAM value and may have any
+    /// shape accepted by `global`.
+    pub fn global(name: impl Encode) -> Self {
+        Self::Global(OwnedTerm::encode_owned(name))
+    }
+
+    /// Address a process through `module:whereis_name/1`.
+    ///
+    /// The registry name is encoded once into an owned BEAM value and may
+    /// have any shape accepted by the registry module.
+    pub fn via(module: Atom, name: impl Encode) -> Self {
+        Self::Via(module, OwnedTerm::encode_owned(name))
+    }
+
     /// Resolve a directly addressable destination through the `Env` context.
     ///
     /// A [`Pid`](Dest::Pid) is returned unchanged, including a remote pid. A

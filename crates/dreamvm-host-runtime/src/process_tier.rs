@@ -560,7 +560,7 @@ impl AsyncCtx {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().await?;
         Some(classify_with_kernel_scoped::<T>(
-            raw,
+            OwnedTerm::from_off_heap(raw),
             self.kernel_mask,
             self.host_op_tx.reply_scope(),
         ))
@@ -576,7 +576,7 @@ impl AsyncCtx {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
             Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
-                raw,
+                OwnedTerm::from_off_heap(raw),
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
             )),
@@ -899,7 +899,7 @@ impl ThreadCtx {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().ok()?;
         Some(classify_with_kernel_scoped::<T>(
-            raw,
+            OwnedTerm::from_off_heap(raw),
             self.kernel_mask,
             self.host_op_tx.reply_scope(),
         ))
@@ -915,7 +915,7 @@ impl ThreadCtx {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
             Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
-                raw,
+                OwnedTerm::from_off_heap(raw),
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
             )),
@@ -935,7 +935,7 @@ impl ThreadCtx {
         self.ack.fire(InitAck::Ready);
         match self.inbound.recv_timeout(timeout) {
             Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
-                raw,
+                OwnedTerm::from_off_heap(raw),
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
             )),

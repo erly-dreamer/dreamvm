@@ -81,7 +81,7 @@ pid sends, and remote `{Name, Node}` destinations become `REG_SEND` operations.
 demonitor paths as BEAM code. A remote registered name stays a name target on
 `MONITOR_P`, `REG_SEND`, and `DEMONITOR_P`; DREAM does not invent a pid for it.
 A peer disconnect or remote process exit returns `CallError::ServerDown` with
-the owned BEAM reason; a deadline returns `CallError::Timeout`. A native-only
+the BEAM reason as an `OwnedTerm`; a deadline returns `CallError::Timeout`. A native-only
 runtime returns `CallError::Unroutable` for remote destinations because it has
 no distribution driver.
 

@@ -72,10 +72,9 @@ pub use request::Request;
 /// author reaches it through `dreamvm-messaging` like the rest of the surface.
 pub use dreamvm_bif_traits::{KernelMask, Sig};
 
-/// The detached term backing [`Delivery::Foreign`] and the `Down`/`Exit`
-/// reasons expose. Re-exported so matching those arms needs no direct
-/// `dreamvm-term` dependency.
-pub use dreamvm_term::OffHeapTerm;
+/// The application-facing owner for arbitrary BEAM values carried by
+/// deliveries and destinations.
+pub use dreamvm_nif::OwnedTerm;
 
 /// `#[derive(Request)]` with `#[reply(T)]` -- emits `impl Request` naming the
 /// associated `Reply` type. Re-exported from `dreamvm-nif-derive` so a protocol

@@ -23,10 +23,12 @@ use dreamvm_host_runtime::{
 #[cfg(feature = "beam")]
 use dreamvm_messaging::Dest;
 use dreamvm_messaging::{Delivery, Request};
+#[cfg(feature = "beam")]
+use dreamvm_nif::OwnedTerm;
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
 #[cfg(feature = "beam")]
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Term};
 use erly_symbols::Atom;
 
 #[cfg(feature = "beam")]
@@ -69,8 +71,8 @@ fn install_resolver_fixture(sched: &mut Scheduler, module: &str) {
 }
 
 #[cfg(feature = "beam")]
-fn resolver_name(pid: erly_symbols::Pid) -> OffHeapTerm {
-    OffHeapTerm::detach(&Term::tuple2(
+fn resolver_name(pid: erly_symbols::Pid) -> OwnedTerm {
+    OwnedTerm::from_raw(&Term::tuple2(
         Term::pid(DreamPid::new(pid)),
         Term::atom(atom("resolver_probe")),
     ))

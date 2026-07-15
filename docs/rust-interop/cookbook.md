@@ -15,9 +15,9 @@ next phase and classify them later:
 
 ```rust,ignore
 use std::collections::VecDeque;
-use dreamvm_native::messaging::{OffHeapTerm, classify};
+use dreamvm_native::messaging::classify;
 
-let mut later = VecDeque::<OffHeapTerm>::new();
+let mut later = VecDeque::<OwnedTerm>::new();
 
 while let Some(delivery) = ctx.recv::<Handshake>().await {
     match delivery {

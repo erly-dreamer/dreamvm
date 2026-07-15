@@ -81,7 +81,9 @@ consumer; it is not a requirement that every public item be glob-importable.
 - `codec` converts Rust values to and from BEAM terms. It owns the `Encode`,
   `Decode`, and `DecodeRef` facade paths and their derive macros.
 - `messaging` defines typed requests, deliveries, destinations, and reply
-  capabilities.
+  capabilities. Arbitrary foreign values, exit reasons, pg groups, registry
+  names, and unknown node-down reasons use the same `OwnedTerm` exposed by
+  `codec`.
 - `process` provides `Node`, VM-scoped `ProcessHandle` values, typed services,
   Rust supervisors, and the async, thread, and fiber process homes.
 - `embed` owns `Vm`, `VmConfig`, runtime ownership, named-node and

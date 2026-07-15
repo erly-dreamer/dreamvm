@@ -10,13 +10,13 @@
 
 use dreamvm_bif_traits::{BifProcess, Env};
 use dreamvm_error::Exception;
-use dreamvm_nif::{Decode, Encode};
-use dreamvm_term::{OffHeapTerm, Pid as TermPid, Ref as TermRef, ReprView, Term};
+use dreamvm_nif::{Decode, Encode, OwnedTerm};
+use dreamvm_term::{Pid as TermPid, Ref as TermRef, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 use crate::{
     Delivery, Dest, DestError, GenCallError, IntoDest, KernelMask, NodeDownReason, NodeType,
-    Request, Sig, classify, classify_with_kernel, gen_call_send,
+    Request, Sig, classify, classify_with_kernel, classify_with_kernel_scoped, gen_call_send,
 };
 
 // ---------------------------------------------------------------------------
@@ -122,8 +122,8 @@ fn gen_call_term(from_id: u32, tag_ref: u32, seq: u32, alias: bool) -> Term {
     Term::tuple3(atom_term("$gen_call"), from, b.finish())
 }
 
-fn detach(t: &Term) -> OffHeapTerm {
-    OffHeapTerm::detach(t)
+fn detach(t: &Term) -> OwnedTerm {
+    OwnedTerm::from_raw(t)
 }
 
 // ---------------------------------------------------------------------------
@@ -192,7 +192,7 @@ fn classify_down_carries_ref_pid_reason() {
             assert_eq!(mref, erl_ref(11));
             assert_eq!(pid, erl_pid(9));
             assert!(
-                matches!(reason.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "boom")
+                matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "boom")
             );
         }
         _ => panic!("a process DOWN must classify as Down"),
@@ -207,7 +207,7 @@ fn classify_exit_carries_pid_reason() {
         Delivery::Exit { pid, reason } => {
             assert_eq!(pid, erl_pid(3));
             assert!(
-                matches!(reason.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown")
+                matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown")
             );
         }
         _ => panic!("an EXIT must classify as Exit"),
@@ -232,7 +232,7 @@ fn classify_undecodable_message_preserves_the_foreign_term() {
     match classify::<Ping>(detach(&term)) {
         Delivery::Foreign(raw) => {
             assert!(
-                matches!(raw.as_term().view(), ReprView::Atom(a) if a.atom().as_str() == "surprise")
+                matches!(raw.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "surprise")
             );
         }
         _ => panic!("a non-protocol term must classify as Foreign"),
@@ -384,6 +384,18 @@ fn process_home_reply_scope_rejects_unbound_and_foreign_capabilities() {
     );
 }
 
+#[test]
+fn scoped_classifier_binds_calls_without_exposing_runtime_storage() {
+    let scope = crate::ReplyScope::new();
+    let call = gen_call_term(5, 7, 1, false);
+    let Delivery::Call { from, .. } =
+        classify_with_kernel_scoped::<Ping>(OwnedTerm::from_raw(&call), KernelMask::EMPTY, &scope)
+    else {
+        panic!("well-formed gen_call must classify as a call");
+    };
+    assert_eq!(from.check_scope(&scope), Ok(()));
+}
+
 // ---------------------------------------------------------------------------
 // gen_call_send
 // ---------------------------------------------------------------------------
@@ -486,13 +498,28 @@ fn resolve_unregistered_name_and_resolver_backed_dests_report_typed_errors() {
         Err(DestError::NeedsResolver),
     );
     assert_eq!(
-        Dest::Global(OffHeapTerm::detach(&atom_term("g"))).resolve(&mut env),
+        Dest::global(Atom::known("g")).resolve(&mut env),
         Err(DestError::NeedsResolver),
     );
     assert_eq!(
-        Dest::Via(Atom::known("m"), OffHeapTerm::detach(&atom_term("n"))).resolve(&mut env),
+        Dest::via(Atom::known("m"), Atom::known("n")).resolve(&mut env),
         Err(DestError::NeedsResolver),
     );
+}
+
+#[test]
+fn resolver_backed_destinations_encode_arbitrary_names_as_owned_terms() {
+    let name = (Atom::known("service"), 7_u64);
+    let Dest::Global(global) = Dest::global(name.clone()) else {
+        panic!("global constructor must produce a global destination");
+    };
+    assert_eq!(global.decode::<(Atom, u64)>(), Ok(name.clone()));
+
+    let Dest::Via(module, via) = Dest::via(Atom::known("registry"), name.clone()) else {
+        panic!("via constructor must produce a via destination");
+    };
+    assert_eq!(module.as_str(), "registry");
+    assert_eq!(via.decode::<(Atom, u64)>(), Ok(name));
 }
 
 // Silence "unused Request bound" -- Ping's derived impl is exercised by
@@ -638,7 +665,10 @@ fn unknown_nodedown_reason_is_foreign_reason() {
     let term = Term::tuple(vec![atom_term("nodedown"), atom_term("worker@h"), info]);
     match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
         Delivery::NodeDown { info, .. } => {
-            assert!(matches!(info.reason, Some(NodeDownReason::Foreign(_))));
+            let Some(NodeDownReason::Foreign(reason)) = info.reason else {
+                panic!("unknown reason must retain its original term");
+            };
+            assert_eq!(reason.decode::<Atom>(), Ok(Atom::known("something_new")));
         }
         _ => panic!("expected NodeDown"),
     }
@@ -672,7 +702,7 @@ fn pg_join_and_leave_classify_when_armed() {
         } => {
             assert_eq!(subscription, erl_ref(5));
             assert_eq!(
-                group.as_term().as_atom().unwrap().atom().as_str(),
+                group.borrow().raw().as_atom().unwrap().atom().as_str(),
                 "workers"
             );
             assert_eq!(pids.len(), 2);

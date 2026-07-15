@@ -18,11 +18,10 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_messaging::{Delivery, KernelMask, NodeType, classify_with_kernel};
-use dreamvm_nif::{Decode, Encode};
+use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::OffHeapTerm;
 
 /// A stand-in protocol type: it exists only to give `classify_with_kernel` a
 /// `T`. The NODES kernel arm fires before any `T` decode, so its shape is
@@ -63,7 +62,7 @@ fn nodeup_fanout_classifies_as_a_typed_nodeup() {
     let raw = proc.inbox.peek_all()[0].clone();
     let mask = proc.flags.kernel_mask;
 
-    match classify_with_kernel::<Irrelevant>(OffHeapTerm::detach(&raw), mask) {
+    match classify_with_kernel::<Irrelevant>(OwnedTerm::from_raw(&raw), mask) {
         Delivery::NodeUp { node, info } => {
             assert_eq!(node.as_str(), "peer@host", "the node atom round-trips");
             assert_eq!(

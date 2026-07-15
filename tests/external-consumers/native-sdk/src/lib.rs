@@ -11,7 +11,9 @@ use sdk::embed::{
 use sdk::imports::{EnvImportHost, ImportError, beam_module};
 use sdk::interception::register_nif_interception;
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
-use sdk::messaging::{DestError, ReplyError, ReplyScopeError, ReplyTo};
+use sdk::messaging::{
+    Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo,
+};
 use sdk::process::{
     AtomError, AtomTableError, CallError, CompileError, EtfTerm, EvalDispatchError, EvalError,
     Fiber, FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
@@ -492,6 +494,44 @@ pub fn monitor_ref(delivery: Delivery<Ping>) -> Option<Ref> {
     }
 }
 
+/// Every open-world mailbox value uses the same SDK-owned term type.
+pub fn detached_delivery_value(delivery: &Delivery<Ping>) -> Option<&OwnedTerm> {
+    match delivery {
+        Delivery::Down { reason, .. } | Delivery::Exit { reason, .. } => Some(reason),
+        Delivery::PgJoin { group, .. } | Delivery::PgLeave { group, .. } => Some(group),
+        Delivery::Foreign(term) => Some(term),
+        _ => None,
+    }
+}
+
+pub fn destination_name(destination: &Dest) -> Option<&OwnedTerm> {
+    match destination {
+        Dest::Global(name) | Dest::Via(_, name) => Some(name),
+        _ => None,
+    }
+}
+
+pub fn node_destination_name(destination: &NodeDest) -> Option<&OwnedTerm> {
+    match destination {
+        NodeDest::Global(name) | NodeDest::Via(_, name) => Some(name),
+        _ => None,
+    }
+}
+
+pub fn unknown_node_down_reason(info: &NodeInfo) -> Option<&OwnedTerm> {
+    match &info.reason {
+        Some(NodeDownReason::Foreign(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
+pub fn fiber_server_down_reason(error: &FiberCallError) -> Option<&OwnedTerm> {
+    match error {
+        FiberCallError::ServerDown(reason) => Some(reason),
+        _ => None,
+    }
+}
+
 pub fn assert_public_error_contracts() {
     fn assert_error<E: std::error::Error>() {}
 
@@ -678,9 +718,10 @@ mod tests {
     use sdk::config::{AppEnvError, AppEnvLookupError};
     use sdk::embed::{ApplicationBundle, RuntimeArchiveError, RuntimeBundle};
     use sdk::imports::ImportError;
+    use sdk::messaging::{Dest, NodeDownReason, NodeInfo};
     use sdk::process::{
         AtomError, AtomTableError, CallError, EvalDispatchError, EvalError, FiberCallError,
-        FiberEvalError, NodeDestError, ResolveError, SpawnError,
+        FiberEvalError, NodeDest, NodeDestError, ResolveError, SpawnError,
     };
 
     #[test]
@@ -959,5 +1000,30 @@ mod tests {
                 .source()
                 .is_some_and(|error| error.is::<EvalDispatchError>())
         );
+    }
+
+    #[test]
+    fn arbitrary_beam_values_share_one_owned_facade() {
+        let value = (Atom::known("service"), 42_i64);
+        let expected = OwnedTerm::encode(&value);
+
+        let global = Dest::global(value.clone());
+        assert_eq!(crate::destination_name(&global), Some(&expected));
+
+        let via = NodeDest::via(Atom::known("registry"), value.clone());
+        assert_eq!(crate::node_destination_name(&via), Some(&expected));
+
+        let foreign = Delivery::<Ping>::Foreign(expected.clone());
+        assert_eq!(crate::detached_delivery_value(&foreign), Some(&expected));
+
+        let info = NodeInfo {
+            reason: Some(NodeDownReason::Foreign(expected.clone())),
+            ..NodeInfo::default()
+        };
+        assert_eq!(crate::unknown_node_down_reason(&info), Some(&expected));
+
+        let down = FiberCallError::ServerDown(expected.clone());
+        assert_eq!(crate::fiber_server_down_reason(&down), Some(&expected));
+        assert_eq!(expected.decode::<(Atom, i64)>(), Ok(value));
     }
 }

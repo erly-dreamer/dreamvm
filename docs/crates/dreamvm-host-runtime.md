@@ -90,6 +90,10 @@ unexplained destination. One deadline covers the complete fan-out. The
 blocking form cannot run the BEAM resolver, so `global` and `via` outcomes
 contain `CallError::Destination(NodeDestError::NeedsAsyncResolver)`.
 
+`NodeDest::global` and `NodeDest::via` encode arbitrary Rust names into
+`OwnedTerm` once. The matching enum fields remain inspectable through the
+public codec without exposing the runtime's detached-storage type.
+
 `ProcessHandle` pairs a canonical pid with the `Node` that created it. This
 prevents equal pid values from independent local VMs being routed through the
 wrong process table. `Node::assume_pid_scope` explicitly asserts that a raw pid

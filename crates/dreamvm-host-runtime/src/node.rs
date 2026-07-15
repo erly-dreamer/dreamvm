@@ -656,23 +656,23 @@ pub enum NodeDest {
     NameOnNode(Atom, Atom),
     /// A name resolved through `global:whereis_name/1`.
     #[cfg(feature = "beam")]
-    Global(OffHeapTerm),
+    Global(OwnedTerm),
     /// A name resolved through `Module:whereis_name/1`.
     #[cfg(feature = "beam")]
-    Via(Atom, OffHeapTerm),
+    Via(Atom, OwnedTerm),
 }
 
 impl NodeDest {
     /// Address a process through `global:whereis_name/1`.
     #[cfg(feature = "beam")]
     pub fn global(name: impl Encode) -> Self {
-        Self::Global(OffHeapTerm::detach(&encode_owned_to_term(name)))
+        Self::Global(OwnedTerm::encode_owned(name))
     }
 
     /// Address a process through `module:whereis_name/1`.
     #[cfg(feature = "beam")]
     pub fn via(module: Atom, name: impl Encode) -> Self {
-        Self::Via(module, OffHeapTerm::detach(&encode_owned_to_term(name)))
+        Self::Via(module, OwnedTerm::encode_owned(name))
     }
 }
 
@@ -1870,11 +1870,16 @@ impl Node {
     async fn resolve_whereis(
         &self,
         module: &str,
-        name: &OffHeapTerm,
+        name: &OwnedTerm,
         timeout: Duration,
     ) -> Result<SendDest, ResolveError> {
         let outcome = self
-            .eval_outcome(module, "whereis_name", vec![name.clone()], timeout)
+            .eval_outcome(
+                module,
+                "whereis_name",
+                vec![name.clone().into_off_heap()],
+                timeout,
+            )
             .await
             .map_err(|source| ResolveError::Eval {
                 module: module.to_owned(),

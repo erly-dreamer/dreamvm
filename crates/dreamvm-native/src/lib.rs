@@ -233,8 +233,8 @@ pub mod messaging {
     //! [`NodeDest`](crate::process::NodeDest) values instead.
     pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
-        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyScopeError, ReplyTo,
-        classify,
+        Delivery, Dest, DestError, IntoDest, KernelMask, NodeDownReason, NodeInfo, NodeType,
+        ReplyError, ReplyScopeError, ReplyTo, Sig, classify, classify_with_kernel,
     };
     pub use dreamvm_nif_derive::NativeRequest as Request;
 }
