@@ -13,7 +13,7 @@ the per-crate scope docs are authoritative:
   `erly-node-blocking` drive-loop bridge + blocking-runtime tests.
 - **[`erly-file-host-tokio`](erly-file-host-tokio.md)** -- the thin
   `erly-node-tokio` (`NodeSubstrateGuard`) drive-loop bridge + tokio-runtime
-  tests; future `spawn_blocking` offload.
+  tests; `spawn_blocking` offload deferred-with-trigger (Open question 2).
 
 The three-crate split (the first `-host-core` in the fleet) is justified in
 `erly-file-host-core.md` ("Why a `-core` crate"): file-host has no runtime-
@@ -22,9 +22,10 @@ be pure copy-paste), and the BYO-runtime caller must depend on a
 node-agnostic crate. ADR 0031 provides for `-host-core` "if the seam is
 load-bearing"; here it is.
 
-**Near-term a BYO-substrate runtime unblocker.** Sequenced ahead of the broader Wave 8 host
-tier because it is on the critical path for booting a real OTP application
-(`application:load` -> `prim_consult` -> `erl_prim_loader:read_file` of the
-`.app`). Depends only on the `erly-file` codec (shipped) and the
-`NodeSubstrate` seam (landed), so it lands as soon as those do. Noted as a
-near-term unblocker in `docs/design/02-roadmap.md`.
+**Why this family matters.** The file host is on the critical path for
+booting a real OTP application: `application:load` -> `prim_consult` ->
+`erl_prim_loader:read_file` of the `.app` dies without a local file host
+that answers the read. The family depends only on the `erly-file` codec
+and the `NodeSubstrate` seam. The roadmap entry in
+`docs/design/02-roadmap.md` records where this family sits in the Wave 8
+host tier.
