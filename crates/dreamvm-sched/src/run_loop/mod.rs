@@ -937,18 +937,24 @@ impl Scheduler {
                 // dist coordinator in the previous cycle are visible to processes woken
                 // in this slot. This matches the BEAM slot-boundary semantics: messages
                 // queued externally are not visible until the next slot boundary.
-                // Throttle feature-specific drains (dist, host ops, rust hosts,
-                // substrate queries) to every 64th slot in the CONTINUATION path
-                // (production). The run_one path (tests, one-shot) always drains.
+                // Throttle feature-specific drains (module loads, dist, host
+                // ops, rust hosts, substrate queries) to every 64th slot while
+                // compute work remains in the CONTINUATION path. An empty run
+                // queue always drains: an off-thread completion may be the only
+                // event capable of making a parked process runnable. The
+                // run_one path (tests, one-shot) also always drains.
                 // For workloads that don't use distribution or NodeSubstrate
                 // (ring, gen_server, most compute), these channels are always
                 // empty -- try_recv costs ~6% of ring's cycles.
                 // Latency for a real dist/host message is bounded to ~64 slots.
-                if !allow_same_process_continuation || self.slot_clock.is_multiple_of(64) {
+                if !allow_same_process_continuation
+                    || self.pool.runnable_count() == 0
+                    || self.slot_clock.is_multiple_of(64)
+                {
                     // Module preparation is off-thread. Apply its typed
                     // completions before dequeue so staging, hooks,
                     // publication, and wakeups remain scheduler-owned. The
-                    // empty-channel Acquire load shares this continuation
+                    // empty-channel Acquire load shares this active-work
                     // throttle with the other feature-specific drains.
                     self.drain_autoload_preparations();
                     self.drain_dist_inbox();
@@ -4073,12 +4079,11 @@ impl Scheduler {
             // select: whichever fires first wins, so the timer is never
             // delayed past its deadline.
             //
-            // `try_current()` is `Ok` whenever the scheduler thread is
-            // running inside a tokio runtime context (which is always true in
-            // the daemon and acceptance tests; may be false in bare-unit tests
-            // that create a Scheduler without tokio). We only take the async
-            // path when a runtime is already active so we never accidentally
-            // block_on from inside another async context (which would panic).
+            // Only a multithreaded runtime can advance the Tokio timer while
+            // this scheduler thread blocks on the select. `Vm::run_scheduled`
+            // enters a current-thread handle without driving that runtime; a
+            // `Handle::block_on` timer there never wakes. In that shape we use
+            // a short polling sleep below.
             //
             // Trap-completion extension: a process parked `TrapWaiting` on an
             // async-I/O BIF (`ssl:transport_accept`/`recv`, `gen_tcp:connect`)
@@ -4115,12 +4120,14 @@ impl Scheduler {
                 .has_active_flights();
             let has_sockets = self.env.socket_delivery_registry.registration_count() > 0;
             let has_traps = self.has_pollable_traps();
-            if (!self.io.port_table.is_empty()
+            let has_external_wake = !self.io.port_table.is_empty()
                 || multi_sched
                 || has_sockets
                 || has_traps
-                || has_autoload)
+                || has_autoload;
+            if has_external_wake
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
+                && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             {
                 let port_notify = Arc::clone(self.io.port_table.data_notify());
                 let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
@@ -4138,7 +4145,15 @@ impl Scheduler {
                 return true;
             }
 
-            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            // Without a concurrently driven Tokio runtime, poll external
+            // completions at the same bounded cadence as the no-timer idle
+            // path. A timer-only scheduler can sleep to its actual deadline.
+            let sleep_ms = if has_external_wake {
+                wait_ms.min(10)
+            } else {
+                wait_ms
+            };
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
         }
         // Whether the deadline was already past or we just slept up to it, there
         // is a due (or soon-due) timer: loop back so `run_one` expires it.
@@ -4153,11 +4168,10 @@ impl Scheduler {
     /// wakeup). Without this, the scheduler would busy-poll every 1 ms even when
     /// all processes are blocked on port I/O and no data has arrived yet.
     ///
-    /// When a tokio runtime is active and open ports exist, this awaits
-    /// `select!(data_notify.notified() | sleep(max_wait_ms))`, waking as soon as
-    /// the reader task fires its notify (i.e., within one scheduler loop trip of
-    /// the first byte arriving). Falls back to `thread::sleep(max_wait_ms)` when
-    /// no runtime is active (bare-unit-test contexts without tokio).
+    /// On a multithreaded Tokio runtime with an external wake source, this
+    /// awaits a notification or the bounded sleep. A current-thread runtime
+    /// entered by a synchronous VM drive cannot advance that Tokio timer, so it
+    /// uses `thread::sleep(max_wait_ms)`, as do bare unit tests with no runtime.
     ///
     /// OTP: a scheduler with an empty run queue and no pending timers blocks in
     /// `scheduler_wait` (`erl_process.c`) until a pollset event wakes it --
@@ -4230,6 +4244,7 @@ impl Scheduler {
             || has_host_ingress
             || has_autoload)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         {
             let port_notify = Arc::clone(self.io.port_table.data_notify());
             let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
