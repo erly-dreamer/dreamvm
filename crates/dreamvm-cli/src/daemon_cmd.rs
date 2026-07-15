@@ -2021,7 +2021,8 @@ fn resolve_config(
     // chains; `parse_vm_flags` pulls the +flags out.
     let vm_flags = collect_vm_args_flags(args, effective_vm_args)?;
 
-    let mut env = EnvOverrides::from_env();
+    let mut env =
+        EnvOverrides::from_env().map_err(|error| DaemonError::usage(error.to_string()))?;
     if let Some(layout) = release_layout {
         env.release_distribution
             .get_or_insert_with(|| "sname".to_owned());
@@ -2141,7 +2142,7 @@ fn collect_vm_args_flags(
     args: &DaemonArgs,
     vm_args_path: Option<&Path>,
 ) -> Result<VmFlags, DaemonError> {
-    use dreamvm_config::{parse_scheduler_arg, parse_vm_flags};
+    use dreamvm_config::{parse_scheduler_arg, parse_vm_flags_checked};
 
     let mut collected: Vec<erly_config::VmFlag> = Vec::new();
 
@@ -2182,7 +2183,8 @@ fn collect_vm_args_flags(
     }
 
     let synthetic = erly_config::VmArgs { flags: collected };
-    let (vm_flags, _) = parse_vm_flags(&synthetic);
+    let (vm_flags, _) = parse_vm_flags_checked(&synthetic)
+        .map_err(|error| DaemonError::usage(error.to_string()))?;
     Ok(vm_flags)
 }
 
@@ -3024,15 +3026,15 @@ async fn run_node(
     // OTP 26+ applies the same scaling in erl_misc_utils.c.
     apply_cgroup_advisory_defaults(&mut scheduler, &args, effective_vm_args)?;
 
-    // Log the HEART_COMMAND value so operators can verify it is set correctly.
-    // The heart protocol is not yet implemented; this is read-and-store only
-    // so a future implementation can consume it without another env scan.
-    // OTP reference: heart.c HEART_COMMAND_ENV.
-    if let Some(ref cmd) = config.heart_command {
+    // File-configured limits flow through the same resolved fields as +P/+e.
+    // Apply them after the cgroup advisory so an explicit dream.toml value is
+    // never replaced by a host-derived default.
+    apply_resolved_capacity_limits(&mut scheduler, &config)?;
+
+    if let Some(ref command) = config.heart_command {
         tracing::info!(
-            heart_command = %cmd,
-            "HEART_COMMAND read at startup; heart protocol not yet implemented (v0.7 target) -- \
-             restart command will be used by the heart watchdog when the protocol is wired"
+            heart_command = %command,
+            "HEART_COMMAND read at startup; heart watchdog support is not implemented yet"
         );
     }
 
@@ -3888,6 +3890,30 @@ async fn run_node(
     };
     daemon_note!("{shutdown_msg}");
     Ok(exit_code)
+}
+
+fn apply_resolved_capacity_limits(
+    scheduler: &mut Scheduler,
+    config: &VmConfig,
+) -> Result<(), DaemonError> {
+    if let Some(limit) = config.scheduler.max_processes {
+        let limit = u32::try_from(limit).map_err(|_| {
+            DaemonError::usage(format!(
+                "max_processes must fit in the runtime process table, got {limit}"
+            ))
+        })?;
+        scheduler.process_table_mut().set_max_processes(limit);
+        tracing::info!(max_processes = limit, "process-table limit configured");
+    }
+    if let Some(limit) = config.scheduler.max_ets_tables {
+        scheduler
+            .ets_registry()
+            .write()
+            .expect("ets registry lock poisoned")
+            .set_max_tables(limit);
+        tracing::info!(max_ets_tables = limit, "ETS table limit configured");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -6504,7 +6530,7 @@ fn configure_vm_flags(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
 ) -> Result<(), DaemonError> {
-    use dreamvm_config::{parse_vm_flags, report_unrecognized_vm_flags};
+    use dreamvm_config::{parse_vm_flags_checked, report_unrecognized_vm_flags};
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
 
@@ -6522,7 +6548,8 @@ fn configure_vm_flags(
     let synthetic = erly_config::VmArgs {
         flags: collected_flags,
     };
-    let (vm_flags, unknown) = parse_vm_flags(&synthetic);
+    let (vm_flags, unknown) = parse_vm_flags_checked(&synthetic)
+        .map_err(|error| DaemonError::usage(error.to_string()))?;
     let settings = scheduler.vm_settings();
 
     // Warn (or fail in strict mode) on unrecognised `+` flags before applying.
@@ -14322,21 +14349,52 @@ mod tests {
             .expect("`+C multi_time_warp` must pass the compat gate");
     }
 
-    /// `+P` with a value larger than `u32::MAX` is clamped to `u32::MAX`.
+    /// Recognized capacity flags with invalid values fail startup even when
+    /// unknown forward-compatible flags remain warn-and-continue.
     #[test]
-    fn configure_vm_flags_plus_p_clamps_at_u32_max() {
-        let mut args = bare_daemon_args();
-        // Exceed u32::MAX -- configure_vm_flags clamps before calling set_max_processes.
-        args.erl_flags = vec!["+P".to_string(), "9999999999".to_string()];
-        let mut sched = test_scheduler();
+    fn configure_vm_flags_rejects_invalid_capacity_values() {
+        for (flag, value) in [
+            ("+P", "9999999999"),
+            ("+Q", "1023"),
+            ("+zdbbl", "0"),
+            ("+zdbbl", "2097152"),
+        ] {
+            let mut args = bare_daemon_args();
+            args.erl_flags = vec![flag.to_owned(), value.to_owned()];
+            let mut scheduler = test_scheduler();
 
-        configure_vm_flags(&mut sched, &args, None)
-            .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
+            let error = configure_vm_flags(&mut scheduler, &args, None)
+                .expect_err("recognized invalid capacity flag must fail startup");
+            assert!(
+                error.message.contains(flag) && error.message.contains(value),
+                "unexpected error for {flag} {value}: {}",
+                error.message
+            );
+        }
+    }
 
+    #[test]
+    fn resolved_file_capacity_limits_reach_runtime_registries() {
+        let file = DreamToml::parse("[scheduler]\nmax_processes = 32768\nmax_ets_tables = 16384\n")
+            .expect("valid configuration");
+        let config = resolve(
+            &CliOverrides::default(),
+            &EnvOverrides::default(),
+            &file,
+            &VmFlags::default(),
+        );
+        let mut scheduler = test_scheduler();
+
+        apply_resolved_capacity_limits(&mut scheduler, &config).expect("resolved limits apply");
+
+        assert_eq!(scheduler.process_table().max_processes(), 32_768);
         assert_eq!(
-            sched.process_table().max_processes(),
-            u32::MAX,
-            "+P value exceeding u32::MAX must be clamped to u32::MAX"
+            scheduler
+                .ets_registry()
+                .read()
+                .expect("ETS registry lock")
+                .max_tables(),
+            16_384
         );
     }
 

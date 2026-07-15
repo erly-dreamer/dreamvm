@@ -26,6 +26,10 @@ use crate::{
     SchedulerBindType, TimeWarpMode, VmFlags, WarningMap, substitute_env_vars,
 };
 
+const MIN_PROCESS_OR_PORT_LIMIT: u64 = 1_024;
+const MAX_PROCESS_OR_PORT_LIMIT: u64 = 134_217_727;
+const MAX_DIST_BUFFER_KB: u64 = (i32::MAX as u64) / 1_024;
+
 // ---------------------------------------------------------------------------
 // Recognised `+`-flag names -- the single source of truth
 // ---------------------------------------------------------------------------
@@ -170,17 +174,49 @@ impl CliOverrides {
 /// | `+fna*` | `filename_encoding`    | (glued: `a`, `aw`/`ai`/`ae`) |
 /// | `+pc`   | `printable_range`      | `latin1` or `unicode`    |
 ///
-/// Unrecognised `+`-prefixed flags are returned separately so the caller
-/// can warn the operator. Malformed values (non-integer where an integer is
-/// expected, or unrecognised string where an enum value is expected) are
-/// silently skipped; the field stays `None` and the flag name is included in
-/// the returned unknown list so the operator is notified.
+/// Unrecognised `+`-prefixed flags are returned separately so the caller can
+/// warn the operator. Use [`parse_vm_flags_checked`] on startup paths: it
+/// rejects malformed values for recognized capacity flags that OTP treats as
+/// usage errors. This permissive function remains useful to read one setting
+/// from partially supported arguments.
 ///
 /// OTP reference: `erts/etc/common/erlexec.c` switch-on-`argv[i][1]` for the
 /// full set of handled `+` flags.
 pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
+    let (flags, mut unknown, invalid) = parse_vm_flags_inner(args);
+    unknown.extend(invalid.into_iter().map(|entry| entry.flag.to_owned()));
+    (flags, unknown)
+}
+
+/// Parse VM flags for node startup.
+///
+/// Unlike [`parse_vm_flags`], this rejects malformed or out-of-range `+P`,
+/// `+Q`, and `+zdbbl` values. OTP exits through its usage path for these
+/// recognized invalid settings; silently selecting a default could start a
+/// node with materially different resource limits.
+pub fn parse_vm_flags_checked(args: &VmArgs) -> Result<(VmFlags, Vec<String>), ConfigError> {
+    let (flags, unknown, mut invalid) = parse_vm_flags_inner(args);
+    if let Some(entry) = invalid.drain(..).next() {
+        return Err(ConfigError::BadVmFlag {
+            flag: entry.flag,
+            value: entry.value,
+            expected: entry.expected,
+        });
+    }
+    Ok((flags, unknown))
+}
+
+#[derive(Debug)]
+struct InvalidVmFlag {
+    flag: &'static str,
+    value: String,
+    expected: &'static str,
+}
+
+fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFlag>) {
     let mut flags = VmFlags::default();
     let mut unknown: Vec<String> = Vec::new();
+    let mut invalid = Vec::new();
 
     for flag in &args.flags {
         // Only `+`-prefixed flags are VM-capacity flags; `-` flags are
@@ -209,14 +245,24 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
 
         if let Some((name, value)) = glued_numeric_flag_arg(&flag.name) {
             match name {
-                "+P" => match value.parse::<u64>() {
-                    Ok(n) => flags.max_processes = Some(n),
-                    Err(_) => unknown.push(flag.name.clone()),
-                },
-                "+Q" => match value.parse::<u64>() {
-                    Ok(n) => flags.max_ports = Some(n),
-                    Err(_) => unknown.push(flag.name.clone()),
-                },
+                "+P" => {
+                    flags.max_processes = parse_bounded_u64(
+                        value,
+                        "+P",
+                        &mut invalid,
+                        MIN_PROCESS_OR_PORT_LIMIT..=MAX_PROCESS_OR_PORT_LIMIT,
+                        "an integer from 1024 to 134217727",
+                    );
+                }
+                "+Q" => {
+                    flags.max_ports = parse_bounded_u64(
+                        value,
+                        "+Q",
+                        &mut invalid,
+                        MIN_PROCESS_OR_PORT_LIMIT..=MAX_PROCESS_OR_PORT_LIMIT,
+                        "an integer from 1024 to 134217727",
+                    );
+                }
                 "+S" => match parse_scheduler_arg(value) {
                     Some((total, online)) => {
                         flags.schedulers = total;
@@ -236,10 +282,9 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
                     Ok(n) => flags.max_tables = Some(n),
                     Err(_) => unknown.push(flag.name.clone()),
                 },
-                "+zdbbl" => match value.parse::<u64>() {
-                    Ok(n) => flags.dist_buf_busy_limit = Some(n * 1024),
-                    Err(_) => unknown.push(flag.name.clone()),
-                },
+                "+zdbbl" => {
+                    flags.dist_buf_busy_limit = parse_dist_buffer_limit(value, &mut invalid);
+                }
                 _ => unreachable!("glued numeric helper returned unsupported flag"),
             }
             continue;
@@ -255,13 +300,37 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
 
         match flag.name.as_str() {
             "+P" => {
-                if let Some(n) = parse_u64_arg(&flag.args, &flag.name, &mut unknown) {
-                    flags.max_processes = Some(n);
+                if let Some(value) = flag.args.first() {
+                    flags.max_processes = parse_bounded_u64(
+                        value,
+                        "+P",
+                        &mut invalid,
+                        MIN_PROCESS_OR_PORT_LIMIT..=MAX_PROCESS_OR_PORT_LIMIT,
+                        "an integer from 1024 to 134217727",
+                    );
+                } else {
+                    invalid.push(InvalidVmFlag {
+                        flag: "+P",
+                        value: "<missing>".to_owned(),
+                        expected: "an integer from 1024 to 134217727",
+                    });
                 }
             }
             "+Q" => {
-                if let Some(n) = parse_u64_arg(&flag.args, &flag.name, &mut unknown) {
-                    flags.max_ports = Some(n);
+                if let Some(value) = flag.args.first() {
+                    flags.max_ports = parse_bounded_u64(
+                        value,
+                        "+Q",
+                        &mut invalid,
+                        MIN_PROCESS_OR_PORT_LIMIT..=MAX_PROCESS_OR_PORT_LIMIT,
+                        "an integer from 1024 to 134217727",
+                    );
+                } else {
+                    invalid.push(InvalidVmFlag {
+                        flag: "+Q",
+                        value: "<missing>".to_owned(),
+                        expected: "an integer from 1024 to 134217727",
+                    });
                 }
             }
             "+S" => {
@@ -296,10 +365,14 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
                 }
             }
             "+zdbbl" => {
-                // OTP stores the value in bytes: `new_limit * 1024` in erl_init.c.
-                // We follow the same convention: the flag arg is in KB, stored in bytes.
-                if let Some(n) = parse_u64_arg(&flag.args, &flag.name, &mut unknown) {
-                    flags.dist_buf_busy_limit = Some(n * 1024);
+                if let Some(value) = flag.args.first() {
+                    flags.dist_buf_busy_limit = parse_dist_buffer_limit(value, &mut invalid);
+                } else {
+                    invalid.push(InvalidVmFlag {
+                        flag: "+zdbbl",
+                        value: "<missing>".to_owned(),
+                        expected: "an integer from 1 to 2097151 kilobytes",
+                    });
                 }
             }
             "+Bd" => flags.break_mode = Some(BreakMode::Default),
@@ -346,7 +419,7 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
         }
     }
 
-    (flags, unknown)
+    (flags, unknown, invalid)
 }
 
 /// Parse OTP's documented `+S` grammar without resolving host-relative values.
@@ -380,6 +453,11 @@ fn glued_numeric_flag_arg(name: &str) -> Option<(&'static str, &str)> {
     for prefix in ["+zdbbl", "+P", "+Q", "+S", "+t", "+A", "+e"] {
         if let Some(value) = name.strip_prefix(prefix)
             && !value.is_empty()
+            && value.as_bytes().first().is_some_and(|byte| {
+                byte.is_ascii_digit()
+                    || matches!(byte, b'-' | b'+')
+                    || (prefix == "+S" && *byte == b':')
+            })
         {
             return Some((prefix, value));
         }
@@ -474,6 +552,37 @@ fn parse_u32_arg(args: &[String], flag_name: &str, unknown: &mut Vec<String>) ->
             None
         }
     }
+}
+
+fn parse_bounded_u64(
+    value: &str,
+    flag: &'static str,
+    invalid: &mut Vec<InvalidVmFlag>,
+    range: std::ops::RangeInclusive<u64>,
+    expected: &'static str,
+) -> Option<u64> {
+    match value.parse::<u64>() {
+        Ok(value) if range.contains(&value) => Some(value),
+        _ => {
+            invalid.push(InvalidVmFlag {
+                flag,
+                value: value.to_owned(),
+                expected,
+            });
+            None
+        }
+    }
+}
+
+fn parse_dist_buffer_limit(value: &str, invalid: &mut Vec<InvalidVmFlag>) -> Option<u64> {
+    parse_bounded_u64(
+        value,
+        "+zdbbl",
+        invalid,
+        1..=MAX_DIST_BUFFER_KB,
+        "an integer from 1 to 2097151 kilobytes",
+    )
+    .map(|kilobytes| kilobytes * 1_024)
 }
 
 /// Validate the `-mode` flag value in a parsed [`VmArgs`].
@@ -639,6 +748,40 @@ mod tests {
     }
 
     #[test]
+    fn process_and_port_limits_reject_values_outside_otp_range() {
+        for source in ["+P 1023\n", "+P 134217728\n", "+Q1023\n", "+Q134217728\n"] {
+            let (flags, unknown) = parse_vm_flags(&parse(source));
+            assert_eq!(flags.max_processes, None, "source: {source:?}");
+            assert_eq!(flags.max_ports, None, "source: {source:?}");
+            assert_eq!(unknown.len(), 1, "source: {source:?}");
+        }
+    }
+
+    #[test]
+    fn checked_parser_fails_recognized_invalid_capacity_flags() {
+        for source in [
+            "+P 1023\n",
+            "+P 134217728\n",
+            "+Q1023\n",
+            "+Q134217728\n",
+            "+zdbbl 0\n",
+            "+zdbbl2097152\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_vm_flags_checked(&parse(source)),
+                    Err(ConfigError::BadVmFlag { .. })
+                ),
+                "source: {source:?}"
+            );
+        }
+
+        let (_, unknown) = parse_vm_flags_checked(&parse("+ZZfuture 1\n"))
+            .expect("unknown flags remain forward-compatible");
+        assert_eq!(unknown, vec!["+ZZfuture"]);
+    }
+
+    #[test]
     fn plus_s_n_sets_schedulers_total() {
         let args = parse("+S 4\n");
         let (flags, unknown) = parse_vm_flags(&args);
@@ -730,6 +873,19 @@ mod tests {
         let (flags, unknown) = parse_vm_flags(&args);
         assert_eq!(flags.dist_buf_busy_limit, Some(8_192 * 1024));
         assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn plus_zdbbl_rejects_zero_and_values_that_cannot_scale_to_bytes() {
+        for source in [
+            "+zdbbl 0\n",
+            "+zdbbl 2097152\n",
+            "+zdbbl18446744073709551615\n",
+        ] {
+            let (flags, unknown) = parse_vm_flags(&parse(source));
+            assert_eq!(flags.dist_buf_busy_limit, None, "source: {source:?}");
+            assert_eq!(unknown.len(), 1, "source: {source:?}");
+        }
     }
 
     #[test]

@@ -1,82 +1,56 @@
-//! `dreamvm-config`: DREAM's configuration surface.
+//! Parse and combine DREAM and OTP configuration.
 //!
-//! ## What this crate provides
+//! `dream.toml` configures the virtual machine itself: its node identity,
+//! scheduler limits, code paths, logging, crash dumps, distribution, and boot
+//! behavior. `sys.config` and `.app` files configure applications running on
+//! that VM. Keeping those two jobs distinct makes it clear which component
+//! owns a setting.
 //!
-//! Two related configuration paths share precedence machinery and CLI wiring:
+//! # Resolving VM configuration
 //!
-//! - **VM configuration** ([`VmConfig`]): DREAM's own runtime knobs -- node
-//!   name, cookie, `[code] paths`, `[logging]`/`[crashdump]`,
-//!   scheduler/dist settings -- parsed from `dream.toml` and layered with CLI
-//!   flags and environment variables. `dream.toml` configures *the VM*.
-//! - **OTP application environment ingestion**: turning parsed
-//!   `sys.config` / `.app` resources into `{{env, App, Key}, Val}` ETS
-//!   objects written into `ac_tab` before the OTP boot script starts. The
-//!   real OTP `application_controller.beam` finds pre-populated env on first
-//!   read. `sys.config` configures *the applications running on the VM*.
+//! ```
+//! use dreamvm_config::{CliOverrides, DreamToml, EnvOverrides, VmFlags, resolve};
 //!
-//! ### The env get/set surface
+//! let file = DreamToml::parse(
+//!     r#"
+//!     node = "demo@127.0.0.1"
+//!     [logging]
+//!     level = "info"
+//!     "#,
+//! )?;
+//! let config = resolve(
+//!     &CliOverrides::default(),
+//!     &EnvOverrides::default(),
+//!     &file,
+//!     &VmFlags::default(),
+//! );
 //!
-//! The OTP `application_controller.beam` runs directly in the interpreter and
-//! manages `ac_tab`. This crate handles ingestion only: it pre-seeds `ac_tab`
-//! via [`seed_sys_config`] /
-//! [`seed_app_env`] before the boot script starts, so the OTP controller
-//! finds the operator's env on first read. No env BIF is defined here.
+//! assert_eq!(config.node.as_deref(), Some("demo@127.0.0.1"));
+//! assert_eq!(config.logging.level, "info");
+//! # Ok::<(), dreamvm_config::ConfigError>(())
+//! ```
 //!
-//! ## Precedence
+//! Each field resolves independently. Explicit CLI options win over validated
+//! environment variables, which win over `dream.toml`, which wins over the
+//! built-in default. Parsed `vm.args` values join the CLI rung; use
+//! [`CliOverrides::merge_over`] when an explicit CLI option and `vm.args` both
+//! provide a value.
 //!
-//! VM-config fields resolve highest-first: **CLI flags, then environment
-//! variables, then `dream.toml`, then built-in defaults**, each field
-//! independently. See [`resolve`]. Application-env precedence (highest first)
-//! is **`set_env`, then `sys.config`, then `.app` env**; see the
-//! [`seed_sys_config`] / [`seed_app_env`] docs.
+//! [`EnvOverrides::from_env`] reports malformed recognized variables rather
+//! than quietly choosing a lower-precedence value. [`DreamToml::parse`] also
+//! rejects unknown keys and invalid values.
 //!
-//! ## CLI flag -> config wiring (the seam `dreamvm-cli` consumes)
+//! # OTP application configuration
 //!
-//! `dreamvm-cli` owns the clap flag *definitions* and stays a thin shell; this
-//! crate owns the *mapping*. The CLI populates a [`CliOverrides`] from its
-//! flags (`--name`/`--sname` -> `node`, `--cookie` -> `cookie`,
-//! `--log-level` -> `log_level`), an [`EnvOverrides`] via
-//! [`EnvOverrides::from_env`], parses `dream.toml` via [`DreamToml::parse`],
-//! and calls [`resolve`].
+//! [`load_sys_config`] expands `sys.config` includes. The `collect_*` helpers
+//! turn `sys.config` and `.app` environment entries into the tuples the boot
+//! path inserts into `ac_tab`. OTP's `application_controller` owns the table
+//! and the application environment API; this crate only prepares the initial
+//! entries.
 //!
-//! **Coordination with D1's code-path flags.** `-pa`/`-pz`/`ERL_LIBS` are
-//! D1's territory: the CLI feeds them straight into
-//! `dreamvm_code_server::CodePathSources` (`pa`/`pz`/`erl_libs`). They are NOT
-//! folded into [`VmConfig::code_paths`]. [`VmConfig::code_paths`] carries only
-//! the `dream.toml [code] paths` file-level rung (ADR 0010 precedence rung 3),
-//! which the CLI/daemon copies into `CodePathSources::dream_toml_paths` so the
-//! one path resolver in `dreamvm-code-server` sees every source in the
-//! ADR-0010 order: `-pa` > `ERL_LIBS` > `dream.toml [code] paths` > `.boot
-//! {path}`. This crate deliberately does not depend on `dreamvm-code-server`
-//! (it only carries the parsed path list forward, per the scope doc's
-//! out-of-domain note).
-//!
-//! `vm.args` (OTP-release compatibility) projects into the same chain at the
-//! CLI rung via [`CliOverrides::from_vm_args`]; an explicit flag wins over a
-//! `vm.args` entry via [`CliOverrides::merge_over`].
-//!
-//! ## Logging configure seam
-//!
-//! The CLI/boot path applies logging config to its explicit VM backend, where
-//! `threshold` is parsed from the resolved level string with
-//! `dreamvm_logging::Threshold::from_atom_name`. This crate does not depend on
-//! `dreamvm-logging` and owns no level->int mapping: it surfaces the capacity
-//! (`usize`) and the level string from [`VmConfig`]; the boot path owns the
-//! backend configuration and `dreamvm-logging` owns the single canonical
-//! level->threshold mapping.
-//!
-//! ## Layer / dependencies
-//!
-//! Layer 7. Depends on `dreamvm-term` (4), `dreamvm-atom-table` (5),
-//! `dreamvm-etf` (5, `erly_etf::Term` -> DREAM-term conversion for seeding),
-//! `dreamvm-ets` (7, same-layer DAG -- the `ac_tab` ETS table), plus the
-//! sans-io parsers `erly-config` (sys.config/vm.args) and
-//! `erly-app-resource` (`.app`). ADR 0012: `dreamvm-application` dep removed;
-//! env seeding writes directly to ETS.
-//!
-//! ## Scope doc
-//!
-//! `docs/crates/dreamvm-config.md`.
+//! Code-path resolution remains in `dreamvm-code-server`. This crate carries
+//! `[code] paths`; the CLI passes `-pa`, `-pz`, and `ERL_LIBS` directly to the
+//! code-path resolver.
 
 #![forbid(unsafe_code)]
 
@@ -101,8 +75,8 @@ pub use seed::{
 };
 pub use sys_config_include::{SysConfigIncludeError, load_sys_config};
 pub use vm_args::{
-    RECOGNIZED_VM_FLAGS, parse_scheduler_arg, parse_vm_flags, report_unrecognized_vm_flags,
-    resolve_epmd_module, validate_mode_flag, vm_arg_value,
+    RECOGNIZED_VM_FLAGS, parse_scheduler_arg, parse_vm_flags, parse_vm_flags_checked,
+    report_unrecognized_vm_flags, resolve_epmd_module, validate_mode_flag, vm_arg_value,
 };
 pub use vm_args_include::{VmArgsIncludeError, load_vm_args};
 pub use vm_config::{

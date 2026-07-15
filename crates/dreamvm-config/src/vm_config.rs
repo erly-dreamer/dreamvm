@@ -1,22 +1,22 @@
-//! `dream.toml` -> [`VmConfig`] and the precedence resolver.
+//! `dream.toml` parsing and layered VM configuration.
 //!
 //! `dream.toml` is DREAM's ergonomic single-file front door for the VM's own
 //! knobs (node name, cookie, code paths, logging, scheduler/dist settings).
-//! C BEAM has no equivalent single file -- it spreads the same knobs across
+//! C BEAM has no equivalent single file; it spreads related knobs across
 //! `vm.args` + `sys.config` + `-args_file`. `dream.toml` configures *the VM*;
-//! `sys.config` (see [`crate::seed`]) configures *the applications running on
-//! the VM*. Conflating them is a known footgun and is kept separate here.
+//! `sys.config` configures *the applications running on the VM*.
 //!
 //! ## Precedence
 //!
 //! Highest wins: **CLI flags > environment variables > `dream.toml` >
-//! built-in defaults.** There is exactly one documented merge order and each
+//! built-in defaults.** Each
 //! field resolves independently (a node name from a CLI flag does not force
 //! the cookie to also come from the CLI). [`resolve`] implements this as a
 //! per-field first-`Some` fold over `[cli, env, file]`, falling back to the
 //! built-in default.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -145,47 +145,18 @@ pub struct SecurityConfig {
     pub cookie_mode: CookieMode,
 }
 
-/// Resolved `[native]` runtime knobs from `dream.toml`.
-///
-/// The build-time crate manifest lives in `dream.build.toml`, NOT here (E1
-/// assembly, `docs/rust-interop/07-assembly.md`): mixing build-time trust
-/// declarations into the boot-consumed runtime config would cost the
-/// loud-typo discipline. The one genuinely-runtime `[native]` knob is
-/// `verified_against` -- the two-sided version binding recording which Elixir
-/// wrapper version each compiled-in native crate was built against, so a boot
-/// consumer can warn when the running wrapper app has drifted.
+/// Resolved runtime metadata from the `[native]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NativeConfig {
-    /// `wrapper_package => version_built_against`, in sorted order. Empty when
-    /// the `[native.verified_against]` table is absent -- the common case for a
-    /// binary with no third-party natives.
+    /// Elixir wrapper package names and the versions native crates were built
+    /// against.
     pub verified_against: BTreeMap<String, String>,
 }
 
-/// Resolved TLS knobs from the `[tls]` table in `dream.toml`.
-///
-/// These apply to Erlang-visible TLS sockets (`ssl:listen/2`,
-/// `ssl:connect/3,4`), distinct from the distribution-channel TLS material
-/// carried in `DistTlsParams`.
+/// Resolved application-level TLS policy from the `[tls]` table.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TlsConfig {
-    /// Whether OCSP stapling is requested by the operator.
-    ///
-    /// When `true`, DREAM emits a `tracing::warn!` once per listen/connect
-    /// call noting that stapling is requested but not yet implemented.
-    /// The knob exists now so operators can assert the policy in their
-    /// `dream.toml` and see the warning rather than silently deploying
-    /// without stapling in a PCI-DSS environment.
-    ///
-    /// OTP analogue: `{stapling, staple | no_staple | map()}` option in
-    /// `ssl:listen/2` and `ssl:connect/3,4` --
-    /// `lib/ssl/src/ssl.erl` line 1550.
-    ///
-    /// Implementation path: `rustls::ServerConfig::with_cert_resolver` + a
-    /// custom `ResolvesServerCert` that attaches a cached `OcspResponse`
-    /// DER blob at handshake time; a background task polls the OCSP responder
-    /// URL from the cert's AIA extension and refreshes the cache before the
-    /// staple expires. See the "OCSP stapling" backlog entry for details.
+    /// Whether the operator requested OCSP stapling for TLS sockets.
     pub stapling: bool,
 }
 
@@ -283,41 +254,13 @@ pub struct VmConfig {
     pub cluster: ClusterConfig,
     /// Boot config: auto-start list (ADR 0012: OTP path is the only path).
     pub boot: BootConfig,
-    /// The `HEART_COMMAND` value read at startup.
-    ///
-    /// The shell command DREAM's future heart watchdog would invoke to restart
-    /// the emulator after a heartbeat timeout. Read from the `HEART_COMMAND`
-    /// environment variable (OTP standard). `None` when the variable is unset
-    /// or empty. Stored here so a future implementation can consume it without
-    /// a second env scan; unused today (v0.7 target: real heart process).
-    ///
-    /// Reference: `erts/etc/common/heart.c::HEART_COMMAND_ENV` and
-    /// `lib/kernel/src/heart.erl`.
+    /// The `HEART_COMMAND` value, when present in the environment.
     pub heart_command: Option<String>,
-
-    /// Hostnames from `~/.hosts.erlang`, cached at boot (#co-2).
-    ///
-    /// Read from the OTP search path (`[cwd, $HOME]`) at resolve time by
-    /// [`crate::read_hosts_erlang`]. This is the Rust-level cache of the list
-    /// that `net_adm:host_file/0` reads at the BEAM level. An empty vec means
-    /// either no file was found or the file was empty; a successful read of
-    /// an empty file is indistinguishable from a missing file at this level.
-    ///
-    /// The BEAM-level `net_adm:host_file/0` is authoritative for runtime
-    /// cluster discovery; this field is for Rust-level tooling and
-    /// boot-time initialisation that needs the host list before the
-    /// interpreter starts.
+    /// Hostnames read from the standard `.hosts.erlang` search path at resolve
+    /// time.
     pub erlang_hosts: Vec<String>,
-
-    /// `kernel` application `sync_nodes_optional` / `sync_nodes_mandatory` /
-    /// `sync_nodes_timeout` -- the OTP-native cluster-join-wait mechanism (#co-3).
-    ///
-    /// These are read from the `kernel` application environment at boot (from
-    /// `sys.config` or equivalent). DREAM carries them here so the boot path
-    /// can dial the listed nodes with the appropriate wait semantics, without
-    /// duplicating the OTP `sync_nodes_wait` logic in Erlang.
+    /// Kernel `sync_nodes_*` settings carried for boot-time coordination.
     pub sync_nodes: SyncNodesConfig,
-
     /// HTTP health probe configuration (`[health]` table + `DREAM_HEALTH_BIND`
     /// env var). When `enabled = true`, the daemon binds a minimal HTTP listener
     /// that serves:
@@ -335,19 +278,12 @@ pub struct VmConfig {
     /// Security knobs: how to handle a missing `~/.erlang.cookie` (and future
     /// security-related options). See [`CookieMode`].
     pub security: SecurityConfig,
-
-    /// TLS knobs applying to `ssl:listen/2` and `ssl:connect/3,4`
-    /// (`[tls]` table in `dream.toml`). Distinct from `dist.tls` which
-    /// carries the distribution-channel cert material.
+    /// Application-level TLS policy from `[tls]`.
     pub tls: TlsConfig,
-
-    /// OTP release environment variables, set by `mix release` / relx scripts
-    /// before starting the emulator. `None` for each field when the corresponding
-    /// variable was not set in the process environment.
+    /// Release metadata supplied by the standard `RELEASE_*` environment
+    /// variables.
     pub release: ReleaseConfig,
-
-    /// `[native]` runtime knobs: the `verified_against` two-sided version
-    /// binding. Empty for a binary with no third-party natives.
+    /// Native-wrapper version metadata from `[native]`.
     pub native: NativeConfig,
 }
 
@@ -376,14 +312,14 @@ pub struct LoggingConfig {
     /// (append-or-create, no ANSI), the same target `DREAM_LOG_FILE` selects.
     ///
     /// Precedence: `DREAM_LOG_FILE` (env rung) > `dream.toml [logging] file`
-    /// (file rung) > `None` (stdout). The env rung mirrors `DREAM_LOG` /
+    /// (file rung) > `None` (stderr). The env rung mirrors `DREAM_LOG` /
     /// `DREAM_LOG_FORMAT` -- an operator can route the VM log to a file
     /// without disturbing a `dream.toml`.
     pub file: Option<PathBuf>,
     /// Optional size-based rotation for the file target. `None` (the default)
     /// means an unbounded single file -- the historical behaviour, fine for
     /// trace sessions. `Some(_)` arms size-based rolling for long-lived daemon
-    /// logging. Only meaningful when `file` is `Some`; ignored for stdout.
+    /// logging. Only meaningful when `file` is `Some`; ignored for stderr.
     ///
     /// Knob names mirror OTP's `logger_std_h` (`max_no_bytes`,
     /// `max_no_files`, see `lib/kernel/src/logger_h_common.erl`).
@@ -395,9 +331,8 @@ pub struct LoggingConfig {
 /// Mirrors OTP `logger_std_h`'s wrap-log knobs: when the active file reaches
 /// `max_no_bytes`, it is rolled aside and a fresh file opened, keeping at most
 /// `max_no_files` rolled files (oldest deleted). Both must be `> 0` to arm
-/// rotation; a zero in either field is treated as "unset" by the resolver
-/// (rotation OFF) so a half-specified `dream.toml` never silently bounds the
-/// log in a surprising way.
+/// rotation. [`DreamToml::parse`] rejects partial and zero-valued policies so
+/// an operator does not request rotation and receive an unbounded file.
 ///
 /// Reference: OTP `lib/kernel/src/logger_std_h.erl` `{max_no_bytes,
 /// max_no_files}` (the `logger_std_h` file handler's wrap mode).
@@ -556,8 +491,8 @@ impl SchedulerBindType {
 /// Scheduler knobs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SchedulerConfig {
-    /// Number of scheduler threads. `None` (the default) -> one per logical
-    /// CPU, the `erl +S` default behaviour.
+    /// Number of scheduler threads requested by `dream.toml`. `None` uses the
+    /// host-derived default.
     pub schedulers: Option<usize>,
 
     /// `+P <N>` -- maximum number of simultaneously existing processes.
@@ -576,11 +511,9 @@ pub struct SchedulerConfig {
 
     /// `+S <N>` / `+S <N>:<M>` -- scheduler thread count (total).
     ///
-    /// Distinct from [`Self::schedulers`], which is the `dream.toml` file-rung knob;
-    /// this field carries the `+S` flag value (the highest-precedence source).
-    /// A value of `0` means the host default and a negative value is an offset
-    /// from that default, matching OTP. Resolution needs the host topology, so
-    /// the signed startup value is retained here for the daemon to resolve.
+    /// Distinct from [`Self::schedulers`], which records the file-level value;
+    /// this field carries the effective `+S`-compatible value. Zero means the
+    /// host default and negative values are offsets from it, matching OTP.
     pub scheduler_count: Option<i32>,
 
     /// The optional initially-online half (`M`) of `+S N:M` or `+S :M`.
@@ -862,58 +795,16 @@ pub struct SyncNodesConfig {
     pub timeout_ms: Option<u64>,
 }
 
-/// OTP release environment: the `RELEASE_*` variables set by mix release /
-/// relx scripts before starting the emulator.
-///
-/// These are the standard env vars that OTP release scripts export so that
-/// downstream code (relup callbacks, `observer_cli`, `sasl`, user application
-/// supervisors) can read the release context without knowing where the release
-/// root is at compile time. DREAM reads them at startup and stores them here
-/// so they are accessible to Rust-level code without a second env scan.
-///
-/// The same values are also forwarded as `init_args` flags
-/// (`-release_vsn`, `-release_root`, etc.) by `dreamvm-cli` so that
-/// `init:get_argument(release_vsn)` etc. work at the BEAM level.
-///
-/// All fields are `None` when the corresponding variable was not set.
-///
-/// OTP / mix release references:
-/// - `lib/mix/lib/mix/release.ex` -- the canonical mix release boot script
-///   that exports these variables before starting the BEAM.
-/// - `lib/sasl/src/release_handler.erl` -- consumes `RELEASE_ROOT` / version
-///   context during relup.
-/// - `lib/kernel/src/application.erl` -- `application:get_key(vsn)` is the
-///   app-level peer; `RELEASE_VSN` is the release-level peer.
+/// Release metadata exported by Mix and relx launchers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReleaseConfig {
-    /// `RELEASE_VSN` -- the release version string (e.g. `"1.2.3"`).
-    ///
-    /// Set by mix release to the `version:` field in `mix.exs`; relx sets it
-    /// to the relx release version. Used by `sasl` relup and `observer_cli`
-    /// to display the running release version.
+    /// `RELEASE_VSN`, the release version.
     pub vsn: Option<String>,
-
-    /// `RELEASE_ROOT` -- absolute path to the release root directory.
-    ///
-    /// The top-level directory that contains `bin/`, `lib/`, `releases/`, and
-    /// `erts-*/`. Used by `sasl`'s release handler, relup scripts, and any
-    /// Erlang code that needs to locate release artefacts at runtime.
+    /// `RELEASE_ROOT`, the release root directory.
     pub root: Option<String>,
-
-    /// `RELEASE_TMP` -- directory for temporary files created by the release.
-    ///
-    /// mix release defaults to `$RELEASE_ROOT/tmp`; operators may override it
-    /// to a writable path on a larger filesystem (e.g. `/tmp` or a dedicated
-    /// volume). SASL uses this for the crash-dump staging path on some
-    /// configurations.
+    /// `RELEASE_TMP`, the release temporary directory.
     pub tmp: Option<String>,
-
-    /// `RELEASE_PROG` -- the release program / entry-point script name.
-    ///
-    /// Typically the base name of the release launcher script (e.g. `"myapp"`
-    /// for a mix release built for application `MyApp`). Mix release sets this
-    /// so that `peer.erl` and release management scripts can locate the
-    /// entry-point without hard-coding the application name.
+    /// `RELEASE_PROG`, the release launcher name.
     pub prog: Option<String>,
 }
 
@@ -1367,25 +1258,11 @@ pub struct DreamToml {
     pub native: NativeTable,
 }
 
-/// `[native]` table: the runtime half of the native-assembly manifest split.
-///
-/// The build-time crate list lives in `dream.build.toml`; the only knob here
-/// is the boot-time version binding.
-///
-/// ```toml
-/// [native.verified_against]
-/// ex_tokenize = "1.3.0"
-/// acme_hsm = "0.9.2"
-/// ```
-///
-/// Each key is a wrapper-package name; each value is the version the
-/// compiled-in native crate was built against. A boot consumer compares these
-/// to the running wrapper apps and warns on drift (the mismatch is app-visible
-/// and app-owned; DREAM only surfaces it).
+/// `[native]` runtime metadata.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct NativeTable {
-    /// `[native.verified_against]` sub-table: `package = "version"` entries.
+    /// Wrapper package names and the versions native crates were built against.
     pub verified_against: BTreeMap<String, String>,
 }
 
@@ -1438,27 +1315,12 @@ pub struct SecurityTable {
     pub cookie_mode: Option<String>,
 }
 
-/// `[tls]` table: TLS policy knobs for `ssl:listen/2` and `ssl:connect/3,4`.
-///
-/// Distinct from the `[dist]` TLS cert material (which configures the
-/// distribution channel). These knobs apply to application-level TLS sockets.
-///
-/// ```toml
-/// [tls]
-/// stapling = true
-/// ```
+/// `[tls]` policy for Erlang-visible TLS sockets.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct TlsTable {
-    /// `stapling = true` -- request OCSP stapling on TLS sockets.
-    ///
-    /// Default `false` (no stapling). When `true`, DREAM logs a warning that
-    /// stapling is requested but not yet implemented; the connection proceeds
-    /// without stapling. This is a no-op until the rustls OCSP integration
-    /// lands (see backlog "OCSP stapling" entry).
-    ///
-    /// OTP analogue: `{stapling, staple}` in `ssl:listen/2` options --
-    /// `lib/ssl/src/ssl.erl` line 1550.
+    /// Request OCSP stapling. The runtime currently carries this policy but
+    /// does not yet implement stapling.
     pub stapling: bool,
 }
 
@@ -1485,10 +1347,10 @@ pub struct CodeTable {
 /// level = "info"
 /// format = "json"
 /// # Route the Rust-side tracing log to a file (append-or-create). The env
-/// # rung `DREAM_LOG_FILE` overrides this. Absent: stdout.
+/// # rung `DREAM_LOG_FILE` overrides this. Absent: stderr.
 /// file = "/var/log/dream/vm.log"
 /// # Optional size-based rotation (OTP logger_std_h knob names). Both must be
-/// # > 0 to arm rotation; absent / zero = unbounded single file (the default).
+/// # > 0 to arm rotation. Omit both for an unbounded single file.
 /// max_no_bytes = 10485760
 /// max_no_files = 5
 /// ```
@@ -1599,6 +1461,54 @@ pub enum ConfigError {
     /// The TOML did not parse, or carried an unknown key / wrong type.
     #[error("dream.toml parse error: {0}")]
     Toml(#[from] toml::de::Error),
+    /// `[logging] level` was not an OTP logger level.
+    #[error(
+        "dream.toml [logging]: level must be one of emergency, alert, critical, error, warning, notice, info, debug, all, or none; got {0:?}"
+    )]
+    BadLogLevel(String),
+    /// `[logging] format` was neither `text` nor `json`.
+    #[error("dream.toml [logging]: format must be \"text\" or \"json\", got {0:?}")]
+    BadLogFormat(String),
+    /// `[logging] ring_capacity` was zero.
+    #[error("dream.toml [logging]: ring_capacity must be greater than zero")]
+    BadRingCapacity,
+    /// The log rotation policy was incomplete or contained a zero value.
+    #[error(
+        "dream.toml [logging]: max_no_bytes and max_no_files must both be set to values greater than zero"
+    )]
+    BadLogRotation,
+    /// `[crashdump] format` was not a supported output format.
+    #[error("dream.toml [crashdump]: format must be \"text\", \"cbor\", or \"both\", got {0:?}")]
+    BadCrashdumpFormat(String),
+    /// `[health] bind` did not parse as a socket address.
+    #[error("dream.toml [health]: bind must be a \"host:port\" address, got {0:?}")]
+    BadHealthAddress(String),
+    /// `[scheduler] schedulers` was outside DREAM's supported range.
+    #[error("dream.toml [scheduler]: schedulers must be between 1 and 1024, got {0}")]
+    BadSchedulerCount(usize),
+    /// `[scheduler] max_processes` was outside OTP's supported range.
+    #[error("dream.toml [scheduler]: max_processes must be between 1024 and 134217727, got {0}")]
+    BadProcessLimit(u64),
+    /// A recognized environment variable contained an invalid value.
+    #[error("{variable} must be {expected}, got {value:?}")]
+    BadEnvironmentValue {
+        /// The environment variable name.
+        variable: &'static str,
+        /// The value supplied by the operator.
+        value: String,
+        /// A short description of the accepted values.
+        expected: &'static str,
+    },
+    /// A recognized VM capacity flag carried a malformed or unsupported value.
+    #[error("{flag} requires {expected}, got {value:?}")]
+    BadVmFlag {
+        /// The canonical flag name.
+        flag: &'static str,
+        /// The supplied value, or `<missing>` when no value followed the flag.
+        value: String,
+        /// A short description of the accepted range and shape.
+        expected: &'static str,
+    },
     /// `[dist] port_min`/`port_max` were not a valid range
     /// (`min` present without `max` or vice-versa, or `min > max`).
     #[error("dream.toml [dist]: port_min/port_max must both be set with min <= max")]
@@ -1627,8 +1537,8 @@ pub enum ConfigError {
          \"auto_mint\", \"warn_if_missing\", or \"fail_if_missing\", got {0:?}"
     )]
     BadCookieMode(String),
-    /// The `-mode` flag value was not `interactive` or `embedded`.
-    #[error("-mode must be \"interactive\" or \"embedded\", got {0:?}")]
+    /// The `-mode` flag value was not recognized by OTP.
+    #[error("-mode must be \"interactive\", \"embedded\", or \"minimal\", got {0:?}")]
     BadBootMode(String),
     /// A `+`-prefixed vm.args / erl flag was not recognised, and
     /// `DREAM_STRICT_VM_FLAGS=1` is set.
@@ -1652,9 +1562,7 @@ pub enum ConfigError {
         "invalid_configuration: either -epmd_module or kernel epmd_module should be specified, not both"
     )]
     EpmdModuleConflict,
-    /// A `[native.verified_against]` entry had an empty package name or an empty
-    /// version string. A blank version silently defeats the drift check, so it
-    /// is a loud parse-time error rather than a mismatch that never fires.
+    /// A `[native.verified_against]` entry had a blank package or version.
     #[error("dream.toml [native.verified_against]: {0}")]
     BadVerifiedAgainst(String),
 }
@@ -1667,6 +1575,44 @@ impl DreamToml {
     /// error rather than a silently-ignored setting.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let parsed: DreamToml = toml::from_str(text)?;
+        if let Some(level) = &parsed.logging.level
+            && !is_log_level(level)
+        {
+            return Err(ConfigError::BadLogLevel(level.clone()));
+        }
+        if let Some(format) = &parsed.logging.format
+            && !is_log_format(format)
+        {
+            return Err(ConfigError::BadLogFormat(format.clone()));
+        }
+        if parsed.logging.ring_capacity == Some(0) {
+            return Err(ConfigError::BadRingCapacity);
+        }
+        match (parsed.logging.max_no_bytes, parsed.logging.max_no_files) {
+            (None, None) => {}
+            (Some(bytes), Some(files)) if bytes > 0 && files > 0 => {}
+            _ => return Err(ConfigError::BadLogRotation),
+        }
+        if let Some(format) = &parsed.crashdump.format
+            && CrashdumpFormat::parse(format).is_none()
+        {
+            return Err(ConfigError::BadCrashdumpFormat(format.clone()));
+        }
+        if let Some(bind) = &parsed.health.bind
+            && bind.parse::<SocketAddr>().is_err()
+        {
+            return Err(ConfigError::BadHealthAddress(bind.clone()));
+        }
+        if let Some(count) = parsed.scheduler.schedulers
+            && !(1..=1024).contains(&count)
+        {
+            return Err(ConfigError::BadSchedulerCount(count));
+        }
+        if let Some(limit) = parsed.scheduler.max_processes
+            && !(1_024..=134_217_727).contains(&limit)
+        {
+            return Err(ConfigError::BadProcessLimit(limit));
+        }
         // Validate the port-range shape eagerly so a half-specified range is a
         // config error, not a surprise None at resolve time.
         match (parsed.dist.port_min, parsed.dist.port_max) {
@@ -1723,23 +1669,40 @@ impl DreamToml {
         {
             return Err(ConfigError::BadCookieMode(mode.clone()));
         }
-        // Validate [native.verified_against] eagerly: an empty package name or
-        // an empty version defeats the drift check silently, so it is a loud
-        // parse-time error rather than a binding that never fires.
-        for (pkg, version) in &parsed.native.verified_against {
-            if pkg.trim().is_empty() {
+        for (package, version) in &parsed.native.verified_against {
+            if package.trim().is_empty() {
                 return Err(ConfigError::BadVerifiedAgainst(
-                    "package name must not be empty".to_string(),
+                    "package name must not be empty".to_owned(),
                 ));
             }
             if version.trim().is_empty() {
                 return Err(ConfigError::BadVerifiedAgainst(format!(
-                    "version for {pkg:?} must not be empty"
+                    "version for {package:?} must not be empty"
                 )));
             }
         }
         Ok(parsed)
     }
+}
+
+fn is_log_level(value: &str) -> bool {
+    matches!(
+        value,
+        "emergency"
+            | "alert"
+            | "critical"
+            | "error"
+            | "warning"
+            | "notice"
+            | "info"
+            | "debug"
+            | "all"
+            | "none"
+    )
+}
+
+fn is_log_format(value: &str) -> bool {
+    matches!(value, "text" | "json")
 }
 
 /// Parse a `[dist] epmd` string into a [`SocketAddr`]. Returns `None` for a
@@ -1794,14 +1757,14 @@ pub struct EnvOverrides {
     /// `DREAM_LOG_FORMAT` -> output format override (`"text"` or `"json"`).
     ///
     /// Sits at the env rung (above `dream.toml [logging] format`, below any
-    /// future CLI `--log-format` flag). Unrecognised values are silently
-    /// ignored (keep the current format rather than failing startup).
+    /// future CLI `--log-format` flag). [`Self::from_env`] reports an
+    /// unrecognized value.
     pub log_format: Option<String>,
     /// `DREAM_LOG_FILE` -> route the tracing log to this file path.
     ///
     /// Sits at the env rung (above `dream.toml [logging] file`). Mirrors
     /// `DREAM_LOG` / `DREAM_LOG_FORMAT`: an operator quick-knob that overrides
-    /// the file-level config. Unset / empty -> `None` (stdout, or the file
+    /// the file-level config. Unset / empty -> `None` (stderr, or the file
     /// rung if it supplies one).
     pub log_file: Option<PathBuf>,
     /// `ERL_EPMD_ADDRESS` / `ERL_EPMD_PORT` -> EPMD daemon address override.
@@ -1825,28 +1788,12 @@ pub struct EnvOverrides {
     /// Values: `"name"` (full node name), `"sname"` (short node name),
     /// `"none"` (no distribution). Mix/Elixir release boot scripts export
     /// this so the node runner knows whether to start as distributed. When
-    /// set to `"none"`, the resolved node name is forced to `None` (no dist)
-    /// even if `DREAM_NODE` or `dream.toml node` are set. DREAM currently
-    /// does not distinguish `name` vs `sname` (both are full-name mode); the
-    /// value is stored for `init:get_argument(release_distribution)` readback.
+    /// set to `"none"`, it disables a node name from the environment or file
+    /// rung. An explicit CLI node remains higher precedence. DREAM currently
+    /// does not distinguish `name` from `sname` internally.
     pub release_distribution: Option<String>,
-    /// `HEART_COMMAND` -> the shell command `heart(1)` would invoke to restart
-    /// the emulator.
-    ///
-    /// OTP: when `HEART_COMMAND` is set, the external `heart` watchdog binary
-    /// invokes this command (rather than rebooting the OS) to restart the node
-    /// after a heartbeat timeout. DREAM does not implement the heart protocol
-    /// yet (v0.7 target); this field is read at startup and stored so that a
-    /// future implementation can consume it without another env scan, and so
-    /// that an operator can verify the value is correctly set via a debug dump.
-    /// A warning is logged at daemon startup when `HEART_COMMAND` is set but
-    /// the `-heart` flag was not passed (mismatched configuration); a separate
-    /// warning fires when `-heart` is present but `HEART_COMMAND` is unset
-    /// (no restart command -- systemd/Docker policies are needed).
-    ///
-    /// Reference: `erts/etc/common/heart.c::HEART_COMMAND_ENV`.
+    /// `HEART_COMMAND`, the command used by an eventual heart watchdog.
     pub heart_command: Option<String>,
-
     /// `DREAM_HEALTH_BIND` -> health probe bind address.
     ///
     /// A `host:port` string. When set, the health probe listener is enabled
@@ -1865,134 +1812,136 @@ pub struct EnvOverrides {
     ///
     /// Accepted values: `"auto_mint"` (default), `"warn_if_missing"`,
     /// `"fail_if_missing"`. Sits at the env rung (above `dream.toml
-    /// [security] cookie_mode`, below any future CLI flag). An unrecognised
-    /// value is silently ignored so a typo does not prevent startup (the
-    /// file-level or default value takes over).
+    /// [security] cookie_mode`, below any future CLI flag). [`Self::from_env`]
+    /// reports an unrecognized value.
     pub cookie_mode: Option<CookieMode>,
 
     /// `DREAM_EPMD_MODE` -- embedded / external / auto EPMD policy.
     ///
     /// Accepted values: `"auto"` (default), `"embedded"`, `"external"`. Sits
     /// at the env rung (above `dream.toml [dist] epmd_mode`, below the
-    /// `--epmd-mode` CLI flag). An unrecognised value is silently ignored so a
-    /// typo does not prevent startup (the file-level or default value takes
-    /// over).
+    /// `--epmd-mode` CLI flag). [`Self::from_env`] reports an unrecognized
+    /// value.
     pub epmd_mode: Option<EpmdMode>,
-
-    /// `RELEASE_VSN` -- release version string from a mix/relx release.
-    ///
-    /// `None` when the variable is not set (non-release deployments).
+    /// `RELEASE_VSN`, the release version.
     pub release_vsn: Option<String>,
-
-    /// `RELEASE_ROOT` -- absolute path to the release root directory.
-    ///
-    /// `None` when the variable is not set (non-release deployments).
+    /// `RELEASE_ROOT`, the release root directory.
     pub release_root: Option<String>,
-
-    /// `RELEASE_TMP` -- directory for temporary files created by the release.
-    ///
-    /// `None` when the variable is not set (non-release deployments).
+    /// `RELEASE_TMP`, the release temporary directory.
     pub release_tmp: Option<String>,
-
-    /// `RELEASE_PROG` -- the release program / entry-point script name.
-    ///
-    /// `None` when the variable is not set (non-release deployments).
+    /// `RELEASE_PROG`, the release launcher name.
     pub release_prog: Option<String>,
 }
 
 impl EnvOverrides {
-    /// Read the recognised environment variables from the process environment.
-    pub fn from_env() -> Self {
-        let erl_crash_dump = std::env::var("ERL_CRASH_DUMP")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+    /// Read and validate recognized process-environment variables.
+    ///
+    /// Empty variables are treated as unset. A malformed recognized value is
+    /// returned as [`ConfigError::BadEnvironmentValue`] instead of quietly
+    /// selecting a lower-precedence value.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_env_with(|name| std::env::var_os(name))
+    }
 
-        // ERL_EPMD_ADDRESS + ERL_EPMD_PORT: compose into a host:port string
-        // using OTP's defaults when only one is set.
-        let epmd_address = {
-            let host = std::env::var("ERL_EPMD_ADDRESS")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "127.0.0.1".to_owned());
-            let port = std::env::var("ERL_EPMD_PORT")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "4369".to_owned());
-            // Only produce a non-None value when at least one variable is set,
-            // so an unset environment yields `None` (no override).
-            let host_set = std::env::var("ERL_EPMD_ADDRESS")
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
-            let port_set = std::env::var("ERL_EPMD_PORT")
-                .map(|v| !v.is_empty())
-                .unwrap_or(false);
-            if host_set || port_set {
-                Some(format!("{host}:{port}"))
-            } else {
-                None
+    fn from_env_with<F>(get: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let node = env_text(&get, "DREAM_NODE")?
+            .map(|value| substitute_env_vars(&value))
+            .filter(|value| !value.is_empty());
+        let cookie = env_text(&get, "DREAM_COOKIE")?.or(env_text(&get, "ERL_COOKIE")?);
+        let log_level = env_text(&get, "DREAM_LOG_LEVEL")?;
+        if let Some(value) = &log_level
+            && !is_log_level(value)
+        {
+            return Err(bad_env(
+                "DREAM_LOG_LEVEL",
+                value,
+                "an OTP logger level (emergency through debug, all, or none)",
+            ));
+        }
+
+        let log_format = env_text(&get, "DREAM_LOG_FORMAT")?;
+        if let Some(value) = &log_format
+            && !is_log_format(value)
+        {
+            return Err(bad_env("DREAM_LOG_FORMAT", value, "text or json"));
+        }
+
+        let erl_crash_dump = env_os(&get, "ERL_CRASH_DUMP").map(PathBuf::from);
+        let log_file = env_os(&get, "DREAM_LOG_FILE").map(PathBuf::from);
+        let erl_crash_dump_seconds = parse_env_number::<u64, _>(
+            &get,
+            "ERL_CRASH_DUMP_SECONDS",
+            "a non-negative integer number of seconds",
+        )?;
+        let erl_dist_port =
+            parse_env_number::<u16, _>(&get, "ERL_DIST_PORT", "a TCP port from 0 to 65535")?;
+
+        let epmd_host = env_text(&get, "ERL_EPMD_ADDRESS")?;
+        let epmd_port =
+            parse_env_number::<u16, _>(&get, "ERL_EPMD_PORT", "a TCP port from 0 to 65535")?;
+        let epmd_address = if epmd_host.is_some() || epmd_port.is_some() {
+            let host = epmd_host.as_deref().unwrap_or("127.0.0.1");
+            let port = epmd_port.unwrap_or(4369);
+            let address = format!("{host}:{port}");
+            if parse_epmd_address(&address).is_none() {
+                return Err(bad_env(
+                    "ERL_EPMD_ADDRESS",
+                    host,
+                    "an IPv4 address; use ERL_EPMD_PORT for the port",
+                ));
             }
+            Some(address)
+        } else {
+            None
         };
 
-        let erl_dist_port = std::env::var("ERL_DIST_PORT")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<u16>().ok());
+        let release_distribution = env_text(&get, "RELEASE_DISTRIBUTION")?;
+        if let Some(value) = &release_distribution
+            && !matches!(value.as_str(), "name" | "sname" | "none")
+        {
+            return Err(bad_env(
+                "RELEASE_DISTRIBUTION",
+                value,
+                "name, sname, or none",
+            ));
+        }
 
-        let release_distribution = std::env::var("RELEASE_DISTRIBUTION")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let health_bind = env_text(&get, "DREAM_HEALTH_BIND")?;
+        if let Some(value) = &health_bind
+            && value.parse::<SocketAddr>().is_err()
+        {
+            return Err(bad_env(
+                "DREAM_HEALTH_BIND",
+                value,
+                "a host:port socket address",
+            ));
+        }
 
-        let erl_crash_dump_seconds = std::env::var("ERL_CRASH_DUMP_SECONDS")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<u64>().ok());
+        let cookie_mode = parse_env_choice(
+            &get,
+            "DREAM_COOKIE_MODE",
+            "auto_mint, warn_if_missing, or fail_if_missing",
+            CookieMode::parse_mode,
+        )?;
+        let epmd_mode = parse_env_choice(
+            &get,
+            "DREAM_EPMD_MODE",
+            "auto, embedded, or external",
+            EpmdMode::parse_mode,
+        )?;
+        let heart_command = env_text(&get, "HEART_COMMAND")?;
+        let release_vsn = env_text(&get, "RELEASE_VSN")?;
+        let release_root = env_text(&get, "RELEASE_ROOT")?;
+        let release_tmp = env_text(&get, "RELEASE_TMP")?;
+        let release_prog = env_text(&get, "RELEASE_PROG")?;
 
-        let log_format = std::env::var("DREAM_LOG_FORMAT")
-            .ok()
-            .filter(|s| !s.is_empty());
-
-        // DREAM_LOG_FILE: env-rung override for the tracing file target.
-        // `std::env::var_os` (not `var`) so a non-UTF-8 path survives.
-        let log_file = std::env::var_os("DREAM_LOG_FILE")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
-        let heart_command = std::env::var("HEART_COMMAND")
-            .ok()
-            .filter(|s| !s.is_empty());
-
-        // DREAM_COOKIE_MODE: env-rung override for the cookie-missing policy.
-        // Unrecognised values are silently dropped (a typo must not prevent
-        // startup; the file-level or default value takes over).
-        let cookie_mode = std::env::var("DREAM_COOKIE_MODE")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .and_then(|s| CookieMode::parse_mode(&s));
-
-        // DREAM_EPMD_MODE: env-rung override for the embedded/external EPMD
-        // policy. Unrecognised values are silently dropped (a typo must not
-        // prevent startup; the file-level or default value takes over).
-        let epmd_mode = std::env::var("DREAM_EPMD_MODE")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .and_then(|s| EpmdMode::parse_mode(&s));
-
-        EnvOverrides {
-            // DREAM_NODE supports ${VAR} substitution for the k8s downward-API
-            // pattern (e.g. `DREAM_NODE=myapp-${POD_IP}@cluster.local`).
-            node: std::env::var("DREAM_NODE")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| substitute_env_vars(&s))
-                .filter(|s| !s.is_empty()),
-            cookie: std::env::var("DREAM_COOKIE")
-                .or_else(|_| std::env::var("ERL_COOKIE"))
-                .ok()
-                .filter(|s| !s.is_empty()),
-            log_level: std::env::var("DREAM_LOG_LEVEL")
-                .ok()
-                .filter(|s| !s.is_empty()),
+        Ok(EnvOverrides {
+            node,
+            cookie,
+            log_level,
             erl_crash_dump,
             erl_crash_dump_seconds,
             epmd_address,
@@ -2001,16 +1950,71 @@ impl EnvOverrides {
             log_format,
             log_file,
             heart_command,
-            health_bind: std::env::var("DREAM_HEALTH_BIND")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            health_bind,
             cookie_mode,
             epmd_mode,
-            release_vsn: std::env::var("RELEASE_VSN").ok().filter(|s| !s.is_empty()),
-            release_root: std::env::var("RELEASE_ROOT").ok().filter(|s| !s.is_empty()),
-            release_tmp: std::env::var("RELEASE_TMP").ok().filter(|s| !s.is_empty()),
-            release_prog: std::env::var("RELEASE_PROG").ok().filter(|s| !s.is_empty()),
-        }
+            release_vsn,
+            release_root,
+            release_tmp,
+            release_prog,
+        })
+    }
+}
+
+fn env_os<F>(get: &F, name: &str) -> Option<OsString>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    get(name).filter(|value| !value.is_empty())
+}
+
+fn env_text<F>(get: &F, name: &'static str) -> Result<Option<String>, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    env_os(get, name)
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|value| bad_env(name, &value.to_string_lossy(), "valid UTF-8 text"))
+        })
+        .transpose()
+}
+
+fn parse_env_number<T, F>(
+    get: &F,
+    name: &'static str,
+    expected: &'static str,
+) -> Result<Option<T>, ConfigError>
+where
+    T: std::str::FromStr,
+    F: Fn(&str) -> Option<OsString>,
+{
+    env_text(get, name)?
+        .map(|value| value.parse().map_err(|_| bad_env(name, &value, expected)))
+        .transpose()
+}
+
+fn parse_env_choice<T, F, P>(
+    get: &F,
+    name: &'static str,
+    expected: &'static str,
+    parse: P,
+) -> Result<Option<T>, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+    P: Fn(&str) -> Option<T>,
+{
+    env_text(get, name)?
+        .map(|value| parse(&value).ok_or_else(|| bad_env(name, &value, expected)))
+        .transpose()
+}
+
+fn bad_env(variable: &'static str, value: &str, expected: &'static str) -> ConfigError {
+    ConfigError::BadEnvironmentValue {
+        variable,
+        value: value.to_owned(),
+        expected,
     }
 }
 
@@ -2109,16 +2113,16 @@ pub fn resolve(
     // the CLI and file rungs are substituted here at resolve time (sans-io:
     // DreamToml::parse does not read env vars).
     //
-    // RELEASE_DISTRIBUTION=none forces the node name to None (no distribution)
-    // even when DREAM_NODE / dream.toml node are set. The "name" and "sname"
-    // values preserve the resolved name as-is (DREAM does not yet distinguish
-    // name vs sname internally; both use full-name mode).
+    // RELEASE_DISTRIBUTION=none disables distribution at the environment rung:
+    // it beats DREAM_NODE and dream.toml, but an explicit CLI node still wins.
+    // The "name" and "sname" values preserve the resolved name as-is (DREAM
+    // does not yet distinguish name vs sname internally).
     let cli_node = subst_opt(cli.node.clone());
     let file_node = subst_opt(file.node.clone());
-    let node_raw = first_some([&cli_node, &env.node, &file_node]).or(defaults.node);
-    let node = match env.release_distribution.as_deref() {
-        Some("none") => None,
-        _ => node_raw,
+    let node = match (&cli_node, env.release_distribution.as_deref()) {
+        (Some(node), _) => Some(node.clone()),
+        (None, Some("none")) => None,
+        (None, _) => env.node.clone().or(file_node).or(defaults.node),
     };
     let cookie = first_some([&cli.cookie, &env.cookie, &file.cookie]).or(defaults.cookie);
 
@@ -2138,15 +2142,15 @@ pub fn resolve(
         .ring_capacity
         .unwrap_or(defaults.logging.ring_capacity);
     // Log format: env rung (`DREAM_LOG_FORMAT`) > file rung (`[logging] format`).
-    // Accepted values: "text" (default), "json". Unrecognised values fall back
-    // to the default so a typo does not prevent startup.
+    // Accepted values: "text" (default), "json". DreamToml::parse validates
+    // the file rung. EnvOverrides::from_env validates the environment rung.
     let log_format = pick(
         // cli has no format flag yet (deferred per scope doc); env and file only.
         [&None::<String>, &env.log_format, &file.logging.format],
         defaults.logging.format,
     );
     // Log file target: env rung (`DREAM_LOG_FILE`) > file rung (`[logging]
-    // file`) > default (None = stdout). Mirrors `DREAM_LOG_FORMAT`. There is
+    // file`) > default (None = stderr). Mirrors `DREAM_LOG_FORMAT`. There is
     // no CLI rung yet (an operator routing to a file does it via env or
     // dream.toml, consistent with `DREAM_LOG`).
     let log_file = env
@@ -2157,10 +2161,9 @@ pub fn resolve(
     // Rotation comes only from the file rung (`[logging] max_no_bytes` +
     // `max_no_files`): it is a deployment-tuning value, not an operator
     // runtime switch (the same stance ring_capacity takes). Both knobs must be
-    // present and `> 0` to arm rotation; otherwise None (unbounded single
-    // file, the historical behaviour). A file target is required for rotation
-    // to mean anything, but we resolve it unconditionally and let the file
-    // target gate it -- a `[logging]` with rotation but no file is a no-op.
+    // present and `> 0` to arm rotation. DreamToml::parse rejects partial and
+    // zero-valued policies. A file target may come from DREAM_LOG_FILE, so the
+    // policy is resolved independently from the target.
     let rotation = match (file.logging.max_no_bytes, file.logging.max_no_files) {
         (Some(bytes), Some(files)) if bytes > 0 && files > 0 => Some(LogRotation {
             max_no_bytes: bytes,
@@ -2203,10 +2206,7 @@ pub fn resolve(
     // Scheduler knobs: vm_flags takes highest precedence (CLI rung), then the
     // dream.toml file rung. The signed `+S` values are retained until daemon
     // startup, where the host-relative zero and negative forms can be resolved.
-    let file_scheduler_count = file
-        .scheduler
-        .schedulers
-        .map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+    let file_scheduler_count = file.scheduler.schedulers.map(|n| n as i32);
     let scheduler = SchedulerConfig {
         schedulers: file.scheduler.schedulers.or(defaults.scheduler.schedulers),
         max_processes: vm_flags
@@ -2272,9 +2272,8 @@ pub fn resolve(
 
     // EPMD address precedence: CLI > env (ERL_EPMD_ADDRESS/ERL_EPMD_PORT) >
     // file > default (None -> 127.0.0.1:4369 at boot time). The CLI layer
-    // and `parse` reject malformed `host:port` values before they reach here;
-    // env values are validated here -- a malformed value is silently dropped
-    // (operator env typo must not crash node startup; the default takes over).
+    // and the environment reader reject malformed addresses before they reach
+    // here. Manually constructed overrides fall through when malformed.
     let epmd = cli
         .epmd_address
         .as_deref()
@@ -2285,8 +2284,7 @@ pub fn resolve(
 
     // EPMD mode precedence: CLI > env (DREAM_EPMD_MODE) > file
     // (`[dist] epmd_mode`) > default (Auto). The file value is validated in
-    // `parse` (a typo is a loud error); env/CLI typos are dropped earlier
-    // (env in `from_env`, CLI in the cli layer).
+    // `parse`; the environment reader and CLI report their own invalid values.
     let epmd_mode = cli
         .epmd_mode
         .or(env.epmd_mode)
@@ -2344,12 +2342,10 @@ pub fn resolve(
     //   cli (--healthz-addr) > env (DREAM_HEALTH_BIND) > file ([health] bind)
     //   > default (127.0.0.1:9090)
     //
-    // Any of the three sources implicitly enables the probe. A malformed bind
-    // address in the env var is silently dropped (matching the EPMD env-rung
-    // posture: a typo must not crash the daemon). The file rung is already
-    // validated by `DreamToml::parse`. The probe is still enabled if the env
-    // value was malformed but `[health] enabled = true` is set in the file;
-    // the file bind (or the default) is used in that case.
+    // Any valid address source implicitly enables the probe. The file and
+    // process-environment readers reject malformed addresses. A manually
+    // constructed override with an invalid address does not unexpectedly bind
+    // the default port.
     let health = {
         let default_bind: SocketAddr = "127.0.0.1:9090".parse().expect("static default");
         let cli_bind: Option<SocketAddr> = cli.health_bind.as_deref().and_then(|s| s.parse().ok());
@@ -2358,9 +2354,8 @@ pub fn resolve(
             file.health.bind.as_deref().and_then(|s| s.parse().ok());
         // Enabled when any of: --healthz-addr set, DREAM_HEALTH_BIND set,
         // [health] enabled = true.
-        let enabled = cli.health_bind.is_some()
-            || env.health_bind.is_some()
-            || file.health.enabled.unwrap_or(false);
+        let enabled =
+            cli_bind.is_some() || env_bind.is_some() || file.health.enabled.unwrap_or(false);
         let bind = if enabled {
             Some(cli_bind.or(env_bind).or(file_bind).unwrap_or(default_bind))
         } else {
@@ -2369,17 +2364,14 @@ pub fn resolve(
         HealthConfig { enabled, bind }
     };
 
-    // ~/.hosts.erlang is cached at boot from the OTP search path so Rust-level
-    // tooling has the host list without needing a running interpreter (#co-2).
-    // Errors are silently dropped (a missing or unreadable file is not fatal;
-    // the BEAM-side net_adm:host_file/0 path is authoritative at runtime).
+    // Cache the standard host file for Rust-side tooling that needs it before
+    // the interpreter starts. The BEAM-side reader remains authoritative.
     let erlang_hosts = crate::read_hosts_erlang().unwrap_or_default();
 
     // Security: cookie_mode. Env rung beats file rung beats default (auto_mint).
     // The file value is validated at parse time (DreamToml::parse rejects
     // unrecognised strings); absent keys produce None and fall through to the
-    // next rung. The env rung silently ignores unrecognised values at read time
-    // (EnvOverrides::from_env) so startup is not blocked by a typo.
+    // next rung. EnvOverrides::from_env reports unrecognized values.
     let cookie_mode = env
         .cookie_mode
         .or_else(|| {
@@ -2390,9 +2382,6 @@ pub fn resolve(
         })
         .unwrap_or_default();
 
-    // Release env vars: env-only (no CLI/file rung -- these are set by the
-    // release script before starting the emulator; they are not knobs the
-    // operator configures in dream.toml). None in non-release deployments.
     let release = ReleaseConfig {
         vsn: env.release_vsn.clone(),
         root: env.release_root.clone(),
@@ -2418,19 +2407,13 @@ pub fn resolve(
         boot,
         heart_command: env.heart_command.clone(),
         erlang_hosts,
-        sync_nodes: SyncNodesConfig::default(), // populated from kernel app env by seed_sys_config
+        sync_nodes: SyncNodesConfig::default(),
         health,
         security: SecurityConfig { cookie_mode },
-        release,
-        // [tls] table: file rung only (no CLI/env equivalent -- a deployment-
-        // configuration knob, not an operator runtime switch). The resolved
-        // bool is a direct copy of the file field; absent defaults to false.
         tls: TlsConfig {
             stapling: file.tls.stapling,
         },
-        // [native] table: file rung only. The verified_against binding is a
-        // build-provenance knob the operator sets alongside the manifest, not
-        // an operator runtime switch. Validated at parse time.
+        release,
         native: NativeConfig {
             verified_against: file.native.verified_against.clone(),
         },
@@ -2439,6 +2422,8 @@ pub fn resolve(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     // -- substitute_env_vars (#co-1) -----------------------------------------
@@ -2559,48 +2544,15 @@ mod tests {
         assert!(cfg.boot.start_apps.is_empty());
         // boot_mode defaults to Interactive (the OTP default).
         assert_eq!(cfg.boot.boot_mode, BootMode::Interactive);
-        // HEART_COMMAND defaults to None (not set).
         assert_eq!(cfg.heart_command, None);
-        // sync_nodes defaults to all-empty (populated from kernel app env at boot).
-        assert!(cfg.sync_nodes.optional.is_empty());
-        assert!(cfg.sync_nodes.mandatory.is_empty());
-        assert_eq!(cfg.sync_nodes.timeout_ms, None);
+        assert!(cfg.erlang_hosts.is_empty());
+        assert_eq!(cfg.sync_nodes, SyncNodesConfig::default());
         // Health probe is disabled by default.
         assert!(!cfg.health.enabled);
         assert_eq!(cfg.health.bind, None);
-        // Release env vars default to None (not set in a bare process).
-        assert_eq!(cfg.release.vsn, None);
-        assert_eq!(cfg.release.root, None);
-        assert_eq!(cfg.release.tmp, None);
-        assert_eq!(cfg.release.prog, None);
-    }
-
-    // -- HEART_COMMAND env var (#h-2) ----------------------------------------
-
-    #[test]
-    fn heart_command_comes_from_env() {
-        let env = EnvOverrides {
-            heart_command: Some("/bin/sh restart.sh".to_owned()),
-            ..EnvOverrides::default()
-        };
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &env,
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.heart_command.as_deref(), Some("/bin/sh restart.sh"));
-    }
-
-    #[test]
-    fn heart_command_absent_when_env_not_set() {
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.heart_command, None);
+        assert_eq!(cfg.release, ReleaseConfig::default());
+        assert_eq!(cfg.tls, TlsConfig::default());
+        assert_eq!(cfg.native, NativeConfig::default());
     }
 
     // -- [boot] start_apps (ADR 0012: controller knob removed) ---------------
@@ -2693,69 +2645,69 @@ mod tests {
     }
 
     #[test]
-    fn native_verified_against_parses_and_resolves() {
-        let toml = r#"
-            [native.verified_against]
-            ex_tokenize = "1.3.0"
-            acme_hsm = "0.9.2"
-        "#;
-        let parsed = DreamToml::parse(toml).expect("parses");
-        assert_eq!(
-            parsed
-                .native
-                .verified_against
-                .get("ex_tokenize")
-                .map(String::as_str),
-            Some("1.3.0")
-        );
-        assert_eq!(
-            parsed
-                .native
-                .verified_against
-                .get("acme_hsm")
-                .map(String::as_str),
-            Some("0.9.2")
-        );
-
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &parsed,
-            &VmFlags::default(),
-        );
-        assert_eq!(
-            cfg.native
-                .verified_against
-                .get("ex_tokenize")
-                .map(String::as_str),
-            Some("1.3.0")
-        );
+    fn malformed_operator_values_are_reported_at_parse_time() {
+        assert!(matches!(
+            DreamToml::parse("[logging]\nlevel = \"verbose\"\n"),
+            Err(ConfigError::BadLogLevel(value)) if value == "verbose"
+        ));
+        assert!(matches!(
+            DreamToml::parse("[logging]\nformat = \"yaml\"\n"),
+            Err(ConfigError::BadLogFormat(value)) if value == "yaml"
+        ));
+        assert!(matches!(
+            DreamToml::parse("[logging]\nring_capacity = 0\n"),
+            Err(ConfigError::BadRingCapacity)
+        ));
+        assert!(matches!(
+            DreamToml::parse("[crashdump]\nformat = \"binary\"\n"),
+            Err(ConfigError::BadCrashdumpFormat(value)) if value == "binary"
+        ));
+        assert!(matches!(
+            DreamToml::parse("[health]\nbind = \"localhost\"\n"),
+            Err(ConfigError::BadHealthAddress(value)) if value == "localhost"
+        ));
+        assert!(matches!(
+            DreamToml::parse("[scheduler]\nschedulers = 0\n"),
+            Err(ConfigError::BadSchedulerCount(0))
+        ));
+        assert!(matches!(
+            DreamToml::parse("[scheduler]\nmax_processes = 1023\n"),
+            Err(ConfigError::BadProcessLimit(1023))
+        ));
     }
 
     #[test]
-    fn native_unknown_key_is_a_loud_error() {
-        // The [native] table split is strict too: only verified_against is a
-        // runtime knob; the crate list belongs in dream.build.toml.
-        let err = DreamToml::parse("[native]\ncrates = []\n").unwrap_err();
-        assert!(matches!(err, ConfigError::Toml(_)));
-    }
+    fn retained_metadata_fields_still_parse_and_resolve() {
+        let file = DreamToml::parse(
+            "[tls]\nstapling = true\n[native.verified_against]\nmy_wrapper = \"1.2.3\"\n",
+        )
+        .expect("valid metadata");
+        let env = EnvOverrides {
+            heart_command: Some("restart-dream".to_owned()),
+            release_vsn: Some("2.0.0".to_owned()),
+            release_root: Some("/srv/myapp".to_owned()),
+            release_tmp: Some("/srv/myapp/tmp".to_owned()),
+            release_prog: Some("myapp".to_owned()),
+            ..EnvOverrides::default()
+        };
 
-    #[test]
-    fn native_empty_version_is_a_loud_error() {
-        // A blank version silently defeats the drift check -- reject it loud.
-        let err = DreamToml::parse("[native.verified_against]\nex_tokenize = \"\"\n").unwrap_err();
-        assert!(matches!(err, ConfigError::BadVerifiedAgainst(_)));
-    }
+        let config = resolve(&CliOverrides::default(), &env, &file, &VmFlags::default());
 
-    #[test]
-    fn native_absent_defaults_to_empty() {
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &DreamToml::default(),
-            &VmFlags::default(),
+        assert!(config.tls.stapling);
+        assert_eq!(
+            config.native.verified_against.get("my_wrapper"),
+            Some(&"1.2.3".to_owned())
         );
-        assert!(cfg.native.verified_against.is_empty());
+        assert_eq!(config.heart_command.as_deref(), Some("restart-dream"));
+        assert_eq!(config.release.vsn.as_deref(), Some("2.0.0"));
+        assert_eq!(config.release.root.as_deref(), Some("/srv/myapp"));
+        assert_eq!(config.release.tmp.as_deref(), Some("/srv/myapp/tmp"));
+        assert_eq!(config.release.prog.as_deref(), Some("myapp"));
+
+        assert!(matches!(
+            DreamToml::parse("[native.verified_against]\nmy_wrapper = \"\"\n"),
+            Err(ConfigError::BadVerifiedAgainst(_))
+        ));
     }
 
     #[test]
@@ -3004,14 +2956,14 @@ mod tests {
     }
 
     #[test]
-    fn log_file_default_is_none_stdout() {
+    fn log_file_default_is_none_stderr() {
         let cfg = resolve(
             &CliOverrides::default(),
             &EnvOverrides::default(),
             &DreamToml::default(),
             &VmFlags::default(),
         );
-        assert_eq!(cfg.logging.file, None, "no file rung -> stdout");
+        assert_eq!(cfg.logging.file, None, "no file rung -> stderr");
     }
 
     #[test]
@@ -3036,26 +2988,15 @@ mod tests {
     }
 
     #[test]
-    fn half_specified_or_zero_rotation_is_off() {
-        // Only max_no_bytes: rotation OFF (a half-spec must not silently bound).
-        let file = DreamToml::parse("[logging]\nmax_no_bytes = 1048576\n").unwrap();
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &file,
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.logging.rotation, None);
-
-        // Both present but a zero: OFF (zero = unset, the resilience-cap stance).
-        let file = DreamToml::parse("[logging]\nmax_no_bytes = 0\nmax_no_files = 5\n").unwrap();
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &file,
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.logging.rotation, None);
+    fn incomplete_or_zero_rotation_is_an_error() {
+        assert!(matches!(
+            DreamToml::parse("[logging]\nmax_no_bytes = 1048576\n"),
+            Err(ConfigError::BadLogRotation)
+        ));
+        assert!(matches!(
+            DreamToml::parse("[logging]\nmax_no_bytes = 0\nmax_no_files = 5\n"),
+            Err(ConfigError::BadLogRotation)
+        ));
     }
 
     #[test]
@@ -3255,6 +3196,21 @@ mod tests {
             &VmFlags::default(),
         );
         assert_eq!(cfg.node.as_deref(), Some("mynode@host"));
+    }
+
+    #[test]
+    fn explicit_cli_node_beats_release_distribution_none() {
+        let cli = CliOverrides {
+            node: Some("explicit@host".to_owned()),
+            ..CliOverrides::default()
+        };
+        let env = EnvOverrides {
+            node: Some("release@host".to_owned()),
+            release_distribution: Some("none".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(&cli, &env, &DreamToml::default(), &VmFlags::default());
+        assert_eq!(cfg.node.as_deref(), Some("explicit@host"));
     }
 
     // -- health probe config (#h-77) ------------------------------------------
@@ -3586,6 +3542,44 @@ mod tests {
     }
 
     #[test]
+    fn malformed_manual_health_override_does_not_enable_default_listener() {
+        let env = EnvOverrides {
+            health_bind: Some("not-an-address".to_owned()),
+            ..EnvOverrides::default()
+        };
+        let cfg = resolve(
+            &CliOverrides::default(),
+            &env,
+            &DreamToml::default(),
+            &VmFlags::default(),
+        );
+        assert_eq!(cfg.health, HealthConfig::default());
+    }
+
+    #[test]
+    fn environment_reader_rejects_malformed_recognized_values() {
+        let values = BTreeMap::from([("DREAM_LOG_FORMAT", OsString::from("yaml"))]);
+        let error = EnvOverrides::from_env_with(|name| values.get(name).cloned()).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::BadEnvironmentValue {
+                variable: "DREAM_LOG_FORMAT",
+                ..
+            }
+        ));
+
+        let values = BTreeMap::from([("DREAM_HEALTH_BIND", OsString::from("missing-port"))]);
+        let error = EnvOverrides::from_env_with(|name| values.get(name).cloned()).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::BadEnvironmentValue {
+                variable: "DREAM_HEALTH_BIND",
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn security_section_absent_is_default() {
         let cfg = resolve(
             &CliOverrides::default(),
@@ -3882,134 +3876,6 @@ mod tests {
         assert_eq!(cfg.scheduler.max_signal_queue_len, Some(20_000));
     }
 
-    // -- RELEASE_VSN / RELEASE_ROOT / RELEASE_TMP / RELEASE_PROG (#102) --------
-
-    #[test]
-    fn release_vsn_present_populates_config() {
-        let env = EnvOverrides {
-            release_vsn: Some("1.2.3".to_owned()),
-            ..EnvOverrides::default()
-        };
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &env,
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.release.vsn.as_deref(), Some("1.2.3"));
-    }
-
-    #[test]
-    fn release_vsn_absent_is_none() {
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.release.vsn, None);
-    }
-
-    #[test]
-    fn release_root_present_populates_config() {
-        let env = EnvOverrides {
-            release_root: Some("/opt/myapp".to_owned()),
-            ..EnvOverrides::default()
-        };
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &env,
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.release.root.as_deref(), Some("/opt/myapp"));
-    }
-
-    #[test]
-    fn release_root_absent_is_none() {
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.release.root, None);
-    }
-
-    #[test]
-    fn release_tmp_present_populates_config() {
-        let env = EnvOverrides {
-            release_tmp: Some("/opt/myapp/tmp".to_owned()),
-            ..EnvOverrides::default()
-        };
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &env,
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.release.tmp.as_deref(), Some("/opt/myapp/tmp"));
-    }
-
-    #[test]
-    fn release_tmp_absent_is_none() {
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.release.tmp, None);
-    }
-
-    #[test]
-    fn release_prog_present_populates_config() {
-        let env = EnvOverrides {
-            release_prog: Some("myapp".to_owned()),
-            ..EnvOverrides::default()
-        };
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &env,
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.release.prog.as_deref(), Some("myapp"));
-    }
-
-    #[test]
-    fn release_prog_absent_is_none() {
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.release.prog, None);
-    }
-
-    #[test]
-    fn all_release_fields_set_together() {
-        // A full release environment: all four vars present simultaneously.
-        let env = EnvOverrides {
-            release_vsn: Some("2.0.0".to_owned()),
-            release_root: Some("/srv/myapp-2.0.0".to_owned()),
-            release_tmp: Some("/tmp/myapp".to_owned()),
-            release_prog: Some("myapp".to_owned()),
-            ..EnvOverrides::default()
-        };
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &env,
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert_eq!(cfg.release.vsn.as_deref(), Some("2.0.0"));
-        assert_eq!(cfg.release.root.as_deref(), Some("/srv/myapp-2.0.0"));
-        assert_eq!(cfg.release.tmp.as_deref(), Some("/tmp/myapp"));
-        assert_eq!(cfg.release.prog.as_deref(), Some("myapp"));
-    }
-
     // -- BootMode (#104) --------------------------------------------------------
 
     #[test]
@@ -4069,35 +3935,5 @@ mod tests {
         for mode in [BootMode::Interactive, BootMode::Embedded, BootMode::Minimal] {
             assert_eq!(BootMode::parse(mode.as_str()), Some(mode));
         }
-    }
-
-    // -- [tls] stapling knob ---------------------------------------------------
-
-    #[test]
-    fn tls_stapling_true_parses_and_resolves() {
-        let toml = "[tls]\nstapling = true\n";
-        let file = DreamToml::parse(toml).expect("parses");
-        assert!(file.tls.stapling, "file-rung stapling should be true");
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &file,
-            &VmFlags::default(),
-        );
-        assert!(
-            cfg.tls.stapling,
-            "resolved TlsConfig::stapling should be true"
-        );
-    }
-
-    #[test]
-    fn tls_stapling_defaults_to_false_when_absent() {
-        let cfg = resolve(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            &DreamToml::default(),
-            &VmFlags::default(),
-        );
-        assert!(!cfg.tls.stapling, "stapling must default to false");
     }
 }
