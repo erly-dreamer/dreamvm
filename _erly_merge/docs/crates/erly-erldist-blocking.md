@@ -55,10 +55,10 @@ best-effort; rejecting every connection in that state is harsher than
 the gate's contract warrants).
 
 Acceptor-side integration test against a real OTP node
-(`tests/realotp.rs` acceptor half) is deferred; when written it will
-self-skip via inline toolchain checks (no `#[ignore]`-gating). Unit-
-level acceptor tests cover the wire sequence against the in-process
-harness.
+(`tests/realotp.rs` acceptor half) is deferred (see Out of
+scope, Deferred); when written it will self-skip via inline
+toolchain checks (no `#[ignore]`-gating). Unit-level acceptor
+tests cover the wire sequence against the in-process harness.
 
 ## Scope
 
@@ -509,8 +509,8 @@ Drives the connection for up to `timeout`. In one call it:
 `poll` returns `Ok(Vec<DistEvent>)` -- possibly empty if the
 timeout elapsed without an event. The bytes-iterator-vs-Vec
 question (`erly-erldist` open question 4) is resolved here:
-v0.1 returns `Vec`; the iterator shape lands when profiling
-shows the per-call allocation cost matters.
+v0.1 returns `Vec`; the iterator shape is speculative
+ergonomics (see Out of scope).
 
 The tick deadline tracking owns two timestamps:
 - `last_write_at: Instant` -- bumped on every successful
@@ -875,8 +875,8 @@ crate does not pick these up.
 - **Async runtimes.** `tokio`, `async-std`, `mio`, `socket2`
   are banned. A `erly-erldist-tokio` adapter crate is a
   focused crate with clear shape and purpose; per ADR 0003
-  it ships when its scope doc is nailed down, not on
-  caller demand. This crate stays std-only.
+  it is a separate crate that needs its own scope doc, not
+  a feature flag on this one. This crate stays std-only.
 - **TLS.** OTP supports TLS dist via `inet_tls_dist` plus
   the `ssl` app. That is a different protocol family
   layered over TCP, not a variant of this one. The sibling
@@ -904,31 +904,48 @@ crate does not pick these up.
   protocol's claims about identity and framing. We bound
   frame sizes via the state machine's caps; we do not
   harden against attacker-tuned dist impersonators.
+- **Codec round-trip property tests.** The adapter adds no
+  codec logic; sans-io round-trips belong in `erly-erldist`,
+  which has a shipped proptest suite covering all 19
+  `DistMessage` variants. This crate's correctness is pinned
+  by its real-OTP integration test (ADR 0016 adapter-crate
+  oracle carve-out).
+
+### Speculative ergonomics (wait for a caller)
+
+Sugar layered on an already-complete functional surface. The
+adapter's functional surface (connect, send, poll, close,
+health_check, stats, lifecycle events) is complete; these wait
+for a caller to justify their shape.
+
+- **`DistConnection: Sync`** (concurrent `send` from
+  multiple threads). v0.1 ships `DistConnection: !Sync`
+  intentionally -- see the design-choices note. The right
+  shape for adding `Sync` (one `Mutex` vs separate send/recv
+  halves vs a small command-channel) depends on the caller
+  profile. Callers needing concurrent send today wrap with
+  their own `Mutex<DistConnection>` in five lines.
+- **Iterator-return for `poll`.** v0.1 returns
+  `Vec<DistEvent>`, resolving `erly-erldist` Open Q4 in
+  the affirmative for v0.1 (Vec). An `Iterator<Item =
+  DistEvent>` shape avoids per-call allocation; revisit if
+  the warm-path benchmark shows the allocation cost matters
+  on a real workload.
+- **Post-handshake `DistBlockingError` variant consolidation.**
+  The post-handshake error shapes (`PeerNotResponding`,
+  `Read`, `Write`, `DecodeAfterHandshake`) each carry a
+  typed source and serve discrimination at the call site.
+  The `DistEvent::Closed` reason-payload half is done (ADR
+  0026); the variant-collapse on the error side was
+  deliberately not done. Revisit if a caller surfaces real
+  friction from the variant count (e.g. exhaustive matches
+  that grew unwieldy).
 
 ### Deferred (with engineering reason)
 
 In-domain features a tool builder would reasonably expect,
 deferred for concrete engineering reasons.
 
-- **Round-trip property tests.** The sans-io codec layer
-  (`erly-erldist`) owns encode/decode round-trips; it has
-  a shipped proptest suite covering all 19 `DistMessage`
-  variants. This crate is an I/O adapter (blocking TCP);
-  a meaningful round-trip here requires a live OTP
-  connection, which is integration-test territory rather
-  than a proptest. *Engineering reason:* the adapter adds
-  no codec logic; sans-io round-trips belong in `erly-erldist`;
-  this crate's correctness is pinned by its real-OTP
-  integration test.
-- **Async sibling adapter (`erly-erldist-tokio`).** A
-  focused sibling crate following the same shape as this
-  one but driven over `tokio::net::TcpStream`. Engineering
-  reason: a scope doc and per-crate Definition of Done need
-  to be written first per ADR 0005; the crate-add gate is
-  "clear shape and purpose" (the shape mirrors this one,
-  the purpose is the caller set that already runs a
-  tokio reactor) and the buildout slot has not been
-  scheduled. Lands as its own crate, not as a feature flag.
 - **`DistConnectionEvent::PeerDegraded`** for connections
   that tick but have poor RTT. The current set carries
   `BackpressureWarning` for queue depth and
@@ -943,17 +960,24 @@ deferred for concrete engineering reasons.
   would reach for this. The minimal v0.1 alternative is
   `health_check`-on-demand, which the surface already
   provides.
-- **`DistConnection: Sync`** (concurrent `send` from
-  multiple threads). v0.1 ships `DistConnection: !Sync`
-  intentionally -- see the design-choices note. Engineering
-  reason for considering a future change: an internal
-  `Mutex` plus careful poll/send interleaving would make
-  concurrent producers safe, but the right shape (one
-  `Mutex` vs separate send/recv halves vs a small
-  command-channel) depends on the caller profile we have
-  not gathered. Callers needing concurrent send today
-  wrap with their own `Mutex<DistConnection>` in five
-  lines.
+- **Acceptor-side real-OTP integration test.** The
+  `tests/realotp.rs` acceptor half (OTP node initiates
+  `net_kernel:connect_node/1` against our `DistListener`) is
+  not yet scripted; when added it will self-skip via inline
+  toolchain checks (project discipline: no `#[ignore]`-gating).
+  Engineering reason: scheduling the integration test run
+  against a live OTP acceptor path needs the multi-OTP CI
+  matrix to exercise the simultaneous-connect race; the
+  initiator half is already live.
+- **realotp test migration to `OtpFixture`.** The integration
+  tests predate `OtpFixture` and use a hand-rolled erl spawn +
+  `thread::sleep(500ms)` readiness probe. `erly-erldist-blocking`
+  sits below `erly-otp-harness` in the layer DAG, so the harness
+  cannot be used directly; readiness probing would need an inline
+  EPMD-poll-until-alive helper. Engineering reason: the layer
+  constraint (adapter below harness) blocks direct reuse;
+  resolving it needs a decision on whether to duplicate the
+  helper or relax the layer constraint via a dedicated sub-crate.
 
 ## Definition of done for v0.1
 
@@ -1007,8 +1031,8 @@ deferred for concrete engineering reasons.
   to `rex` (a minimal `rpc:call`-shaped envelope),
   receives the reply, asserts shape. The test owns the
   daemon and node lifecycle via RAII guards. Acceptor
-  half is not yet scripted (deferred; see Out of scope
-  item 6). The integration test is the live differential
+  half is not yet scripted (deferred; see Out of scope,
+  Deferred). The integration test is the live differential
   per ADR 0016 (adapter-crate oracle carve-out).
 - Unit tests against an in-process scripted-dist harness
   (a `TcpListener` thread that emits canonical
@@ -1120,11 +1144,11 @@ deferred for concrete engineering reasons.
 - **Allocation.** Read buffer is reused across `poll`
   calls. Write buffer reused across `send` calls. The
   `Vec<DistEvent>` returned by `poll` is fresh per call
-  -- the iterator-return shape lands when profiling
-  shows it matters (`erly-erldist` Open Q4).
+  -- the iterator-return shape is speculative ergonomics
+  (see Out of scope) revisited if profiling shows the
+  per-call allocation cost matters.
 - **Benchmarks.** Deferred for v0.1, matching the
-  format-crate and protocol-crate pattern. Lands when a
-  caller surfaces a measured workload.
+  format-crate and protocol-crate pattern (ADR 0015). A
   Criterion target at
   `crates/erly-erldist-blocking/benches/throughput.rs`
   with three input sizes: a single small `RegSend`, a
@@ -1156,7 +1180,7 @@ deferred for concrete engineering reasons.
   a real OTP node, performs `connect`, runs an
   `rpc:call`-equivalent `RegSend` round-trip, verifies
   the reply matches. The test owns both processes via
-  RAII; pins the load-bearing live-differential
+  RAII; pins the essential live-differential
   behaviour. Combined with `phase 4 item 21`'s
   cross-adapter test (this scope doc declares the
   per-crate test; the cross-adapter integration is its
@@ -1186,56 +1210,15 @@ the threading model.
 
 ## Open questions
 
-These are deferred design decisions, each with a
-concrete trigger for revisiting. Resolved questions are
-removed rather than kept for history.
-
-1. **Iterator-return for `poll`.** v0.1 returns
-   `Vec<DistEvent>`. Resolves `erly-erldist` Open Q4 in
-   the affirmative for v0.1 (Vec). Trigger: warm-path
-   benchmark shows the per-call allocation cost matters.
-2. **TLS.** Owned by the sibling `erly-erldist-tls-blocking`
-   crate; see its scope doc for its open design questions.
-   No question lives here.
-3. **`run_handshake_in_memory` for `AllowSimultaneous`.** --
-   *Resolved.* `Connection::establish(negotiated_flags,
-   local_creation, peer_creation)` is now public in
-   `erly-erldist`. The `AllowSimultaneous` path in
-   `handshake.rs` calls `Connection::establish` directly
-   (`src/handshake.rs:1186`); the in-memory TCP loopback pair
-   was removed.
-4. **Post-handshake `DistBlockingError` variant consolidation.**
-   The post-handshake error shapes (`PeerNotResponding`, `Read`,
-   `Write`, `DecodeAfterHandshake`) each carry a typed source and
-   return outside the closure-driven path, so the per-shape
-   variants serve discrimination at the call site. The
-   `DistEvent::Closed` reason-payload half is done (ADR 0026);
-   the variant-collapse on the error side was deliberately not
-   done. Trigger: a caller surfaces real friction from the
-   variant count (e.g. exhaustive matches that grew unwieldy).
-   Note: the blocking `-live` client path still folds these to a
-   bare `NodeDown`; the async path threads the real
-   `ClosedReason`. Revisit the blocking side if a caller needs
-   to branch on the reason inside a blocking `-live` call.
-5. **Acceptor-side real-OTP integration test.** The
-   `tests/realotp.rs` acceptor half (OTP node initiates
-   `net_kernel:connect_node/1` against our `DistListener`) is
-   not yet scripted; when added it will self-skip via inline
-   toolchain checks (project discipline: no `#[ignore]`-gating).
-   Trigger: add when scheduling the integration test run or
-   when the multi-OTP CI matrix lands.
-6. **realotp test migration to `OtpFixture`.** The integration
-   tests predate `OtpFixture` and use a hand-rolled erl spawn +
-   `thread::sleep(500ms)` readiness probe. `erly-erldist-blocking`
-   sits below `erly-otp-harness` in the layer DAG, so the harness
-   cannot be used directly; readiness probing would need an inline
-   EPMD-poll-until-alive helper. The tests are gated with this
-   reason. Trigger: decision on whether to duplicate the helper or
-   relax the layer constraint via a dedicated sub-crate.
+The iterator-return, error-variant-consolidation, and Sync-
+shape items are in *Speculative ergonomics* above. The
+acceptor-side integration test and the `OtpFixture` migration
+are in *Deferred* above. Resolved questions are removed
+rather than kept for history.
 
 ## Notes on design choices
 
-Five load-bearing decisions, surfaced because the
+Five design decisions, surfaced because the
 alternatives are tempting:
 
 - **Single-threaded `poll`-driven adapter, not a
@@ -1257,8 +1240,9 @@ alternatives are tempting:
   know the port a priori). v0.1 omits it because the
   EPMD lookup is the standard path and a one-line wrap
   is straightforward when needed (`port_please` ->
-  build `peer_addr` -> connect). Lands as an additive
-  variant if a caller surfaces.
+  build `peer_addr` -> connect). An additive variant
+  without EPMD is speculative ergonomics until a caller
+  shows the one-line wrap is insufficient.
 - **`DistConnection: !Sync`.** Permitting concurrent
   `send` + `poll` from different threads would require
   a `Mutex` around the internal buffer plus a
