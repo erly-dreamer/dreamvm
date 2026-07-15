@@ -1402,6 +1402,54 @@ impl ProcessKernel {
                         process.rare_mut().links.insert(from.inner().clone());
                     }
                 }
+                Signal::Unlink { from, id } => {
+                    let from = from.into_inner();
+                    let unlinking_back = self.table.get(pid).is_some_and(|process| {
+                        process
+                            .rare_opt()
+                            .is_some_and(|rare| rare.links_unlinking.contains_key(&from))
+                    });
+                    if !unlinking_back && let Some(process) = self.table.get_mut(pid) {
+                        let rare = process.rare_mut();
+                        rare.links.remove(&from);
+                        rare.priority_links.remove(&from);
+                    }
+
+                    let ack = dreamvm_resources::cross_sched::CrossSchedSignal::UnlinkAck {
+                        target: DreamPid::new(from.clone()),
+                        from: DreamPid::new(pid.clone()),
+                        id,
+                    };
+                    if !self.table.home_is_local(&from) && self.table.try_route_cross_sched(ack) {
+                        continue;
+                    }
+                    let should_wake = if let Some(process) = self.table.get_mut(&from) {
+                        process.push_signal(Signal::UnlinkAck {
+                            from: DreamPid::new(pid.clone()),
+                            id,
+                        });
+                        process.status == ProcessStatus::Waiting
+                    } else {
+                        false
+                    };
+                    if should_wake {
+                        self.table.pending_wakeups.push(from);
+                    }
+                }
+                Signal::UnlinkAck { from, id } => {
+                    let from = from.into_inner();
+                    if let Some(process) = self.table.get_mut(pid) {
+                        let pending_id = process
+                            .rare_opt()
+                            .and_then(|rare| rare.links_unlinking.get(&from).copied());
+                        if pending_id == Some(id) {
+                            let rare = process.rare_mut();
+                            rare.links.remove(&from);
+                            rare.links_unlinking.remove(&from);
+                            rare.priority_links.remove(&from);
+                        }
+                    }
+                }
                 #[cfg(feature = "beam")]
                 Signal::SystemTask {
                     request_id,
@@ -2145,6 +2193,57 @@ mod tests {
                 .message_len(),
             0,
             "a cancelled monitor must not deliver a stale DOWN"
+        );
+    }
+
+    #[test]
+    fn native_signal_drain_completes_the_unlink_id_handshake() {
+        let mut kernel = ProcessKernel::new();
+        let observer = kernel.table.spawn(SpawnOpts::default());
+        let target = kernel.table.spawn(SpawnOpts::default());
+        assert!(kernel.table.link(&observer, &target));
+        let unlink_id = kernel
+            .table
+            .get(&observer)
+            .expect("observer is alive")
+            .next_unlink_id();
+        kernel
+            .table
+            .get_mut(&observer)
+            .expect("observer is alive")
+            .rare_mut()
+            .links_unlinking
+            .insert(target.clone(), unlink_id);
+        kernel
+            .table
+            .get_mut(&target)
+            .expect("target is alive")
+            .push_signal(Signal::Unlink {
+                from: DreamPid::new(observer.clone()),
+                id: unlink_id,
+            });
+
+        assert!(kernel.drain_native_process_signals(&target));
+        assert!(
+            !kernel
+                .table
+                .get(&target)
+                .expect("target is alive")
+                .rare_opt()
+                .is_some_and(|rare| rare.links.contains(&observer)),
+            "the target removes its link before acknowledging the unlink"
+        );
+        assert!(kernel.drain_native_process_signals(&observer));
+        let observer = kernel.table.get(&observer).expect("observer is alive");
+        assert!(
+            !observer
+                .rare_opt()
+                .is_some_and(|rare| rare.links.contains(&target))
+        );
+        assert!(
+            !observer
+                .rare_opt()
+                .is_some_and(|rare| rare.links_unlinking.contains_key(&target))
         );
     }
 

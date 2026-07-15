@@ -3217,6 +3217,16 @@ impl ProcessTable {
         node == self.local_node() || self.wire_node_alias.as_ref() == Some(node)
     }
 
+    /// Whether this table has a node identity that can route distribution work.
+    ///
+    /// An embedded named VM keeps `nonode@nohost` as its internal process
+    /// identity and installs the configured node name as a wire alias. Either a
+    /// named generator or that alias is enough to accept remote lifecycle
+    /// effects; only a sentinel identity without an alias is non-distributed.
+    pub fn has_distribution_identity(&self) -> bool {
+        self.local_node().as_str() != NON_DISTRIBUTED_NODE || self.wire_node_alias.is_some()
+    }
+
     /// Normalize a lookup-target pid to this table's local-key shape.
     ///
     /// A pid naming *this* node identifies one of our own processes, and our
@@ -6395,7 +6405,7 @@ impl ProcessTable {
         // no remote linker; unlike `proc.links`, node-aliveness is authoritative)
         // and closes both the leak and the per-slot rootset cost. A named node
         // still queues, so the daemon/dist path is byte-identical.
-        if self.local_node().as_str() != NON_DISTRIBUTED_NODE || self.wire_node_alias.is_some() {
+        if self.has_distribution_identity() {
             self.pending_dist_link_exits.push(PendingDistLinkExit {
                 pid: pid.clone(),
                 // Detach off-heap: this runs at process exit, which drops the

@@ -3659,7 +3659,7 @@ impl Scheduler {
             }
             return Ok(ProcessEffectOutcome::Done);
         }
-        if self.kernel.table.local_node().as_str() == "nonode@nohost" {
+        if !self.kernel.table.has_distribution_identity() {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
 
@@ -3741,7 +3741,7 @@ impl Scheduler {
                 Err(ProcessEffectError::NoProcess)
             };
         }
-        if self.kernel.table.local_node().as_str() == "nonode@nohost" {
+        if !self.kernel.table.has_distribution_identity() {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
 
@@ -3803,7 +3803,7 @@ impl Scheduler {
             let _ = self.kernel.table.unlink(from, to);
             return Ok(ProcessEffectOutcome::Done);
         }
-        if self.kernel.table.local_node().as_str() == "nonode@nohost" {
+        if !self.kernel.table.has_distribution_identity() {
             return Err(ProcessEffectError::RemoteUnsupported);
         }
 

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dreamvm_host_runtime::{CallError, Node, ShutdownOutcome, VmConfig};
+use dreamvm_host_runtime::{CallError, Node, ProcessSpec, ShutdownOutcome, VmConfig};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_node::{LocalCluster, LocalClusterConfig};
@@ -154,6 +154,42 @@ async fn wait_for_monitor_state(node: &Node, pid: &Pid, expected: bool) {
         assert!(
             Instant::now() < deadline,
             "expected monitored_by presence to become {expected}, got {monitors:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_pid_relation(
+    node: &Node,
+    function: &str,
+    tag: &str,
+    target: &Pid,
+    related: &Pid,
+    expected: bool,
+) {
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    loop {
+        let (actual_tag, pids): (Atom, Vec<Pid>) = node
+            .eval(
+                "remote_call_probe_helper",
+                function,
+                std::slice::from_ref(target),
+                OPERATION_TIMEOUT,
+            )
+            .await
+            .expect("inspect the remote process relationship");
+        assert_eq!(actual_tag.as_str(), tag);
+        let present = pids.iter().any(|pid| {
+            pid.node() == related.node()
+                && pid.id() == related.id()
+                && pid.serial() == related.serial()
+        });
+        if present == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {tag} presence to become {expected}, got {pids:?}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -323,6 +359,98 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
     drop(named);
     drop(cancelled);
     drop(disconnected);
+    let outcomes = cluster.stop().await;
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, outcome)| *outcome == ShutdownOutcome::Drained)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_context_links_and_monitors_across_embedded_named_vms() {
+    let fixture = FixtureLibrary::remote_call_probe();
+    let cluster = LocalCluster::start(
+        LocalClusterConfig::new(COOKIE)
+            .tokio_handle(tokio::runtime::Handle::current())
+            .node(ALPHA, VmConfig::new().library_dir(fixture.root()))
+            .node(BETA, VmConfig::new().library_dir(fixture.root())),
+    )
+    .await
+    .expect("start a connected two-VM cluster");
+    let alpha = cluster.node(ALPHA).expect("alpha").clone();
+    let beta = cluster.node(BETA).expect("beta").clone();
+
+    let target = beta
+        .spawn_gen_server_blocking::<ProbeServer>(EtfTerm::Nil)
+        .expect("spawn remote lifecycle target");
+    let remote_target = wire_pid(BETA, target.pid());
+    let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
+    let (release_cleanup_tx, release_cleanup_rx) = tokio::sync::oneshot::channel();
+    let (cleaned_tx, cleaned_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+    let observer = alpha
+        .spawn_process(ProcessSpec::async_task(move |mut ctx| async move {
+            ctx.ready();
+            ctx.link(remote_target.clone())
+                .await
+                .expect("link reaches the embedded VM distribution lane");
+            let monitor = ctx
+                .monitor(remote_target.clone())
+                .await
+                .expect("monitor reaches the embedded VM distribution lane");
+            let _ = armed_tx.send(());
+            let _ = release_cleanup_rx.await;
+            let monitor_was_active = ctx
+                .demonitor(&monitor)
+                .await
+                .expect("demonitor reaches the embedded VM distribution lane");
+            ctx.unlink(remote_target)
+                .await
+                .expect("unlink reaches the embedded VM distribution lane");
+            let _ = cleaned_tx.send(monitor_was_active);
+            let _ = finish_rx.await;
+            Ok(())
+        }))
+        .await
+        .expect("spawn public async process");
+    let wire_observer = wire_pid(ALPHA, observer.pid());
+
+    tokio::time::timeout(OPERATION_TIMEOUT, armed_rx)
+        .await
+        .expect("lifecycle effects complete before the deadline")
+        .expect("the async process remains alive");
+    wait_for_pid_relation(
+        &beta,
+        "monitored_by",
+        "monitored_by",
+        target.pid(),
+        &wire_observer,
+        true,
+    )
+    .await;
+    wait_for_pid_relation(&beta, "links", "links", target.pid(), &wire_observer, true).await;
+
+    let _ = release_cleanup_tx.send(());
+    let monitor_was_active = tokio::time::timeout(OPERATION_TIMEOUT, cleaned_rx)
+        .await
+        .expect("cleanup completes before the deadline")
+        .expect("the async process remains alive");
+    assert!(monitor_was_active);
+    wait_for_pid_relation(
+        &beta,
+        "monitored_by",
+        "monitored_by",
+        target.pid(),
+        &wire_observer,
+        false,
+    )
+    .await;
+    wait_for_pid_relation(&beta, "links", "links", target.pid(), &wire_observer, false).await;
+
+    let _ = finish_tx.send(());
+    drop(observer);
+    drop(target);
     let outcomes = cluster.stop().await;
     assert!(
         outcomes

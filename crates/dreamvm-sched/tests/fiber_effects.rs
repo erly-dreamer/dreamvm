@@ -570,6 +570,52 @@ fn fiber_remote_lifecycle_effects_use_distribution_queues() {
 }
 
 #[test]
+fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    sched
+        .process_table_mut()
+        .set_wire_node_alias(erly_symbols::Atom::known("embedded@host"));
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("peer@host"), 42, 0, 1);
+    let remote_for_fiber = remote.clone();
+
+    let observer = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("embedded-remote-lifecycle"), move |fiber| {
+            fiber
+                .link(remote_for_fiber.clone())
+                .expect("a wire-named embedded VM accepts a remote link");
+            fiber
+                .unlink(remote_for_fiber.clone())
+                .expect("a wire-named embedded VM accepts a remote unlink");
+            let monitor = fiber
+                .monitor(remote_for_fiber)
+                .expect("a wire-named embedded VM accepts a remote monitor");
+            assert!(
+                fiber
+                    .demonitor(&monitor)
+                    .expect("a wire-named embedded VM accepts a remote demonitor")
+            );
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
+        .expect("fiber completes its remote lifecycle effects");
+    assert_eq!(reason, ExitReason::Normal);
+
+    let table = sched.process_table();
+    assert_eq!(table.local_node().as_str(), "nonode@nohost");
+    assert_eq!(table.pending_dist_links.len(), 1);
+    assert_eq!(table.pending_dist_unlinks.len(), 1);
+    assert_eq!(table.pending_dist_monitors.len(), 1);
+    assert_eq!(table.pending_dist_demonitors.len(), 1);
+    assert_eq!(table.pending_dist_links[0].local, observer);
+    assert_eq!(table.pending_dist_links[0].remote, remote);
+}
+
+#[test]
 fn fiber_remote_lifecycle_effects_require_distribution() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);

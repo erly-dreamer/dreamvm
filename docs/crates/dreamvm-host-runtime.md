@@ -340,9 +340,10 @@ blocking-looking style. A link to a missing local pid returns
 `unlink` succeeds when the link or peer is already gone, as BEAM's `unlink/1`
 does. Monitoring a missing pid succeeds and queues the usual `Delivery::Down`
 with reason `noproc`. `demonitor` returns whether the monitor was still active.
-Remote pids use Erlang distribution when the VM runs as a named node. An
-unreachable peer produces the ordinary `noconnection` exit or `DOWN`. A runtime
-without distribution returns `ProcessEffectError::RemoteUnsupported`.
+Remote pids use Erlang distribution when the VM runs as a named node, including
+an embedded VM whose processes were created before its wire name was installed.
+An unreachable peer produces the ordinary `noconnection` exit or `DOWN`. A
+runtime without distribution returns `ProcessEffectError::RemoteUnsupported`.
 
 All three contexts also expose scheduler-owned one-shot timers.
 `start_timer` delivers `{timeout, Ref, Message}`; `send_after` delivers the bare
