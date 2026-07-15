@@ -300,8 +300,8 @@ A `TypeExpr` enum mirrors the absform `Type` grammar:
   full argument list (so `maybe_improper_list(T, U)` keeps both
   arguments rather than collapsing into a `TypeList` variant
   that loses `U`). Callers match by atom name. An exhaustive
-  `TypePredefined` enum is deferred to Open questions and lands
-  when a caller (likely `erly-spec`) earns it.
+  `TypePredefined` enum is speculative ergonomics on this
+  complete surface; see Open questions.
 - `TypeFun { spec: FunctionTypeShape }` for `fun((...) -> R)`.
 
 A `FunctionType` for `-spec` and `-callback` carries `args:
@@ -441,13 +441,14 @@ this is; a future release of this crate does not pick them up.
   prevent stack overflow on malformed terms; we do not harden
   against attacker-tuned inputs.
 - **Salsa, async, logging.** Sans-io per ADRs 0002 / 0003.
-  A `erly-erl-ast-salsa` adapter crate has clear shape and
-  purpose; it ships when its scope doc is nailed down, not on
-  caller demand. This crate stays sans-io and
-  `Send + Sync + 'static`.
+  This crate stays sans-io and `Send + Sync + 'static`. A
+  salsa adapter is speculative ergonomics layered on the
+  complete parse surface; per `simplicity.md` it waits for a
+  consumer to justify the shape.
 - **`serde` impls.** The AST is a domain shape, not a wire
-  shape. A `erly-erl-ast-serde` bridge crate is the right
-  home; it ships when its scope is nailed down.
+  shape. A serde bridge is speculative ergonomics; per
+  `simplicity.md` it waits for a consumer whose persistence
+  or IPC workflow justifies the shape.
 - **`probe(bytes: &[u8]) -> bool`.** ADR 0018 mandates `probe()`
   on every *file-reading* crate. This crate is not file-reading:
   its entry point takes a pre-decoded `erly_etf::Term`, not raw
@@ -465,14 +466,19 @@ deferred for a concrete engineering reason.
 
 - **Modifying / synthesising forms (builder API).** A
   `merl`-style builder for constructing abstract forms
-  programmatically is in-domain for code-gen callers (IDEs,
-  refactoring tools, macro expanders). Engineering reason: the
-  builder shape interacts with the owned-vs-borrowed AST
-  decision (open question 1); designing both together is
-  honest pre-implementation work. Lands when the AST ownership
-  question is resolved.
+  programmatically is sugar layered on the already-complete
+  AST surface: every `Form` / `Expr` / `TypeExpr` variant has
+  public fields, so code-gen callers construct via struct
+  literal today. Per `simplicity.md`'s "zero-user abstraction
+  is worse" rule a builder waits for a consumer whose workflow
+  justifies the shape. See also open question 1 (the borrowed
+  AST shape, itself speculative ergonomics): if that ever
+  ships, the builder shape composes with it additively.
+
+### Shipped after original v0.1 plan
+
 - **Compile-time integer expressions in type-range bounds.**
-  In-domain: the `absform.md` grammar's
+  The `absform.md` grammar's
   `af_singleton_integer_type` (per
   `lib/stdlib/src/erl_parse.yrl:1273-1276`) explicitly admits
   `af_unary_op(af_singleton_integer_type())` and
@@ -484,12 +490,13 @@ deferred for a concrete engineering reason.
   folds them to `TypeExpr::Integer` (when the result fits `i64`)
   or `TypeExpr::BigInteger` (when it does not). Operands may
   themselves be nested `op` expressions; the fold recurses.
-  `rand.erl`'s `-type uint64() :: 0..?MASK(64).` (which expands
-  to `{op,_,'-',{op,_,'bsl',{integer,_,1},{integer,_,64}},{integer,_,1}}`
-  in Dbgi) now parses correctly. Semantics match Erlang: `div`
-  truncates toward zero; `rem` sign follows the dividend; `bsl`
-  / `bsr` are arithmetic; negative shift count reverses
-  direction. Division or remainder by zero surfaces as
+  `rand.erl`'s `-type uint64() :: 0..?MASK(64).` (line 670;
+  `MASK(64)` expands to `(1 bsl 64) - 1`, which in Dbgi is
+  `{op,_,'-',{op,_,'bsl',{integer,_,1},{integer,_,64}},{integer,_,1}}`)
+  parses correctly. Semantics match Erlang: `div` truncates
+  toward zero; `rem` sign follows the dividend; `bsl` / `bsr`
+  are arithmetic; negative shift count reverses direction.
+  Division or remainder by zero surfaces as
   `ParseError::IntegerOverflow`.
 
 ## Definition of done for v0.1
@@ -635,17 +642,18 @@ or carry explicit engineering-bounded deferral:
     tuple, list, type union, ...). Atoms reuse `Arc<str>` from
     `erly-symbols`. No interning beyond what the ETF crate
     already paid for.
-- Benchmarks: deferred -- see Open questions. Same
-  posture as `erly-beam-format`: v0.1 prioritises correctness
-  (every form variant exercised by the curated source list,
-  every error variant by hand-built unit tests) and
-  measurement comes when a caller surfaces a workload the
-  budget needs to be defended against. The Criterion target
-  at `crates/erly-erl-ast/benches/parse.rs` lands then with
-  three input sizes: a small synthetic module, the
-  `test_simple.beam` Dbgi blob, and a hand-committed
-  ~200-form module fixture (compile-once, commit-the-bytes;
-  no live compilation in the bench harness).
+- Benchmarks: deferred -- see Open questions. Per ADR 0015
+  shape 2 (hot-path crate, deferred with trigger): v0.1
+  prioritises correctness (every form variant exercised by the
+  curated source list, every error variant by hand-built unit
+  tests); measurement comes when a caller surfaces a workload
+  the budget needs to be defended against. When the trigger
+  fires, the Criterion target at
+  `crates/erly-erl-ast/benches/parse.rs` ships with three
+  input sizes: a small synthetic module, the `test_simple.beam`
+  Dbgi blob, and a hand-committed ~200-form module fixture
+  (compile-once, commit-the-bytes; no live compilation in the
+  bench harness).
 
 ## Test strategy
 
@@ -701,84 +709,90 @@ or carry explicit engineering-bounded deferral:
   surface.
 - **Fuzz target.** Deferred. Same posture as `erly-etf` and
   `erly-beam-format`: oracle + property tests + per-error
-  unit tests cover the wire-shape branches; fuzzing lands when
-  a regression motivates it.
+  unit tests cover the wire-shape branches. Fuzzing
+  infrastructure is not yet in the workspace; the trigger
+  for adding it is a regression that the existing oracle /
+  property / unit coverage fails to catch.
 
 ## Runtime stance
 
 Sans-io. Pure data + parsers. `Send + Sync + 'static` AST
 values. Std-only at the public surface plus `erly-symbols` and
 `erly-etf`. No async, no salsa, no logging. The pretty-printer
-allocates a `String`; callers that want streaming output can
-add an `io::Write`-shaped target later if a workload surfaces
-(noted in Open questions).
+allocates a `String`; a streaming `io::Write`-shaped variant is
+speculative ergonomics (open question 3).
 
 ## Open questions
 
-The entries below are deferred with concrete engineering reasons.
-Items resolved after v0.1 shipped are recorded in Definition of
-done rather than removed silently.
+Deferred design decisions and speculative ergonomics, each with
+the reason it is waiting. Items resolved after v0.1 shipped are
+recorded in Definition of done rather than removed silently.
 
-1. **Borrowed vs owned AST.** v0.1 ships an owned AST (the
-   parser consumes the input `Term` and moves what it can;
-   compound shapes still allocate fresh `Vec`s). A borrowed
-   `Module<'a>` shape that points back into the input `Term`
-   would save those allocations for short-lived walks.
-   Engineering reason: cost-benefit is unclear without a
-   caller profile showing AST-clone cost as significant; the
-   current owned shape is a correct default and the parsing
-   cost dominates short-lived walks today. Triggers when a
-   caller measures allocation pressure.
-2. **`TypePredefined` exhaustive enum.** v0.1 surfaces all
-   built-in types (`any`, `none`, `pid`, ...) as `TypeCall`
-   with a known-atom name. A `TypePredefined` enum that
-   exhaustively matches the OTP built-ins would let callers
-   `match` without atom-equality checks. Engineering reason:
-   requires enumerating the OTP built-in type list and taking a
-   version-stability stance on additions; that enumeration work
-   is not yet done. Triggers when a caller (likely
-   `erly-spec`) wants exhaustive coverage.
-3. **Streaming pretty-printer.** v0.1 allocates a `String`. An
-   `io::Write`-shaped variant has clear shape. Engineering
-   reason: that API surface should be designed alongside the
-   printer's failure-handling model (write errors, partial
-   output); not yet done. Triggers when a caller cares about
-   large modules or log streaming.
-4. **Position-info normalisation.** Dbgi-stored ANNOs are
-   typically integer lines, but compile options or richer-anno
-   features can produce `{Line, Col}` tuples or property-list
-   shapes. v0.1 decodes all three. Engineering reason: whether
-   callers benefit from a guaranteed normalised shape
-   post-parse requires caller-side input on which canonical
-   anno shape is most useful; no caller has expressed a
-   preference. Triggers when one does.
-5. **Performance benchmark suite.** The performance-budget
-   bullets are workload-described, not measured. Engineering
-   reason: the Criterion benches are not yet authored; the
-   perf-budget number would be guessed without a real workload.
-   Lands alongside a hand-committed ~200-form module fixture
-   (compile-once, commit-the-bytes; no live compilation in the
-   bench harness). Triggers when a caller surfaces a workload
+1. **Borrowed vs owned AST.** Speculative ergonomics. v0.1
+   ships an owned AST (the parser consumes the input `Term`
+   and moves what it can; compound shapes still allocate
+   fresh `Vec`s). A borrowed `Module<'a>` shape that points
+   back into the input `Term` would save those allocations
+   for short-lived walks. The cost-benefit is unclear without
+   a caller profile showing AST-clone cost as significant;
+   the current owned shape is a correct default and the
+   parsing cost dominates short-lived walks today. Per
+   `simplicity.md` it waits for a caller that measures
+   allocation pressure.
+2. **`TypePredefined` exhaustive enum.** Speculative
+   ergonomics. v0.1 surfaces all built-in types (`any`,
+   `none`, `pid`, ...) as `TypeCall` with a known-atom name.
+   A `TypePredefined` enum that exhaustively matches the OTP
+   built-ins would let callers `match` without atom-equality
+   checks. The functional surface is complete; the enum is
+   sugar. The real design question is enumerating the OTP
+   built-in type list and taking a version-stability stance
+   on additions; per `simplicity.md` it waits for a caller
+   (likely `erly-spec`) whose match ergonomics justify the
+   work.
+3. **Streaming pretty-printer.** Speculative ergonomics. v0.1
+   allocates a `String`. An `io::Write`-shaped variant has
+   clear shape. That API surface should be designed alongside
+   the printer's failure-handling model (write errors,
+   partial output); per `simplicity.md` it waits for a caller
+   whose large-module or log-streaming workflow justifies the
+   shape.
+4. **Position-info normalisation.** Speculative ergonomics.
+   Dbgi-stored ANNOs are typically integer lines, but compile
+   options or richer-anno features can produce `{Line, Col}`
+   tuples or property-list shapes. v0.1 decodes all three.
+   Whether callers benefit from a guaranteed normalised shape
+   post-parse is unclear; per `simplicity.md` it waits for a
+   caller that expresses a canonical-shape preference.
+5. **Performance benchmark suite.** Deferred per ADR 0015
+   shape 2. The performance-budget bullets are workload-
+   described, not measured. Engineering reason: the Criterion
+   benches are not yet authored; the perf-budget number would
+   be guessed without a real workload. When the trigger
+   fires, the bench ships at `crates/erly-erl-ast/benches/parse.rs`
+   with a hand-committed ~200-form module fixture
+   (compile-once, commit-the-bytes; no live compilation in
+   the bench harness). Trigger: a caller surfaces a workload
    the budget needs to be defended against.
-6. **Fuzz target.** Same posture as `erly-etf` and
+6. **Fuzz target.** Deferred. Same posture as `erly-etf` and
    `erly-beam-format`. Engineering reason: fuzz harness and
-   corpus infra are not yet in the workspace. Triggers when a
-   parser regression escapes the curated oracle source list and
-   per-error unit tests.
-7. **Broader proptest generators.** v0.1 ships proptest coverage
-   in `tests/proptest_round_trip.rs` for representative top-level
-   forms and expressions. Engineering reason for deferring more:
-   the oracle's curated source list is the load-bearing wire-shape
-   coverage, and expanding random generation across the full AST
-   earns its place when a regression surfaces outside the current
-   oracle / proptest overlap.
+   corpus infra are not yet in the workspace. Trigger: a
+   parser regression escapes the curated oracle source list
+   and per-error unit tests.
+7. **Broader proptest generators.** v0.1 ships proptest
+   coverage in `tests/proptest_round_trip.rs` for
+   representative top-level forms and expressions. The
+   oracle's curated source list is the load-bearing wire-
+   shape coverage; expanding random generation across the
+   full AST is additional coverage. Trigger: a regression
+   surfaces outside the current oracle / proptest overlap.
 8. **Pretty-printer round-trip as a generated oracle.**
    `tests/round_trip_realotp.rs` proves selected committed BEAM
    fixtures can parse, print, recompile through OTP, and parse back
    to an equivalent AST. Engineering reason for deferring more:
    this is not yet folded into the generated oracle corpus, so the
    curated `inputs.toml` cases do not all get pretty-printer
-   reparse coverage. Triggers when a caller needs guaranteed
+   reparse coverage. Trigger: a caller needs guaranteed
    printer-output validity for every oracle source shape.
 9. **Oracle fingerprint depth.** The current fingerprint is
    `module:M|exports:N|functions:[name/arity,...]|forms:
@@ -787,7 +801,7 @@ done rather than removed silently.
    spec result types or function bodies. Engineering reason:
    extending the fingerprint to descend into spec result types
    and per-function body tag sequences is concrete xtask probe
-   work not yet done. Triggers when a regression escapes the
+   work not yet done. Trigger: a regression escapes the
    curated coverage.
 10. **Richer-anno real fixture.** The existing real fixtures
     cover integer-line and `{Line, Column}` tuple ANNOs. A real
@@ -795,7 +809,7 @@ done rather than removed silently.
     (the `erl_anno` property-list shape with `file`, `generated`,
     `record`, `text`) would validate that decode path against
     real compiler output. Engineering reason: no such committed
-    fixture exists yet. Triggers when a caller needs that
+    fixture exists yet. Trigger: a caller needs that
     ANNO variant validated against real output.
 
 ## Notes on design choices
