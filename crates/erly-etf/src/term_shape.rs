@@ -340,8 +340,8 @@ pub fn expect_pid(t: &Term) -> Result<Pid, TermDescription> {
 ///   than silently truncating the string.
 /// - `Term::Nil` -- the empty charlist; returns `Ok(String::new())`.
 ///
-/// This is the canonical "string from BIF reply" decoder for the
-/// phase-9.5 codec crates. The strict validation follows the
+/// This is the canonical "string from BIF reply" decoder for BIF
+/// codec crates. The strict validation follows the
 /// no-fabrication discipline in `docs/stewardship/resilience.md`: a
 /// binary with invalid UTF-8 bytes, or a charlist containing an
 /// out-of-range codepoint, is a wire-shape mismatch that must surface
