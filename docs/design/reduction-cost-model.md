@@ -165,6 +165,20 @@ wired, not the wiring mechanism.
   serve point. This
   follows `beam_bif_load.c::erts_check_process_code` / `check_process_code` and
   `erl_process.c::execute_sys_tasks`; no registry descriptor is consulted.
+- **Runtime-state baseline-only intercepts** -- OTP 29's
+  `list_to_{,existing_}atom`, C-backed `binary_to_{,existing_}atom/2`, direct
+  `system_info/1` arms, `match_spec_test/3`, and synchronous `statistics/1`
+  arms contain no `BUMP_REDS` or yield. DREAM therefore keeps only the
+  instruction/call baseline for those paths. A result or input being a list is
+  not evidence for a proportional charge. The Erlang
+  `binary_to_{,existing_}atom/1` wrappers add two reductions over `/2` on their
+  successful path; direct interception restores that fixed wrapper work.
+- **DREAM native-metadata enumeration** -- `dreamvm:native_info/0` and its
+  continuation form charge one reduction per process-table entry actually
+  visited, scaled by the active scheduling policy. This is an additive API, so
+  there is no C-BEAM number to imitate; the charge records DREAM's own scan.
+  Point lookup charges the dangling-import and NIF-interception entries it
+  copies into the result; a lookup with no such entries remains baseline-only.
 
 ### 2.2 Gap A (RESOLVED -- Chunk 1 below): GC charges zero reductions
 

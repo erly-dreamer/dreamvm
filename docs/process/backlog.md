@@ -210,12 +210,26 @@ Current quality-of-life candidates:
   caller, while cross-process and purge requests charge the target that performs
   the scan; both charge OTP's probes as they are reached, plus one reduction per
   32 logical stack words before the continuation scan. The remaining audit is
-  the broader runtime-state family (atom
-  conversion, `system_info`, `memory`, `statistics`, match-spec and native
-  metadata), the code metadata/loading and high-level `code:*` adapters outside
-  the live-frame scan, and the port open/command/control/info family. For each,
-  distinguish a baseline-only OTP operation from an operation that reports
-  work or yields; do not substitute the cost of a registered fallback stub.
+  two runtime-state continuation gaps, the code metadata/loading and high-level
+  `code:*` adapters outside the live-frame scan, and the port
+  open/command/control/info family. The completed runtime-state source audit
+  keeps C-backed atom conversion, direct `system_info`, match-spec test, and
+  synchronous `statistics` arms at the OTP call baseline: their OTP 29 bodies
+  neither bump reductions nor yield. The Erlang
+  `binary_to_{,existing_}atom/1` wrappers restore the two fixed reductions that
+  direct interception skips. DREAM's additive `native_info` surface charges the
+  process-table, dangling-import, and NIF-interception entries it actually
+  visits; point lookup with empty node-wide metadata remains baseline-only.
+  The residuals are `memory/*`, whose OTP implementation gathers allocator
+  replies and processes them in Erlang, and the asynchronous
+  `statistics(scheduler_wall_time | microstate_accounting |
+  garbage_collection | io)` gatherers. Those need explicit continuations or an
+  oracle-backed equivalent, not a guessed flat/proportional cost. DREAM's
+  current `memory/0` projection also recomputes process memory once per category,
+  repeating the same process-table scan; the continuation work should snapshot
+  the aggregates once and account that one walk. For each remaining family,
+  distinguish a baseline-only OTP operation from one that reports work or
+  yields; do not substitute the cost of a registered fallback stub.
 - **GC boxed-word accounting residual.** `GcStats`, reduction charging, and
   `statistics(garbage_collection)` now use machine words in both collectors;
   arena cons cells count as two words and major forwarding marks retain exact

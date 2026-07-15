@@ -143,13 +143,14 @@ fn native_pending(proc: &Process) -> &'static str {
 /// `[#{module => B, function => B, arity => N}]`. Populated after a breaking
 /// reload leaves a `#[import]` target absent (`06-imports.md`); empty on a
 /// healthy node.
-fn dangling_imports_term(ctx: &ProcessBifCtx<'_>) -> Term {
+fn dangling_imports_term(ctx: &ProcessBifCtx<'_>) -> (Term, u32) {
     let mut list = Term::nil();
     let dangling = ctx
         .native_imports
         .as_deref()
         .map(|state| state.dangling_imports())
         .unwrap_or_default();
+    let visited = u32::try_from(dangling.len()).unwrap_or(u32::MAX);
     for reg in dangling.into_iter().rev() {
         let entry = Term::map_from_pairs(vec![
             (atom("module"), binary(reg.module)),
@@ -158,13 +159,13 @@ fn dangling_imports_term(ctx: &ProcessBifCtx<'_>) -> Term {
         ]);
         list = Term::cons(entry, list);
     }
-    list
+    (list, visited)
 }
 
 /// The node-wide observed NIF interceptions (the code server's load-time
 /// fake-ok set) as `[Binary]` of package names. This uses the same code-server
 /// lock as the `system_info(loaded)` arm.
-fn nif_interceptions_term(ctx: &ProcessBifCtx<'_>) -> Term {
+fn nif_interceptions_term(ctx: &ProcessBifCtx<'_>) -> (Term, u32) {
     let guard = ctx
         .code_server
         .as_deref()
@@ -173,36 +174,44 @@ fn nif_interceptions_term(ctx: &ProcessBifCtx<'_>) -> Term {
         .as_deref()
         .map(|s| s.observed_nif_interceptions().iter().copied().collect())
         .unwrap_or_default();
+    let visited = u32::try_from(names.len()).unwrap_or(u32::MAX);
     // Stable order for a deterministic, diff-friendly surface.
     names.sort_unstable();
     let mut list = Term::nil();
     for name in names.into_iter().rev() {
         list = Term::cons(binary(name), list);
     }
-    list
+    (list, visited)
 }
 
 /// Collect the native pids in a stable (pid-sorted) order, paired with their
 /// type name. This scans the process table; the caller pages the result.
-fn collect_natives(ctx: &ProcessBifCtx<'_>) -> Vec<(ErlPid, String)> {
+fn collect_natives(ctx: &ProcessBifCtx<'_>) -> (Vec<(ErlPid, String)>, u32) {
+    let mut visited = 0u32;
     let mut natives: Vec<(ErlPid, String)> = ctx
         .table
         .iter_pids()
         .filter_map(|pid| {
+            visited = visited.saturating_add(1);
             let ty = ctx.table.get(&pid).and_then(native_type_of)?;
             Some((pid, ty))
         })
         .collect();
     natives.sort_by(|a, b| a.0.cmp(&b.0));
-    natives
+    (natives, visited)
+}
+
+struct NativePage {
+    term: Term,
+    visited: u32,
 }
 
 /// Build the `native_info/0`-style page `{Page, Continuation}` starting at
 /// `offset` into the pid-sorted native list. `Page` is a list of
 /// `{Pid, TypeAtom}`; `Continuation` is `'$end_of_natives'` when the walk is
 /// complete, else `{'$dreamvm_native_info_cont', NextOffset}`.
-fn page_from(ctx: &ProcessBifCtx<'_>, offset: usize) -> Term {
-    let natives = collect_natives(ctx);
+fn page_from(ctx: &ProcessBifCtx<'_>, offset: usize) -> NativePage {
+    let (natives, visited) = collect_natives(ctx);
     let end = (offset + NATIVE_INFO_PAGE).min(natives.len());
     let slice = natives.get(offset..end).unwrap_or(&[]);
 
@@ -220,37 +229,56 @@ fn page_from(ctx: &ProcessBifCtx<'_>, offset: usize) -> Term {
     } else {
         Term::tuple(vec![atom(CONT_TAG), Term::int(end as i64)])
     };
-    Term::tuple(vec![page, continuation])
+    NativePage {
+        term: Term::tuple(vec![page, continuation]),
+        visited,
+    }
+}
+
+/// Result of a native-metadata intercept and its operation-observed work.
+///
+/// There is no OTP cost to copy for this DREAM-only API. Enumeration follows
+/// the same contract as `persistent_term:get/0`: one additional reduction per
+/// entry the implementation visits. Point lookups keep the call baseline plus
+/// any node-wide metadata entries copied into their result.
+pub(crate) struct NativeInfoDispatch {
+    pub(crate) result: Result<Term, Exception>,
+    pub(crate) extra_reductions: u32,
 }
 
 /// Build the per-pid `native_info/1` lens map for a native pid, or `undefined`
 /// if `pid` is not a native process (or is not live). A non-native but live pid
 /// answers `undefined` -- a legitimate query, not an error -- exactly as
 /// `dreamvm:resource_info/1` answers `undefined` for an unregistered type.
-fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &ErlPid) -> Term {
+fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &ErlPid) -> (Term, u32) {
     let ty = match ctx.table.get(pid).and_then(native_type_of) {
         Some(ty) => ty,
-        None => return atom("undefined"),
+        None => return (atom("undefined"), 0),
     };
     let proc = ctx.table.get(pid).expect("native pid observed just above");
     let pending = native_pending(proc);
+    let (dangling_imports, dangling_visited) = dangling_imports_term(ctx);
+    let (nif_interceptions, interceptions_visited) = nif_interceptions_term(ctx);
 
-    Term::map_from_pairs(vec![
-        (atom("type"), atom(&ty)),
-        (atom("home"), atom(native_home(&ty))),
-        (atom("crate"), native_crate(&ty)),
-        // DREAM does not attribute system-heap memory to individual processes.
-        (atom("rust_memory"), atom("unknown")),
-        (atom("pending"), atom(pending)),
-        // Resource ownership is not attributed per-process. An empty list would
-        // look like a measured zero, so use the same explicit sentinel as the
-        // unavailable memory measurement.
-        (atom("resources"), atom("unknown")),
-        // These node-wide fields help diagnose native calls even though their
-        // values are not specific to this process.
-        (atom("dangling_imports"), dangling_imports_term(ctx)),
-        (atom("nif_interceptions"), nif_interceptions_term(ctx)),
-    ])
+    (
+        Term::map_from_pairs(vec![
+            (atom("type"), atom(&ty)),
+            (atom("home"), atom(native_home(&ty))),
+            (atom("crate"), native_crate(&ty)),
+            // DREAM does not attribute system-heap memory to individual processes.
+            (atom("rust_memory"), atom("unknown")),
+            (atom("pending"), atom(pending)),
+            // Resource ownership is not attributed per-process. An empty list would
+            // look like a measured zero, so use the same explicit sentinel as the
+            // unavailable memory measurement.
+            (atom("resources"), atom("unknown")),
+            // These node-wide fields help diagnose native calls even though their
+            // values are not specific to this process.
+            (atom("dangling_imports"), dangling_imports),
+            (atom("nif_interceptions"), nif_interceptions),
+        ]),
+        dangling_visited.saturating_add(interceptions_visited),
+    )
 }
 
 /// `dreamvm:native_info/0,1` interception.
@@ -258,8 +286,8 @@ fn pid_lens(ctx: &ProcessBifCtx<'_>, pid: &ErlPid) -> Term {
 /// Cost classes:
 /// - `native_info/0`: **O(n_processes)** table scan; the result is bounded to
 ///   [`NATIVE_INFO_PAGE`] entries with a continuation.
-/// - `native_info(Pid)`: **O(1)** process lookup + O(dangling_imports) +
-///   O(interceptions) node-wide reads (both small, registry-bounded).
+/// - `native_info(Pid)`: **O(1)** process lookup plus one reduction per
+///   dangling-import and NIF-interception entry copied into its node-wide lens.
 /// - `native_info(Continuation)`: same class as `native_info/0`.
 ///
 /// Returns `None` for any `(func_name, arity)` outside `native_info/{0,1}` so
@@ -270,9 +298,15 @@ pub(crate) fn dispatch(
     arity: u32,
     args: &[Term],
     ctx: &ProcessBifCtx<'_>,
-) -> Option<Result<Term, Exception>> {
+) -> Option<NativeInfoDispatch> {
     match (func_name, arity) {
-        ("native_info", 0) => Some(Ok(page_from(ctx, 0))),
+        ("native_info", 0) => {
+            let page = page_from(ctx, 0);
+            Some(NativeInfoDispatch {
+                result: Ok(page.term),
+                extra_reductions: page.visited,
+            })
+        }
         ("native_info", 1) => Some(native_info_1(&args[0], ctx)),
         _ => None,
     }
@@ -281,19 +315,37 @@ pub(crate) fn dispatch(
 /// `native_info/1`: polymorphic on its argument (the `ets:select/1` idiom).
 /// A pid is the per-pid lens; the opaque `{'$dreamvm_native_info_cont', N}`
 /// continuation resumes a `native_info/0` walk; anything else is `badarg`.
-fn native_info_1(arg: &Term, ctx: &ProcessBifCtx<'_>) -> Result<Term, Exception> {
+fn native_info_1(arg: &Term, ctx: &ProcessBifCtx<'_>) -> NativeInfoDispatch {
     match arg.view() {
-        ReprView::Pid(pid) => Ok(pid_lens(ctx, pid.inner())),
+        ReprView::Pid(pid) => {
+            let (term, extra_reductions) = pid_lens(ctx, pid.inner());
+            NativeInfoDispatch {
+                result: Ok(term),
+                extra_reductions,
+            }
+        }
         ReprView::Tuple(elems)
             if elems.len() == 2
                 && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == CONT_TAG) =>
         {
             match elems[1].view() {
-                ReprView::Int(n) if n >= 0 => Ok(page_from(ctx, n as usize)),
-                _ => Err(Exception::badarg_no_interner()),
+                ReprView::Int(n) if n >= 0 => {
+                    let page = page_from(ctx, n as usize);
+                    NativeInfoDispatch {
+                        result: Ok(page.term),
+                        extra_reductions: page.visited,
+                    }
+                }
+                _ => NativeInfoDispatch {
+                    result: Err(Exception::badarg_no_interner()),
+                    extra_reductions: 0,
+                },
             }
         }
-        _ => Err(Exception::badarg_no_interner()),
+        _ => NativeInfoDispatch {
+            result: Err(Exception::badarg_no_interner()),
+            extra_reductions: 0,
+        },
     }
 }
 
@@ -354,6 +406,10 @@ mod tests {
         }
     }
 
+    fn result(dispatch: Option<NativeInfoDispatch>) -> Result<Term, Exception> {
+        dispatch.expect("native_info is intercepted").result
+    }
+
     /// native_info/0 enumerates exactly the native pids (a stamped host + a
     /// fiber), excludes a plain BEAM process, and terminates the walk.
     #[test]
@@ -369,7 +425,9 @@ mod tests {
 
         let bt = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
-        let (page, cont) = page_parts(&dispatch("native_info", 0, &[], &ctx).unwrap().unwrap());
+        let outcome = dispatch("native_info", 0, &[], &ctx).unwrap();
+        assert_eq!(outcome.extra_reductions, 3, "every process was visited");
+        let (page, cont) = page_parts(&outcome.result.unwrap());
 
         assert_eq!(page.len(), 2, "only the host + fiber are native");
         assert_eq!(
@@ -408,9 +466,7 @@ mod tests {
         let ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
 
         let host_term = Term::pid(Pid::new(host.clone()));
-        let lens = dispatch("native_info", 1, &[host_term], &ctx)
-            .unwrap()
-            .unwrap();
+        let lens = result(dispatch("native_info", 1, &[host_term], &ctx)).unwrap();
         assert_eq!(map_get(&lens, "type"), atom("gen_server"));
         assert_eq!(map_get(&lens, "home"), atom("host_runtime"));
         assert_eq!(map_get(&lens, "rust_memory"), atom("unknown"));
@@ -425,9 +481,7 @@ mod tests {
         );
 
         let fiber_term = Term::pid(Pid::new(fiber.clone()));
-        let flens = dispatch("native_info", 1, &[fiber_term], &ctx)
-            .unwrap()
-            .unwrap();
+        let flens = result(dispatch("native_info", 1, &[fiber_term], &ctx)).unwrap();
         assert_eq!(map_get(&flens, "type"), atom("fiber"));
         assert_eq!(map_get(&flens, "home"), atom("scheduler"));
         assert_eq!(
@@ -437,9 +491,7 @@ mod tests {
 
         // A live but non-native pid answers `undefined`, not an error.
         let plain_term = Term::pid(Pid::new(plain.clone()));
-        let ans = dispatch("native_info", 1, &[plain_term], &ctx)
-            .unwrap()
-            .unwrap();
+        let ans = result(dispatch("native_info", 1, &[plain_term], &ctx)).unwrap();
         assert_eq!(ans, atom("undefined"));
     }
 
@@ -462,14 +514,22 @@ mod tests {
         let bt = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
 
-        let fiber_lens = dispatch("native_info", 1, &[Term::pid(Pid::new(fiber))], &ctx)
-            .expect("native_info is intercepted")
-            .expect("fiber lens succeeds");
+        let fiber_lens = result(dispatch(
+            "native_info",
+            1,
+            &[Term::pid(Pid::new(fiber))],
+            &ctx,
+        ))
+        .expect("fiber lens succeeds");
         assert_eq!(map_get(&fiber_lens, "pending"), atom("await"));
 
-        let trap_lens = dispatch("native_info", 1, &[Term::pid(Pid::new(trapped))], &ctx)
-            .expect("native_info is intercepted")
-            .expect("trap lens succeeds");
+        let trap_lens = result(dispatch(
+            "native_info",
+            1,
+            &[Term::pid(Pid::new(trapped))],
+            &ctx,
+        ))
+        .expect("trap lens succeeds");
         assert_eq!(map_get(&trap_lens, "pending"), atom("trap"));
     }
 
@@ -480,7 +540,7 @@ mod tests {
         let mut table = ProcessTable::new(Arc::clone(&atoms));
         let bt = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
-        let res = dispatch("native_info", 1, &[Term::int(42)], &ctx).unwrap();
+        let res = result(dispatch("native_info", 1, &[Term::int(42)], &ctx));
         assert!(res.is_err(), "an integer is not a pid or a continuation");
     }
 
@@ -497,10 +557,12 @@ mod tests {
 
         let mut ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
         ctx.native_imports = Some(state_a);
-        assert_ne!(dangling_imports_term(&ctx), Term::nil());
+        let (dangling, visited) = dangling_imports_term(&ctx);
+        assert_ne!(dangling, Term::nil());
+        assert_eq!(visited, 1, "the one dangling import is charged once");
 
         ctx.native_imports = Some(state_b);
-        assert_eq!(dangling_imports_term(&ctx), Term::nil());
+        assert_eq!(dangling_imports_term(&ctx).0, Term::nil());
     }
 
     /// A native set larger than one page is walked via the continuation the
@@ -517,14 +579,14 @@ mod tests {
         let bt = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut table, &bt, &atoms);
 
-        let (page1, cont1) = page_parts(&dispatch("native_info", 0, &[], &ctx).unwrap().unwrap());
+        let first = dispatch("native_info", 0, &[], &ctx).unwrap();
+        assert_eq!(first.extra_reductions, total as u32);
+        let (page1, cont1) = page_parts(&first.result.unwrap());
         assert_eq!(page1.len(), NATIVE_INFO_PAGE, "first page is capped");
         // cont1 = {'$dreamvm_native_info_cont', NATIVE_INFO_PAGE}
-        let (page2, cont2) = page_parts(
-            &dispatch("native_info", 1, std::slice::from_ref(&cont1), &ctx)
-                .unwrap()
-                .unwrap(),
-        );
+        let second = dispatch("native_info", 1, std::slice::from_ref(&cont1), &ctx).unwrap();
+        assert_eq!(second.extra_reductions, total as u32);
+        let (page2, cont2) = page_parts(&second.result.unwrap());
         assert_eq!(page2.len(), 40, "second page holds the remainder");
         assert_eq!(cont2, atom("$end_of_natives"), "the walk terminates");
     }

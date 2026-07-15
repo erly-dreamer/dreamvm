@@ -7483,6 +7483,27 @@ struct RuntimeBifCaller<'a> {
     current_slot_reductions: u64,
 }
 
+/// A scheduler-state intercept's value plus any work it performed beyond the
+/// ordinary call/instruction reduction.
+///
+/// Most runtime intercepts mirror OTP BIF bodies that neither `BUMP_REDS` nor
+/// yield and therefore use [`Self::baseline`]. DREAM-only introspection can
+/// report the entries it actually visited so the caller applies the active
+/// scheduling policy exactly once, at the same seam as registry BIF costs.
+struct RuntimeBifDispatch {
+    result: Result<Term, Exception>,
+    extra_reductions: u32,
+}
+
+impl RuntimeBifDispatch {
+    fn baseline(result: Result<Term, Exception>) -> Self {
+        Self {
+            result,
+            extra_reductions: 0,
+        }
+    }
+}
+
 fn dispatch_runtime_bif(
     module_name: &str,
     func_name: &str,
@@ -7491,19 +7512,25 @@ fn dispatch_runtime_bif(
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
     caller: RuntimeBifCaller<'_>,
-) -> Option<Result<Term, Exception>> {
+) -> Option<RuntimeBifDispatch> {
     // Route erts_internal:* to its own handler; fall through for erlang:*.
     if module_name == "erts_internal" {
         return dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
             func_name, arity, args, ctx, caller.pid,
-        );
+        )
+        .map(RuntimeBifDispatch::baseline);
     }
     // Route dreamvm:native_info/{0,1} to the layer-7 native-tier lens; every
     // other dreamvm:* name returns None here and falls through to the layer-6
     // `dreamvm_mod` BIF table (the gate in `runtime_bif_may_intercept` already
     // filtered to native_info, so this branch only ever sees native_info).
     if module_name == "dreamvm" {
-        return dispatch::runtime_native_info::dispatch(func_name, arity, args, ctx);
+        return dispatch::runtime_native_info::dispatch(func_name, arity, args, ctx).map(
+            |outcome| RuntimeBifDispatch {
+                result: outcome.result,
+                extra_reductions: outcome.extra_reductions,
+            },
+        );
     }
     dispatch_erlang_runtime_bif(
         func_name,
@@ -7513,6 +7540,25 @@ fn dispatch_runtime_bif(
         bif_resolver,
         caller.current_slot_reductions,
     )
+    .map(|result| RuntimeBifDispatch {
+        result,
+        extra_reductions: erlang_runtime_extra_reductions(func_name, arity),
+    })
+}
+
+/// Fixed work hidden by an Erlang wrapper that DREAM intercepts directly.
+///
+/// OTP 29 implements `binary_to_atom/1` and
+/// `binary_to_existing_atom/1` in `erts/preloaded/src/erlang.erl` as wrappers
+/// around the `/2` C BIF. The successful wrapper path adds two reductions
+/// (`allocate` plus the nested `call_ext`) over a direct `/2` call; a pinned
+/// 100,000-call oracle measures 400,005 vs 200,004 reductions. DREAM skips the
+/// wrapper bytecode, so reproduce that fixed work here on both result paths.
+fn erlang_runtime_extra_reductions(func_name: &str, arity: u32) -> u32 {
+    match (func_name, arity) {
+        ("binary_to_atom" | "binary_to_existing_atom", 1) => 2,
+        _ => 0,
+    }
 }
 
 /// Inner handler for `erlang:*` runtime BIFs requiring scheduler state.
@@ -9453,7 +9499,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             //    `bif_table` doubles as the BifResolver the code-loading arms
             //    want.
             if let Some(c) = ctx.as_deref_mut()
-                && let Some(rt_result) = dispatch_runtime_bif(
+                && let Some(rt_dispatch) = dispatch_runtime_bif(
                     &mod_name,
                     &fun_name,
                     closure.arity,
@@ -9467,7 +9513,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     },
                 )
             {
-                return rt_result;
+                self.charge_raw_reductions(rt_dispatch.extra_reductions);
+                return rt_dispatch.result;
             }
             // 3. Synchronous non-runtime CallExt intercept families the direct
             //    `op_call_ext` path threads but the external-fun arm previously
@@ -17290,7 +17337,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .map(|i| self.process.x_regs[i].clone())
             .collect();
         let caller_pid = self.process.pid.inner().clone();
-        let rt_result = self.proc_ctx.as_mut().and_then(|ctx| {
+        let rt_dispatch = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_runtime_bif(
                 module_name,
                 func_name,
@@ -17305,8 +17352,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 },
             )
         })?;
+        self.process
+            .charge_raw_reductions(rt_dispatch.extra_reductions);
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-        Some(match rt_result {
+        Some(match rt_dispatch.result {
             // GAP-12: `erlang:halt` sets `halt_caller` to stop the caller here.
             Ok(v) => self.finish_intercept_value_or_halt(v, is_tail),
             // A faulting runtime-intercept BIF (e.g. `erlang:binary_to_atom`,
@@ -32690,6 +32739,122 @@ mod tests {
             before_direct - direct_process.fcalls,
             98,
             "CallExt and Return pay their opcode baselines plus 32 entries scaled by 3/1"
+        );
+    }
+
+    #[test]
+    fn native_info_enumeration_charges_visited_processes_under_policy_scaling() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = Arc::new(BifTable::new());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        for _ in 0..32 {
+            let pid = process_table.spawn(SpawnOpts::default());
+            process_table
+                .get_mut(&pid)
+                .expect("spawned process exists")
+                .flags
+                .is_fiber = true;
+        }
+        let process_bif_table = ProcessBifTable::new();
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+
+        let enumerate = external_fun(&atom_table, "dreamvm", "native_info", 0);
+        let mut process = ProcessImpl::<TripleBifCostPolicy>::new(test_pid());
+        process.bif_table = Some(Arc::clone(&bif_table));
+        let before_apply = process.fcalls;
+        let result = process
+            .apply_fun_inner(&enumerate, &[], Some(&mut ctx))
+            .expect("dreamvm:native_info/0 external fun");
+        assert!(matches!(result.view(), ReprView::Tuple(_)));
+        assert_eq!(
+            before_apply - process.fcalls,
+            96,
+            "32 visited process-table entries must scale by the policy's 3/1 multiplier"
+        );
+
+        let dreamvm = atom_table.intern("dreamvm").unwrap();
+        let native_info = atom_table.intern("native_info").unwrap();
+        let module = minimal_module(vec![
+            Instruction::CallExt {
+                arity: 0,
+                dest: dreamvm_ir::ExtFunc {
+                    module: dreamvm,
+                    function: native_info,
+                    arity: 0,
+                    bif_slot: None,
+                },
+            },
+            Instruction::Return,
+        ]);
+        let mut direct_process = ProcessImpl::<TripleBifCostPolicy>::new(test_pid());
+        let before_direct = direct_process.fcalls;
+        let result = Dispatcher::new(
+            &mut direct_process,
+            &module,
+            bif_table.as_ref(),
+            Some(&mut ctx),
+        )
+        .run()
+        .expect("dreamvm:native_info/0 CallExt");
+        assert!(matches!(result.view(), ReprView::Tuple(_)));
+        assert_eq!(
+            before_direct - direct_process.fcalls,
+            98,
+            "CallExt and Return pay their opcode baselines plus the scaled process-table scan"
+        );
+    }
+
+    #[test]
+    fn binary_to_atom_one_arity_charges_otp_wrapper_work() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = Arc::new(BifTable::new());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let process_bif_table = ProcessBifTable::new();
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        let mut process = ProcessImpl::<TripleBifCostPolicy>::new(test_pid());
+        process.bif_table = Some(Arc::clone(&bif_table));
+        let binary = Term::binary(b"runtime_cost_probe_atom".to_vec());
+
+        let one = external_fun(&atom_table, "erlang", "binary_to_atom", 1);
+        let before_one = process.fcalls;
+        let value = process
+            .apply_fun_inner(&one, std::slice::from_ref(&binary), Some(&mut ctx))
+            .expect("binary_to_atom/1 succeeds");
+        assert!(matches!(value.view(), ReprView::Atom(_)));
+        assert_eq!(
+            before_one - process.fcalls,
+            6,
+            "OTP's two-reduction /1 wrapper must scale by the 3/1 policy"
+        );
+
+        let two = external_fun(&atom_table, "erlang", "binary_to_atom", 2);
+        let utf8 = Term::atom(erly_symbols::Atom::from_utf8(b"utf8").unwrap());
+        let before_two = process.fcalls;
+        process
+            .apply_fun_inner(&two, &[binary.clone(), utf8], Some(&mut ctx))
+            .expect("binary_to_atom/2 succeeds");
+        assert_eq!(
+            before_two - process.fcalls,
+            0,
+            "the C /2 body reports no work beyond its caller's opcode baseline"
+        );
+
+        let before_error = process.fcalls;
+        assert!(
+            process
+                .apply_fun_inner(&one, &[Term::binary(vec![0xff])], Some(&mut ctx))
+                .is_err()
+        );
+        assert_eq!(
+            before_error - process.fcalls,
+            6,
+            "the wrapper work is paid even when the nested /2 BIF raises"
         );
     }
 

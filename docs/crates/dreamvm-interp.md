@@ -141,6 +141,28 @@ walks its frames. Code metadata and loading operations remain baseline-only
 unless their OTP implementation reports additional reductions; a registry stub
 is not a cost source for these scheduler-owned operations.
 
+Runtime-state intercepts follow the implementation they replace, not the
+apparent size of their result. OTP 29's C-backed atom-conversion bodies,
+`system_info/1` direct arms, and `match_spec_test/3` neither bump reductions
+nor yield, so DREAM intentionally leaves them at the ordinary call baseline.
+The Erlang `binary_to_atom/1` and `binary_to_existing_atom/1` wrappers are the
+exception: direct interception skips their `allocate` and nested `/2` call, so
+DREAM restores those two fixed reductions. The synchronous `statistics/1`
+counter and run-queue arms remain baseline-only. The
+allocator-gathering `memory/*` path and the asynchronous
+`statistics(scheduler_wall_time | microstate_accounting |
+garbage_collection | io)` gatherers still need explicit continuation contracts;
+their synchronous DREAM projections must not be assigned invented costs.
+
+`dreamvm:native_info/0` and continuation-form `native_info/1` are additive
+DREAM APIs with no OTP cost to copy. They charge one additional reduction per
+process-table entry the enumeration actually visits, under the active policy
+multiplier. The point-lookup form also charges each dangling-import and
+NIF-interception entry copied into its node-wide metadata fields; a lookup that
+finds none keeps the call baseline. Pagination bounds the returned term but
+currently rescans the table on each continuation, so each page charges its own
+complete scan.
+
 `erlang:apply/2,3` are specialised call instructions rather than ordinary
 BIFs. Their call transition costs one reduction through the normal CallExt
 baseline; the target BIF, when there is one, adds its own registered cost.
