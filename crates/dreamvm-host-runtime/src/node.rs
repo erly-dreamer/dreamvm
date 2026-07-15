@@ -18,6 +18,9 @@
 //!   then install it. Both forms have one timeout for the complete pipeline.
 //! - [`Node::call`] and [`Node::call_blocking`] make a `gen_call` to an existing
 //!   process using the OTP 24+ alias-form envelope.
+//! - [`Node::multi_call`] and [`Node::multi_call_blocking`] apply one deadline
+//!   to a fan-out and return an ordered [`MultiCallOutcome`] for every
+//!   destination, including the full [`CallError`] for failures.
 //! - [`Node::send`] is fire-and-forget `!` (a gen_server sees it as
 //!   `handle_info`). The async `call`/`send` resolve a `{global, Name}` /
 //!   `{via, Mod, Name}` dest to a pid via `Mod:whereis_name` eval; the blocking
@@ -622,6 +625,48 @@ impl NodeDest {
     #[cfg(feature = "beam")]
     pub fn via(module: Atom, name: impl Encode) -> Self {
         Self::Via(module, OffHeapTerm::detach(&encode_owned_to_term(name)))
+    }
+}
+
+/// One destination's result from [`Node::multi_call`] or
+/// [`Node::multi_call_blocking`].
+///
+/// Multi-call returns one outcome per input destination, in the same order.
+/// Keeping the [`CallError`] beside its destination lets callers distinguish
+/// an absent server from resolution, dispatch, shutdown, reply-shape, and
+/// decoding failures.
+#[derive(Debug)]
+pub struct MultiCallOutcome<T> {
+    destination: NodeDest,
+    result: Result<T, CallError>,
+}
+
+struct MultiCallSlot<T> {
+    destination: NodeDest,
+    result: Option<Result<T, CallError>>,
+}
+
+impl<T> MultiCallOutcome<T> {
+    fn new(destination: NodeDest, result: Result<T, CallError>) -> Self {
+        Self {
+            destination,
+            result,
+        }
+    }
+
+    /// The destination this outcome belongs to.
+    pub fn destination(&self) -> &NodeDest {
+        &self.destination
+    }
+
+    /// Borrow the reply or its complete call failure.
+    pub fn result(&self) -> Result<&T, &CallError> {
+        self.result.as_ref()
+    }
+
+    /// Consume the outcome into its destination and reply result.
+    pub fn into_parts(self) -> (NodeDest, Result<T, CallError>) {
+        (self.destination, self.result)
     }
 }
 
@@ -1435,16 +1480,15 @@ impl Node {
         }
     }
 
-    /// Send the same request to every destination, gather replies under one
-    /// shared deadline, and return
-    /// `(replies, failed)` with each [`NodeDest`] retained beside its outcome.
+    /// Send the same request to every destination and gather the outcomes under
+    /// one shared deadline.
     ///
     /// Each dest is called through the ordinary [`Self::call`] machinery (its
     /// own alias + reply route), and the calls are awaited concurrently against
     /// one `timeout`-derived deadline rather than independent deadlines. A
-    /// destination that does not finish resolution, ingress, and reply handling
-    /// in time, or whose call fails during dispatch or decode, lands in
-    /// `failed`.
+    /// The returned [`MultiCallOutcome`] values stay in input order, regardless
+    /// of completion order. Every failure retains the same [`CallError`] that
+    /// an individual [`Self::call`] would return.
     ///
     /// `req` is cloned once per dest, so `R: Clone`.
     ///
@@ -1457,26 +1501,18 @@ impl Node {
         dests: Vec<NodeDest>,
         req: R,
         timeout: Duration,
-    ) -> (Vec<(NodeDest, R::Reply)>, Vec<NodeDest>) {
+    ) -> Vec<MultiCallOutcome<R::Reply>> {
         let deadline = AsyncDeadline::new(timeout);
         let calls = dests.into_iter().map(|dest| {
             let req = req.clone();
             async move {
                 let remaining = deadline.remaining();
                 let result = self.call(dest.clone(), req, remaining).await;
-                (dest, result)
+                MultiCallOutcome::new(dest, result)
             }
         });
 
-        let mut replies = Vec::new();
-        let mut failed = Vec::new();
-        for (dest, result) in futures_util::future::join_all(calls).await {
-            match result {
-                Ok(reply) => replies.push((dest, reply)),
-                Err(_) => failed.push(dest),
-            }
-        }
-        (replies, failed)
+        futures_util::future::join_all(calls).await
     }
 
     /// The thread-tier twin of [`Self::multi_call`]: scatter the same `req` to
@@ -1488,28 +1524,41 @@ impl Node {
     /// the non-blocking ingress lane, then polls the reply channels against one
     /// deadline (the VM drives each reply from its own thread). A dest that does
     /// not reply by the deadline, whose call errors, or that needs the off-VM
-    /// resolver (`{global,_}`/`{via,_,_}`) lands in `failed`. Once the method
-    /// returns, each unfinished reply alias has been unregistered and a late
-    /// reply is discarded. Completed reply aliases finish normally and are not
-    /// cancelled.
+    /// resolver (`{global,_}`/`{via,_,_}`) returns its full [`CallError`] in the
+    /// corresponding outcome. Once the method returns, each unfinished reply
+    /// alias has been unregistered and a late reply is discarded. Completed
+    /// reply aliases finish normally and are not cancelled.
     pub fn multi_call_blocking<R: Request + Clone>(
         &self,
         dests: Vec<NodeDest>,
         req: R,
         timeout: Duration,
-    ) -> (Vec<(NodeDest, R::Reply)>, Vec<NodeDest>) {
+    ) -> Vec<MultiCallOutcome<R::Reply>> {
         use tokio::sync::oneshot::error::TryRecvError;
 
-        let mut replies = Vec::new();
-        let mut failed = Vec::new();
+        let deadline = BlockingDeadline::new(timeout);
+        let mut outcomes: Vec<MultiCallSlot<R::Reply>> = dests
+            .into_iter()
+            .map(|destination| MultiCallSlot {
+                destination,
+                result: None,
+            })
+            .collect();
 
         // Scatter: sync-resolve + non-blocking send per dest, keeping each dest
-        // paired with its reply receiver.
+        // paired with its result slot and reply receiver.
         let mut pending = Vec::new();
-        for dest in dests {
-            let Ok(send_dest) = self.resolve_dest_blocking(dest.clone()) else {
-                failed.push(dest); // {global,_}/{via,_,_}: no blocking resolver
+        for (index, slot) in outcomes.iter_mut().enumerate() {
+            if deadline.expired() {
+                slot.result = Some(Err(CallError::Timeout));
                 continue;
+            }
+            let send_dest = match self.resolve_dest_blocking(slot.destination.clone()) {
+                Ok(send_dest) => send_dest,
+                Err(error) => {
+                    slot.result = Some(Err(CallError::Destination(error)));
+                    continue;
+                }
             };
             let alias = self.eval.mint_alias();
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
@@ -1521,31 +1570,28 @@ impl Node {
                 send_dest,
                 OffHeapTerm::detach(&envelope),
             ) {
-                Ok(()) => pending.push((dest, rx, cancellation)),
-                Err(_) => {
+                Ok(()) => pending.push((index, rx, cancellation)),
+                Err(error) => {
                     cancellation.disarm();
-                    failed.push(dest);
+                    slot.result = Some(Err(CallError::Dispatch(error)));
                 }
             }
         }
 
         // Gather: poll every receiver against one deadline.
-        let deadline = BlockingDeadline::new(timeout);
         while !pending.is_empty() {
             let mut still = Vec::with_capacity(pending.len());
-            for (dest, mut rx, mut cancellation) in pending.drain(..) {
+            for (index, mut rx, mut cancellation) in pending.drain(..) {
                 match rx.try_recv() {
                     Ok(term) => {
                         cancellation.disarm();
-                        match decode_call_reply::<R::Reply>(term.as_term()) {
-                            Ok(reply) => replies.push((dest, reply)),
-                            Err(_) => failed.push(dest),
-                        }
+                        outcomes[index].result =
+                            Some(decode_call_reply::<R::Reply>(term.as_term()));
                     }
-                    Err(TryRecvError::Empty) => still.push((dest, rx, cancellation)),
+                    Err(TryRecvError::Empty) => still.push((index, rx, cancellation)),
                     Err(TryRecvError::Closed) => {
                         cancellation.cancel();
-                        failed.push(dest);
+                        outcomes[index].result = Some(Err(CallError::Closed));
                     }
                 }
             }
@@ -1554,16 +1600,25 @@ impl Node {
                 break;
             }
             if deadline.expired() {
-                for (dest, _rx, mut cancellation) in pending.drain(..) {
+                for (index, _rx, mut cancellation) in pending.drain(..) {
                     cancellation.cancel();
-                    failed.push(dest);
+                    outcomes[index].result = Some(Err(CallError::Timeout));
                 }
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        (replies, failed)
+        outcomes
+            .into_iter()
+            .map(|slot| {
+                MultiCallOutcome::new(
+                    slot.destination,
+                    slot.result
+                        .expect("every multi-call destination has a terminal outcome"),
+                )
+            })
+            .collect()
     }
 
     /// Send `msg` to `to` without waiting for a reply, awaiting ingress

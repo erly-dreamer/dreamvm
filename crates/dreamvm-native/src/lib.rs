@@ -379,6 +379,11 @@ pub mod process {
     //! handle's [`Encode`](crate::codec::Encode) implementation expose the
     //! ordinary BEAM identity for protocols and diagnostics.
     //!
+    //! [`Node::multi_call`] and [`Node::multi_call_blocking`] return one
+    //! ordered [`MultiCallOutcome`] per destination. Each outcome keeps the
+    //! decoded reply or its full [`CallError`], so partial failure does not
+    //! discard the reason.
+    //!
     //! ## Receive-loop processes
     //!
     //! Use [`ProcessSpec`] for a native process that is better expressed as a
@@ -500,13 +505,13 @@ pub mod process {
     pub use dreamvm_host_runtime::register_native_typed_gen_server;
     pub use dreamvm_host_runtime::{
         AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, ExitReason,
-        ExitReasonExt, HandleCall, IntoNodeDest, Modules, NoMessage, Node, NodeDest, NodeDestError,
-        ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout, ResolveError,
-        RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError,
-        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
-        SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction, TypedCallReply,
-        TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
+        ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node,
+        NodeDest, NodeDestError, ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec,
+        RecvTimeout, ResolveError, RestartType, SendError, Shutdown, SpawnError, SpawnProcessError,
+        SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
+        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
+        SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
+        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{CompileError, EvalError, NativeFiber, register_native_fiber};

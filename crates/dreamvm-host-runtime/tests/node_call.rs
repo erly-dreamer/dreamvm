@@ -12,7 +12,8 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, Node, NodeDest, SchedulerRuntime, SpawnError, ThreadTierPool, spawn_gen_server,
+    CallError, MultiCallOutcome, Node, NodeDest, SchedulerRuntime, SpawnError, ThreadTierPool,
+    spawn_gen_server,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
@@ -121,6 +122,33 @@ impl GenServer for Sum {
                 reply_term: EtfTerm::Atom(atom("bad_request")),
                 state,
             },
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+/// Accepts the same request as `Sum` but deliberately returns the wrong reply
+/// type so multi-call can prove that decode failures retain their cause.
+struct WrongReply;
+
+impl GenServer for WrongReply {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: EtfTerm::Atom(atom("not_an_integer")),
+            state,
         }
     }
 
@@ -278,53 +306,86 @@ fn call_blocking_timeout_reclaims_the_reply_alias() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_call_scatters_and_gathers_partial_results() {
-    // Two live `Sum` servers plus one absent name: multi_call answers with both
-    // replies and reports the absent dest as a non-replier (the OTP multi_call
-    // shape). A single shared deadline bounds the whole gather.
+    // The slow timeout is first in the input. Outcomes must still keep input
+    // order while retaining distinct timeout, decode, and resolve errors.
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    for name in ["sum_a", "sum_b"] {
-        spawn_gen_server::<Sum>(
-            &mut sched,
-            atom(name),
-            EtfTerm::Nil,
-            &tokio::runtime::Handle::current(),
-        )
-        .expect("spawn sum");
-    }
+    spawn_gen_server::<Sum>(
+        &mut sched,
+        atom("sum_a"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn sum");
+    spawn_gen_server::<WrongReply>(
+        &mut sched,
+        atom("wrong_reply"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn wrong-reply server");
     let vm = SchedulerRuntime::spawn(sched);
     let node = vm.node().clone();
 
     let dests = vec![
-        NodeDest::Name(atom("sum_a")),
-        NodeDest::Name(atom("sum_b")),
         NodeDest::Name(atom("nonexistent")),
+        NodeDest::Name(atom("sum_a")),
+        NodeDest::Name(atom("wrong_reply")),
+        NodeDest::via(atom("missing_registry"), atom("key")),
     ];
-    let (replies, failed) = node
+    let outcomes: Vec<MultiCallOutcome<i64>> = node
         .multi_call(
             dests,
             SumReq { a: 20, b: 22 },
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(250),
         )
         .await;
 
-    assert_eq!(replies.len(), 2, "both live servers replied");
+    assert_eq!(outcomes.len(), 4);
     assert!(
-        replies.iter().all(|(_, r)| *r == 42),
-        "each Sum answered 20 + 22"
+        matches!(outcomes[0].destination(), NodeDest::Name(name) if name.as_str() == "nonexistent")
     );
-    let replied: Vec<&str> = replies
-        .iter()
-        .map(|(d, _)| match d {
-            NodeDest::Name(a) => a.as_str(),
-            _ => "?",
-        })
-        .collect();
-    assert!(replied.contains(&"sum_a") && replied.contains(&"sum_b"));
-
-    assert_eq!(failed.len(), 1, "the absent dest is the only non-replier");
-    assert!(matches!(&failed[0], NodeDest::Name(a) if a.as_str() == "nonexistent"));
+    assert!(matches!(outcomes[0].result(), Err(CallError::Timeout)));
+    assert!(matches!(outcomes[1].destination(), NodeDest::Name(name) if name.as_str() == "sum_a"));
+    assert!(matches!(outcomes[1].result(), Ok(reply) if *reply == 42));
+    assert!(
+        matches!(outcomes[2].destination(), NodeDest::Name(name) if name.as_str() == "wrong_reply")
+    );
+    assert!(matches!(outcomes[2].result(), Err(CallError::Decode(_))));
+    assert!(
+        matches!(outcomes[3].destination(), NodeDest::Via(module, _) if module.as_str() == "missing_registry")
+    );
+    assert!(matches!(outcomes[3].result(), Err(CallError::Resolve(_))));
 
     drop(vm);
+}
+
+#[tokio::test]
+async fn multi_call_retains_a_closed_ingress_dispatch_error() {
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let node = Node::new(
+        sched.eval_handle(),
+        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
+        sched.spawn_child_sender(),
+        sched.arc_atom_table(),
+        ThreadTierPool::new(1),
+    );
+    drop(sched);
+
+    let outcomes = node
+        .multi_call(
+            vec![NodeDest::Name(atom("stopped_vm"))],
+            SumReq { a: 20, b: 22 },
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(
+        outcomes[0].result(),
+        Err(CallError::Dispatch(
+            dreamvm_host_runtime::EvalDispatchError::SchedulerGone
+        ))
+    ));
 }
 
 #[test]
@@ -333,25 +394,36 @@ fn multi_call_blocking_gathers_partial_results_off_the_worker() {
     // VM drives replies on the SchedulerRuntime thread.
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    for name in ["msum_a", "msum_b"] {
-        spawn_gen_server::<Sum>(&mut sched, atom(name), EtfTerm::Nil, rt.handle()).expect("spawn");
-    }
+    spawn_gen_server::<Sum>(&mut sched, atom("msum"), EtfTerm::Nil, rt.handle()).expect("spawn");
+    spawn_gen_server::<WrongReply>(&mut sched, atom("mwrong_reply"), EtfTerm::Nil, rt.handle())
+        .expect("spawn wrong-reply server");
     let vm = SchedulerRuntime::spawn(sched);
 
-    let (replies, failed): (Vec<(NodeDest, i64)>, Vec<NodeDest>) = vm.node().multi_call_blocking(
+    let outcomes: Vec<MultiCallOutcome<i64>> = vm.node().multi_call_blocking(
         vec![
-            NodeDest::Name(atom("msum_a")),
-            NodeDest::Name(atom("msum_b")),
             NodeDest::Name(atom("gone")),
+            NodeDest::Name(atom("msum")),
+            NodeDest::Name(atom("mwrong_reply")),
+            NodeDest::global(atom("global_service")),
         ],
         SumReq { a: 20, b: 22 },
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_millis(250),
     );
 
-    assert_eq!(replies.len(), 2, "both live servers replied");
-    assert!(replies.iter().all(|(_, r)| *r == 42));
-    assert_eq!(failed.len(), 1, "the absent dest is the sole non-replier");
-    assert!(matches!(&failed[0], NodeDest::Name(a) if a.as_str() == "gone"));
+    assert_eq!(outcomes.len(), 4);
+    assert!(matches!(outcomes[0].destination(), NodeDest::Name(name) if name.as_str() == "gone"));
+    assert!(matches!(outcomes[0].result(), Err(CallError::Timeout)));
+    assert!(matches!(outcomes[1].destination(), NodeDest::Name(name) if name.as_str() == "msum"));
+    assert!(matches!(outcomes[1].result(), Ok(reply) if *reply == 42));
+    assert!(
+        matches!(outcomes[2].destination(), NodeDest::Name(name) if name.as_str() == "mwrong_reply")
+    );
+    assert!(matches!(outcomes[2].result(), Err(CallError::Decode(_))));
+    assert!(matches!(outcomes[3].destination(), NodeDest::Global(_)));
+    assert!(matches!(
+        outcomes[3].result(),
+        Err(CallError::Destination(_))
+    ));
 
     drop(vm);
     drop(rt);

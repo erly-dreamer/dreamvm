@@ -7,8 +7,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, HandleCall, IntoNodeDest, NoMessage, NodeDest, NodeDestError, ProcessSpec,
-    SchedulerRuntime, SendError, TypedAction, TypedCallReply, TypedGenServer, calls,
+    CallError, HandleCall, IntoNodeDest, NoMessage, NodeDestError, ProcessSpec, SchedulerRuntime,
+    SendError, TypedAction, TypedCallReply, TypedGenServer, calls,
 };
 use dreamvm_messaging::{Delivery, ProcessEffectError, ReplyScopeError, Request};
 use dreamvm_nif::{Decode, Encode, TermRef};
@@ -115,13 +115,18 @@ fn colliding_pids_never_cross_vm_process_handles() {
         0,
         "rejecting A's handle must happen before B's colliding process receives"
     );
-    let (replies, failed): (Vec<(NodeDest, i64)>, Vec<NodeDest>) = vm_b.node().multi_call_blocking(
+    let outcomes = vm_b.node().multi_call_blocking::<Add>(
         vec![process_a.clone().into_node_dest()],
         Add(100),
         std::time::Duration::from_millis(20),
     );
-    assert!(replies.is_empty());
-    assert_eq!(failed.len(), 1);
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(
+        outcomes[0].result(),
+        Err(CallError::Destination(
+            NodeDestError::ForeignProcessHandle { .. }
+        ))
+    ));
     assert_eq!(
         process_b
             .call_blocking(Get, CALL_TIMEOUT)

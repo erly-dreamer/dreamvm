@@ -71,6 +71,14 @@ Callers that already hold the canonical `erly_symbols::Mfa` use the matching
 `*_mfa` methods. Those methods reuse the target atoms and reject an argument
 count that does not match its arity before dispatch.
 
+`Node::multi_call` and `multi_call_blocking` return one `MultiCallOutcome` per
+input destination, in input order. Each outcome keeps either the decoded reply
+or the complete `CallError`; partial success never reduces resolution,
+dispatch, timeout, shutdown, invalid-reply, or decoding failures to an
+unexplained destination. One deadline covers the complete fan-out. The
+blocking form cannot run the BEAM resolver, so `global` and `via` outcomes
+contain `CallError::Destination(NodeDestError::NeedsAsyncResolver)`.
+
 `ProcessHandle` pairs a canonical pid with the `Node` that created it. This
 prevents equal pid values from independent local VMs being routed through the
 wrong process table. `Node::bind_pid` is an explicit assertion of VM ownership,
@@ -375,10 +383,10 @@ runtime remains the embedder's responsibility.
 - Coexisting VMs share one OS process, allocator, native code, tracing
   subscriber, CPU topology, and other process-wide facilities. This is not a
   hostile-tenant or crash-isolation boundary.
-- Blocking multi-call uses one shared deadline and currently polls outstanding
-  receivers every millisecond, making large fan-outs O(n) per poll. Off-VM
-  `Node` calls to global and `via` destinations require its async BEAM resolver;
-  fibers run the same callbacks through the scheduler.
+- Blocking multi-call currently polls outstanding receivers every millisecond,
+  making large fan-outs O(n) per poll. Use the async form when a destination
+  needs `global` or `via` resolution; fibers run those callbacks through the
+  scheduler.
 - `compile_and_load` and `compile_and_load_blocking` have no filesystem or epp
   context. They do not resolve includes or preserve source-file chunks like
   `erlc`.

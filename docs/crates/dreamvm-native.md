@@ -116,6 +116,14 @@ Both `Node::call` and `ProcessHandle::call` require a `Duration`. Their blocking
 twins require the same explicit deadline for ordinary OS-thread callers. A call
 timeout releases its reply alias without stopping the target service.
 
+`Node::multi_call` and `multi_call_blocking` apply one deadline to the whole
+fan-out and return an ordered `Vec<MultiCallOutcome<_>>`. Each outcome retains
+its `NodeDest` and either the decoded reply or its `CallError`, so callers can
+handle partial success without losing why an individual destination failed.
+The blocking form reports `global` and `via` destinations as
+`NodeDestError::NeedsAsyncResolver`; it does not hide them among generic
+non-repliers.
+
 Rust code starts a constructed service through
 `Node::spawn_typed_gen_server`. A service that BEAM code starts through
 `dreamvm:spawn_native/2,3` also supplies a fallible constructor from its

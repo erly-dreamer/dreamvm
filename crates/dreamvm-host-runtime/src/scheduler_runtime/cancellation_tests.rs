@@ -23,7 +23,7 @@ use erly_node_substrate::{GenCallEnvelope, NodeSubstrate};
 use erly_symbols::Atom;
 
 use super::{RuntimeCancellationState, SchedulerRuntime};
-use crate::{NodeDest, spawn_gen_server};
+use crate::{CallError, NodeDest, spawn_gen_server};
 
 #[cfg(feature = "beam")]
 const NODE: &str = "cancel@127.0.0.1";
@@ -224,7 +224,7 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
     let baseline = vm.quiesce_state().expect("scheduler running");
     let node = vm.node().clone();
 
-    let (replies, failed) = tokio::task::spawn_blocking(move || {
+    let outcomes = tokio::task::spawn_blocking(move || {
         node.multi_call_blocking::<Hold>(
             vec![
                 NodeDest::Name(atom("blocking_deferred")),
@@ -237,11 +237,15 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
     .await
     .expect("blocking multi-call task");
 
-    assert_eq!(replies.len(), 1, "the completed reply remains successful");
-    assert_eq!(replies[0].1, 7);
-    assert!(matches!(&replies[0].0, NodeDest::Name(name) if name.as_str() == "immediate"));
-    assert_eq!(failed.len(), 1, "the deferred destination times out");
-    assert!(matches!(&failed[0], NodeDest::Name(name) if name.as_str() == "blocking_deferred"));
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        matches!(outcomes[0].destination(), NodeDest::Name(name) if name.as_str() == "blocking_deferred")
+    );
+    assert!(matches!(outcomes[0].result(), Err(CallError::Timeout)));
+    assert!(
+        matches!(outcomes[1].destination(), NodeDest::Name(name) if name.as_str() == "immediate")
+    );
+    assert!(matches!(outcomes[1].result(), Ok(reply) if *reply == 7));
 
     let envelope = envelope_rx
         .recv_timeout(Duration::from_secs(5))

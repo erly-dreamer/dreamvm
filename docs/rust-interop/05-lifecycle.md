@@ -17,6 +17,7 @@ selection and supervision setup, see [Where Rust code runs](01-tiers.md).
 | `Node::eval` or `Node::eval_terms` | Decoded Rust value or `OwnedTerm` | `EvalError` |
 | Typed BEAM import | Declared Rust return type | `ImportError` |
 | `Node::call` | `Request::Reply` | `CallError` |
+| `Node::multi_call` | Ordered `MultiCallOutcome` values | One `CallError` per failed destination |
 | `ProcessSpec` body | `Ok(())` exits `normal` | `Err(ExitReason)` exits the process |
 | `Node::spawn_supervisor` | Settled initial tree | `SpecError::StartFailed` with a typed cause |
 | Typed gen_server callback | `TypedCallReply` or `TypedAction` | Stop action or process panic |
@@ -95,6 +96,25 @@ actually raises.
 `Node::call` sends a gen_call message and waits for a typed reply. A malformed
 reply becomes `CallError::Decode` or `CallError::InvalidReply`. A timeout
 becomes `CallError::Timeout`.
+
+`Node::multi_call` sends one cloned request to several destinations under one
+shared deadline. It returns one `MultiCallOutcome` per input, in the same order:
+
+```rust
+for outcome in node.multi_call(destinations, request, timeout).await {
+    let (destination, result) = outcome.into_parts();
+    match result {
+        Ok(reply) => use_reply(destination, reply),
+        Err(error) => report_failure(destination, error),
+    }
+}
+```
+
+The result keeps the full `CallError`, including resolution, dispatch, timeout,
+closed-channel, invalid-reply, and decode failures. `multi_call_blocking` has
+the same ordered shape, but `global` and `via` destinations return
+`CallError::Destination(NodeDestError::NeedsAsyncResolver)` because registry
+lookup requires the async BEAM resolver.
 
 The off-VM `Node::call` path does not turn a server crash into a
 `BeamException`. An absent or crashed server may simply produce no reply and

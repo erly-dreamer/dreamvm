@@ -15,10 +15,10 @@ use sdk::messaging::{DestError, ReplyError, ReplyScopeError, ReplyTo};
 use sdk::process::{
     AtomError, AtomTableError, CallError, CompileError, EtfTerm, EvalDispatchError, EvalError,
     Fiber, FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
-    MfaParseError, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError, ProcessMonitor,
-    RecvTimeout, Ref, ResolveError, SendError, SpawnError, SpawnProcessError, SpecError,
-    SupervisorChildStartError, SupervisorOperationError, SupervisorStartError, TryRecvError, atom,
-    register_native_fiber, register_native_typed_gen_server,
+    MfaParseError, MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError,
+    ProcessMonitor, RecvTimeout, Ref, ResolveError, SendError, SpawnError, SpawnProcessError,
+    SpecError, SupervisorChildStartError, SupervisorOperationError, SupervisorStartError,
+    TryRecvError, atom, register_native_fiber, register_native_typed_gen_server,
 };
 use sdk::resources::{
     NifResource, Resource, ResourceError, ResourceRef, ResourceState, resource,
@@ -399,6 +399,12 @@ pub struct ProcessIdentity {
 
 pub fn spawned_process_as_destination(process: ProcessHandle) -> NodeDest {
     process.into_node_dest()
+}
+
+/// A one-dependency consumer can inspect a multi-call outcome without naming
+/// the lower host-runtime crate.
+pub fn inspect_multi_call<T>(outcome: MultiCallOutcome<T>) -> (NodeDest, Result<T, CallError>) {
+    outcome.into_parts()
 }
 
 pub async fn send_to_spawned(process: &ProcessHandle, message: &Ping) -> Result<(), SendError> {
