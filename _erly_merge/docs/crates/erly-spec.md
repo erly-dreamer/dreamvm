@@ -29,7 +29,7 @@ erl_parse.yrl` (the canonical grammar; `function_type`,
 callback shape is exercised by the OTP standard library itself).
 
 Nothing in this crate is wire-format; ADR 0008's differential-
-oracle discipline applies via a different channel -- round-trip
+oracle discipline applies via a different channel: round-trip
 through OTP's `erl_pp` is the discipline (see Test strategy).
 
 ## Scope
@@ -44,9 +44,8 @@ does not define a parallel `FunctionRef` or `TypeRef`.
 
 `erly-symbols` does not currently have `FunctionRef` or
 `TypeRef`. Both are identity types per ADR 0004 ("atom / module
-/ pid / ref / term live once"); they earn their place in
-`erly-symbols` because two known callers exist in this same
-phase (`erly-spec`). The identity-types extension landed as a
+/ pid / ref / term live once"); they belong in `erly-symbols`
+because two known callers exist in this same phase (`erly-spec`). The identity-types extension landed as a
 focused `erly-symbols` update before this crate's skeleton.
 
 ```text
@@ -195,7 +194,7 @@ this crate does not yet understand (e.g. a future OTP attribute
 extension); it is a `Result::Err`, not a panic, so callers can
 choose to skip-and-continue. `DuplicateSpec` / `DuplicateType` /
 `DuplicateCallback` cover the OTP compiler's own duplicate-
-attribute error class -- in normal compilation these never reach
+attribute error class. In normal compilation these never reach
 us (the compiler would have rejected the source), but a
 manually-constructed form list might violate the constraint, and
 typed errors are better than panics. `InvalidArity` guards the
@@ -246,8 +245,9 @@ ill-founded.
 
 **Cycle-witness detail.** The witnessing cycle could be recovered by
 tracing which types remained uninhabited at fixpoint and following their
-reference edges. That enrichment is speculative future work; the current
-surface returns the uninhabited `TypeRef`s only.
+reference edges. That enrichment is speculative ergonomics (the
+uninhabited `TypeRef`s are already returned; the cycle path is
+diagnostic sugar); the current surface returns the set only.
 
 ## Out of scope
 
@@ -284,32 +284,22 @@ surface returns the uninhabited `TypeRef`s only.
   not a transform. Producing a modified `SpecDb` and turning
   it back into a `Vec<Form>` is a separate concern (form
   emission) that this crate does not own.
+- **Behaviour-callback completeness check.** Verifying that a
+  module implements every callback its declared `-behaviour(B)`
+  requires means pulling in the behaviour module's `-callback`
+  set, which is cross-module resolution. This crate stays
+  single-module; the check belongs in a higher-tier caller that
+  already holds a multi-module index.
 
-### Deferred (with engineering reason)
+### Deferred (speculative ergonomics)
 
-- **Behaviour-callback completeness check.** Tool-builder test:
-  an HCR-safety analyzer wants to verify that an upgraded
-  module still implements every callback its declared
-  behaviours require. Engineering reason: requires
-  cross-module resolution of behaviour declarations (the
-  `-behaviour(gen_server)` directive) plus pulling in the
-  behaviour module's `-callback` set. Multi-module work
-  belongs in a higher-tier caller; this crate stays
-  single-module.
-- **Spec-from-Elixir test fixtures.** Tool-builder test: an
-  Elixir module's compiled `.beam` carries `-spec` attributes
-  (Elixir's `@spec` compiles to Erlang abstract format). A
-  fixture from a real Elixir module would exercise the
-  caller's path. Engineering reason: Elixir compiler
-  toolchain is `mise`-pinned but adds setup cost to the
-  fixture-regeneration step. Lands alongside the next batch
-  of cross-toolchain real fixtures.
-- **Pretty-printer output stability across OTP versions.**
-  `erl_pp`'s output has historically shifted (whitespace,
-  parenthesisation rules, atom quoting). v0.1 mirrors OTP 28's
-  shape; older OTP versions may produce slightly different
-  text from the same `Spec`. Stability across the supported
-  OTP range is a follow-on concern.
+- **Spec-from-Elixir test fixtures.** Elixir's `@spec` compiles
+  to Erlang abstract format; a fixture from a real Elixir
+  module exercises the same `Vec<Form>` code path as an Erlang
+  fixture. The existing OTP fixture corpus already covers the
+  surface; an Elixir fixture is additional breadth, not a
+  missing code path. Waits for a consumer that specifically
+  needs cross-toolchain fixture coverage.
 
 ## Definition of done for v0.1
 
@@ -334,7 +324,7 @@ surface returns the uninhabited `TypeRef`s only.
   spec idiom in OTP), `lib/stdlib/src/gen_server.erl`
   (callbacks + optional callbacks), `erts/preloaded/src/
   erlang.erl` (nominals, big-integer ranges, function types).
-  Curated single-module extracts -- not whole-module copies --
+  Curated single-module extracts (not whole-module copies),
   because the probe escript runs `compile:file/2` on each input
   and whole modules carry includes / behaviour deps that would
   pollute the fixture surface. Fixtures live at
@@ -389,7 +379,7 @@ surface as `SpecError`, not panics.
   gen-spec-fixtures`), run `from_forms`, pretty-print, re-parse
   via OTP's `erl_parse` (round-trip oracle: print our text,
   feed to OTP, compare structurally). The oracle file format is
-  the same as `erly-erl-ast`'s -- a TOML index naming the
+  the same as `erly-erl-ast`'s: a TOML index naming the
   fixture path, the OTP-toolchain version that generated it,
   and the expected structural digest of the `SpecDb`.
 - **Property tests.** A small `proptest` generator over
@@ -399,7 +389,7 @@ surface as `SpecError`, not panics.
 - **Oracle posture (ADR 0008 + ADR 0010).** `erly-spec` falls
   in ADR 0010's "owns" column: it materialises spec-form
   defaults, validates arity/shape constraints, and dispatches
-  across seven attribute-form variants -- all of which carry
+  across seven attribute-form variants, all of which carry
   bias risk not covered by inheriting `erly-erl-ast`'s oracle.
   The oracle is the committed `spec_oracle.toml` (generated by
   `cargo xtask gen-spec-oracle`), not a view-crate inheritance.
@@ -423,8 +413,8 @@ no panics on user input.
    and is test-covered, but couples erly-spec to erly-erl-ast's
    `print_form` output format. If a future caller (erly-spec-
    diff, erly-types) wants direct access to those printers, the
-   forcing-function trigger lands and the extraction earns its
-   place. Until then, the synthetic-wrap approach is fine.
+   extraction is justified by a second consumer. Until then,
+   the synthetic-wrap approach is fine.
 1. **`FunctionRef` and `TypeRef` arity width.** v0.1 uses `u8`
    per OTP's documented 255 max. If a caller later wants to
    model the BIF arity space (some BIFs go higher in older OTP
@@ -440,9 +430,11 @@ no panics on user input.
    clause survives in `FunctionType::constraints`); a
    normalising pass that inlines simple constraints lands when
    a caller finds the un-normalised shape painful.
-4. **Pretty-printer output stability.** See Out of scope /
-   Deferred. Track which OTP version's `erl_pp` output we
-   match.
+ 4. **Pretty-printer output stability.** `erl_pp`'s output has
+    historically shifted (whitespace, parenthesisation rules,
+    atom quoting). v0.1 mirrors OTP 28's shape; older OTP
+    versions may produce slightly different text from the same
+    `Spec`. Track which OTP version's `erl_pp` output we match.
 5. **Atom-quoting edge cases.** Atoms like `'1abc'` need
    quoting; atoms like `foo` do not. The exact rule (per
    `erl_scan`'s reserved-word list, plus the start-with-
@@ -456,7 +448,7 @@ no panics on user input.
 
 ## Notes on design choices
 
-Three load-bearing decisions:
+Three decisions that shape the crate:
 
 - **View, not re-parser.** `erly-erl-ast` already produces
   `TypeExpr` from absform; reproducing that work here would
@@ -477,8 +469,8 @@ Three load-bearing decisions:
 
 ## Notes on shape
 
-The structural-equivalence-after-re-parse property -- not
-byte-for-byte equality with `erl_pp` -- is what makes the
+The structural-equivalence-after-re-parse property (not
+byte-for-byte equality with `erl_pp`) is what makes the
 pretty-printer testable across OTP versions. Whitespace,
 parenthesisation, and column layout are this crate's choices;
 the *meaning* of the printed source is the contract.
