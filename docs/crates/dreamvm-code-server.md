@@ -24,6 +24,11 @@ different modules, paths, runtime profiles, and embedded applications.
 The scheduler shares the registry as `Arc<Mutex<CodeServer>>` and serializes
 loads, purges, and `on_load` finalization. It shares the path as
 `Arc<RwLock<CodePath>>`, since path reads are common and mutations are rare.
+When an embedded resource needs OTP's device-based `file:open/2` protocol, the
+code path lazily materializes it beneath a private temporary root. Cloned
+code-path handles share that root; independently constructed code paths do not.
+The root and its files are removed when the final handle is dropped. Dropping
+one independent resolver therefore does not disturb or retain another's files.
 The registry lock is held only for a code-management operation, not for an
 entire scheduler slot. Ordinary dispatch uses immutable module-table snapshots;
 it does not look up every call through the code-server mutex.
@@ -92,7 +97,11 @@ supports ordinary filesystem directories, direct `.ez` entries, virtual paths
 inside `.ez` archives, an escript primary archive, and registered embedded
 archives. `which`, `read_module_bytes`, and `where_is_file` use the same
 precedence. The embedded facade also exposes file reads, directory listings,
-metadata, and ownership checks for `erl_prim_loader` and the BEAM file APIs.
+metadata, ownership checks, and VM-owned host-path materialization for
+`erl_prim_loader` and the BEAM file APIs. Materialization is lazy, concurrent
+opens of unchanged content reuse one file, and replacement content gets a new
+file so existing open handles keep their original bytes. Generated ASCII leaf
+names avoid virtual-path character and length restrictions on Windows.
 
 ADR 0010 is the governing boundary: third-party BEAM code is normally loaded
 from the runtime code path. Repository fixtures remain committed when a test
@@ -208,6 +217,7 @@ The crate depends directly on:
 - erly's ETF, symbols, boot-script, config, and application-resource crates;
 - `tokio` for the async file-loader seam;
 - `zip` and `sha2` for embedded content;
+- `tempfile` for lazy, VM-owned backing files required by OTP file devices;
 - `inventory` and `tracing` for native interception registration and
   diagnostics;
 - `thiserror` for typed errors.

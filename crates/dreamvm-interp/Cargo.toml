@@ -123,11 +123,6 @@ thiserror = { workspace = true }
 # a tokio worker, so current() is always valid in that context.
 tokio = { workspace = true }
 tracing = { workspace = true }
-# Embedded-OTP read interception (`materialise_embedded_temp`): a non-raw
-# `file:open` of an `-include_lib` header / `priv/` file under the virtual
-# embedded root is materialised to a temp file so the normal `file_io_server`
-# device path drives it (epp's `io:request` needs a device pid, not a raw fd).
-tempfile = { workspace = true }
 
 [dev-dependencies]
 # The `wants_env` pole's end-to-end proof registers a test-only `#[bif]` into the
@@ -136,6 +131,7 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 inventory = { workspace = true }
 criterion = { workspace = true }
 num-bigint = { workspace = true }
+tempfile = { workspace = true }
 # Dev-only: the top-level `Vm` drives the multi-process scheduler + ETS
 # registry that the top-level-tail HO-BIF resume test needs (`run_scheduled`
 # with a committed, interp-crate-local `.beam`). check-layers exempts

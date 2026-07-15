@@ -60,7 +60,11 @@ queues, and the per-VM registries needed by process-aware BIFs.
 VM-specific state must arrive through this context or an explicit `Arc`.
 Independent VMs must not discover one another through a process-global cache.
 The typed `InitStartedGate`, `CodeLoadEpoch`, prepared-code registry, and BIF
-registries follow that rule.
+registries follow that rule. Embedded resources opened through OTP's non-raw
+file API follow it as well: the dispatcher asks the VM's `CodePath` for a
+temporary host path rather than using interpreter-global storage. This keeps
+the ordinary file-device protocol while tying cleanup and cache identity to
+the VM-owned resolver.
 
 ## Dispatch
 

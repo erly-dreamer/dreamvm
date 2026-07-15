@@ -57,11 +57,15 @@
 //! not layer 7, so synchronous `std::fs` lookups here are fine; the async
 //! file-read step for the actual load lives in [`crate::async_loader`].
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{Cursor, Read};
+use std::fmt;
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use erly_symbols::Atom;
+use sha2::{Digest, Sha256};
 
 use crate::ez_archive;
 
@@ -70,6 +74,72 @@ use crate::ez_archive;
 /// OTP source: `init.erl::objfile_extension/0` (returns `".beam"`); surfaced
 /// via `code:objfile_extension/0` (`code.erl:541`).
 pub const OBJFILE_EXTENSION: &str = ".beam";
+
+/// Files materialized for one code path's embedded archives.
+///
+/// OTP's non-raw `file:open/2` returns a device process backed by a host file.
+/// DREAM keeps that protocol intact by giving an embedded resource a temporary
+/// host path. The store is lazy so a VM that never opens an embedded resource
+/// creates no directory, and it is shared by `CodePath` clones so a temporary
+/// path stays valid for the lifetime of that VM's resolver.
+#[derive(Debug, Default)]
+struct EmbeddedMaterializationStore {
+    state: Mutex<Option<EmbeddedMaterializationState>>,
+}
+
+#[derive(Debug)]
+struct EmbeddedMaterializationState {
+    root: tempfile::TempDir,
+    files: HashMap<PathBuf, MaterializedFile>,
+    next_file_id: u64,
+}
+
+#[derive(Debug)]
+struct MaterializedFile {
+    digest: [u8; 32],
+    path: PathBuf,
+}
+
+impl EmbeddedMaterializationStore {
+    fn materialize(&self, virtual_path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = match state.as_mut() {
+            Some(state) => state,
+            None => state.insert(EmbeddedMaterializationState {
+                root: tempfile::Builder::new()
+                    .prefix("dream-embedded-otp-")
+                    .tempdir()?,
+                files: HashMap::new(),
+                next_file_id: 0,
+            }),
+        };
+
+        if let Some(existing) = state.files.get(virtual_path)
+            && existing.digest == digest
+        {
+            return Ok(existing.path.clone());
+        }
+
+        let file_id = state.next_file_id;
+        let next_file_id = file_id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("embedded materialization file id space exhausted"))?;
+        // A generated ASCII leaf avoids platform-specific invalid characters,
+        // path-length limits, and collisions between equal basenames.
+        let path = state.root.path().join(format!("file-{file_id:016x}"));
+        std::fs::write(&path, bytes)?;
+        state.next_file_id = next_file_id;
+        state.files.insert(
+            virtual_path.to_path_buf(),
+            MaterializedFile {
+                digest,
+                path: path.clone(),
+            },
+        );
+        Ok(path)
+    }
+}
 
 /// The runtime code search path: an ordered list of `ebin` directories.
 ///
@@ -86,7 +156,7 @@ pub const OBJFILE_EXTENSION: &str = ".beam";
 /// `PrimZip` handle and the escript path in process dictionary; DREAM stores
 /// the raw bytes (the archive is small enough to hold in memory -- rebar3 is
 /// ~7 MB) and re-opens the zip reader per lookup.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct CodePath {
     /// `ebin` directories in precedence order (front = highest precedence).
     dirs: Vec<PathBuf>,
@@ -101,7 +171,42 @@ pub struct CodePath {
     /// assembled applications use disjoint virtual roots and share this one
     /// resolver path.
     embedded_archives: Vec<crate::EmbeddedArchive>,
+    /// Lazy backing files used only when an embedded resource is opened through
+    /// OTP's device-based file protocol. Clones share the store; independently
+    /// constructed code paths do not.
+    materializations: Arc<EmbeddedMaterializationStore>,
 }
+
+impl Default for CodePath {
+    fn default() -> Self {
+        Self {
+            dirs: Vec::new(),
+            primary_archive: None,
+            embedded_archives: Vec::new(),
+            materializations: Arc::new(EmbeddedMaterializationStore::default()),
+        }
+    }
+}
+
+impl fmt::Debug for CodePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodePath")
+            .field("dirs", &self.dirs)
+            .field("primary_archive", &self.primary_archive)
+            .field("embedded_archives", &self.embedded_archives)
+            .finish()
+    }
+}
+
+impl PartialEq for CodePath {
+    fn eq(&self, other: &Self) -> bool {
+        self.dirs == other.dirs
+            && self.primary_archive == other.primary_archive
+            && self.embedded_archives == other.embedded_archives
+    }
+}
+
+impl Eq for CodePath {}
 
 /// The set of path sources that feed [`CodePath::from_sources`].
 ///
@@ -146,6 +251,7 @@ impl CodePath {
             dirs: dirs.into_iter().collect(),
             primary_archive: None,
             embedded_archives: Vec::new(),
+            materializations: Arc::new(EmbeddedMaterializationStore::default()),
         }
     }
 
@@ -183,6 +289,7 @@ impl CodePath {
             dirs,
             primary_archive: None,
             embedded_archives: Vec::new(),
+            materializations: Arc::new(EmbeddedMaterializationStore::default()),
         }
     }
 
@@ -212,6 +319,22 @@ impl CodePath {
     /// when no embedded archive owns it.
     pub fn embedded_read_file(&self, path: &std::path::Path) -> Option<Vec<u8>> {
         self.embedded_archives().find_map(|e| e.read_file(path))
+    }
+
+    /// Give an embedded file a host path for OTP's device-based file APIs.
+    ///
+    /// The first open writes the archive bytes beneath a lazy per-code-path
+    /// temporary directory. Later opens of the same content reuse the path.
+    /// Replacing an archive entry with different bytes creates a new path so an
+    /// already-open file keeps its original contents. The files are removed
+    /// when the last clone of this code path is dropped.
+    ///
+    /// Returns `Ok(None)` when no registered embedded archive contains `path`.
+    pub fn materialize_embedded_file(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        let Some(bytes) = self.embedded_read_file(path) else {
+            return Ok(None);
+        };
+        self.materializations.materialize(path, &bytes).map(Some)
     }
 
     /// List the immediate children of the virtual directory `path` from
@@ -1158,6 +1281,128 @@ mod tests {
             zip.finish().expect("finish");
         }
         buf
+    }
+
+    fn code_path_with_embedded_file(root: &str, contents: &[u8]) -> (CodePath, PathBuf) {
+        let archive = crate::EmbeddedArchive::from_zip_bytes(
+            make_zip_with_files(&[("include/file.hrl", contents)]),
+            root,
+        );
+        let virtual_path = Path::new(root).join("include/file.hrl");
+        let mut code_path = CodePath::new();
+        code_path.add_embedded_archive(archive);
+        (code_path, virtual_path)
+    }
+
+    #[test]
+    fn independent_code_paths_own_independent_materialization_roots() {
+        let (first, virtual_path) =
+            code_path_with_embedded_file("/__dream_materialization_test__", b"first");
+        let (second, second_virtual_path) =
+            code_path_with_embedded_file("/__dream_materialization_test__", b"second");
+
+        let first_file = first
+            .materialize_embedded_file(&virtual_path)
+            .unwrap()
+            .unwrap();
+        let second_file = second
+            .materialize_embedded_file(&second_virtual_path)
+            .unwrap()
+            .unwrap();
+        let first_root = first_file.parent().unwrap().to_path_buf();
+        let second_root = second_file.parent().unwrap().to_path_buf();
+
+        assert_ne!(first_root, second_root);
+        assert_eq!(fs::read(&first_file).unwrap(), b"first");
+        assert_eq!(fs::read(&second_file).unwrap(), b"second");
+
+        drop(first);
+        assert!(!first_root.exists());
+        assert!(second_root.exists());
+        assert!(second_file.exists());
+
+        drop(second);
+        assert!(!second_root.exists());
+    }
+
+    #[test]
+    fn code_path_clones_share_materializations_without_changing_equality() {
+        let (code_path, virtual_path) =
+            code_path_with_embedded_file("/__dream_materialization_clone_test__", b"shared");
+        let clone = code_path.clone();
+        assert_eq!(code_path, clone);
+
+        let first_file = code_path
+            .materialize_embedded_file(&virtual_path)
+            .unwrap()
+            .unwrap();
+        let second_file = clone
+            .materialize_embedded_file(&virtual_path)
+            .unwrap()
+            .unwrap();
+        let root = first_file.parent().unwrap().to_path_buf();
+
+        assert_eq!(first_file, second_file);
+        assert_eq!(code_path, clone);
+        drop(code_path);
+        assert!(root.exists());
+        drop(clone);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn replacement_content_gets_a_new_backing_file() {
+        let root = "/__dream_materialization_replace_test__";
+        let (mut code_path, virtual_path) = code_path_with_embedded_file(root, b"old");
+        let old_file = code_path
+            .materialize_embedded_file(&virtual_path)
+            .unwrap()
+            .unwrap();
+
+        code_path.add_embedded_archive(crate::EmbeddedArchive::from_zip_bytes(
+            make_zip_with_files(&[("include/file.hrl", b"new")]),
+            root,
+        ));
+        let new_file = code_path
+            .materialize_embedded_file(&virtual_path)
+            .unwrap()
+            .unwrap();
+
+        assert_ne!(old_file, new_file);
+        assert_eq!(fs::read(old_file).unwrap(), b"old");
+        assert_eq!(fs::read(new_file).unwrap(), b"new");
+    }
+
+    #[test]
+    fn concurrent_materialization_reuses_one_backing_file() {
+        let (code_path, virtual_path) =
+            code_path_with_embedded_file("/__dream_materialization_race_test__", b"shared");
+        let code_path = Arc::new(code_path);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let code_path = Arc::clone(&code_path);
+                let barrier = Arc::clone(&barrier);
+                let virtual_path = virtual_path.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    code_path
+                        .materialize_embedded_file(&virtual_path)
+                        .unwrap()
+                        .unwrap()
+                })
+            })
+            .collect();
+        let paths: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+
+        assert!(paths.iter().all(|path| path == &paths[0]));
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"shared");
+        let root = paths[0].parent().unwrap().to_path_buf();
+        drop(code_path);
+        assert!(!root.exists());
     }
 
     #[test]

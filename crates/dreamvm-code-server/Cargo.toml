@@ -29,6 +29,9 @@ inventory = { workspace = true }
 # tokio is an allowed dep at layer 7 per ADR 0002 (the sans-io discipline
 # applies only to foundation/IR tiers at layers 4-6; runtime tier is exempt).
 tokio = { workspace = true }
+# Per-VM backing files for embedded resources opened through OTP's file device
+# protocol. The directory is created lazily and removed with its CodePath.
+tempfile = { workspace = true }
 # ZIP archive reader for `.ez` archive loading (v0.6 cs-1).
 zip = { workspace = true }
 
@@ -44,8 +47,7 @@ dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 serde = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true }
-# Temp directories and ZIP writing for .ez archive integration tests.
-tempfile = { workspace = true }
+# ZIP writing for .ez archive integration tests.
 zip = { workspace = true }
 
 [lints]

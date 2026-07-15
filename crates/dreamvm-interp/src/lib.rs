@@ -5259,46 +5259,6 @@ fn embedded_virtual_file_info(
     }
 }
 
-/// Materialise the embedded `bytes` for `virtual_path` to a real on-disk file
-/// in a process-global temp dir, returning the temp file's path. Idempotent per
-/// `virtual_path`: a header opened twice (a common epp pattern) reuses the same
-/// temp file. The temp dir is reclaimed when the VM process exits; the only
-/// consumers of this path (epp's non-raw `file:open` of an `-include_lib`
-/// header, a `priv/` data read) are short-lived tool runs, so the bounded leak
-/// is acceptable. Returns `None` only on a filesystem error (caller falls
-/// through to the normal enoent path).
-fn materialise_embedded_temp(virtual_path: &std::path::Path, bytes: &[u8]) -> Option<String> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    // (dir, cache of virtual-path -> materialised path).
-    static STORE: OnceLock<(tempfile::TempDir, Mutex<HashMap<String, String>>)> = OnceLock::new();
-    let (dir, cache) = STORE.get_or_init(|| {
-        (
-            tempfile::Builder::new()
-                .prefix("dream-embedded-otp-")
-                .tempdir()
-                .expect("create embedded-OTP temp dir"),
-            Mutex::new(HashMap::new()),
-        )
-    });
-
-    let key = virtual_path.to_string_lossy().into_owned();
-    let mut guard = cache.lock().expect("embedded temp cache poisoned");
-    if let Some(existing) = guard.get(&key) {
-        return Some(existing.clone());
-    }
-
-    // Flatten the virtual path to a unique, filesystem-safe leaf name so two
-    // different apps' same-named headers do not collide.
-    let leaf = key.trim_start_matches('/').replace(['/', '\\'], "__");
-    let dest = dir.path().join(leaf);
-    std::fs::write(&dest, bytes).ok()?;
-    let dest_str = dest.to_string_lossy().into_owned();
-    guard.insert(key, dest_str.clone());
-    Some(dest_str)
-}
-
 /// Whether a `file:open/2` / `prim_file:open/2` mode list is a pure read-open
 /// (no `write`/`append`/`exclusive`/`read_write`). Used to decide whether an
 /// embedded-OTP virtual path can be served from the read-only in-memory blob:
@@ -16422,8 +16382,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///     are materialised to a temp file and `x_regs[0]` is rewritten to that
     ///     temp path; the call then falls through (`None`) to the normal
     ///     on-disk open, which spins up the device exactly as for a real file.
-    ///     The temp files live in a process-global temp dir reclaimed at VM exit
-    ///     (the consumers -- `erlc`/`escript`/short tools -- are short-lived).
+    ///     The temp files live with this VM's code path. A cloned code-path
+    ///     handle shares them; an independent VM gets its own lazy temp root.
     fn try_intercept_embedded_file(
         &mut self,
         module_name: &str,
@@ -16451,13 +16411,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Pull the archive entries while holding one read lock. A path owned
         // by an embedded archive must not fall through to the host filesystem:
         // that could expose an unrelated host path beneath the virtual root.
-        let (bytes, directory_entries, metadata) = {
+        let open_is_read_only = !is_open || open_modes_are_read_only(&self.process.x_regs[1]);
+        if !open_is_read_only {
+            return None;
+        }
+
+        let (bytes, directory_entries, metadata, materialized_path) = {
             let ctx = self.proc_ctx.as_ref()?;
             let cp = ctx.code_path.as_deref()?.read().unwrap();
             if !cp.embedded_owns(virtual_path) {
                 return None;
             }
-            let bytes = if is_read_file || is_open {
+            let bytes = if is_read_file {
                 cp.embedded_read_file(virtual_path)
             } else {
                 None
@@ -16472,7 +16437,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 None
             };
-            (bytes, directory_entries, metadata)
+            let materialized_path = if is_open {
+                cp.materialize_embedded_file(virtual_path).ok().flatten()
+            } else {
+                None
+            };
+            (bytes, directory_entries, metadata, materialized_path)
         };
 
         if is_list_dir {
@@ -16536,15 +16506,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // open/2: only materialise for read-mode opens (a write/append to an
         // embedded path is nonsensical -- fall through to the normal enoent).
-        let modes = self.process.x_regs[1].clone();
-        if !open_modes_are_read_only(&modes) {
-            return None;
-        }
-        let bytes = bytes?;
         // Materialise to a temp file and rewrite the path arg; fall through so
         // the normal `file:open`/`prim_file:open` path (device or raw fd) runs.
-        let temp_path = materialise_embedded_temp(virtual_path, &bytes)?;
-        self.process.x_regs[0] = charlist_from_str(&temp_path);
+        let temp_path = materialized_path?;
+        self.process.x_regs[0] = charlist_from_str(&temp_path.to_string_lossy());
         None
     }
 
