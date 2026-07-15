@@ -21,8 +21,8 @@
 //!   typed `SoftPurgeResult`. **`false` -> `BlockedByProcess`, not an
 //!   error.** Callers must handle this variant explicitly.
 //!
-//! **No fallback fabrication.** Any unexpected shape returns a typed error
-//! carrying a `TermDescription` of the bad term; nothing is synthesised.
+//! Any unexpected shape returns a typed error carrying a
+//! `TermDescription` of the bad term; no value is synthesised.
 
 use erly_etf::Term;
 use erly_rpc::is_badrpc;
@@ -832,9 +832,8 @@ mod tests {
         assert_eq!(result, SoftPurgeResult::Purged);
     }
 
-    /// CRITICAL: `false` from `soft_purge` must map to `BlockedByProcess`,
-    /// NOT to an error and NOT to `Ok(false)`. This is the load-bearing
-    /// semantic distinction.
+    /// `false` from `soft_purge` must map to `BlockedByProcess`, not to
+    /// an error and not to `Ok(false)`.
     #[test]
     fn soft_purge_false_returns_blocked_by_process_not_an_error() {
         let result = parse_soft_purge_reply(atom_term("false")).unwrap();
