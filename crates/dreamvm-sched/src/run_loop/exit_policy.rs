@@ -140,6 +140,36 @@ impl Scheduler {
         self.env.resource_owner_registry.fire_owner_down(&owner);
     }
 
+    /// Terminate a process from scheduler auxiliary work rather than from its
+    /// interpreter result arm.
+    ///
+    /// Fatal trap interruption, native-child rollback, runner cancellation,
+    /// and abnormal port exits cannot defer removal to the ordinary slot
+    /// epilogue. Keep their teardown in the same order as that epilogue and
+    /// publish an application-controller node-down result for `run_one` to
+    /// surface at the next dispatch boundary.
+    pub(crate) fn terminate_process_immediately(&mut self, pid: &ErlPid, reason: ExitReason) {
+        if !self.kernel.table.is_alive(pid) {
+            return;
+        }
+        let reason_term = reason.term_clone(&self.env.atom_table);
+        self.io.apply_result_routes.remove(pid);
+        self.io.eval_runners.retain(|_, runner| runner != pid);
+        self.pool.remove_task(pid);
+        self.kernel.terminate_native_home(pid, reason_term.clone());
+        self.close_owned_ports_with_reason(pid, &reason_term);
+        self.cleanup_owned_ets_tables(pid);
+        self.cleanup_owned_resources(pid);
+        if self.io.pending_node_termination.is_none() {
+            let node_down = self.apply_application_controller_exit_policy(pid, &reason_term);
+            self.io.pending_node_termination = node_down
+                .as_ref()
+                .map(dreamvm_term::OffHeapTerm::detach);
+        }
+        self.emit_exit_trace(pid, reason_term);
+        self.kernel.exit_process(pid, reason);
+    }
+
     /// Surface an abnormal exit from OTP's application controller as node
     /// termination.
     pub(super) fn apply_application_controller_exit_policy(

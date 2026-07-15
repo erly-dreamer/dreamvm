@@ -1334,9 +1334,7 @@ fn install_tier_bridge(
                 Some(dreamvm_process::RegName::Pid(p)) => format!("{p:?}"),
                 _ => "undefined".to_string(),
             };
-            sched
-                .process_table_mut()
-                .exit_process(&pid, dreamvm_process::ExitReason::Normal);
+            sched.terminate_process(&pid, dreamvm_process::ExitReason::Normal);
             return Err(format!("{{already_started, {holder}}}: name '{name}' is taken").into());
         }
     }

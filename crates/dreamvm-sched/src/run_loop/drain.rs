@@ -253,7 +253,7 @@ impl Scheduler {
     pub(super) fn drain_fiber_apply_cancels(&mut self) {
         for runner in self.kernel.table.take_pending_fiber_apply_cancels() {
             self.io.apply_result_routes.remove(&runner);
-            self.kernel.table.exit_process(&runner, ExitReason::Kill);
+            self.terminate_process_immediately(&runner, ExitReason::Kill);
         }
     }
 
@@ -2220,11 +2220,15 @@ impl Scheduler {
         self.drain_rust_host_signals();
         let pass_start = std::time::Instant::now();
         let ledger = &mut self.drive_ledger;
-        self.kernel
+        let (_progressed, fatal_exits) = self
+            .kernel
             .drive_rust_hosts_with(|kind, messages, elapsed| {
                 ledger.record_host(kind, messages, elapsed);
             });
         ledger.record_pass(pass_start.elapsed());
+        for (pid, reason) in fatal_exits {
+            self.terminate_process_immediately(&pid, reason);
+        }
     }
 
     /// Drive the installed native hosts once, in isolation, for the R3
@@ -2300,10 +2304,7 @@ impl Scheduler {
                 }
                 crate::spawn_child::SpawnChildRequestKind::Reap { pid } => {
                     self.reap_pending_fiber_bootstrap(&pid);
-                    let killed = Term::atom(erly_symbols::Atom::known("killed"));
-                    self.kernel.notify_rust_host_exit(&pid, killed);
-                    self.kernel.table
-                        .exit_process(&pid, dreamvm_process::ExitReason::Kill);
+                    self.terminate_process_immediately(&pid, dreamvm_process::ExitReason::Kill);
                     continue;
                 }
             };
@@ -2560,8 +2561,7 @@ impl Scheduler {
                     None => ExitReason::Normal,
                     Some(term) => term_to_exit_reason_sched(term.into_term()),
                 };
-                self.cleanup_owned_resources(&pid);
-                self.kernel.table.exit_process(&pid, exit_reason);
+                self.terminate_process_immediately(&pid, exit_reason);
             }
 
             HostOp::Monitor {
@@ -2952,7 +2952,7 @@ impl Scheduler {
             // deliver a (now-unregistered) reply, then reclaim the slot with an
             // untrappable kill (`ExitReason::Kill` -> `killed`).
             self.io.apply_result_routes.remove(&runner);
-            self.kernel.table.exit_process(&runner, ExitReason::Kill);
+            self.terminate_process_immediately(&runner, ExitReason::Kill);
         }
     }
 
@@ -5349,7 +5349,7 @@ impl Scheduler {
                 self.kernel.table.clear_fiber_wake(pid);
                 if let Some(runner) = runner {
                     self.io.apply_result_routes.remove(&runner);
-                    self.kernel.table.exit_process(&runner, ExitReason::Kill);
+                    self.terminate_process_immediately(&runner, ExitReason::Kill);
                 }
                 Some(Resume::EvalTimedOut)
             }
@@ -6206,7 +6206,7 @@ impl Scheduler {
                             target: "dreamvm_sched::trap_resume",
                             "fatal_exit_killed_trap_parked_process_without_resuming",
                         );
-                        self.kernel.table.exit_process(pid, applied);
+                        self.terminate_process_immediately(pid, applied);
                         return;
                     }
                 }
@@ -6504,7 +6504,7 @@ impl Scheduler {
     ///   reason. (Natural EOF only ever produces `normal`; the abnormal arm is
     ///   here for faithfulness to the general port-exit contract, e.g. a future
     ///   `driver_failure_atom` path.)
-    fn deliver_port_exit_signal(
+    pub(crate) fn deliver_port_exit_signal(
         &mut self,
         port: &erly_symbols::Port,
         owner_pid: &ErlPid,
@@ -6524,7 +6524,7 @@ impl Scheduler {
             self.deliver_to_mailbox(owner_pid, msg);
         } else if !reason.is_normal() {
             // Non-trapping owner, abnormal reason: the owner dies with it.
-            self.kernel.table.exit_process(owner_pid, reason);
+            self.terminate_process_immediately(owner_pid, reason);
         }
         // Non-trapping owner + `normal`: silently consumed (owner survives).
     }
@@ -6612,7 +6612,7 @@ impl Scheduler {
                         &intent_function,
                         &intent_args,
                     ) {
-                        self.kernel.table.exit_process(&pid, reason);
+                        self.terminate_process_immediately(&pid, reason);
                         continue;
                     }
 
@@ -6682,7 +6682,7 @@ impl Scheduler {
                             // `spawn(M,F,A)`, and `spawn_request` all crash the
                             // child with `{undef, [{M, F, Args, []}]}`.
                             //
-                            // `exit_process` walks the child's `monitors_in`
+                            // The scheduler teardown seam walks the child's `monitors_in`
                             // (the monitor recorded by `spawn_monitor` /
                             // `spawn_request [monitor]`) and enqueues the DOWN,
                             // pushing a parked observer onto `pending_wakeups`;
@@ -6693,8 +6693,10 @@ impl Scheduler {
                                 &intent_function,
                                 &intent_args,
                             );
-                            self.kernel.table
-                                .exit_process(&pid, ExitReason::Abnormal(undef_reason));
+                            self.terminate_process_immediately(
+                                &pid,
+                                ExitReason::Abnormal(undef_reason),
+                            );
                             continue;
                         }
                     };
@@ -6801,7 +6803,7 @@ impl Scheduler {
                     );
                     let inner = dreamvm_term::Term::tuple(vec![closure, dreamvm_term::Term::nil()]);
                     let reason = dreamvm_term::Term::tuple(vec![badarity_atom, inner]);
-                    self.kernel.table.exit_process(&pid, ExitReason::Abnormal(reason));
+                    self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
                 }
                 dreamvm_process::SpawnIntent::BadFunTuple { tuple } => {
                     // Legacy two-tuple `spawn({M, F})` / `spawn_opt({M, F}, _)`:
@@ -6842,7 +6844,7 @@ impl Scheduler {
                     ]);
                     let stacktrace = dreamvm_term::Term::cons(frame, dreamvm_term::Term::nil());
                     let reason = dreamvm_term::Term::tuple(vec![inner, stacktrace]);
-                    self.kernel.table.exit_process(&pid, ExitReason::Abnormal(reason));
+                    self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
                 }
             }
         }

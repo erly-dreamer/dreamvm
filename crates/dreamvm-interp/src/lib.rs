@@ -9029,8 +9029,19 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn send_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &erly_symbols::Pid, reason: Term) {
-        ctx.table
-            .exit_process(target, dreamvm_process::ExitReason::from_exit_term(reason));
+        // Native BIF code uses the same queued exit-signal path as
+        // `erlang:exit/2`. Removing the target here would bypass the owning
+        // scheduler's ports, ETS, resource-owner, trace, and native-route
+        // teardown.
+        dreamvm_bif_erlang::process::do_exit_2(
+            &self.pid,
+            target,
+            reason,
+            false,
+            ctx.table,
+            &mut ctx.signal_wakeups,
+        )
+        .expect("a pid-targeted exit signal is valid");
     }
 
     fn arm_timer(
@@ -24007,7 +24018,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // -> `{'EXIT', Port, badsig}` to a trapping owner, else a `badsig`
             // kill.
             BangOpResult::Badsig { port, owner } => {
-                ctx.table.deliver_port_badsig(&port, &owner);
+                ctx.table.deliver_port_badsig(&port, &owner, &caller_pid);
             }
             // CommandWritten: port stdin write succeeded; no message to deliver.
             // Dropped: dead port, silent per OTP.
@@ -27702,6 +27713,35 @@ fn drain_signals(
                         // consumed -- no message, just settle the slot.
                         ExitDelivery::Absorbed => DrainOutcome::Discard,
                     }
+                }
+            }
+            Signal::PortExit { from, reason } => {
+                let reason_term = reason.term_clone(ctx.atom_table);
+                let trapping = ctx
+                    .current_process_or(caller_erl_pid)
+                    .is_some_and(|process| process.flags.trap_exit);
+                if trapping {
+                    let exit_atom = Term::atom_indexed(
+                        ctx.atom_table
+                            .intern("EXIT")
+                            .expect("atom table cap exceeded"),
+                    );
+                    DrainOutcome::Convert {
+                        msg: Term::tuple(vec![exit_atom, Term::port(from), reason_term]),
+                        // OTP port exits carry NIL rather than preserving the
+                        // receiver's sequential-trace token.
+                        token: dreamvm_process::MsgToken::Nil,
+                        priority: false,
+                    }
+                } else if reason.is_normal() {
+                    DrainOutcome::Discard
+                } else {
+                    // Port exits are process signals, not catchable language
+                    // exceptions. Returning here prevents a self-owner from
+                    // executing the instruction after a malformed port send.
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::exit(reason_term).with_panic(),
+                    ));
                 }
             }
             Signal::Down {

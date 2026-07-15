@@ -512,9 +512,7 @@ pub(crate) fn spawn_supervisor_initializing(
                 Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.clone()),
                 _ => erly_etf::Term::Atom(Atom::known("undefined")),
             };
-            sched
-                .process_table_mut()
-                .exit_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
+            sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
             return Err(GenServerError::InitFailed {
                 reason: erly_etf::Term::Tuple(vec![
                     erly_etf::Term::Atom(Atom::known("already_started")),
@@ -750,7 +748,7 @@ fn terminate_process_via_scheduler_blocking(
             Some((false, Some(term))) => ExitReason::Abnormal(term.into_term()),
             Some((false, None)) => unreachable!("abnormal exit carries a reason"),
         };
-        sched.process_table_mut().exit_process(&request_pid, reason);
+        sched.terminate_process(&request_pid, reason);
         Ok(request_pid)
     }));
     spawn_child_tx

@@ -123,6 +123,12 @@ effects. An explicit query channel covers the small set of authoritative reads
 that cannot be answered from host-owned state. An idle scheduler is notified
 when new effects arrive.
 
+Every adapter-side termination, including setup rollback and supervisor stop,
+uses the scheduler's owner-aware termination seam. Adapters may inspect or
+mutate a process table while running inside a child-spawn closure, but do not
+remove entries directly: the scheduler owns native-route closure, resource
+revocation, and the additional BEAM cleanup when that feature is present.
+
 `AsyncCtx`, `ThreadCtx`, and `Fiber` expose `reply` alongside `send`. Replies
 use the process pid as their sender and pass through ordinary scheduler send
 routing, including tracing, sequential-trace propagation, and delivery to a

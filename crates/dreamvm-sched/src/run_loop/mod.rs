@@ -397,9 +397,10 @@ impl Scheduler {
                         .intern("undef")
                         .expect("atom table cap exceeded"),
                 );
-                self.emit_exit_trace(&erl_pid, undef_reason.clone());
-                self.kernel.table
-                    .exit_process(&erl_pid, ExitReason::Abnormal(undef_reason));
+                self.terminate_process_immediately(
+                    &erl_pid,
+                    ExitReason::Abnormal(undef_reason),
+                );
                 return erl_pid;
             }
         };
@@ -1020,6 +1021,9 @@ impl Scheduler {
                     self.msacc_acc
                         .record(dreamvm_bif_erlang::msacc::MsaccState::Aux, aux_ns);
                 }
+                if let Some(reason) = self.io.pending_node_termination.take() {
+                    return RunResult::NodeTerminated(reason.into_term());
+                }
             }
 
             let (erl_pid, task) = if let Some(pid) = continuation_pid.take() {
@@ -1220,7 +1224,7 @@ impl Scheduler {
                 self.cleanup_owned_resources(&erl_pid);
                 let node_down = self.apply_application_controller_exit_policy(&erl_pid, &reason);
                 self.emit_exit_trace(&erl_pid, reason.clone());
-                self.kernel.table
+                self.kernel
                     .exit_process(&erl_pid, ExitReason::Abnormal(reason.clone()));
                 if let Some(node_reason) = node_down {
                     return RunResult::NodeTerminated(node_reason);
@@ -1364,7 +1368,7 @@ impl Scheduler {
             // Wire the ProcessBifCtx so that spawn/send/self BIFs can reach the
             // process table. The block scope ensures `proc_ctx` (and thus the
             // mutable borrow of `self.kernel.table`) is dropped before the subsequent
-            // `self.kernel.table.exit_process(...)` calls below.
+            // owner-aware process-exit calls below.
             let (
                 result,
                 mut wakeups,
@@ -1960,7 +1964,7 @@ impl Scheduler {
                 self.cleanup_owned_resources(&erl_pid);
                 let node_down = self.apply_application_controller_exit_policy(&erl_pid, &reason);
                 self.emit_exit_trace(&erl_pid, reason.clone());
-                self.kernel.table
+                self.kernel
                     .exit_process(&erl_pid, ExitReason::Abnormal(reason.clone()));
                 if let Some(node_reason) = node_down {
                     return RunResult::NodeTerminated(node_reason);
@@ -3088,7 +3092,7 @@ impl Scheduler {
                 let node_down =
                     self.apply_application_controller_exit_policy(&erl_pid, &killed_atom);
                 self.emit_exit_trace(&erl_pid, killed_atom.clone());
-                self.kernel.table
+                self.kernel
                     .exit_process(&erl_pid, ExitReason::Abnormal(killed_atom.clone()));
                 if let Some(reason) = node_down {
                     return RunResult::NodeTerminated(reason);
@@ -3134,7 +3138,7 @@ impl Scheduler {
                     let node_down =
                         self.apply_application_controller_exit_policy(&erl_pid, &normal_atom);
                     self.emit_exit_trace(&erl_pid, normal_atom.clone());
-                    self.kernel.table.exit_process(&erl_pid, ExitReason::Normal);
+                    self.kernel.exit_process(&erl_pid, ExitReason::Normal);
                     if let Some(reason) = node_down {
                         return RunResult::NodeTerminated(reason);
                     }
@@ -3465,7 +3469,7 @@ impl Scheduler {
                         let node_down = self
                             .apply_application_controller_exit_policy(&erl_pid, &reason_term);
                         self.emit_exit_trace(&erl_pid, reason_term.clone());
-                        self.kernel.table.exit_process(&erl_pid, ExitReason::Normal);
+                        self.kernel.exit_process(&erl_pid, ExitReason::Normal);
                         if let Some(reason) = node_down {
                             return RunResult::NodeTerminated(reason);
                         }
@@ -3494,7 +3498,7 @@ impl Scheduler {
                         let node_down = self
                             .apply_application_controller_exit_policy(&erl_pid, &reason_term);
                         self.emit_exit_trace(&erl_pid, reason_term.clone());
-                        self.kernel.table
+                        self.kernel
                             .exit_process(&erl_pid, ExitReason::Abnormal(reason_term));
                         if let Some(reason) = node_down {
                             return RunResult::NodeTerminated(reason);
@@ -3666,7 +3670,7 @@ impl Scheduler {
                     self.close_owned_ports(&erl_pid);
                     self.cleanup_owned_ets_tables(&erl_pid);
                     self.cleanup_owned_resources(&erl_pid);
-                    self.kernel.table.remove_process_halted(&erl_pid);
+                    self.kernel.remove_process_halted(&erl_pid);
                     RunResult::Exited(erl_pid, ExitReason::Normal, Term::nil())
                 }
                 Err(other_err) => {

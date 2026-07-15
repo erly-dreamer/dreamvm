@@ -67,6 +67,10 @@ temporary host path rather than using interpreter-global storage. This keeps
 the ordinary file-device protocol while tying cleanup and cache identity to
 the VM-owned resolver.
 
+Process-aware native BIFs send exit signals through the ordinary queued BEAM
+signal path. They never remove another process from `ProcessTable` directly;
+the target's scheduler drains the signal and owns terminal cleanup.
+
 `InitArgs` also carries values consumed through `-configfd`. The
 `init:get_configfd/1` and `init:set_configfd/2` serve that VM-local cache to
 OTP's application controller, while `init:script_name/0` supplies the concrete

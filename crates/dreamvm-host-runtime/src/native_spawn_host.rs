@@ -367,7 +367,7 @@ impl NativeSpawner for SchedulerNativeSpawner {
                                                 Ok(child)
                                             } else {
                                                 if sched.process_table().is_alive(&child) {
-                                                    sched.process_table_mut().exit_process(
+                                                    sched.terminate_process(
                                                         &child,
                                                         dreamvm_process::ExitReason::Kill,
                                                     );

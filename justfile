@@ -61,6 +61,7 @@ gate: _guard-cargo-target
     cargo xtask check-layers
     cargo xtask check-bif-duplicates
     cargo xtask check-shim-callers
+    cargo xtask check-process-exit-callers
     cargo xtask check-compat-matrix
     cargo xtask surface-inventory
     cargo xtask check-fixture-provenance

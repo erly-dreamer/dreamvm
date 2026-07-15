@@ -81,6 +81,14 @@ queries to its owner. The scheduler applies those effects under its own
 `&mut`, which keeps lifecycle state single-owned and makes cross-thread ordering
 explicit.
 
+Process removal follows the same boundary. Runtime adapters call the hidden
+`Scheduler::terminate_process` seam; they do not remove entries through
+`process_table_mut`. The BEAM scheduler closes owned ports, ETS tables, native
+routes, and resources, applies application policy and tracing, revokes resource
+owners, and only then removes the process. The native-only kernel performs the
+matching subset it owns. Native host panics arrive as `DriveOutcome` values so
+the host cannot bypass that policy by removing itself while being driven.
+
 ## Composition
 
 The BEAM runtime is composed from three ownership layers:

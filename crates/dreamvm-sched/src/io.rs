@@ -8,6 +8,7 @@
 //! - `dist_inbox_notify`: the wake signal for the daemon's idle select.
 //! - `pending_dist_replies`: pending `DOP_MONITOR_P_EXIT(noproc)` wire replies.
 //! - `pending_halt`: pending halt code from `init:stop/{0,1}` or `init:reboot/0`.
+//! - `pending_node_termination`: node-down surfaced by auxiliary exit cleanup.
 //!
 //! Host ingress, native hosts, process queries, and reply capabilities live in
 //! `ProcessKernel`. `SchedulerIo` retains only BEAM-engine I/O state.
@@ -21,6 +22,7 @@ use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
+use dreamvm_term::OffHeapTerm;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use crate::NoprocReply;
@@ -140,6 +142,15 @@ pub struct SchedulerIo {
     ///
     /// Convention: `>= 0` = exit code; `-1` = reboot requested.
     pub pending_halt: Option<i32>,
+
+    /// Node-termination reason discovered by an out-of-slot exit path.
+    ///
+    /// Most application-controller exits happen as an interpreter result and
+    /// return `RunResult::NodeTerminated` directly. Fatal trap interruption and
+    /// abnormal port-exit delivery run in the scheduler's auxiliary drains;
+    /// they store the same outcome here so the next dispatch boundary surfaces
+    /// it instead of silently keeping the node alive.
+    pub pending_node_termination: Option<OffHeapTerm>,
 
     /// Armed halt waiting for the run queue to drain.
     ///
@@ -332,6 +343,7 @@ impl SchedulerIo {
             socket_delivery_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
             pending_halt: None,
+            pending_node_termination: None,
             halt_drain: None,
             apply_result_routes: HashMap::new(),
             native_apply_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),

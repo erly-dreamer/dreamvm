@@ -151,11 +151,11 @@ pub trait DriveRustProcess: Send {
     /// `HostOp::Reply` channel the scheduler drains separately, never via an
     /// inline `handle_message` return.
     ///
-    /// A panic in the host body is contained at the drive site (an abnormal
-    /// `rust_panic` exit; see [`RustProcessHost::drive`]) and never unwinds
-    /// into the scheduler thread. The panicked host exits, so the following
-    /// [`Self::is_closed`] returns `true` and the scheduler reaps it.
-    fn drive(&mut self, table: &mut ProcessTable) -> u32;
+    /// A panic in the host body is contained at the drive site and returned as
+    /// [`DriveOutcome::fatal_exit`]. It never unwinds into the scheduler
+    /// thread. The scheduler applies the reported `rust_panic` reason through
+    /// its complete lifecycle policy.
+    fn drive(&mut self, table: &mut ProcessTable) -> DriveOutcome;
 
     /// Deliver a fatal VM-side exit reason to the native implementation, then
     /// close its resource.
@@ -170,6 +170,19 @@ pub trait DriveRustProcess: Send {
     fn is_closed(&self) -> bool;
 }
 
+/// Work completed by one scheduler drive of a native process host.
+///
+/// A host reports a contained body panic instead of removing its own process
+/// table entry. That leaves lifecycle teardown with the scheduler, which also
+/// owns ports, ETS tables, native routes, and resource-owner registrations.
+#[derive(Debug)]
+pub struct DriveOutcome {
+    /// Mailbox messages dispatched during this pass.
+    pub messages: u32,
+    /// Fatal process exit discovered while dispatching, if any.
+    pub fatal_exit: Option<ExitReason>,
+}
+
 impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
     fn pid(&self) -> &ErlPid {
         RustProcessHost::pid(self)
@@ -180,17 +193,25 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
         std::any::type_name::<T>()
     }
 
-    fn drive(&mut self, table: &mut ProcessTable) -> u32 {
+    fn drive(&mut self, table: &mut ProcessTable) -> DriveOutcome {
         // Discard inline replies (supervised hosts reply over HostOp::Reply);
         // keep the message count -- the reduction work the scheduler ledgers.
-        let (_replies, messages) = RustProcessHost::drive_counted(self, table);
-        messages
+        let (_replies, messages, fatal_exit) = RustProcessHost::drive_counted(self, table);
+        DriveOutcome {
+            messages,
+            fatal_exit,
+        }
     }
 
     fn exit(&mut self, reason: Term) {
-        self.resource
-            .with_value_mut(|impl_ref: &mut T| impl_ref.handle_exit(reason))
-            .expect("a live scheduler host must hold an open RustProcess resource");
+        // A contained callback panic poisons and closes the resource before the
+        // scheduler receives its fatal outcome. In that case there is no safe
+        // value on which to run `handle_exit`; force-close remains idempotent.
+        if !self.resource.is_closed() {
+            self.resource
+                .with_value_mut(|impl_ref: &mut T| impl_ref.handle_exit(reason))
+                .expect("a live scheduler host must hold an open RustProcess resource");
+        }
         self.resource.as_resource_ref().close();
     }
 
@@ -226,9 +247,11 @@ impl<T: RustProcess> RustProcessHost<T> {
     ///
     /// A panic inside the `RustProcess` body is caught here and converted to a
     /// BEAM-faithful *abnormal exit* (reason `rust_panic`) rather than being
-    /// allowed to unwind into the driving scheduler thread and take the whole
-    /// VM down. The abnormal exit runs through `ProcessTable::exit_process`, so
-    /// linked processes receive the exit signal and monitors receive
+    /// allowed to unwind into the driving thread. This low-level adapter owns
+    /// only a `ProcessTable`, so it completes that table lifecycle directly;
+    /// scheduler composition uses [`DriveRustProcess::drive`] and performs the
+    /// wider VM cleanup before removing the entry. Links receive the exit
+    /// signal and monitors receive
     /// `{'DOWN', Ref, process, Pid, rust_panic}` -- the same `rust_panic` reason
     /// atom the `#[bif]` macro raises when a BIF body panics. Draining stops at
     /// the panicking message; the host's resource is force-closed and the
@@ -240,7 +263,16 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// a programming error (driving a process after `exit()` was called), not a
     /// process-body fault, so it stays fail-loud.
     pub fn drive(&mut self, table: &mut ProcessTable) -> Vec<Term> {
-        self.drive_counted(table).0
+        let (replies, _messages, fatal_exit) = self.drive_counted(table);
+        // `RustProcessHost` is also a low-level ProcessTable adapter for users
+        // that intentionally drive it without `dreamvm-sched`. There is no
+        // wider VM state to clean in that shape, so finish the table lifecycle
+        // here. Scheduler composition uses `DriveRustProcess::drive` above and
+        // owns the complete teardown itself.
+        if let Some(reason) = fatal_exit {
+            table.exit_process(&self.pid, reason);
+        }
+        replies
     }
 
     /// Like [`Self::drive`], but also reports the number of mailbox messages
@@ -252,9 +284,13 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// moment it is pulled from the mailbox, so a message whose `handle_message`
     /// panics still counts -- it did a message's worth of work before the body
     /// faulted and the process was torn down.
-    pub fn drive_counted(&mut self, table: &mut ProcessTable) -> (Vec<Term>, u32) {
+    pub fn drive_counted(
+        &mut self,
+        table: &mut ProcessTable,
+    ) -> (Vec<Term>, u32, Option<ExitReason>) {
         let mut replies = Vec::new();
         let mut messages: u32 = 0;
+        let mut fatal_exit = None;
 
         loop {
             // Drain one message from the process's mailbox.
@@ -298,25 +334,24 @@ impl<T: RustProcess> RustProcessHost<T> {
                 // The body panicked: isolate it to an abnormal `rust_panic`
                 // exit and stop draining this (now dead) process.
                 Err(payload) => {
-                    self.exit_on_panic(table, &*payload);
+                    fatal_exit = Some(self.exit_on_panic(&*payload));
                     break;
                 }
             }
         }
 
-        (replies, messages)
+        (replies, messages, fatal_exit)
     }
 
-    /// Convert a caught `handle_message` panic into an abnormal process exit.
+    /// Convert a caught `handle_message` panic into a scheduler exit outcome.
     ///
-    /// Propagates a `{rust_panic, Msg}` reason through the BEAM-faithful exit
-    /// path (`ProcessTable::exit_process`: link propagation + monitor DOWN
-    /// delivery + table removal), then force-closes the resource so `T::drop`
-    /// runs now. P4: `Msg` is the panic message as a binary, truncated to
+    /// Builds a `{rust_panic, Msg}` reason and force-closes the resource so
+    /// `T::drop` runs now. The caller owns link/monitor propagation and table
+    /// removal. `Msg` is truncated to
     /// `dreamvm_resources::MAX_PANIC_MSG_BYTES` so a runaway payload cannot bloat
     /// the exit signal every linked / monitoring process receives. The full
     /// payload is also logged loudly.
-    fn exit_on_panic(&mut self, table: &mut ProcessTable, payload: &(dyn Any + Send)) {
+    fn exit_on_panic(&mut self, payload: &(dyn Any + Send)) -> ExitReason {
         let payload_str = panic_payload_str(payload);
         tracing::error!(
             pid = ?self.pid,
@@ -324,10 +359,10 @@ impl<T: RustProcess> RustProcessHost<T> {
             "RustProcess body panicked; isolating to an abnormal `{{rust_panic, Msg}}` exit"
         );
         let reason = dreamvm_resources::rust_panic_reason(payload_str);
-        table.exit_process(&self.pid, ExitReason::Abnormal(reason));
         // Idempotent with the `Drop` safety-net close: `force_close` is a no-op
         // once the inner `Option<T>` is already `None`.
         self.resource.as_resource_ref().close();
+        ExitReason::Abnormal(reason)
     }
 
     /// Exit the process: propagate exit signals to links, deliver DOWN to

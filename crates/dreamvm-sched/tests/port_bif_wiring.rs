@@ -13,13 +13,36 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
+use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwnerError};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{ReprView, Term};
+
+static LIVE_BADSIG_OWNER_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+struct BadsigOwnerProbe(mpsc::Sender<erly_symbols::Pid>);
+
+impl NifResource for BadsigOwnerProbe {
+    const RESOURCE_NAME: &'static str = "port_badsig_owner_probe";
+
+    fn live_count() -> &'static AtomicUsize {
+        &LIVE_BADSIG_OWNER_PROBES
+    }
+}
+
+impl OnOwnerDown for BadsigOwnerProbe {
+    fn on_owner_down(&self, owner: &erly_symbols::Pid) {
+        self.0
+            .send(owner.clone())
+            .expect("probe receiver remains live");
+    }
+}
 
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
@@ -458,6 +481,98 @@ fn send_2_to_port_malformed_surfaces_badsig_exit_to_trapping_owner() {
         }
         _ => panic!("expected {{IsPort, Reason}} 2-tuple, got {value:?}"),
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A non-trapping owner dies at the malformed send instruction. The scheduler
+/// must not execute the following bytecode, and its owner capabilities are
+/// revoked through the same complete terminal path as any other fatal signal.
+#[test]
+fn malformed_port_send_stops_self_owner_and_revokes_resources_once() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: pinned OTP is not installed");
+        return;
+    };
+    if !Path::new("/bin/cat").exists() {
+        eprintln!("skipping: /bin/cat not found");
+        return;
+    }
+
+    let dir = unique_tmpdir("send2-port-badsig-fatal-owner");
+    compile(
+        &erlc,
+        &dir,
+        "send2_port_badsig_fatal_owner_test",
+        "-module(send2_port_badsig_fatal_owner_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             P = erlang:open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+             erlang:send(P, not_a_valid_port_message),\n\
+             erlang:exit(observable_bytecode_ran).\n",
+    );
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let _guard = rt.enter();
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.clone());
+    let bytes =
+        std::fs::read(dir.join("send2_port_badsig_fatal_owner_test.beam")).expect("read beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse beam");
+    let module =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower beam");
+    sched.register_module(std::sync::Arc::new(module.clone()));
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let owner = sched
+        .capture_resource_owner(&entry)
+        .expect("entry has a resource owner");
+    let (down_tx, down_rx) = mpsc::channel();
+    let resource =
+        Resource::new_owned(BadsigOwnerProbe(down_tx), &owner).expect("track entry owner");
+
+    let mut observed = None;
+    for _ in 0..10_000 {
+        match sched.run_one() {
+            RunResult::Exception(pid, error) if pid == entry => {
+                observed = Some(format!("{error:?}"));
+                break;
+            }
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                panic!("bytecode after badsig ran and returned {value:?}")
+            }
+            RunResult::Drained => std::thread::yield_now(),
+            _ => {}
+        }
+    }
+    let error = observed.expect("badsig terminates the owner in its sending slot");
+    assert!(
+        error.contains("badsig") && !error.contains("observable_bytecode_ran"),
+        "fatal reason must be badsig, not the following instruction: {error}"
+    );
+    assert_eq!(
+        down_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("owner-down hook fires"),
+        entry
+    );
+    assert!(
+        down_rx
+            .recv_timeout(std::time::Duration::from_millis(25))
+            .is_err(),
+        "owner-down hook fires exactly once"
+    );
+    assert_eq!(
+        resource.track_owner(&owner),
+        Err(ResourceOwnerError::OwnerExited)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

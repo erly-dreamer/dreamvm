@@ -1965,6 +1965,16 @@ impl Scheduler {
         self.kernel.reap_failed_process_home_spawn(pid);
     }
 
+    /// Terminate a process through the scheduler's complete lifecycle policy.
+    ///
+    /// Runtime adapters use this hidden seam instead of removing an entry
+    /// through [`Self::process_table_mut`], which would skip native routing,
+    /// ports, ETS, resources, application policy, and exit tracing.
+    #[doc(hidden)]
+    pub fn terminate_process(&mut self, pid: &ErlPid, reason: ExitReason) {
+        self.terminate_process_immediately(pid, reason);
+    }
+
     /// Mutable borrow of the `ProcessTable`.
     pub fn process_table_mut(&mut self) -> &mut ProcessTable {
         &mut self.kernel.table
@@ -3445,13 +3455,36 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
     use dreamvm_process::{ProcessPriority, SpawnOpts};
-    use dreamvm_resources::DistEvent;
+    use dreamvm_resources::{DistEvent, NifResource, OnOwnerDown, Resource, ResourceOwnerError};
     use dreamvm_term::{AtomIndex, Term};
+
+    static LIVE_PORT_OWNER_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+    struct PortOwnerProbe(mpsc::Sender<ErlPid>);
+
+    impl NifResource for PortOwnerProbe {
+        const RESOURCE_NAME: &'static str = "abnormal_port_owner_probe";
+
+        fn live_count() -> &'static AtomicUsize {
+            &LIVE_PORT_OWNER_PROBES
+        }
+    }
+
+    impl OnOwnerDown for PortOwnerProbe {
+        fn on_owner_down(&self, owner: &ErlPid) {
+            self.0
+                .send(owner.clone())
+                .expect("owner-down observer remains live");
+        }
+    }
 
     macro_rules! lit {
         ($term:expr) => {
@@ -3637,6 +3670,86 @@ mod tests {
             priority: Some(ProcessPriority::High),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn abnormal_port_exit_revokes_the_non_trapping_owner_exactly_once() {
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let pid = sched.process_table_mut().spawn(SpawnOpts::default());
+        let owner = sched
+            .capture_resource_owner(&pid)
+            .expect("new process has an owner capability");
+        let (down_tx, down_rx) = mpsc::channel();
+        let resource = Resource::new_owned(PortOwnerProbe(down_tx), &owner)
+            .expect("track the port owner");
+        let port = erly_symbols::Port::new(pid.node().clone(), 7, 0);
+        let reason = ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("port_failure")));
+
+        sched.deliver_port_exit_signal(&port, &pid, reason);
+
+        assert!(!sched.process_table().is_alive(&pid));
+        assert_eq!(
+            down_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("port-owner cleanup fires"),
+            pid
+        );
+        assert!(
+            down_rx
+                .recv_timeout(std::time::Duration::from_millis(25))
+                .is_err(),
+            "port-owner hook fires exactly once"
+        );
+        assert_eq!(
+            resource.track_owner(&owner),
+            Err(ResourceOwnerError::OwnerExited)
+        );
+    }
+
+    struct PanickingRustHost;
+
+    impl dreamvm_rust_process::RustProcess for PanickingRustHost {
+        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            panic!("scheduler-driven Rust host failed")
+        }
+    }
+
+    #[test]
+    fn rust_host_panic_reports_into_owner_aware_scheduler_teardown() {
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let (pid, host) = dreamvm_rust_process::spawn_rust_process(
+            PanickingRustHost,
+            SpawnOpts::default(),
+            sched.process_table_mut(),
+        );
+        sched.install_rust_host(Box::new(host), "panic_probe");
+        let owner = sched
+            .capture_resource_owner(&pid)
+            .expect("native host has an owner capability");
+        let (down_tx, down_rx) = mpsc::channel();
+        let resource = Resource::new_owned(PortOwnerProbe(down_tx), &owner)
+            .expect("track native host owner");
+        sched.process_table_mut().send(&pid, Term::from(1_i64));
+
+        let _ = sched.run_one();
+
+        assert!(!sched.process_table().is_alive(&pid));
+        assert_eq!(
+            down_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("native host owner-down fires"),
+            pid
+        );
+        assert!(
+            down_rx
+                .recv_timeout(std::time::Duration::from_millis(25))
+                .is_err(),
+            "native host owner-down fires exactly once"
+        );
+        assert_eq!(
+            resource.track_owner(&owner),
+            Err(ResourceOwnerError::OwnerExited)
+        );
     }
 
     // -----------------------------------------------------------------------

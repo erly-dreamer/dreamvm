@@ -25,6 +25,6 @@ mod tests;
 // can import it without a layer violation.
 pub use dreamvm_gc::ForceCloseResourceDropHook;
 
-pub use host::{DriveRustProcess, RustProcessHost, take_native_message};
+pub use host::{DriveOutcome, DriveRustProcess, RustProcessHost, take_native_message};
 pub use spawn::spawn_rust_process;
 pub use trait_def::RustProcess;

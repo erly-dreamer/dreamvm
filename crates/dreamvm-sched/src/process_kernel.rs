@@ -260,15 +260,57 @@ impl ProcessKernel {
     #[doc(hidden)]
     pub fn reap_failed_process_home_spawn(&mut self, pid: &ErlPid) {
         let killed = Term::atom(erly_symbols::Atom::known("killed"));
-        self.notify_rust_host_exit(pid, killed);
-        self.fibers.remove(pid);
+        self.terminate_native_home(pid, killed);
         self.exit_process(pid, ExitReason::Kill);
     }
 
-    fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
+    /// Close native routing for a process and drop any kernel-owned fiber.
+    ///
+    /// BEAM fibers live in their process's pending trap rather than this map,
+    /// so removing a non-kernel fiber is a harmless no-op. Rust host bridges
+    /// receive the exact observable exit term before their routing entry is
+    /// discarded.
+    pub(crate) fn terminate_native_home(&mut self, pid: &ErlPid, reason: Term) {
+        self.notify_rust_host_exit(pid, reason);
+        self.fibers.remove(pid);
+    }
+
+    /// Revoke resource ownership, then remove a process through the canonical
+    /// process-table exit cascade.
+    ///
+    /// Every scheduler engine must use this seam rather than calling
+    /// `ProcessTable::exit_process` directly. BEAM's higher-level teardown may
+    /// drain owner hooks earlier to preserve its ports/ETS/trace ordering; the
+    /// registry drain is idempotent, so this final guard cannot fire a hook
+    /// twice.
+    pub(crate) fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
         self.resource_owner_registry
             .fire_owner_down(&DreamPid::new(pid.clone()));
         self.table.exit_process(pid, reason);
+    }
+
+    /// Terminate a native process through every kernel-owned lifecycle seam.
+    ///
+    /// Higher runtime layers use this instead of reaching through
+    /// [`Self::process_table_mut`]. The full BEAM scheduler provides the same
+    /// method name and adds its ports, ETS, application, and trace cleanup.
+    #[doc(hidden)]
+    pub fn terminate_process(&mut self, pid: &ErlPid, reason: ExitReason) {
+        if !self.table.is_alive(pid) {
+            return;
+        }
+        let reason_term = reason.term_clone(self.table.atom_table());
+        self.terminate_native_home(pid, reason_term);
+        self.exit_process(pid, reason);
+    }
+
+    /// Revoke resource ownership, then remove a halt caller without propagating
+    /// links or monitors.
+    #[cfg(feature = "beam")]
+    pub(crate) fn remove_process_halted(&mut self, pid: &ErlPid) {
+        self.resource_owner_registry
+            .fire_owner_down(&DreamPid::new(pid.clone()));
+        self.table.remove_process_halted(pid);
     }
 
     /// Borrow the canonical process table.
@@ -1314,6 +1356,29 @@ impl ProcessKernel {
                         self.exit_process(pid, cascade_reason);
                     }
                 }
+                Signal::PortExit { from, reason } => {
+                    let reason_term = reason.term_clone(&self.atom_table);
+                    let trapping = self
+                        .table
+                        .get(pid)
+                        .is_some_and(|process| process.flags.trap_exit);
+                    if trapping {
+                        let message = Term::tuple(vec![
+                            Term::atom_indexed(
+                                self.atom_table.intern("EXIT").expect("atom capacity"),
+                            ),
+                            Term::port(from),
+                            reason_term,
+                        ]);
+                        if let Some(process) = self.table.get_mut(pid) {
+                            process.push_with_nil_token(message.clone());
+                        }
+                        self.table.trace_message_enqueued(pid, &message);
+                    } else if !reason.is_normal() {
+                        self.notify_rust_host_exit(pid, reason_term);
+                        self.exit_process(pid, reason);
+                    }
+                }
                 Signal::Monitor { ref_id, by } => {
                     if let Some(process) = self.table.get_mut(pid) {
                         process
@@ -1430,8 +1495,9 @@ impl ProcessKernel {
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
         mut observe: impl FnMut(&'static str, u32, Duration),
-    ) -> bool {
+    ) -> (bool, Vec<(ErlPid, ExitReason)>) {
         let mut progressed = false;
+        let mut fatal_exits = Vec::new();
         for host in &mut self.rust_hosts {
             // Native hosts run between interpreter slots, so they need their
             // own attribution boundary. This makes VM-scoped facilities such
@@ -1441,17 +1507,24 @@ impl ProcessKernel {
                 host.pid().clone(),
             ));
             let started = Instant::now();
-            let messages = host.drive(&mut self.table);
+            let outcome = host.drive(&mut self.table);
             dreamvm_resources::async_bif::clear_current_pid();
-            progressed |= messages > 0;
-            observe(host.type_name(), messages, started.elapsed());
+            progressed |= outcome.messages > 0;
+            observe(host.type_name(), outcome.messages, started.elapsed());
+            if let Some(reason) = outcome.fatal_exit {
+                fatal_exits.push((host.pid().clone(), reason));
+            }
         }
         self.rust_hosts.retain(|host| !host.is_closed());
-        progressed
+        (progressed, fatal_exits)
     }
 
     fn drive_hosts(&mut self) -> bool {
-        self.drive_rust_hosts_with(|_, _, _| {})
+        let (progressed, fatal_exits) = self.drive_rust_hosts_with(|_, _, _| {});
+        for (pid, reason) in fatal_exits {
+            self.terminate_process(&pid, reason);
+        }
+        progressed
     }
 
     fn drive_fibers(&mut self) -> bool {

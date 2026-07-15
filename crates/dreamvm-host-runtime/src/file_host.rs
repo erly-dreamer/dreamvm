@@ -525,7 +525,7 @@ impl DriveRustProcess for FileDeviceDriver {
         std::any::type_name::<Self>()
     }
 
-    fn drive(&mut self, table: &mut ProcessTable) -> u32 {
+    fn drive(&mut self, table: &mut ProcessTable) -> dreamvm_rust_process::DriveOutcome {
         self.apply_lifecycle(table);
 
         // Drain each live device pid's mailbox and ship every message to the
@@ -557,7 +557,10 @@ impl DriveRustProcess for FileDeviceDriver {
             still_live.push(pid);
         }
         self.devices = still_live;
-        messages
+        dreamvm_rust_process::DriveOutcome {
+            messages,
+            fatal_exit: None,
+        }
     }
 
     fn exit(&mut self, _reason: DreamTerm) {

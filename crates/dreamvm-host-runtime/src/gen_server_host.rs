@@ -157,9 +157,7 @@ where
                 Some(dreamvm_process::RegName::Pid(p)) => erly_etf::Term::Pid(p.clone()),
                 _ => erly_etf::Term::Atom(Atom::known("undefined")),
             };
-            sched
-                .process_table_mut()
-                .exit_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
+            sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
             return Err(GenServerError::InitFailed {
                 reason: erly_etf::Term::Tuple(vec![
                     erly_etf::Term::Atom(Atom::known("already_started")),
@@ -190,9 +188,7 @@ where
             if let Some(name_idx) = &name_idx {
                 sched.process_table_mut().unregister_name(name_idx);
             }
-            sched
-                .process_table_mut()
-                .exit_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
+            sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
             return Err(GenServerError::InitFailed { reason });
         }
     };

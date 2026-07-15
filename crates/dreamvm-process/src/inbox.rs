@@ -287,6 +287,10 @@ enum StagedSignalKind {
         trace_token: Option<StagedSeqTraceToken>,
         priority: bool,
     },
+    PortExit {
+        from: dreamvm_term::Port,
+        reason: StagedExitReason,
+    },
     Down {
         ref_id: erly_symbols::Ref,
         object: MonitorObject,
@@ -343,6 +347,10 @@ impl StagedSignal {
                 normal_kills,
                 trace_token: trace_token.map(StagedSeqTraceToken::detach),
                 priority,
+            },
+            Signal::PortExit { from, reason } => StagedSignalKind::PortExit {
+                from,
+                reason: StagedExitReason::detach(reason),
             },
             Signal::Down {
                 ref_id,
@@ -456,6 +464,10 @@ impl StagedSignal {
                 normal_kills,
                 trace_token: trace_token.map(StagedSeqTraceToken::into_token),
                 priority,
+            },
+            StagedSignalKind::PortExit { from, reason } => Signal::PortExit {
+                from,
+                reason: reason.into_reason(),
             },
             StagedSignalKind::Down {
                 ref_id,

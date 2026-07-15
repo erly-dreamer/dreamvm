@@ -17,7 +17,7 @@
 //! the same typed values through scheduler and process-table seams; the network
 //! transport remains above this crate.
 
-use dreamvm_term::{AtomIndex, Pid, Ref, Term};
+use dreamvm_term::{AtomIndex, Pid, Port, Ref, Term};
 use erly_symbols::Ref as ErlRef;
 
 use crate::process::{MsgToken, SeqTraceToken};
@@ -158,6 +158,19 @@ pub enum Signal {
         /// alias-exit leg, which the sender can resolve locally because the
         /// alias's priority-ness lives in the shared alias registry.
         priority: bool,
+    },
+
+    /// An exit signal whose source is a port rather than a process.
+    ///
+    /// A port `badsig` uses the same receiver-owned `trap_exit` decision as a
+    /// process exit, but a trapped signal converts to
+    /// `{'EXIT', Port, Reason}`. Keeping it typed preserves its arrival slot and
+    /// prevents the lower process table from performing scheduler teardown.
+    PortExit {
+        /// The port that originated the exit.
+        from: Port,
+        /// The exit reason.
+        reason: ExitReason,
     },
 
     /// A monitor-down notification: the monitored process exited.
@@ -368,6 +381,11 @@ impl Signal {
                     detach_token(token);
                 }
             }
+            Signal::PortExit { reason, .. } => {
+                if let ExitReason::Abnormal(term) = reason {
+                    detach(term);
+                }
+            }
             Signal::Down { reason, .. } => detach(reason),
             Signal::SystemTask { request_id, .. } => {
                 detach(request_id);
@@ -439,6 +457,14 @@ pub(crate) fn pending_fatal_exit_over<'a>(
     trap_exit: bool,
 ) -> bool {
     for sig in signals {
+        if let Signal::PortExit { reason, .. } = sig {
+            match reason {
+                ExitReason::Normal => {}
+                ExitReason::Abnormal(_) | ExitReason::Kill if !trap_exit => return true,
+                ExitReason::Abnormal(_) | ExitReason::Kill => {}
+            }
+            continue;
+        }
         if let Signal::Exit {
             reason,
             link_exit,
@@ -491,6 +517,12 @@ pub(crate) fn has_pending_observable_exit_over<'a>(
     trap_exit: bool,
 ) -> bool {
     for sig in signals {
+        if let Signal::PortExit { reason, .. } = sig {
+            if trap_exit || !reason.is_normal() {
+                return true;
+            }
+            continue;
+        }
         if let Signal::Exit {
             reason,
             normal_kills,
@@ -534,6 +566,12 @@ pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
     trap_exit: bool,
 ) -> bool {
     for signal in signals {
+        if let Signal::PortExit { reason, .. } = signal {
+            if !reason.is_normal() && !trap_exit {
+                return true;
+            }
+            continue;
+        }
         let Signal::Exit {
             reason,
             link_exit,

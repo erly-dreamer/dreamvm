@@ -9,6 +9,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime, SpawnProcessError};
+#[cfg(feature = "beam")]
+use dreamvm_node_substrate::query_kill_process;
 use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwnerError};
 use dreamvm_sched::Scheduler;
 use erly_symbols::{Atom, Pid};
@@ -36,7 +38,7 @@ impl OnOwnerDown for OwnerProbe {
     }
 }
 
-fn booted_vm() -> SchedulerRuntime {
+fn booted_scheduler() -> Scheduler {
     #[cfg(feature = "beam")]
     let scheduler = Scheduler::with_node(
         AtomTable::default(),
@@ -45,7 +47,11 @@ fn booted_vm() -> SchedulerRuntime {
     );
     #[cfg(not(feature = "beam"))]
     let scheduler = Scheduler::new();
-    SchedulerRuntime::spawn(scheduler)
+    scheduler
+}
+
+fn booted_vm() -> SchedulerRuntime {
+    SchedulerRuntime::spawn(booted_scheduler())
 }
 
 fn fail_body_construction() {
@@ -188,5 +194,61 @@ fn async_constructor_panic_revokes_the_owner_and_releases_the_name() {
 
     node.spawn_process_blocking(ProcessSpec::async_task(|_| async { Ok(()) }).registered(name))
         .expect("rollback releases the failed process's registered name");
+    drop(vm);
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn fatal_kill_of_a_parked_fiber_revokes_its_owner_exactly_once() {
+    let scheduler = booted_scheduler();
+    let query_tx = scheduler.substrate_query_sender();
+    let vm = SchedulerRuntime::spawn(scheduler);
+    let node = vm.node().clone();
+    let (created_tx, created_rx) = mpsc::channel();
+    let (down_tx, down_rx) = mpsc::channel();
+
+    let process = node
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let owner = fiber.resource_owner().clone();
+            let resource = Resource::new_owned(
+                OwnerProbe {
+                    home: "fatal-fiber",
+                    down: down_tx,
+                },
+                &owner,
+            )
+            .expect("track parked fiber owner");
+            created_tx
+                .send((fiber.self_pid(), resource, owner))
+                .expect("report parked fiber resource");
+            let _ = fiber.recv::<i64>();
+            Ok(())
+        }))
+        .expect("spawn resource-owning fiber");
+
+    let (pid, resource, owner) = created_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fiber reports its resource before parking");
+    assert_eq!(process.pid(), &pid);
+    assert!(
+        query_kill_process(&query_tx, pid.clone()),
+        "break-style kill reaches the live fiber"
+    );
+
+    let (home, down_pid) = down_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fatal trap interruption fires owner-down");
+    assert_eq!(home, "fatal-fiber");
+    assert_eq!(down_pid, pid);
+    assert!(
+        down_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "owner-down hook fires exactly once"
+    );
+    assert_eq!(
+        resource.track_owner(&owner),
+        Err(ResourceOwnerError::OwnerExited),
+        "fatal trap interruption revokes retained owner clones"
+    );
+
     drop(vm);
 }

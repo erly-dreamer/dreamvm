@@ -88,9 +88,11 @@ drive site (`RustProcessHost::drive` wraps each `handle_message` call in
 `catch_unwind`); it never unwinds into the driving scheduler thread or
 takes the VM down. The panicking process instead exits abnormally with
 reason `rust_panic` -- the same reason atom the `#[bif]` macro raises for
-a BIF-body panic -- routed through `ProcessTable::exit_process` so links
-and monitors observe it BEAM-faithfully. The panic payload is logged via
-`tracing::error!` so the fault is not lost behind the bare reason atom.
+a BIF-body panic. The object-safe scheduler surface returns a `DriveOutcome`
+with that fatal reason; the scheduler then runs its complete lifecycle cleanup
+before link and monitor propagation. A caller using `RustProcessHost` directly
+with a bare `ProcessTable` gets the smaller table-only lifecycle. The panic
+payload is logged so the fault is not lost behind the reason atom.
 
 ## Dependencies
 

@@ -750,7 +750,8 @@ mod tests {
         let vm = dreamvm_test::LiveVm::start(configured);
 
         assert_eq!(vm.sink().as_str(), "dreamvm_test_sink");
-        assert!(matches!(vm.try_receive::<i64>(), Ok(None)));
+        let initial = vm.try_receive::<i64>();
+        assert!(matches!(initial, Ok(None)), "initial receive: {initial:?}");
         assert!(matches!(
             vm.receive::<i64>(Duration::ZERO),
             Err(dreamvm_test::TestVmError::ReceiveTimeout { timeout })
@@ -759,7 +760,11 @@ mod tests {
         vm.kill(vm.sink_pid())
             .expect("the running scheduler accepts process termination");
         vm.drain();
-        assert!(matches!(vm.try_receive::<i64>(), Ok(None)));
+        let after_drain = vm.try_receive::<i64>();
+        assert!(
+            matches!(after_drain, Err(dreamvm_test::TestVmError::SinkStopped)),
+            "killing the sink closes its native bridge: {after_drain:?}"
+        );
     }
 
     #[test]

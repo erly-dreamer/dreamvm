@@ -186,6 +186,7 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 mod bif_gap_sweep;
 mod check_bif_duplicates;
 mod check_compat_matrix;
+mod check_process_exit_callers;
 mod check_shim_callers;
 mod fixtures;
 mod install;
@@ -261,6 +262,9 @@ fn main() {
         }
         Some("check-compat-matrix") => exit_on_err(check_compat_matrix::cmd_check_compat_matrix()),
         Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
+        Some("check-process-exit-callers") => {
+            exit_on_err(check_process_exit_callers::cmd_check_process_exit_callers())
+        }
         Some("surface-inventory") => {
             let write = args.any(|a| a == "--write");
             exit_on_err(surface_inventory::cmd_surface_inventory(write))
@@ -369,6 +373,9 @@ fn usage() {
     eprintln!(
         "  check-shim-callers    detect direct bif_*_shim calls outside registry declarations; \
          fast-fail gate (use bif_X_inner for cross-BIF chaining)"
+    );
+    eprintln!(
+        "  check-process-exit-callers reject scheduler removals that bypass owner revocation"
     );
     eprintln!(
         "  check-compat-matrix   cross-check docs/beam-compat-matrix.md against the BIF \
@@ -625,6 +632,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-shim-callers",
             &["xtask", "check-shim-callers"],
+            None,
+        ),
+        (
+            "xtask check-process-exit-callers",
+            &["xtask", "check-process-exit-callers"],
             None,
         ),
         (

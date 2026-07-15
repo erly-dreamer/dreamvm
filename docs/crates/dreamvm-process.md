@@ -79,6 +79,14 @@ peers, notify its monitors, and cancel or invalidate pending timer state.
 Keeping a pid in one of those shared registries after its lifecycle record is
 gone is a correctness bug, not harmless stale metadata.
 
+`ProcessTable::exit_process` is the table-local cascade, not the complete VM
+termination API. Public low-level consumers can use it when they own only a
+table, but scheduler composition must terminate through `dreamvm-sched` so run
+queue tasks, native routes, ports, ETS tables, resources, application policy,
+and tracing are cleaned as well. The mutable table escape hatch means this is a
+documented ownership rule rather than a type-system guarantee for custom
+low-level runtimes.
+
 ## Inbox and signal ordering
 
 `Inbox` is one arrival-ordered stream of messages and ordinary process signals.
@@ -90,6 +98,13 @@ that arrived before and after it.
 Direct untrappable `kill` uses a small high-priority lane because it may preempt
 the ordinary arrival stream. Other signals do not bypass older messages simply
 because they are control operations.
+
+Port-originated exits use the typed `Signal::PortExit` form. The receiver reads
+its current `trap_exit` flag while draining that signal: trapping converts it in
+place to `{'EXIT', Port, Reason}` with a reset sequence token, while a fatal
+result returns to the scheduler for full teardown. A self-owner drain is armed
+in the sending instruction, so no following bytecode can become observable
+after a fatal `badsig`.
 
 The inbox also owns selective-receive cursor bookkeeping, removal accounting,
 and message roots needed by garbage collection. Sequence-trace intent travels
