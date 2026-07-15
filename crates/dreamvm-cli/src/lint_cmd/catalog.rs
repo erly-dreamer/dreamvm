@@ -202,18 +202,20 @@ one-shot escapes to a pool via `env.offload`. Both are visible to the VM.",
         doc: "03-env-and-suspend.md, 06-imports.md, 14-embedding.md",
         explain: "\
 The `*_blocking` twins park the calling THREAD until the reply lands. That is\n\
-correct on the thread tier. Inside an `async fn` or an in-scheduler `#[bif]`\n\
-callback it parks a shared carrier. The type system cannot reject every call\n\
-because the same facade handles are also valid on ordinary OS threads.\n\
+correct on the thread tier. A multi-thread Tokio runtime can hand its worker\n\
+off, but the rest of that task still pauses; a current-thread runtime cannot\n\
+make progress and DREAM rejects scheduler callbacks outright. The type system\n\
+cannot select the async twin automatically because the same facade handles are\n\
+also valid on ordinary OS threads.\n\
 \n\
 Flagged: `call_blocking`, `compile_and_load_blocking`, `eval_blocking`,\n\
-`send_blocking`, and `multi_call_blocking` called inside an `async fn` or a\n\
-`#[bif]` fn.\n\
+`send_blocking`, `multi_call_blocking`, and typed introspection's `_blocking`\n\
+twins called inside an `async fn` or a `#[bif]` fn.\n\
 \n\
 Blessed: use the async twin (`call`, `compile_and_load`, `eval`, `send`,\n\
-`call_nb`) so the runtime suspends the process instead of pinning a carrier.\n\
-The watchdog is the runtime backstop; this lint catches the common shapes\n\
-before they ship.",
+`call_nb`) so the task or process can suspend. Use `spawn_blocking` when async\n\
+code must compose a synchronous API. The runtime boundary is the backstop; this\n\
+lint catches the common shapes before they ship.",
     },
     LintDef {
         id: "DVM-L021",

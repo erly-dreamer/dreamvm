@@ -211,7 +211,7 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
         .substrate_query_sender()
         .send(SubstrateQuery::ProcessSummary {
             pid: p.clone(),
-            reply: summary_tx,
+            reply: summary_tx.into(),
         })
         .expect("victim query lane remains open");
     let _ = scheds[VICTIM].run_one();

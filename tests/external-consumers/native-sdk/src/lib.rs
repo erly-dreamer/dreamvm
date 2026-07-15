@@ -10,7 +10,7 @@ use sdk::embed::{
 };
 use sdk::imports::{EnvImportHost, ImportError, beam_module};
 use sdk::interception::register_nif_interception;
-use sdk::introspection::IntrospectionError;
+use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
 use sdk::messaging::{DestError, ReplyError, ReplyScopeError, ReplyTo};
 use sdk::process::{
     AtomError, AtomTableError, CallError, CompileError, EtfTerm, EvalDispatchError, EvalError,
@@ -295,7 +295,11 @@ pub async fn beam_length(
     beam::length(node, values, timeout).await
 }
 
-/// Call the same generated import from an ordinary OS thread.
+/// Call the same generated import from a synchronous host context.
+///
+/// Ordinary OS threads and `tokio::task::spawn_blocking` run directly. A
+/// multi-thread Tokio task hands its worker off; a current-thread runtime or
+/// DREAM scheduler/fiber rejects the blocking call.
 pub fn beam_length_blocking(
     node: &Node,
     values: Vec<u64>,
@@ -448,6 +452,30 @@ pub fn inspect_multi_call<T>(outcome: MultiCallOutcome<T>) -> (NodeDest, Result<
 
 pub async fn send_to_spawned(process: &ProcessHandle, message: &Ping) -> Result<(), SendError> {
     process.send(message).await
+}
+
+/// Await a point-in-time process summary without blocking the host task.
+pub async fn process_summary(
+    process: &ProcessHandle,
+) -> Result<Option<ProcessSummary>, IntrospectionError> {
+    process.summary().await
+}
+
+/// Read the same process summary from a synchronous host context.
+pub fn process_summary_blocking(
+    process: &ProcessHandle,
+) -> Result<Option<ProcessSummary>, IntrospectionError> {
+    process.summary_blocking()
+}
+
+/// Await node-wide process memory totals.
+pub async fn process_memory(node: &Node) -> Result<MemoryStats, IntrospectionError> {
+    node.memory_stats().await
+}
+
+/// Read node-wide process memory totals from a synchronous host context.
+pub fn process_memory_blocking(node: &Node) -> Result<MemoryStats, IntrospectionError> {
+    node.memory_stats_blocking()
 }
 
 pub fn exited_pid(delivery: Delivery<Ping>) -> Option<Pid> {

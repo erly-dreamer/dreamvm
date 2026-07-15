@@ -3,6 +3,11 @@
 //! Start a [`Vm`], clone its [`Node`] handle into application tasks, and use
 //! [`Vm::stop`] for bounded graceful shutdown. This build supports async,
 //! thread, and fiber process homes but does not load or execute BEAM code.
+//!
+//! The blocking lifecycle methods run directly on ordinary OS threads and in
+//! `tokio::task::spawn_blocking`. A direct call from a multi-thread Tokio task
+//! hands its worker off. A direct call on a current-thread runtime, DREAM
+//! scheduler slot, or fiber panics. Prefer the async methods in async code.
 
 use std::time::Duration;
 
@@ -125,29 +130,37 @@ impl Vm {
     /// Returns [`BootError::PanicAbort`] when the binary uses `panic = "abort"`,
     /// or [`BootError::BootPanicked`] when runtime construction panics before
     /// the scheduler starts.
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while boot runs.
     pub fn start_blocking(config: VmConfig) -> Result<Self, BootError> {
-        if cfg!(panic = "abort") {
-            return Err(BootError::PanicAbort);
-        }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let scheduler = dreamvm_sched::ProcessKernel::new();
-            match config.tokio_handle {
-                Some(handle) => SchedulerRuntime::spawn_with_handle_and_thread_ceiling(
-                    scheduler,
-                    handle,
-                    config.thread_ceiling,
-                ),
-                None => {
-                    SchedulerRuntime::spawn_with_thread_ceiling(scheduler, config.thread_ceiling)
-                }
+        crate::blocking::run(|| {
+            if cfg!(panic = "abort") {
+                return Err(BootError::PanicAbort);
             }
-        }));
-        result
-            .map(|runtime| Self {
-                runtime,
-                shutdown_timeout: config.shutdown_timeout,
-            })
-            .map_err(|_| BootError::BootPanicked)
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let scheduler = dreamvm_sched::ProcessKernel::new();
+                match config.tokio_handle {
+                    Some(handle) => SchedulerRuntime::spawn_with_handle_and_thread_ceiling(
+                        scheduler,
+                        handle,
+                        config.thread_ceiling,
+                    ),
+                    None => SchedulerRuntime::spawn_with_thread_ceiling(
+                        scheduler,
+                        config.thread_ceiling,
+                    ),
+                }
+            }));
+            result
+                .map(|runtime| Self {
+                    runtime,
+                    shutdown_timeout: config.shutdown_timeout,
+                })
+                .map_err(|_| BootError::BootPanicked)
+        })
     }
 
     /// Borrow the cloneable off-VM process handle.
@@ -178,7 +191,12 @@ impl Vm {
 
     /// Perform the same bounded drain as [`Self::stop`] and block until the
     /// scheduler thread has joined.
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while shutdown runs.
     pub fn stop_blocking(mut self) -> ShutdownOutcome {
-        self.runtime.shutdown_with_timeout(self.shutdown_timeout)
+        crate::blocking::run(|| self.runtime.shutdown_with_timeout(self.shutdown_timeout))
     }
 }

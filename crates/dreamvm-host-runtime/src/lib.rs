@@ -41,6 +41,8 @@ compile_error!("enable either the `native-processes` feature or the additive `be
 #[cfg(feature = "beam")]
 pub use inventory;
 
+#[doc(hidden)]
+pub mod blocking;
 #[cfg(feature = "beam")]
 mod child_commands;
 #[cfg(feature = "beam")]

@@ -243,7 +243,7 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
     let first = supervisor
         .start_child_blocking(Child::gen_server::<Worker>(id.clone(), EtfTerm::Nil))
         .expect("dynamic child starts");
-    assert!(first.summary().expect("summary query").is_some());
+    assert!(first.summary_blocking().expect("summary query").is_some());
     assert_eq!(
         supervisor.child_counts_blocking().expect("count children"),
         SupervisorChildCounts {
@@ -280,7 +280,7 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
     supervisor
         .terminate_child_blocking(id.clone())
         .expect("termination waits for the child to stop");
-    assert!(first.summary().expect("summary query").is_none());
+    assert!(first.summary_blocking().expect("summary query").is_none());
     let children = supervisor.children_blocking().expect("list stopped child");
     assert!(matches!(children[0].status, SupervisorChildStatus::Stopped));
 
@@ -288,7 +288,7 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
         .restart_child_blocking(id.clone())
         .expect("the retained specification restarts");
     assert_ne!(first.pid(), second.pid());
-    assert!(second.summary().expect("summary query").is_some());
+    assert!(second.summary_blocking().expect("summary query").is_some());
 
     supervisor
         .terminate_child_blocking(id.clone())

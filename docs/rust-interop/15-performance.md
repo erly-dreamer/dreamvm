@@ -150,7 +150,11 @@ its reductions, mailbox, and failure boundary. Generated typed imports invoked
 through an application-facing `Node` use the same isolated model and add
 generated argument and result conversion. Plain imports use the declared name
 for the timeout-bounded async wrapper and add an explicit `_blocking` wrapper
-for ordinary OS threads.
+for synchronous callers. The blocking wrapper runs directly on an ordinary OS
+thread or Tokio blocking-pool thread. A direct multi-thread Tokio call enters
+`block_in_place`; a current-thread runtime or DREAM scheduler/fiber rejects it.
+Prefer the async or fiber wrapper in those execution contexts so the calling
+task or process can make progress independently.
 
 This means two things for performance work:
 

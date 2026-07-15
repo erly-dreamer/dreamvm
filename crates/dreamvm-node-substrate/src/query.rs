@@ -2,19 +2,55 @@
 //!
 //! [`HostOp`](crate::HostOp) is a one-way effect lane. Reads such as process
 //! liveness, registered-name lookup, and process summaries instead use
-//! [`SubstrateQuery`]. Each request carries a fresh standard-library channel;
-//! the scheduler runtime reads the owning process table and sends the answer
-//! from a later drain pass.
+//! [`SubstrateQuery`]. Each request carries a fresh one-shot reply; the
+//! scheduler runtime reads the owning process table and sends the answer from a
+//! later drain pass.
 //!
-//! These APIs wait synchronously. They must run on a host or application thread,
-//! never on the scheduler thread that must answer them. The two lanes do not
-//! form a total order: a query is not a fence for an effect queued concurrently
-//! with the scheduler drain.
+//! Application-facing queries have async and blocking forms. Blocking queries
+//! must run on a host or application thread, never on the scheduler thread that
+//! must answer them. The two lanes do not form a total order: a query is not a
+//! fence for an effect queued concurrently with the scheduler drain.
 
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use erly_symbols::{Atom, NodeName, Pid};
+
+/// Completion channel for a scheduler-owned query.
+///
+/// Public only because it travels in [`SubstrateQuery`]. Application code uses
+/// [`QueryHandle`] instead.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum QueryReply<T> {
+    /// A standard-library channel for a synchronous caller.
+    Blocking(Sender<T>),
+    /// A Tokio one-shot for a suspended async caller.
+    Async(tokio::sync::oneshot::Sender<T>),
+}
+
+impl<T> QueryReply<T> {
+    /// Complete this query without caring which kind of caller is waiting.
+    #[doc(hidden)]
+    pub fn send(self, value: T) -> Result<(), T> {
+        match self {
+            Self::Blocking(reply) => reply.send(value).map_err(|error| error.0),
+            Self::Async(reply) => reply.send(value),
+        }
+    }
+}
+
+impl<T> From<Sender<T>> for QueryReply<T> {
+    fn from(reply: Sender<T>) -> Self {
+        Self::Blocking(reply)
+    }
+}
+
+impl<T> From<tokio::sync::oneshot::Sender<T>> for QueryReply<T> {
+    fn from(reply: tokio::sync::oneshot::Sender<T>) -> Self {
+        Self::Async(reply)
+    }
+}
 
 /// Shared completion state for one node-wide memory query.
 ///
@@ -361,14 +397,14 @@ impl ProcessListQueryAggregation {
 struct MemoryQueryAggregationState {
     remaining: usize,
     total: dreamvm_bif_traits::MemoryStats,
-    reply: Option<Sender<dreamvm_bif_traits::MemoryStats>>,
+    reply: Option<QueryReply<dreamvm_bif_traits::MemoryStats>>,
 }
 
 impl MemoryQueryAggregation {
     /// Start an aggregation that expects one contribution per scheduler.
     #[doc(hidden)]
     #[must_use]
-    pub fn new(scheduler_count: usize, reply: Sender<dreamvm_bif_traits::MemoryStats>) -> Self {
+    pub fn new(scheduler_count: usize, reply: QueryReply<dreamvm_bif_traits::MemoryStats>) -> Self {
         debug_assert!(scheduler_count > 0);
         Self {
             state: Mutex::new(MemoryQueryAggregationState {
@@ -428,12 +464,9 @@ pub enum QueryError {
 ///
 /// The scheduler owns its process table. This handle sends a query to that
 /// runtime and waits for the answer. In a multi-scheduler VM, pid-scoped reads
-/// follow the process to its resident scheduler.
-///
-/// # Blocking
-///
-/// Calls block until the scheduler replies or drops the reply channel. Do not
-/// call them from a scheduler thread.
+/// follow the process to its resident scheduler. Async methods suspend the
+/// calling task; explicit `_blocking` methods park an application thread and
+/// must never run on the scheduler thread that answers them.
 #[derive(Clone, Debug)]
 pub struct QueryHandle {
     tx: Sender<SubstrateQuery>,
@@ -451,7 +484,26 @@ impl QueryHandle {
     ///
     /// Returns [`QueryError::SchedulerStopped`] if the scheduler cannot accept
     /// or answer the query.
-    pub fn process_summary(
+    pub async fn process_summary(
+        &self,
+        pid: &Pid,
+    ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, QueryError> {
+        let (reply, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SubstrateQuery::ProcessSummary {
+                pid: pid.clone(),
+                reply: reply.into(),
+            })
+            .map_err(|_| QueryError::SchedulerStopped)?;
+        reply_rx.await.map_err(|_| QueryError::SchedulerStopped)
+    }
+
+    /// Blocking counterpart to [`Self::process_summary`].
+    ///
+    /// This low-level handle does not know the host executor. Application code
+    /// should use the guarded facade method instead.
+    #[doc(hidden)]
+    pub fn process_summary_blocking(
         &self,
         pid: &Pid,
     ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, QueryError> {
@@ -459,7 +511,7 @@ impl QueryHandle {
         self.tx
             .send(SubstrateQuery::ProcessSummary {
                 pid: pid.clone(),
-                reply,
+                reply: reply.into(),
             })
             .map_err(|_| QueryError::SchedulerStopped)?;
         reply_rx.recv().map_err(|_| QueryError::SchedulerStopped)
@@ -471,10 +523,27 @@ impl QueryHandle {
     ///
     /// Returns [`QueryError::SchedulerStopped`] if the scheduler cannot accept
     /// or answer the query.
-    pub fn memory(&self) -> Result<dreamvm_bif_traits::MemoryStats, QueryError> {
+    pub async fn memory(&self) -> Result<dreamvm_bif_traits::MemoryStats, QueryError> {
+        let (reply, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(SubstrateQuery::Memory {
+                reply: reply.into(),
+            })
+            .map_err(|_| QueryError::SchedulerStopped)?;
+        reply_rx.await.map_err(|_| QueryError::SchedulerStopped)
+    }
+
+    /// Blocking counterpart to [`Self::memory`].
+    ///
+    /// This low-level handle does not know the host executor. Application code
+    /// should use the guarded facade method instead.
+    #[doc(hidden)]
+    pub fn memory_blocking(&self) -> Result<dreamvm_bif_traits::MemoryStats, QueryError> {
         let (reply, reply_rx) = channel();
         self.tx
-            .send(SubstrateQuery::Memory { reply })
+            .send(SubstrateQuery::Memory {
+                reply: reply.into(),
+            })
             .map_err(|_| QueryError::SchedulerStopped)?;
         reply_rx.recv().map_err(|_| QueryError::SchedulerStopped)
     }
@@ -532,10 +601,11 @@ pub struct ProcessKillEntry {
 
 /// An authoritative read request the host sends to the scheduler drain.
 ///
-/// Each variant carries a one-shot reply `Sender` the scheduler fills while it
+/// Each variant carries a one-shot reply sender the scheduler fills while it
 /// owns the requested state. The caller mints a fresh reply channel per query
-/// and blocks on the receiver. `DreamSubstrateTx` exposes the corresponding
-/// process-liveness operation through its substrate trait implementation.
+/// and waits synchronously or asynchronously. `DreamSubstrateTx` exposes the
+/// corresponding process-liveness operation through its substrate trait
+/// implementation.
 #[derive(Debug)]
 pub enum SubstrateQuery {
     /// Is `pid` alive in the authoritative `ProcessTable`?
@@ -665,13 +735,13 @@ pub enum SubstrateQuery {
         /// The process to summarise.
         pid: Pid,
         /// The one-shot reply channel the scheduler fills with the summary.
-        reply: Sender<Option<dreamvm_bif_traits::ProcessSummary>>,
+        reply: QueryReply<Option<dreamvm_bif_traits::ProcessSummary>>,
     },
 
     /// Node-wide process-tier memory aggregates.
     Memory {
         /// The one-shot reply channel the scheduler fills with the aggregates.
-        reply: Sender<dreamvm_bif_traits::MemoryStats>,
+        reply: QueryReply<dreamvm_bif_traits::MemoryStats>,
     },
 
     /// One scheduler's contribution to a node-wide [`Self::Memory`] query.
@@ -845,7 +915,7 @@ pub(crate) fn query_process_summary(
     if tx
         .send(SubstrateQuery::ProcessSummary {
             pid: pid.clone(),
-            reply,
+            reply: reply.into(),
         })
         .is_err()
     {
@@ -857,7 +927,12 @@ pub(crate) fn query_process_summary(
 /// Issue a `memory` round-trip. Zeroed aggregates on a dropped channel.
 pub(crate) fn query_memory(tx: &Sender<SubstrateQuery>) -> dreamvm_bif_traits::MemoryStats {
     let (reply, reply_rx) = channel::<dreamvm_bif_traits::MemoryStats>();
-    if tx.send(SubstrateQuery::Memory { reply }).is_err() {
+    if tx
+        .send(SubstrateQuery::Memory {
+            reply: reply.into(),
+        })
+        .is_err()
+    {
         return dreamvm_bif_traits::MemoryStats {
             process_count: 0,
             total_heap_words: 0,

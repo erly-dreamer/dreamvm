@@ -322,10 +322,14 @@ same deadline. Timing out while a request is still waiting for ingress reclaims
 its pending reply sender; timing out after dispatch unregisters the alias and,
 for eval, kills the transient runner.
 
-The blocking variants park an ordinary OS thread, but never wait without a
+The blocking variants park their calling thread, but never wait without a
 deadline: call, eval, typed imports, and runtime source compilation all require
-an explicit `Duration`. Do not call them from a Tokio worker or the DREAM
-scheduler thread.
+an explicit `Duration`. They run directly on an ordinary OS thread or in
+`tokio::task::spawn_blocking`. On a multi-thread Tokio task, DREAM enters
+`block_in_place` so another worker can keep the runtime moving; prefer the async
+sibling because the rest of that task pauses. A direct call on a current-thread
+runtime panics. A call from a DREAM scheduler slot or fiber also panics; use the
+async or fiber operation there.
 
 Cancellation cleanup never blocks a dropping Rust task. A VM-scoped guard
 queues the alias unregister on the scheduler's cleanup ingress; eval cleanup

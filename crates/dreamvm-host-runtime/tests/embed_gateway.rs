@@ -188,6 +188,47 @@ fn embedded_vm_on_a_lent_runtime_serves_a_call() {
 }
 
 #[test]
+fn blocking_lifecycle_hands_off_a_multi_thread_runtime_worker() {
+    let _serial = serial_embed_test();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("test runtime");
+
+    runtime.block_on(async {
+        let vm =
+            Vm::start_blocking(VmConfig::new().tokio_handle(tokio::runtime::Handle::current()))
+                .expect("blocking boot hands off the only worker");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    });
+}
+
+#[test]
+fn current_thread_runtime_uses_async_lifecycle_instead_of_blocking_directly() {
+    let _serial = serial_embed_test();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+
+    let direct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(async { Vm::start_blocking(VmConfig::new()) })
+    }));
+    assert!(
+        direct.is_err(),
+        "a current-thread runtime cannot hand off its only worker"
+    );
+
+    runtime.block_on(async {
+        let vm = Vm::start(VmConfig::new().tokio_handle(tokio::runtime::Handle::current()))
+            .await
+            .expect("async boot uses Tokio's blocking pool");
+        assert_eq!(vm.stop().await, ShutdownOutcome::Drained);
+    });
+}
+
+#[test]
 fn lent_runtime_honors_the_configured_thread_ceiling() {
     let _serial = serial_embed_test();
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -145,9 +145,9 @@ If the BEAM code raises, the helper exits and the Rust caller receives
 cancels the helper. DREAM also validates the dynamic module and function names
 before dispatch. A name that cannot be a BEAM atom returns
 `EvalError::InvalidModuleName` or `EvalError::InvalidFunctionName`; the source
-is an `AtomError`. Both error types live in `dreamvm_native::process`. Use
-`eval_blocking` only from an ordinary OS thread, never from a Tokio worker or
-the scheduler thread.
+is an `AtomError`. Both error types live in `dreamvm_native::process`. Prefer
+`eval` in async code. `eval_blocking` follows the blocking-context contract
+described below.
 
 `eval` accepts a slice whose arguments all have the same Rust type. When the
 argument shapes differ or the reply should remain open-ended, use detached
@@ -251,9 +251,13 @@ let quote = pricing::quote_blocking(
 )?;
 ```
 
-Call it only from an ordinary OS thread. Its timeout bounds VM execution and
-the reply wait; on timeout DREAM unregisters the reply alias and kills the
-isolated helper. It must not run on a Tokio worker or DREAM scheduler thread.
+Its timeout bounds VM execution and the reply wait; on timeout DREAM
+unregisters the reply alias and kills the isolated helper. It runs directly on
+an ordinary OS thread or in `tokio::task::spawn_blocking`. A direct call from a
+multi-thread Tokio task hands the worker off with `block_in_place`; prefer the
+async wrapper because the rest of that task pauses. A direct call on a
+current-thread runtime panics. A DREAM scheduler slot or fiber also panics; use
+the generated async or `_fiber` wrapper there.
 
 ### Inline apply is an in-scheduler integration tool
 

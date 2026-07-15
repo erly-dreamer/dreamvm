@@ -209,8 +209,11 @@ reply-envelope, and reply-decoding failures.
 Blocking callers use `ProcessHandle::call_blocking`, `Node::call_blocking`, or
 their `send_blocking` counterparts. Blocking calls require a timeout and drop
 their reply alias when it expires. A blocking send waits for ingress capacity,
-not for the receiver to consume the message. These methods must not run on a
-Tokio worker.
+not for the receiver to consume the message. They run directly on ordinary OS
+threads and Tokio blocking-pool threads. A direct multi-thread Tokio call hands
+its worker off; a direct current-thread-runtime call panics. Prefer the async
+methods from async code. DREAM scheduler slots and fibers must use their own
+nonblocking or parking operations.
 
 Fibers have scheduler-integrated `send` and `call` methods:
 

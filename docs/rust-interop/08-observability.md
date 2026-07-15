@@ -280,21 +280,24 @@ let lens: OwnedTerm = node
 For common reads, stay in typed Rust:
 
 ```rust
-let Some(summary) = process.summary()? else {
+let Some(summary) = process.summary().await? else {
     // The process exited before the scheduler handled the query.
     return Ok(());
 };
 
 println!("mailbox depth: {}", summary.message_queue_len);
 
-let memory = node.memory_stats()?;
+let memory = node.memory_stats().await?;
 println!("process heap words: {}", memory.total_heap_words);
 ```
 
-These methods ask the owning scheduler for a point-in-time value. A process
-handle from another VM returns `IntrospectionError::ForeignProcessHandle`.
-The memory totals cover VM-managed process heaps and mailboxes, not Rust
-allocations, ETS storage, or binary carriers.
+These async methods ask the owning scheduler for a point-in-time value. Their
+`summary_blocking`, `process_summary_blocking`, and `memory_stats_blocking`
+twins follow the same blocking-context contract as the rest of the Rust SDK. A
+process handle from another VM returns
+`IntrospectionError::ForeignProcessHandle`. The memory totals cover VM-managed
+process heaps and mailboxes, not Rust allocations, ETS storage, or binary
+carriers.
 
 For how Rust panics and BEAM exits appear to linked processes and monitors, see
 [Failures, exits, and cancellation](05-lifecycle.md).

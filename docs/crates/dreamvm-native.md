@@ -87,7 +87,8 @@ consumer; it is not a requirement that every public item be glob-importable.
 - `embed` owns `Vm`, `VmConfig`, runtime ownership, named-node and
   in-process full-mesh configuration, VM-local child commands, and shutdown.
 - `resources` exposes shared Rust state through resource terms.
-- `introspection` provides typed process and memory summaries.
+- `introspection` provides async typed process and memory summaries, with
+  explicit `_blocking` twins for synchronous hosts.
 - `bif`, `env`, `imports`, `config`, and `interception` are available only with
   `beam`.
 
@@ -169,6 +170,12 @@ an explicit `.registered(name)` builder on `ProcessSpec`, or a
   explicitly composes several member configs into a full mesh with shared EPMD
   and Tokio ownership. Co-resident VMs remain independent VM states, not
   security or crash-isolation boundaries.
+- Every `*_blocking` facade operation runs directly on ordinary OS threads and
+  in `tokio::task::spawn_blocking`. A direct multi-thread Tokio call hands its
+  worker off with `block_in_place`, though the async sibling remains preferable
+  because the rest of that task pauses. A direct current-thread-runtime call
+  panics. DREAM scheduler slots and fibers reject blocking facade calls and use
+  their scheduler-aware operations instead.
 - `ChildCommandPolicy` changes only one VM's environment. The application owns
   argv-zero dispatch for every command it exposes.
 - `panic = "unwind"` is required for native panic containment. Embedded boot

@@ -87,6 +87,37 @@ fn generated_blocking_import_honors_its_timeout() {
 }
 
 #[test]
+fn generated_blocking_import_uses_the_shared_runtime_boundary() {
+    let vm = boot();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+
+    let direct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(async { probe::add_blocking(vm.node(), 7, 35, Duration::from_secs(1)) })
+    }));
+    assert!(
+        direct.is_err(),
+        "a current-thread runtime cannot drive a blocking import directly"
+    );
+
+    let node = vm.node().clone();
+    let result = runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || {
+                probe::add_blocking(&node, 7, 35, Duration::from_secs(1))
+            })
+            .await
+        })
+        .expect("blocking import task joins")
+        .expect("import add/2");
+    assert_eq!(result, 42);
+
+    drop(vm);
+}
+
+#[test]
 fn generated_async_import_round_trips_and_honors_its_timeout() {
     let vm = boot();
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");

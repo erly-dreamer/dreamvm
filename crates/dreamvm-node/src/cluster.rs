@@ -1,4 +1,9 @@
 //! In-process full-mesh composition for embedded DREAM runtimes.
+//!
+//! Blocking cluster lifecycle methods run directly on ordinary OS threads and
+//! in `tokio::task::spawn_blocking`. A direct call from a multi-thread Tokio
+//! task hands its worker off. A direct call on a current-thread runtime, DREAM
+//! scheduler slot, or fiber panics. Prefer the async methods in async code.
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -257,7 +262,16 @@ impl LocalCluster {
     }
 
     /// Blocking twin of [`Self::start`] for callers outside an async runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while startup runs.
     pub fn start_blocking(config: LocalClusterConfig) -> Result<Self, LocalClusterStartError> {
+        dreamvm_host_runtime::blocking::run(|| Self::start_blocking_inner(config))
+    }
+
+    fn start_blocking_inner(config: LocalClusterConfig) -> Result<Self, LocalClusterStartError> {
         validate_config(&config)?;
 
         let (runtime_handle, owned_runtime) = match config.tokio_handle {
@@ -370,11 +384,18 @@ impl LocalCluster {
     /// Members stop in reverse declaration order so dependencies can be
     /// declared first and retained longest. Outcomes are returned in original
     /// declaration order for stable lookup and reporting.
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while shutdown runs.
     pub fn stop_blocking(mut self) -> Vec<(String, ShutdownOutcome)> {
-        let outcomes = self.stop_members();
-        self.stop_epmd();
-        self.release_runtime();
-        outcomes
+        dreamvm_host_runtime::blocking::run(|| {
+            let outcomes = self.stop_members();
+            self.stop_epmd();
+            self.release_runtime();
+            outcomes
+        })
     }
 
     /// Async twin of [`Self::stop_blocking`].

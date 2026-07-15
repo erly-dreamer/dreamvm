@@ -12,7 +12,7 @@
 //!   `M:F(Args)` on a fresh, crash-isolated, BEAM-visible transient runner and
 //!   decode the result. Both forms apply one caller deadline to ingress and
 //!   execution, cancelling and killing the runner on expiry. The blocking form
-//!   is for ordinary OS threads.
+//!   follows the shared blocking-method contract below.
 //! - [`Node::compile_and_load`] and [`Node::compile_and_load_blocking`] compile
 //!   a small Erlang source module with the compiler running inside this VM,
 //!   then install it. Both forms have one timeout for the complete pipeline.
@@ -32,6 +32,16 @@
 //!   VM-scoped [`ProcessHandle`].
 //! - [`Node::intern_atom`] admits a runtime-selected atom name through this
 //!   VM's atom policy. Fixed protocol names use [`Atom::known`].
+//!
+//! # Blocking methods
+//!
+//! Every `*_blocking` method can run on an ordinary OS thread or in
+//! `tokio::task::spawn_blocking`. A direct call from a multi-thread Tokio task
+//! enters `block_in_place`, allowing another worker to keep the executor
+//! moving; prefer the async sibling because the rest of that task remains
+//! paused. Tokio's current-thread runtime has no replacement worker, so a
+//! direct call panics. Calls from a DREAM scheduler slot or fiber also panic;
+//! use the async or fiber operation there.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -373,18 +383,20 @@ impl SupervisorHandle {
         Ok(self.process.node.assume_pid_scope(pid))
     }
 
-    /// Blocking twin of [`Self::start_child`] for ordinary OS threads.
+    /// Blocking twin of [`Self::start_child`].
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context. Use
-    /// [`Self::start_child`] there.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn start_child_blocking(
         &self,
         child: Child,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
-        let pid = self.control.start_child_blocking(child)?;
-        Ok(self.process.node.assume_pid_scope(pid))
+        crate::blocking::run(|| {
+            let pid = self.control.start_child_blocking(child)?;
+            Ok(self.process.node.assume_pid_scope(pid))
+        })
     }
 
     /// Stop a child and wait until its shutdown policy has settled.
@@ -395,13 +407,14 @@ impl SupervisorHandle {
         self.control.terminate_child(id).await
     }
 
-    /// Blocking twin of [`Self::terminate_child`] for ordinary OS threads.
+    /// Blocking twin of [`Self::terminate_child`].
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn terminate_child_blocking(&self, id: Atom) -> Result<(), SupervisorOperationError> {
-        self.control.terminate_child_blocking(id)
+        crate::blocking::run(|| self.control.terminate_child_blocking(id))
     }
 
     /// Start a retained, stopped child specification again.
@@ -410,17 +423,20 @@ impl SupervisorHandle {
         Ok(self.process.node.assume_pid_scope(pid))
     }
 
-    /// Blocking twin of [`Self::restart_child`] for ordinary OS threads.
+    /// Blocking twin of [`Self::restart_child`].
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn restart_child_blocking(
         &self,
         id: Atom,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
-        let pid = self.control.restart_child_blocking(id)?;
-        Ok(self.process.node.assume_pid_scope(pid))
+        crate::blocking::run(|| {
+            let pid = self.control.restart_child_blocking(id)?;
+            Ok(self.process.node.assume_pid_scope(pid))
+        })
     }
 
     /// Delete a stopped child specification.
@@ -430,13 +446,14 @@ impl SupervisorHandle {
         self.control.delete_child(id).await
     }
 
-    /// Blocking twin of [`Self::delete_child`] for ordinary OS threads.
+    /// Blocking twin of [`Self::delete_child`].
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn delete_child_blocking(&self, id: Atom) -> Result<(), SupervisorOperationError> {
-        self.control.delete_child_blocking(id)
+        crate::blocking::run(|| self.control.delete_child_blocking(id))
     }
 
     /// Read a consistent snapshot of the supervisor's children.
@@ -445,14 +462,17 @@ impl SupervisorHandle {
         Ok(self.bind_children(children))
     }
 
-    /// Blocking twin of [`Self::children`] for ordinary OS threads.
+    /// Blocking twin of [`Self::children`].
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn children_blocking(&self) -> Result<Vec<SupervisorChild>, SupervisorOperationError> {
-        let children = self.control.children_blocking()?;
-        Ok(self.bind_children(children))
+        crate::blocking::run(|| {
+            let children = self.control.children_blocking()?;
+            Ok(self.bind_children(children))
+        })
     }
 
     /// Count retained specifications and currently running children.
@@ -466,18 +486,21 @@ impl SupervisorHandle {
         })
     }
 
-    /// Blocking twin of [`Self::child_counts`] for ordinary OS threads.
+    /// Blocking twin of [`Self::child_counts`].
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn child_counts_blocking(&self) -> Result<SupervisorChildCounts, SupervisorOperationError> {
-        let counts = self.control.child_counts_blocking()?;
-        Ok(SupervisorChildCounts {
-            specs: counts.specs,
-            workers: counts.workers,
-            supervisors: counts.supervisors,
-            active: counts.active,
+        crate::blocking::run(|| {
+            let counts = self.control.child_counts_blocking()?;
+            Ok(SupervisorChildCounts {
+                specs: counts.specs,
+                workers: counts.workers,
+                supervisors: counts.supervisors,
+                active: counts.active,
+            })
         })
     }
 
@@ -550,10 +573,21 @@ impl ProcessHandle {
     /// Read this process's current BEAM-visible state.
     ///
     /// Returns `Ok(None)` when the process is no longer alive.
-    pub fn summary(
+    pub async fn summary(
         &self,
     ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
-        self.node.process_summary(self)
+        self.node.process_summary(self).await
+    }
+
+    /// Blocking counterpart to [`Self::summary`].
+    ///
+    /// # Panics
+    ///
+    /// Follows [`Node::process_summary_blocking`]'s runtime-context contract.
+    pub fn summary_blocking(
+        &self,
+    ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
+        self.node.process_summary_blocking(self)
     }
 
     /// Call this process and decode its typed reply.
@@ -562,6 +596,10 @@ impl ProcessHandle {
     }
 
     /// Blocking counterpart to [`Self::call`].
+    ///
+    /// # Panics
+    ///
+    /// Follows [`Node::call_blocking`]'s runtime-context contract.
     pub fn call_blocking<R: Request>(
         &self,
         req: R,
@@ -575,7 +613,11 @@ impl ProcessHandle {
         self.node.send(self, msg).await
     }
 
-    /// Blocking counterpart to [`Self::send`] for an ordinary OS thread.
+    /// Blocking counterpart to [`Self::send`].
+    ///
+    /// # Panics
+    ///
+    /// Follows [`Node::send_blocking`]'s runtime-context contract.
     pub fn send_blocking(&self, msg: impl Encode) -> Result<(), SendError> {
         self.node.send_blocking(self, msg)
     }
@@ -815,7 +857,7 @@ impl Node {
     ///
     /// The handle must belong to this VM. `Ok(None)` means the process exited
     /// before the scheduler handled the query.
-    pub fn process_summary(
+    pub async fn process_summary(
         &self,
         process: &ProcessHandle,
     ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
@@ -824,15 +866,54 @@ impl Node {
         }
         self.query
             .process_summary(process.pid())
+            .await
             .map_err(IntrospectionError::from)
+    }
+
+    /// Blocking counterpart to [`Self::process_summary`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    pub fn process_summary_blocking(
+        &self,
+        process: &ProcessHandle,
+    ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
+        crate::blocking::run(|| {
+            if !process.belongs_to(self) {
+                return Err(IntrospectionError::ForeignProcessHandle);
+            }
+            self.query
+                .process_summary_blocking(process.pid())
+                .map_err(IntrospectionError::from)
+        })
     }
 
     /// Read node-wide process memory totals.
     ///
     /// These totals cover VM-managed process heaps and mailbox lengths. They do
     /// not include Rust allocations, ETS storage, or binary carrier memory.
-    pub fn memory_stats(&self) -> Result<dreamvm_bif_traits::MemoryStats, IntrospectionError> {
-        self.query.memory().map_err(IntrospectionError::from)
+    pub async fn memory_stats(
+        &self,
+    ) -> Result<dreamvm_bif_traits::MemoryStats, IntrospectionError> {
+        self.query.memory().await.map_err(IntrospectionError::from)
+    }
+
+    /// Blocking counterpart to [`Self::memory_stats`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    pub fn memory_stats_blocking(
+        &self,
+    ) -> Result<dreamvm_bif_traits::MemoryStats, IntrospectionError> {
+        crate::blocking::run(|| {
+            self.query
+                .memory_blocking()
+                .map_err(IntrospectionError::from)
+        })
     }
 
     /// Assert that this node is the routing scope for a canonical pid.
@@ -1063,8 +1144,8 @@ impl Node {
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context. Use
-    /// [`Self::eval`] there, or move this call to `tokio::task::spawn_blocking`.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     #[cfg(feature = "beam")]
     pub fn eval_blocking<T: Decode, A: Encode>(
         &self,
@@ -1073,15 +1154,17 @@ impl Node {
         args: &[A],
         timeout: Duration,
     ) -> Result<T, EvalError> {
-        let deadline = BlockingDeadline::new(timeout);
-        self.eval_blocking_detached_terms(module, function, encode_args(args), deadline)
-            .and_then(|term| T::decode(TermRef::new(&term)).map_err(EvalError::Decode))
+        crate::blocking::run(|| {
+            let deadline = BlockingDeadline::new(timeout);
+            self.eval_blocking_detached_terms(module, function, encode_args(args), deadline)
+                .and_then(|term| T::decode(TermRef::new(&term)).map_err(EvalError::Decode))
+        })
     }
 
-    /// Run a pre-built [`Mfa`] from an ordinary OS thread and decode its result.
+    /// Run a pre-built [`Mfa`] synchronously and decode its result.
     ///
     /// This is the blocking counterpart to [`Self::eval_mfa`]. It has the same
-    /// Tokio-context panic contract as [`Self::eval_blocking`].
+    /// runtime-context contract as [`Self::eval_blocking`].
     #[cfg(feature = "beam")]
     pub fn eval_blocking_mfa<T: Decode, A: Encode>(
         &self,
@@ -1089,15 +1172,17 @@ impl Node {
         args: &[A],
         timeout: Duration,
     ) -> Result<T, EvalError> {
-        validate_mfa_arity(target, args.len())?;
-        let deadline = BlockingDeadline::new(timeout);
-        self.eval_blocking_detached_atoms(
-            target.module.clone(),
-            target.function.clone(),
-            encode_args(args),
-            deadline,
-        )
-        .and_then(|term| T::decode(TermRef::new(&term)).map_err(EvalError::Decode))
+        crate::blocking::run(|| {
+            validate_mfa_arity(target, args.len())?;
+            let deadline = BlockingDeadline::new(timeout);
+            self.eval_blocking_detached_atoms(
+                target.module.clone(),
+                target.function.clone(),
+                encode_args(args),
+                deadline,
+            )
+            .and_then(|term| T::decode(TermRef::new(&term)).map_err(EvalError::Decode))
+        })
     }
 
     /// Evaluate an MFA with heterogeneous owned term arguments.
@@ -1119,18 +1204,21 @@ impl Node {
         args: Vec<OwnedTerm>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
-        let deadline = BlockingDeadline::new(timeout);
-        let args = args
-            .into_iter()
-            .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
-            .collect();
-        self.eval_blocking_detached_terms(module, function, args, deadline)
-            .map(|term| OwnedTerm::from_raw(&term))
+        crate::blocking::run(|| {
+            let deadline = BlockingDeadline::new(timeout);
+            let args = args
+                .into_iter()
+                .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
+                .collect();
+            self.eval_blocking_detached_terms(module, function, args, deadline)
+                .map(|term| OwnedTerm::from_raw(&term))
+        })
     }
 
-    /// Run a pre-built [`Mfa`] with heterogeneous terms from an OS thread.
+    /// Run a pre-built [`Mfa`] synchronously with heterogeneous terms.
     ///
-    /// This is the blocking counterpart to [`Self::eval_terms_mfa`].
+    /// This is the blocking counterpart to [`Self::eval_terms_mfa`] and follows
+    /// [`Self::eval_blocking`]'s runtime-context contract.
     #[cfg(feature = "beam")]
     pub fn eval_blocking_terms_mfa(
         &self,
@@ -1138,19 +1226,21 @@ impl Node {
         args: Vec<OwnedTerm>,
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
-        validate_mfa_arity(target, args.len())?;
-        let deadline = BlockingDeadline::new(timeout);
-        let args = args
-            .into_iter()
-            .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
-            .collect();
-        self.eval_blocking_detached_atoms(
-            target.module.clone(),
-            target.function.clone(),
-            args,
-            deadline,
-        )
-        .map(|term| OwnedTerm::from_raw(&term))
+        crate::blocking::run(|| {
+            validate_mfa_arity(target, args.len())?;
+            let deadline = BlockingDeadline::new(timeout);
+            let args = args
+                .into_iter()
+                .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
+                .collect();
+            self.eval_blocking_detached_atoms(
+                target.module.clone(),
+                target.function.clone(),
+                args,
+                deadline,
+            )
+            .map(|term| OwnedTerm::from_raw(&term))
+        })
     }
 
     /// Raw-term implementation for [`Self::compile_and_load_blocking`] and
@@ -1342,42 +1432,43 @@ impl Node {
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context. Use
-    /// [`Self::compile_and_load`] there, or move this call to
-    /// `tokio::task::spawn_blocking`.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     #[cfg(feature = "beam")]
     pub fn compile_and_load_blocking(
         &self,
         src: &str,
         timeout: Duration,
     ) -> Result<String, CompileError> {
-        let deadline = BlockingDeadline::new(timeout);
-        let eval = |stage: CompileStage, args: Vec<Term>| {
-            let (module, function) = stage.mfa();
-            self.eval_blocking_raw_terms(
-                module,
-                function,
-                args.iter().map(OffHeapTerm::detach).collect(),
-                deadline,
-            )
-            .map_err(|source| CompileError::Eval {
-                stage: stage.label(),
-                source,
-            })
-        };
+        crate::blocking::run(|| {
+            let deadline = BlockingDeadline::new(timeout);
+            let eval = |stage: CompileStage, args: Vec<Term>| {
+                let (module, function) = stage.mfa();
+                self.eval_blocking_raw_terms(
+                    module,
+                    function,
+                    args.iter().map(OffHeapTerm::detach).collect(),
+                    deadline,
+                )
+                .map_err(|source| CompileError::Eval {
+                    stage: stage.label(),
+                    source,
+                })
+            };
 
-        let scanned = eval(CompileStage::Scan, vec![compile_source_chars(src)])?;
-        let tokens = compile_scan_result(&scanned)?;
-        let mut forms = Vec::new();
-        for form_tokens in compile_form_tokens(&tokens) {
-            let parsed = eval(CompileStage::Parse, vec![form_tokens])?;
-            forms.push(compile_parse_result(&parsed)?);
-        }
-        let compiled = eval(CompileStage::Compile, compile_forms_args(forms))?;
-        let (module, beam, name) = compile_result(&compiled)?;
-        let loaded = eval(CompileStage::Load, vec![module, beam])?;
-        validate_loaded_module(&loaded, &name)?;
-        Ok(name)
+            let scanned = eval(CompileStage::Scan, vec![compile_source_chars(src)])?;
+            let tokens = compile_scan_result(&scanned)?;
+            let mut forms = Vec::new();
+            for form_tokens in compile_form_tokens(&tokens) {
+                let parsed = eval(CompileStage::Parse, vec![form_tokens])?;
+                forms.push(compile_parse_result(&parsed)?);
+            }
+            let compiled = eval(CompileStage::Compile, compile_forms_args(forms))?;
+            let (module, beam, name) = compile_result(&compiled)?;
+            let loaded = eval(CompileStage::Load, vec![module, beam])?;
+            validate_loaded_module(&loaded, &name)?;
+            Ok(name)
+        })
     }
 
     /// Call an existing process and decode its reply.
@@ -1461,48 +1552,50 @@ impl Node {
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context. Use
-    /// [`Self::call`] there, or move this call to `tokio::task::spawn_blocking`.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn call_blocking<R: Request>(
         &self,
         to: impl IntoNodeDest,
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
-        let deadline = BlockingDeadline::new(timeout);
-        let dest = self
-            .resolve_dest_blocking(to.into_node_dest())
-            .map_err(CallError::Destination)?;
-        let alias = self.eval.mint_alias();
-        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
-        let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
-        let (sender, rx) = blocking_call_completion_channel();
-        if let Err(error) =
-            self.eval
-                .try_request_call(alias, sender, dest, OffHeapTerm::detach(&envelope))
-        {
-            cancellation.disarm();
-            return Err(CallError::Dispatch(error));
-        }
+        crate::blocking::run(|| {
+            let deadline = BlockingDeadline::new(timeout);
+            let dest = self
+                .resolve_dest_blocking(to.into_node_dest())
+                .map_err(CallError::Destination)?;
+            let alias = self.eval.mint_alias();
+            let mut cancellation = self.eval.cancel_on_drop(alias.clone());
+            let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
+            let (sender, rx) = blocking_call_completion_channel();
+            if let Err(error) =
+                self.eval
+                    .try_request_call(alias, sender, dest, OffHeapTerm::detach(&envelope))
+            {
+                cancellation.disarm();
+                return Err(CallError::Dispatch(error));
+            }
 
-        match deadline.recv(&rx) {
-            Ok(Ok(reply)) => {
-                cancellation.disarm();
-                decode_call_reply::<R::Reply>(reply.as_term())
+            match deadline.recv(&rx) {
+                Ok(Ok(reply)) => {
+                    cancellation.disarm();
+                    decode_call_reply::<R::Reply>(reply.as_term())
+                }
+                Ok(Err(reason)) => {
+                    cancellation.disarm();
+                    Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    cancellation.cancel();
+                    Err(CallError::Timeout)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    cancellation.cancel();
+                    Err(CallError::Closed)
+                }
             }
-            Ok(Err(reason)) => {
-                cancellation.disarm();
-                Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                cancellation.cancel();
-                Err(CallError::Timeout)
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                cancellation.cancel();
-                Err(CallError::Closed)
-            }
-        }
+        })
     }
 
     /// Send the same request to every destination and gather the outcomes under
@@ -1546,7 +1639,7 @@ impl Node {
 
     /// The thread-tier twin of [`Self::multi_call`]: scatter the same `req` to
     /// every dest and gather the replies from the calling thread, bounded by a
-    /// single shared `timeout`. Call it from an ordinary OS thread, like
+    /// single shared `timeout`. It follows the same runtime-context contract as
     /// [`Self::call_blocking`].
     ///
     /// Runtime-free, mirroring `call_blocking`: it issues each request through
@@ -1557,7 +1650,21 @@ impl Node {
     /// corresponding outcome. Once the method returns, each unfinished reply
     /// alias has been unregistered and a late reply is discarded. Completed
     /// reply aliases finish normally and are not cancelled.
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn multi_call_blocking<R: Request + Clone>(
+        &self,
+        dests: impl IntoIterator<Item = impl IntoNodeDest>,
+        req: R,
+        timeout: Duration,
+    ) -> Vec<MultiCallOutcome<R::Reply>> {
+        crate::blocking::run(|| self.multi_call_blocking_inner(dests, req, timeout))
+    }
+
+    fn multi_call_blocking_inner<R: Request + Clone>(
         &self,
         dests: impl IntoIterator<Item = impl IntoNodeDest>,
         req: R,
@@ -1679,8 +1786,8 @@ impl Node {
             .map_err(SendError::Dispatch)
     }
 
-    /// Send `msg` from an ordinary OS thread, waiting only for VM ingress
-    /// capacity. The message is fire-and-forget once queued.
+    /// Send `msg` synchronously, waiting only for VM ingress capacity. The
+    /// message is fire-and-forget once queued.
     ///
     /// Process handles, local names, and `{Name, Node}` destinations are
     /// supported. Global and `via` names require the async resolver and return
@@ -1688,16 +1795,18 @@ impl Node {
     ///
     /// # Panics
     ///
-    /// Panics when called from a Tokio async execution context. Use
-    /// [`Self::send`] there.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn send_blocking(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
-        let term = OffHeapTerm::detach(&encode_owned_to_term(msg)).into_term();
-        let dest = self
-            .resolve_dest_blocking(to.into_node_dest())
-            .map_err(SendError::Destination)?;
-        self.eval
-            .send_blocking(dest, term)
-            .map_err(SendError::Dispatch)
+        crate::blocking::run(|| {
+            let term = OffHeapTerm::detach(&encode_owned_to_term(msg)).into_term();
+            let dest = self
+                .resolve_dest_blocking(to.into_node_dest())
+                .map_err(SendError::Destination)?;
+            self.eval
+                .send_blocking(dest, term)
+                .map_err(SendError::Dispatch)
+        })
     }
 
     /// The default bound on a `{global,_}`/`{via,_,_}` resolver eval for a
@@ -1795,7 +1904,12 @@ impl Node {
             .await
     }
 
-    /// Blocking twin of [`Self::spawn_gen_server`] for ordinary OS threads.
+    /// Blocking twin of [`Self::spawn_gen_server`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn spawn_gen_server_blocking<G>(
         &self,
         init_args: EtfTerm,
@@ -1803,7 +1917,9 @@ impl Node {
     where
         G: GenServer + 'static,
     {
-        self.spawn_gen_server_with_registration_blocking::<G>(None, init_args)
+        crate::blocking::run(|| {
+            self.spawn_gen_server_with_registration_blocking::<G>(None, init_args)
+        })
     }
 
     /// Spawn a native Rust gen_server `G` registered under `name`.
@@ -1820,6 +1936,11 @@ impl Node {
     }
 
     /// Blocking twin of [`Self::spawn_named_gen_server`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn spawn_named_gen_server_blocking<G>(
         &self,
         name: Atom,
@@ -1828,7 +1949,9 @@ impl Node {
     where
         G: GenServer + 'static,
     {
-        self.spawn_gen_server_with_registration_blocking::<G>(Some(name), init_args)
+        crate::blocking::run(|| {
+            self.spawn_gen_server_with_registration_blocking::<G>(Some(name), init_args)
+        })
     }
 
     /// Spawn a [`TypedGenServer`] whose callbacks receive decoded protocol
@@ -1847,8 +1970,12 @@ impl Node {
             .await
     }
 
-    /// Blocking twin of [`Self::spawn_typed_gen_server`] for ordinary OS
-    /// threads.
+    /// Blocking twin of [`Self::spawn_typed_gen_server`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn spawn_typed_gen_server_blocking<T>(
         &self,
         service: T,
@@ -1856,7 +1983,9 @@ impl Node {
     where
         T: TypedGenServer,
     {
-        self.spawn_typed_gen_server_with_registration_blocking(None, service)
+        crate::blocking::run(|| {
+            self.spawn_typed_gen_server_with_registration_blocking(None, service)
+        })
     }
 
     /// Spawn a typed service registered under `name`.
@@ -1873,6 +2002,11 @@ impl Node {
     }
 
     /// Blocking twin of [`Self::spawn_named_typed_gen_server`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn spawn_named_typed_gen_server_blocking<T>(
         &self,
         name: Atom,
@@ -1881,7 +2015,9 @@ impl Node {
     where
         T: TypedGenServer,
     {
-        self.spawn_typed_gen_server_with_registration_blocking(Some(name), service)
+        crate::blocking::run(|| {
+            self.spawn_typed_gen_server_with_registration_blocking(Some(name), service)
+        })
     }
 
     /// Spawn a typed service that can compact its state while hibernating.
@@ -1908,8 +2044,12 @@ impl Node {
             .await
     }
 
-    /// Blocking twin of [`Self::spawn_hibernating_typed_gen_server`] for
-    /// ordinary OS threads.
+    /// Blocking twin of [`Self::spawn_hibernating_typed_gen_server`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn spawn_hibernating_typed_gen_server_blocking<T>(
         &self,
         service: T,
@@ -1918,11 +2058,13 @@ impl Node {
     where
         T: TypedHibernate,
     {
-        self.spawn_hibernating_typed_gen_server_with_registration_blocking(
-            None,
-            service,
-            hibernate_after,
-        )
+        crate::blocking::run(|| {
+            self.spawn_hibernating_typed_gen_server_with_registration_blocking(
+                None,
+                service,
+                hibernate_after,
+            )
+        })
     }
 
     /// Spawn a hibernating typed service registered under `name`.
@@ -1944,6 +2086,11 @@ impl Node {
     }
 
     /// Blocking twin of [`Self::spawn_named_hibernating_typed_gen_server`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn spawn_named_hibernating_typed_gen_server_blocking<T>(
         &self,
         name: Atom,
@@ -1953,11 +2100,13 @@ impl Node {
     where
         T: TypedHibernate,
     {
-        self.spawn_hibernating_typed_gen_server_with_registration_blocking(
-            Some(name),
-            service,
-            hibernate_after,
-        )
+        crate::blocking::run(|| {
+            self.spawn_hibernating_typed_gen_server_with_registration_blocking(
+                Some(name),
+                service,
+                hibernate_after,
+            )
+        })
     }
 
     async fn spawn_gen_server_with_registration<G>(
@@ -2226,16 +2375,23 @@ impl Node {
         })
     }
 
-    /// Blocking twin of [`Self::spawn_supervisor`] for ordinary OS threads.
+    /// Blocking twin of [`Self::spawn_supervisor`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn spawn_supervisor_blocking(
         &self,
         spec: SupervisorSpec,
     ) -> Result<SupervisorHandle, SpecError> {
-        self.spawn_supervisor_leased_blocking(spec)
-            .map(|(lease, control)| SupervisorHandle {
-                process: self.assume_pid_scope(lease.claim()),
-                control,
-            })
+        crate::blocking::run(|| {
+            self.spawn_supervisor_leased_blocking(spec)
+                .map(|(lease, control)| SupervisorHandle {
+                    process: self.assume_pid_scope(lease.claim()),
+                    control,
+                })
+        })
     }
 
     fn spawn_supervisor_leased_blocking(
@@ -2300,12 +2456,19 @@ impl Node {
         Ok(self.assume_pid_scope(lease.claim()))
     }
 
-    /// Blocking twin of [`Self::spawn_process`] for ordinary OS threads.
+    /// Blocking twin of [`Self::spawn_process`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn spawn_process_blocking<H: ProcessHome>(
         &self,
         spec: ProcessSpec<H>,
     ) -> Result<ProcessHandle, SpawnProcessError> {
-        H::spawn_leased_blocking(self, spec).map(|lease| self.assume_pid_scope(lease.claim()))
+        crate::blocking::run(|| {
+            H::spawn_leased_blocking(self, spec).map(|lease| self.assume_pid_scope(lease.claim()))
+        })
     }
 
     /// Push a built spawn factory through [`SpawnChildRequest`] and block for
@@ -3122,12 +3285,14 @@ impl BlockingImportHost for Node {
         args: &[Term],
         timeout: Duration,
     ) -> Result<Term, ImportError> {
-        // Detach the wrapper-built arg terms off-heap before handing them to the
-        // scheduler thread (the boundary-detach discipline).
-        let detached: Vec<OffHeapTerm> = args.iter().map(OffHeapTerm::detach).collect();
-        let deadline = BlockingDeadline::new(timeout);
-        self.eval_blocking_detached_terms(reg.module, reg.function, detached, deadline)
-            .map_err(|error| eval_error_to_import(error, reg))
+        crate::blocking::run(|| {
+            // Detach the wrapper-built arg terms off-heap before handing them to the
+            // scheduler thread (the boundary-detach discipline).
+            let detached: Vec<OffHeapTerm> = args.iter().map(OffHeapTerm::detach).collect();
+            let deadline = BlockingDeadline::new(timeout);
+            self.eval_blocking_detached_terms(reg.module, reg.function, detached, deadline)
+                .map_err(|error| eval_error_to_import(error, reg))
+        })
     }
 }
 

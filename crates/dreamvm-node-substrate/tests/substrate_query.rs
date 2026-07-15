@@ -319,7 +319,7 @@ fn pid_queries_follow_the_target_to_its_resident_scheduler() {
     query_tx
         .send(SubstrateQuery::ProcessSummary {
             pid: target.clone(),
-            reply: summary_tx,
+            reply: summary_tx.into(),
         })
         .expect("primary scheduler query lane remains open");
     assert!(
@@ -443,7 +443,9 @@ fn memory_query_aggregates_every_scheduler_table() {
     let (reply, reply_rx) = channel();
     schedulers[0]
         .substrate_query_sender()
-        .send(SubstrateQuery::Memory { reply })
+        .send(SubstrateQuery::Memory {
+            reply: reply.into(),
+        })
         .expect("primary query lane remains open");
 
     // The first pass turns the public query into one local contribution per
@@ -481,7 +483,9 @@ fn memory_query_does_not_return_a_partial_total_after_sibling_shutdown() {
     let (reply, reply_rx) = channel();
     schedulers[0]
         .substrate_query_sender()
-        .send(SubstrateQuery::Memory { reply })
+        .send(SubstrateQuery::Memory {
+            reply: reply.into(),
+        })
         .expect("primary query lane remains open");
     schedulers[0].run_one();
 

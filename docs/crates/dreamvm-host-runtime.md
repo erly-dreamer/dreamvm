@@ -366,14 +366,20 @@ load can still have installed the module before its reply was dropped. Sends
 complete once the scheduler accepts the message; they do not wait for the
 receiver to consume it.
 
-The blocking call, eval, source-compilation, lifecycle, and spawn variants park
-the calling OS thread and must not run on a Tokio worker. Blocking calls, evals,
-and source compilation require an explicit deadline. Calls unregister their
-reply alias on timeout; eval and compilation also kill the active transient
-runner. Async start, stop, and spawn operations await the scheduler directly. A
-spawn request retains cleanup ownership until initialization succeeds and the
-caller claims the child, so cancelling the future cannot leave an unowned
-process behind.
+The blocking call, eval, source-compilation, introspection, lifecycle, and spawn
+variants park their calling thread. They run directly on ordinary OS threads
+and in `tokio::task::spawn_blocking`. A direct call from a multi-thread Tokio
+task uses `block_in_place` so another worker can drive the executor; the async
+sibling is still preferable because the rest of that task pauses. A direct
+call on a current-thread runtime panics, as does a call from a DREAM scheduler
+slot or fiber. Blocking calls, evals, and source compilation require an
+explicit deadline. Calls unregister their reply alias on timeout; eval and
+compilation also kill the active transient runner. Async start, stop, and spawn
+operations await the scheduler directly. A spawn request retains cleanup
+ownership until initialization succeeds and the caller claims the child, so
+cancelling the future cannot leave an unowned process behind.
+Process and memory introspection use async names by default and reserve
+explicit `_blocking` twins for synchronous hosts.
 
 `SchedulerRuntime::quiesce` fences work already accepted on the same HostOp
 lane and drives finite runnable work until the scheduler reports drained.

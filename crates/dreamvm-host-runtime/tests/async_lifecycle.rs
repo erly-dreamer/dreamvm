@@ -24,11 +24,9 @@ impl Drop for DropSignal {
 async fn wait_until_reaped(node: Node, process: ProcessHandle) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let node = node.clone();
-            let process = process.clone();
-            let summary = tokio::task::spawn_blocking(move || node.process_summary(&process))
+            let summary = node
+                .process_summary(&process)
                 .await
-                .expect("query task runs")
                 .expect("process belongs to this VM");
             if summary.is_none() {
                 break;

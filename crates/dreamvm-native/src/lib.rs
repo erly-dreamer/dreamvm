@@ -630,8 +630,9 @@ pub mod introspection {
     //! [`ProcessHandle::summary`](crate::process::ProcessHandle::summary) reads
     //! one process. [`Node::memory_stats`](crate::process::Node::memory_stats)
     //! reads process-tier totals for the VM. Both ask the scheduler for a
-    //! point-in-time value; neither exposes scheduler-owned tables directly.
-    //! Rust-owned heap memory is not included.
+    //! point-in-time value without blocking the caller's async task; explicit
+    //! `_blocking` twins are available to synchronous hosts. Neither exposes
+    //! scheduler-owned tables directly. Rust-owned heap memory is not included.
     pub use dreamvm_bif_traits::{MemoryStats, ProcessSummary};
     pub use dreamvm_host_runtime::IntrospectionError;
 }

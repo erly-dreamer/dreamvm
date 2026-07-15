@@ -312,7 +312,7 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
 
     unrelated
         .node()
-        .memory_stats()
+        .memory_stats_blocking()
         .expect("an unrelated VM stays live during failed boot cleanup");
     unrelated.stop_blocking();
 

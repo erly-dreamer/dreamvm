@@ -69,6 +69,12 @@ signal handlers, or start an OTP application controller.
 scheduler thread. See [Shut down explicitly](#shut-down-explicitly) for the
 limits of that drain.
 
+All `*_blocking` methods run directly on ordinary OS threads and in
+`tokio::task::spawn_blocking`. A direct call from a multi-thread Tokio task
+hands its worker off, but prefer the async method so the rest of the task can
+continue. A direct call on a current-thread runtime panics. DREAM scheduler
+slots and fibers reject blocking calls and use their scheduler-aware methods.
+
 ## Add BEAM modules during development
 
 This section requires the default `beam` feature.
@@ -134,10 +140,11 @@ completed. If cancellation races with the final load, the module may already be
 installed. `CompileError::Compiler` retains OTP's error and warning terms.
 
 On an ordinary OS thread, use `compile_and_load_blocking` with the same explicit
-pipeline timeout. It panics if called from a Tokio task. Both methods run OTP's
-compiler modules inside DREAM; they do not invoke `erlc` or start another VM. The
-[interop testing example](../../examples/interop-testing/) uses this path for a
-small module created during a test.
+pipeline timeout. In async code, prefer `compile_and_load`; use
+`tokio::task::spawn_blocking` when synchronous composition is required. Both
+methods run OTP's compiler modules inside DREAM; they do not invoke `erlc` or
+start another VM. The [interop testing example](../../examples/interop-testing/)
+uses this path for a small module created during a test.
 
 Adding modules to the code path does not start the applications that own them.
 Name the application when the VM should boot it before returning:

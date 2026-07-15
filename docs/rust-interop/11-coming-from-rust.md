@@ -232,8 +232,11 @@ behavior.
 ## Use async and blocking APIs in the right place
 
 `Vm::start`, `Node::spawn_*`, calls, sends, and `Vm::stop` have async
-forms for Tokio tasks. Their `*_blocking` twins are for ordinary OS threads.
-Do not call a blocking twin from a Tokio worker.
+forms for Tokio tasks. Their `*_blocking` twins run directly on ordinary OS
+threads and in `tokio::task::spawn_blocking`. A direct multi-thread Tokio call
+hands its worker off, but the rest of that task remains paused, so prefer the
+async form. A direct current-thread-runtime call panics. DREAM scheduler slots
+and fibers must use their scheduler-aware operations instead.
 
 By default DREAM owns a Tokio runtime for typed services and async process
 homes. An async application can lend its existing runtime:

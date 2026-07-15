@@ -90,7 +90,11 @@ fn assert_started(rx: &Receiver<Event>, expected: &[(&'static str, usize)]) {
 
 fn wait_until_dead(handle: &ProcessHandle) {
     for _ in 0..200 {
-        if handle.summary().expect("query supervisor").is_none() {
+        if handle
+            .summary_blocking()
+            .expect("query supervisor")
+            .is_none()
+        {
             return;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -266,7 +270,10 @@ fn an_exit_from_an_unrelated_linked_process_does_not_stop_the_supervisor() {
 
     std::thread::sleep(Duration::from_millis(30));
     assert!(
-        supervisor.summary().expect("query supervisor").is_some(),
+        supervisor
+            .summary_blocking()
+            .expect("query supervisor")
+            .is_some(),
         "OTP supervisors ignore trapped EXITs from pids outside their child set"
     );
     assert_eq!(child_generation.load(Ordering::SeqCst), 1);

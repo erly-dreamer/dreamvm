@@ -186,11 +186,13 @@ keeps its specification in the stopped state, so it can be restarted or
 deleted. A temporary child removes itself when terminated. Delete rejects a
 running child; this makes an accidental loss of supervision state visible.
 
-The blocking methods have the same names with a `_blocking` suffix. Use them
-from ordinary threads, not from a Tokio task. Once the supervisor has accepted
-a state-changing async command, dropping that future does not undo the
-operation. Read `children()` when cancelled application work needs to reconcile
-its view.
+The blocking methods have the same names with a `_blocking` suffix. They run
+directly on ordinary threads and in `tokio::task::spawn_blocking`. A direct
+multi-thread Tokio call hands its worker off, but prefer the async method so the
+rest of the task can continue; a current-thread runtime panics. Once the
+supervisor has accepted a state-changing async command, dropping that future
+does not undo the operation. Read `children()` when cancelled application work
+needs to reconcile its view.
 
 ## Continue from here
 

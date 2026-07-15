@@ -452,7 +452,10 @@ const BLOCKING_TWINS: &[&str] = &[
     "call_blocking",
     "compile_and_load_blocking",
     "eval_blocking",
+    "memory_stats_blocking",
+    "process_summary_blocking",
     "send_blocking",
+    "summary_blocking",
     "multi_call_blocking",
 ];
 
@@ -683,6 +686,11 @@ mod tests {
         assert!(
             fires(pos_compile, "DVM-L020"),
             "compile_and_load_blocking in async must fire"
+        );
+        let pos_introspection = r#"async fn f(node: Node) { node.memory_stats_blocking(); }"#;
+        assert!(
+            fires(pos_introspection, "DVM-L020"),
+            "memory_stats_blocking in async must fire"
         );
         // Negative: the blocking twin on the thread tier (a plain sync fn) is fine.
         let neg = r#"fn f(env: E) { env.call_blocking(x); }"#;

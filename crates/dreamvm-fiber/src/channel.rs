@@ -295,6 +295,12 @@ fn install_inner(resume: Resume, reply_scope: Option<ReplyScope>) {
     });
 }
 
+/// Whether the current thread is polling a DREAM fiber.
+#[doc(hidden)]
+pub fn is_installed() -> bool {
+    FIBER_CHANNEL.with(|c| c.borrow().is_some())
+}
+
 /// Verb side: clone the VM identity installed for this poll.
 #[doc(hidden)]
 pub fn reply_scope() -> Option<ReplyScope> {

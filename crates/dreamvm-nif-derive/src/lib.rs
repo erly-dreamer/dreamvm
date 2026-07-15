@@ -1761,7 +1761,7 @@ fn expand_beam_module(
                 #[doc = concat!("Call [`", stringify!(#fn_name),
                     "`] from a blocking OS thread.")]
                 #[doc = ""]
-                #[doc = "The timeout bounds VM execution and the reply wait. Do not call this function from a Tokio worker or DREAM scheduler thread."]
+                #[doc = "The timeout bounds VM execution and the reply wait. Ordinary OS threads and `tokio::task::spawn_blocking` are supported. A direct call from a multi-thread Tokio task hands off its worker; a current-thread runtime or DREAM scheduler/fiber panics. Prefer the async or fiber wrapper in those contexts."]
                 #fn_vis fn #blocking_fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
                     host: &__H,
                     #(#blocking_arg_decls,)*

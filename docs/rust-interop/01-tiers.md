@@ -121,7 +121,9 @@ let worker = node.spawn_process_blocking(spec)?;
 
 `ThreadCtx::recv` blocks only that process's thread.
 `ThreadCtx::recv_timeout` adds a deadline, and `try_recv` polls queued work.
-Blocking `Node` calls and sends also belong on ordinary OS threads.
+Blocking `Node` calls and sends run directly on this thread home. From an async
+host, prefer their async siblings or move synchronous composition to
+`tokio::task::spawn_blocking`.
 
 Each live thread process consumes one permit from
 `VmConfig::thread_ceiling`. Once the ceiling is reached, spawning another

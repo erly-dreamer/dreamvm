@@ -37,6 +37,12 @@
 //! [`VmConfig::tokio_handle`]; that runtime must outlive the [`Vm`]. DREAM
 //! does not replace the host's global allocator.
 //!
+//! `Vm::start_blocking` and `Vm::stop_blocking` run directly on ordinary OS
+//! threads and in `tokio::task::spawn_blocking`. A direct call from a
+//! multi-thread Tokio task hands its worker off for the duration. A direct call
+//! on a current-thread runtime, DREAM scheduler slot, or fiber panics. Prefer
+//! [`Vm::start`] and [`Vm::stop`] in async code.
+//!
 //! # Limits
 //!
 //! - Multiple local VMs may coexist in one process, but this does not configure
@@ -719,14 +725,21 @@ impl Vm {
     /// # Errors
     ///
     /// Returns the same [`BootError`] variants as [`Self::start`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while boot runs.
     pub fn start_blocking(config: VmConfig) -> Result<Self, BootError> {
-        check_panic_strategy(cfg!(panic = "abort"))?;
-        let (runtime, child_commands) = Self::boot(&config)?;
+        crate::blocking::run(|| {
+            check_panic_strategy(cfg!(panic = "abort"))?;
+            let (runtime, child_commands) = Self::boot(&config)?;
 
-        Ok(Self {
-            runtime,
-            shutdown_timeout: config.shutdown_timeout,
-            _child_commands: child_commands,
+            Ok(Self {
+                runtime,
+                shutdown_timeout: config.shutdown_timeout,
+                _child_commands: child_commands,
+            })
         })
     }
 
@@ -860,8 +873,13 @@ impl Vm {
 
     /// Perform the same bounded drain as [`Self::stop`] and block until the
     /// scheduler thread has joined.
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while shutdown runs.
     pub fn stop_blocking(mut self) -> ShutdownOutcome {
-        self.runtime.shutdown_with_timeout(self.shutdown_timeout)
+        crate::blocking::run(|| self.runtime.shutdown_with_timeout(self.shutdown_timeout))
     }
 }
 

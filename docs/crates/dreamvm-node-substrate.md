@@ -102,10 +102,12 @@ the same fail-closed rule. Process and port records come from their owning
 scheduler and are ordered globally. System info and ETS snapshot the shared
 environment once; the ETS fan-out is an availability barrier rather than N
 copies of the same registry. `QueryHandle` exposes the fallible process-summary
-and node-wide memory subset to off-VM SDK consumers.
+and node-wide memory subset to off-VM SDK consumers, with async methods and
+explicit `_blocking` twins.
 
-The waiting side must not be the scheduler thread. Production callers use a
-separate host or application thread, leaving the scheduler free to answer.
+An async wait suspends its caller. The waiting side of a blocking query must
+not be the scheduler thread; production callers use a separate host or
+application thread, leaving the scheduler free to answer.
 Most host-facing trait reads degrade conservatively during shutdown: liveness
 assumes alive, an unresolved name becomes `None`, and collection reads become
 empty. `QueryHandle` instead returns `QueryError::SchedulerStopped`. Forwarding
