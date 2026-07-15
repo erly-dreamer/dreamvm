@@ -207,6 +207,20 @@ fn typed_dirty_byte_count(bytes: Bytes, _cancel: CancelToken) -> u64 {
     bytes.len() as u64
 }
 
+/// Byte-list protocols use their own explicit facade type at a typed boundary;
+/// the owned binary contract remains `Bytes`.
+#[bif(
+    module = "native_sdk_byte_list_contract",
+    name = "reverse",
+    arity = 1,
+    cost = 1
+)]
+fn reverse_byte_list(value: ByteList) -> ByteList {
+    let mut value = value.into_vec();
+    value.reverse();
+    value.into()
+}
+
 /// Configure an application archive using only the one-dependency SDK facade.
 /// The bytes are the canonical archive emitted by DREAM's assembly tooling.
 pub fn configure_application_bundle(

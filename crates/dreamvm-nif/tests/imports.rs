@@ -20,7 +20,7 @@ use dreamvm_nif::imports::{
     AsyncImportHost, BeamImportRegistration, BlockingImportHost, FiberImportHost,
     ImportTargetStatus, InlineImportHost, NativeImportState, registered_imports,
 };
-use dreamvm_nif::{ImportError, OwnedTerm, TermRef, beam_module, encode_to_term};
+use dreamvm_nif::{ByteList, ImportError, OwnedTerm, TermRef, beam_module, encode_to_term};
 
 // The imported surface: an isolated import and an inline import.
 #[beam_module("arith")]
@@ -30,6 +30,9 @@ mod arith {
 
     #[import(inline)]
     pub(super) fn double(x: i64) -> i64;
+
+    #[import]
+    pub(super) fn byte_count(values: ByteList) -> u64;
 }
 
 #[allow(non_snake_case)]
@@ -71,6 +74,10 @@ impl BlockingImportHost for MockHost {
             ("arith", "double") => {
                 let x: i64 = TermRef::new(&args[0]).decode().unwrap();
                 Ok(encode_to_term(&(x * 2)))
+            }
+            ("arith", "byte_count") => {
+                let values: ByteList = TermRef::new(&args[0]).decode().unwrap();
+                Ok(encode_to_term(&(values.len() as u64)))
             }
             _ => Err(ImportError::Undef {
                 module: reg.module.to_string(),
@@ -164,6 +171,15 @@ fn blocking_import_round_trips_through_the_host() {
         5
     );
     assert_eq!(arith::double(&InlineHost, 21).unwrap(), 42);
+    assert_eq!(
+        arith::byte_count_blocking(
+            &host,
+            ByteList::from(vec![1, 2, 3]),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap(),
+        3
+    );
 }
 
 #[test]
@@ -236,8 +252,12 @@ fn imports_reach_the_inventory_set() {
     found.sort();
     assert_eq!(
         found,
-        vec![("arith", "add", 2, false), ("arith", "double", 1, true)],
-        "both imports must be collected, with add=eval and double=inline"
+        vec![
+            ("arith", "add", 2, false),
+            ("arith", "byte_count", 1, false),
+            ("arith", "double", 1, true),
+        ],
+        "all imports must be collected with their declared execution mode"
     );
 }
 

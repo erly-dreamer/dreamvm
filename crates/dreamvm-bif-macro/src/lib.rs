@@ -94,6 +94,7 @@ use proc_macro2::{Group, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
+use syn::visit::Visit;
 use syn::{
     Expr, ExprLit, FnArg, Ident, ItemFn, Lit, Meta, MetaNameValue, Pat, PatIdent, ReturnType,
     Token, Type, parse_macro_input,
@@ -662,6 +663,15 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         }
     }
 
+    for ty in &erlang_param_types {
+        if contains_vec_u8(ty) {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "a typed BIF argument containing `Vec<u8>` is ambiguous: it decodes a BEAM list, not a binary; use `ByteList` for an intentional byte list or `Bytes` for binary data",
+            ));
+        }
+    }
+
     let orig_name = &user_fn.sig.ident;
     let inner_name = format_ident!("{}_inner", orig_name);
     let wrapper_name = format_ident!("{}_bif", orig_name);
@@ -684,6 +694,15 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             Some(ty) => !is_raw_term_type(ty),
             None => true,
         };
+    if typed_return
+        && let Some(ty) = return_value_type(&user_fn.sig.output)
+        && contains_vec_u8(ty)
+    {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "a typed BIF return containing `Vec<u8>` is ambiguous: it encodes a BEAM list, not a binary; use `ByteList` for an intentional byte list or `Bytes` for binary data",
+        ));
+    }
     if typed_return && let Some(ty @ Type::Reference(_)) = return_value_type(&user_fn.sig.output) {
         return Err(syn::Error::new_spanned(
             ty,
@@ -1306,7 +1325,7 @@ impl DirtyReturnMode {
 /// 1. Decodes each Erlang argument to its declared owned type via
 ///    [`dreamvm_nif::Decode`] **on the scheduler thread**, before any thread
 ///    handoff. A decode failure short-circuits to `error:badarg`. Owned values
-///    (`Vec<u8>`, `String`, `i64`, ...) are `Send + 'static`, so they can cross
+///    (`ByteList`, `Bytes`, `String`, `i64`, ...) are `Send + 'static`, so they can cross
 ///    the thread boundary safely; borrowed parameters are rejected at
 ///    macro-expansion (they alias the input `Term`'s heap backing and cannot
 ///    cross threads).
@@ -1912,6 +1931,57 @@ fn return_value_type(ret: &ReturnType) -> Option<&Type> {
         syn::GenericArgument::Type(ty) => Some(ty),
         _ => None,
     })
+}
+
+fn contains_vec_u8(ty: &Type) -> bool {
+    struct Visitor(bool);
+
+    impl<'ast> Visit<'ast> for Visitor {
+        fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
+            if is_vec_u8(path) {
+                self.0 = true;
+            } else {
+                syn::visit::visit_type_path(self, path);
+            }
+        }
+    }
+
+    let mut visitor = Visitor(false);
+    visitor.visit_type(ty);
+    visitor.0
+}
+
+fn is_vec_u8(path: &syn::TypePath) -> bool {
+    if path.qself.is_some() {
+        return false;
+    }
+
+    let segments = &path.path.segments;
+    let is_standard_vec = match segments.len() {
+        1 => segments[0].ident == "Vec",
+        3 => {
+            (segments[0].ident == "std" || segments[0].ident == "alloc")
+                && segments[1].ident == "vec"
+                && segments[2].ident == "Vec"
+        }
+        _ => false,
+    };
+    if !is_standard_vec {
+        return false;
+    }
+
+    let Some(vec) = segments.last() else {
+        return false;
+    };
+    let syn::PathArguments::AngleBracketed(arguments) = &vec.arguments else {
+        return false;
+    };
+    let Some(syn::GenericArgument::Type(Type::Path(element))) = arguments.args.first() else {
+        return false;
+    };
+    element.qself.is_none()
+        && element.path.segments.len() == 1
+        && element.path.segments[0].ident == "u8"
 }
 
 /// Whether a declared type is the raw VM `Term` escape hatch.

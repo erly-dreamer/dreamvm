@@ -1,0 +1,5 @@
+error: a typed import argument containing `Vec<u8>` is ambiguous: it encodes a BEAM list, not a binary; use `ByteList` for an intentional byte list or `Bytes` for binary data
+ --> tests/ui/import_ambiguous_byte_list_argument.rs:6:23
+  |
+6 |     fn consume(bytes: Vec<u8>);
+  |                       ^^^^^^^

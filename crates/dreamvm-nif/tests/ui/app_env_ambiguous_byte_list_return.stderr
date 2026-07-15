@@ -1,0 +1,5 @@
+error: a typed app-env return containing `Vec<u8>` is ambiguous: it decodes a BEAM list, not a binary; use `ByteList` for an intentional byte list or `Bytes` for binary data
+ --> tests/ui/app_env_ambiguous_byte_list_return.rs:6:25
+  |
+6 |     fn byte_values() -> Vec<u8>;
+  |                         ^^^^^^^

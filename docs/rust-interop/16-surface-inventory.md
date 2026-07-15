@@ -43,19 +43,20 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (174 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (175 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 27 common-path items.
+`use dreamvm_native::prelude::*` names 28 common-path items.
 The named modules below remain the complete facade. The inventory check
 requires every prelude item to have a tiered named-module owner.
 
-### Curated prelude (27 items)
+### Curated prelude (28 items)
 
 - `Atom`
+- `ByteList`
 - `Bytes`
 - `Decode`
 - `DecodeRef`
@@ -89,12 +90,13 @@ requires every prelude item to have a tiered named-module owner.
 | --- | --- |
 | `register_nif_interception` | `dreamvm-code-server` |
 
-### `dreamvm_native::codec` -- tier `candidate` (15 items)
+### `dreamvm_native::codec` -- tier `candidate` (16 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `BeamException` | `dreamvm-nif` |
 | `BigInt` | `dreamvm-nif` |
+| `ByteList` | `dreamvm-nif` |
 | `Bytes` | `dreamvm-nif` |
 | `ConvError` | `dreamvm-nif` |
 | `ConvErrorKind` | `dreamvm-nif` |

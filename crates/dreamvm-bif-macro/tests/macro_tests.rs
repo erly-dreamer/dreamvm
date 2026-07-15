@@ -21,6 +21,8 @@ fn compile_fail_tests() {
     t.compile_fail("tests/compile_fail/dirty_wants_process.rs");
     t.compile_fail("tests/compile_fail/sync_mut_borrow.rs");
     t.compile_fail("tests/compile_fail/sync_borrowed_return.rs");
+    t.compile_fail("tests/compile_fail/ambiguous_byte_list_argument.rs");
+    t.compile_fail("tests/compile_fail/ambiguous_byte_list_return.rs");
 }
 
 #[test]

@@ -67,6 +67,13 @@ decoding long enough to be encoded.
 Mutable borrowed arguments are rejected. Use an owned Rust value when the body
 needs to mutate decoded data.
 
+Use `Bytes` for an owned BEAM binary and `ByteList` for a proper list of byte
+integers. A direct `Vec<u8>` argument or return is rejected at macro expansion
+so the signature cannot silently choose the list shape when the author meant a
+binary. Other `Vec<T>` values remain ordinary proper lists. Because proc macros
+run before type resolution, an opaque alias cannot be inspected; keep these
+wire-shape types visible in the boundary signature.
+
 ### Environment-aware BIFs
 
 An environment-aware BIF prepends `&mut dyn EnvOps` and then uses the same

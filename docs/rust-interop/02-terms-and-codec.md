@@ -127,6 +127,7 @@ returns `ConvErrorKind::UnknownVariant`.
 | `Atom`, `Pid`, `Ref`, `Port` | matching BEAM identity |
 | `String` | UTF-8 binary |
 | `Bytes` | binary |
+| `ByteList` | proper list of byte integers |
 | `Vec<T>` | proper list |
 | `()` | empty tuple `{}` |
 | `(A, ...)` | tuple, for arities 1 through 8 |
@@ -161,6 +162,19 @@ rule applies only to derived structs and named enum payloads.
 let payload = Bytes::from(vec![0x44, 0x52, 0x45, 0x41, 0x4d]);
 ```
 
+When a typed BIF, import, or application-environment signature intentionally
+uses an integer byte list, say so with `ByteList`:
+
+```rust
+fn checksum(values: ByteList) -> u64 {
+    values.iter().map(|byte| u64::from(*byte)).sum()
+}
+```
+
+Those macro-owned signatures reject a direct `Vec<u8>` so a binary/list typo
+is caught where the protocol is declared. `ByteList` keeps the proper-list
+wire shape and offers the same slice and owned-`Vec` access as `Bytes`.
+
 A derived protocol makes an intentional byte list explicit:
 
 ```rust
@@ -172,10 +186,13 @@ struct Payload {
 }
 ```
 
-Without `#[term(byte_list)]`, deriving `Encode` or `Decode` for a field that
-contains `Vec<u8>` reports the binary/list distinction at compile time. The
-marker only acknowledges the list shape; it does not provide another binary
-codec. Nested forms such as `Option<Vec<u8>>` require the same acknowledgement.
+`ByteList` is also available inside a derived protocol. When an existing
+protocol type needs to keep `Vec<u8>`, use the field acknowledgement shown
+above. Without `#[term(byte_list)]`, deriving `Encode` or `Decode` for a field
+that contains `Vec<u8>` reports the binary/list distinction at compile time.
+The marker only acknowledges the list shape; it does not provide another
+binary codec. Nested forms such as `Option<Vec<u8>>` require the same
+acknowledgement.
 
 Read the buffer through `as_slice()`, `AsRef<[u8]>`, or dereferencing. Use
 `into_vec()` when the next operation should take ownership of the bytes.

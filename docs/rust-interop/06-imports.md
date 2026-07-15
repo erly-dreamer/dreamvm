@@ -50,6 +50,12 @@ function, and decodes its return term as `Quote`. Although the declaration says
 `-> Quote`, each generated Rust function returns
 `Result<Quote, ImportError>`.
 
+Binary data uses `Bytes`. An Erlang-style list of integers in the byte range
+uses `ByteList`. The macro rejects direct `Vec<u8>` arguments and returns
+because the Rust type alone too easily looks like a binary buffer while its
+BEAM shape is a proper list. Other `Vec<T>` imports keep the ordinary generic
+list contract.
+
 Use an Elixir module's full atom name, such as `"Elixir.MyApp.Pricing"`. Erlang
 and Gleam modules use their lowercase module atom, such as `"lists"` or
 `"my_app_worker"`. Invalid module names are compile errors. The Rust function

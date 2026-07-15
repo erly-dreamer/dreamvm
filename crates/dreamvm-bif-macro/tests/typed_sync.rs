@@ -3,6 +3,7 @@
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::{BifProcess, EnvOps, SchedulingPolicy};
 use dreamvm_error::{BifDeclaration, Exception, NativeOutcome};
+use dreamvm_nif::ByteList;
 use dreamvm_term::Term;
 
 #[bif(module = "typed_sync_test", name = "add", arity = 2, cost = 1)]
@@ -26,6 +27,18 @@ fn typed_fallible_noop() -> Result<(), Exception> {
 #[bif(module = "typed_sync_test", name = "describe", arity = 1, cost = 1)]
 fn typed_describe(value: &str) -> Result<(String, u64), Exception> {
     Ok((value.to_owned(), value.len() as u64))
+}
+
+#[bif(
+    module = "typed_sync_test",
+    name = "reverse_bytes",
+    arity = 1,
+    cost = 1
+)]
+fn typed_reverse_bytes(value: ByteList) -> ByteList {
+    let mut value = value.into_vec();
+    value.reverse();
+    value.into()
 }
 
 #[bif(module = "typed_sync_test", name = "raw_echo", arity = 1, cost = 1)]
@@ -101,6 +114,19 @@ fn shim_decodes_owned_and_borrowed_arguments_and_encodes_returns() {
     let fields = result.as_tuple().expect("typed tuple return");
     assert_eq!(fields[0].as_binary().expect("string binary"), b"hello");
     assert_eq!(fields[1].as_int(), Some(5));
+
+    let byte_list = Term::cons(
+        Term::int(1),
+        Term::cons(Term::int(2), Term::cons(Term::int(3), Term::nil())),
+    );
+    let reversed = returned(typed_reverse_bytes_shim(&[byte_list]));
+    assert_eq!(
+        reversed,
+        Term::cons(
+            Term::int(3),
+            Term::cons(Term::int(2), Term::cons(Term::int(1), Term::nil())),
+        )
+    );
 
     let unit = returned(typed_noop_shim(&[]));
     assert_eq!(unit.as_tuple(), Some([].as_slice()));

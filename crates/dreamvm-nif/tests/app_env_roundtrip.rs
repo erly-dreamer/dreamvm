@@ -10,7 +10,7 @@ use dreamvm_nif::app_env::{
     AppEnvError, AppEnvHost, AppEnvKeyStatus, AppEnvLookupError, registered_app_env,
     validate_registered_app_env,
 };
-use dreamvm_nif::{Encode, TermBuilder};
+use dreamvm_nif::{ByteList, Encode, TermBuilder};
 
 // The author-facing surface: an application's config, one typed accessor per
 // key. `#[env]` uses the function name as the key; `#[env("db_url")]` overrides.
@@ -21,6 +21,9 @@ mod config {
 
     #[env("db_url")]
     pub(super) fn database() -> String;
+
+    #[env]
+    pub(super) fn byte_values() -> ByteList;
 }
 
 #[allow(non_snake_case)]
@@ -72,9 +75,17 @@ fn accessor_reads_through_and_decodes_typed() {
     let h = host(vec![
         (("skutter", "pool_size"), enc(&16u32)),
         (("skutter", "db_url"), enc(&"postgres://db".to_owned())),
+        (
+            ("skutter", "byte_values"),
+            enc(&ByteList::from(vec![1, 2, 3])),
+        ),
     ]);
     assert_eq!(config::pool_size(&h).unwrap(), 16u32);
     assert_eq!(config::database(&h).unwrap(), "postgres://db");
+    assert_eq!(
+        config::byte_values(&h).unwrap(),
+        ByteList::from(vec![1, 2, 3])
+    );
 }
 
 #[test]

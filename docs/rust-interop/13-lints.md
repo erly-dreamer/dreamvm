@@ -81,7 +81,7 @@ pages are reserved, but `dreamvm lint` does not emit them yet.
 | `DVM-L041` | `env-from-drop` | built in | Process effects reached from a `Drop` implementation. |
 | `DVM-L042` | `resource-in-exit-reason` | catalog only | A resource retained by an exit reason sent to links or monitors. |
 | `DVM-L043` | `await-call-holding-from` | catalog only | An outbound wait while a service still holds an unanswered `ReplyTo`. |
-| `DVM-L050` | `vec-u8-encoded-as-list` | catalog only | `Vec<u8>` encoded as a list when a BEAM binary was intended. |
+| `DVM-L050` | `vec-u8-encoded-as-list` | macro-enforced at typed boundaries; lint catalog only elsewhere | `Vec<u8>` encoded as a list when a BEAM binary was intended. |
 
 Advisory checks are quiet unless `--advisory` is present. They are useful when
 reviewing performance-sensitive code, but their heuristics are not suitable as

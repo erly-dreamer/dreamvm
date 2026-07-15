@@ -97,7 +97,8 @@
 //!
 //! - [`codec`] converts Rust values to and from BEAM terms. Use
 //!   [`Bytes`](crate::codec::Bytes) for binaries; `Vec<u8>` encodes as a BEAM
-//!   list.
+//!   list, with [`ByteList`](crate::codec::ByteList) making that shape explicit
+//!   in typed boundary signatures.
 //! - [`messaging`] provides typed requests, destinations, deliveries, and reply
 //!   capabilities.
 //! - [`process`] provides typed and ETF-level services, supervision, and async,
@@ -192,8 +193,9 @@ pub mod codec {
     //!
     //! `#[derive(Encode, Decode)]` defines a term shape for a Rust type.
     //! `Vec<u8>` follows the generic list encoding; use [`Bytes`] when the
-    //! protocol expects a binary. Derived byte-list fields require
-    //! `#[term(byte_list)]` so the list shape is intentional. [`IoData`]
+    //! protocol expects a binary. Use [`ByteList`] in a typed boundary
+    //! signature, or `#[term(byte_list)]` on a derived field, so the list shape
+    //! is intentional. [`IoData`]
     //! flattens iodata during decode and can move that buffer into [`Bytes`].
     //! [`TermRef`] provides a borrowed view for [`DecodeRef`], while
     //! [`OwnedTerm`] carries an arbitrary detached term across threads or
@@ -210,7 +212,7 @@ pub mod codec {
     //! `'$redacted'`.
     pub use dreamvm_nif::traits::{Decode, DecodeRef, Encode, Inspect};
     pub use dreamvm_nif::{
-        BeamException, BigInt, Bytes, ConvError, ConvErrorKind, ConvErrorPathSegment,
+        BeamException, BigInt, ByteList, Bytes, ConvError, ConvErrorKind, ConvErrorPathSegment,
         ExceptionClass, IoData, OwnedTerm, TermBuilder, TermRef,
     };
     pub use dreamvm_nif_derive::{
@@ -692,7 +694,7 @@ pub mod introspection {
 /// remain available through `bif`, [`embed`], `imports`, [`process`],
 /// [`resources`], and the other named modules.
 pub mod prelude {
-    pub use crate::codec::{Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
+    pub use crate::codec::{ByteList, Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
     pub use crate::embed::{ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{

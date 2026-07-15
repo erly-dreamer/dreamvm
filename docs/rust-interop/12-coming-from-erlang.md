@@ -46,6 +46,7 @@ Some Rust defaults are worth calling out:
 
 - `String` encodes as a UTF-8 binary.
 - `Vec<T>` encodes as a BEAM list, including `Vec<u8>`.
+- `ByteList` explicitly encodes as a BEAM list of byte integers.
 - `Bytes` encodes as a BEAM binary.
 - A typed mailbox stays open to other terms. `TypedGenServer` stops on an
   unknown call and drops unknown casts or info by default; its channel-specific
@@ -53,7 +54,9 @@ Some Rust defaults are worth calling out:
   gets `Delivery::Foreign` and decides explicitly.
 
 A `Vec<u8>` field inside a derived protocol needs `#[term(byte_list)]`. This
-confirms that an Erlang integer list is intended; use `Bytes` for `binary()`.
+confirms that an Erlang integer list is intended. Typed BIF, import, and
+application-environment signatures use `ByteList` for the same list shape;
+use `Bytes` for `binary()`.
 
 See [Terms and codecs](02-terms-and-codec.md) for maps, structs, enums,
 borrowed values, large integers, and error paths.

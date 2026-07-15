@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
 
 use dreamvm_nif::{
-    BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, EncodeExt, IoData, TermRef,
+    BigInt, ByteList, Bytes, ConvError, Decode, DecodeRef, Encode, EncodeExt, IoData, TermRef,
 };
 use dreamvm_term::Term;
 
@@ -366,6 +366,18 @@ fn borrowing_set_round_trips() {
         Bytes::decode(TermRef::new(&rt)),
         Ok(Bytes::from(b"hello".to_vec()))
     );
+}
+
+#[test]
+fn explicit_byte_list_round_trips_as_a_proper_list() {
+    let encoded = ByteList::from(vec![1, 2, 255]).into_term();
+    assert!(!encoded.is_binary());
+    assert_eq!(
+        ByteList::decode(TermRef::new(&encoded)),
+        Ok(ByteList::from(vec![1, 2, 255]))
+    );
+    let binary = Bytes::from(vec![1, 2, 255]).into_term();
+    assert!(ByteList::decode(TermRef::new(&binary)).is_err());
 }
 
 #[test]

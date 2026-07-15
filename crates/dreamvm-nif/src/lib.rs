@@ -27,9 +27,10 @@
 //!
 //! `Vec<T>` is a proper list, tuples retain their arity, `Option<T>` uses the
 //! atom `nil`, and `HashMap`/`BTreeMap` are maps. Binary data uses [`Bytes`] or
-//! borrowed `&[u8]`; `Vec<u8>` remains a list of integers. A derived field
-//! containing `Vec<u8>` requires `#[term(byte_list)]` to make that choice
-//! explicit. [`BigInt`] handles arbitrary-precision integers and [`IoData`]
+//! borrowed `&[u8]`; [`ByteList`] makes a byte-integer list explicit in typed
+//! boundary signatures. A derived field containing `Vec<u8>` requires
+//! `#[term(byte_list)]` to make that choice explicit. [`BigInt`] handles
+//! arbitrary-precision integers and [`IoData`]
 //! flattens iodata while decoding.
 
 extern crate self as dreamvm_nif;
@@ -1098,6 +1099,86 @@ impl Encode for Bytes {
     #[inline]
     fn encode_owned(self, b: &mut TermBuilder) {
         b.produce(Term::binary(self.0))
+    }
+}
+
+/// An owned byte buffer that decodes from / encodes to a BEAM proper list of
+/// integers (`[b0, b1, ...]`).
+///
+/// `ByteList` makes the uncommon byte-list protocol explicit in typed BIF,
+/// import, and application-environment signatures. Use [`Bytes`] when the
+/// wire value is a binary. Ordinary `Vec<T>` remains the generic proper-list
+/// codec; derived fields may instead acknowledge an intentional `Vec<u8>` with
+/// `#[term(byte_list)]`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct ByteList(Vec<u8>);
+
+impl ByteList {
+    /// Copy a byte slice into an owned BEAM byte-list value.
+    #[inline]
+    pub fn copy_from_slice(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+
+    /// View the bytes as a slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Consume into the underlying `Vec<u8>`.
+    #[inline]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl From<Vec<u8>> for ByteList {
+    #[inline]
+    fn from(value: Vec<u8>) -> Self {
+        Self(value)
+    }
+}
+
+impl From<ByteList> for Vec<u8> {
+    #[inline]
+    fn from(value: ByteList) -> Self {
+        value.0
+    }
+}
+
+impl std::ops::Deref for ByteList {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for ByteList {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Decode for ByteList {
+    #[inline]
+    fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
+        Vec::<u8>::decode(t).map(Self)
+    }
+}
+
+impl Encode for ByteList {
+    #[inline]
+    fn encode(&self, b: &mut TermBuilder) {
+        self.0.encode(b)
+    }
+
+    #[inline]
+    fn encode_owned(self, b: &mut TermBuilder) {
+        self.0.encode_owned(b)
     }
 }
 

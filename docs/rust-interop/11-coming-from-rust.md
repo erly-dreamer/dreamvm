@@ -210,6 +210,7 @@ use. There is no second transport format.
 | Rust value | BEAM term |
 | --- | --- |
 | `Vec<T>` | Proper list |
+| `ByteList` | Proper list of byte integers |
 | `Bytes` | Binary |
 | `String` | UTF-8 binary |
 | Tuple | Tuple |
@@ -218,9 +219,11 @@ use. There is no second transport format.
 | Derived struct | Map by default, or a tuple with `#[term(tuple)]` |
 
 `Vec<u8>` follows the generic list rule. Use `Bytes` when the protocol expects
-a binary. A derived field that intentionally represents a byte list uses
-`#[term(byte_list)]`; without it the derive points out the likely binary/list
-mix-up. Borrowed `&[u8]` and `&str` decodes stay tied to the source term; use
+a binary. Use `ByteList` for an intentional integer byte list in a typed BIF,
+import, or application-environment signature. A derived field can use
+`ByteList` or acknowledge an existing `Vec<u8>` with `#[term(byte_list)]`;
+without either, the macro points out the likely binary/list mix-up. Borrowed
+`&[u8]` and `&str` decodes stay tied to the source term; use
 owned values across suspension or thread boundaries.
 
 `#[reply(T)]` associates a request with its reply type. Typed receivers still

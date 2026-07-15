@@ -1,0 +1,5 @@
+error: a typed import return containing `Vec<u8>` is ambiguous: it decodes a BEAM list, not a binary; use `ByteList` for an intentional byte list or `Bytes` for binary data
+ --> tests/ui/import_ambiguous_byte_list_return.rs:6:21
+  |
+6 |     fn produce() -> Vec<u8>;
+  |                     ^^^^^^^

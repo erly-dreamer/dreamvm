@@ -42,8 +42,9 @@ offloaded closure, or another process.
 
 Use an owned type when work crosses that boundary:
 
-- `Bytes` represents an owned BEAM binary. `Vec<u8>` represents a list of byte
-  integers.
+- `Bytes` represents an owned BEAM binary. `ByteList` is the explicit boundary
+  type for a list of byte integers; `Vec<u8>` has the same list wire shape in
+  generic codec use.
 - `String` owns a UTF-8 binary; `&str` borrows one.
 - `OwnedTerm` detaches a term whose application shape is not known.
 - Owned encoding paths can move buffers instead of cloning them. Derived

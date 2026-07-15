@@ -7,6 +7,9 @@
 //! `#[term(default)]` for a map field that should use `Default` when absent.
 //! A field containing `Vec<u8>` must use `#[term(byte_list)]` to confirm that
 //! its wire shape is a list of integers rather than a binary.
+//! `#[beam_module]` and `#[app_env]` declarations use `ByteList` for that
+//! integer-list shape and `Bytes` for a binary; direct `Vec<u8>` boundary types
+//! are rejected with that choice in the diagnostic.
 //!
 //! `#[term(untagged)]` provides a decode-only union of newtype variants. The
 //! variants are tried in declaration order, so their wire shapes should be
@@ -1847,6 +1850,18 @@ fn check_import_signature(f: &ForeignItemFn) -> syn::Result<()> {
     Ok(())
 }
 
+fn reject_ambiguous_byte_list(ty: &Type, boundary: &str, direction: &str) -> syn::Result<()> {
+    if contains_vec_u8(ty) {
+        return Err(syn::Error::new_spanned(
+            ty,
+            format!(
+                "a {boundary} containing `Vec<u8>` is ambiguous: it {direction} a BEAM list, not a binary; use `ByteList` for an intentional byte list or `Bytes` for binary data"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Return the imported function's success type. A declared `Result<T, E>` is
 /// ambiguous at the BEAM boundary: `{:ok, value}` / `{:error, reason}` is a
 /// convention, not a VM-wide contract, so callers must model such replies as a
@@ -1986,6 +2001,9 @@ fn expand_beam_module(
                 syn::FnArg::Receiver(_) => None,
             })
             .collect();
+        for arg in &args {
+            reject_ambiguous_byte_list(&arg.ty, "typed import argument", "encodes")?;
+        }
         let arity = args.len() as u32;
         let arity_usize = args.len();
 
@@ -2006,6 +2024,9 @@ fn expand_beam_module(
             .collect();
 
         let ok_ty = import_return_type(&f.sig.output)?;
+        if let ReturnType::Type(_, ty) = &f.sig.output {
+            reject_ambiguous_byte_list(ty, "typed import return", "decodes")?;
+        }
         let reg_name = format_ident!("{}_{}_IMPORT", rust_fn_str.to_uppercase(), arity);
         let reg_init = quote! {
             dreamvm_nif::imports::BeamImportRegistration {
@@ -2326,6 +2347,7 @@ fn expand_app_env(
         }
         check_env_signature(f)?;
         let ty = env_return_type(f)?;
+        reject_ambiguous_byte_list(ty, "typed app-env return", "decodes")?;
         let type_name = quote!(#ty).to_string();
 
         let reg_name = format_ident!("{}_APP_ENV", fn_str.to_uppercase());

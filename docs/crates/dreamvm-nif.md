@@ -42,7 +42,8 @@ cannot depend on the SDK facade.
   the same bound onto its marker parameter. Redacted inspection fields need no
   codec implementation.
 - `Bytes` is an owned BEAM binary with slice access and an explicit
-  `into_vec` handoff. `Vec<T>`, including `Vec<u8>`, is a proper BEAM list. A
+  `into_vec` handoff. `ByteList` is the corresponding explicit owned proper
+  list of byte integers. `Vec<T>`, including `Vec<u8>`, is a proper BEAM list. A
   derived field containing `Vec<u8>` requires `#[term(byte_list)]` to confirm
   that the integer-list shape is intentional; `Bytes` remains the only owned
   binary codec.
@@ -86,6 +87,7 @@ The derives use these default shapes:
 | Enum unit variant | atom |
 | Enum data variant | tagged tuple |
 | `Vec<T>` | proper list |
+| `ByteList` | proper list of byte integers |
 | `Bytes` | binary |
 | `String` | UTF-8 binary |
 | `()` | empty tuple `{}` |
@@ -99,7 +101,9 @@ used when the wire format is intentionally fixed. The derives reject map
 fields or same-shaped enum variants that resolve to the same wire name.
 `#[term(byte_list)]` is an acknowledgement rather than a conversion: it is
 accepted only on fields containing `Vec<u8>`, whose wire shape remains a proper
-list of integers.
+list of integers. A typed BIF, import, or application-environment declaration
+uses `ByteList` instead; those macro-owned signatures reject direct `Vec<u8>`
+arguments or returns. `Bytes` remains the only owned binary codec.
 
 Inferred names use canonical snake case across codec fields and tags, imports,
 application-environment keys, inspection maps, and resources. Acronyms remain
