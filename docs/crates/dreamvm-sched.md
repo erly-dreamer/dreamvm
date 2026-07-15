@@ -330,6 +330,14 @@ external `Node` lane is bounded; producers await capacity and each scheduler
 pass drains at most one bounded burst. This supplies backpressure without
 blocking a scheduler thread or dropping an effect.
 
+An external-ingress quiescence marker is applied rather than merely consumed.
+At one scheduler it completes after admitted process effects have run. At more
+than one, the marker fans out across the scheduler set; every worker settles,
+and a VM-wide cross-scheduler activity generation starts another round when
+that settling work routed a delivery or migration after an earlier worker had
+already arrived. A stopped worker drops its marker and fails the waiter instead
+of leaving it blocked.
+
 Host calls into BEAM are submitted as typed operations with one-shot replies.
 For a local direct call, the scheduler resolves the destination once, installs
 an off-VM monitor before request delivery, and arbitrates reply against process

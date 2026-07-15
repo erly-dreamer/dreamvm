@@ -209,11 +209,10 @@ impl LiveVm {
     /// Consume work accepted by this test VM before the call and wait until
     /// finite runnable scheduler work and native mailbox delivery quiesce.
     ///
-    /// `LiveVm` currently owns one scheduler, which makes the ingress marker a
-    /// sufficient test boundary. It must not be generalized to a
-    /// multi-scheduler read-after-effect guarantee without an applied-effect
-    /// fence. Parked processes, future timers, and long-lived idle services do
-    /// not hold the barrier open.
+    /// `LiveVm` currently owns one scheduler. The same ingress marker also has
+    /// an applied-quiescence contract when a runtime is wired as a scheduler
+    /// set. Parked processes, future timers, and long-lived idle services do not
+    /// hold the barrier open.
     ///
     /// # Panics
     ///

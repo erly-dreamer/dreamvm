@@ -48,6 +48,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::inbox::{StagedEntry, StagedSignal};
 use crate::inbox_directory::InboxDirectory;
@@ -1824,6 +1825,10 @@ pub struct CrossSchedOutbox {
     /// many such hops per request, so the per-hop park latency compounded into a
     /// stall under load -- the multi-scheduler inbound-IO bug (ADR 0014).
     wake_home: Option<Box<dyn Fn(usize) + Send + Sync>>,
+    /// VM-wide generation advanced whenever this table routes work to a
+    /// sibling. Quiescence fences use stable generations to detect causal work
+    /// sent back to a scheduler that already reached the prior round.
+    activity_generation: Option<Arc<AtomicU64>>,
 }
 
 impl std::fmt::Debug for CrossSchedOutbox {
@@ -1832,6 +1837,15 @@ impl std::fmt::Debug for CrossSchedOutbox {
             .field("home", &self.home)
             .field("siblings", &self.senders.len())
             .finish_non_exhaustive()
+    }
+}
+
+impl CrossSchedOutbox {
+    #[inline]
+    fn record_activity(&self) {
+        if let Some(generation) = &self.activity_generation {
+            generation.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -3013,6 +3027,9 @@ impl ProcessTable {
             // (INSTALL / RESET / PRESERVE) so a tokenless USER send to a
             // migrated-away target RESETS, matching the resident path -- the
             // prior `into_installable_boxed()` collapsed `Nil` to PRESERVE.
+            if let Some(outbox) = &self.cross_sched {
+                outbox.record_activity();
+            }
             producer.stage_message_token(transient, token, priority);
             if let Some(outbox) = &self.cross_sched {
                 outbox.senders[home].send(CrossSchedSignal::Wake {
@@ -3130,6 +3147,9 @@ impl ProcessTable {
                         home as i64,
                         "staged-producer",
                     );
+                }
+                if let Some(outbox) = &self.cross_sched {
+                    outbox.record_activity();
                 }
                 producer.stage_signal(Signal::AliasMsg {
                     alias,
@@ -3419,6 +3439,7 @@ impl ProcessTable {
             senders,
             home_of,
             wake_home: None,
+            activity_generation: None,
         });
         // Stamp this scheduler's home into every timer ref this wheel mints, so a
         // cross-scheduler `cancel_timer` / `read_timer` (issued after the arming
@@ -3427,6 +3448,16 @@ impl ProcessTable {
         // outbox is ever installed, so the wheel keeps `arming_home == None` and
         // the mint shape stays byte-identical.
         self.timers.set_arming_home(home);
+    }
+
+    /// Install the VM-wide cross-scheduler activity generation.
+    ///
+    /// Scheduler-set construction installs one shared counter in every table.
+    /// Bare process-table tests leave it absent.
+    pub fn install_cross_sched_activity_generation(&mut self, generation: Arc<AtomicU64>) {
+        if let Some(outbox) = &mut self.cross_sched {
+            outbox.activity_generation = Some(generation);
+        }
     }
 
     /// Install the shared cross-scheduler inbox directory (decoupled-delivery,
@@ -3556,6 +3587,7 @@ impl ProcessTable {
         if let Some(dir) = &self.inbox_directory
             && is_cross_sched_delivery(&signal)
         {
+            outbox.record_activity();
             self.deliver_cross_sched_via_producer(outbox, dir, signal);
             return true;
         }
@@ -3564,6 +3596,7 @@ impl ProcessTable {
         // drained at the owning scheduler's next slot boundary. Enqueue-then-poke
         // so a woken sibling sees the signal already present. `wake_home` is
         // `None` only in that R2 test, which polls the inbox directly.
+        outbox.record_activity();
         outbox.senders[home].send(signal);
         if let Some(wake) = &outbox.wake_home {
             wake(home);
@@ -3609,6 +3642,7 @@ impl ProcessTable {
             return false;
         };
         if dir.get(target).is_some() && is_cross_sched_delivery(&signal) {
+            outbox.record_activity();
             self.deliver_cross_sched_via_producer(outbox, dir, signal);
             return true;
         }
@@ -4008,6 +4042,7 @@ impl ProcessTable {
         let Some(sender) = outbox.senders.get(home) else {
             return false;
         };
+        outbox.record_activity();
         sender.send(signal);
         // Wake the destination on the proven, always-installed cross-scheduler edge
         // (enqueue-then-signal). `wake_home` is `None` only in the R2 routing unit

@@ -1028,6 +1028,7 @@ impl Scheduler {
 
             let (erl_pid, task) = if let Some(pid) = continuation_pid.take() {
                 let Some(task) = self.pool.get_task_mut(&pid) else {
+                    self.kernel.finish_quiescence_fences();
                     return RunResult::Drained;
                 };
                 (pid, task)
@@ -1103,6 +1104,7 @@ impl Scheduler {
                             if let Some(drain) = self.io.halt_drain.take() {
                                 return RunResult::HaltRequested(drain.code);
                             }
+                            self.kernel.finish_quiescence_fences();
                             return RunResult::Drained;
                         }
                     };

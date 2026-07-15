@@ -445,6 +445,7 @@ fn wire_scheduler_refs(
         .iter()
         .map(|s| s.raw_host_op_sender())
         .collect();
+    let cross_sched_activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     // Install the cross-scheduler outbox on every scheduler's table at N>1.
     // Each scheduler's own home index is its 0-based position; the shared
@@ -467,6 +468,7 @@ fn wire_scheduler_refs(
                 host_op_senders.clone(),
                 notifies.clone(),
                 Arc::clone(home_of),
+                Arc::clone(&cross_sched_activity),
             );
             let senders_for_i = senders.clone();
             let resolver = Arc::clone(home_of);
@@ -475,6 +477,9 @@ fn wire_scheduler_refs(
                 senders_for_i,
                 Box::new(move |pid: &ErlPid| resolver(pid)),
             );
+            sched
+                .process_table_mut()
+                .install_cross_sched_activity_generation(Arc::clone(&cross_sched_activity));
             // Install the shared producer directory + back-fill every process
             // ALREADY resident at wiring time. The spawn-time publish (Part A,
             // `spawn_impl`) only covers processes spawned AFTER a directory is

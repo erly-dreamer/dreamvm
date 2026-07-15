@@ -2129,9 +2129,10 @@ impl Scheduler {
         senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>>,
         notifies: Vec<Arc<tokio::sync::Notify>>,
         home_of: Arc<dyn Fn(&erly_symbols::Pid) -> usize + Send + Sync>,
+        activity_generation: Arc<std::sync::atomic::AtomicU64>,
     ) {
         self.kernel
-            .install_host_op_router(home, senders, notifies, home_of);
+            .install_host_op_router(home, senders, notifies, home_of, activity_generation);
     }
 
     /// Clone the runtime child-spawn request sender.

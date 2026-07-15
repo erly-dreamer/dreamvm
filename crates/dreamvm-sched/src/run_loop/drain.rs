@@ -2164,7 +2164,6 @@ impl Scheduler {
         for op in self.kernel.take_host_ops() {
             self.apply_host_op(op);
         }
-        self.kernel.finish_host_op_pass();
     }
 
     // -----------------------------------------------------------------------
@@ -2266,9 +2265,9 @@ impl Scheduler {
     ///
     /// Called at slot entry from [`Self::run_one`], immediately after
     /// `drain_host_ops`. This provides effect-before-query ordering when both
-    /// operations apply on this scheduler. It does not order a query against
-    /// an earlier effect that the host-op pass routed to another scheduler;
-    /// that requires an applied-effect acknowledgement from the destination.
+    /// operations apply on this scheduler. A query alone still cannot order an
+    /// effect routed to another scheduler; callers needing that relationship
+    /// first wait for the applied-quiescence marker shared by the scheduler set.
     /// Non-blocking: `try_recv` returns immediately on an empty channel, which
     /// is every slot until a query host drives it.
     ///
@@ -2836,7 +2835,7 @@ impl Scheduler {
                 dest,
                 envelope,
             } => self.apply_host_call(alias, from, dest, envelope),
-            HostOp::QuiescenceFence { ack } => self.kernel.defer_quiescence_ack(ack),
+            HostOp::QuiescenceFence { ack } => self.kernel.accept_quiescence_fence(ack),
         }
     }
 

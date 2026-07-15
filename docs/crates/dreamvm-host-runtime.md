@@ -458,9 +458,13 @@ Process and memory introspection use async names by default and reserve
 explicit `_blocking` twins for synchronous hosts.
 
 `SchedulerRuntime::quiesce` fences work already accepted on the same HostOp
-lane and drives finite runnable work until the scheduler reports drained.
-Parked processes, future timers, and idle long-lived services do not hold the
-fence open.
+lane and drives finite runnable work until the scheduler reports drained. In a
+wired scheduler set, a stable activity generation proves that no scheduler sent
+new sibling work while the set was settling; a changed generation starts
+another round. This includes transitive work such as an exit that kills a
+linked process on another scheduler and then propagates again. Parked
+processes, future timers, and idle long-lived services do not hold the fence
+open, and unrelated producers are not pulled into the source lane's ordering.
 
 `Vm::stop` first settles work that was already runnable, then asks OTP's
 application controller to stop applications in controller order. The bounded

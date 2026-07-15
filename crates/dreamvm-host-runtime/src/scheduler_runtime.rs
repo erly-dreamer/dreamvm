@@ -467,11 +467,12 @@ impl SchedulerRuntime {
     ///
     /// This is a runtime boundary barrier, not a VM shutdown: parked processes,
     /// future timers, and long-lived idle native hosts remain alive and do not
-    /// hold it open. At more than one scheduler, an accepted effect routed to a
-    /// different owner may still be waiting in that owner's inbox when the
-    /// ingress marker is acknowledged; this is not a general read-after-effect
-    /// fence. Returns `false` only if the scheduler stopped before it could
-    /// acknowledge the marker.
+    /// hold it open. A wired scheduler set repeats its applied-quiescence round
+    /// when draining earlier work produces more cross-scheduler work, so a query
+    /// issued after this returns cannot overtake that causal delivery. Effects
+    /// submitted concurrently through another ingress source are outside the
+    /// ordering guarantee. Returns `false` if a participating scheduler stops
+    /// before it can complete the marker.
     pub fn quiesce(&self) -> bool {
         self.quiesce_state().is_some()
     }
@@ -481,9 +482,9 @@ impl SchedulerRuntime {
         // separate control channel cannot establish accepted-before-call
         // ordering: the scheduler may observe that channel before it observes
         // an already-accepted HostOp. The scheduler acknowledges this marker
-        // only at the end of its whole host-op drain pass (including the
-        // trusted first-party lane), then the control request below drives the
-        // causally-admitted runnable work to quiescence.
+        // only after causally-admitted scheduler work reaches applied
+        // quiescence, then the control request below records cancellation state
+        // at that boundary.
         let ack = QuiescenceAck::new();
         let mut marker = HostOp::QuiescenceFence { ack: ack.clone() };
         loop {

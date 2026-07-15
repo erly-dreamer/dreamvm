@@ -6,12 +6,12 @@
 //! different schedulers and exercise the public host-operation ingress.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_node_substrate::{HostOp, SendDest};
+use dreamvm_node_substrate::{HostOp, QuiescenceAck, SendDest, SubstrateQuery};
 use dreamvm_process::{MsgToken, SeqTraceToken, SpawnOpts, signal_queue::Signal};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
@@ -19,6 +19,7 @@ use erly_symbols::{Atom, Pid as ErlPid};
 
 const SENDER_SCHED: usize = 0;
 const RECEIVER_SCHED: usize = 1;
+const THIRD_SCHED: usize = 2;
 
 fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
     let module = atoms
@@ -117,12 +118,48 @@ fn pinned_pair() -> (Vec<Scheduler>, ErlPid, ErlPid) {
     (schedulers, sender, receiver)
 }
 
+fn pinned_trio() -> (Vec<Scheduler>, ErlPid, ErlPid, ErlPid) {
+    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let resolver_placement = Arc::clone(&placement);
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        3,
+        Arc::new(move |pid| {
+            *resolver_placement
+                .lock()
+                .expect("placement map poisoned")
+                .get(pid)
+                .unwrap_or(&SENDER_SCHED)
+        }),
+    );
+    let mut schedulers = set.into_schedulers();
+    let first = spawn_parked(&mut schedulers[SENDER_SCHED], "chain_first");
+    let second = spawn_parked(&mut schedulers[RECEIVER_SCHED], "chain_second");
+    let third = spawn_parked(&mut schedulers[THIRD_SCHED], "chain_third");
+    let mut placement = placement.lock().expect("placement map poisoned");
+    placement.insert(first.clone(), SENDER_SCHED);
+    placement.insert(second.clone(), RECEIVER_SCHED);
+    placement.insert(third.clone(), THIRD_SCHED);
+    drop(placement);
+    (schedulers, first, second, third)
+}
+
 fn queue_and_drain(scheduler: &mut Scheduler, op: HostOp) {
     scheduler
         .host_op_sender()
         .send(op)
         .expect("scheduler holds the host-operation receiver");
     let _ = scheduler.run_one();
+}
+
+fn drain(scheduler: &mut Scheduler) {
+    for _ in 0..64 {
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            return;
+        }
+    }
+    panic!("scheduler did not drain within the test budget");
 }
 
 fn owned(term: &Term) -> OffHeapTerm {
@@ -287,4 +324,171 @@ fn traced_host_send_installs_the_senders_token_on_a_sibling_receiver() {
         Some(MsgToken::Token(token)) => assert_eq!(token.label, Term::int(88)),
         other => panic!("host send did not carry the sender token: {other:?}"),
     }
+}
+
+#[test]
+fn quiescence_fence_waits_for_a_sibling_routed_exit_to_apply() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Link {
+            from: sender.clone(),
+            to: receiver.clone(),
+            ack: None,
+        },
+    );
+    drain(&mut schedulers[RECEIVER_SCHED]);
+
+    let fence = QuiescenceAck::new();
+    let ingress = schedulers[SENDER_SCHED].host_op_sender();
+    ingress
+        .send(HostOp::TerminateLocal {
+            pid: sender,
+            reason: Some(owned(&Term::atom(Atom::known("boom")))),
+        })
+        .expect("source scheduler remains alive");
+    ingress
+        .send(HostOp::QuiescenceFence { ack: fence.clone() })
+        .expect("source scheduler remains alive");
+
+    drain(&mut schedulers[SENDER_SCHED]);
+    assert!(
+        !fence.is_acknowledged(),
+        "the marker must not complete while the sibling still holds the linked exit"
+    );
+
+    drain(&mut schedulers[RECEIVER_SCHED]);
+    assert!(fence.wait(), "both scheduler fence parts completed");
+
+    let (reply, reply_rx) = mpsc::channel();
+    schedulers[SENDER_SCHED]
+        .substrate_query_sender()
+        .send(SubstrateQuery::IsProcessAlive {
+            pid: receiver,
+            reply,
+        })
+        .expect("query ingress remains alive");
+    let _ = schedulers[SENDER_SCHED].run_one();
+    let _ = schedulers[RECEIVER_SCHED].run_one();
+    assert!(
+        !reply_rx
+            .recv()
+            .expect("resident scheduler answers the query"),
+        "a query admitted after the fence must see the routed exit"
+    );
+}
+
+#[test]
+fn quiescence_fence_orders_local_ingress_before_a_liveness_query() {
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let first = spawn_parked(&mut scheduler, "local_first");
+    let second = spawn_parked(&mut scheduler, "local_second");
+    queue_and_drain(
+        &mut scheduler,
+        HostOp::Link {
+            from: first.clone(),
+            to: second.clone(),
+            ack: None,
+        },
+    );
+    drain(&mut scheduler);
+
+    let fence = QuiescenceAck::new();
+    let ingress = scheduler.host_op_sender();
+    ingress
+        .send(HostOp::TerminateLocal {
+            pid: first,
+            reason: Some(owned(&Term::atom(Atom::known("local_boom")))),
+        })
+        .expect("scheduler remains alive");
+    ingress
+        .send(HostOp::QuiescenceFence { ack: fence.clone() })
+        .expect("scheduler remains alive");
+    drain(&mut scheduler);
+    assert!(fence.wait(), "local causal work reached applied quiescence");
+
+    let (reply, reply_rx) = mpsc::channel();
+    scheduler
+        .substrate_query_sender()
+        .send(SubstrateQuery::IsProcessAlive { pid: second, reply })
+        .expect("query ingress remains alive");
+    let _ = scheduler.run_one();
+    assert!(!reply_rx.recv().expect("scheduler answers the query"));
+}
+
+#[test]
+fn quiescence_fence_fails_when_a_participating_scheduler_has_stopped() {
+    let (mut schedulers, _, _) = pinned_pair();
+    let stopped = schedulers.pop().expect("pair has a sibling");
+    drop(stopped);
+
+    let fence = QuiescenceAck::new();
+    schedulers[SENDER_SCHED]
+        .host_op_sender()
+        .send(HostOp::QuiescenceFence { ack: fence.clone() })
+        .expect("source scheduler remains alive");
+    drain(&mut schedulers[SENDER_SCHED]);
+
+    assert!(
+        !fence.wait(),
+        "a dropped scheduler must fail the fence rather than strand the waiter"
+    );
+}
+
+#[test]
+fn quiescence_fence_repeats_when_exit_propagation_crosses_an_arrived_scheduler() {
+    let (mut schedulers, first, second, third) = pinned_trio();
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Link {
+            from: first.clone(),
+            to: second.clone(),
+            ack: None,
+        },
+    );
+    drain(&mut schedulers[RECEIVER_SCHED]);
+    queue_and_drain(
+        &mut schedulers[RECEIVER_SCHED],
+        HostOp::Link {
+            from: second,
+            to: third.clone(),
+            ack: None,
+        },
+    );
+    drain(&mut schedulers[THIRD_SCHED]);
+
+    let fence = QuiescenceAck::new();
+    let ingress = schedulers[SENDER_SCHED].host_op_sender();
+    ingress
+        .send(HostOp::TerminateLocal {
+            pid: first,
+            reason: Some(owned(&Term::atom(Atom::known("chain_boom")))),
+        })
+        .expect("source scheduler remains alive");
+    ingress
+        .send(HostOp::QuiescenceFence { ack: fence.clone() })
+        .expect("source scheduler remains alive");
+
+    drain(&mut schedulers[SENDER_SCHED]);
+    drain(&mut schedulers[THIRD_SCHED]);
+    drain(&mut schedulers[RECEIVER_SCHED]);
+    assert!(
+        !fence.is_acknowledged(),
+        "the second exit crossed after scheduler three arrived, so the fence needs another round"
+    );
+
+    drain(&mut schedulers[SENDER_SCHED]);
+    drain(&mut schedulers[RECEIVER_SCHED]);
+    drain(&mut schedulers[THIRD_SCHED]);
+    assert!(fence.wait(), "a stable scheduler-set round completes");
+
+    let (reply, reply_rx) = mpsc::channel();
+    schedulers[SENDER_SCHED]
+        .substrate_query_sender()
+        .send(SubstrateQuery::IsProcessAlive { pid: third, reply })
+        .expect("query ingress remains alive");
+    let _ = schedulers[SENDER_SCHED].run_one();
+    let _ = schedulers[THIRD_SCHED].run_one();
+    assert!(!reply_rx.recv().expect("third scheduler answers the query"));
 }

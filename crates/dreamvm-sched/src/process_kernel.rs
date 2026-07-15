@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,7 @@ struct HostOpRouter {
     senders: Vec<std::sync::mpsc::Sender<HostOp>>,
     notifies: Vec<Arc<tokio::sync::Notify>>,
     home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+    activity_generation: Arc<AtomicU64>,
 }
 
 enum NativeFiberPark {
@@ -365,12 +366,14 @@ impl ProcessKernel {
         senders: Vec<std::sync::mpsc::Sender<HostOp>>,
         notifies: Vec<Arc<tokio::sync::Notify>>,
         home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+        activity_generation: Arc<AtomicU64>,
     ) {
         self.host_op_router = Some(HostOpRouter {
             home,
             senders,
             notifies,
             home_of,
+            activity_generation,
         });
     }
 
@@ -759,6 +762,7 @@ impl ProcessKernel {
         progressed |= self.drain_native_signals();
         progressed |= self.drive_hosts();
         progressed |= self.drive_fibers();
+        self.finish_quiescence_fences();
         if progressed {
             RunResult::Progress
         } else {
@@ -839,15 +843,53 @@ impl ProcessKernel {
         ops
     }
 
-    /// Acknowledge fences collected while applying the current ingress pass.
-    pub(crate) fn finish_host_op_pass(&mut self) {
-        for ack in std::mem::take(&mut self.pending_quiescence_acks) {
-            ack.acknowledge();
+    /// Accept a quiescence marker and fan its first round across the scheduler set.
+    pub(crate) fn accept_quiescence_fence(&mut self, ack: dreamvm_node_substrate::QuiescenceAck) {
+        let (participants, generation) = self.host_op_router.as_ref().map_or((1, 0), |router| {
+            (
+                router.senders.len(),
+                router.activity_generation.load(Ordering::SeqCst),
+            )
+        });
+        if ack.arm(participants, generation)
+            && let Some(router) = &self.host_op_router
+        {
+            for (home, (sender, notify)) in router.senders.iter().zip(&router.notifies).enumerate()
+            {
+                if home != router.home
+                    && sender
+                        .send(HostOp::QuiescenceFence { ack: ack.clone() })
+                        .is_ok()
+                {
+                    notify.notify_one();
+                }
+            }
         }
+        self.pending_quiescence_acks.push(ack);
     }
 
-    pub(crate) fn defer_quiescence_ack(&mut self, ack: dreamvm_node_substrate::QuiescenceAck) {
-        self.pending_quiescence_acks.push(ack);
+    /// Complete a stable applied-quiescence round, or start another round when
+    /// a scheduler routed new sibling work during the one that just finished.
+    pub(crate) fn finish_quiescence_fences(&mut self) {
+        for ack in std::mem::take(&mut self.pending_quiescence_acks) {
+            let generation = self.host_op_router.as_ref().map_or(0, |router| {
+                router.activity_generation.load(Ordering::SeqCst)
+            });
+            if ack.finish_round(generation) {
+                if let Some(router) = &self.host_op_router {
+                    for (sender, notify) in router.senders.iter().zip(&router.notifies) {
+                        if sender
+                            .send(HostOp::QuiescenceFence { ack: ack.clone() })
+                            .is_ok()
+                        {
+                            notify.notify_one();
+                        }
+                    }
+                } else {
+                    self.pending_quiescence_acks.push(ack.clone());
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -873,7 +915,6 @@ impl ProcessKernel {
         for op in ops {
             self.apply_host_op(op);
         }
-        self.finish_host_op_pass();
         progressed
     }
 
@@ -1115,7 +1156,7 @@ impl ProcessKernel {
                     .remove(&alias);
                 let _ = self.table.take_channel_alias(&alias);
             }
-            HostOp::QuiescenceFence { ack } => self.defer_quiescence_ack(ack),
+            HostOp::QuiescenceFence { ack } => self.accept_quiescence_fence(ack),
             HostOp::Eval { alias, .. } => {
                 self.eval_pending
                     .lock()

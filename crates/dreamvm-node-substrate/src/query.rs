@@ -4,12 +4,13 @@
 //! liveness, registered-name lookup, and process summaries instead use
 //! [`SubstrateQuery`]. Each request carries a fresh one-shot reply; the
 //! scheduler runtime reads the owning process table and sends the answer from a
-//! later drain pass.
+//! later drain pass. Runtime code which needs effect-then-read ordering first
+//! uses the applied-quiescence fence on the effect lane.
 //!
 //! Application-facing queries have async and blocking forms. Blocking queries
 //! must run on a host or application thread, never on the scheduler thread that
-//! must answer them. The two lanes do not form a total order: a query is not a
-//! fence for an effect queued concurrently with the scheduler drain.
+//! must answer them. The two lanes do not form a total order, and a query is
+//! never itself a fence for a concurrently queued effect.
 
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};

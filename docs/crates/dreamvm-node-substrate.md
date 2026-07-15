@@ -170,16 +170,14 @@ available to native BIF code and is cleared at the end of the slot.
   a partially converted request.
 - A reply sender is deposited before its eval or callback op becomes visible.
   Failed dispatch reclaims the sender.
-- Host effects retain their source-channel order through the scheduler that
-  receives them. Effects and queries use separate channels, so they do not
-  provide a cross-lane total order. This matters at the drain boundary: an
-  effect queued after the host-effect pass can be overtaken by a query in the
-  same scheduler turn. At multiple schedulers, consuming an effect may only
-  route it to a destination-owned inbox; a query routed directly to that
-  scheduler's query lane can answer before the inbox is applied. A
-  `QuiescenceFence` acknowledges completion of the receiving scheduler's
-  host-op pass, not destination application. Callers must not use either a
-  query or that acknowledgement as a read-after-effect fence.
+- Host effects retain their source-channel order. Effects and queries still use
+  separate channels, so a query by itself does not order an earlier effect.
+  `QuiescenceFence` supplies the explicit bridge: every scheduler reaches an
+  applied-quiescent point, and the set repeats the round if applying work sent
+  more cross-scheduler work. A later query therefore sees effects ordered ahead
+  of the marker, including sibling delivery and transitive exit propagation.
+  The fence does not order a different producer racing through another sender,
+  and future timers or independent host tasks do not hold it open.
 - Every production effect sender wakes an idle scheduler after successful
   enqueue.
 - The initial standard-library query sender has no wake handle. An idle
@@ -213,11 +211,10 @@ lifecycle policy do not belong in the substrate adapter.
 
 ## Current limitations
 
-- There is no public read-after-effect operation. Providing one requires an
-  ordering token that follows routed effects through destination application;
-  source-side channel order and `QuiescenceFence` are not enough at multiple
-  schedulers. The v0.8 backlog records the required contract and race coverage.
-These are implementation limits, not reasons to weaken BEAM-visible behavior.
+The applied fence has deterministic direct and transitive sibling-exit
+coverage. A focused migration oracle and a node-wide aggregate oracle remain
+in the v0.8 backlog. These are test gaps around the same contract, not reasons
+to weaken BEAM-visible behavior.
 
 ## Validation
 

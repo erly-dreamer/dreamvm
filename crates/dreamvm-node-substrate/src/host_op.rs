@@ -84,18 +84,26 @@ impl HostOpSender {
     }
 }
 
-/// Scheduler acknowledgement for an ordered external-ingress pass fence.
+/// Scheduler acknowledgement for ordered, applied external-ingress work.
 ///
-/// The acknowledgement means the receiving scheduler consumed the marker and
-/// finished that host-op pass. It does not mean work routed to another
-/// scheduler has been applied there, so this is not a cross-scheduler
-/// read-after-effect fence.
+/// In a wired scheduler set, the marker visits every scheduler until the whole
+/// set completes a round without routing more sibling work. This closes the
+/// case where one scheduler appears idle just before an exit, monitor, or
+/// migration consequence reaches it. A single-scheduler runtime completes the
+/// same contract without a distributed round.
+///
+/// The fence orders only work ahead of its marker on the same ingress source.
+/// It does not order effects submitted concurrently through another sender, and
+/// future timers or independently-running host tasks do not hold it open.
 ///
 /// Equality is identity equality: cloned handles name the same one-shot fence.
 pub struct QuiescenceAck(std::sync::Arc<(std::sync::Mutex<QuiescenceState>, std::sync::Condvar)>);
 
 struct QuiescenceState {
     acknowledged: bool,
+    participants: Option<usize>,
+    arrived: usize,
+    activity_generation: u64,
     handles: usize,
 }
 
@@ -105,16 +113,19 @@ impl QuiescenceAck {
         Self(std::sync::Arc::new((
             std::sync::Mutex::new(QuiescenceState {
                 acknowledged: false,
+                participants: None,
+                arrived: 0,
+                activity_generation: 0,
                 handles: 1,
             }),
             std::sync::Condvar::new(),
         )))
     }
 
-    /// Wait for the scheduler to observe this fence marker.
+    /// Wait for the scheduler set to apply work ordered before this marker.
     ///
-    /// Returns `true` after acknowledgement, or `false` if the scheduler drops
-    /// its marker without acknowledging it.
+    /// Returns `true` after a stable applied-quiescence round, or `false` if a
+    /// participating scheduler drops its marker before completion.
     ///
     /// # Blocking
     ///
@@ -128,14 +139,63 @@ impl QuiescenceAck {
         state.acknowledged
     }
 
-    /// Mark the fence observed after the scheduler's ingress pass completes.
-    pub fn acknowledge(&self) {
-        let (state, wake) = &*self.0;
-        state
+    /// Whether every scheduler participating in this fence has acknowledged it.
+    ///
+    /// Scheduler integration tests use this non-blocking probe to hold one
+    /// scheduler back deliberately. Application code should wait through the
+    /// runtime synchronization surface instead.
+    #[doc(hidden)]
+    pub fn is_acknowledged(&self) -> bool {
+        self.0
+            .0
             .lock()
             .expect("quiescence fence mutex poisoned")
-            .acknowledged = true;
+            .acknowledged
+    }
+
+    /// Arm the first scheduler-set round for this fence.
+    ///
+    /// Returns `true` only to the scheduler which armed the fence. That
+    /// scheduler distributes one marker to every sibling; recipients see
+    /// `false` and only retain their local marker.
+    #[doc(hidden)]
+    pub fn arm(&self, participants: usize, activity_generation: u64) -> bool {
+        assert!(participants > 0, "a quiescence fence needs a scheduler");
+        let mut state = self.0.0.lock().expect("quiescence fence mutex poisoned");
+        if state.participants.is_some() {
+            return false;
+        }
+        state.participants = Some(participants);
+        state.activity_generation = activity_generation;
+        true
+    }
+
+    /// Record one scheduler reaching an applied-quiescent point.
+    ///
+    /// Returns `true` when cross-scheduler activity changed during the round
+    /// and the last arriving scheduler must distribute another round. A stable
+    /// round acknowledges the fence.
+    #[doc(hidden)]
+    pub fn finish_round(&self, activity_generation: u64) -> bool {
+        let (state, wake) = &*self.0;
+        let mut state = state.lock().expect("quiescence fence mutex poisoned");
+        if state.acknowledged {
+            return false;
+        }
+        let participants = *state.participants.get_or_insert(1);
+        state.arrived += 1;
+        debug_assert!(state.arrived <= participants);
+        if state.arrived != participants {
+            return false;
+        }
+        if state.activity_generation != activity_generation {
+            state.arrived = 0;
+            state.activity_generation = activity_generation;
+            return true;
+        }
+        state.acknowledged = true;
         wake.notify_all();
+        false
     }
 }
 
@@ -790,12 +850,12 @@ pub enum HostOp {
         envelope: OffHeapTerm,
     },
 
-    /// Ordered marker on the external-ingress lane. The scheduler defers the
-    /// acknowledgement until the whole host-op pass has drained, so every op
-    /// ahead of this marker has been consumed before the waiter proceeds.
+    /// Ordered marker on the external-ingress lane.
     ///
-    /// Consuming an op may route work to another scheduler. That destination
-    /// can still be waiting to apply it when this marker is acknowledged.
+    /// Every scheduler reaches an applied-quiescent point, and the set repeats
+    /// the round if applying earlier work routed another sibling effect. The
+    /// acknowledgement therefore includes causal cross-scheduler delivery and
+    /// migration already admitted ahead of this marker.
     QuiescenceFence {
         /// One-shot acknowledgement shared with the runtime boundary waiter.
         ack: QuiescenceAck,
@@ -863,7 +923,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(waiter.wait()).unwrap());
 
-        marker.acknowledge();
+        assert!(marker.arm(1, 0));
+        assert!(!marker.finish_round(0));
 
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
     }
