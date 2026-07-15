@@ -92,7 +92,7 @@ fn sample_ref() -> Term {
     let node = Atom::from_utf8(b"n1@127.0.0.1").expect("ascii node atom");
     let r =
         ErlRef::new(node, 1, &[0x0001_0203, 0x0405_0607, 0x0809_0a0b]).expect("ref construction");
-    Term::reference(DreamRef(r))
+    Term::reference(DreamRef::new(r))
 }
 
 /// A port on a representative remote node. Encodes as V4_PORT_EXT.

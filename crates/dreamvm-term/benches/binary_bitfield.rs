@@ -43,13 +43,15 @@ fn extract(c: &mut Criterion) {
             let mut ctx = BinaryMatchContext::from_bytes(Arc::clone(&base));
             g.bench_function(format!("fast/{width}/{label}"), |b| {
                 b.iter(|| {
-                    ctx.set_bit_pos(offset);
+                    ctx.set_bit_pos(offset).expect("benchmark offset is valid");
                     black_box(ctx.get_integer(black_box(width), flags)).ok();
                 })
             });
             let ctx_ref = BinaryMatchContext::from_bytes(Arc::clone(&base));
             let mut probe = ctx_ref.clone();
-            probe.set_bit_pos(offset);
+            probe
+                .set_bit_pos(offset)
+                .expect("benchmark offset is valid");
             g.bench_function(format!("bigint/{width}/{label}"), |b| {
                 b.iter(|| {
                     black_box(probe.get_integer_bigint(black_box(width), flags));

@@ -1339,7 +1339,7 @@ mod tests {
             let mut b = BinaryBuilder::from_vec(vec);
             b.push_integer(&Term::int(i as i64), 8, BuildFlags::default())
                 .unwrap();
-            vec = match b.finish().into_repr() {
+            vec = match b.finish().into_repr_owned() {
                 crate::ReprOwned::Binary(bytes) => bytes,
                 _ => panic!("finish() must return a binary"),
             };
@@ -1354,7 +1354,7 @@ mod tests {
             );
             b.push_integer(&Term::int(i as i64), 8, BuildFlags::default())
                 .unwrap();
-            slow_acc = match b.finish().into_repr() {
+            slow_acc = match b.finish().into_repr_owned() {
                 crate::ReprOwned::Binary(bytes) => bytes,
                 _ => panic!("finish() must return a binary"),
             };

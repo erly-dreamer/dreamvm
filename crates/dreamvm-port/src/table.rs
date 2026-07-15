@@ -665,7 +665,7 @@ impl PortTable {
         let port_ident = port.id.clone();
         let outcome = port.write(data);
         if suspending && let Some(pid) = dreamvm_resources::async_bif::current_pid() {
-            self.busy_suspends.push((pid.0, port_ident));
+            self.busy_suspends.push((pid.into_inner(), port_ident));
         }
         outcome
     }
@@ -1203,7 +1203,7 @@ mod tests {
         // A `port_command` on the busy port records the suspending sender so the
         // scheduler can emit `{monitor, SusPid, busy_port, Port}`.
         let sender = make_pid(8);
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(sender.clone()));
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(sender.clone()));
         let _ = {
             let _g = handle.enter();
             table.write(port_id.id(), b"x")
@@ -1232,7 +1232,7 @@ mod tests {
             .expect("open cat");
 
         let sender = make_pid(10);
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(sender));
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(sender));
         let _ = {
             let _g = handle.enter();
             table.write(port_id.id(), b"x")

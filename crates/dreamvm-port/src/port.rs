@@ -2917,7 +2917,7 @@ mod tests {
 
         // Force the on-slot trap path so `write` spawns the (stalled) future
         // instead of `block_on`-ing it, which would hang the test thread.
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(test_owner()));
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(test_owner()));
         let out = {
             let _guard = handle.enter();
             port.write(b"12345678")
@@ -2960,7 +2960,7 @@ mod tests {
             notify,
         );
 
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(test_owner()));
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(test_owner()));
         let _ = {
             let _guard = handle.enter();
             port.write(&vec![0u8; 1_000_000])
@@ -3014,7 +3014,7 @@ mod tests {
 
         // A new sender arriving while the port is busy must suspend (case (b)):
         // its write future parks on the busy notify and does not resolve.
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(test_owner()));
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(test_owner()));
         let trap = {
             let _g = handle.enter();
             port.write(b"hi")
@@ -3044,7 +3044,7 @@ mod tests {
     fn drained_port_resumes_suspended_sender() {
         let (handle, mut port) = busy_sink_port(44);
 
-        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(test_owner()));
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(test_owner()));
         let trap = {
             let _g = handle.enter();
             port.write(b"hi")

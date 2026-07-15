@@ -195,7 +195,7 @@ pub(crate) fn start_match<P: SchedulingPolicy>(
 /// + boxed-term drop/alloc were ~54% of the row's instructions).
 ///
 /// The only state a command mutates on the context is `bit_pos` (`base` and
-/// `bit_len` are invariant across a match), so saving `bit_pos` before the
+/// `bit_end` are invariant across a match), so saving `bit_pos` before the
 /// command list and restoring it on a mismatch reproduces BEAM's
 /// commit-nothing-on-failure contract exactly -- byte-for-byte the same
 /// observable result as the clone-and-writeback path.
@@ -326,7 +326,7 @@ fn run_match_in_place<P: SchedulingPolicy>(
 /// This is the single source of `bs_match` command semantics: the interpreter's
 /// in-place fast path (`run_match_in_place`) and the JIT `shim_bs_match` both
 /// call it, so a native bit-syntax field walk decodes byte-identically to the
-/// interpreter. Only `bit_pos` is mutated on `ctx` (`base`/`bit_len` are
+/// interpreter. Only `bit_pos` is mutated on `ctx` (`base`/`bit_end` are
 /// invariant across a match), which is what makes the save/restore rollback
 /// exact.
 pub fn run_bs_match_commands(
@@ -339,9 +339,10 @@ pub fn run_bs_match_commands(
         match run_command(ctx, cmd, &mut writes)? {
             CommandOutcome::Continue => {}
             CommandOutcome::Fail => {
-                // Roll back the sole mutated state (position); base/bit_len
+                // Roll back the sole mutated state (position); base/bit_end
                 // never moved. Nothing is committed.
-                ctx.set_bit_pos(saved_pos);
+                ctx.set_bit_pos(saved_pos)
+                    .expect("saved cursor position came from this context");
                 return Ok(None);
             }
         }
@@ -602,8 +603,8 @@ pub(crate) fn get_position<P: SchedulingPolicy>(
 ///
 /// Guards against both negative positions (invalid; would wrap to a huge
 /// `usize` and silently corrupt `bits_remaining()`) and positions beyond
-/// `bit_len` (also invalid; same underflow hazard on the next read).
-/// Positions equal to `bit_len` are valid: they represent an exhausted
+/// the context end (also invalid; same underflow hazard on the next read).
+/// Positions equal to the end are valid: they represent an exhausted
 /// context (zero bits remaining), and `bs_get_position` produces them when
 /// called on a fully consumed context.
 pub(crate) fn set_position<P: SchedulingPolicy>(
@@ -633,13 +634,12 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
                     opcode: 168, // bs_set_position
                     name: "bs_set_position: register did not hold a match context",
                 })?;
-        if new_pos > context.bit_len() {
-            return Err(InterpError::UnsupportedInstruction {
+        context
+            .set_bit_pos(new_pos)
+            .map_err(|_| InterpError::UnsupportedInstruction {
                 opcode: 168, // bs_set_position
                 name: "bs_set_position: position exceeds binary length",
-            });
-        }
-        context.set_bit_pos(new_pos);
+            })?;
     }
     store_register(ctx_reg, value, process)?;
     process.ip += 1;

@@ -18,6 +18,29 @@
 
 use std::sync::Arc;
 
+/// A requested bitstring view extends beyond its backing bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitstringBoundsError {
+    /// First requested bit, measured from the start of the backing bytes.
+    pub bit_offset: u64,
+    /// Number of requested bits.
+    pub bit_len: u64,
+    /// Size of the backing storage in bytes.
+    pub backing_bytes: usize,
+}
+
+impl std::fmt::Display for BitstringBoundsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "bitstring view at offset {} with length {} exceeds {} backing bytes",
+            self.bit_offset, self.bit_len, self.backing_bytes
+        )
+    }
+}
+
+impl std::error::Error for BitstringBoundsError {}
+
 /// A bit-granular bitstring: `bit_len` significant bits starting at
 /// `bit_offset` within `data`.
 ///
@@ -37,8 +60,8 @@ use std::sync::Arc;
 /// A `BitBinary` reachable through [`crate::Term`] always has a bit length
 /// that is not divisible by eight. [`crate::Term::bitstring`] converts
 /// whole-byte-length values to `Repr::Binary`, repacking them when their
-/// backing offset is unaligned. The bit-level helpers remain total over any
-/// offset and length.
+/// backing offset is unaligned. The bit-level helpers remain total over every
+/// view accepted by [`crate::Term::try_bitstring`].
 #[derive(Clone)]
 pub struct BitBinary {
     /// Shared backing bytes. Bits are MSB-first within each byte.

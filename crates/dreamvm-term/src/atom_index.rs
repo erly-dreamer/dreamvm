@@ -62,18 +62,22 @@ impl AtomIndex {
     /// Construct an `AtomIndex` from a canonical atom, a 24-bit table
     /// index, and a 16-bit generation counter.
     ///
-    /// Atom registries call this at intern time. Panics in debug builds if
-    /// `index` exceeds 24 bits. (`generation` is a `u16` and cannot exceed its
-    /// field width.)
+    /// Atom registries call this at intern time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` does not fit in the 24-bit packed field. Silently
+    /// truncating an index would make dispatch use a different atom-table
+    /// slot from the one the caller supplied.
     ///
     /// The reserved field is set to zero.
     pub fn pack(atom: Atom, index: u32, generation: u16) -> Self {
-        debug_assert!(
+        assert!(
             index <= INDEX_MASK as u32,
             "atom table index {index} overflows 24 bits"
         );
-        let packed = (u64::from(index) & INDEX_MASK)
-            | ((u64::from(generation) & GENERATION_MASK) << GENERATION_SHIFT);
+        let packed =
+            u64::from(index) | ((u64::from(generation) & GENERATION_MASK) << GENERATION_SHIFT);
         Self { atom, packed }
     }
 
@@ -244,6 +248,12 @@ mod tests {
         assert_eq!(idx.reserved(), 0);
         // High 24 bits should be zero.
         assert_eq!(idx.as_packed() >> RESERVED_SHIFT, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "atom table index 16777216 overflows 24 bits")]
+    fn pack_rejects_an_index_that_would_be_truncated() {
+        let _ = AtomIndex::pack(make_atom("x"), 1 << 24, 0);
     }
 
     // ------------------------------------------------------------------

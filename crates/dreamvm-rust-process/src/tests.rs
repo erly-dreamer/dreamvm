@@ -329,7 +329,7 @@ fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
             object: dreamvm_process::MonitorObject::Pid(pid),
             ..
         } => {
-            assert_eq!(pid.0, target, "DOWN must name the panicking process");
+            assert_eq!(pid.inner(), &target, "DOWN must name the panicking process");
             let elems = match reason.view() {
                 ReprView::Tuple(es) => es.to_vec(),
                 other => panic!("DOWN reason must be a {{rust_panic, Msg}} tuple; got {other:?}"),

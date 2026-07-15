@@ -429,7 +429,9 @@ impl Stored {
     /// (`update_element` / `update_counter`); there is no `&mut Term` escape.
     #[inline]
     pub(crate) fn set_tuple_element(&mut self, pos: usize, val: &Term) {
-        self.0.set_tuple_element(pos, val);
+        self.0
+            .set_tuple_element(pos, val)
+            .expect("ETS validates tuple positions before mutation");
     }
 }
 

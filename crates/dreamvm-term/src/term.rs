@@ -647,15 +647,6 @@ impl Term {
         tagged::boxed_strong_count(self.0)
     }
 
-    /// Consume this term, projecting it as an owned [`crate::ReprOwned`].
-    ///
-    /// Retained name for the call sites that destructure a term by value.
-    /// Equivalent to [`into_repr_owned`](Self::into_repr_owned).
-    #[inline]
-    pub fn into_repr(self) -> crate::ReprOwned {
-        self.into_repr_owned()
-    }
-
     /// Internal sentinel used by `#[bif]`-generated wrappers to signal that
     /// the BIF raised an exception.
     ///
@@ -1231,8 +1222,38 @@ impl Term {
     /// This keeps `Eq`, `Ord`, `Hash`, and `is_binary/1` independent of the
     /// hidden storage layout. See
     /// `docs/design/bit-level-binary-representation.md`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the requested view extends beyond `data`. Use
+    /// [`Term::try_bitstring`] when the bounds are not already validated.
     #[inline]
     pub fn bitstring(data: Arc<[u8]>, bit_offset: u64, bit_len: u64) -> Term {
+        Self::try_bitstring(data, bit_offset, bit_len)
+            .expect("bitstring offset and length must fit within the backing bytes")
+    }
+
+    /// Construct a bitstring after checking its view against the backing bytes.
+    ///
+    /// This has the same canonicalization behavior as [`Term::bitstring`], but
+    /// reports malformed offset/length pairs instead of panicking.
+    #[inline]
+    pub fn try_bitstring(
+        data: Arc<[u8]>,
+        bit_offset: u64,
+        bit_len: u64,
+    ) -> Result<Term, crate::BitstringBoundsError> {
+        // u128 avoids overflow in both the requested end and backing bit size.
+        let requested_end = u128::from(bit_offset) + u128::from(bit_len);
+        let available_bits = (data.len() as u128) * 8;
+        if requested_end > available_bits {
+            return Err(crate::BitstringBoundsError {
+                bit_offset,
+                bit_len,
+                backing_bytes: data.len(),
+            });
+        }
+
         if bit_len.is_multiple_of(8) {
             let bytes: Arc<[u8]> = if bit_offset.is_multiple_of(8) {
                 let start = (bit_offset / 8) as usize;
@@ -1246,9 +1267,11 @@ impl Term {
                 let view = BitBinary::new(data, bit_offset, bit_len);
                 Arc::from(view.to_canonical_bytes().0)
             };
-            Term::from_boxed(Boxed::Binary(bytes))
+            Ok(Term::from_boxed(Boxed::Binary(bytes)))
         } else {
-            Term::from_boxed(Boxed::BitBinary(BitBinary::new(data, bit_offset, bit_len)))
+            Ok(Term::from_boxed(Boxed::BitBinary(BitBinary::new(
+                data, bit_offset, bit_len,
+            ))))
         }
     }
 
@@ -1815,7 +1838,7 @@ fn debug_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         ReprView::BitBinary(bb) => write!(f, "{bb:?}"),
         ReprView::NonValue => write!(f, "NonValue"),
         ReprView::MatchContext(c) => {
-            write!(f, "MatchContext(pos={}/{})", c.bit_pos(), c.bit_len())
+            write!(f, "MatchContext(pos={}/{})", c.bit_pos(), c.end_bit_pos())
         }
         ReprView::NativeRecord(rec) => write!(
             f,
@@ -2155,7 +2178,9 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // --- MatchContext ---
         // Internal binary-match cursor; never a user-visible term. Printed in
         // a distinct form for debugging, like NonValue.
-        ReprView::MatchContext(c) => write!(f, "#MatchContext<{}/{}>", c.bit_pos(), c.bit_len()),
+        ReprView::MatchContext(c) => {
+            write!(f, "#MatchContext<{}/{}>", c.bit_pos(), c.end_bit_pos())
+        }
 
         // --- native record (OTP 29 typed records) ---
         // OTP source: `erts/emulator/beam/erl_printf_term.c` RECORD_DEF case:
@@ -2620,7 +2645,7 @@ mod display_tests {
     #[test]
     fn map_from_pairs_sorts_keys_into_otp_order() {
         let t = Term::map_from_pairs(vec![(atom("b"), int(2)), (atom("a"), int(1))]);
-        let crate::ReprOwned::Map(sm) = t.into_repr() else {
+        let crate::ReprOwned::Map(sm) = t.into_repr_owned() else {
             panic!("expected Map");
         };
         assert_eq!(sm.len(), 2);
@@ -2639,7 +2664,7 @@ mod display_tests {
             (atom("a"), int(2)),
             (atom("a"), int(3)),
         ]);
-        let crate::ReprOwned::Map(sm) = t.into_repr() else {
+        let crate::ReprOwned::Map(sm) = t.into_repr_owned() else {
             panic!("expected Map");
         };
         assert_eq!(sm.len(), 1, "duplicate keys must collapse to one");
@@ -2650,7 +2675,7 @@ mod display_tests {
     #[test]
     fn map_from_pairs_handles_empty_input() {
         let t = Term::map_from_pairs(vec![]);
-        let crate::ReprOwned::Map(sm) = t.into_repr() else {
+        let crate::ReprOwned::Map(sm) = t.into_repr_owned() else {
             panic!("expected Map");
         };
         assert!(sm.is_empty());
@@ -6440,6 +6465,32 @@ mod tests {
         let t = Term::bitstring(data, 0, 0);
         assert!(is_repr_binary(&t));
         assert_eq!(t.as_binary(), Some(&[][..]));
+    }
+
+    #[test]
+    fn try_bitstring_rejects_a_view_past_the_backing_bytes() {
+        let data: Arc<[u8]> = Arc::from([0xFF].as_slice());
+        assert_eq!(
+            Term::try_bitstring(data, 4, 5),
+            Err(crate::BitstringBoundsError {
+                bit_offset: 4,
+                bit_len: 5,
+                backing_bytes: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn try_bitstring_rejects_overflowing_offset_and_length() {
+        let data: Arc<[u8]> = Arc::from([0xFF].as_slice());
+        assert_eq!(
+            Term::try_bitstring(data, u64::MAX, 1),
+            Err(crate::BitstringBoundsError {
+                bit_offset: u64::MAX,
+                bit_len: 1,
+                backing_bytes: 1,
+            })
+        );
     }
 
     #[test]

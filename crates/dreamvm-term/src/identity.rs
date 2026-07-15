@@ -12,12 +12,12 @@ pub use erly_symbols::NodeName;
 /// In-VM wrapper around `erly_symbols::Pid`.
 ///
 /// Identity semantics delegate to the canonical `erly_symbols::Pid`.
-/// The wrapper exists so DREAM can evolve its internal pid layout
-/// (e.g. a local-scheduler fast path) without forking the canonical
-/// identity type.
+/// Runtime APIs use this wrapper when a pid is stored in a [`crate::Term`].
+/// Process-table APIs use `erly_symbols::Pid` directly. Convert between the
+/// two with [`Pid::new`], [`Pid::inner`], or the `From` implementations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
-pub struct Pid(pub erly_symbols::Pid);
+pub struct Pid(erly_symbols::Pid);
 
 impl Pid {
     /// Construct an in-VM `Pid` from a canonical `erly_symbols::Pid`.
@@ -50,35 +50,22 @@ impl From<Pid> for erly_symbols::Pid {
 
 /// The node-wide unique-reference counter.
 ///
-/// Every reference minted anywhere in a DREAM node -- `make_ref/0`,
-/// process monitors / `spawn_monitor`, and timer refs -- draws from this
-/// single 64-bit space so that no two live refs are ever byte-identical.
+/// `make_ref/0`, monitors, timers, and every other reference source draw from
+/// this same space. Separate counters can mint byte-identical references when
+/// node and creation fields are equal, so uniqueness is a node-level contract.
 ///
-/// # Why one counter
-///
-/// `nonode@nohost` refs all share node and creation 0, so their identity
-/// reduces to the id-word triple alone. When `make_ref/0`, monitor refs,
-/// and timer refs each ran their own counter starting at 1, early in a
-/// node's life they minted byte-identical refs across spaces. That is
-/// silent corruption on the `gen_server` path: a `make_ref/0` call tag and
-/// a monitor ref both flow through the same mailbox and are matched against
-/// each other in `receive` clauses, so a colliding pair lets a
-/// `{'DOWN', Ref, ...}` be mistaken for a call reply (or vice versa). A
-/// single source guarantees global uniqueness and dissolves the hazard.
-///
-/// OTP mints refs from a per-scheduler counter (`erl_node_tables.c` /
-/// `erl_process.h` `erts_make_ref_in_array`); DREAM uses one global atomic
-/// because the node-drive loop is single-threaded. `Relaxed` ordering is
-/// sufficient: each `fetch_add` returns a distinct value regardless of
-/// inter-thread visibility, which is all uniqueness requires.
+/// OTP mints refs from per-scheduler state (`erl_node_tables.c` /
+/// `erl_process.h` `erts_make_ref_in_array`). DREAM currently uses one global
+/// atomic. `Relaxed` ordering is sufficient: each `fetch_add` returns a
+/// distinct value regardless of inter-thread visibility, which is all the
+/// uniqueness contract requires.
 static REF_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-/// Draw the next globally-unique reference counter value.
+/// Draw the next node-wide reference counter value.
 ///
 /// Returns a fresh `u64` shared across all ref spaces in the node. Callers
-/// that need the OTP wire shape split it into id words via
-/// [`ref_counter_words`]. The counter starts at 1 so the first ref's low
-/// word is non-zero.
+/// that need the OTP wire shape split it into id words with
+/// [`ref_counter_words`].
 pub fn next_ref_counter() -> u64 {
     REF_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
@@ -87,11 +74,9 @@ pub fn next_ref_counter() -> u64 {
 /// `NEWER_REFERENCE_EXT` wire format expects (`ids[0]` = low, `ids[1]` =
 /// high).
 ///
-/// This is a pure presentation split of an already-unique value: distinct
-/// counters always map to distinct `(lo, hi)` pairs, including across the
-/// `u32::MAX` boundary, so there is no carry race. The third id word is
-/// always 0 (regular refs use 3 words since OTP 24; 5 words are reserved
-/// for alias-pid-refs).
+/// Distinct counters map to distinct `(lo, hi)` pairs, including across the
+/// `u32::MAX` boundary. The third id word is zero; regular references use three
+/// words since OTP 24, while alias-pid-refs reserve five.
 pub fn ref_counter_words(counter: u64) -> (u32, u32) {
     (counter as u32, (counter >> 32) as u32)
 }
@@ -101,7 +86,7 @@ pub fn ref_counter_words(counter: u64) -> (u32, u32) {
 /// Identity semantics delegate to the canonical `erly_symbols::Ref`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub struct Ref(pub erly_symbols::Ref);
+pub struct Ref(erly_symbols::Ref);
 
 impl Ref {
     /// Construct an in-VM `Ref` from a canonical `erly_symbols::Ref`.
@@ -137,7 +122,7 @@ impl From<Ref> for erly_symbols::Ref {
 /// Identity semantics delegate to the canonical `erly_symbols::Port`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
-pub struct Port(pub erly_symbols::Port);
+pub struct Port(erly_symbols::Port);
 
 impl Port {
     /// Construct an in-VM `Port` from a canonical `erly_symbols::Port`.

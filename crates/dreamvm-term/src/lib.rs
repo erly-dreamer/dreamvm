@@ -43,8 +43,8 @@
 //!   copying collector. It is normally selected by the runtime rather than by
 //!   application code.
 //! - `safe-cons-box` replaces the cons-cell slab allocator with the safe
-//!   per-cell `Box` implementation. The two features are not intended to be
-//!   enabled together.
+//!   per-cell `Box` implementation. If feature unification enables both, this
+//!   safe ownership path takes precedence over `unsafe-arena`.
 //!
 //! # BEAM term ordering
 //!
@@ -128,12 +128,12 @@ pub use atom_index::AtomIndex;
 pub use atom_registry::{AtomEntry, AtomRegistry};
 pub use bif_ref::{BifRef, BifResolver};
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
-pub use bit_binary::BitBinary;
+pub use bit_binary::{BitBinary, BitstringBoundsError};
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{NodeName, Pid, Port, Ref, next_ref_counter, ref_counter_words};
 pub use magic::MagicPayload;
-pub use match_context::{BinaryMatchContext, BitExtractError, FieldFlags};
-pub use off_heap::OffHeapTerm;
+pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, FieldFlags};
+pub use off_heap::{OffHeapTerm, TupleElementError};
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
 /// Run `f` while newly constructed boxed terms use atomic reference counting.

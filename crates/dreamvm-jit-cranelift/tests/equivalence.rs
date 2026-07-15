@@ -827,14 +827,16 @@ fn is_binary_equivalence() {
 
 fn ref_term() -> Term {
     let node = erly_symbols::Atom::known("nonode@nohost");
-    Term::reference(dreamvm_term::Ref(
+    Term::reference(dreamvm_term::Ref::new(
         erly_symbols::Ref::new(node, 0, &[7]).expect("valid ref"),
     ))
 }
 
 fn port_term() -> Term {
     let node = erly_symbols::Atom::known("nonode@nohost");
-    Term::port(dreamvm_term::Port(erly_symbols::Port::new(node, 99, 5)))
+    Term::port(dreamvm_term::Port::new(erly_symbols::Port::new(
+        node, 99, 5,
+    )))
 }
 
 fn fun_term(table: &AtomTable, arity: u32) -> Term {
@@ -4639,7 +4641,7 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
         let node = "nonode@nohost"
             .parse::<erly_symbols::Atom>()
             .expect("node atom");
-        let pid = dreamvm_term::Pid(erly_symbols::Pid::new(node, 0, 0, 0));
+        let pid = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 0, 0, 0));
         let mut process = dreamvm_interp::Process::new(pid);
         process.set_args(args);
         process.ip = module

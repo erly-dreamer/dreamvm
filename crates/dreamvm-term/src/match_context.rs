@@ -88,9 +88,9 @@ pub struct BinaryMatchContext {
     base: Arc<[u8]>,
     /// Current bit offset into `base` (BEAM's `sb->start`).
     bit_pos: usize,
-    /// Total bit length available (BEAM's `sb->end`). For a whole binary this
-    /// is `base.len() * 8`.
-    bit_len: usize,
+    /// Absolute end position (BEAM's `sb->end`). For a whole binary this is
+    /// `base.len() * 8`; for a sub-bitstring it includes the starting offset.
+    bit_end: usize,
 }
 
 /// Why a bit-extraction or sub-binary build could not be completed.
@@ -125,17 +125,38 @@ pub enum BitExtractError {
     NonFiniteFloat,
 }
 
+/// An attempted binary-match cursor position outside its source view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitPositionError {
+    /// Requested absolute bit position.
+    pub requested: usize,
+    /// Last valid absolute bit position for this context.
+    pub end: usize,
+}
+
+impl std::fmt::Display for BitPositionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "bit position {} is past the end of the match context ({})",
+            self.requested, self.end
+        )
+    }
+}
+
+impl std::error::Error for BitPositionError {}
+
 impl BinaryMatchContext {
     /// Build a match context spanning the whole of `bytes`.
     ///
     /// OTP analogue: `erts_bs_start_match_3` (`erl_bits.c:81`) initialises an
     /// `ErlSubBits` with `start = 0`, `end = NBITS(size)`.
     pub fn from_bytes(bytes: Arc<[u8]>) -> Self {
-        let bit_len = bytes.len() * 8;
+        let bit_end = bytes.len() * 8;
         BinaryMatchContext {
             base: bytes,
             bit_pos: 0,
-            bit_len,
+            bit_end,
         }
     }
 
@@ -152,18 +173,18 @@ impl BinaryMatchContext {
     /// `ErlSubBits`: `start = src->start`, `end = src->end`.
     pub fn from_bitstring(source: &BitBinary) -> Self {
         let bit_pos = source.bit_offset() as usize;
-        let bit_len = bit_pos + source.bit_len() as usize;
+        let bit_end = bit_pos + source.bit_len() as usize;
         BinaryMatchContext {
             base: Arc::clone(source.data()),
             bit_pos,
-            bit_len,
+            bit_end,
         }
     }
 
     /// Bits remaining between the current position and the end.
     #[inline]
     pub fn bits_remaining(&self) -> usize {
-        self.bit_len - self.bit_pos
+        self.bit_end - self.bit_pos
     }
 
     /// The current bit position (BEAM's `sb->start`).
@@ -172,16 +193,26 @@ impl BinaryMatchContext {
         self.bit_pos
     }
 
-    /// The total bit length (BEAM's `sb->end`).
+    /// The absolute end position (BEAM's `sb->end`).
     #[inline]
-    pub fn bit_len(&self) -> usize {
-        self.bit_len
+    pub fn end_bit_pos(&self) -> usize {
+        self.bit_end
     }
 
-    /// Set the current bit position (used by `bs_set_position`).
+    /// Set the current absolute bit position (used by `bs_set_position`).
+    ///
+    /// The end position is valid and represents an exhausted context.
+    /// Positions past the end are rejected without changing the cursor.
     #[inline]
-    pub fn set_bit_pos(&mut self, pos: usize) {
+    pub fn set_bit_pos(&mut self, pos: usize) -> Result<(), BitPositionError> {
+        if pos > self.bit_end {
+            return Err(BitPositionError {
+                requested: pos,
+                end: self.bit_end,
+            });
+        }
         self.bit_pos = pos;
+        Ok(())
     }
 
     /// Read one big-endian bit at absolute bit index `idx` of the base.
@@ -525,7 +556,7 @@ impl BinaryMatchContext {
     pub fn get_tail(&mut self) -> Result<Term, BitExtractError> {
         let remaining = self.bits_remaining();
         let term = self.slice_bits(self.bit_pos, remaining);
-        self.bit_pos = self.bit_len;
+        self.bit_pos = self.bit_end;
         Ok(term)
     }
 
@@ -960,6 +991,29 @@ mod tests {
         BinaryMatchContext::from_bytes(Arc::from(bytes.to_vec()))
     }
 
+    #[test]
+    fn cursor_rejects_positions_past_the_end_without_moving() {
+        let mut c = ctx(&[0xFF]);
+        c.set_bit_pos(4).expect("position is in bounds");
+
+        assert_eq!(
+            c.set_bit_pos(9),
+            Err(BitPositionError {
+                requested: 9,
+                end: 8
+            })
+        );
+        assert_eq!(c.bit_pos(), 4);
+        assert_eq!(c.bits_remaining(), 4);
+    }
+
+    #[test]
+    fn cursor_accepts_the_exhausted_end_position() {
+        let mut c = ctx(&[0xFF]);
+        c.set_bit_pos(8).expect("end position is valid");
+        assert_eq!(c.bits_remaining(), 0);
+    }
+
     fn pack_bits(bytes: &[u8], start_bit: usize, num_bits: usize) -> Vec<u8> {
         let mut out = vec![0u8; num_bits.div_ceil(8)];
         for i in 0..num_bits {
@@ -1090,7 +1144,7 @@ mod tests {
                                 native: false,
                             };
                             let mut c = BinaryMatchContext::from_bytes(Arc::clone(&base));
-                            c.set_bit_pos(offset);
+                            c.set_bit_pos(offset).expect("generated offset is valid");
                             let fast = c.get_integer_u64(width, flags);
                             let slow = c.get_integer_bigint(width, flags);
                             assert_eq!(

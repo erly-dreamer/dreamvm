@@ -112,7 +112,7 @@ fn interp_reductions(
     let node = "nonode@nohost"
         .parse::<erly_symbols::Atom>()
         .expect("node atom");
-    let pid = dreamvm_term::Pid(erly_symbols::Pid::new(node, 0, 0, 0));
+    let pid = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 0, 0, 0));
     let mut process = dreamvm_interp::Process::new(pid);
     process.set_args(args);
     process.ip = module.resolve_function(func, arity).expect("resolve entry");

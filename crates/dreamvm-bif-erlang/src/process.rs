@@ -17646,7 +17646,7 @@ mod tests {
         assert!(
             caller_proc
                 .rare_opt()
-                .is_some_and(|r| r.monitors_out.contains_key(&req_ref.0)),
+                .is_some_and(|r| r.monitors_out.contains_key(req_ref.inner())),
             "the `monitor` option must install a monitor keyed on the request ref"
         );
     }
@@ -17785,7 +17785,7 @@ mod tests {
         assert!(
             caller_proc
                 .rare_opt()
-                .is_some_and(|r| r.monitors_out.contains_key(&req_ref.0)),
+                .is_some_and(|r| r.monitors_out.contains_key(req_ref.inner())),
             "the `monitor` option must install a monitor keyed on the request ref"
         );
     }
@@ -17816,12 +17816,12 @@ mod tests {
         assert!(
             caller_proc
                 .rare_opt()
-                .is_some_and(|r| r.monitors_out.contains_key(&req_ref.0)),
+                .is_some_and(|r| r.monitors_out.contains_key(req_ref.inner())),
             "the {{monitor, _}} option must install a monitor"
         );
         let recorded = pt
             .monitor_tags
-            .get(&req_ref.0)
+            .get(req_ref.inner())
             .expect("the {{tag, T}} custom DOWN tag must be recorded for the spawn ref");
         assert!(
             is_atom_named(recorded, "mytag"),

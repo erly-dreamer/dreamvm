@@ -11800,7 +11800,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             process.code_load_epoch = Some(Arc::new(CodeLoadEpoch::new()));
         }
 
-        let trace_pid_guard = TracePidGuard::install(process.pid.0.id() as u64);
+        let trace_pid_guard = TracePidGuard::install(process.pid.inner().id() as u64);
 
         Self {
             process,
@@ -12683,7 +12683,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 tracing::trace!(
                     target: "dreamvm_interp::tail_return",
-                    pid = self.process.pid.0.id(),
+                    pid = self.process.pid.inner().id(),
                     from = self.cur_module.name.atom().as_str(),
                     to_ip = frame.return_ip,
                     to_mod = frame.return_module.as_ref().map(|m| m.name.atom().as_str()),
@@ -14345,7 +14345,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .join(", ");
             tracing::trace!(
                 target: "dreamvm_interp::funcinfo",
-                pid = self.process.pid.0.id(),
+                pid = self.process.pid.inner().id(),
                 cur_module = self.cur_module.name.atom().as_str(),
                 ip = self.process.ip,
                 fi_module = fi_module.atom().as_str(),
@@ -14588,7 +14588,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // need it. Enable with: DREAM_LOG=dreamvm_interp::return=trace
                 tracing::trace!(
                     target: "dreamvm_interp::return",
-                    pid = self.process.pid.0.id(),
+                    pid = self.process.pid.inner().id(),
                     from = self.cur_module.name.atom().as_str(),
                     from_ip = self.process.ip,
                     to_ip = frame.return_ip,
@@ -20721,7 +20721,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     trace_label,
                     module_name,
                     func_name,
-                    u64::from(self.process.pid.0.id()),
+                    u64::from(self.process.pid.inner().id()),
                     &self.process.x_regs[..arg_count],
                 );
                 discard_pending_pdict_writes(self.process, ctx);
@@ -24037,7 +24037,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // implements erlang:trace semantics for BEAM-side tracers.
         trace_send(
             "Send",
-            u64::from(self.process.pid.0.id()),
+            u64::from(self.process.pid.inner().id()),
             &to_term,
             &msg_term,
         );

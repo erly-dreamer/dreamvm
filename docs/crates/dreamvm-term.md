@@ -1,6 +1,5 @@
 # `dreamvm-term`
 
-
 ## Purpose
 
 `dreamvm-term` owns DREAM's in-VM representation of BEAM values. The
@@ -67,9 +66,15 @@ Equality, ordering, hashing, display, and wire conversion ultimately preserve
 the canonical value.
 
 `AtomIndex` carries both the canonical atom and a VM table slot. Its packed
-fields are an implementation aid, not an equality key. `Pid`, `Port`, and `Ref`
-are transparent wrappers over their `erly-symbols` counterparts. `NodeName` is
-re-exported directly.
+fields are an implementation aid, not an equality key. A table index that does
+not fit the packed representation is an invariant violation and is rejected at
+construction instead of being truncated.
+
+`Pid`, `Port`, and `Ref` are transparent wrappers over their `erly-symbols`
+counterparts, with private fields and explicit conversions. This creates two
+deliberate API shapes, not two identities: term constructors and projections
+use the wrapper, while process-table and scheduler APIs use the canonical
+`erly_symbols` value directly. `NodeName` is re-exported directly.
 
 Atoms are immediate words backed by the process-wide immutable atom registry.
 Pids, ports, and references are boxed because their canonical node and creation
@@ -95,14 +100,10 @@ stored outside a process GC root. Its private field ensures construction goes
 through the detach operation. `Arena::off_heap()` and `with_shared_boxes()` are
 lower-level runtime tools for the same boundary.
 
-`Arena::for_region(&mut Region)` is an unsafe, lifetime-bound constructor. Its
-exclusive borrow prevents the region from moving, being reclaimed, or gaining
-a second writer while allocation uses the arena. The borrow does not attach the
-region lifetime to copied `Term` values, which may escape it. The caller must
-keep every escaped term and copy in the owning process's GC root set until
-collection rewrites it, or prove those terms unobservable before reclaiming the
-region. A term must never be read after its region is reclaimed. This capability
-is for the scheduler and GC, not application code.
+`Arena::for_region(&mut Region)` is an unsafe scheduler/collector capability.
+The caller keeps every escaped term in the owning process's GC root set until
+collection rewrites it, and never reads a term after its region is reclaimed.
+Application code does not use this constructor.
 
 The low-level `Term(u64)` type is deliberately `!Send + !Sync`. A raw term may
 point into a process-owned region or use non-atomic ownership, so Rust must not
@@ -130,6 +131,22 @@ The slab pool and arena kernel are separate unsafe mechanisms. The slab pool
 amortizes cons allocation while retaining RAII; the arena feature changes cons
 ownership to the process GC. ADR 0009 governs their measurement and equivalent
 behavior requirements. ADR 0013 governs the always-present tagged-word kernel.
+
+## Checked boundaries
+
+The interpreter often validates operands before calling this crate, but the
+public term primitives still preserve their own representation invariants:
+
+- `Term::try_bitstring` reports views outside their backing bytes;
+  `Term::bitstring` is the convenience form for already-validated bounds and
+  documents its panic contract;
+- `BinaryMatchContext::set_bit_pos` rejects positions past the context end and
+  leaves the cursor unchanged; and
+- `OffHeapTerm::set_tuple_element` reports non-tuples and invalid one-based
+  positions without changing the stored value.
+
+Malformed external bytes are decoded by `dreamvm-etf` and the loader, which
+return their own boundary errors before constructing a `Term`.
 
 ## BEAM semantics
 
@@ -168,16 +185,16 @@ projection only when the VM needs it, keep canonical identity in
 `erly-symbols`, and put user-facing Rust encoding in `dreamvm-nif` or the SDK
 facade.
 
-## Current limitations
+## Runtime boundaries
 
 - Low-level `Term` atom constructors do not know which VM owns a value. Reserve
   them for fixed protocol atoms and identities already admitted by a VM.
   Application code creates names selected at runtime with
   `dreamvm_native::process::Node::intern_atom`, which applies the owning VM's
   quota and reports both VM-local and process-wide capacity exhaustion.
-- Raw `Term` values are deliberately `!Send + !Sync`. Cross-thread APIs use
-  `OffHeapTerm` (or the public NIF facade's `OwnedTerm`), whose constructors
-  detach the value from process-owned regions before transfer.
+- Cross-thread APIs use `OffHeapTerm` (or the public NIF facade's `OwnedTerm`),
+  whose constructors detach the value from process-owned regions before
+  transfer. Raw `Term` values stay on their owning scheduler thread.
 
 ## Verification
 

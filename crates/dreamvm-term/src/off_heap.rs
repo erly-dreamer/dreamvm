@@ -25,6 +25,34 @@ use crate::term::Term;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffHeapTerm(Term);
 
+/// Why a detached tuple element could not be replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TupleElementError {
+    /// The stored value is not a tuple.
+    NotTuple,
+    /// `position` is not in the tuple's one-based element range.
+    OutOfBounds {
+        /// Requested one-based position.
+        position: usize,
+        /// Number of elements in the tuple.
+        arity: usize,
+    },
+}
+
+impl std::fmt::Display for TupleElementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotTuple => f.write_str("stored term is not a tuple"),
+            Self::OutOfBounds { position, arity } => write!(
+                f,
+                "tuple position {position} is outside the one-based range 1..={arity}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TupleElementError {}
+
 // SAFETY: `OffHeapTerm` can only be created by copying through
 // `Arena::off_heap`. That destination never allocates in a process Region:
 // cons cells use immutable heap-independent storage and every boxed payload
@@ -46,7 +74,7 @@ impl OffHeapTerm {
     /// Detach `t` into heap-independent storage.
     ///
     /// In a debug / test build (or under `DREAMVM_GC_LEAK_POISON`) the
-    /// the ownership check panics if the result still reaches a collectable
+    /// ownership check panics if the result still reaches a collectable
     /// process-region cell.
     #[inline]
     pub fn detach(t: &Term) -> OffHeapTerm {
@@ -74,10 +102,10 @@ impl OffHeapTerm {
     /// semantics when another [`OffHeapTerm`] clone shares the old root.
     ///
     /// This is the only mutation used by ETS `update_element` and
-    /// `update_counter`. A no-op if the inner term is not a tuple, matching the
-    /// pre-validated ETS call site.
+    /// `update_counter`. Invalid term types and positions are reported without
+    /// changing the stored value.
     #[inline]
-    pub fn set_tuple_element(&mut self, pos: usize, val: &Term) {
+    pub fn set_tuple_element(&mut self, pos: usize, val: &Term) -> Result<(), TupleElementError> {
         // Under `unsafe-arena`, cloning an off-heap boxed term shares its
         // atomic `Arc<Boxed>` root. An `&mut OffHeapTerm` is therefore not by
         // itself proof that the pointed-to tuple is unique. Re-detaching makes
@@ -87,10 +115,19 @@ impl OffHeapTerm {
         // `root` came from a fresh detach and has one atomic root owner. Use the
         // crate-private projection directly so public `Term::view_mut`'s COW
         // step does not turn this off-heap value back into process-local storage.
-        if let crate::repr_view::ReprViewMut::Tuple(elems) = crate::tagged::view_mut(&mut root) {
-            elems[pos - 1] = replacement;
-            self.0 = root;
-        }
+        let crate::repr_view::ReprViewMut::Tuple(elems) = crate::tagged::view_mut(&mut root) else {
+            return Err(TupleElementError::NotTuple);
+        };
+        let arity = elems.len();
+        let Some(index) = pos.checked_sub(1).filter(|&index| index < arity) else {
+            return Err(TupleElementError::OutOfBounds {
+                position: pos,
+                arity,
+            });
+        };
+        elems[index] = replacement;
+        self.0 = root;
+        Ok(())
     }
 }
 
@@ -116,31 +153,9 @@ impl std::hash::Hash for OffHeapTerm {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The universal EXACT term order (v0.8 B6 term services)
-// ---------------------------------------------------------------------------
-//
-// `OffHeapTerm` is the shipped owning, heap-independent term shape (the design's
-// `OwnedTerm` -- the B1 rename sweeps the name). Being ONE concrete type, it can
-// carry BEAM's heterogeneous total order as a real `Ord` impl, which the
-// VM-internal `Term(u64)` word cannot expose across the interop boundary. That
-// is what lets native code hold a `BTreeMap<OwnedTerm, V>` / `sort_by` / do range
-// queries whose iteration agrees byte-for-byte with `ets:ordered_set`.
-//
-// This is EXACT (`=:=`-family) order only. It delegates to the already
-// source-anchored `Term: Ord` (`erts/emulator/beam/utils.c` `erts_cmp_compound`,
-// `exact == 1`), so the same rank ladder and tie-breaks apply:
-//   numbers < atoms < refs < funs < ports < pids < tuples < maps < nil
-//           < lists < binaries
-// and the two well-known traps `Term: Ord` already handles are inherited intact:
-//   - the exact int-before-float tie-break on a numeric tie (`1` < `1.0`), which
-//     is what makes the order TOTAL (differs from the coercing operators -- use
-//     `cmp_arith` for `==`-family semantics);
-//   - map ordering by SIZE first, then keys, then values, where flatmap keys are
-//     compared in ATOM-INDEX order, not name order (`utils.c:1999`), and small
-//     (flatmap) vs large (hashmap) maps share this size-first rule.
-// The coercing arithmetic order (`==`) is the explicit [`OffHeapTerm::cmp_arith`]
-// below -- never overloaded onto these operators.
+// `Ord` follows exact BEAM term order, including the integer-before-float
+// tie-break for numerically equal values. `cmp_arith` is the separate coercing
+// comparison used by BEAM's arithmetic operators.
 
 impl PartialOrd for OffHeapTerm {
     #[inline]
@@ -150,10 +165,7 @@ impl PartialOrd for OffHeapTerm {
 }
 
 impl Ord for OffHeapTerm {
-    /// The BEAM total term order (EXACT, `=:=`-family). Delegates to
-    /// [`Term::cmp`], which is source-anchored to `erts_cmp_compound`
-    /// (`exact == 1`); see the module note above for the rank ladder and the
-    /// int-before-float / flatmap-key-index traps it inherits.
+    /// Exact BEAM total term order (`=:=` semantics).
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.0.cmp(&other.0)
@@ -161,12 +173,9 @@ impl Ord for OffHeapTerm {
 }
 
 impl OffHeapTerm {
-    /// The coercing ARITHMETIC comparison (`==`-family: the `<` / `=<` / `>=`
-    /// / `>` operators), where a numerically-equal integer and float compare
-    /// `Equal` (`1` and `1.0`). This is DELIBERATELY a named method, never the
-    /// `Ord`/`PartialOrd` operators: those carry the EXACT total order (see
-    /// [`Ord`] above), and silently overloading them onto the coercing order
-    /// would make `BTreeMap<OffHeapTerm, _>` disagree with `ets:ordered_set`.
+    /// Coercing arithmetic comparison (`==` and ordering operators), where a
+    /// numerically equal integer and float compare equal (`1 == 1.0`). This is
+    /// named separately because Rust's `Ord` requires an exact total order.
     ///
     /// Delegates to [`Term::cmp_arith`] (`erts/emulator/beam/erl_arith.c`
     /// `erl_lt`/`erl_ge`, `exact == 0`).
@@ -218,10 +227,46 @@ mod tests {
         let original = OffHeapTerm::detach(&Term::tuple2(Term::int(1), Term::int(2)));
         let mut updated = original.clone();
 
-        updated.set_tuple_element(2, &Term::int(99));
+        updated
+            .set_tuple_element(2, &Term::int(99))
+            .expect("position is in bounds");
 
         assert_eq!(original, Term::tuple2(Term::int(1), Term::int(2)));
         assert_eq!(updated, Term::tuple2(Term::int(1), Term::int(99)));
+    }
+
+    #[test]
+    fn tuple_update_rejects_invalid_positions_without_mutating() {
+        let original = Term::tuple2(Term::int(1), Term::int(2));
+        let mut stored = OffHeapTerm::detach(&original);
+
+        assert_eq!(
+            stored.set_tuple_element(0, &Term::int(99)),
+            Err(TupleElementError::OutOfBounds {
+                position: 0,
+                arity: 2
+            })
+        );
+        assert_eq!(
+            stored.set_tuple_element(3, &Term::int(99)),
+            Err(TupleElementError::OutOfBounds {
+                position: 3,
+                arity: 2
+            })
+        );
+        assert_eq!(stored, original);
+    }
+
+    #[test]
+    fn tuple_update_rejects_non_tuple_without_mutating() {
+        let original = Term::int(1);
+        let mut stored = OffHeapTerm::detach(&original);
+
+        assert_eq!(
+            stored.set_tuple_element(1, &Term::int(99)),
+            Err(TupleElementError::NotTuple)
+        );
+        assert_eq!(stored, original);
     }
 
     /// `Deref` lets a `&OffHeapTerm` read as a `&Term` at any read site.

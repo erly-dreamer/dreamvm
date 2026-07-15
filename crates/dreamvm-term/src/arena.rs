@@ -22,7 +22,8 @@ use crate::term::Term;
 /// Selects where [`Term::copy_into`] allocates the copied term.
 ///
 /// Runtime code uses [`Arena::current`] for the running process,
-/// [`Arena::for_region`] for a specific process heap, and [`Arena::off_heap`]
+/// `Arena::for_region` for a specific process heap when `unsafe-arena` is
+/// enabled, and [`Arena::off_heap`]
 /// for storage that is not traced as a process GC root.
 #[derive(Debug, Default)]
 pub struct Arena<'region> {
