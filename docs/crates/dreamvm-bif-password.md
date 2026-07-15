@@ -1,7 +1,6 @@
 # dreamvm-bif-password
 
 Status: ready
-Milestone: v0.6 (no-C-NIF-ABI password hashing for production Phoenix auth)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

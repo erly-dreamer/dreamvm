@@ -1,9 +1,6 @@
 # dreamvm-bif-pg
 
 Status: ready
-Milestone: v0.4 (C3); v0.5 (C7: host-side pg BIFs + cross-node wiring);
-  post-v0.4 audit (non-atom Scope error shapes, group() ETF term shape,
-  gen-pg-oracle live against OTP 29.0.1)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

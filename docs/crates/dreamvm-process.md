@@ -1,7 +1,6 @@
 # dreamvm-process
 
 Status: ready
-Milestone: v0.2 (grew at v0.3 E2: signal queue separation); v0.4 (G1c monitor-ref re-key, G1f link wakeups, G2-main rename); v0.5 K1 (ProcessStatus::TrapWaiting -- distinct blocking-BIF trap-park state); post-v0.5 (Process.pending_trap + TrapFuture alias for the trap-state-on-process refactor; monitors_out two-half cleanup invariant documented); v0.6 (Process.initial_call for process_info initial_call key; signal queue fixes: HashSet->BTreeSet for links, Signal::Down through queue, kill priority two-queue, SignalQueue::flush_down_signal; Chain B trace flags: ProcessFlags::trace_flags + tracer + trace_flags module); v0.6 process-model batch (async unlink: Signal::UnlinkAck + links_unlinking + next_unlink_id; ExitStatusReason exported; process_flag real semantics: error_handler/max_heap_size/fullsweep_after/min_bin_vheap_size/message_queue_data on ProcessFlags)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

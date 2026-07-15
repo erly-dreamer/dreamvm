@@ -4,8 +4,6 @@
 application. It gives the whole-system tests a realistic native component to
 assemble with Phoenix and exercise through public DREAM interfaces.
 
-Milestone: v0.8
-
 Layer: node and application composition
 
 ## Scope

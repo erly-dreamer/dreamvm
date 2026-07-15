@@ -1,7 +1,6 @@
 # dreamvm-persistent-term
 
 Status: ready
-Milestone: v0.3
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

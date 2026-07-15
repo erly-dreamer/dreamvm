@@ -1,9 +1,6 @@
 # dreamvm-timer
 
 Status: ready
-Milestone: v0.4 (A.4 / A.5 / F.4 -- timer wheel replaces the start_timer /
-cancel_timer stubs); v0.5 A4 (DeliveryKind::ReceiveTimeout for `receive ...
-after T` + scheduler idle park/unpark)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

@@ -1,8 +1,6 @@
 # dreamvm-bif-jiffy
 
 Status: ready
-Milestone: v0.3 (B5); post-v0.4 audit (structured error reasons, encode/boundary
-  oracle entries, oracle reason-checking asserts)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

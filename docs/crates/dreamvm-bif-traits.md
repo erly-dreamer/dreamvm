@@ -1,7 +1,6 @@
 # dreamvm-bif-traits
 
 Status: ready
-Milestone: v0.2; v0.4 (P3 apply_fun added to BifProcess trait; F.3 Ctx GAT replaces the BifCtx raw-pointer hatch); v0.7 NIF-1 (the `Env` native-BIF facade + the privileged-verb methods on `BifProcess`)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

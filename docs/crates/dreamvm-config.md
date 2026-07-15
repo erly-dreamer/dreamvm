@@ -8,7 +8,6 @@ ADR 0012 retired `dreamvm-application`; env seeding now writes
 `{{env, App, Key}, Val}` ETS objects (via the boot script) into the `ac_tab`
 that the real OTP `application_controller.beam` owns. Release-readiness walk
 per ADR 0005 clean -- see the bottom-of-doc note.)
-Milestone: v0.5 (B2)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

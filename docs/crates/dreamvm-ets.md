@@ -1,7 +1,6 @@
 # dreamvm-ets
 
 Status: ready
-Milestone: v0.4
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

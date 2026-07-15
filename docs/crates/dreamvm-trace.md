@@ -1,8 +1,6 @@
 # dreamvm-trace
 
 Status: ready
-Milestone: v0.6 (observability O8 -- extract the shared trace primitives out of
-the `dreamvm-process` / `dreamvm-bif-erlang` scatter)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

@@ -1,7 +1,6 @@
 # dreamvm-test-harness
 
 Status: ready
-Milestone: v0.2 (term-notation parser extended at C2)
 Layer: exempt -- test infra (per ADR 0001)
 
 ## What this crate is

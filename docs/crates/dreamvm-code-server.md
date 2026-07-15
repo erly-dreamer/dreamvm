@@ -1,16 +1,6 @@
 # dreamvm-code-server
 
 Status: ready
-Milestone: v0.3; v0.4 (G3 async loader); post-v0.4 audit (on_load detection
-  from Code chunk, not Attr chunk -- beam_asm.erl:113-122); v0.5 D1 (runtime
-  code search path + on-disk lazy loading + release-artifact ingestion;
-  boot.rs migrated onto erly-boot-script -- ADR 0010); v0.5 D3 (`can_load`
-  prepare-time purge-state probe + `rollback_to_old` reverse-swap for the
-  cluster-reload rollback); v0.5 boot-substrate Phase 2 (scaffolding LANDED --
-  `BootContext` trait/seam stays here; the live `.boot` executor (a `BootContext`
-  impl that drives `Scheduler::ensure_module_loaded` / `Scheduler::spawn` /
-  `Scheduler::run_one`) ships in `dreamvm-sched::boot_executor`. ADR 0012 made
-  interpreted OTP `init` and `application_controller` the only boot path.)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

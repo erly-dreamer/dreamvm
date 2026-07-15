@@ -1,7 +1,6 @@
 # dreamvm-bench (layout reference)
 
 Status: ready
-Milestone: v0.2 (C4 harness landed; baselines pending first full run)
 
 ## Layout decision
 

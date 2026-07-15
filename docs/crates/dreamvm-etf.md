@@ -1,7 +1,6 @@
 # dreamvm-etf
 
 Status: ready
-Milestone: v0.4 (B.5)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

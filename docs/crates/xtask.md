@@ -1,8 +1,6 @@
 # xtask
 
 Status: ready
-Milestone: v0.1 (check-layers) onward; the oracle / fixture / integrity
-surface grew across v0.2-v0.5.
 Layer: exempt -- dev tooling (per ADR 0001)
 
 ## What this crate is

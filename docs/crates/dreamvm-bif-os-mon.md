@@ -1,7 +1,6 @@
 # dreamvm-bif-os-mon
 
 Status: ready (O-1..O-6 landed; os_mon CLOSED)
-Milestone: v0.6 (observability; Phoenix LiveDashboard + Prometheus VM metrics)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 OTP reference: 29.0.1 (per `mise.toml`)
 Authority for all OTP-behaviour + return-shape claims:

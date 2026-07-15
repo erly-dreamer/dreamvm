@@ -1,7 +1,6 @@
 # dreamvm-ir
 
 Status: ready
-Milestone: v0.2 (new opcodes for process model at C1); v0.4 (function_at_ip for stacktrace, G2-main); v0.5 (A1 binary-match lowering: BsMatch command list, BsStartMatch3, BsGetPosition/BsSetPosition, BsMatchCommand + BsFieldFlags; A2 binary-construction lowering: BsCreateBin + BsConstructSegment; A3 float-arithmetic lowering: FReg operand kind + Fconv/FmoveToFReg/FmoveFromFReg/Fadd/Fsub/Fmul/Fdiv/Fnegate)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

@@ -55,8 +55,6 @@ Status: in progress (ADR 0015). C1-C8 + C10 + C11 landed: the push-only
   `NativeCallbackHandle` live in `dreamvm-sched`). It carries a `token`, not a
   device pid, because a one-shot sender cannot ride this `Clone + Eq` wire enum.
   See `docs/design/native-callback-into-beam.md`.
-Milestone: v0.6 (the Rust-native application-controller convergence; ADR
-  0011 north star)
 Layer: 7 (finalized against the `layer_map`). It is the process-substrate
   adapter, pinned alongside `dreamvm-rust-process` by placement; its Cargo
   deps top out at `dreamvm-process` (6) downward, so it does NOT name

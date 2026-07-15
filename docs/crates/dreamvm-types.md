@@ -1,7 +1,6 @@
 # dreamvm-types
 
 Status: ready
-Milestone: v0.4 (B1)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

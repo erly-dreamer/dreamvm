@@ -1,7 +1,6 @@
 # dreamvm-mailbox
 
 Status: ready
-Milestone: v0.2 (introduced); reshaped at v0.6
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

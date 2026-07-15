@@ -1,7 +1,5 @@
 # dreamvm-bif-zstd
 
-Milestone: v0.7 (NIF-5, the first NIF-boundary consumer).
-
 ## What this crate is
 
 The OTP `zstd` stdlib module, answered natively over libzstd. DREAM implements

@@ -14,7 +14,6 @@ therefore invalidates only that VM's cache and generated guards. Sibling
 schedulers share the epoch through their common scheduler environment.
 
 Status: ready
-Milestone: v0.4 (C1); **v0.7 -- Tier 2 type specialisation is the dispatch keystone** (ADR 0023)
 Layer: 8 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

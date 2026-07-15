@@ -4,8 +4,6 @@
 behavior a developer or operator sees after the crates have been assembled
 into a running system.
 
-Milestone: v0.8
-
 Layer: test infrastructure, excluded from the runtime layer graph
 
 ## Scope

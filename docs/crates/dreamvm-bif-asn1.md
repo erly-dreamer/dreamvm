@@ -1,7 +1,6 @@
 # dreamvm-bif-asn1
 
 Status: ready
-Milestone: v0.4 (B3)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

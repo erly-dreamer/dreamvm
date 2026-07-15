@@ -1,9 +1,6 @@
 # dreamvm-bif-lists
 
 Status: ready
-Milestone: v0.6 (native HO BIFs + OTP error-class / representative-order
-  fidelity); post-v0.4 audit (reverse/1 function_clause, sum/1 badarith,
-  == vs =:= oracle pinning)
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

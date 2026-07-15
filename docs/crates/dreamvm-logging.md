@@ -1,7 +1,6 @@
 # dreamvm-logging
 
 Status: ready
-Milestone: v0.5 (B3 + option-a logger refactor)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

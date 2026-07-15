@@ -1,8 +1,6 @@
 # dreamvm-code-server-cluster
 
 Status: ready
-Milestone: v0.5 (D2 -- cross-node hot reload 2PC; D3 -- canary + rollback +
-reverse-migration enforcement)
 Layer: 9 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

@@ -1,7 +1,6 @@
 # dreamvm-error
 
 Status: ready
-Milestone: v0.2 (badarg_no_interner / badarith_no_interner added at B3b); v0.4 (BigInt exception, undef_no_interner, flag-mask fix, stacktrace plumbing); post-v0.5 (BifFn type alias hoisted here from 12 BIF crates; BifReturn enum added for trap-state-on-process refactor); v0.6 (dedicated exception oracle wired DREAM-side; badkey/try_clause reason-code indices corrected; scope-doc API sync); v0.7 NIF-1 (BifReturn -> NativeOutcome: Except folds the outer Result, AwaitMailbox reserved, ApplyFunCall doc-hidden, Trap non-Clone by construction; BifFn returns bare NativeOutcome, ADR 0025)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
