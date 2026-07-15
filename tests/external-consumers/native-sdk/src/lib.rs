@@ -740,10 +740,6 @@ impl TypedGenServer for Counter {
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
-
     fn inspect_state(&self) -> Option<&dyn Inspect> {
         Some(self)
     }
@@ -762,6 +758,19 @@ impl HandleCall<Ping> for Counter {
 /// exposing a raw gen_call envelope.
 pub fn deferred_pong(sequence: u64) -> TypedCallReply<Pong> {
     TypedCallReply::defer(async move { Pong { sequence } })
+}
+
+/// Timeout-bearing typed actions use Rust's standard duration type.
+pub fn timed_pong(sequence: u64, after: std::time::Duration) -> TypedCallReply<Pong> {
+    TypedCallReply::ReplyTimeout {
+        reply: Pong { sequence },
+        after,
+    }
+}
+
+/// Typed stop reasons stay owned and can cross callback boundaries unchanged.
+pub fn stop_with_reason(reason: OwnedTerm) -> TypedAction {
+    TypedAction::Stop { reason }
 }
 
 register_native_typed_gen_server!(native_sdk_counter, Counter, Counter::from_beam_args);

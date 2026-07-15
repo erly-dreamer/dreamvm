@@ -47,9 +47,10 @@ Some Rust defaults are worth calling out:
 - `String` encodes as a UTF-8 binary.
 - `Vec<T>` encodes as a BEAM list, including `Vec<u8>`.
 - `Bytes` encodes as a BEAM binary.
-- A typed mailbox stays open to other terms. The Rust service receives an
-  unexpected message as `Delivery::Foreign` and decides whether to ignore,
-  log, or stop.
+- A typed mailbox stays open to other terms. `TypedGenServer` stops on an
+  unknown call and drops unknown casts or info by default; its channel-specific
+  foreign callbacks can choose another policy. A `ProcessSpec` receive loop
+  gets `Delivery::Foreign` and decides explicitly.
 
 See [Terms and codecs](02-terms-and-codec.md) for maps, structs, enums,
 borrowed values, large integers, and error paths.

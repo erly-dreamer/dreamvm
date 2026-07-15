@@ -41,10 +41,6 @@ impl TypedGenServer for Counter {
     type Calls = calls![Increment, Get];
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 impl HandleCall<Increment> for Counter {

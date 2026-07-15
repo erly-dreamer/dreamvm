@@ -34,10 +34,6 @@ impl TypedGenServer for Counter {
     type Calls = calls![Increment, Get];
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 impl HandleCall<Increment> for Counter {
@@ -65,6 +61,12 @@ Callbacks run synchronously on the service's Tokio drive task. Keep state
 updates bounded. When preparing only the reply requires async work, return
 `TypedCallReply::defer(future)`; the service can continue handling messages
 while DREAM routes the eventual result through the original call alias.
+
+Messages outside the declared protocol have safe channel-specific defaults:
+an unknown call stops with `{bad_call, Request}`, while unknown casts and info
+messages are dropped. Override `handle_foreign_call`,
+`handle_foreign_cast`, or `handle_foreign_info` only when an open protocol is
+part of the service contract.
 
 Use raw `GenServer` instead when callbacks need `EtfTerm` values, gen-call
 envelopes, or system messages. It starts through the same `Node` API.

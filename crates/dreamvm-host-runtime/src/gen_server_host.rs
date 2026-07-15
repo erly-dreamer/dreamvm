@@ -9,7 +9,9 @@
 //! removes the registered name and process slot. Callback panics become BEAM
 //! exit reasons so links, monitors, and supervisors observe the failure.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
@@ -22,14 +24,14 @@ use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{
-    ApplyResult, ContinueApply, GenServer, GenServerError, Timeout, TimeoutTimer, TimerVerdict,
-    apply_outcome, dispatch_continue, dispatch_event,
+    ApplyResult, ContinueApply, GenServer, GenServerError, Timeout, apply_outcome,
+    dispatch_continue, dispatch_event,
 };
 use erly_node_substrate::{
-    GenCallEnvelope, NodeSubstrate, SubstrateEvent, classify_system_message,
+    GenCallEnvelope, NodeSubstrate, SubstrateEvent, TimerError, classify_system_message,
     try_decode_system_message,
 };
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -259,6 +261,104 @@ struct GenServerBoot<S> {
     init_continue: Option<EtfTerm>,
 }
 
+/// Callback-specific work run inside the shared hosted-service lifecycle.
+///
+/// The raw driver converts through ETF and delegates to `erly-genserver-core`.
+/// The typed driver decodes the mailbox's DREAM terms directly. Both retain
+/// the same pid bridge, timeout arbitration, hibernation waits, termination
+/// ordering, and scheduler effect route.
+pub(crate) trait HostedDriver: Send + 'static {
+    type State: Send + 'static;
+
+    fn bind_pid(_state: &mut Self::State, _pid: &ErlPid) {}
+
+    fn run_continue(
+        tx: &mut DreamSubstrateTx,
+        timer: &mut ReceiveTimeout,
+        pid: &ErlPid,
+        state: Self::State,
+        cont: EtfTerm,
+    ) -> ContinueControl<Self::State>;
+
+    fn serve_one(
+        tx: &mut DreamSubstrateTx,
+        timer: &mut ReceiveTimeout,
+        pid: &ErlPid,
+        atom_table: &AtomTable,
+        state: Self::State,
+        term: DreamTerm,
+    ) -> Served<Self::State>;
+
+    fn stop_continue(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm, state: Self::State);
+
+    fn terminate_from_vm_exit(atom_table: &AtomTable, reason: DreamTerm, state: Self::State);
+
+    fn shutdown(state: Self::State);
+}
+
+pub(crate) trait HostedHibernateDriver: HostedDriver {
+    type Dormant: Send + 'static;
+
+    fn hibernate(state: Self::State) -> Self::Dormant;
+
+    fn resume(dormant: Self::Dormant) -> Result<Self::State, DreamTerm>;
+}
+
+struct RawDriver<G>(PhantomData<G>);
+
+impl<G: GenServer> HostedDriver for RawDriver<G> {
+    type State = G::State;
+
+    fn run_continue(
+        tx: &mut DreamSubstrateTx,
+        timer: &mut ReceiveTimeout,
+        pid: &ErlPid,
+        state: Self::State,
+        cont: EtfTerm,
+    ) -> ContinueControl<Self::State> {
+        run_continue_chain::<G>(tx, timer, pid, state, cont)
+    }
+
+    fn serve_one(
+        tx: &mut DreamSubstrateTx,
+        timer: &mut ReceiveTimeout,
+        pid: &ErlPid,
+        atom_table: &AtomTable,
+        state: Self::State,
+        term: DreamTerm,
+    ) -> Served<Self::State> {
+        serve_one_raw::<G>(tx, timer, pid, atom_table, state, term)
+    }
+
+    fn stop_continue(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm, state: Self::State) {
+        G::terminate(reason.clone(), state);
+        exit_self_or_reclaim(tx, pid, reason);
+    }
+
+    fn terminate_from_vm_exit(atom_table: &AtomTable, reason: DreamTerm, state: Self::State) {
+        terminate_raw_from_vm_exit::<G>(atom_table, reason, state);
+    }
+
+    fn shutdown(state: Self::State) {
+        shutdown_raw::<G>(state);
+    }
+}
+
+impl<G: Hibernate> HostedHibernateDriver for RawDriver<G> {
+    type Dormant = G::Dormant;
+
+    fn hibernate(state: Self::State) -> Self::Dormant {
+        G::hibernate(state)
+    }
+
+    fn resume(dormant: Self::Dormant) -> Result<Self::State, DreamTerm> {
+        G::resume(dormant).map_err(|reason| {
+            dreamvm_etf::etf_to_dream_unindexed(&reason)
+                .unwrap_or_else(|_| DreamTerm::atom(Atom::known("shutdown")))
+        })
+    }
+}
+
 /// Scheduler-level assembly seam for a named Rust gen_server.
 ///
 /// Application code uses [`Node::spawn_named_gen_server`](crate::Node::spawn_named_gen_server),
@@ -281,18 +381,17 @@ pub(crate) fn spawn_anonymous_gen_server<G: GenServer>(
     spawn_gen_server_with_init::<G, _>(sched, None, runtime, || G::init(init_args))
 }
 
-/// Spawn a gen_server from an already constructed callback state.
-///
-/// This is the Rust-owned initialization path used by typed services. The
-/// service still follows the normal registration and drive-task lifecycle; it
-/// simply does not decode a BEAM init term first.
-pub(crate) fn spawn_gen_server_with_state<G: GenServer>(
+pub(crate) fn spawn_gen_server_with_state_driver<G, D>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
-    state: G::State,
+    state: D::State,
     runtime: &Handle,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_gen_server_with_init::<G, _>(sched, registration, runtime, || Ok(state))
+) -> Result<ErlPid, GenServerError<SubstrateError>>
+where
+    G: GenServer<State = D::State>,
+    D: HostedDriver,
+{
+    spawn_gen_server_with_init_driver::<G, D, _>(sched, registration, runtime, || Ok(state))
 }
 
 /// Spawn a gen_server with an explicit fallible state constructor.
@@ -310,7 +409,28 @@ where
     F: FnOnce() -> Result<G::State, R>,
     R: InitFailureReason,
 {
-    let boot = boot_gen_server::<G, _, R>(sched, registration, init)?;
+    spawn_gen_server_with_init_reason_driver::<G, RawDriver<G>, F, R>(
+        sched,
+        registration,
+        runtime,
+        init,
+    )
+}
+
+fn spawn_gen_server_with_init_reason_driver<G, D, F, R>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    init: F,
+) -> Result<ErlPid, R>
+where
+    G: GenServer<State = D::State>,
+    D: HostedDriver,
+    F: FnOnce() -> Result<D::State, R>,
+    R: InitFailureReason,
+{
+    let mut boot = boot_gen_server::<G, _, R>(sched, registration, init)?;
+    D::bind_pid(&mut boot.state, &boot.pid);
     let pid = boot.pid.clone();
     // P2 exit-to-peers: the supervisor pid was minted before the task starts, so
     // a callback panic exits it abnormally with `{rust_panic, Msg}`.
@@ -322,7 +442,7 @@ where
         runtime,
         "gen_server",
         exit_route,
-        drive::<G>(
+        drive::<D>(
             boot.inbound.rx,
             boot.wiring.host_op_tx,
             boot.wiring.pid_gen,
@@ -334,6 +454,21 @@ where
         ),
     );
     Ok(pid)
+}
+
+fn spawn_gen_server_with_init_driver<G, D, F>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    init: F,
+) -> Result<ErlPid, GenServerError<SubstrateError>>
+where
+    G: GenServer<State = D::State>,
+    D: HostedDriver,
+    F: FnOnce() -> Result<D::State, EtfTerm>,
+{
+    spawn_gen_server_with_init_reason_driver::<G, D, _, EtfTerm>(sched, registration, runtime, init)
+        .map_err(|reason| GenServerError::InitFailed { reason })
 }
 
 pub(crate) fn spawn_gen_server_with_init<G, F>(
@@ -351,17 +486,23 @@ where
 }
 
 #[cfg(feature = "beam")]
-pub(crate) fn spawn_gen_server_with_owned_init<G, F>(
+pub(crate) fn spawn_gen_server_with_owned_init_driver<G, D, F>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
     runtime: &Handle,
     init: F,
 ) -> Result<ErlPid, OffHeapTerm>
 where
-    G: GenServer,
-    F: FnOnce() -> Result<G::State, OffHeapTerm>,
+    G: GenServer<State = D::State>,
+    D: HostedDriver,
+    F: FnOnce() -> Result<D::State, OffHeapTerm>,
 {
-    spawn_gen_server_with_init_reason::<G, _, OffHeapTerm>(sched, registration, runtime, init)
+    spawn_gen_server_with_init_reason_driver::<G, D, _, OffHeapTerm>(
+        sched,
+        registration,
+        runtime,
+        init,
+    )
 }
 
 /// Scheduler-level assembly seam for a named hibernating Rust gen_server.
@@ -385,15 +526,18 @@ pub fn spawn_hibernating_gen_server<G: Hibernate>(
     )
 }
 
-/// Spawn a hibernating gen_server from an already constructed callback state.
-pub(crate) fn spawn_hibernating_gen_server_with_state<G: Hibernate>(
+pub(crate) fn spawn_hibernating_gen_server_with_state_driver<G, D>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
-    state: G::State,
+    state: D::State,
     runtime: &Handle,
     hibernate_after: HibernateAfter,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_hibernating_gen_server_with_init::<G, _>(
+) -> Result<ErlPid, GenServerError<SubstrateError>>
+where
+    G: Hibernate<State = D::State>,
+    D: HostedHibernateDriver,
+{
+    spawn_hibernating_gen_server_with_init_driver::<G, D, _>(
         sched,
         registration,
         runtime,
@@ -413,8 +557,30 @@ where
     G: Hibernate,
     F: FnOnce() -> Result<G::State, EtfTerm>,
 {
-    let boot = boot_gen_server::<G, _, EtfTerm>(sched, registration, init)
+    spawn_hibernating_gen_server_with_init_driver::<G, RawDriver<G>, F>(
+        sched,
+        registration,
+        runtime,
+        hibernate_after,
+        init,
+    )
+}
+
+fn spawn_hibernating_gen_server_with_init_driver<G, D, F>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+    init: F,
+) -> Result<ErlPid, GenServerError<SubstrateError>>
+where
+    G: Hibernate<State = D::State>,
+    D: HostedHibernateDriver,
+    F: FnOnce() -> Result<D::State, EtfTerm>,
+{
+    let mut boot = boot_gen_server::<G, _, EtfTerm>(sched, registration, init)
         .map_err(|reason| GenServerError::InitFailed { reason })?;
+    D::bind_pid(&mut boot.state, &boot.pid);
     let pid = boot.pid.clone();
     let exit_route = Some(crate::supervise::HostExitRoute {
         pid: boot.pid.clone(),
@@ -424,7 +590,7 @@ where
         runtime,
         "gen_server",
         exit_route,
-        drive_hibernating::<G>(
+        drive_hibernating::<D>(
             boot.inbound.rx,
             boot.wiring.host_op_tx,
             boot.wiring.pid_gen,
@@ -465,9 +631,115 @@ fn decode_event(etf: &EtfTerm) -> SubstrateEvent {
     SubstrateEvent::Message(etf.clone())
 }
 
+#[derive(Default)]
+pub(crate) struct ReceiveTimeout {
+    pending: Option<ErlRef>,
+}
+
+impl ReceiveTimeout {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn intercept(
+        &mut self,
+        tx: &mut DreamSubstrateTx,
+        owner: &ErlPid,
+        atom_table: &AtomTable,
+        term: DreamTerm,
+    ) -> Option<DreamTerm> {
+        if let Some(fire_ref) = decode_timeout_fire(&term) {
+            return match &self.pending {
+                Some(pending) if pending == &fire_ref => {
+                    self.pending = None;
+                    Some(DreamTerm::atom(Atom::known("timeout")))
+                }
+                _ => None,
+            };
+        }
+
+        if !is_system_message(&term, atom_table) {
+            self.cancel(tx, owner);
+        }
+        Some(term)
+    }
+
+    pub(crate) fn arm(&mut self, tx: &mut DreamSubstrateTx, owner: &ErlPid, after: Duration) {
+        self.cancel(tx, owner);
+        let after_ms = duration_millis(after);
+        match tx.start_timer(
+            owner.clone(),
+            owner.clone(),
+            after_ms,
+            EtfTerm::Atom(Atom::known("$gen_timeout")),
+            true,
+        ) {
+            Ok(timer) => self.pending = Some(timer),
+            Err(TimerError::Unsupported) => panic!(
+                "gen_server returned a receive-timeout on a substrate without a timer engine"
+            ),
+            Err(TimerError::Substrate(error)) => {
+                panic!("gen_server receive-timeout arm failed at the substrate: {error}")
+            }
+        }
+    }
+
+    fn cancel(&mut self, tx: &mut DreamSubstrateTx, owner: &ErlPid) {
+        if let Some(timer) = self.pending.take() {
+            let _ = tx.cancel_timer(owner.clone(), &timer);
+        }
+    }
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    if duration.is_zero() {
+        return 0;
+    }
+    u64::try_from(duration.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+fn decode_timeout_fire(term: &DreamTerm) -> Option<ErlRef> {
+    let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
+        return None;
+    };
+    if elements.len() != 3
+        || elements[0].as_atom()?.atom().as_str() != "timeout"
+        || elements[2].as_atom()?.atom().as_str() != "$gen_timeout"
+    {
+        return None;
+    }
+    elements[1]
+        .as_reference()
+        .map(|reference| reference.inner().clone())
+}
+
+pub(crate) fn is_system_message(term: &DreamTerm, atom_table: &AtomTable) -> bool {
+    let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
+        return false;
+    };
+    if elements
+        .first()
+        .and_then(DreamTerm::as_atom)
+        .map(|atom| atom.atom().as_str())
+        != Some("system")
+    {
+        return false;
+    }
+    dream_to_etf(term, atom_table)
+        .ok()
+        .and_then(|term| try_decode_system_message(&term))
+        .is_some()
+}
+
 /// The result of running the init/continue chain: continue the loop with the
 /// warmed-up state, or stop before the first mailbox message.
-enum ContinueControl<S> {
+pub(crate) enum ContinueControl<S> {
     Continue(S),
     Hibernate(S),
     Stop { reason: EtfTerm, state: S },
@@ -478,7 +750,7 @@ enum ContinueControl<S> {
 /// chain runs before the next mailbox message.
 fn run_continue_chain<G: GenServer>(
     tx: &mut DreamSubstrateTx,
-    timer: &mut TimeoutTimer,
+    timer: &mut ReceiveTimeout,
     pid: &ErlPid,
     mut state: G::State,
     mut cont: EtfTerm,
@@ -487,7 +759,7 @@ fn run_continue_chain<G: GenServer>(
         match dispatch_continue::<G>(state, cont) {
             ContinueApply::Done { state } => return ContinueControl::Continue(state),
             ContinueApply::Timeout { state, after_ms } => {
-                timer.arm(tx, pid, after_ms);
+                timer.arm(tx, pid, Duration::from_millis(after_ms));
                 return ContinueControl::Continue(state);
             }
             ContinueApply::Hibernate { state } => return ContinueControl::Hibernate(state),
@@ -515,13 +787,13 @@ fn run_continue_chain<G: GenServer>(
 /// Runs until a `Stop` callback fires or the inbound channel closes (the
 /// supervisor dropped its sender on process exit).
 #[allow(clippy::too_many_arguments)]
-async fn drive<G: GenServer>(
+async fn drive<D: HostedDriver>(
     mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     pid: ErlPid,
-    mut state: G::State,
+    mut state: D::State,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
 ) {
@@ -531,19 +803,18 @@ async fn drive<G: GenServer>(
         Arc::clone(&atom_table),
         pid.clone(),
     );
-    let mut timer = TimeoutTimer::new();
+    let mut timer = ReceiveTimeout::new();
 
     // OTP `{ok, State, {continue, C}}`: run the init continue chain BEFORE
     // arming the init timeout and BEFORE the first mailbox message.
     if let Some(cont) = init_continue {
-        match run_continue_chain::<G>(&mut tx, &mut timer, &pid, state, cont) {
+        match D::run_continue(&mut tx, &mut timer, &pid, state, cont) {
             ContinueControl::Continue(next) => state = next,
             // The plain host has no dormant representation. Its task still
             // parks on the same unbounded receive as a hibernated server.
             ContinueControl::Hibernate(next) => state = next,
             ContinueControl::Stop { reason, state } => {
-                G::terminate(reason.clone(), state);
-                exit_self_or_reclaim(&mut tx, &pid, reason);
+                D::stop_continue(&mut tx, &pid, reason, state);
                 return;
             }
         }
@@ -552,32 +823,30 @@ async fn drive<G: GenServer>(
     // OTP `{ok, State, Timeout}`: arm the init receive-timeout before the first
     // wait (after the continue chain, matching OTP's ordering).
     if let Timeout::After { after_ms } = init_timeout {
-        timer.arm(&mut tx, &pid, after_ms);
+        timer.arm(&mut tx, &pid, Duration::from_millis(after_ms));
     }
 
     while let Some(event) = inbound_rx.recv().await {
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-                match serve_one::<G>(
-                    &mut tx,
-                    &mut timer,
-                    &pid,
-                    &atom_table,
-                    state,
-                    dream_term.into_term(),
-                ) {
+                let Some(term) =
+                    timer.intercept(&mut tx, &pid, &atom_table, dream_term.into_term())
+                else {
+                    continue;
+                };
+                match D::serve_one(&mut tx, &mut timer, &pid, &atom_table, state, term) {
                     Served::Continue(next) | Served::Hibernate(next) => state = next,
                     Served::Stopped => return,
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-                terminate_from_vm_exit::<G>(&atom_table, reason.into_term(), state);
+                D::terminate_from_vm_exit(&atom_table, reason.into_term(), state);
                 return;
             }
         }
     }
 
-    shutdown::<G>(state);
+    D::shutdown(state);
 }
 
 /// The hibernating drive loop: [`drive`] plus an idle deadline.
@@ -593,7 +862,7 @@ async fn drive<G: GenServer>(
 /// - The idle deadline lives on the `infinity` loop ONLY. A server with a
 ///   receive-timeout armed is not idle -- it is waiting for a deadline it asked
 ///   for -- and OTP's `hibernate_after` `after` clause is simply not on that
-///   code path. `TimeoutTimer::is_armed` is the gate.
+///   code path. `ReceiveTimeout::is_armed` is the gate.
 /// - Once dormant, the wait is unbounded. There is nothing left to reclaim, so
 ///   re-arming the idle timer would only burn wakeups (OTP's `loop_hibernate`
 ///   likewise hands control to `erlang:hibernate` and waits for a message,
@@ -603,13 +872,13 @@ async fn drive<G: GenServer>(
 /// same `terminate` path as any other stop -- so the supervisor restarts it
 /// rather than leaving a server wedged around a dormant state it cannot rebuild.
 #[allow(clippy::too_many_arguments)]
-async fn drive_hibernating<G: Hibernate>(
+async fn drive_hibernating<D: HostedHibernateDriver>(
     mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     pid: ErlPid,
-    mut state: G::State,
+    mut state: D::State,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
     hibernate_after: HibernateAfter,
@@ -620,25 +889,24 @@ async fn drive_hibernating<G: Hibernate>(
         Arc::clone(&atom_table),
         pid.clone(),
     );
-    let mut timer = TimeoutTimer::new();
+    let mut timer = ReceiveTimeout::new();
 
     let mut hibernate_now = false;
     if let Some(cont) = init_continue {
-        match run_continue_chain::<G>(&mut tx, &mut timer, &pid, state, cont) {
+        match D::run_continue(&mut tx, &mut timer, &pid, state, cont) {
             ContinueControl::Continue(next) => state = next,
             ContinueControl::Hibernate(next) => {
                 state = next;
                 hibernate_now = true;
             }
             ContinueControl::Stop { reason, state } => {
-                G::terminate(reason.clone(), state);
-                exit_self_or_reclaim(&mut tx, &pid, reason);
+                D::stop_continue(&mut tx, &pid, reason, state);
                 return;
             }
         }
     }
     if let Timeout::After { after_ms } = init_timeout {
-        timer.arm(&mut tx, &pid, after_ms);
+        timer.arm(&mut tx, &pid, Duration::from_millis(after_ms));
     }
 
     let idle = hibernate_after.deadline();
@@ -652,12 +920,12 @@ async fn drive_hibernating<G: Hibernate>(
                 Ok(event) => Some(event),
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    let dormant = G::hibernate(state);
+                    let dormant = D::hibernate(state);
                     let woken = inbound_rx.recv().await;
-                    match G::resume(dormant) {
+                    match D::resume(dormant) {
                         Ok(next_state) => state = next_state,
                         Err(reason) => {
-                            exit_self_or_reclaim(&mut tx, &pid, reason);
+                            exit_term_or_reclaim(&mut tx, &pid, reason);
                             return;
                         }
                     }
@@ -673,15 +941,15 @@ async fn drive_hibernating<G: Hibernate>(
                     Ok(msg) => msg,
                     Err(_elapsed) => {
                         // Quiescent: shed the working set and sleep properly.
-                        let dormant = G::hibernate(state);
+                        let dormant = D::hibernate(state);
                         let woken = inbound_rx.recv().await;
-                        match G::resume(dormant) {
+                        match D::resume(dormant) {
                             Ok(next_state) => state = next_state,
                             Err(reason) => {
                                 // No state to hand `terminate`: the working set is
                                 // exactly what could not be rebuilt. Exit with the
                                 // author's reason and let the supervisor restart.
-                                exit_self_or_reclaim(&mut tx, &pid, reason);
+                                exit_term_or_reclaim(&mut tx, &pid, reason);
                                 return;
                             }
                         }
@@ -694,14 +962,12 @@ async fn drive_hibernating<G: Hibernate>(
         let Some(event) = next else { break };
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-                match serve_one::<G>(
-                    &mut tx,
-                    &mut timer,
-                    &pid,
-                    &atom_table,
-                    state,
-                    dream_term.into_term(),
-                ) {
+                let Some(term) =
+                    timer.intercept(&mut tx, &pid, &atom_table, dream_term.into_term())
+                else {
+                    continue;
+                };
+                match D::serve_one(&mut tx, &mut timer, &pid, &atom_table, state, term) {
                     Served::Continue(nxt) => state = nxt,
                     Served::Hibernate(nxt) => {
                         state = nxt;
@@ -711,18 +977,18 @@ async fn drive_hibernating<G: Hibernate>(
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-                terminate_from_vm_exit::<G>(&atom_table, reason.into_term(), state);
+                D::terminate_from_vm_exit(&atom_table, reason.into_term(), state);
                 return;
             }
         }
     }
 
-    shutdown::<G>(state);
+    D::shutdown(state);
 }
 
 /// What [`serve_one`] leaves behind: the state to keep looping with, or nothing
 /// (the callback stopped the server and `terminate` has already run).
-enum Served<S> {
+pub(crate) enum Served<S> {
     Continue(S),
     Hibernate(S),
     Stopped,
@@ -735,9 +1001,9 @@ enum Served<S> {
 /// message, cancel a pending timeout on any other message -- OTP `decode_msg`,
 /// `gen_server.erl:2373-2388`), dispatches it through the callbacks, and applies
 /// the outcome.
-fn serve_one<G: GenServer>(
+pub(crate) fn serve_one_raw<G: GenServer>(
     tx: &mut DreamSubstrateTx,
-    timer: &mut TimeoutTimer,
+    timer: &mut ReceiveTimeout,
     pid: &ErlPid,
     atom_table: &AtomTable,
     state: G::State,
@@ -749,19 +1015,14 @@ fn serve_one<G: GenServer>(
         return Served::Continue(state);
     };
 
-    let event = match timer.intercept(tx, pid, decode_event(&etf)) {
-        TimerVerdict::Stale => return Served::Continue(state),
-        TimerVerdict::Deliver(event) => *event,
-    };
-
-    let outcome = dispatch_event::<G>(event, state);
+    let outcome = dispatch_event::<G>(decode_event(&etf), state);
     match apply_outcome::<G::State, DreamSubstrateTx>(tx, outcome) {
         ApplyResult::Continue(next) => Served::Continue(next),
         ApplyResult::ContinueTimeout {
             state: next,
             after_ms,
         } => {
-            timer.arm(tx, pid, after_ms);
+            timer.arm(tx, pid, Duration::from_millis(after_ms));
             Served::Continue(next)
         }
         ApplyResult::Hibernate(next) => Served::Hibernate(next),
@@ -798,10 +1059,16 @@ fn exit_self_or_reclaim(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm
     }
 }
 
+pub(crate) fn exit_term_or_reclaim(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: DreamTerm) {
+    if tx.exit_term(pid.clone(), reason).is_err() {
+        tx.terminate_local(pid);
+    }
+}
+
 /// Deliver the exact reason captured before the VM tears the native process
 /// down. Conversion belongs here on the tokio task, beside ordinary inbound
 /// message conversion.
-fn terminate_from_vm_exit<G: GenServer>(
+fn terminate_raw_from_vm_exit<G: GenServer>(
     atom_table: &AtomTable,
     reason: DreamTerm,
     state: G::State,
@@ -813,6 +1080,6 @@ fn terminate_from_vm_exit<G: GenServer>(
 
 /// The inbound channel closed without a VM exit event. This is the ordinary
 /// VM/scheduler teardown fallback and retains the existing `shutdown` reason.
-fn shutdown<G: GenServer>(state: G::State) {
+fn shutdown_raw<G: GenServer>(state: G::State) {
     G::terminate(EtfTerm::Atom(Atom::known("shutdown")), state);
 }

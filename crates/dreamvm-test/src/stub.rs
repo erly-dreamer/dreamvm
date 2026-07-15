@@ -3,10 +3,10 @@
 use std::marker::PhantomData;
 
 use dreamvm_host_runtime::{
-    HandleCall, NoMessage, ProcessHandle, SpawnError, TypedAction, TypedCallReply, TypedGenServer,
+    HandleCall, NoMessage, ProcessHandle, SpawnError, TypedCallReply, TypedGenServer,
 };
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, TermRef};
+use dreamvm_nif::Decode;
 use erly_symbols::{Atom, AtomError};
 
 use crate::LiveVm;
@@ -126,8 +126,4 @@ where
     type Calls = R;
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }

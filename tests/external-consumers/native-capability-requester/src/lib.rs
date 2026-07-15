@@ -26,10 +26,6 @@ impl TypedGenServer for Echo {
     type Calls = calls![Ping];
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 impl HandleCall<Ping> for Echo {

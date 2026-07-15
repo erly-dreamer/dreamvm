@@ -34,19 +34,22 @@
 //! atom (`:stats`), a tuple variant is a tagged tuple (`{:reserve, Bytes}`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use dreamvm_host_runtime::{HandleCall, TypedAction, TypedCallReply, TypedGenServer};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, OwnedTerm, TermRef};
+use dreamvm_term::Term as DreamTerm;
+use erly_symbols::Atom;
 
 /// Concurrent tokenization jobs admitted when the child spec names no capacity.
 pub const DEFAULT_CAPACITY: i64 = 2;
 
-/// Milliseconds of silence after which the service's receive timeout fires.
+/// Silence after which the service's receive timeout fires.
 ///
 /// It is intentionally short so the example can display it. OTP cancels a
 /// receive timeout when any other message arrives, including dashboard polls.
-pub const IDLE_TIMEOUT_MS: u64 = 100;
+pub const IDLE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Requests accepted by the pool manager.
 ///
@@ -106,7 +109,7 @@ pub enum PoolInfo {
     /// Reclaim the leaked admission slot.
     Reap,
     /// `timeout` -- the erly-core receive-timeout fired: no message reached the
-    /// service for [`IDLE_TIMEOUT_MS`] after it armed `{noreply, State, Timeout}`.
+    /// service for [`IDLE_TIMEOUT`] after it armed `{noreply, State, Timeout}`.
     /// The atom is synthesised by the gen_server home, exactly as OTP's
     /// `gen_server` does, so this variant is decoded from the same wire an
     /// Elixir `handle_info(:timeout, state)` clause matches.
@@ -170,7 +173,7 @@ impl TypedGenServer for PoolManager {
                 self.in_use = (self.in_use - 1).max(0);
                 self.reaped += 1;
                 TypedAction::ContinueTimeout {
-                    after_ms: IDLE_TIMEOUT_MS,
+                    after: IDLE_TIMEOUT,
                 }
             }
 
@@ -183,11 +186,15 @@ impl TypedGenServer for PoolManager {
         }
     }
 
-    /// The open world. A supervised service must not die because something
-    /// unexpected reached its mailbox, so absorb and continue, as an Elixir
-    /// `handle_info(_, state) -> {noreply, state}` catch-all would.
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
+    /// Keep the demo's public call endpoint open without turning an unknown
+    /// request into a service crash. Casts and info use the default drop policy.
+    fn handle_foreign_call(&mut self, request: TermRef<'_>) -> TypedCallReply<OwnedTerm> {
+        let reason = DreamTerm::tuple2(
+            DreamTerm::atom(Atom::known("bad_call")),
+            request.raw().clone(),
+        );
+        let reply = DreamTerm::tuple2(DreamTerm::atom(Atom::known("error")), reason);
+        TypedCallReply::Reply(OwnedTerm::from_raw(&reply))
     }
 }
 
@@ -208,7 +215,7 @@ impl HandleCall<PoolCall> for PoolManager {
                 self.jobs_admitted += 1;
                 TypedCallReply::ReplyTimeout {
                     reply: PoolReply::Reserved(self.in_use),
-                    after_ms: IDLE_TIMEOUT_MS,
+                    after: IDLE_TIMEOUT,
                 }
             }
             PoolCall::Release => {
@@ -342,19 +349,19 @@ mod tests {
             // An admitted document arms the timeout: `{reply, R, S, Timeout}`.
             TypedCallReply::ReplyTimeout {
                 reply: PoolReply::Reserved(_),
-                after_ms,
+                after,
             } => {
-                assert_eq!(after_ms, IDLE_TIMEOUT_MS);
+                assert_eq!(after, IDLE_TIMEOUT);
             }
             _ => panic!("an admitted reserve must arm the receive-timeout"),
         }
         assert_eq!(manager.in_use, 1, "the slot is out in the world");
 
         match manager.handle_info(PoolInfo::Reap) {
-            TypedAction::ContinueTimeout { after_ms } => {
+            TypedAction::ContinueTimeout { after } => {
                 assert_eq!(manager.in_use, 0, "the reap timer took the slot back");
                 assert_eq!(manager.reaped, 1);
-                assert_eq!(after_ms, IDLE_TIMEOUT_MS);
+                assert_eq!(after, IDLE_TIMEOUT);
             }
             _ => panic!("a reap must reclaim the slot and re-arm the timeout"),
         }

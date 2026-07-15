@@ -17,7 +17,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    NativeFiber, NoMessage, SchedulerRuntime, TypedAction, TypedGenServer, install_native_spawner,
+    NativeFiber, NoMessage, SchedulerRuntime, TypedGenServer, install_native_spawner,
     register_native_fiber, register_native_gen_server, register_native_typed_gen_server,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
@@ -89,10 +89,6 @@ impl TypedGenServer for TypedPlanner {
     type Calls = NoMessage;
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: dreamvm_nif::TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 fn typed_planner(value: i64) -> Result<TypedPlanner, (Atom, i64)> {
@@ -116,10 +112,6 @@ impl TypedGenServer for ResourcePlanner {
     type Calls = NoMessage;
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: dreamvm_nif::TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 fn resource_planner(resource: Resource<NativeInitProbe>) -> Result<ResourcePlanner, Atom> {

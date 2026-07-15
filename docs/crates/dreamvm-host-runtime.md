@@ -217,7 +217,19 @@ it.
 `Node::spawn_gen_server` hosts an `erly_genserver_core::GenServer` with ordinary
 gen_call, cast, info, continuation, timeout, system-message, link, monitor, and
 termination behavior. `TypedGenServer` adds codec-driven request, cast, and
-info protocols without changing that lifecycle. Hibernating services can
+info protocols without changing that lifecycle. Both paths share the receive,
+timeout, hibernation, system-message, and shutdown drivers. The raw path
+converts at its declared ETF callback boundary; the typed path decodes and
+replies directly from DREAM terms, preserving alias tags and shared binary
+backing. Typed timeout fields and `HibernateAfter::After` accept `Duration`;
+typed stop, terminate, and resume-failure reasons use `OwnedTerm`.
+
+An unknown typed call stops with `{bad_call, Request}` by default, which gives
+a monitored caller a prompt terminal result. Unknown casts and info messages
+are dropped. Channel-specific foreign callbacks let an intentionally open
+service choose a different reply, stop, or continuation policy.
+
+Hibernating services can
 replace working state with a smaller dormant representation while retaining
 their pid and mailbox. They may do so after an idle `HibernateAfter` deadline
 or immediately after a callback returns a hibernate action. Typed services opt
@@ -460,9 +472,6 @@ runtime remains the embedder's responsibility.
 - `compile_and_load` and `compile_and_load_blocking` have no filesystem or epp
   context. They do not resolve includes or preserve source-file chunks like
   `erlc`.
-- A foreign typed call whose `handle_foreign` callback returns `Continue`
-  remains unanswered. Use a reply or stop action when that caller needs a
-  terminal result.
 - Rust-authored supervisors do not expose OTP's retired `simple_one_for_one`
   strategy or BEAM `{M, F, A}` child starts. Use named dynamic children in
   Rust, or put BEAM children under an Erlang or Elixir supervisor.

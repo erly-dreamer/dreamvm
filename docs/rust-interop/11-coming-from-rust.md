@@ -53,10 +53,6 @@ impl TypedGenServer for Counter {
     type Calls = Increment;
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 impl HandleCall<Increment> for Counter {
@@ -222,8 +218,10 @@ a binary. Borrowed `&[u8]` and `&str` decodes stay tied to the source term; use
 owned values across suspension or thread boundaries.
 
 `#[reply(T)]` associates a request with its reply type. Typed receivers still
-have open mailboxes. Terms outside the declared protocol arrive as
-`Delivery::Foreign`, and the service decides whether to ignore, log, or stop.
+have open mailboxes. A `TypedGenServer` stops with `{bad_call, Request}` on an
+unknown call and drops unknown casts and info by default; override the matching
+foreign callback when the service needs another policy. A `ProcessSpec`
+receive loop gets terms outside its protocol as `Delivery::Foreign`.
 
 See [Terms and codecs](02-terms-and-codec.md) for supported shapes and
 [Messaging](04-messaging.md) for destinations, calls, replies, and mailbox

@@ -77,7 +77,7 @@ pub mod timers;
 pub use config_cache::ConfigCall;
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use doc_watcher::{DocWatcher, WatchCall, WatchReply};
-pub use pool_manager::{IDLE_TIMEOUT_MS, PoolCall, PoolManager, PoolReply};
+pub use pool_manager::{IDLE_TIMEOUT, PoolCall, PoolManager, PoolReply};
 
 /// The tokenization rule this build carries.
 #[cfg(not(feature = "rule-v1-3"))]

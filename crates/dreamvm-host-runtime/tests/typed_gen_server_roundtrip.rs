@@ -2,7 +2,7 @@
 //!
 //! One `Add` request type serves a native `Node::call`, a raw
 //! `{'$gen_call', {From, Mref}, {add, A, B}}`, and the typed service callback.
-//! Foreign messages exercise `handle_foreign` without crashing the service.
+//! Foreign messages exercise the channel-specific fallback policies.
 //!
 //! The tests run a real scheduler and gen_server dispatcher. The BEAM wrapper
 //! used by the get-state cases is a committed fixture rather than source
@@ -10,18 +10,18 @@
 
 #![cfg(feature = "beam")]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    HandleCall, NoMessage, SchedulerRuntime, TypedAction, TypedCallReply, TypedGenServer, calls,
-    spawn_registered_typed_gen_server, spawn_typed_gen_server,
+    CallError, HandleCall, NoMessage, SchedulerRuntime, TypedAction, TypedCallReply,
+    TypedGenServer, calls, spawn_registered_typed_gen_server, spawn_typed_gen_server,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, Inspect, TermRef};
+use dreamvm_nif::{Decode, Encode, Inspect, OwnedTerm, TermBuilder, TermRef};
 use dreamvm_process::{ExitReason, ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term as DreamTerm};
@@ -72,7 +72,7 @@ fn load_get_state_probe(sched: &mut Scheduler) {
 /// form, tag = `snake(TypeName)` -- exactly what a hand-written Erlang record
 /// clause reads). The reply is `{Sum, ForeignSoFar}`: the sum, plus how many
 /// foreign (undecodable) messages the service has absorbed -- so a caller can
-/// observe that `handle_foreign` ran without the service ever crashing.
+/// observe that the channel-specific fallback ran without crashing the service.
 #[derive(Encode, Decode, Request, Clone)]
 #[term(tuple)]
 #[reply((i64, i64))]
@@ -98,6 +98,65 @@ struct DeferredAdd {
 #[reply(i64)]
 struct Ping;
 
+#[derive(Encode, Decode, Request, Debug)]
+#[term(tuple)]
+#[reply(OwnedTerm)]
+struct UnknownCall {
+    value: i64,
+}
+
+/// A transparent request used to prove owned binary backing survives the
+/// complete off-VM call, mailbox, typed callback, and reply route.
+struct EchoOwned(OwnedTerm);
+
+impl Encode for EchoOwned {
+    fn encode(&self, builder: &mut TermBuilder) {
+        self.0.encode(builder);
+    }
+
+    fn encode_owned(self, builder: &mut TermBuilder) {
+        self.0.encode_owned(builder);
+    }
+}
+
+impl Decode for EchoOwned {
+    fn decode(term: TermRef<'_>) -> Result<Self, dreamvm_nif::ConvError> {
+        <OwnedTerm as Decode>::decode(term).map(Self)
+    }
+}
+
+impl Request for EchoOwned {
+    type Reply = OwnedTerm;
+}
+
+struct EchoOwnedService;
+
+impl TypedGenServer for EchoOwnedService {
+    type Calls = EchoOwned;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<EchoOwned> for EchoOwnedService {
+    fn handle_call(&mut self, request: EchoOwned) -> TypedCallReply<OwnedTerm> {
+        TypedCallReply::Reply(request.0)
+    }
+}
+
+struct DefaultForeignPolicy {
+    terminated: Arc<Mutex<Option<OwnedTerm>>>,
+}
+
+impl TypedGenServer for DefaultForeignPolicy {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn terminate(self, reason: OwnedTerm) {
+        *self.terminated.lock().expect("termination probe lock") = Some(reason);
+    }
+}
+
 /// The typed service, written against `Add` through the codec -- no
 /// `erly_etf::Term` in the callback bodies. State is the running foreign tally.
 struct Calc {
@@ -109,7 +168,17 @@ impl TypedGenServer for Calc {
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+    fn handle_foreign_call(&mut self, _term: TermRef<'_>) -> TypedCallReply<OwnedTerm> {
+        self.foreign_count += 1;
+        TypedCallReply::Reply(OwnedTerm::encode_owned(atom("unsupported_call")))
+    }
+
+    fn handle_foreign_cast(&mut self, _term: TermRef<'_>) -> TypedAction {
+        self.foreign_count += 1;
+        TypedAction::Continue
+    }
+
+    fn handle_foreign_info(&mut self, _term: TermRef<'_>) -> TypedAction {
         self.foreign_count += 1;
         TypedAction::Continue
     }
@@ -135,10 +204,6 @@ impl TypedGenServer for DeferredCalc {
     type Calls = calls![DeferredAdd, Ping];
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 impl HandleCall<DeferredAdd> for DeferredCalc {
@@ -164,10 +229,6 @@ impl TypedGenServer for TrappingTypedService {
     type Calls = NoMessage;
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 
     fn trap_exit() -> bool {
         true
@@ -203,10 +264,6 @@ impl TypedGenServer for Session {
     }
 
     fn handle_info(&mut self, _msg: Add) -> TypedAction {
-        TypedAction::Continue
-    }
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
         TypedAction::Continue
     }
 
@@ -513,12 +570,9 @@ fn typed_deferred_reply_keeps_the_service_responsive() {
     drop(rt);
 }
 
-/// (c) A garbage `$gen_call` routes to the REQUIRED `handle_foreign` arm without
-/// crashing: the garbage caller is left un-replied (times out, BEAM-faithful),
-/// and a follow-up good call proves the service is alive AND that
-/// `handle_foreign` ran (the foreign tally is now 1).
+/// A foreign call override can answer through the original reply capability.
 #[test]
-fn garbage_call_routes_to_handle_foreign_without_crashing() {
+fn foreign_call_override_replies_without_crashing() {
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
@@ -539,15 +593,14 @@ fn garbage_call_routes_to_handle_foreign_without_crashing() {
     let bad_mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("ref");
     send_gen_call(&mut sched, &pid, &bad_caller, &bad_mref, garbage);
 
-    // The foreign call is never answered: poll a generous window and confirm no
-    // reply arrived (the caller would time out in real gen_server:call).
-    assert!(
-        poll_reply(&mut sched, &bad_caller, &bad_mref, 60).is_none(),
-        "a foreign call must be left un-replied (BEAM-faithful timeout)"
+    let foreign_reply = poll_reply(&mut sched, &bad_caller, &bad_mref, 400)
+        .expect("the foreign-call override answers promptly");
+    assert_eq!(
+        foreign_reply.as_atom().map(|atom| atom.atom().as_str()),
+        Some("unsupported_call")
     );
 
-    // The service survived and handle_foreign ran: a good call now reports a
-    // foreign tally of 1.
+    // The service survived and the foreign-call mutation is retained.
     let good_caller = spawn_caller(&mut sched);
     let good_mref = ErlRef::new(atom(NODE), 0, &[8, 0, 0]).expect("ref");
     send_gen_call(
@@ -563,7 +616,7 @@ fn garbage_call_routes_to_handle_foreign_without_crashing() {
     assert_eq!(sum, 3, "the service still sums after absorbing the garbage");
     assert_eq!(
         foreign, 1,
-        "handle_foreign must have absorbed exactly the one garbage message"
+        "the foreign-call override must have seen exactly one request"
     );
 
     drop(rt);
@@ -596,9 +649,91 @@ fn foreign_casts_and_info_messages_preserve_updated_state() {
     assert_eq!(sum, 5);
     assert_eq!(
         foreign_count, 2,
-        "mutations made by handle_foreign must survive the raw adapter"
+        "channel-specific foreign callbacks must retain their state changes"
     );
 
+    drop(rt);
+}
+
+#[test]
+fn default_foreign_call_stops_with_the_exact_bad_call_request() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let terminated = Arc::new(Mutex::new(None));
+    spawn_typed_gen_server(
+        &mut sched,
+        atom("default_foreign_policy"),
+        DefaultForeignPolicy {
+            terminated: Arc::clone(&terminated),
+        },
+        rt.handle(),
+    )
+    .expect("spawn default-policy service");
+    let vm = SchedulerRuntime::spawn(sched);
+
+    let result = vm.node().call_blocking(
+        atom("default_foreign_policy"),
+        UnknownCall { value: 41 },
+        Duration::from_secs(2),
+    );
+    let Err(CallError::ServerDown(reason)) = result else {
+        panic!("unknown typed call must stop promptly, got {result:?}");
+    };
+    let (tag, request): (Atom, UnknownCall) = reason.decode().expect("{bad_call, Request} reason");
+    assert_eq!(tag.as_str(), "bad_call");
+    assert_eq!(
+        request.value, 41,
+        "the undecodable request is preserved exactly"
+    );
+    let terminated_reason = terminated
+        .lock()
+        .expect("termination probe lock")
+        .clone()
+        .expect("terminate receives the reason before the process exits");
+    assert_eq!(terminated_reason, reason);
+
+    drop(vm);
+    drop(rt);
+}
+
+#[test]
+fn owned_binary_keeps_one_arc_backing_across_the_typed_call_path() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    spawn_typed_gen_server(
+        &mut sched,
+        atom("echo_owned"),
+        EchoOwnedService,
+        rt.handle(),
+    )
+    .expect("spawn owned-term echo");
+    let vm = SchedulerRuntime::spawn(sched);
+
+    let request = OwnedTerm::from_raw(&DreamTerm::binary(vec![0x5a; 256 * 1024]));
+    let request_bytes = request
+        .borrow()
+        .raw()
+        .as_binary()
+        .expect("request is a binary");
+    let request_ptr = request_bytes.as_ptr();
+    let reply: OwnedTerm = vm
+        .node()
+        .call_blocking(
+            atom("echo_owned"),
+            EchoOwned(request),
+            Duration::from_secs(2),
+        )
+        .expect("owned echo reply");
+    let reply_bytes = reply.borrow().raw().as_binary().expect("reply is a binary");
+
+    assert_eq!(
+        reply_bytes.as_ptr(),
+        request_ptr,
+        "the shared Arc<[u8]> backing must not be reallocated"
+    );
+    assert_eq!(reply_bytes.len(), 256 * 1024);
+
+    drop(vm);
     drop(rt);
 }
 

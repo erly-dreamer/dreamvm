@@ -213,8 +213,22 @@ impl ReplyTo {
         Ok(self.build_reply_message(value))
     }
 
+    /// Build a reply around an already encoded DREAM term.
+    ///
+    /// Runtime adapters use this to preserve the complete reply tag without
+    /// translating a typed callback result through ETF.
+    pub(crate) fn into_unscoped_reply_term(self, value: Term) -> Result<(Term, Term), ReplyError> {
+        if self.scope.is_some() {
+            return Err(ReplyError::ProcessHomeCapability);
+        }
+        Ok(self.build_reply_term(value))
+    }
+
     fn build_reply_message(self, value: impl Encode) -> (Term, Term) {
-        let reply_term = dreamvm_nif::encode_owned_to_term(value);
+        self.build_reply_term(dreamvm_nif::encode_owned_to_term(value))
+    }
+
+    fn build_reply_term(self, reply_term: Term) -> (Term, Term) {
         let target = self.target_term();
         let tag = self.reply_tag.into_term();
         (target, Term::tuple2(tag, reply_term))

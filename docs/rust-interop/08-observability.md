@@ -176,10 +176,6 @@ impl TypedGenServer for Counter {
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
-
     fn inspect_state(&self) -> Option<&dyn Inspect> {
         Some(&self.state)
     }

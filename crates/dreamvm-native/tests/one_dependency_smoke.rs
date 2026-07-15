@@ -293,10 +293,6 @@ mod end_to_end {
         type Calls = calls![AddPair, ReadTotal];
         type Cast = NoMessage;
         type Info = NoMessage;
-
-        fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-            TypedAction::Continue
-        }
     }
 
     impl HandleCall<AddPair> for TypedCounter {

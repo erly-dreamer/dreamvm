@@ -164,6 +164,51 @@ fn reply_gen_call_local_alias_routes_to_the_alias_ref() {
     );
 }
 
+#[test]
+fn direct_reply_term_preserves_the_complete_multi_call_alias_tag() {
+    let (mut sub, rx) = substrate();
+    let caller = test_pid(9);
+    let alias = test_ref(99);
+    let monitor = test_ref(100);
+    let alias_tag = DreamTerm::cons(
+        DreamTerm::atom(Atom::known("alias")),
+        DreamTerm::reference(dreamvm_term::Ref::new(alias.clone())),
+    );
+    let full_tag = DreamTerm::cons(
+        alias_tag,
+        DreamTerm::reference(dreamvm_term::Ref::new(monitor)),
+    );
+    let from = DreamTerm::tuple2(
+        DreamTerm::pid(dreamvm_term::Pid::new(caller)),
+        full_tag.clone(),
+    );
+    let reply_to =
+        dreamvm_messaging::runtime::reply_to_from_wire(&from).expect("multi_call reply tag parses");
+
+    sub.reply_term(reply_to, DreamTerm::from(42_i64))
+        .expect("direct DREAM-term reply queues");
+
+    let msg = match rx.try_recv().expect("a HostOp was pushed") {
+        HostOp::Send {
+            dest: SendDest::LocalAliasRef { alias_ref },
+            msg,
+            ..
+        } => {
+            assert_eq!(alias_ref, alias, "the nested alias is the reply target");
+            msg
+        }
+        other => panic!("expected HostOp::Send to a LocalAliasRef, got {other:?}"),
+    };
+    let ReprView::Tuple(elements) = msg.view() else {
+        panic!("expected a two-tuple reply, got {:?}", msg.view());
+    };
+    assert_eq!(
+        elements[0], full_tag,
+        "the complete nested tag must survive"
+    );
+    assert!(matches!(elements[1].view(), ReprView::Int(42)));
+}
+
 /// A pid on a different node -- a remote `'$gen_call'` caller (e.g. an OTP
 /// peer's `net_adm:ping` reaching the native `net_kernel` host over dist).
 fn remote_pid(id: u32) -> Pid {

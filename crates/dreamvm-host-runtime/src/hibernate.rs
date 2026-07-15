@@ -49,8 +49,8 @@ pub trait Hibernate: GenServer {
 pub enum HibernateAfter {
     /// Never hibernate (OTP's default; the `infinity` loop has no `after`).
     Never,
-    /// Hibernate after this many milliseconds of idleness.
-    Millis(u64),
+    /// Hibernate after this much idleness.
+    After(std::time::Duration),
 }
 
 impl HibernateAfter {
@@ -58,7 +58,7 @@ impl HibernateAfter {
     pub(crate) fn deadline(self) -> Option<std::time::Duration> {
         match self {
             Self::Never => None,
-            Self::Millis(ms) => Some(std::time::Duration::from_millis(ms)),
+            Self::After(duration) => Some(duration),
         }
     }
 }

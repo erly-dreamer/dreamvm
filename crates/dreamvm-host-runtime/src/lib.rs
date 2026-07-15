@@ -172,8 +172,8 @@ pub use dreamvm_sched::ChildSpawnError;
 #[cfg(feature = "beam")]
 pub use typed_gen_server::spawn_registered_typed_gen_server;
 pub use typed_gen_server::{
-    CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, TypedAction, TypedCallReply,
-    TypedDeferredReply, TypedGenServer, TypedHibernate, TypedReplyContext,
+    CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, TypedAction, TypedCallDispatch,
+    TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, TypedReplyContext,
 };
 #[doc(hidden)]
 pub use typed_gen_server::{spawn_hibernating_typed_gen_server, spawn_typed_gen_server};

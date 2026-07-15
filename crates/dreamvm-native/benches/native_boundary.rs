@@ -130,10 +130,6 @@ impl TypedGenServer for EchoService {
     type Calls = BoundaryCall;
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 impl HandleCall<BoundaryCall> for EchoService {

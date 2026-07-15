@@ -86,3 +86,30 @@ pub use dreamvm_nif_derive::Request;
 pub mod traits {
     pub use super::request::Request;
 }
+
+/// Narrow seams used by runtime adapters below the native-author facade.
+///
+/// These functions deliberately stay off [`ReplyTo`]'s inherent API. Native
+/// process authors receive reply capabilities through typed deliveries; only
+/// runtime adapters need to parse raw gen_call envelopes or send an already
+/// encoded DREAM term.
+#[doc(hidden)]
+pub mod runtime {
+    use dreamvm_term::Term;
+
+    use super::{ReplyError, ReplyTo};
+
+    /// Parse an OTP `{FromPid, Tag}` gen_call reply capability.
+    #[must_use]
+    pub fn reply_to_from_wire(from: &Term) -> Option<ReplyTo> {
+        ReplyTo::from_wire(from)
+    }
+
+    /// Build an unscoped reply around an already encoded DREAM term.
+    pub fn into_unscoped_reply_term(
+        reply_to: ReplyTo,
+        value: Term,
+    ) -> Result<(Term, Term), ReplyError> {
+        reply_to.into_unscoped_reply_term(value)
+    }
+}

@@ -9,10 +9,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     CallError, HandleCall, IntoNodeDest, NoMessage, NodeDestError, ProcessSpec, SchedulerRuntime,
-    SendError, TypedAction, TypedCallReply, TypedGenServer, calls,
+    SendError, TypedCallReply, TypedGenServer, calls,
 };
 use dreamvm_messaging::{Delivery, ProcessEffectError, ReplyScopeError, Request};
-use dreamvm_nif::{Decode, Encode, TermRef};
+use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
 
@@ -34,10 +34,6 @@ impl TypedGenServer for Counter {
     type Calls = calls![Add, Get];
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 impl HandleCall<Add> for Counter {

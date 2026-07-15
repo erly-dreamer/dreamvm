@@ -6,14 +6,12 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, TermRef};
+use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
 
 use super::SchedulerRuntime;
-use crate::{
-    HandleCall, NoMessage, TypedAction, TypedCallReply, TypedGenServer, spawn_typed_gen_server,
-};
+use crate::{HandleCall, NoMessage, TypedCallReply, TypedGenServer, spawn_typed_gen_server};
 
 #[cfg(feature = "beam")]
 const NODE: &str = "idle-wake@127.0.0.1";
@@ -36,10 +34,6 @@ impl TypedGenServer for DelayedReply {
     type Calls = Ping;
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 impl HandleCall<Ping> for DelayedReply {

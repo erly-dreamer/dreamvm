@@ -49,10 +49,6 @@
 //!     type Calls = Add;
 //!     type Cast = NoMessage;
 //!     type Info = NoMessage;
-//!
-//!     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-//!         TypedAction::Continue
-//!     }
 //! }
 //!
 //! impl HandleCall<Add> for Calculator {
@@ -440,10 +436,10 @@ pub mod process {
     //! for each one; its [`Request`](crate::messaging::Request) determines the
     //! [`TypedCallReply`] type. `handle_cast` / `handle_info` receive decoded
     //! protocol values. The service owns its state, so callbacks update it through
-    //! `&mut self` and return only a [`TypedCallReply`] or [`TypedAction`]. The
-    //! required [`handle_foreign`](TypedGenServer::handle_foreign) callback sets
-    //! the policy for messages outside the declared protocols. Continuing after
-    //! a foreign call does not reply, so that caller waits for its own timeout.
+    //! `&mut self` and return only a [`TypedCallReply`] or [`TypedAction`]. Unknown
+    //! calls stop with `{bad_call, Request}` by default; unknown casts and info
+    //! messages are dropped. Override the matching channel-specific foreign
+    //! callback when the service intentionally accepts an open protocol.
     //! The same request definitions serve Elixir callers, native `Node::call`,
     //! and the service itself.
     //!
@@ -475,10 +471,6 @@ pub mod process {
     //!     type Calls = NoMessage;
     //!     type Cast = NoMessage;
     //!     type Info = NoMessage;
-    //!
-    //!     fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-    //!         TypedAction::Continue
-    //!     }
     //! }
     //!
     //! fn from_beam_args(_capacity: i64) -> Result<Pool, String> {

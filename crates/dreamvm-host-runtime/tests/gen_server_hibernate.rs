@@ -29,11 +29,11 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    HandleCall, Hibernate, HibernateAfter, NoMessage, SchedulerRuntime, TypedAction,
-    TypedCallReply, TypedGenServer, TypedHibernate, spawn_hibernating_gen_server,
+    CallError, HandleCall, Hibernate, HibernateAfter, NoMessage, SchedulerRuntime, TypedCallReply,
+    TypedGenServer, TypedHibernate, spawn_hibernating_gen_server,
 };
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, TermRef};
+use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
@@ -255,10 +255,6 @@ impl TypedGenServer for TypedCached {
     type Calls = BumpAndHibernate;
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 impl HandleCall<BumpAndHibernate> for TypedCached {
@@ -275,12 +271,36 @@ impl TypedHibernate for TypedCached {
         Dormant { count: self.count }
     }
 
-    fn resume(dormant: Self::Dormant) -> Result<Self, EtfTerm> {
+    fn resume(dormant: Self::Dormant) -> Result<Self, OwnedTerm> {
         RESUMES.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             count: dormant.count,
             _cache: Cache::build(),
         })
+    }
+}
+
+struct FailingResume;
+
+impl TypedGenServer for FailingResume {
+    type Calls = BumpAndHibernate;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<BumpAndHibernate> for FailingResume {
+    fn handle_call(&mut self, request: BumpAndHibernate) -> TypedCallReply<i64> {
+        TypedCallReply::ReplyHibernate(request.amount)
+    }
+}
+
+impl TypedHibernate for FailingResume {
+    type Dormant = ();
+
+    fn hibernate(self) -> Self::Dormant {}
+
+    fn resume(_dormant: Self::Dormant) -> Result<Self, OwnedTerm> {
+        Err(OwnedTerm::encode_owned(atom("resume_failed")))
     }
 }
 
@@ -321,7 +341,7 @@ fn an_idle_service_sheds_its_working_set_and_serves_the_next_call_from_a_rebuilt
         atom("cached_service"),
         EtfTerm::Nil,
         rt.handle(),
-        HibernateAfter::Millis(60),
+        HibernateAfter::After(Duration::from_millis(60)),
     )
     .expect("the hibernating service must start");
 
@@ -480,4 +500,27 @@ fn named_hibernating_typed_service_is_reachable_through_the_registry() {
         )
         .expect("the registered name must reach the service");
     assert_eq!(count, 4);
+}
+
+#[test]
+fn typed_resume_failure_preserves_its_owned_exit_reason() {
+    let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let vm = SchedulerRuntime::spawn(sched);
+    let server = vm
+        .node()
+        .spawn_hibernating_typed_gen_server_blocking(FailingResume, HibernateAfter::Never)
+        .expect("the failing-resume service must start");
+
+    assert_eq!(
+        server
+            .call_blocking(BumpAndHibernate { amount: 7 }, Duration::from_secs(2),)
+            .expect("the first call replies before hibernating"),
+        7
+    );
+    let result = server.call_blocking(BumpAndHibernate { amount: 1 }, Duration::from_secs(2));
+    assert!(matches!(
+        result,
+        Err(CallError::ServerDown(reason))
+            if reason.decode::<Atom>().is_ok_and(|reason| reason.as_str() == "resume_failed")
+    ));
 }

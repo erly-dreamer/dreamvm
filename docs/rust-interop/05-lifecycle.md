@@ -51,9 +51,12 @@ When a generated BIF wrapper cannot decode an argument, the BEAM caller sees
 does not decode becomes `CallError::Decode`, `EvalError::Decode`, or
 `ImportError::Decode`.
 
-A typed gen_server has an open BEAM mailbox. If a call, cast, or info term does
-not match its declared protocol, the service's `handle_foreign` callback chooses
-what to do. See [Messaging](04-messaging.md) and
+A typed gen_server has an open BEAM mailbox. If a call does not match its
+declared protocol, the default policy stops with the exact owned reason
+`{bad_call, Request}` so a monitored caller receives a prompt server-down
+result. Unknown casts and info messages are dropped by default. Override
+`handle_foreign_call`, `handle_foreign_cast`, or `handle_foreign_info` when an
+open protocol is intentional. See [Messaging](04-messaging.md) and
 [Terms and the Rust codec](02-terms-and-codec.md).
 
 ## BEAM exceptions in Rust
@@ -184,16 +187,18 @@ acknowledges and returns `SpawnError::InitTimeout { timeout }`.
 ### Typed services
 
 A `TypedGenServer` normally returns `TypedCallReply::Reply` from a call and a
-`TypedAction::Continue` from casts or info messages. The stop variants carry an
-open `EtfTerm` reason. That reason is passed to `terminate` and becomes the
-process exit reason. A stop-without-reply leaves the caller waiting until its
-monitor observes the service exit; the call returns `ServerDown(reason)` rather
-than waiting out its timeout.
+`TypedAction::Continue` from casts or info messages. Timeout actions accept
+`Duration`. Stop variants carry an open `OwnedTerm` reason, which is passed to
+`terminate` and becomes the process exit reason without an ETF conversion. The
+`stop`, `stop_no_reply`, and `TypedAction::stop` constructors encode ordinary
+Rust values for convenience. A stop-without-reply leaves the caller waiting
+only until its monitor observes the service exit; the call returns
+`ServerDown(reason)` rather than waiting out its timeout.
 
 Typed services do not trap linked exits by default. This matches an ordinary
 OTP `gen_server`: an abnormal linked exit stops the service. Override
-`TypedGenServer::trap_exit` only when `handle_info` or `handle_foreign` needs to
-receive `{'EXIT', Pid, Reason}` messages.
+`TypedGenServer::trap_exit` only when `handle_info` or `handle_foreign_info`
+needs to receive `{'EXIT', Pid, Reason}` messages.
 
 `TypedCallReply::defer(future)` returns the service to its receive loop and
 sends the future's typed value later. `defer_timeout` also arms the service's
@@ -209,10 +214,11 @@ A service with reconstructible caches or buffers can implement
 `TypedAction::Hibernate` does the same after a cast, info message, or foreign
 term. The next message rebuilds the service before its callback runs. An
 optional `HibernateAfter` policy provides the same transition after an idle
-period.
+period. `HibernateAfter::After` takes a `Duration`, and a failed
+`TypedHibernate::resume` returns its open reason as an `OwnedTerm`.
 
 Initialization failures from `Node::spawn_typed_gen_server` use
-`SpawnError::InitFailed { reason }`, retaining the `EtfTerm` returned by the
+`SpawnError::InitFailed { reason }`, retaining the `OwnedTerm` returned by the
 service constructor.
 
 ## Links, monitors, and supervisors

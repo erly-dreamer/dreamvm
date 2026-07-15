@@ -39,6 +39,7 @@ use erly_node_substrate::{
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
+use dreamvm_messaging::ReplyTo;
 pub use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 pub use eval::{EvalDispatchError, EvalHandle, EvalPending};
 pub use host_op::{
@@ -269,6 +270,64 @@ impl DreamSubstrateTx {
     /// [`SubstrateError::ChannelClosed`].
     fn push(&self, op: HostOp) -> Result<(), SubstrateError> {
         self.tx.send(op).map_err(|_| SubstrateError::ChannelClosed)
+    }
+
+    /// Reply to a parsed gen_call capability with an already encoded DREAM
+    /// term, preserving its complete reply tag and alias route.
+    #[doc(hidden)]
+    pub fn reply_term(
+        &mut self,
+        reply_to: ReplyTo,
+        reply: DreamTerm,
+    ) -> Result<(), SubstrateError> {
+        let (target, msg) = dreamvm_messaging::runtime::into_unscoped_reply_term(reply_to, reply)
+            .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
+        let msg = OffHeapTerm::detach(&msg);
+        if let Some(pid) = target.as_pid() {
+            let pid = pid.inner().clone();
+            return if self.is_local_pid(&pid) {
+                self.push(HostOp::Reply {
+                    from: self.send_from(),
+                    to: pid,
+                    msg,
+                })
+            } else {
+                self.push(HostOp::Send {
+                    from: self.send_from(),
+                    dest: SendDest::RemotePid(pid),
+                    msg,
+                })
+            };
+        }
+        if let Some(alias) = target.as_reference() {
+            let alias_ref = alias.inner().clone();
+            let dest = if alias_ref.node() == self.pid_gen.node() {
+                SendDest::LocalAliasRef { alias_ref }
+            } else {
+                SendDest::AliasRef {
+                    peer_node: alias_ref.node().clone(),
+                    alias_ref,
+                }
+            };
+            return self.push(HostOp::Send {
+                from: self.send_from(),
+                dest,
+                msg,
+            });
+        }
+        Err(SubstrateError::TermConversion(
+            "gen_call reply target was neither a pid nor an alias".to_owned(),
+        ))
+    }
+
+    /// Exit a process with an already encoded DREAM reason.
+    #[doc(hidden)]
+    pub fn exit_term(&mut self, to: Pid, reason: DreamTerm) -> Result<(), SubstrateError> {
+        self.push(HostOp::Exit {
+            from: self.send_from(),
+            to,
+            reason: OffHeapTerm::detach(&reason),
+        })
     }
 
     fn wait_for_timer(

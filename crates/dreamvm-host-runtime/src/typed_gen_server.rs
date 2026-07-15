@@ -5,32 +5,32 @@
 //! service, a Rust [`Node::call`](crate::Node), and an Elixir
 //! `GenServer.call/3`. The callback body does not need to unpack raw ETF terms.
 //!
-//! [`Node::spawn_typed_gen_server`](crate::Node::spawn_typed_gen_server) runs
-//! the typed service through the existing raw [`GenServer`] host. This keeps
-//! the usual gen_server wire format, registration, links, monitors, timeouts,
-//! and supervision behavior. Authors who need direct ETF access implement
-//! [`GenServer`] and use [`Node::spawn_gen_server`](crate::Node::spawn_gen_server).
+//! [`Node::spawn_typed_gen_server`](crate::Node::spawn_typed_gen_server) shares
+//! the raw [`GenServer`] host's lifecycle machinery while keeping messages as
+//! DREAM terms through typed decode, callback dispatch, and reply encoding.
+//! Registration, links, monitors, timeouts, supervision, and the ordinary
+//! gen_server wire format therefore behave the same on both paths. Authors who
+//! need direct ETF access implement [`GenServer`] and use
+//! [`Node::spawn_gen_server`](crate::Node::spawn_gen_server).
 //!
-//! A message that does not decode as the declared protocol is passed to
-//! [`TypedGenServer::handle_foreign`]. Continuing after a foreign call leaves the
-//! call unanswered, so its caller eventually times out. Continuing after a
-//! foreign cast or info message drops that message and keeps the service alive.
-//!
-//! The raw host currently converts mailbox terms to ETF before this adapter
-//! converts them back for the codec. That extra conversion is specific to the
-//! typed path; it does not change the message or decode it twice.
+//! Messages outside the declared protocol go to channel-specific foreign
+//! callbacks. The safe defaults stop on an unknown call with
+//! `{bad_call, Request}`, and drop unknown casts and info messages. Override a
+//! callback when an open protocol is intentional.
 
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_etf::{dream_to_etf_for_format, dream_to_etf_unindexed, etf_to_dream_unindexed};
+use dreamvm_etf::{dream_to_etf_for_format, dream_to_etf_unindexed};
+use dreamvm_messaging::ReplyTo;
 use dreamvm_messaging::Request;
-use dreamvm_nif::{ConvError, Decode, Encode, Inspect, TermRef, encode_to_term};
+use dreamvm_nif::{ConvError, Decode, Encode, Inspect, OwnedTerm, TermRef, encode_owned_to_term};
 #[cfg(feature = "beam")]
-use dreamvm_nif::{ConvErrorKind, OwnedTerm};
+use dreamvm_nif::{ConvErrorKind, encode_to_term};
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, SubstrateError};
 use dreamvm_process::PidGenerator;
 #[cfg(feature = "beam")]
@@ -38,12 +38,15 @@ use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, GenServer, GenServerError, SysReply, SystemMessage};
-use erly_node_substrate::{GenCallEnvelope, NodeSubstrate};
 use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Handle;
 
 use dreamvm_sched::Scheduler;
 
+use crate::gen_server_host::{
+    ContinueControl, HostedDriver, HostedHibernateDriver, ReceiveTimeout, Served,
+    exit_term_or_reclaim,
+};
 use crate::{Hibernate, HibernateAfter};
 
 // The cast / info reply enums are shared verbatim with the raw home -- a cast or
@@ -54,11 +57,9 @@ pub use erly_genserver_core::{CastReply, InfoReply};
 
 /// The result of handling a typed call.
 ///
-/// The layer encodes `R` back through the envelope on the way out. Exit reasons
-/// stay `erly_etf::Term`: a stop reason is an open exit term (it flows to
-/// [`TypedGenServer::terminate`] and to linked peers as-is), exactly as the
-/// fiber receiver's [`Delivery::Exit`](dreamvm_messaging::Delivery) reason is a
-/// raw term -- the codec does not type it.
+/// The layer encodes `R` directly into a DREAM term on the way out. Stop
+/// reasons remain open terms through [`OwnedTerm`]: they flow to
+/// [`TypedGenServer::terminate`] and linked peers without an ETF round trip.
 ///
 pub enum TypedCallReply<R> {
     /// Reply now and continue serving messages.
@@ -68,8 +69,8 @@ pub enum TypedCallReply<R> {
     ReplyTimeout {
         /// The typed reply, encoded back through the envelope.
         reply: R,
-        /// Milliseconds until the receive-timeout fires.
-        after_ms: u64,
+        /// How long to wait before the receive-timeout fires.
+        after: Duration,
     },
     /// Reply now, then hibernate until the next message arrives (OTP
     /// `{reply, R, S, hibernate}`).
@@ -92,9 +93,9 @@ pub enum TypedCallReply<R> {
     DeferTimeout {
         /// The future whose value will be sent to the caller.
         reply: TypedDeferredReply<R>,
-        /// Milliseconds until `timeout` is delivered to `handle_info` if no
-        /// other message arrives first.
-        after_ms: u64,
+        /// How long to wait before `timeout` is delivered to `handle_info` if
+        /// no other message arrives first.
+        after: Duration,
     },
     /// Defer the reply, then hibernate while waiting for the next message.
     ///
@@ -105,13 +106,13 @@ pub enum TypedCallReply<R> {
         /// The typed reply, encoded back through the envelope.
         reply: R,
         /// The exit reason, delivered to [`TypedGenServer::terminate`].
-        reason: EtfTerm,
+        reason: OwnedTerm,
     },
-    /// Stop without replying: the caller waits until its own timeout fires (OTP
-    /// `{stop, Reason, S}` from `handle_call`).
+    /// Stop without replying (OTP `{stop, Reason, S}` from `handle_call`). A
+    /// monitored caller observes the process exit as `ServerDown(Reason)`.
     StopNoReply {
         /// The exit reason, delivered to [`TypedGenServer::terminate`].
-        reason: EtfTerm,
+        reason: OwnedTerm,
     },
 }
 
@@ -138,12 +139,15 @@ impl<R> TypedCallReply<R> {
     }
 
     /// Defer the reply and arm a receive timeout for the service.
-    pub fn defer_timeout(future: impl Future<Output = R> + Send + 'static, after_ms: u64) -> Self {
+    pub fn defer_timeout(
+        future: impl Future<Output = R> + Send + 'static,
+        after: Duration,
+    ) -> Self {
         Self::DeferTimeout {
             reply: TypedDeferredReply {
                 future: Box::pin(future),
             },
-            after_ms,
+            after,
         }
     }
 
@@ -152,6 +156,21 @@ impl<R> TypedCallReply<R> {
         Self::DeferHibernate(TypedDeferredReply {
             future: Box::pin(future),
         })
+    }
+
+    /// Reply and stop with an encoded reason.
+    pub fn stop(reply: R, reason: impl Encode) -> Self {
+        Self::Stop {
+            reply,
+            reason: OwnedTerm::encode_owned(reason),
+        }
+    }
+
+    /// Stop without replying, using an encoded reason.
+    pub fn stop_no_reply(reason: impl Encode) -> Self {
+        Self::StopNoReply {
+            reason: OwnedTerm::encode_owned(reason),
+        }
     }
 }
 
@@ -162,8 +181,8 @@ pub enum TypedAction {
     Continue,
     /// Keep serving messages and arm a receive timeout.
     ContinueTimeout {
-        /// Milliseconds until `timeout` is delivered to `handle_info`.
-        after_ms: u64,
+        /// How long to wait before `timeout` is delivered to `handle_info`.
+        after: Duration,
     },
     /// Hibernate until the next message arrives.
     ///
@@ -173,8 +192,17 @@ pub enum TypedAction {
     /// Stop the service; `reason` is passed to [`TypedGenServer::terminate`].
     Stop {
         /// The exit reason.
-        reason: EtfTerm,
+        reason: OwnedTerm,
     },
+}
+
+impl TypedAction {
+    /// Stop the service with an encoded reason.
+    pub fn stop(reason: impl Encode) -> Self {
+        Self::Stop {
+            reason: OwnedTerm::encode_owned(reason),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -183,6 +211,7 @@ struct TypedReplyRouter {
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
+    service_pid: Option<ErlPid>,
 }
 
 impl TypedReplyRouter {
@@ -192,18 +221,49 @@ impl TypedReplyRouter {
             host_op_tx: sched.host_op_sender(),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
+            service_pid: None,
         }
     }
 
-    fn spawn<R: Encode + 'static>(&self, envelope: GenCallEnvelope, reply: TypedDeferredReply<R>) {
-        let host_op_tx = self.host_op_tx.clone();
-        let pid_gen = Arc::clone(&self.pid_gen);
-        let atom_table = Arc::clone(&self.atom_table);
+    fn sink(&self, reply_to: ReplyTo) -> TypedReplySink {
+        TypedReplySink {
+            host_op_tx: self.host_op_tx.clone(),
+            pid_gen: Arc::clone(&self.pid_gen),
+            atom_table: Arc::clone(&self.atom_table),
+            service_pid: self
+                .service_pid
+                .clone()
+                .expect("typed reply router is bound before callbacks run"),
+            reply_to,
+        }
+    }
+
+    fn spawn<R: Encode + 'static>(&self, reply_to: ReplyTo, reply: TypedDeferredReply<R>) {
+        let sink = self.sink(reply_to);
         self.runtime.spawn(async move {
             let value = reply.future.await;
-            let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, atom_table);
-            let _ = tx.reply_gen_call(&envelope, encode_reply(&value));
+            sink.reply(encode_owned_to_term(value));
         });
+    }
+}
+
+struct TypedReplySink {
+    host_op_tx: HostOpSender,
+    pid_gen: Arc<PidGenerator>,
+    atom_table: Arc<AtomTable>,
+    service_pid: ErlPid,
+    reply_to: ReplyTo,
+}
+
+impl TypedReplySink {
+    fn reply(self, reply: DreamTerm) {
+        let mut tx = DreamSubstrateTx::with_self_pid(
+            self.host_op_tx,
+            self.pid_gen,
+            self.atom_table,
+            self.service_pid,
+        );
+        let _ = tx.reply_term(self.reply_to, reply);
     }
 }
 
@@ -214,13 +274,12 @@ impl TypedReplyRouter {
 #[doc(hidden)]
 pub struct TypedReplyContext {
     router: TypedReplyRouter,
-    envelope: GenCallEnvelope,
+    reply_to: ReplyTo,
 }
 
 impl TypedReplyContext {
-    fn defer<R: Encode + 'static>(self, reply: TypedDeferredReply<R>) -> GenCallEnvelope {
-        self.router.spawn(self.envelope.clone(), reply);
-        self.envelope
+    fn defer<R: Encode + 'static>(self, reply: TypedDeferredReply<R>) {
+        self.router.spawn(self.reply_to, reply);
     }
 }
 
@@ -228,7 +287,7 @@ impl TypedReplyContext {
 ///
 /// Use this as [`TypedGenServer::Cast`] or [`TypedGenServer::Info`] when a
 /// service does not support that channel. Every term fails to decode and is
-/// passed to [`TypedGenServer::handle_foreign`].
+/// passed to the matching channel-specific foreign callback.
 #[derive(Debug)]
 pub enum NoMessage {}
 
@@ -253,6 +312,26 @@ pub trait HandleCall<R: Request> {
     fn handle_call(&mut self, request: R) -> TypedCallReply<R::Reply>;
 }
 
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub enum TypedCallDispatch<S> {
+    Continue {
+        state: S,
+        reply: Option<(TypedReplyContext, DreamTerm)>,
+        timeout: Option<Duration>,
+        hibernate: bool,
+    },
+    Stop {
+        state: S,
+        reason: OwnedTerm,
+        reply: Option<(TypedReplyContext, DreamTerm)>,
+    },
+    Unmatched {
+        state: S,
+        reply: TypedReplyContext,
+    },
+}
+
 /// Dispatches a decoded call set for a typed service.
 ///
 /// This is public only so [`calls!`] can build call sets across crate
@@ -260,9 +339,9 @@ pub trait HandleCall<R: Request> {
 /// [`TypedGenServer::Calls`].
 #[doc(hidden)]
 pub trait CallSet<S> {
-    /// Return the raw reply for a matched request, or the untouched service when
-    /// no request type matched.
-    fn dispatch(state: S, term: TermRef<'_>, reply: TypedReplyContext) -> Result<CallReply<S>, S>;
+    /// Dispatch a matched request, or retain the untouched service and reply
+    /// context in [`TypedCallDispatch::Unmatched`].
+    fn dispatch(state: S, term: TermRef<'_>, reply: TypedReplyContext) -> TypedCallDispatch<S>;
 }
 
 /// One request followed by the remaining request set.
@@ -280,13 +359,18 @@ where
         mut state: S,
         term: TermRef<'_>,
         reply_context: TypedReplyContext,
-    ) -> Result<CallReply<S>, S> {
+    ) -> TypedCallDispatch<S> {
         let request = match R::decode(term) {
             Ok(request) => request,
-            Err(_) => return Err(state),
+            Err(_) => {
+                return TypedCallDispatch::Unmatched {
+                    state,
+                    reply: reply_context,
+                };
+            }
         };
         let reply = <S as HandleCall<R>>::handle_call(&mut state, request);
-        Ok(encode_call_reply(reply, state, reply_context))
+        dispatch_call_reply(reply, state, reply_context)
     }
 }
 
@@ -301,11 +385,11 @@ where
         mut state: S,
         term: TermRef<'_>,
         reply_context: TypedReplyContext,
-    ) -> Result<CallReply<S>, S> {
+    ) -> TypedCallDispatch<S> {
         match Head::decode(term) {
             Ok(request) => {
                 let reply = <S as HandleCall<Head>>::handle_call(&mut state, request);
-                Ok(encode_call_reply(reply, state, reply_context))
+                dispatch_call_reply(reply, state, reply_context)
             }
             Err(_) => Tail::dispatch(state, term, reply_context),
         }
@@ -313,12 +397,8 @@ where
 }
 
 impl<S> CallSet<S> for NoMessage {
-    fn dispatch(
-        state: S,
-        _term: TermRef<'_>,
-        _reply: TypedReplyContext,
-    ) -> Result<CallReply<S>, S> {
-        Err(state)
+    fn dispatch(state: S, _term: TermRef<'_>, reply: TypedReplyContext) -> TypedCallDispatch<S> {
+        TypedCallDispatch::Unmatched { state, reply }
     }
 }
 
@@ -374,13 +454,35 @@ pub trait TypedGenServer: Send + Sized + 'static {
         TypedAction::Continue
     }
 
-    /// Handle a term that did not decode as this service's protocol.
+    /// Handle a call whose request did not decode as [`Self::Calls`].
     ///
-    /// This method is required so unexpected BEAM messages have an explicit
-    /// policy. `term` is the undecodable payload as a borrowed codec view. A
-    /// foreign call is never replied to; returning [`TypedAction::Continue`]
-    /// leaves its caller waiting until its own timeout.
-    fn handle_foreign(&mut self, term: TermRef<'_>) -> TypedAction;
+    /// Returning a reply uses the original call capability, including nested
+    /// `gen_server:multi_call` alias tags. The default stops with the exact
+    /// owned reason `{bad_call, Request}`, so a monitored caller receives a
+    /// prompt DOWN instead of waiting for an unexplained timeout.
+    fn handle_foreign_call(&mut self, request: TermRef<'_>) -> TypedCallReply<OwnedTerm> {
+        let reason = DreamTerm::tuple2(
+            DreamTerm::atom(Atom::known("bad_call")),
+            request.raw().clone(),
+        );
+        TypedCallReply::StopNoReply {
+            reason: OwnedTerm::from_raw(&reason),
+        }
+    }
+
+    /// Handle a `$gen_cast` payload that did not decode as [`Self::Cast`].
+    ///
+    /// The default drops the cast and keeps serving messages.
+    fn handle_foreign_cast(&mut self, _message: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+
+    /// Handle an info message that did not decode as [`Self::Info`].
+    ///
+    /// The default drops the message and keeps serving messages.
+    fn handle_foreign_info(&mut self, _message: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
 
     /// Return the state value to render for `sys:get_state` and diagnostics.
     ///
@@ -398,14 +500,14 @@ pub trait TypedGenServer: Send + Sized + 'static {
     ///
     /// The default is `false`, matching an ordinary OTP `gen_server`. Override
     /// this only when [`handle_info`](Self::handle_info) or
-    /// [`handle_foreign`](Self::handle_foreign) needs to handle `{'EXIT', ...}`
-    /// messages explicitly.
+    /// [`handle_foreign_info`](Self::handle_foreign_info) needs to handle
+    /// `{'EXIT', ...}` messages explicitly.
     fn trap_exit() -> bool {
         false
     }
 
     /// Called when the service is stopping. `reason` is an open exit term.
-    fn terminate(self, _reason: EtfTerm) {}
+    fn terminate(self, _reason: OwnedTerm) {}
 }
 
 /// State compaction for a typed service that can hibernate.
@@ -424,7 +526,7 @@ pub trait TypedHibernate: TypedGenServer {
 
     /// Rebuild the service before dispatching the message that woke it.
     /// Returning an error exits the service with that reason.
-    fn resume(dormant: Self::Dormant) -> Result<Self, EtfTerm>;
+    fn resume(dormant: Self::Dormant) -> Result<Self, OwnedTerm>;
 }
 
 pub(crate) struct TypedState<T> {
@@ -437,7 +539,8 @@ pub(crate) struct TypedDormant<T: TypedHibernate> {
     reply_router: TypedReplyRouter,
 }
 
-/// Adapts a [`TypedGenServer`] to the raw [`GenServer`] host.
+/// Supplies raw-host boot metadata and the cold system-message callback path
+/// for a [`TypedGenServer`]. Ordinary calls, casts, and info stay as DREAM terms.
 ///
 /// This type is normally used through [`spawn_typed_gen_server`].
 pub(crate) struct TypedAdapter<T>(PhantomData<T>);
@@ -456,71 +559,25 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
     }
 
     fn terminate(reason: EtfTerm, state: Self::State) {
+        let reason = dreamvm_etf::etf_to_dream_unindexed(&reason)
+            .map(|term| OwnedTerm::from_raw(&term))
+            .unwrap_or_else(|_| OwnedTerm::encode_owned(Atom::known("shutdown")));
         state.service.terminate(reason);
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        // Convert the ETF request back to a DREAM term, then decode it once at
-        // the typed boundary.
-        let request = to_dream(&envelope.request);
-        let TypedState {
-            service,
-            reply_router,
-        } = state;
-        let reply_context = TypedReplyContext {
-            router: reply_router.clone(),
-            envelope: envelope.clone(),
-        };
-        match T::Calls::dispatch(service, TermRef::new(&request), reply_context) {
-            Ok(reply) => wrap_call_reply(reply, reply_router),
-            Err(mut service) => {
-                // A foreign call is deliberately unanswered. Keeping its envelope
-                // deferred preserves the caller's monitor or alias until timeout.
-                let action = T::handle_foreign(&mut service, TermRef::new(&request));
-                let state = TypedState {
-                    service,
-                    reply_router,
-                };
-                match action {
-                    TypedAction::Continue => CallReply::Defer { envelope, state },
-                    TypedAction::ContinueTimeout { after_ms } => CallReply::DeferTimeout {
-                        envelope,
-                        state,
-                        after_ms,
-                    },
-                    TypedAction::Hibernate => CallReply::DeferHibernate { envelope, state },
-                    TypedAction::Stop { reason } => CallReply::StopNoReply { reason, state },
-                }
-            }
-        }
+    fn handle_call(
+        _state: Self::State,
+        _envelope: erly_node_substrate::GenCallEnvelope,
+    ) -> CallReply<Self::State> {
+        unreachable!("typed calls are dispatched by the direct DREAM-term driver")
     }
 
-    fn handle_cast(mut state: Self::State, msg: EtfTerm) -> CastReply<Self::State> {
-        let msg = to_dream(&msg);
-        match <T::Cast as Decode>::decode(TermRef::new(&msg)) {
-            Ok(m) => {
-                let action = T::handle_cast(&mut state.service, m);
-                cast_action(action, state)
-            }
-            Err(_) => {
-                let action = T::handle_foreign(&mut state.service, TermRef::new(&msg));
-                cast_action(action, state)
-            }
-        }
+    fn handle_cast(_state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        unreachable!("typed casts are dispatched by the direct DREAM-term driver")
     }
 
-    fn handle_info(mut state: Self::State, msg: EtfTerm) -> InfoReply<Self::State> {
-        let msg = to_dream(&msg);
-        match <T::Info as Decode>::decode(TermRef::new(&msg)) {
-            Ok(m) => {
-                let action = T::handle_info(&mut state.service, m);
-                info_action(action, state)
-            }
-            Err(_) => {
-                let action = T::handle_foreign(&mut state.service, TermRef::new(&msg));
-                info_action(action, state)
-            }
-        }
+    fn handle_info(_state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        unreachable!("typed info is dispatched by the direct DREAM-term driver")
     }
 
     fn handle_sys(state: Self::State, message: SystemMessage) -> SysReply<Self::State> {
@@ -554,10 +611,90 @@ impl<T: TypedHibernate> Hibernate for TypedAdapter<T> {
     }
 
     fn resume(dormant: Self::Dormant) -> Result<Self::State, EtfTerm> {
-        Ok(TypedState {
-            service: T::resume(dormant.service)?,
-            reply_router: dormant.reply_router,
-        })
+        T::resume(dormant.service)
+            .map(|service| TypedState {
+                service,
+                reply_router: dormant.reply_router,
+            })
+            .map_err(|reason| {
+                dream_to_etf_unindexed(reason.borrow().raw())
+                    .unwrap_or_else(|_| dream_to_etf_for_format(reason.borrow().raw()))
+            })
+    }
+}
+
+struct TypedDriver<T>(PhantomData<T>);
+
+impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
+    type State = TypedState<T>;
+
+    fn bind_pid(state: &mut Self::State, pid: &ErlPid) {
+        state.reply_router.service_pid = Some(pid.clone());
+    }
+
+    fn run_continue(
+        _tx: &mut DreamSubstrateTx,
+        _timer: &mut ReceiveTimeout,
+        _pid: &ErlPid,
+        state: Self::State,
+        _cont: EtfTerm,
+    ) -> ContinueControl<Self::State> {
+        ContinueControl::Continue(state)
+    }
+
+    fn serve_one(
+        tx: &mut DreamSubstrateTx,
+        timer: &mut ReceiveTimeout,
+        pid: &ErlPid,
+        atom_table: &AtomTable,
+        state: Self::State,
+        term: DreamTerm,
+    ) -> Served<Self::State> {
+        if crate::gen_server_host::is_system_message(&term, atom_table) {
+            return crate::gen_server_host::serve_one_raw::<TypedAdapter<T>>(
+                tx, timer, pid, atom_table, state, term,
+            );
+        }
+        serve_typed::<T>(tx, timer, pid, state, term)
+    }
+
+    fn stop_continue(
+        _tx: &mut DreamSubstrateTx,
+        _pid: &ErlPid,
+        _reason: EtfTerm,
+        _state: Self::State,
+    ) {
+        unreachable!("typed services do not expose init continue callbacks")
+    }
+
+    fn terminate_from_vm_exit(_atom_table: &AtomTable, reason: DreamTerm, state: Self::State) {
+        state.service.terminate(OwnedTerm::from_raw(&reason));
+    }
+
+    fn shutdown(state: Self::State) {
+        state
+            .service
+            .terminate(OwnedTerm::encode_owned(Atom::known("shutdown")));
+    }
+}
+
+impl<T: TypedHibernate> HostedHibernateDriver for TypedDriver<T> {
+    type Dormant = TypedDormant<T>;
+
+    fn hibernate(state: Self::State) -> Self::Dormant {
+        TypedDormant {
+            service: T::hibernate(state.service),
+            reply_router: state.reply_router,
+        }
+    }
+
+    fn resume(dormant: Self::Dormant) -> Result<Self::State, DreamTerm> {
+        T::resume(dormant.service)
+            .map(|service| TypedState {
+                service,
+                reply_router: dormant.reply_router,
+            })
+            .map_err(OwnedTerm::into_raw)
     }
 }
 
@@ -577,7 +714,7 @@ pub fn spawn_typed_gen_server<T: TypedGenServer>(
         service,
         reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
     };
-    crate::gen_server_host::spawn_gen_server_with_state::<TypedAdapter<T>>(
+    crate::gen_server_host::spawn_gen_server_with_state_driver::<TypedAdapter<T>, TypedDriver<T>>(
         sched,
         Some(name),
         state,
@@ -594,7 +731,7 @@ pub(crate) fn spawn_anonymous_typed_gen_server<T: TypedGenServer>(
         service,
         reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
     };
-    crate::gen_server_host::spawn_gen_server_with_state::<TypedAdapter<T>>(
+    crate::gen_server_host::spawn_gen_server_with_state_driver::<TypedAdapter<T>, TypedDriver<T>>(
         sched, None, state, runtime,
     )
 }
@@ -615,13 +752,10 @@ pub fn spawn_hibernating_typed_gen_server<T: TypedHibernate>(
         service,
         reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
     };
-    crate::gen_server_host::spawn_hibernating_gen_server_with_state::<TypedAdapter<T>>(
-        sched,
-        Some(name),
-        state,
-        runtime,
-        hibernate_after,
-    )
+    crate::gen_server_host::spawn_hibernating_gen_server_with_state_driver::<
+        TypedAdapter<T>,
+        TypedDriver<T>,
+    >(sched, Some(name), state, runtime, hibernate_after)
 }
 
 pub(crate) fn spawn_anonymous_hibernating_typed_gen_server<T: TypedHibernate>(
@@ -634,13 +768,10 @@ pub(crate) fn spawn_anonymous_hibernating_typed_gen_server<T: TypedHibernate>(
         service,
         reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
     };
-    crate::gen_server_host::spawn_hibernating_gen_server_with_state::<TypedAdapter<T>>(
-        sched,
-        None,
-        state,
-        runtime,
-        hibernate_after,
-    )
+    crate::gen_server_host::spawn_hibernating_gen_server_with_state_driver::<
+        TypedAdapter<T>,
+        TypedDriver<T>,
+    >(sched, None, state, runtime, hibernate_after)
 }
 
 /// Spawn a typed service from BEAM init arguments.
@@ -665,21 +796,20 @@ where
     F: FnOnce(I) -> Result<T, E>,
 {
     let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
-    crate::gen_server_host::spawn_gen_server_with_owned_init::<TypedAdapter<T>, _>(
-        sched,
-        Some(name),
-        runtime,
-        || {
-            let init_args = OwnedTerm::from_off_heap(init_args);
-            let decoded = init_args.decode::<I>().map_err(typed_init_decode_reason)?;
-            constructor(decoded)
-                .map_err(|reason| OwnedTerm::encode_owned(reason).into_off_heap())
-                .map(|service| TypedState {
-                    service,
-                    reply_router,
-                })
-        },
-    )
+    crate::gen_server_host::spawn_gen_server_with_owned_init_driver::<
+        TypedAdapter<T>,
+        TypedDriver<T>,
+        _,
+    >(sched, Some(name), runtime, || {
+        let init_args = OwnedTerm::from_off_heap(init_args);
+        let decoded = init_args.decode::<I>().map_err(typed_init_decode_reason)?;
+        constructor(decoded)
+            .map_err(|reason| OwnedTerm::encode_owned(reason).into_off_heap())
+            .map(|service| TypedState {
+                service,
+                reply_router,
+            })
+    })
     .map_err(crate::native_spawn_host::NativeChildStartError::new)
 }
 
@@ -740,157 +870,227 @@ fn typed_init_decode_reason(error: ConvError) -> OffHeapTerm {
     ]))
 }
 
-/// Convert an inbound `erly_etf::Term` payload to a DREAM term for decoding.
-///
-/// The payload was a DREAM mailbox term before the drive loop's `dream_to_etf`,
-/// so this back-conversion round-trips. A genuinely un-representable shape (not
-/// reachable for a real mailbox term) yields the atom `undefined`, which decodes
-/// as no protocol and routes to `handle_foreign` -- never a panic, never a
-/// crash.
-fn to_dream(etf: &EtfTerm) -> DreamTerm {
-    etf_to_dream_unindexed(etf).unwrap_or_else(|_| DreamTerm::atom(Atom::known("undefined")))
-}
-
-/// Encode a typed callback result for the raw gen_server reply path.
-fn encode_call_reply<R: Encode + 'static, S>(
+fn dispatch_call_reply<R: Encode + 'static, S>(
     reply: TypedCallReply<R>,
     state: S,
     reply_context: TypedReplyContext,
-) -> CallReply<S> {
+) -> TypedCallDispatch<S> {
     match reply {
-        TypedCallReply::Reply(reply) => CallReply::Reply {
-            reply_term: encode_reply(&reply),
+        TypedCallReply::Reply(reply) => TypedCallDispatch::Continue {
             state,
+            reply: Some((reply_context, encode_owned_to_term(reply))),
+            timeout: None,
+            hibernate: false,
         },
-        TypedCallReply::ReplyTimeout { reply, after_ms } => CallReply::ReplyTimeout {
-            reply_term: encode_reply(&reply),
+        TypedCallReply::ReplyTimeout { reply, after } => TypedCallDispatch::Continue {
             state,
-            after_ms,
+            reply: Some((reply_context, encode_owned_to_term(reply))),
+            timeout: Some(after),
+            hibernate: false,
         },
-        TypedCallReply::ReplyHibernate(reply) => CallReply::ReplyHibernate {
-            reply_term: encode_reply(&reply),
+        TypedCallReply::ReplyHibernate(reply) => TypedCallDispatch::Continue {
             state,
+            reply: Some((reply_context, encode_owned_to_term(reply))),
+            timeout: None,
+            hibernate: true,
         },
-        TypedCallReply::Defer(reply) => CallReply::Defer {
-            envelope: reply_context.defer(reply),
+        TypedCallReply::Defer(reply) => {
+            reply_context.defer(reply);
+            TypedCallDispatch::Continue {
+                state,
+                reply: None,
+                timeout: None,
+                hibernate: false,
+            }
+        }
+        TypedCallReply::DeferTimeout { reply, after } => {
+            reply_context.defer(reply);
+            TypedCallDispatch::Continue {
+                state,
+                reply: None,
+                timeout: Some(after),
+                hibernate: false,
+            }
+        }
+        TypedCallReply::DeferHibernate(reply) => {
+            reply_context.defer(reply);
+            TypedCallDispatch::Continue {
+                state,
+                reply: None,
+                timeout: None,
+                hibernate: true,
+            }
+        }
+        TypedCallReply::Stop { reply, reason } => TypedCallDispatch::Stop {
             state,
-        },
-        TypedCallReply::DeferTimeout { reply, after_ms } => CallReply::DeferTimeout {
-            envelope: reply_context.defer(reply),
-            state,
-            after_ms,
-        },
-        TypedCallReply::DeferHibernate(reply) => CallReply::DeferHibernate {
-            envelope: reply_context.defer(reply),
-            state,
-        },
-        TypedCallReply::Stop { reply, reason } => CallReply::Stop {
-            reply_term: encode_reply(&reply),
             reason,
-            state,
+            reply: Some((reply_context, encode_owned_to_term(reply))),
         },
-        TypedCallReply::StopNoReply { reason } => CallReply::StopNoReply { reason, state },
+        TypedCallReply::StopNoReply { reason } => TypedCallDispatch::Stop {
+            state,
+            reason,
+            reply: None,
+        },
     }
 }
 
-fn wrap_call_reply<S>(
-    reply: CallReply<S>,
-    reply_router: TypedReplyRouter,
-) -> CallReply<TypedState<S>> {
-    let state = |service| TypedState {
-        service,
-        reply_router: reply_router.clone(),
+enum TypedInbound {
+    Call {
+        request: DreamTerm,
+        reply_to: ReplyTo,
+    },
+    Cast(DreamTerm),
+    Info(DreamTerm),
+}
+
+fn classify_typed(term: DreamTerm) -> TypedInbound {
+    let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
+        return TypedInbound::Info(term);
     };
-    match reply {
-        CallReply::Reply {
-            reply_term,
-            state: service,
-        } => CallReply::Reply {
-            reply_term,
-            state: state(service),
-        },
-        CallReply::ReplyTimeout {
-            reply_term,
-            state: service,
-            after_ms,
-        } => CallReply::ReplyTimeout {
-            reply_term,
-            state: state(service),
-            after_ms,
-        },
-        CallReply::ReplyHibernate {
-            reply_term,
-            state: service,
-        } => CallReply::ReplyHibernate {
-            reply_term,
-            state: state(service),
-        },
-        CallReply::Defer {
-            envelope,
-            state: service,
-        } => CallReply::Defer {
-            envelope,
-            state: state(service),
-        },
-        CallReply::DeferTimeout {
-            envelope,
-            state: service,
-            after_ms,
-        } => CallReply::DeferTimeout {
-            envelope,
-            state: state(service),
-            after_ms,
-        },
-        CallReply::DeferHibernate {
-            envelope,
-            state: service,
-        } => CallReply::DeferHibernate {
-            envelope,
-            state: state(service),
-        },
-        CallReply::Stop {
-            reply_term,
-            reason,
-            state: service,
-        } => CallReply::Stop {
-            reply_term,
-            reason,
-            state: state(service),
-        },
-        CallReply::StopNoReply {
-            reason,
-            state: service,
-        } => CallReply::StopNoReply {
-            reason,
-            state: state(service),
-        },
+    match (
+        elements.len(),
+        elements
+            .first()
+            .and_then(DreamTerm::as_atom)
+            .map(|atom| atom.atom().as_str()),
+    ) {
+        (3, Some("$gen_call")) => dreamvm_messaging::runtime::reply_to_from_wire(&elements[1])
+            .map_or_else(
+                || TypedInbound::Info(term.clone()),
+                |reply_to| TypedInbound::Call {
+                    request: elements[2].clone(),
+                    reply_to,
+                },
+            ),
+        (2, Some("$gen_cast")) => TypedInbound::Cast(elements[1].clone()),
+        _ => TypedInbound::Info(term),
     }
 }
 
-fn cast_action<S>(action: TypedAction, state: S) -> CastReply<S> {
+fn serve_typed<T: TypedGenServer>(
+    tx: &mut DreamSubstrateTx,
+    timer: &mut ReceiveTimeout,
+    pid: &ErlPid,
+    state: TypedState<T>,
+    term: DreamTerm,
+) -> Served<TypedState<T>> {
+    let TypedState {
+        mut service,
+        reply_router,
+    } = state;
+    match classify_typed(term) {
+        TypedInbound::Call { request, reply_to } => {
+            let context = TypedReplyContext {
+                router: reply_router.clone(),
+                reply_to,
+            };
+            let dispatch = match T::Calls::dispatch(service, TermRef::new(&request), context) {
+                TypedCallDispatch::Unmatched {
+                    state: mut foreign,
+                    reply: context,
+                } => {
+                    let reply = foreign.handle_foreign_call(TermRef::new(&request));
+                    dispatch_call_reply(reply, foreign, context)
+                }
+                dispatch => dispatch,
+            };
+            apply_call_dispatch(tx, timer, pid, reply_router, dispatch)
+        }
+        TypedInbound::Cast(message) => {
+            let action = match T::Cast::decode(TermRef::new(&message)) {
+                Ok(message) => service.handle_cast(message),
+                Err(_) => service.handle_foreign_cast(TermRef::new(&message)),
+            };
+            apply_action(tx, timer, pid, reply_router, service, action)
+        }
+        TypedInbound::Info(message) => {
+            let action = match T::Info::decode(TermRef::new(&message)) {
+                Ok(message) => service.handle_info(message),
+                Err(_) => service.handle_foreign_info(TermRef::new(&message)),
+            };
+            apply_action(tx, timer, pid, reply_router, service, action)
+        }
+    }
+}
+
+fn apply_call_dispatch<T: TypedGenServer>(
+    tx: &mut DreamSubstrateTx,
+    timer: &mut ReceiveTimeout,
+    pid: &ErlPid,
+    reply_router: TypedReplyRouter,
+    dispatch: TypedCallDispatch<T>,
+) -> Served<TypedState<T>> {
+    match dispatch {
+        TypedCallDispatch::Continue {
+            state,
+            reply,
+            timeout,
+            hibernate,
+        } => {
+            if let Some((context, reply)) = reply {
+                let _ = tx.reply_term(context.reply_to, reply);
+            }
+            if let Some(after) = timeout {
+                timer.arm(tx, pid, after);
+            }
+            let state = TypedState {
+                service: state,
+                reply_router,
+            };
+            if hibernate {
+                Served::Hibernate(state)
+            } else {
+                Served::Continue(state)
+            }
+        }
+        TypedCallDispatch::Stop {
+            state,
+            reason,
+            reply,
+        } => {
+            let exit_reason = reason.clone().into_raw();
+            state.terminate(reason);
+            if let Some((context, reply)) = reply {
+                let _ = tx.reply_term(context.reply_to, reply);
+            }
+            exit_term_or_reclaim(tx, pid, exit_reason);
+            Served::Stopped
+        }
+        TypedCallDispatch::Unmatched { .. } => {
+            unreachable!("typed call fallback is resolved before applying its action")
+        }
+    }
+}
+
+fn apply_action<T: TypedGenServer>(
+    tx: &mut DreamSubstrateTx,
+    timer: &mut ReceiveTimeout,
+    pid: &ErlPid,
+    reply_router: TypedReplyRouter,
+    service: T,
+    action: TypedAction,
+) -> Served<TypedState<T>> {
     match action {
-        TypedAction::Continue => CastReply::Continue { state },
-        TypedAction::ContinueTimeout { after_ms } => CastReply::ContinueTimeout { state, after_ms },
-        TypedAction::Hibernate => CastReply::Hibernate { state },
-        TypedAction::Stop { reason } => CastReply::Stop { reason, state },
+        TypedAction::Continue => Served::Continue(TypedState {
+            service,
+            reply_router,
+        }),
+        TypedAction::ContinueTimeout { after } => {
+            timer.arm(tx, pid, after);
+            Served::Continue(TypedState {
+                service,
+                reply_router,
+            })
+        }
+        TypedAction::Hibernate => Served::Hibernate(TypedState {
+            service,
+            reply_router,
+        }),
+        TypedAction::Stop { reason } => {
+            let exit_reason = reason.clone().into_raw();
+            service.terminate(reason);
+            exit_term_or_reclaim(tx, pid, exit_reason);
+            Served::Stopped
+        }
     }
-}
-
-fn info_action<S>(action: TypedAction, state: S) -> InfoReply<S> {
-    match action {
-        TypedAction::Continue => InfoReply::Continue { state },
-        TypedAction::ContinueTimeout { after_ms } => InfoReply::ContinueTimeout { state, after_ms },
-        TypedAction::Hibernate => InfoReply::Hibernate { state },
-        TypedAction::Stop { reason } => InfoReply::Stop { reason, state },
-    }
-}
-
-/// Encode a typed reply to the ETF term sent by the raw reply path.
-///
-/// An encoded reply is a standard term, so `dream_to_etf_unindexed` succeeds;
-/// the infallible `dream_to_etf_for_format` is the belt-and-braces fallback for
-/// the (unreachable here) shapes it rejects, keeping the reply path panic-free.
-fn encode_reply<R: Encode>(reply: &R) -> EtfTerm {
-    let dream = encode_to_term(reply);
-    dream_to_etf_unindexed(&dream).unwrap_or_else(|_| dream_to_etf_for_format(&dream))
 }

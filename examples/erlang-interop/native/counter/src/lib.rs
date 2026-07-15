@@ -30,10 +30,6 @@ impl TypedGenServer for Counter {
     type Calls = CounterCall;
     type Cast = NoMessage;
     type Info = NoMessage;
-
-    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
-        TypedAction::Continue
-    }
 }
 
 impl HandleCall<CounterCall> for Counter {

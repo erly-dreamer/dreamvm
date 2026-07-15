@@ -13,7 +13,8 @@
 //!
 //! 2. **The pool manager returns a receive timeout.** Its `handle_info` returns
 //!    `TypedAction::ContinueTimeout`, OTP's receive-timeout: if no other message
-//!    arrives within `after_ms`, the gen_server home synthesises the atom
+//!    arrives before the returned `Duration`, the gen_server home synthesises
+//!    the atom
 //!    `timeout` into `handle_info`. That timeout is armed through the same
 //!    substrate op onto the same wheel.
 //!

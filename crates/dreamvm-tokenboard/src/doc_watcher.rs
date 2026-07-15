@@ -110,9 +110,9 @@ impl NativeFiber for DocWatcher {
                     let _ = fib.reply(from, &reply);
                 }
                 // A cast or a plain message: record it and carry on. A supervised
-                // service must not die because something unexpected arrived --
-                // the same open-world choice `pool_manager`'s `handle_foreign`
-                // makes.
+                // service need not die because an unexpected asynchronous
+                // message arrived. The pool manager makes the same choice for
+                // casts and info through the typed service defaults.
                 Delivery::Cast(WatchCall::Note(bytes)) | Delivery::Info(WatchCall::Note(bytes)) => {
                     docs_seen += 1;
                     bytes_seen += bytes.max(0);
