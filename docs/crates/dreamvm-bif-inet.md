@@ -91,6 +91,10 @@ per-socket wire counters for listeners, TCP connections, and UDP sockets. Its
 sockets); `inet:monitor/1` watchers are the separate `monitored_by` relation.
 `inet:getstat/1,2` exposes those same counters for both transports, including
 OTP's default key order, selected-key order and duplicates, and error shapes.
+TCP listeners follow OTP's address-family selection rules: the first explicit
+`inet` or `inet6` option chooses the family, an IPv6 `{ip, Address}` infers
+`inet6` when no family was named, and the last `{ip, Address}` wins. The `any`
+and `loopback` atoms are resolved in the selected family.
 
 TCP framing supports raw packets; 1-, 2-, and 4-byte length prefixes; line
 mode; HTTP and HTTP header parsing; ASN.1; CDR; FCGI; TPKT; and Sun RPC. Binary
@@ -156,9 +160,6 @@ claims that the behavior is permanently out of scope.
   `gen_udp:send/5` rejects non-empty ancillary data with `{error, einval}`.
 - IPv6 multicast membership and interface selection return
   `{error, einval}`. IPv4 multicast operations are implemented.
-- `gen_tcp:listen/2` binds the IPv4 unspecified address even when passed
-  `inet6` or an IPv6 `{ip, Address}` option. Outbound IPv6 connections work,
-  but this entry point cannot yet accept one.
 - Several accepted options are not behaviorally complete. `{deliver, port}`
   is reported by `getopts` but delivery keeps the term-message shape;
   `priority` is stored rather than applied as

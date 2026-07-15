@@ -728,6 +728,96 @@ fn active_mode_from_listen_opts(opts: &Term) -> InitialActive {
     initial_active_from_opts(opts)
 }
 
+/// The address family selected by `inet:tcp_module/1` for `listen/2`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ListenFamily {
+    Inet,
+    Inet6,
+}
+
+/// An unresolved listen address. OTP translates `any` and `loopback` only
+/// after it has selected the socket family, so those atoms cannot be collapsed
+/// to their IPv4 forms while the option list is being scanned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ListenIp {
+    Any,
+    Loopback,
+    Address(IpAddr),
+}
+
+fn listen_badarg() -> Exception {
+    // `inet_tcp:listen/2` and `inet6_tcp:listen/2` turn option-validation
+    // failures into `exit(badarg)`, rather than the `error:badarg` raised by
+    // an ordinary type-checking BIF. DREAM intercepts the public wrapper, so
+    // the BIF body must preserve that observable class itself.
+    Exception::exit(Term::atom(atom_badarg()))
+}
+
+/// Select the bind address for `gen_tcp:listen/2` with OTP's option-ordering
+/// rules.
+///
+/// `inet:tcp_module/1` chooses the first explicit `inet` / `inet6` family. If
+/// neither appears, an IPv6 `{ip, Address}` selects `inet6`; otherwise `inet`
+/// is the default. `inet:listen_options/2` independently folds every `{ip, _}`
+/// entry, so the last address wins. Finally, `any` and `loopback` are
+/// translated in the selected family. An explicit family paired with a
+/// concrete address from the other family exits with `badarg` in the selected
+/// family module.
+///
+/// OTP: `lib/kernel/src/inet.erl` `tcp_module/1`, `mod/4`,
+/// `listen_options/2`, and `translate_ip/2`; `inet_tcp.erl` /
+/// `inet6_tcp.erl` `listen/2`.
+fn listen_bind_addr(opts: &Term, port: u16) -> Result<SocketAddr, Exception> {
+    let mut family = None;
+    let mut ip = ListenIp::Any;
+    let mut current = opts;
+
+    while let ReprView::Cons(head, tail) = current.view() {
+        match head.view() {
+            ReprView::Atom(atom) if family.is_none() => match atom.atom().as_str() {
+                "inet" => family = Some(ListenFamily::Inet),
+                "inet6" => family = Some(ListenFamily::Inet6),
+                _ => {}
+            },
+            ReprView::Tuple(elems)
+                if elems.len() == 2
+                    && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ip") =>
+            {
+                ip = match elems[1].view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "any" => ListenIp::Any,
+                    ReprView::Atom(a) if a.atom().as_str() == "loopback" => ListenIp::Loopback,
+                    ReprView::Tuple(address) => {
+                        ListenIp::Address(parse_ip_tuple(address).map_err(|_| listen_badarg())?)
+                    }
+                    _ => return Err(listen_badarg()),
+                };
+            }
+            _ => {}
+        }
+        current = tail;
+    }
+
+    if !matches!(current.view(), ReprView::Nil) {
+        return Err(listen_badarg());
+    }
+
+    let family = family.unwrap_or(match ip {
+        ListenIp::Address(IpAddr::V6(_)) => ListenFamily::Inet6,
+        _ => ListenFamily::Inet,
+    });
+    let address = match (family, ip) {
+        (ListenFamily::Inet, ListenIp::Any) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        (ListenFamily::Inet, ListenIp::Loopback) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        (ListenFamily::Inet6, ListenIp::Any) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        (ListenFamily::Inet6, ListenIp::Loopback) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        (ListenFamily::Inet, ListenIp::Address(address @ IpAddr::V4(_)))
+        | (ListenFamily::Inet6, ListenIp::Address(address @ IpAddr::V6(_))) => address,
+        _ => return Err(listen_badarg()),
+    };
+
+    Ok(SocketAddr::new(address, port))
+}
+
 /// Register a freshly connected `SocketState` and record its connect-time
 /// active mode as a *pending arm* when active. Returns the `{ok, Socket}` term.
 ///
@@ -844,7 +934,7 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
     // `{mode, _}` flag.
     let listen_soft_opts = soft_opts_from_opts(&opts);
 
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    let addr = listen_bind_addr(&opts, port)?;
 
     // The `bind` syscall is synchronous: the kernel binds the socket and
     // returns immediately. Tokio's `TcpListener::bind` wraps `socket(2)` +
@@ -4997,6 +5087,106 @@ mod tests {
         let _g = rt.enter();
         let result = bif_listen_2_inner(atom_term("not_a_port"), nil());
         assert!(result.is_err(), "non-integer port must raise badarg");
+    }
+
+    fn ipv6_term(segments: [u16; 8]) -> Term {
+        Term::tuple(
+            segments
+                .into_iter()
+                .map(|segment| int(i64::from(segment)))
+                .collect(),
+        )
+    }
+
+    fn ip_option(address: Term) -> Term {
+        Term::tuple(vec![atom_term("ip"), address])
+    }
+
+    #[test]
+    fn listen_address_selection_matches_otp_option_ordering() {
+        assert_eq!(
+            listen_bind_addr(&list(vec![atom_term("inet6"), atom_term("inet")]), 1234)
+                .expect("the first explicit family wins"),
+            "[::]:1234".parse().unwrap()
+        );
+        assert_eq!(
+            listen_bind_addr(&list(vec![atom_term("inet"), atom_term("inet6")]), 1234)
+                .expect("the first explicit family wins"),
+            "0.0.0.0:1234".parse().unwrap()
+        );
+        assert_eq!(
+            listen_bind_addr(
+                &list(vec![ip_option(ipv6_term([0, 0, 0, 0, 0, 0, 0, 1]))]),
+                1234,
+            )
+            .expect("an IPv6 address infers inet6"),
+            "[::1]:1234".parse().unwrap()
+        );
+        assert_eq!(
+            listen_bind_addr(
+                &list(vec![
+                    atom_term("inet6"),
+                    ip_option(ipv6_term([0, 0, 0, 0, 0, 0, 0, 1])),
+                    ip_option(atom_term("any")),
+                ]),
+                1234,
+            )
+            .expect("the last ip option wins"),
+            "[::]:1234".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn listen_rejects_explicit_family_address_mismatches_with_exit_badarg() {
+        let cases = [
+            list(vec![
+                atom_term("inet"),
+                ip_option(ipv6_term([0, 0, 0, 0, 0, 0, 0, 1])),
+            ]),
+            list(vec![
+                atom_term("inet6"),
+                ip_option(Term::tuple(vec![int(127), int(0), int(0), int(1)])),
+            ]),
+        ];
+
+        for opts in cases {
+            let exception = listen_bind_addr(&opts, 0).expect_err("family mismatch must fail");
+            assert_eq!(exception.class, dreamvm_error::Class::Exit);
+            assert!(
+                matches!(exception.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg")
+            );
+        }
+    }
+
+    #[test]
+    fn listen_inet6_binds_ipv6_unspecified_address() {
+        let rt = rt();
+        let _g = rt.enter();
+        let listener = bif_listen_2_inner(
+            int(0),
+            list(vec![atom_term("inet6"), ip_option(atom_term("any"))]),
+        )
+        .expect("IPv6 listen must succeed");
+        let listener = rref_term(&listener);
+
+        let sockname = bif_sockname_1_inner(listener.clone()).expect("sockname must succeed");
+        let ReprView::Tuple(ok) = sockname.view() else {
+            panic!("expected {{ok, Address}}, got {sockname:?}");
+        };
+        let ReprView::Tuple(addr_port) = ok[1].view() else {
+            panic!("expected {{Address, Port}}, got {:?}", ok[1]);
+        };
+        let ReprView::Tuple(address) = addr_port[0].view() else {
+            panic!("expected IPv6 tuple, got {:?}", addr_port[0]);
+        };
+        assert_eq!(address.len(), 8);
+        assert!(
+            address
+                .iter()
+                .all(|segment| matches!(segment.view(), ReprView::Int(0)))
+        );
+
+        let _ = bif_close_1_inner(listener);
     }
 
     // -----------------------------------------------------------------------
