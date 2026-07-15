@@ -163,6 +163,15 @@ implementation plan.
 
 Current quality-of-life candidates:
 
+- **Mixed-project starter.** `dreamvm new --native` creates a checked,
+  copyable Rust-only project, but there is no matching entry point for a new
+  Rust application that embeds Erlang or Elixir. A mixed starter should choose
+  the language explicitly, generate the application and assembly files
+  developers will keep, and compile and run from a clean external directory.
+  Reuse the maintained embedded-rules or supervised-counter shape rather than
+  inventing a second bundle format. Keep language choice visible in the
+  command; a generic `--mixed` flag would leave the most important project
+  convention implicit.
 - **Language-launcher parity.** The namespaced and multi-call help surfaces
   track the pinned OTP and Elixir option inventories without requiring host
   language binaries. Known high-level launcher gaps fail explicitly instead

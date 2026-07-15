@@ -104,10 +104,11 @@ OTP, or Elixir runtime, ordered application graphs, native Rust crates, and
 build time; the resulting executable does not need those tools at runtime.
 
 Local embedded `Dream` instances have independent VM state and lifecycle, but
-they share an OS process, allocator, and native code. Distribution composition
-is currently owned by the command-line node runner rather than `DreamConfig`,
-so an embedded Rust application cannot yet configure a distributed VM or a
-local distributed cluster through the public facade.
+they share an OS process, allocator, and native code. A Rust application can
+give one VM a distribution identity through `DreamConfig::named_node`, or use
+`LocalCluster` to start a fixed, startup-verified full mesh of independent VMs.
+Dynamic membership, seed discovery, and production reconnect policy remain
+application-level topology work.
 
 See [Known limitations](known-limitations.md) for the current compatibility and
 deployment gaps.
@@ -130,7 +131,12 @@ For an Elixir supervisor owning a Rust service:
 
 ```console
 cd examples/supervised-counter
-mix test
+dreamvm build \
+  --manifest dream.build.toml \
+  --locked \
+  --eject build/assembled \
+  --output build/bin/dreamvm
+mise exec -- mix test --no-start
 ```
 
 The [project README](../README.md) starts with the smallest example. The
