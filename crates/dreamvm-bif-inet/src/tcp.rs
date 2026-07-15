@@ -4454,15 +4454,11 @@ pub fn bif_inet_cancel_monitor_1(mref_term: Term) -> Result<Term, Exception> {
 /// via `~p`. Without this shadow the agent net_if process crashes at init with
 /// `function_clause`.
 ///
-/// ## Returned shape (matches OTP 29's `inet:info/1` map keys)
-///
-/// `#{states, owner, links, monitors, memory, input, output, counters}`. DREAM
-/// fills the keys it knows truthfully (`states => [open]` for a live socket /
-/// `[closed]` for a closed one; `owner => OwnerPid` when recorded) and reports
-/// the inet-driver I/O counters (`input`/`output`/`counters`) as zero -- DREAM's
-/// socket layer does not keep the C inet driver's byte/packet statistics. These
-/// keys are purely informational (OTP exposes them for tracing); they are not a
-/// behavioural contract, and the SNMP agent only `~p`-prints the map.
+/// DREAM reports the fields with direct equivalents in its resource-backed
+/// implementation: lifecycle states, controlling-process ownership/linkage,
+/// and per-socket wire counters. C BEAM port allocation and command-queue
+/// figures (`memory`, `input`, and `output`) have no honest resource equivalent
+/// and are omitted. A closed handle matches OTP's state-only map.
 #[dreamvm_bif_macro::bif(module = "inet", name = "info", arity = 1, cost = 3)]
 pub fn bif_inet_info_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -4471,67 +4467,107 @@ pub fn bif_inet_info_1(socket_term: Term) -> Result<Term, Exception> {
         _ => return Err(badarg()),
     };
 
-    // Resolve liveness and the controlling-process pid across the three socket
-    // resource kinds (live TCP socket, listener, live UDP socket).
-    let (is_live, owner) = if let Some(res) = lookup_socket(&rref) {
-        (true, res.with_value(|ss| ss.owner()).ok().flatten())
+    let snapshot = if let Some(res) = lookup_socket(&rref) {
+        let (owner, stats) = res
+            .with_value(|ss| (ss.owner(), ss.clone_inner().stats.snapshot()))
+            .map_err(|_| badarg())?;
+        InetInfoSnapshot::live(InetInfoState::Connected, owner, stats)
     } else if let Some(res) = lookup_listener(&rref) {
-        (true, res.with_value(|ls| ls.owner()).ok().flatten())
-    } else if crate::udp::is_live_udp_socket(&rref) {
-        (true, crate::udp::try_udp_owner(&rref))
+        let owner = res.with_value(|ls| ls.owner()).map_err(|_| badarg())?;
+        InetInfoSnapshot::live(
+            InetInfoState::Listen,
+            owner,
+            crate::resource::StatsSnapshot::default(),
+        )
+    } else if let Some((owner, stats)) = crate::udp::try_udp_info(&rref) {
+        InetInfoSnapshot::live(InetInfoState::Open, owner, stats)
     } else if is_closed_handle(&rref) {
-        (false, None)
+        InetInfoSnapshot::closed()
     } else {
         // A foreign resource: OTP would have `function_clause`d (badarg) on it.
         return Err(badarg());
     };
 
-    Ok(inet_info_map(is_live, owner))
+    Ok(inet_info_map(snapshot))
 }
 
-/// Build the OTP-shaped `inet:info/1` map. `is_live` selects `states => [open]`
-/// vs `[closed]`; `owner` is the controlling pid when known.
-fn inet_info_map(is_live: bool, owner: Option<dreamvm_term::Pid>) -> Term {
-    let states_atom = if is_live {
-        erly_symbols::Atom::from_utf8(b"open").expect("valid atom")
-    } else {
-        erly_symbols::Atom::from_utf8(b"closed").expect("valid atom")
-    };
-    let states = Term::cons(Term::atom(states_atom), Term::nil());
+#[derive(Clone, Copy)]
+enum InetInfoState {
+    Listen,
+    Connected,
+    Open,
+    Closed,
+}
 
-    let owner_term = match owner {
-        Some(pid) => Term::pid(pid),
-        // OTP always reports an owner; with no recorded controlling process
-        // DREAM reports `undefined` rather than fabricate a pid.
-        None => Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("valid atom")),
+struct InetInfoSnapshot {
+    state: InetInfoState,
+    owner: Option<dreamvm_term::Pid>,
+    stats: Option<crate::resource::StatsSnapshot>,
+}
+
+impl InetInfoSnapshot {
+    fn live(
+        state: InetInfoState,
+        owner: Option<dreamvm_term::Pid>,
+        stats: crate::resource::StatsSnapshot,
+    ) -> Self {
+        Self {
+            state,
+            owner,
+            stats: Some(stats),
+        }
+    }
+
+    fn closed() -> Self {
+        Self {
+            state: InetInfoState::Closed,
+            owner: None,
+            stats: None,
+        }
+    }
+}
+
+fn inet_info_map(snapshot: InetInfoSnapshot) -> Term {
+    let state_names: &[&[u8]] = match snapshot.state {
+        InetInfoState::Listen => &[b"listen", b"open"],
+        InetInfoState::Connected => &[b"connected", b"open"],
+        InetInfoState::Open => &[b"open"],
+        InetInfoState::Closed => &[b"closed"],
     };
+    let states = state_names.iter().rev().fold(Term::nil(), |tail, name| {
+        Term::cons(
+            Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid state atom")),
+            tail,
+        )
+    });
 
     let mk = |name: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid atom"));
+    let mut pairs = vec![(mk(b"states"), states)];
 
-    // The inet-driver I/O counters DREAM does not track -> reported as zero.
-    let counters = Term::map_from_pairs(vec![
-        (mk(b"recv_oct"), Term::from(0i64)),
-        (mk(b"recv_cnt"), Term::from(0i64)),
-        (mk(b"recv_max"), Term::from(0i64)),
-        (mk(b"recv_avg"), Term::from(0i64)),
-        (mk(b"recv_dvi"), Term::from(0i64)),
-        (mk(b"send_oct"), Term::from(0i64)),
-        (mk(b"send_cnt"), Term::from(0i64)),
-        (mk(b"send_max"), Term::from(0i64)),
-        (mk(b"send_avg"), Term::from(0i64)),
-        (mk(b"send_pend"), Term::from(0i64)),
-    ]);
+    if let Some(owner) = snapshot.owner {
+        let owner_term = Term::pid(owner);
+        pairs.push((mk(b"owner"), owner_term.clone()));
+        pairs.push((mk(b"links"), Term::cons(owner_term, Term::nil())));
+    }
 
-    Term::map_from_pairs(vec![
-        (mk(b"states"), states),
-        (mk(b"owner"), owner_term),
-        (mk(b"links"), Term::nil()),
-        (mk(b"monitors"), Term::nil()),
-        (mk(b"memory"), Term::from(0i64)),
-        (mk(b"input"), Term::from(0i64)),
-        (mk(b"output"), Term::from(0i64)),
-        (mk(b"counters"), counters),
-    ])
+    if let Some(stats) = snapshot.stats {
+        let value = |n: u64| Term::from(n as i64);
+        let counters = Term::map_from_pairs(vec![
+            (mk(b"recv_oct"), value(stats.recv_oct)),
+            (mk(b"recv_cnt"), value(stats.recv_cnt)),
+            (mk(b"recv_max"), value(stats.recv_max)),
+            (mk(b"recv_avg"), value(stats.recv_avg())),
+            (mk(b"recv_dvi"), Term::from(0i64)),
+            (mk(b"send_oct"), value(stats.send_oct)),
+            (mk(b"send_cnt"), value(stats.send_cnt)),
+            (mk(b"send_max"), value(stats.send_max)),
+            (mk(b"send_avg"), value(stats.send_avg())),
+            (mk(b"send_pend"), Term::from(0i64)),
+        ]);
+        pairs.push((mk(b"counters"), counters));
+    }
+
+    Term::map_from_pairs(pairs)
 }
 
 /// Whether a resource ref is one of DREAM's own sockets -- a live TCP socket,
@@ -11121,15 +11157,18 @@ mod tests {
         );
     }
 
-    /// `inet:info/1` on a live UDP socket returns a map with the OTP-shaped keys
-    /// and `states => [open]`. The SNMP agent net_if logs this at boot.
+    /// `inet:info/1` reports a live UDP socket's state, owner/link, and counters
+    /// without fabricating C-port allocation or command-queue fields.
     #[test]
     fn inet_info_udp_socket_open_map() {
         let rt = rt();
         let _g = rt.enter();
+        let owner = pid_term(6100);
+        dreamvm_resources::async_bif::set_current_pid(pid_of(&owner));
         let udp = rref_term(
             &crate::udp::bif_udp_open_1_inner(int(0)).expect("gen_udp:open/1 must not raise"),
         );
+        dreamvm_resources::async_bif::clear_current_pid();
 
         let info = bif_inet_info_1_inner(udp.clone()).expect("inet:info/1 must not raise");
         let ReprView::Map(m) = info.view() else {
@@ -11154,14 +11193,16 @@ mod tests {
             }
             _ => panic!("states must be a list, got {states:?}"),
         }
-        // The structural keys OTP exposes must all be present.
-        for key in [
-            "owner", "links", "monitors", "memory", "input", "output", "counters",
-        ] {
-            assert!(
-                lookup(key).is_some(),
-                "inet:info/1 map missing key `{key}`: {info:?}"
-            );
+        assert_eq!(lookup("owner"), Some(owner.clone()));
+        let links = lookup("links").expect("owned socket must report links");
+        assert!(
+            matches!(links.view(), ReprView::Cons(head, tail)
+                if head == &owner && matches!(tail.view(), ReprView::Nil)),
+            "owner must be the socket's sole lifecycle link: {info:?}"
+        );
+        assert!(lookup("counters").is_some());
+        for key in ["memory", "input", "output", "monitors"] {
+            assert!(lookup(key).is_none(), "unsupported `{key}` must be omitted");
         }
 
         let _ = bif_inet_close_1_inner(udp);

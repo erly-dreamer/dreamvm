@@ -98,8 +98,8 @@ pub(crate) struct UdpInner {
     /// task so a `setopts({mode, _})` mid-stream is honoured on the next
     /// datagram. `true` = binary, `false` = list (OTP `gen_udp` default).
     pub(crate) binary_mode: Arc<std::sync::atomic::AtomicBool>,
-    /// VM-owned byte totals captured before any background task starts.
-    pub(crate) io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+    /// Per-socket wire counters shared by passive and active I/O paths.
+    pub(crate) stats: Arc<crate::resource::SocketStats>,
 }
 
 /// Resource wrapper for `UdpInner` -- stored in `Resource<UdpSocketState>`.
@@ -134,13 +134,16 @@ impl UdpSocketState {
             binary_mode,
             ..Default::default()
         };
+        let stats = Arc::new(crate::resource::SocketStats::new(Arc::clone(
+            &io_accounting,
+        )));
         Self {
             inner: UdpInner {
                 socket: Arc::new(TokioMutex::new(Some(Arc::new(socket)))),
                 shutdown: Arc::new(tokio::sync::Notify::new()),
                 local_addr,
                 binary_mode: Arc::new(std::sync::atomic::AtomicBool::new(binary_mode)),
-                io_accounting,
+                stats,
             },
             owner: Mutex::new(owner),
             delivery_id: Mutex::new(None),
@@ -168,6 +171,10 @@ impl UdpSocketState {
 
     pub(crate) fn owner(&self) -> Option<Pid> {
         self.owner.lock().expect("owner mutex poisoned").clone()
+    }
+
+    pub(crate) fn stats_snapshot(&self) -> crate::resource::StatsSnapshot {
+        self.inner.stats.snapshot()
     }
 
     pub(crate) fn set_owner(&self, pid: Pid) {
@@ -363,12 +370,12 @@ pub(crate) fn try_udp_kernel_opts(
     Some(crate::resource::read_kernel_opts(&*sock))
 }
 
-/// Return the controlling-process pid for a live UDP resource ref, or `None`
-/// if the ref does not identify a live UDP socket (or it has no recorded
-/// owner). Used by `inet:info/1` in `tcp.rs` to fill the OTP `owner` field.
-pub(crate) fn try_udp_owner(rref: &dreamvm_term::ResourceRef) -> Option<Pid> {
+/// Snapshot the owner and wire counters for a live UDP socket.
+pub(crate) fn try_udp_info(
+    rref: &dreamvm_term::ResourceRef,
+) -> Option<(Option<Pid>, crate::resource::StatsSnapshot)> {
     let res = lookup_udp(rref)?;
-    res.with_value(|us| us.owner()).ok().flatten()
+    res.with_value(|us| (us.owner(), us.stats_snapshot())).ok()
 }
 
 /// Run a raw `getsockopt(2)` on a live UDP socket's fd.
@@ -719,9 +726,7 @@ fn spawn_udp_reader(
             };
             match recv_result {
                 Ok((n, peer)) => {
-                    // Node-wide `statistics(io)` input aggregate for an
-                    // active-mode `gen_udp` datagram (mirrors the passive path).
-                    inner.io_accounting.record_input(n);
+                    inner.stats.record_recv(n);
                     // Read the live `{mode, _}` flag so a `setopts({mode, _})`
                     // mid-stream is honoured on the next datagram.
                     let list_mode = !inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
@@ -1246,11 +1251,7 @@ async fn udp_send(inner: &UdpInner, dest: SocketAddr, data: Vec<u8>) -> Result<(
     match &*guard {
         Some(sock) => {
             let n = sock.send_to(&data, dest).await?;
-            // Node-wide `statistics(io)` output aggregate: a `gen_udp` socket is
-            // an `inet_drv` port in C BEAM, so its wire bytes count. UDP has no
-            // per-socket octet stats to mirror (unlike TCP's `record_send`), so
-            // the bump lives here at the send completion.
-            inner.io_accounting.record_output(n);
+            inner.stats.record_send(n);
             Ok(())
         }
         None => Err(std::io::Error::new(
@@ -1433,9 +1434,7 @@ async fn udp_recv(
             // does not share the lock with passive recv).
             let (n, peer) = sock.recv_from(&mut buf).await?;
             buf.truncate(n);
-            // Node-wide `statistics(io)` input aggregate for the passive
-            // `gen_udp:recv` datagram (the active-mode reader has its own bump).
-            inner.io_accounting.record_input(n);
+            inner.stats.record_recv(n);
             Ok((peer, buf))
         }
         None => Err(std::io::Error::new(

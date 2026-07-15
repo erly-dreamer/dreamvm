@@ -514,7 +514,7 @@ impl StatsSnapshot {
 }
 
 impl SocketStats {
-    fn new(io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>) -> Self {
+    pub(crate) fn new(io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>) -> Self {
         Self {
             io_accounting,
             recv_oct: std::sync::atomic::AtomicU64::new(0),

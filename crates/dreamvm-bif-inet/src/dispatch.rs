@@ -305,8 +305,8 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     // `inet:info/1` -- shadowed for the same reason as `inet:monitor/1`: OTP's
     // Erlang `inet.erl` `function_clause`s on a DREAM socket Resource. The SNMP
-    // agent's net_if logs `inet:info(Socket)` at boot. Returns the OTP-shaped
-    // info map. See the body in `tcp.rs`.
+    // agent's net_if logs `inet:info(Socket)` at boot. Returns the stable OTP
+    // metadata that has a truthful resource-backed equivalent. See `tcp.rs`.
     BifEntry {
         module: "inet",
         function: "info",
