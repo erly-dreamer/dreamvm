@@ -36,9 +36,9 @@ surface as `FprofAnalysis` / `MfaTiming` -- see *Public API*.
 
 References:
 `~/github/erlang/otp/lib/tools/src/fprof.erl` (`trace_handler/4`
-at lines 2345-2547 -- the canonical event vocabulary; `tracer/3`
-and `tracer_loop/2` at lines 2116-2192 -- shows how the file is
-written; `do_analyse_1/2` at lines 3220-3285 -- the aggregation
+at lines 2345-2547 -- the canonical event vocabulary; `trace_on/3`
+at line 2115 and `tracer_loop/2` at line 2187 -- shows how the file is
+written; `do_analyse_1/2` at line 3117 -- the aggregation
 logic this crate does *not* replicate);
 `~/github/erlang/otp/lib/runtime_tools/src/dbg.erl`
 (`read_term/2` at lines 2667-2693 -- the binary framing this
@@ -384,14 +384,17 @@ impl FprofAnalysis {
     /// Returns `Err(FprofAnalysisError::InconsistentTrace)` when the
     /// event stream contains a stack transition that cannot arise in a
     /// well-formed fprof trace (mirrors the `{inconsistent_trace_data,
-    /// ...}` throw in OTP's `fprof:trace_handler/4`, `fprof.erl:2345-2547`).
+    /// ...}` throws in OTP's `trace_call` / `trace_return_to` /
+    /// `trace_in` call-stack helpers -- `fprof.erl:2596, 2772, 2920` --
+    /// that `trace_handler/4` dispatches to).
     pub fn compute(events: &[FprofEvent]) -> Result<Self, FprofAnalysisError>;
 }
 
 /// Errors returned by [`FprofAnalysis::compute`].
 ///
-/// The analysis state machine mirrors OTP's `fprof:trace_handler/4`
-/// (`fprof.erl:2345-2547`).  OTP throws
+/// The analysis state machine mirrors OTP's call-stack helpers
+/// (`trace_call` / `trace_return_to` / `trace_in` at `fprof.erl:2596`,
+/// `2772`, `2920`) that `trace_handler/4` dispatches to. OTP throws
 /// `{inconsistent_trace_data, Module, Line, Context}` for trace
 /// shapes that cannot arise in a well-formed fprof trace file;
 /// this enum maps those sites to a typed Rust error.
@@ -509,9 +512,10 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
   analyser does not consume them); this crate preserves them
   as `FprofEvent::Unknown` rather than dropping them. Giving
   them dedicated typed variants is general trace-forensics
-  work -- `erly-trace`'s domain, not the fprof profiling
-  reader's. A caller wanting every BEAM trace tag typed
-  reaches for the trace crate; here `Unknown` is the
+  work -- `erly-trace-events`'s domain, not the fprof profiling
+  reader's. `erly-trace-events` already types these tags
+  (`Register`, `Link`, `Send`, etc.); a caller wanting every
+  BEAM trace tag typed reaches for it. Here `Unknown` is the
   faithful, lossless representation.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not
@@ -537,17 +541,17 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
   fprof recording surfaces.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
-- **Trace metadata sidecar (FPROF-009, deferred, not declined).**
+- **Trace metadata sidecar (deferred, not declined).**
   The trace file itself carries no active trace-flag set, OTP
   version, or host details -- that gap is on the OTP side, not
   ours. `observed_flags()` covers the inference case for flag
   detection. A richer sidecar format (e.g., a `.meta` file
   recorded alongside the trace at collection time) would let
   engines surface precision findings ("OWN time includes
-  scheduler wait because `running_procs` was off"). Deferred
-  until a concrete tool caller surfaces with the use case;
-  defining a new file format without that demand risks
-  over-fitting. Tracked in the companion toolkit's fprof wishlist.
+  scheduler wait because `running_procs` was off"). Defining a
+  new file format without a caller driving the shape risks
+  over-fitting; the inference path covers the detectable cases
+  today. Tracked in the companion toolkit's fprof wishlist.
 
 ## Definition of done for v0.1
 
