@@ -88,12 +88,32 @@ for the protocol contract.
 
 #### Deferred (with engineering reason)
 
-- **Alias-reply pattern (OTP 24+)**: same as blocking sibling.
-- **Reply-mode flags (`no_reply`, `error_only`)**: same as blocking sibling.
-- **`noconnection` handling**: same as blocking sibling.
-- **`spawn_request_abandon` (OTP 26+)**: same as blocking sibling.
-- **Real Rust stack traces in the error envelope**: same as blocking sibling.
-- **`throw` and `exit` exit shapes**: same as blocking sibling.
+- **`spawn_request_abandon` (OTP 26+)**: same as blocking sibling. Blocked
+  on `erly-node-substrate` adding a `SpawnRequestAbandon` event variant
+  to `SubstrateEvent`.
+
+#### Speculative ergonomics (not shipped)
+
+- **Real Rust stack traces in the error envelope**: same as blocking
+  sibling. The synthetic frame from `trim_stack/4` is OTP-faithful;
+  real Rust panic backtraces are diagnostic sugar on the correct
+  envelope.
+
+### Known gaps
+
+- **Reply-mode flags (`no_reply`, `error_only`) and `erpc:cast`**: same
+  as blocking sibling. Accepting `execute_cast/3` and decoding
+  reply-mode spawn-opts is straightforward decode and branch work.
+- **`noconnection` handling**: same as blocking sibling. OTP silently
+  drops results when the peer disconnects; the OTP-faithful fix is
+  determinable.
+- **`throw` and `exit` exit shapes**: same as blocking sibling. The
+  OTP-faithful handler-return shape (outcome enum encoding
+  return / throw / exit) is determinable from `execute_call/4`'s catch
+  clauses; pre-1.0 the API change is cheap.
+
+---
+
 ## Runtime stance
 
 Runtime-specific at the host tier: depends on `erly-node-tokio` for the
@@ -156,8 +176,9 @@ Interim pinning (cross-substrate state-machine tests per ADR 0036 criterion
 
 ## Open questions
 
-- **Benchmarks** (deferred per ADR 0015): trigger is profiling showing host
-  dispatch on a measured-hot path. Not a v0.1 blocker.
+- **Benchmarks** (deferred per ADR 0015): a meaningful budget number
+  requires profiling showing host dispatch on a measured-hot path in a
+  real workload. Not a v0.1 blocker.
 
 ## Dependencies
 
