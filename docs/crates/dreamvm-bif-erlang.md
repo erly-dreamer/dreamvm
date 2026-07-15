@@ -55,7 +55,9 @@ OTP's file layout exactly:
   timers, registration, process flags, and process introspection.
 - `lifecycle`, `dist_ctrl`, and `dreamvm_mod` expose the BIF-facing node and VM
   lifecycle seams. They queue distribution work for the owning runtime driver;
-  this crate does not run EPMD or distribution sockets.
+  this crate does not run EPMD or distribution sockets. The native-child BIF
+  detaches its initialization term before handing it to host-runtime and turns
+  the returned owned reason directly into `{error, Reason}`.
 - `trace`, `seq_trace`, `system_profile`, `scheduler_wall_time`, `msacc`,
   `erts_internal`, `erts_debug`, and debugger modules provide the runtime
   observability surface over `dreamvm-trace` and scheduler-owned state.

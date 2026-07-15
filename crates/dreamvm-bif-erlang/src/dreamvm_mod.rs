@@ -17,7 +17,7 @@ use dreamvm_process::ProcessTable;
 use dreamvm_resources::{
     ApplicationBuildInfo, NativeCrate, build_info, resource_info_all, resource_info_one,
 };
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
 use erly_symbols::Atom;
 
 /// An untabled, content-addressed atom term from a first-party name. No interner
@@ -434,10 +434,10 @@ fn spawn_native(
         ))));
     }
 
-    let init_etf = crate::term_to_binary::encode_term(&init_args, &Default::default())?;
+    let init_args = OffHeapTerm::detach(&init_args);
     let link_to = env.self_pid();
 
-    let rx = match spawner.request_spawn(&ty, init_etf, Some(name), link_to) {
+    let rx = match spawner.request_spawn(&ty, init_args, Some(name), link_to) {
         Ok(rx) => rx,
         Err(NativeSpawnError::UnknownType { requested, known }) => {
             let known_list = known
@@ -459,15 +459,19 @@ fn spawn_native(
     // boundary, runs the factory under `&mut Scheduler`, and answers here.
     let fut: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-    > = Box::pin(async move {
-        Ok(match rx.await {
-            Ok(Ok(pid)) => Term::tuple2(atom("ok"), Term::pid(Pid::new(pid))),
-            Ok(Err(reason)) => error_tuple(Term::binary(reason.into_bytes())),
-            // The scheduler dropped the reply half: it is shutting down.
-            Err(_) => error_tuple(atom("shutdown")),
-        })
-    });
+    > = Box::pin(await_native_spawn(rx));
     Ok(NativeOutcome::Trap(fut))
+}
+
+async fn await_native_spawn(
+    rx: tokio::sync::oneshot::Receiver<dreamvm_bif_traits::NativeSpawnReply>,
+) -> Result<Term, Exception> {
+    Ok(match rx.await {
+        Ok(Ok(pid)) => Term::tuple2(atom("ok"), Term::pid(Pid::new(pid))),
+        Ok(Err(reason)) => error_tuple(reason.into_term()),
+        // The scheduler dropped the reply half: it is shutting down.
+        Err(_) => error_tuple(atom("shutdown")),
+    })
 }
 
 /// `{error, Reason}` -- the OTP start-function failure shape.
@@ -520,6 +524,21 @@ mod tests {
                 .unwrap_or_else(|| panic!("key {key:?} not in map")),
             other => panic!("expected a map, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn native_spawn_returns_the_exact_factory_reason() {
+        let reason = Term::tuple2(atom("rejected"), Term::int(17));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Err(OffHeapTerm::detach(&reason)))
+            .expect("receiver remains live");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime builds");
+        let reply = runtime
+            .block_on(await_native_spawn(rx))
+            .expect("native spawn reply is a value");
+        assert_eq!(reply, error_tuple(reason));
     }
 
     /// A VM using a host-lent runtime reports an unknown ceiling rather than

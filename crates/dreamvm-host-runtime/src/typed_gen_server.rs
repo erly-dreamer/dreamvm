@@ -29,8 +29,12 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::{dream_to_etf_for_format, dream_to_etf_unindexed, etf_to_dream_unindexed};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{ConvError, Decode, Encode, Inspect, TermRef, encode_to_term};
+#[cfg(feature = "beam")]
+use dreamvm_nif::{ConvErrorKind, OwnedTerm};
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, SubstrateError};
 use dreamvm_process::PidGenerator;
+#[cfg(feature = "beam")]
+use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, GenServer, GenServerError, SysReply, SystemMessage};
@@ -646,29 +650,94 @@ pub(crate) fn spawn_anonymous_hibernating_typed_gen_server<T: TypedHibernate>(
 /// Rust callers should construct `T` normally and use
 /// [`spawn_typed_gen_server`] instead.
 #[doc(hidden)]
-pub fn spawn_registered_typed_gen_server<T, F>(
+#[cfg(feature = "beam")]
+pub fn spawn_registered_typed_gen_server<T, I, E, F>(
     sched: &mut Scheduler,
     name: Atom,
-    init_args: EtfTerm,
+    init_args: OffHeapTerm,
     runtime: &Handle,
     constructor: F,
-) -> Result<ErlPid, GenServerError<SubstrateError>>
+) -> Result<ErlPid, crate::native_spawn_host::NativeChildStartError>
 where
     T: TypedGenServer,
-    F: FnOnce(EtfTerm) -> Result<T, EtfTerm>,
+    I: Decode,
+    E: Encode,
+    F: FnOnce(I) -> Result<T, E>,
 {
     let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
-    crate::gen_server_host::spawn_gen_server_with_init::<TypedAdapter<T>, _>(
+    crate::gen_server_host::spawn_gen_server_with_owned_init::<TypedAdapter<T>, _>(
         sched,
         Some(name),
         runtime,
         || {
-            constructor(init_args).map(|service| TypedState {
-                service,
-                reply_router,
-            })
+            let init_args = OwnedTerm::from_off_heap(init_args);
+            let decoded = init_args.decode::<I>().map_err(typed_init_decode_reason)?;
+            constructor(decoded)
+                .map_err(|reason| OwnedTerm::encode_owned(reason).into_off_heap())
+                .map(|service| TypedState {
+                    service,
+                    reply_router,
+                })
         },
     )
+    .map_err(crate::native_spawn_host::NativeChildStartError::new)
+}
+
+/// Convert a codec error into the stable reason returned by
+/// `dreamvm:spawn_native/2,3` when typed initialization cannot decode its
+/// argument.
+///
+/// Shape: `{native_init_decode_error, Path, Detail}`. `Path` is `undefined` or
+/// a UTF-8 binary. `Detail` is a tagged tuple whose remaining fields are
+/// binaries or integers, so callers can match the category without parsing
+/// display text.
+#[cfg(feature = "beam")]
+fn typed_init_decode_reason(error: ConvError) -> OffHeapTerm {
+    let path = error.path().map_or_else(
+        || DreamTerm::atom(Atom::known("undefined")),
+        |path| DreamTerm::binary(path.as_bytes().to_vec()),
+    );
+    let binary = |value: &str| DreamTerm::binary(value.as_bytes().to_vec());
+    let detail = match error.kind() {
+        ConvErrorKind::WrongType { expected, got } => DreamTerm::tuple(vec![
+            DreamTerm::atom(Atom::known("wrong_type")),
+            binary(expected),
+            binary(got),
+        ]),
+        ConvErrorKind::IntRange { target } => DreamTerm::tuple2(
+            DreamTerm::atom(Atom::known("integer_out_of_range")),
+            binary(target),
+        ),
+        ConvErrorKind::Utf8 { valid_up_to } => DreamTerm::tuple2(
+            DreamTerm::atom(Atom::known("invalid_utf8")),
+            encode_to_term(valid_up_to),
+        ),
+        ConvErrorKind::MissingKey { key } => {
+            DreamTerm::tuple2(DreamTerm::atom(Atom::known("missing_key")), binary(key))
+        }
+        ConvErrorKind::UnknownVariant { expected, got } => {
+            let expected = expected.iter().rev().fold(DreamTerm::nil(), |tail, value| {
+                DreamTerm::cons(binary(value), tail)
+            });
+            DreamTerm::tuple(vec![
+                DreamTerm::atom(Atom::known("unknown_variant")),
+                expected,
+                binary(got),
+            ])
+        }
+        ConvErrorKind::NonAtomKey { got } => {
+            DreamTerm::tuple2(DreamTerm::atom(Atom::known("non_atom_key")), binary(got))
+        }
+        ConvErrorKind::ImproperList { got_tail } => DreamTerm::tuple2(
+            DreamTerm::atom(Atom::known("improper_list")),
+            binary(got_tail),
+        ),
+    };
+    OffHeapTerm::detach(&DreamTerm::tuple(vec![
+        DreamTerm::atom(Atom::known("native_init_decode_error")),
+        path,
+        detail,
+    ]))
 }
 
 /// Convert an inbound `erly_etf::Term` payload to a DREAM term for decoding.

@@ -553,7 +553,7 @@ fn mixed_readme(name: &str, language: &str) -> String {
 const MIXED_NATIVE_RS: &str = r#"//! A typed Rust service called by the BEAM application.
 
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::{EtfTerm, register_native_typed_gen_server};
+use dreamvm_native::process::register_native_typed_gen_server;
 
 #[derive(Clone, Decode, Encode, Request)]
 #[reply(CounterReply)]
@@ -569,7 +569,7 @@ enum CounterReply {
 struct Counter(i64);
 
 impl Counter {
-    fn from_beam_args(_args: EtfTerm) -> Result<Self, EtfTerm> {
+    fn from_beam_args(_args: Vec<OwnedTerm>) -> Result<Self, String> {
         Ok(Self(0))
     }
 }

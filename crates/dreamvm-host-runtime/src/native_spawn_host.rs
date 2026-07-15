@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use dreamvm_bif_traits::{NativeSpawnError, NativeSpawnReply, NativeSpawner};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildRequest};
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Pid as ErlPid};
 use tokio::runtime::Handle;
@@ -29,8 +30,47 @@ use tokio::runtime::Handle;
 ///
 /// The registry erases the concrete `GenServer` or fiber type behind this
 /// function pointer.
-pub type NativeChildFactory =
-    fn(&mut Scheduler, Atom, EtfTerm, &Handle) -> Result<NativeChildStart, ChildSpawnError>;
+pub type NativeChildFactory = fn(
+    &mut Scheduler,
+    Atom,
+    OffHeapTerm,
+    &Handle,
+) -> Result<NativeChildStart, NativeChildStartError>;
+
+/// A native child's BEAM-visible initialization failure.
+///
+/// The wrapper keeps the reason detached while scheduler-owned startup crosses
+/// blocking and async channels. It is hidden from the application facade; BEAM
+/// callers receive the inner term as `{error, Reason}`.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct NativeChildStartError {
+    reason: OffHeapTerm,
+}
+
+impl NativeChildStartError {
+    /// Wrap an exact detached BEAM reason.
+    #[doc(hidden)]
+    pub fn new(reason: OffHeapTerm) -> Self {
+        Self { reason }
+    }
+
+    fn into_reason(self) -> OffHeapTerm {
+        self.reason
+    }
+}
+
+impl std::fmt::Display for NativeChildStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "native child initialization failed: {}",
+            self.reason.as_term()
+        )
+    }
+}
+
+impl std::error::Error for NativeChildStartError {}
 
 /// The scheduler-side half of a native child start.
 ///
@@ -79,6 +119,36 @@ pub struct NativeChildType {
 
 inventory::collect!(NativeChildType);
 
+/// Convert the detached native-spawn argument at the boundary of a callback
+/// whose public contract uses `erly_etf::Term`.
+#[doc(hidden)]
+pub fn raw_native_gen_server_init<G: erly_genserver_core::GenServer>(
+    sched: &mut Scheduler,
+    name: Atom,
+    init_args: OffHeapTerm,
+    runtime: &Handle,
+) -> Result<ErlPid, NativeChildStartError> {
+    let init_args = dreamvm_etf::dream_to_etf_unindexed(init_args.as_term()).map_err(|error| {
+        text_start_error(format!(
+            "gen_server init argument cannot be represented as ETF: {error}"
+        ))
+    })?;
+    crate::spawn_gen_server::<G>(sched, name, init_args, runtime).map_err(|error| match error {
+        erly_genserver_core::GenServerError::InitFailed { reason } => {
+            let reason = dreamvm_etf::etf_to_dream_unindexed(&reason).unwrap_or_else(|error| {
+                DreamTerm::binary(
+                    format!("gen_server init reason cannot be represented by DREAM: {error}")
+                        .into_bytes(),
+                )
+            });
+            NativeChildStartError::new(OffHeapTerm::detach(&reason))
+        }
+        erly_genserver_core::GenServerError::Substrate(error) => {
+            text_start_error(format!("gen_server substrate error: {error}"))
+        }
+    })
+}
+
 /// Register a `GenServer` as a spawnable native child type.
 ///
 /// `$name` is the atom BEAM code spawns it by; `$ty` is the Rust type.
@@ -94,11 +164,8 @@ macro_rules! register_native_gen_server {
             $crate::NativeChildType {
                 name: stringify!($name),
                 factory: |sched, name, init_args, rt| {
-                    $crate::spawn_gen_server::<$ty>(sched, name, init_args, rt)
+                    $crate::raw_native_gen_server_init::<$ty>(sched, name, init_args, rt)
                         .map($crate::NativeChildStart::ready)
-                        .map_err(|e| -> $crate::ChildSpawnError {
-                            format!("{}: gen_server start failed: {e}", stringify!($name)).into()
-                        })
                 },
             }
         }
@@ -108,8 +175,10 @@ macro_rules! register_native_gen_server {
 /// Register a [`TypedGenServer`](crate::TypedGenServer) for BEAM child specs.
 ///
 /// `$name` becomes the type atom accepted by `dreamvm:spawn_native/2,3`. `$ty`
-/// implements [`TypedGenServer`](crate::TypedGenServer), and `$constructor`
-/// receives the caller's [`EtfTerm`] and returns `Result<$ty, EtfTerm>`.
+/// implements [`TypedGenServer`](crate::TypedGenServer). The constructor is
+/// inferred as `FnOnce(I) -> Result<$ty, E>`, where `I` implements
+/// [`Decode`](dreamvm_nif::Decode) and `E` implements
+/// [`Encode`](dreamvm_nif::Encode).
 ///
 /// The macro adds one factory to the executable's link-time native-child
 /// registry; it does not start a process. The constructor runs for every spawn
@@ -127,7 +196,7 @@ macro_rules! register_native_typed_gen_server {
             $crate::NativeChildType {
                 name: stringify!($name),
                 factory: |sched, name, init_args, rt| {
-                    $crate::spawn_registered_typed_gen_server::<$ty, _>(
+                    $crate::spawn_registered_typed_gen_server::<$ty, _, _, _>(
                         sched,
                         name,
                         init_args,
@@ -135,13 +204,6 @@ macro_rules! register_native_typed_gen_server {
                         $constructor,
                     )
                     .map($crate::NativeChildStart::ready)
-                    .map_err(|e| -> $crate::ChildSpawnError {
-                        format!(
-                            "{}: typed gen_server start failed: {e}",
-                            stringify!($name)
-                        )
-                        .into()
-                    })
                 },
             }
         }
@@ -198,9 +260,14 @@ pub trait NativeFiber: 'static {
 pub fn spawn_native_fiber<F: NativeFiber>(
     sched: &mut Scheduler,
     name: Atom,
-    init_args: EtfTerm,
+    init_args: OffHeapTerm,
     _runtime: &Handle,
-) -> Result<NativeChildStart, ChildSpawnError> {
+) -> Result<NativeChildStart, NativeChildStartError> {
+    let init_args = dreamvm_etf::dream_to_etf_unindexed(init_args.as_term()).map_err(|error| {
+        text_start_error(format!(
+            "fiber init argument cannot be represented as ETF: {error}"
+        ))
+    })?;
     let init_poll_deferred = sched.fiber_polls_deferred();
     // A fiber has no `Env`, so it answers a gen_call through a captured `Node`.
     // That route uses non-blocking scheduler ingress and is safe to call from a
@@ -233,19 +300,21 @@ pub fn spawn_native_fiber<F: NativeFiber>(
         dreamvm_fiber::DEFAULT_STACK_BYTES,
         crate::process_tier::AckLatch::new(ack_tx),
     )
-    .map_err(|e| -> ChildSpawnError { format!("fiber spawn failed: {e}").into() })?;
+    .map_err(|error| text_start_error(format!("fiber spawn failed: {error}")))?;
 
-    factory(sched).map(|pid| {
-        if init_poll_deferred {
-            // This scheduler will move to its drive thread before polling
-            // fibers. Waiting for the body acknowledgement here would prevent
-            // that move, so this boot path acknowledges only pid, name, and link
-            // creation. Ordinary spawns wait for the body below.
-            NativeChildStart::ready(pid)
-        } else {
-            NativeChildStart::pending(pid, ack_rx)
-        }
-    })
+    factory(sched)
+        .map(|pid| {
+            if init_poll_deferred {
+                // This scheduler will move to its drive thread before polling
+                // fibers. Waiting for the body acknowledgement here would prevent
+                // that move, so this boot path acknowledges only pid, name, and link
+                // creation. Ordinary spawns wait for the body below.
+                NativeChildStart::ready(pid)
+            } else {
+                NativeChildStart::pending(pid, ack_rx)
+            }
+        })
+        .map_err(|error| text_start_error(format!("fiber spawn failed: {error}")))
 }
 
 /// Register a [`NativeFiber`] as a spawnable native child type.
@@ -301,7 +370,7 @@ impl NativeSpawner for SchedulerNativeSpawner {
     fn request_spawn(
         &self,
         ty: &str,
-        init_args_etf: Vec<u8>,
+        init_args: OffHeapTerm,
         name: Option<Atom>,
         link_to: ErlPid,
     ) -> Result<tokio::sync::oneshot::Receiver<NativeSpawnReply>, NativeSpawnError> {
@@ -323,9 +392,8 @@ impl NativeSpawner for SchedulerNativeSpawner {
         let initial_link_to = link_to.clone();
 
         let spawn: dreamvm_sched::SpawnChildFactory = Box::new(move |sched: &mut Scheduler| {
-            let init_args = erly_etf::decode_with_prefix(&init_args_etf)
-                .map_err(|e| -> ChildSpawnError { format!("bad init args: {e}").into() })?;
-            let started = factory(sched, name, init_args, &runtime)?;
+            let started = factory(sched, name, init_args, &runtime)
+                .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
             let pid = started.pid;
             // Inline-init homes can link now. A fiber must not link until its
             // asynchronous init acknowledgement succeeds: a pre-ack failure is
@@ -379,36 +447,41 @@ impl NativeSpawner for SchedulerNativeSpawner {
                                     let (request, link_rx) =
                                         SpawnChildRequest::new_blocking(link_factory);
                                     if spawn_child.send(request).is_err() {
-                                        Err("scheduler shut down before linking the child"
-                                            .to_owned())
+                                        Err(text_reason(
+                                            "scheduler shut down before linking the child",
+                                        ))
                                     } else {
                                         match link_rx.recv() {
                                             Ok(Ok(linked)) => Ok(linked.claim()),
-                                            Ok(Err(e)) => Err(e.to_string()),
-                                            Err(_) => {
-                                                Err("scheduler shut down before linking the child"
-                                                    .to_owned())
-                                            }
+                                            Ok(Err(error)) => Err(text_reason(error.to_string())),
+                                            Err(_) => Err(text_reason(
+                                                "scheduler shut down before linking the child",
+                                            )),
                                         }
                                     }
                                 }
                                 Ok(crate::process_tier::InitAck::Failed(reason)) => {
-                                    Err(reason.into_raw().to_string())
+                                    Err(reason.into_off_heap())
                                 }
                                 Err(_) => {
-                                    Err("native fiber ended before acknowledging init".to_owned())
+                                    Err(text_reason("native fiber ended before acknowledging init"))
                                 }
                             },
-                            Err(_) => {
-                                Err("scheduler shut down before publishing child init state"
-                                    .to_owned())
-                            }
+                            Err(_) => Err(text_reason(
+                                "scheduler shut down before publishing child init state",
+                            )),
                         };
                         (initialized, Some(lease))
                     }
-                    Ok(Err(e)) => (Err(e.to_string()), None),
+                    Ok(Err(error)) => {
+                        let reason = match error.downcast::<NativeChildStartError>() {
+                            Ok(error) => error.into_reason(),
+                            Err(error) => text_reason(error.to_string()),
+                        };
+                        (Err(reason), None)
+                    }
                     Err(_) => (
-                        Err("scheduler shut down before the child started".to_owned()),
+                        Err(text_reason("scheduler shut down before the child started")),
                         None,
                     ),
                 };
@@ -429,6 +502,14 @@ impl NativeSpawner for SchedulerNativeSpawner {
             .map(|t| t.name.to_owned())
             .collect()
     }
+}
+
+fn text_reason(message: impl AsRef<str>) -> OffHeapTerm {
+    OffHeapTerm::detach(&DreamTerm::binary(message.as_ref().as_bytes().to_vec()))
+}
+
+fn text_start_error(message: impl AsRef<str>) -> NativeChildStartError {
+    NativeChildStartError::new(text_reason(message))
 }
 
 /// Install native child spawning on `sched`.

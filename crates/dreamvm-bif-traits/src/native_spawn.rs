@@ -26,14 +26,15 @@
 //! handle. Awaiting it needs no reactor, so it resolves identically under the
 //! daemon's multi-thread runtime and under the no-runtime boot-eval path.
 
+use dreamvm_term::OffHeapTerm;
 use erly_symbols::{Atom, Pid};
 use tokio::sync::oneshot::Receiver;
 
 /// Why a native-child spawn request could not be issued.
 ///
-/// A failure INSIDE the factory (an `init` that returned `{error, _}`, a name
-/// collision, a panic) is not one of these -- it arrives on the reply channel as
-/// `Err(String)`, because by then the request was issued successfully.
+/// A failure inside the factory (an `init` error, a name collision, or a
+/// contained panic) is not one of these. It arrives on the reply channel as an
+/// owned BEAM reason because by then the request was issued successfully.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeSpawnError {
     /// No native child type is registered under this name. The message names
@@ -49,9 +50,9 @@ pub enum NativeSpawnError {
     SchedulerGone,
 }
 
-/// The reply a spawn request resolves to: the child's pid, or the typed
-/// start failure rendered for the BEAM caller.
-pub type NativeSpawnReply = Result<Pid, String>;
+/// The reply a spawn request resolves to: the child's pid, or its exact BEAM
+/// start-failure reason.
+pub type NativeSpawnReply = Result<Pid, OffHeapTerm>;
 
 /// The installed child-spawn seam. Implemented by `dreamvm-host-runtime`'s
 /// `SchedulerNativeSpawner` (which holds the scheduler's `SpawnChildRequest`
@@ -63,10 +64,10 @@ pub type NativeSpawnReply = Result<Pid, String>;
 pub trait NativeSpawner: Send + Sync {
     /// Issue a spawn of the registered native child type `ty`.
     ///
-    /// `init_args_etf` is the init argument term, ETF-encoded: the factory runs
-    /// on the scheduler thread and the erly cores speak `erly_etf::Term`, so the
-    /// argument crosses the seam as bytes rather than as a `Term` (which is
-    /// neither `Send` nor meaningful off its owning arena).
+    /// `init_args` is detached from the caller's process heap before it crosses
+    /// this channel. Typed native services decode it directly. Adapters whose
+    /// callback API explicitly uses ETF perform that conversion at their own
+    /// boundary.
     ///
     /// `name`, when given, is registered onto the child atomically BEFORE its
     /// `init` runs (OTP's `gen:init_it` contract: a collision fails the start,
@@ -80,7 +81,7 @@ pub trait NativeSpawner: Send + Sync {
     fn request_spawn(
         &self,
         ty: &str,
-        init_args_etf: Vec<u8>,
+        init_args: OffHeapTerm,
         name: Option<Atom>,
         link_to: Pid,
     ) -> Result<Receiver<NativeSpawnReply>, NativeSpawnError>;

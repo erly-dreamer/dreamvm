@@ -1,5 +1,5 @@
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::{EtfTerm, register_native_typed_gen_server};
+use dreamvm_native::process::register_native_typed_gen_server;
 
 #[derive(Clone, Decode, Encode, Request)]
 #[reply(CounterReply)]
@@ -19,7 +19,7 @@ struct Counter {
 }
 
 impl Counter {
-    fn from_beam_args(_args: EtfTerm) -> Result<Self, EtfTerm> {
+    fn from_beam_args(_args: Vec<OwnedTerm>) -> Result<Self, String> {
         Ok(Self { value: 0 })
     }
 }

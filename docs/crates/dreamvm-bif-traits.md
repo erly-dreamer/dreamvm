@@ -183,6 +183,12 @@ AppEnvLookupError>`. `Ok(None)` means the key is genuinely unset. Atom-table,
 ETS, and runtime-context failures remain errors, with their concrete cause
 available through the opaque lookup error's source chain.
 
+`NativeSpawner` is a separate object-safe hook used only by
+`dreamvm:spawn_native/2,3`. Its request and reply carry `OffHeapTerm`, making
+the scheduler-channel ownership boundary explicit while preserving the exact
+BEAM initialization reason. The trait does not know about typed codecs or ETF;
+the host-runtime registration adapter owns that policy.
+
 ### Out of scope
 
 #### Out of domain

@@ -60,15 +60,29 @@ The Rust crate registers a native child type in the executable:
 
 ```rust
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::{EtfTerm, register_native_typed_gen_server};
+use dreamvm_native::process::register_native_typed_gen_server;
+
+#[derive(Decode)]
+struct CounterInit {
+    value: i64,
+}
+
+#[derive(Encode)]
+enum CounterInitError {
+    NegativeValue,
+}
 
 struct Counter {
     value: i64,
 }
 
 impl Counter {
-    fn from_beam_args(_args: EtfTerm) -> Result<Self, EtfTerm> {
-        Ok(Self { value: 0 })
+    fn from_beam_args(args: CounterInit) -> Result<Self, CounterInitError> {
+        if args.value < 0 {
+            Err(CounterInitError::NegativeValue)
+        } else {
+            Ok(Self { value: args.value })
+        }
     }
 }
 
@@ -83,7 +97,7 @@ function:
 children = [
   %{
     id: :counter,
-    start: {:dreamvm, :spawn_native, [:counter, [], :counter]},
+    start: {:dreamvm, :spawn_native, [:counter, %{value: 0}, :counter]},
     restart: :permanent
   }
 ]
@@ -96,6 +110,15 @@ to the Rust constructor, and the optional local registered name. The child is
 linked to its caller, so the OTP supervisor owns its restart policy in the
 usual way. The Rust registration chooses the implementation; the child
 specification does not expose its callback details.
+
+The macro infers the constructor as `FnOnce(I) -> Result<Counter, E>`, with
+`I: Decode` and `E: Encode`. A constructor error returns its encoded term
+unchanged as `{:error, reason}`. If the initialization term does not decode as
+`I`, DREAM returns
+`{:error, {:native_init_decode_error, path, detail}}`. `path` is either a
+binary codec path or `:undefined`; `detail` is a tagged tuple such as
+`{:wrong_type, expected, got}`. Failed starts remove the provisional process
+and registered name, so a supervisor can retry normally.
 
 The [supervised counter source](../../examples/supervised-counter/) contains
 the complete Rust service, child specification, crash test, and build

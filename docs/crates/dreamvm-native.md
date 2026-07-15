@@ -134,7 +134,14 @@ BEAM code or an independently started process needs to find the service by a
 registered name. A service that BEAM code starts through
 `dreamvm:spawn_native/2,3` also supplies a fallible constructor from its
 initialization term and registers with
-`register_native_typed_gen_server!`.
+`register_native_typed_gen_server!`. The macro infers a constructor
+`FnOnce(I) -> Result<T, E>` with `I: Decode` and `E: Encode`; application code
+does not unpack ETF. An `E` value becomes the exact `{error, Reason}` reason.
+A codec failure has the stable shape
+`{native_init_decode_error, Path, Detail}`, where `Path` is a binary or
+`undefined` and `Detail` is a tagged tuple such as
+`{wrong_type, Expected, Got}`. Either failure removes the provisional process
+and registration before returning.
 
 Services that can discard reconstructible state implement `TypedHibernate`
 and start with `Node::spawn_hibernating_typed_gen_server`. They can hibernate

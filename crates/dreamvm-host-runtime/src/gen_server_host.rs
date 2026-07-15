@@ -17,6 +17,8 @@ use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, SubstrateError};
 use dreamvm_process::{PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
+#[cfg(feature = "beam")]
+use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{
@@ -114,22 +116,39 @@ impl RustProcess for SupervisedGenServer {
 /// The returned `wiring` bundles the scheduler-side channels; a gen_server
 /// answers from its own state and never gates on an authoritative arbitrary-pid
 /// liveness read, so it is push-only (`wiring.query_tx` unused).
-fn boot_gen_server<G, F>(
+trait InitFailureReason: Sized {
+    fn from_etf(reason: EtfTerm) -> Self;
+}
+
+impl InitFailureReason for EtfTerm {
+    fn from_etf(reason: EtfTerm) -> Self {
+        reason
+    }
+}
+
+#[cfg(feature = "beam")]
+impl InitFailureReason for OffHeapTerm {
+    fn from_etf(reason: EtfTerm) -> Self {
+        let reason = dreamvm_etf::etf_to_dream_unindexed(&reason)
+            .expect("gen_server startup reasons are representable DREAM terms");
+        OffHeapTerm::detach(&reason)
+    }
+}
+
+fn boot_gen_server<G, F, R>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
     init: F,
-) -> Result<GenServerBoot<G::State>, GenServerError<SubstrateError>>
+) -> Result<GenServerBoot<G::State>, R>
 where
     G: GenServer,
-    F: FnOnce() -> Result<G::State, EtfTerm>,
+    F: FnOnce() -> Result<G::State, R>,
+    R: InitFailureReason,
 {
     // This hook is user code. Run it before allocating a process so a panic
     // cannot leave an unreachable slot behind.
-    let trap_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit)).map_err(
-        |payload| GenServerError::InitFailed {
-            reason: startup_panic_reason(payload),
-        },
-    )?;
+    let trap_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit))
+        .map_err(|payload| R::from_etf(startup_panic_reason(payload)))?;
 
     let (supervised, inbound) = SupervisedGenServer::new();
     let (supervisor_pid, host) =
@@ -158,12 +177,10 @@ where
                 _ => erly_etf::Term::Atom(Atom::known("undefined")),
             };
             sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
-            return Err(GenServerError::InitFailed {
-                reason: erly_etf::Term::Tuple(vec![
-                    erly_etf::Term::Atom(Atom::known("already_started")),
-                    holder,
-                ]),
-            });
+            return Err(R::from_etf(erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(Atom::known("already_started")),
+                holder,
+            ])));
         }
     }
 
@@ -181,7 +198,7 @@ where
         let init_continue = G::init_continue(&state);
         Ok((state, init_timeout, init_continue))
     }))
-    .unwrap_or_else(|payload| Err(startup_panic_reason(payload)));
+    .unwrap_or_else(|payload| Err(R::from_etf(startup_panic_reason(payload))));
     let (state, init_timeout, init_continue) = match startup {
         Ok(startup) => startup,
         Err(reason) => {
@@ -189,7 +206,7 @@ where
                 sched.process_table_mut().unregister_name(name_idx);
             }
             sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
-            return Err(GenServerError::InitFailed { reason });
+            return Err(reason);
         }
     };
 
@@ -282,17 +299,18 @@ pub(crate) fn spawn_gen_server_with_state<G: GenServer>(
 ///
 /// The constructor runs after the pid is named, matching the raw host's init
 /// ordering. A returned error or panic removes the name and process slot.
-pub(crate) fn spawn_gen_server_with_init<G, F>(
+fn spawn_gen_server_with_init_reason<G, F, R>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
     runtime: &Handle,
     init: F,
-) -> Result<ErlPid, GenServerError<SubstrateError>>
+) -> Result<ErlPid, R>
 where
     G: GenServer,
-    F: FnOnce() -> Result<G::State, EtfTerm>,
+    F: FnOnce() -> Result<G::State, R>,
+    R: InitFailureReason,
 {
-    let boot = boot_gen_server::<G, _>(sched, registration, init)?;
+    let boot = boot_gen_server::<G, _, R>(sched, registration, init)?;
     let pid = boot.pid.clone();
     // P2 exit-to-peers: the supervisor pid was minted before the task starts, so
     // a callback panic exits it abnormally with `{rust_panic, Msg}`.
@@ -316,6 +334,34 @@ where
         ),
     );
     Ok(pid)
+}
+
+pub(crate) fn spawn_gen_server_with_init<G, F>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    init: F,
+) -> Result<ErlPid, GenServerError<SubstrateError>>
+where
+    G: GenServer,
+    F: FnOnce() -> Result<G::State, EtfTerm>,
+{
+    spawn_gen_server_with_init_reason::<G, _, EtfTerm>(sched, registration, runtime, init)
+        .map_err(|reason| GenServerError::InitFailed { reason })
+}
+
+#[cfg(feature = "beam")]
+pub(crate) fn spawn_gen_server_with_owned_init<G, F>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    init: F,
+) -> Result<ErlPid, OffHeapTerm>
+where
+    G: GenServer,
+    F: FnOnce() -> Result<G::State, OffHeapTerm>,
+{
+    spawn_gen_server_with_init_reason::<G, _, OffHeapTerm>(sched, registration, runtime, init)
 }
 
 /// Scheduler-level assembly seam for a named hibernating Rust gen_server.
@@ -367,7 +413,8 @@ where
     G: Hibernate,
     F: FnOnce() -> Result<G::State, EtfTerm>,
 {
-    let boot = boot_gen_server::<G, _>(sched, registration, init)?;
+    let boot = boot_gen_server::<G, _, EtfTerm>(sched, registration, init)
+        .map_err(|reason| GenServerError::InitFailed { reason })?;
     let pid = boot.pid.clone();
     let exit_route = Some(crate::supervise::HostExitRoute {
         pid: boot.pid.clone(),

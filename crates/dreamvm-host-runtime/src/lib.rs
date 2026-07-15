@@ -150,8 +150,8 @@ pub use hibernate::{Hibernate, HibernateAfter};
 // Native child registration reached by `dreamvm:spawn_native/2,3`.
 #[cfg(feature = "beam")]
 pub use native_spawn_host::{
-    NativeChildFactory, NativeChildStart, NativeChildType, NativeFiber, SchedulerNativeSpawner,
-    install_native_spawner, spawn_native_fiber,
+    NativeChildFactory, NativeChildStart, NativeChildStartError, NativeChildType, NativeFiber,
+    SchedulerNativeSpawner, install_native_spawner, raw_native_gen_server_init, spawn_native_fiber,
 };
 #[doc(hidden)]
 #[cfg(feature = "beam")]
@@ -168,14 +168,15 @@ pub use dreamvm_fiber::{Deadline, Fiber};
 pub use dreamvm_sched::ChildSpawnError;
 // Typed services use the codec while retaining the raw gen_server lifecycle and
 // wire protocol.
+#[doc(hidden)]
+#[cfg(feature = "beam")]
+pub use typed_gen_server::spawn_registered_typed_gen_server;
 pub use typed_gen_server::{
     CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, TypedAction, TypedCallReply,
     TypedDeferredReply, TypedGenServer, TypedHibernate, TypedReplyContext,
 };
 #[doc(hidden)]
-pub use typed_gen_server::{
-    spawn_hibernating_typed_gen_server, spawn_registered_typed_gen_server, spawn_typed_gen_server,
-};
+pub use typed_gen_server::{spawn_hibernating_typed_gen_server, spawn_typed_gen_server};
 // Run an OTP-style supervisor tree over Rust services.
 pub use gen_supervisor_host::{
     ChildFactory, StartedChild, SupervisedChildSpec, SupervisedSupervisor, spawn_supervisor,

@@ -660,7 +660,7 @@ pub struct Counter {
 }
 
 impl Counter {
-    fn from_beam_args(_args: EtfTerm) -> Result<Self, EtfTerm> {
+    fn from_beam_args(_args: Vec<OwnedTerm>) -> Result<Self, String> {
         Ok(Self { calls: 0 })
     }
 }

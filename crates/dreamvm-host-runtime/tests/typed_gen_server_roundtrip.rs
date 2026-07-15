@@ -24,8 +24,7 @@ use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, Inspect, TermRef};
 use dreamvm_process::{ExitReason, ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
-use erly_etf::Term as EtfTerm;
+use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term as DreamTerm};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
@@ -610,22 +609,22 @@ fn beam_constructor_failures_leave_the_name_available_for_retry() {
     let name = atom("calc");
     let name_index = AtomIndex::pack(name.clone(), 0, 0);
 
-    let failed = spawn_registered_typed_gen_server::<Calc, _>(
+    let failed = spawn_registered_typed_gen_server::<Calc, Vec<i64>, Atom, _>(
         &mut sched,
         name.clone(),
-        EtfTerm::Nil,
+        OffHeapTerm::detach(&DreamTerm::nil()),
         rt.handle(),
-        |_| Err(EtfTerm::Atom(atom("bad_init"))),
+        |_| Err(atom("bad_init")),
     );
     assert!(failed.is_err());
     assert!(sched.process_table().whereis_name(&name_index).is_none());
 
-    let panicked = spawn_registered_typed_gen_server::<Calc, _>(
+    let panicked = spawn_registered_typed_gen_server::<Calc, Vec<i64>, Atom, _>(
         &mut sched,
         name.clone(),
-        EtfTerm::Nil,
+        OffHeapTerm::detach(&DreamTerm::nil()),
         rt.handle(),
-        |_| panic!("constructor exploded"),
+        |_| -> Result<Calc, Atom> { panic!("constructor exploded") },
     );
     assert!(panicked.is_err());
     assert!(sched.process_table().whereis_name(&name_index).is_none());

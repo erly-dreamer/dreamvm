@@ -38,6 +38,7 @@ use std::sync::Arc;
 use dreamvm_host_runtime::{Deadline, ExitReason, Fiber, NativeFiber, Node};
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode};
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 
 /// How long the body blocks on its mailbox before waking to sweep. Short enough
@@ -124,12 +125,12 @@ impl NativeFiber for DocWatcher {
 
 const REGISTERED_INIT_TAG: &str = "$dreamvm_tokenboard_doc_watcher_init";
 
-fn registered_init(application_args: EtfTerm, incarnation: i64) -> EtfTerm {
-    EtfTerm::Tuple(vec![
-        EtfTerm::Atom(erly_symbols::Atom::known(REGISTERED_INIT_TAG)),
-        application_args,
-        EtfTerm::Binary(incarnation.to_be_bytes().to_vec()),
-    ])
+fn registered_init(application_args: OffHeapTerm, incarnation: i64) -> OffHeapTerm {
+    OffHeapTerm::detach(&DreamTerm::tuple(vec![
+        DreamTerm::atom(erly_symbols::Atom::known(REGISTERED_INIT_TAG)),
+        application_args.into_term(),
+        DreamTerm::binary(incarnation.to_be_bytes().to_vec()),
+    ]))
 }
 
 fn decode_registered_init(init: EtfTerm) -> Option<(EtfTerm, i64)> {
@@ -184,7 +185,18 @@ mod tests {
 
     #[test]
     fn registered_init_preserves_application_args_and_incarnation() {
-        let init = registered_init(EtfTerm::Nil, 42);
-        assert_eq!(decode_registered_init(init), Some((EtfTerm::Nil, 42)));
+        let init = registered_init(OffHeapTerm::detach(&DreamTerm::nil()), 42);
+        let dreamvm_term::ReprView::Tuple(fields) = init.as_term().view() else {
+            panic!("registered init must be a tuple")
+        };
+        assert_eq!(fields[1], DreamTerm::nil());
+        assert_eq!(fields[2].as_binary(), Some(42_i64.to_be_bytes().as_slice()));
+
+        let raw = EtfTerm::Tuple(vec![
+            EtfTerm::Atom(erly_symbols::Atom::known(REGISTERED_INIT_TAG)),
+            EtfTerm::Nil,
+            EtfTerm::Binary(42_i64.to_be_bytes().to_vec()),
+        ]);
+        assert_eq!(decode_registered_init(raw), Some((EtfTerm::Nil, 42)));
     }
 }

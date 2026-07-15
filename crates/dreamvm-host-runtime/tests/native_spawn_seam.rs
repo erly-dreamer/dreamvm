@@ -17,14 +17,15 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    NativeFiber, install_native_spawner, register_native_fiber, register_native_gen_server,
+    NativeFiber, NoMessage, TypedAction, TypedGenServer, install_native_spawner,
+    register_native_fiber, register_native_gen_server, register_native_typed_gen_server,
 };
 use dreamvm_mailbox::RecvResult;
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
@@ -43,6 +44,10 @@ fn runtime() -> Runtime {
         .enable_all()
         .build()
         .expect("runtime builds")
+}
+
+fn empty_init() -> OffHeapTerm {
+    OffHeapTerm::detach(&DreamTerm::nil())
 }
 
 /// The native service a third-party crate would ship: an echo server that
@@ -77,6 +82,28 @@ impl GenServer for Planner {
 // No first-party VM source is edited; the registration is collected at link time.
 register_native_gen_server!(planner, Planner);
 
+struct TypedPlanner;
+
+impl TypedGenServer for TypedPlanner {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn handle_foreign(&mut self, _term: dreamvm_nif::TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+}
+
+fn typed_planner(value: i64) -> Result<TypedPlanner, (Atom, i64)> {
+    if value < 0 {
+        Err((atom("rejected"), value))
+    } else {
+        Ok(TypedPlanner)
+    }
+}
+
+register_native_typed_gen_server!(typed_planner, TypedPlanner, typed_planner);
+
 fn whereis(sched: &Scheduler, name: &str) -> Option<ErlPid> {
     match sched
         .process_table()
@@ -103,6 +130,83 @@ fn pump_until<T>(
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     None
+}
+
+fn pump_spawn_reply(
+    sched: &mut Scheduler,
+    mut reply: tokio::sync::oneshot::Receiver<dreamvm_bif_traits::NativeSpawnReply>,
+) -> dreamvm_bif_traits::NativeSpawnReply {
+    pump_until(sched, 400, |_sched| match reply.try_recv() {
+        Ok(reply) => Some(reply),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            panic!("the native spawn reply channel closed")
+        }
+    })
+    .expect("native spawn must resolve")
+}
+
+#[test]
+fn typed_native_start_decodes_input_and_preserves_failure_terms() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    install_native_spawner(&mut sched, rt.handle());
+    let spawner = Arc::clone(
+        sched
+            .process_table()
+            .native_spawner()
+            .expect("the native spawner is installed"),
+    );
+    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+
+    let valid = spawner
+        .request_spawn(
+            "typed_planner",
+            OffHeapTerm::detach(&DreamTerm::int(7)),
+            Some(atom("typed_planner_valid")),
+            caller.clone(),
+        )
+        .expect("registered typed service issues a request");
+    let pid = pump_spawn_reply(&mut sched, valid).expect("valid typed init starts a child");
+    assert_eq!(whereis(&sched, "typed_planner_valid"), Some(pid));
+
+    let decode_failure = spawner
+        .request_spawn(
+            "typed_planner",
+            OffHeapTerm::detach(&DreamTerm::atom(atom("bad"))),
+            Some(atom("typed_planner_bad_decode")),
+            caller.clone(),
+        )
+        .expect("registered typed service issues a request");
+    let decode_reason = pump_spawn_reply(&mut sched, decode_failure)
+        .expect_err("an atom cannot initialize an i64 constructor");
+    let expected_decode_reason = DreamTerm::tuple(vec![
+        DreamTerm::atom(atom("native_init_decode_error")),
+        DreamTerm::atom(atom("undefined")),
+        DreamTerm::tuple(vec![
+            DreamTerm::atom(atom("wrong_type")),
+            DreamTerm::binary(b"integer".to_vec()),
+            DreamTerm::binary(b"atom \"bad\"".to_vec()),
+        ]),
+    ]);
+    assert_eq!(decode_reason.as_term(), &expected_decode_reason);
+    assert!(whereis(&sched, "typed_planner_bad_decode").is_none());
+
+    let constructor_failure = spawner
+        .request_spawn(
+            "typed_planner",
+            OffHeapTerm::detach(&DreamTerm::int(-4)),
+            Some(atom("typed_planner_rejected")),
+            caller,
+        )
+        .expect("registered typed service issues a request");
+    let constructor_reason = pump_spawn_reply(&mut sched, constructor_failure)
+        .expect_err("the constructor rejects negative values");
+    assert_eq!(
+        constructor_reason.as_term(),
+        &DreamTerm::tuple2(DreamTerm::atom(atom("rejected")), DreamTerm::int(-4))
+    );
+    assert!(whereis(&sched, "typed_planner_rejected").is_none());
 }
 
 /// The full seam: register -> install -> request -> drain -> live linked pid ->
@@ -133,7 +237,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
     // naming what IS registered (the diagnostic a typo'd child spec needs).
     match spawner.request_spawn(
         "nope",
-        vec![],
+        empty_init(),
         None,
         sched.process_table_mut().spawn(SpawnOpts::default()),
     ) {
@@ -147,12 +251,13 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
     // The caller a supervisor would be: the child links to it.
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
 
-    // `[]` (an empty list) as the init args, ETF-encoded exactly as the BIF sends
-    // them: `term_to_binary([])` is the 131-prefixed NIL_EXT.
-    let init_etf = vec![131, 106];
-
     let rx = spawner
-        .request_spawn("planner", init_etf, Some(atom("planner")), caller.clone())
+        .request_spawn(
+            "planner",
+            empty_init(),
+            Some(atom("planner")),
+            caller.clone(),
+        )
         .expect("a registered type issues a request");
 
     // The factory runs at the scheduler's next slot boundary, NOT here: this is
@@ -246,7 +351,7 @@ fn dropping_the_native_spawn_reply_reaps_the_unclaimed_child() {
     let reply = spawner
         .request_spawn(
             "planner",
-            vec![131, 106],
+            empty_init(),
             Some(atom("abandoned_planner")),
             caller,
         )
@@ -351,7 +456,7 @@ fn spawn_native_fiber_waits_for_the_body_init_acknowledgement() {
     let mut rx = spawner
         .request_spawn(
             "init_failing_fiber",
-            vec![131, 106],
+            empty_init(),
             Some(atom("init_failing_fiber")),
             caller.clone(),
         )
@@ -367,9 +472,9 @@ fn spawn_native_fiber_waits_for_the_body_init_acknowledgement() {
     .expect("the spawn reply must arrive after the body runs");
 
     let reason = reply.expect_err("a pre-ack body failure is a start failure, not a live pid");
-    assert!(
-        reason.contains("fiber_init_failed"),
-        "the start failure must preserve the body's reason, got {reason:?}"
+    assert_eq!(
+        reason.as_term(),
+        &DreamTerm::atom(atom("fiber_init_failed"))
     );
     assert!(
         whereis(&sched, "init_failing_fiber").is_none(),
@@ -398,7 +503,7 @@ fn boot_deferred_fiber_uses_the_explicit_early_ack_exception() {
     let mut rx = spawner
         .request_spawn(
             "init_failing_fiber",
-            vec![131, 106],
+            empty_init(),
             Some(atom("boot_deferred_fiber")),
             caller.clone(),
         )
@@ -450,12 +555,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
 
     let caller = sched.process_table_mut().spawn(SpawnOpts::default());
     let mut rx = spawner
-        .request_spawn(
-            "pinger",
-            vec![131, 106],
-            Some(atom("pinger")),
-            caller.clone(),
-        )
+        .request_spawn("pinger", empty_init(), Some(atom("pinger")), caller.clone())
         .expect("a registered fiber type issues a request");
 
     let pid = pump_until(&mut sched, 400, |s| whereis(s, "pinger"))

@@ -352,6 +352,14 @@ The `Supervised*Host`, `*Inbound`, `SubstrateWiring`, and raw installer types
 are assembly seams. Normal services should use the facade's `Node`, service,
 and supervision APIs.
 
+`dreamvm:spawn_native/2,3` also crosses this assembly layer. Its erased
+spawner carries detached DREAM terms for both initialization and failure, so
+it does not serialize an in-memory VM operation through ETF or flatten a BEAM
+reason into text. `register_native_typed_gen_server!` decodes the constructor's
+input with the SDK codec and returns its encoded error unchanged. Raw
+`GenServer` and `NativeFiber` registrations convert the init term to ETF only
+at the callback boundary that declares `erly_etf::Term`.
+
 ## Ownership and lifecycle invariants
 
 - The scheduler or process kernel is the sole mutable owner of its process

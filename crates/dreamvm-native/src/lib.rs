@@ -466,7 +466,7 @@ pub mod process {
     //! # #[cfg(feature = "beam")]
     //! # mod example {
     //! use dreamvm_native::prelude::*;
-    //! use dreamvm_native::process::{EtfTerm, register_native_typed_gen_server};
+    //! use dreamvm_native::process::register_native_typed_gen_server;
     //!
     //! struct Pool;
     //!
@@ -480,7 +480,7 @@ pub mod process {
     //!     }
     //! }
     //!
-    //! fn from_beam_args(_args: EtfTerm) -> Result<Pool, EtfTerm> {
+    //! fn from_beam_args(_capacity: i64) -> Result<Pool, String> {
     //!     Ok(Pool)
     //! }
     //!
@@ -491,7 +491,9 @@ pub mod process {
     //! The macro adds the type atom and constructor to the executable's native
     //! child registry. It does not start a process by itself. The constructor
     //! runs for each `dreamvm:spawn_native(pool, InitArgs)` request and returns
-    //! either a fresh service value or a BEAM error term.
+    //! either a fresh service value or an encodable BEAM error term. DREAM
+    //! reports a structured `native_init_decode_error` tuple when the argument
+    //! does not decode as the constructor's input type.
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
     //! identity types the host API speaks. Use [`atom`] for a name fixed in the
