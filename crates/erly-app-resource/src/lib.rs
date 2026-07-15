@@ -5,7 +5,7 @@
 //! [`erly_etf::Term`] or raw source bytes), validates its structure, and
 //! returns a typed [`App`] value with each property decoded into a named
 //! field. Unrecognized vendor-specific properties flow into [`App::other`]
-//! so consumers receive the full source without lossy projection.
+//! so callers receive the full source without lossy projection.
 //!
 //! ## Quick start
 //!

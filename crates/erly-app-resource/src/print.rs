@@ -130,7 +130,7 @@ pub fn render(app: &App) -> String {
         out.push_str("]}");
     }
 
-    // Filter reserved keys out of `App.other`. A consumer that places a
+    // Filter reserved keys out of `App.other`. A caller that places a
     // typed-field key (e.g. `applications`) into `other` would otherwise
     // produce a render with two entries for the same key, breaking the
     // re-parse round-trip. The typed field is the source of truth; any
@@ -257,7 +257,7 @@ fn push_atom(out: &mut String, atom: &Atom) {
 }
 
 /// Names of typed `App` fields. Keys that match are filtered out of
-/// `App.other` at render time so a consumer that places a reserved key
+/// `App.other` at render time so a caller that places a reserved key
 /// into `other` does not produce a render with two entries for the same
 /// key. The typed field is the source of truth.
 fn is_reserved_key(name: &str) -> bool {

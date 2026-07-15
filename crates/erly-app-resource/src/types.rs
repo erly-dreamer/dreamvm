@@ -126,8 +126,9 @@ pub struct ModCallback {
 /// Mix-style `.app.src` files use [`Vsn::Literal`] (often the
 /// `"%VSN%"` placeholder pre-substitution). rebar3 ecosystem
 /// `.app.src` files use directive shapes that rebar3 resolves at build
-/// time; the parser preserves the directive verbatim so a build-tool
-/// consumer can interpret it without re-parsing the source.
+/// time (bare VCS atom, `{cmd, ...}`, `{file, ...}`, `{VCS, Args}`);
+/// the parser preserves the directive verbatim so a build-tool
+/// caller can interpret it without re-parsing the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Vsn {
     /// A literal version string (or Mix-style placeholder like

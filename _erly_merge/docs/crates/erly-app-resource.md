@@ -13,7 +13,7 @@ Properties}` 3-tuple every OTP application carries, enumerating
 the application's modules, registered names, dependencies, and
 runtime-mod callback. Input is a `erly_etf::Term` (when the value
 already lives as ETF in a release tarball or is constructed
-in-memory) or raw source bytes (the typical case -- `.app` files
+in-memory) or raw source bytes (the typical case: `.app` files
 ship as text). Output is a typed `App` value with each property
 modelled as a typed field on a `pub struct`.
 
@@ -21,7 +21,7 @@ The crate decides nothing about whether the application is
 *runnable*, whether its declared `applications` dependencies are
 *satisfiable*, or whether the listed modules *exist* on disk; it
 surfaces the *shape* of the resource file, normalised once so
-consumers do not redo the per-property sifting work. Stewardship
+callers do not redo the per-property sifting work. Stewardship
 matches the other phase-6 view crates (`erly-appup`, `erly-
 relup`, `erly-release`).
 
@@ -32,9 +32,10 @@ auditor, or an LSP completion provider for `applications` lists
 will reach for this crate without prompting from erly.
 
 Reference: `lib/kernel/doc/references/app.md` (the canonical
-property catalogue -- regenerable via `mise current`),
-`lib/sasl/src/systools_make.erl::check_app/2` (OTP's reference
-validator -- the load-bearing semantics for what counts as a
+property catalogue, regenerable via `mise current`),
+`lib/sasl/src/systools_make.erl::parse_application/3` (OTP's
+reference validator, dispatches to `check_item/2` for the
+load-bearing per-property semantics on what counts as a
 well-formed `.app` resource), `lib/kernel/src/application.erl`
 (the public-facing API: `application:get_key/2`, `application:
 get_all_key/1`).
@@ -93,7 +94,7 @@ pub struct App {
 
     /// Modules the application owns. Order is preserved from
     /// the source. Duplicate detection is *not* performed at
-    /// parse time; consumers checking for duplicates run their
+    /// parse time; callers checking for duplicates run their
     /// own pass over `modules`.
     pub modules: Vec<erly_symbols::Atom>,
 
@@ -183,17 +184,18 @@ pub struct StartPhase {
 }
 
 /// Application `vsn` slot. Mix-style files use [`Vsn::Literal`];
-/// rebar3 ecosystem files use directive shapes per
-/// `~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`.
+/// rebar3 ecosystem files use directive shapes that rebar3
+/// resolves at build time (bare VCS atom, `{cmd, ...}`,
+/// `{file, ...}`, `{VCS, Args}`).
 pub enum Vsn {
     Literal(String),
     /// Bare VCS atom (`git`, `hg`, `semver`, ...).
     Vcs(erly_symbols::Atom),
-    /// `{cmd, ShellCommand}` -- rebar3 runs the command at build time.
+    /// `{cmd, ShellCommand}`: rebar3 runs the command at build time.
     Cmd(String),
-    /// `{file, FileName}` -- rebar3 reads the file at build time.
+    /// `{file, FileName}`: rebar3 reads the file at build time.
     File(String),
-    /// `{VCS, Args}` -- arbitrary VCS resource directive
+    /// `{VCS, Args}`: arbitrary VCS resource directive
     /// (e.g. `{git, short}`, `{git, long}`).
     VcsTagged { vcs: erly_symbols::Atom, args: erly_etf::Term },
 }
@@ -230,7 +232,7 @@ pub enum AppResourceError {
 
 `AppResourceError` implements `std::error::Error` and `Display`.
 The `detail` string for `SourceParse` is the
-`erly_erl_term::ParseError`'s `Display` rendering -- it carries
+`erly_erl_term::ParseError`'s `Display` rendering; it carries
 line/column information when available.
 
 ### Pretty-printer
@@ -251,16 +253,16 @@ Ok(app.clone())`. Atom quoting follows `erly_symbols::push_atom_name`.
   declared dependency exists on the build path / install is a
   release-shape question, not a per-application-resource one.
   Lives in `erly-release` (which walks the full release graph)
-  or a future `erly-project` consumer.
+  or `erly-project` (project-level dependency analysis).
 - **Module-existence checking.** Whether each atom in `modules`
   has a corresponding `.beam` file is a filesystem question
   outside this crate's mandate. The parser captures the declared
-  list; a consumer cross-references against actual BEAMs.
+  list; a caller cross-references against actual BEAMs.
 - **`mod_callback` invocation modelling.** The crate carries the
   `{Module, StartArgs}` declaration; whether `Module:start/2`
   exists, what its arity is, and whether it returns `{ok, Pid}`
   vs. some other shape are static-analysis concerns for
-  higher-tier consumers.
+  higher-tier tooling.
 - **OTP-version compatibility.** A v0.1 `.app` resource parser
   accepts the union of property keys OTP 26 / 27 / 28 emit;
   per-OTP-version diff modelling is a separate axis.
@@ -272,24 +274,29 @@ Ok(app.clone())`. Atom quoting follows `erly_symbols::push_atom_name`.
   this view crate. Per ADR 0010, that shape lives in its own
   focused crate (`erly-app-resource-diff`), not here. The
   future crate has a clear responsibility and notional
-  consumer profile (HCR-safety analysis, release comparison
+  tool-builder profile (HCR-safety analysis, release comparison
   tooling); it is out of domain for this parser crate.
+- **`runtime_dependencies` version comparison.** OTP's version
+  ordering rules (`system_information:meets_min_req/2` plus
+  the general-purpose `gp_meets_min_req/2` in
+  `lib/runtime_tools/src/system_information.erl`) are
+  non-trivial and have their own documented scheme (see
+  `system/doc/system_principles/versions.md`). Comparison logic
+  is a separate concern from parsing the `.app` resource and
+  belongs in a version-comparison utility, not here.
 
-### Deferred (with engineering reason)
+### Known gaps
 
 - **`runtime_dependencies` typed parsing.** The OTP-26+
   `runtime_dependencies` property is a list of `"AppName-X.Y"`
   strings naming minimum versions. v0.1 carries them as raw
-  `String`s; typed parsing into `(Atom, SemVer)` pairs lands
-  when a consumer needs the structured form. Engineering
-  reason: SemVer comparison rules in this slot are OTP-specific
-  (`erlang:check_app_versions/1` defines them); pulling that
-  in deserves its own focused commit.
-- **Constructed-input round-trip beyond OTP-shipped corpus.**
-  v0.1 round-trips against the OTP-shipped `.app.src` corpus and
-  hand-crafted fixtures; broad property-driven generation over
-  every property combination earns its place when the OTP corpus
-  exposes a parser bug we cannot reproduce by hand.
+  `String`s; typed splitting into `(Atom, version-string)` pairs
+  is in-domain (a dependency auditor reaching for this crate
+  would expect the structured form) and has no engineering
+  blocker. The split convention is `atom_to_list(App) ++ "-" ++
+  version_to_list(Vsn)` per `system_information:mk_app_vsn_str/2`
+  in `lib/runtime_tools/src/system_information.erl`; the
+  application name is everything before the first hyphen.
 
 ## Definition of done for v0.1
 
@@ -319,8 +326,8 @@ Ok(app.clone())`. Atom quoting follows `erly_symbols::push_atom_name`.
   - `full_properties.app.src` (synthetic; exercises all
     typed optional fields together: `start_phases`, `mod`,
     `included_applications`, `env`, `registered`).
-    The remaining directive shapes -- `File`, `VcsTagged`
-    -- are exercised by hand-built unit-test terms (no
+    The remaining directive shapes (`File`, `VcsTagged`)
+    are exercised by hand-built unit-test terms (no
     fixture earned: `{file, "..."}` is rare in published
     projects and `{git, short|long}` is well-covered by
     unit tests).
@@ -356,9 +363,10 @@ defend against adversarial input designed to exhaust resources
   shipped application, has ~120 modules and parses in well
   under that). Parsing is dominated by `erly-erl-term` (which
   has its own performance budget).
-- Benchmarks: not earned at v0.1. Same posture as the phase-6
-  view crates: measurement comes when a consumer surfaces a
-  workload the budget needs to be defended against.
+- Benchmarks: not measured at v0.1. The budget above is a
+  cold-path estimate from the parser's structure (single pass
+  over `erly-erl-term` output), not a benchmarked figure. Same
+  posture as the phase-6 view crates.
 
 ## Test strategy
 
@@ -372,7 +380,7 @@ defend against adversarial input designed to exhaust resources
 - **Round-trip property tests.** For each real fixture and a
   proptest-generated `App` corpus: `from_source_bytes(&render(&
   app)?) == Ok(app)`. The `render` function's output is the
-  consumer-facing source rendering; round-trip pins it.
+  caller-facing source rendering; round-trip pins it.
 - **No oracle.** Per ADR 0010 (view-crate inheritance criterion),
   this crate is a typed projection over `erly-erl-term` /
   `erly-etf` outputs, both of which carry their own oracles.
@@ -395,13 +403,15 @@ input.
    Some OTP applications declare `{mod, {kernel, []}}` referring
    to themselves; others reference a separate `_app` module.
    v0.1 carries the declaration verbatim; later static analysis
-   in a higher-tier consumer decides whether the referenced module
+   in higher-tier tooling decides whether the referenced module
    exists.
 2. **Round-trip stability of comments and whitespace.** The
    `render` function emits canonical output; it does not
    preserve source comments or original whitespace. A
-   formatter-friendly `render_with_layout` lands when an LSP-
-   shaped consumer asks. v0.1's round-trip property is
+   formatter-friendly `render_with_layout` is speculative
+   ergonomics (a second renderer layered on the complete
+   surface); it waits for a tool builder whose layout
+   requirements anchor the shape. v0.1's round-trip property is
    semantic, not byte-for-byte.
 
 ## Notes on design choices
@@ -411,10 +421,10 @@ Three load-bearing decisions:
 - **Two entry points (`from_term`, `from_source_bytes`).**
   Mirrors the erly-appup / erly-relup convention. Source-bytes
   path is the typical case (`.app` files are text); the term
-  path serves consumers who already have the value as ETF
+  path serves callers who already have the value as ETF
   (e.g. extracted from a `.tar.gz` release archive by
   `erly-release`). Sharing the typed-projection logic between
-  the two paths means consumers get the same `App` value
+  the two paths means callers get the same `App` value
   regardless of input shape.
 - **`other: Vec<(Atom, Term)>` for unrecognized properties.**
   OTP applications ship vendor-specific properties (`licenses`,
@@ -424,7 +434,7 @@ Three load-bearing decisions:
   every key OTP itself emits. Round-trip works regardless of
   which keys the parser knows by name.
 - **`render` returns `String`, not `Result`.** Rendering is
-  total over a valid `App`. A consumer constructing an `App`
+  total over a valid `App`. A caller constructing an `App`
   via the typed-field constructor cannot produce one that
   fails to render (atom quoting via `erly_symbols::push_atom_name`
   handles every atom shape). For ETF-only terms carried through
