@@ -59,10 +59,11 @@ peer accessor, one graceful shutdown method, and one error type
   the `MockAsyncAdapter` lifecycle tests.
 - **`rpc_timeout() -> Duration` / `set_rpc_timeout(Duration)`** -- per-client
   RPC timeout (default 5 s). Applies to every async BIF method.
-- **Node-bound construction** lives on the node crate per ADR 0025. The
-  layer rule prevents this crate at layer 5 from depending on
-  `erly-node-tokio` at layer 7. Lands when the first node-hosted tokio
-  caller materialises.
+- **Node-bound construction** lives on the node crate per ADR 0025, not on
+  this client. The layer rule prevents this crate at layer 5 from depending
+  on `erly-node-tokio` at layer 7; ADR 0025 places the Node-bound constructor
+  on the node crate regardless of layer, so a BIF-specific client does not
+  grow a Node-typed entry point. See *Out of domain* below.
 
 ### Async BIF methods
 
@@ -122,6 +123,18 @@ See `docs/crates/erly-pg.md` *Out of scope*; all out-of-domain entries
 there apply here. This tokio client does not add new verbs beyond the
 codec's three.
 
+### Known gaps (in-domain, not yet implemented)
+
+Inherits `erly-pg`'s mutation gap (see `docs/crates/erly-pg.md` *Known
+gaps* and `docs/process/backlog.md` "BIF codec mutation gap"):
+`join/2,3`, `leave/2,3`, and the `start/1` / `start_link/0,1` boot
+helpers. Same OTP module, same RPC codec shape as the shipped query
+BIFs; the `erly-supervisor` precedent ships mutation BIFs in its codec.
+A tool builder using this client to query groups on a remote peer would
+expect to join and leave groups via the same async client. No
+engineering blocker; the gap is in the codec, and this client will add
+the matching async wrappers when the codec ships the encoders.
+
 ### Out of domain
 
 - **Blocking I/O.** Handled by the sibling crate `erly-pg-blocking`.
@@ -129,11 +142,14 @@ codec's three.
 - **Sans-io codec.** Wire encoders, decoders, and typed reply shapes live
   in `erly-pg`. ADR 0017 split that surface out so the sans-io property
   is preserved by construction.
-- **Mutating `pg` operations.** `join/2,3`, `leave/2,3`, `start/1`,
-  `start_link/0,1` are mutating operations. Out of domain for the
-  query-only tokio client.
 - **Subscriptions.** `monitor_scope`, `monitor`, `demonitor` require a
-  different I/O model. Out of domain here.
+  different I/O model (asynchronous message stream alongside the
+  point-query reply). Out of domain here; would belong in a dedicated
+  subscription-monitor crate if built.
+- **Node-bound construction.** Per ADR 0025, the Node-bound entry point
+  lives on `erly-node-tokio` (layer 7), not on this layer-5 client. The
+  layer rule enforces the separation: this crate cannot depend on
+  `erly-node-tokio`.
 - **Connection pooling.** Out of domain; compose with
   `erly-dist-pool-tokio`.
 - **TLS transport.** Out of domain; pass a TLS adapter via `with_adapter`
@@ -158,12 +174,6 @@ codec's three.
   covered by `tests/reply_unwrapping.rs` against `MockAsyncAdapter`.
   Lands when the async drive loop grows behaviour (timer cancellation,
   multi-call interleaving) that the mock cannot exercise faithfully.
-- **Node-bound construction.** Per ADR 0025, the Node-bound entry point
-  lives on `erly-node-tokio` rather than `PgClient`. Deferred until
-  `erly-node-tokio` reaches the same readiness level as
-  `erly-node-blocking` and a Node-hosted tokio caller materialises.
-  The layer rule enforces the sequencing: this crate at layer 5 cannot
-  depend on `erly-node-tokio` at layer 7.
 
 ## Definition of done for v0.1
 
