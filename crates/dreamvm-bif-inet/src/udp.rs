@@ -971,6 +971,7 @@ pub fn bif_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
         udp_socket_close(&inner);
         registry.remove(key);
         crate::tcp::mark_closed(&rref);
+        crate::tcp::notify_socket_down(key, &crate::tcp::socket_monitor_reason("normal"));
     }
 
     Ok(Term::atom(atom_ok()))
@@ -1013,6 +1014,7 @@ pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
     udp_socket_close(&inner);
     registry.remove(key);
     crate::tcp::mark_closed(&rref);
+    crate::tcp::notify_socket_down(key, &crate::tcp::socket_monitor_reason("normal"));
 
     Some(Term::atom(atom_ok()))
 }
@@ -1046,7 +1048,25 @@ pub fn any_udp_owned_by(registry: &UdpRegistry, owner: &dreamvm_term::Pid) -> bo
 pub fn close_owned_udp_for_owner(
     registry: &UdpRegistry,
     owner: &dreamvm_term::Pid,
+    handle: &tokio::runtime::Handle,
+) -> usize {
+    close_owned_udp_for_owner_with_reason(
+        registry,
+        &crate::monitor::current_or_standalone_monitor_registry(),
+        owner,
+        handle,
+        &crate::tcp::socket_monitor_reason("normal"),
+    )
+}
+
+/// Close an exiting process's UDP resources and propagate its actual exit
+/// reason to socket monitors.
+pub fn close_owned_udp_for_owner_with_reason(
+    registry: &UdpRegistry,
+    monitor_registry: &crate::monitor::InetMonitorRegistry,
+    owner: &dreamvm_term::Pid,
     _handle: &tokio::runtime::Handle,
+    reason: &Term,
 ) -> usize {
     let victims: Vec<(usize, dreamvm_term::ResourceRef, UdpInner, Option<u64>)> = registry
         .sockets
@@ -1078,6 +1098,7 @@ pub fn close_owned_udp_for_owner(
         udp_socket_close(inner);
         registry.remove(*key);
         crate::tcp::mark_closed(rref);
+        monitor_registry.socket_down(*key, reason);
     }
 
     victims.len()

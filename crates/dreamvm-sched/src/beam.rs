@@ -1293,6 +1293,15 @@ impl Scheduler {
         Arc::clone(&self.env.inet_async_inbox)
     }
 
+    /// Per-VM classic-inet monitor registry.
+    ///
+    /// Exposed for tests that construct multiple VMs and assert their socket
+    /// monitor state cannot cross-deliver even when local pid and reference
+    /// identities collide.
+    pub fn inet_monitor_registry(&self) -> Arc<dreamvm_bif_inet::InetMonitorRegistry> {
+        Arc::clone(&self.env.inet_monitor_registry)
+    }
+
     /// Set the distribution buffer busy limit (from `+zdbbl`).
     ///
     /// The `configure_vm_flags` path calls this before any BEAM code runs.

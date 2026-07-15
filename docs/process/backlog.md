@@ -165,8 +165,8 @@ Current quality-of-life candidates:
 
 - **Network compatibility gaps.** The current `dreamvm-bif-inet` scope records
   standard OTP successes that the native hosts still stub or handle
-  differently. Highest-signal gaps include classic socket monitoring and
-  metadata, `prim_inet:open`, modern `socket` registry and global-control
+  differently. Highest-signal gaps include classic socket metadata,
+  `prim_inet:open`, modern `socket` registry and global-control
   behavior, open-option behavior, and options that report success without being
   applied.
   Close these under the standing parity bar and keep the scope's verified gap

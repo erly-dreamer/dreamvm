@@ -81,6 +81,7 @@ impl Drop for VmGlobalGuard {
         inet_async_inbox::clear_current_inbox();
         dreamvm_bif_inet::clear_current_udp_registry();
         dreamvm_bif_inet::clear_current_tcp_registry();
+        dreamvm_bif_inet::clear_current_monitor_registry();
         dreamvm_bif_inet::clear_current_prim_socket_registry();
         dreamvm_bif_ssl::clear_current_tls_registry();
         dreamvm_bif_erlang::clear_current_vm();
@@ -744,6 +745,9 @@ impl Scheduler {
         inet_async_inbox::set_current_inbox(Arc::clone(&self.env.inet_async_inbox));
         dreamvm_bif_inet::set_current_udp_registry(Arc::clone(&self.env.udp_registry));
         dreamvm_bif_inet::set_current_tcp_registry(Arc::clone(&self.env.tcp_registry));
+        dreamvm_bif_inet::set_current_monitor_registry(Arc::clone(
+            &self.env.inet_monitor_registry,
+        ));
         dreamvm_bif_inet::set_current_prim_socket_registry(Arc::clone(
             &self.env.prim_socket_registry,
         ));
@@ -1215,7 +1219,7 @@ impl Scheduler {
                     Term::int(sig_cap as i64),
                 ]);
                 self.pool.remove_task(&erl_pid);
-                self.close_owned_ports(&erl_pid);
+                self.close_owned_ports_with_reason(&erl_pid, &reason);
                 self.cleanup_owned_ets_tables(&erl_pid);
                 self.cleanup_owned_resources(&erl_pid);
                 let node_down = self.apply_application_controller_exit_policy(&erl_pid, &reason);
@@ -1977,7 +1981,7 @@ impl Scheduler {
                     Term::int(cap as i64),
                 ]);
                 self.pool.remove_task(&erl_pid);
-                self.close_owned_ports(&erl_pid);
+                self.close_owned_ports_with_reason(&erl_pid, &reason);
                 self.cleanup_owned_ets_tables(&erl_pid);
                 self.cleanup_owned_resources(&erl_pid);
                 let node_down = self.apply_application_controller_exit_policy(&erl_pid, &reason);
@@ -3080,7 +3084,7 @@ impl Scheduler {
                         .expect("atom table cap"),
                 );
                 self.pool.remove_task(&erl_pid);
-                self.close_owned_ports(&erl_pid);
+                self.close_owned_ports_with_reason(&erl_pid, &killed_atom);
                 self.cleanup_owned_ets_tables(&erl_pid);
                 self.cleanup_owned_resources(&erl_pid);
                 let node_down =
@@ -3448,7 +3452,7 @@ impl Scheduler {
                     );
                     self.pool.remove_task(&erl_pid);
                     // Post-mortem #4: close ports owned by this process.
-                    self.close_owned_ports(&erl_pid);
+                    self.close_owned_ports_with_reason(&erl_pid, &reason_term);
                     self.cleanup_owned_ets_tables(&erl_pid);
                     self.cleanup_owned_resources(&erl_pid);
                     if is_normal_exit {

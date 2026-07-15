@@ -2059,6 +2059,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
         socket_close(&inner);
         registry.remove_socket(key);
         mark_closed(&rref);
+        notify_socket_down(key, &socket_monitor_reason("normal"));
         return Ok(Term::atom(atom_ok()));
     }
 
@@ -2085,6 +2086,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
         listener_close(&cell);
         registry.remove_listener(key);
         mark_closed(&rref);
+        notify_socket_down(key, &socket_monitor_reason("normal"));
     }
 
     // OTP always returns ok, even for unknown/already-closed handles.
@@ -2184,6 +2186,7 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
         socket_close(&inner);
         registry.remove_socket(key);
         mark_closed(&rref);
+        notify_socket_down(key, &socket_monitor_reason("normal"));
         return Ok(Term::atom(atom_ok()));
     }
 
@@ -2204,6 +2207,7 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
         listener_close(&cell);
         registry.remove_listener(key);
         mark_closed(&rref);
+        notify_socket_down(key, &socket_monitor_reason("normal"));
     }
 
     // OTP always returns ok, even for unknown/already-closed handles.
@@ -2257,7 +2261,25 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
 pub fn close_owned_sockets_for_owner(
     registry: &TcpRegistry,
     owner: &dreamvm_term::Pid,
+    handle: &tokio::runtime::Handle,
+) -> usize {
+    close_owned_sockets_for_owner_with_reason(
+        registry,
+        &crate::monitor::current_or_standalone_monitor_registry(),
+        owner,
+        handle,
+        &socket_monitor_reason("normal"),
+    )
+}
+
+/// Close an exiting process's TCP resources and propagate its actual exit
+/// reason to socket monitors.
+pub fn close_owned_sockets_for_owner_with_reason(
+    registry: &TcpRegistry,
+    monitor_registry: &crate::monitor::InetMonitorRegistry,
+    owner: &dreamvm_term::Pid,
     _handle: &tokio::runtime::Handle,
+    reason: &Term,
 ) -> usize {
     let mut closed = 0usize;
 
@@ -2295,6 +2317,7 @@ pub fn close_owned_sockets_for_owner(
         socket_close(&inner);
         registry.remove_socket(key);
         mark_closed(&rref);
+        monitor_registry.socket_down(key, reason);
         closed += 1;
     }
 
@@ -2339,6 +2362,7 @@ pub fn close_owned_sockets_for_owner(
         listener_close(&cell);
         registry.remove_listener(key);
         mark_closed(&rref);
+        monitor_registry.socket_down(key, reason);
         closed += 1;
     }
 
@@ -4326,12 +4350,12 @@ pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
 /// socket forwards to the gen-socket module; anything else raises `badarg`.
 ///
 /// A DREAM socket is a `Resource`, neither a port nor a `{'$inet', _}` tuple,
-/// so OTP's Erlang `inet.erl` falls through to its final `badarg` clause. This
-/// shadow gives `inet:monitor/1` the DREAM-resource-aware behaviour: for any
-/// socket resource DREAM created (a live TCP socket, listener, or UDP socket,
-/// or a once-live handle that has since closed) it returns a fresh reference,
-/// matching OTP's "returns a reference" contract. A non-resource term raises
-/// `badarg`, matching OTP's final clause.
+/// so this shadow supplies the resource-aware equivalent. Every call creates a
+/// distinct monitor. Closing the socket delivers
+/// `{'DOWN', MRef, port, Socket, Reason}` to the calling process; cancelling an
+/// active monitor prevents that delivery. Monitoring a handle that has already
+/// closed still returns a reference and immediately delivers a `noproc` DOWN,
+/// matching `erlang:monitor(port, ClosedPort)`.
 ///
 /// `snmpa_net_if` (the SNMP agent's UDP transport, `snmpa_net_if.erl:303`)
 /// calls `inet:monitor(Socket)` at boot to learn when its UDP socket dies; the
@@ -4340,18 +4364,6 @@ pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
 /// net_if process crashes at init with `badarg` and the whole SNMP agent fails
 /// to start.
 ///
-/// ## Bounded gap: DOWN-on-close delivery
-///
-/// OTP's port monitor delivers a `{'DOWN', MRef, port, Socket, Reason}` message
-/// when the monitored socket closes. DREAM's socket-delivery machinery
-/// (`dreamvm_resources::socket_delivery`) carries active-mode datagrams, not
-/// arbitrary monitor DOWN messages, so this shadow returns a valid monitoring
-/// reference but does not (yet) wire the DOWN message on socket close. For the
-/// SNMP agent this is observable only on agent shutdown / socket failure (the
-/// net_if process learns of a dead socket a different way -- its UDP recv loop
-/// returns `{error, closed}`); the GET/GETNEXT/GETBULK/SET request path never
-/// exercises the DOWN. Wiring full monitor-DOWN delivery through
-/// `socket_delivery` is a separate, broader change.
 #[dreamvm_bif_macro::bif(module = "inet", name = "monitor", arity = 1, cost = 2)]
 pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -4367,7 +4379,28 @@ pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
         return Err(badarg());
     }
 
-    Ok(fresh_socket_monitor_ref())
+    let mref = fresh_socket_monitor_ref();
+    if let Some(watcher) = async_bif::owning_pid_attribution() {
+        let key = rref.as_ptr() as usize;
+        crate::monitor::current_or_standalone_monitor_registry().register(
+            key,
+            &socket_term,
+            &mref,
+            watcher,
+            dreamvm_resources::inet_async_inbox::current_or_fallback(),
+            socket_delivery::waker(),
+        );
+
+        // Register before rechecking liveness. If another scheduler closes the
+        // socket between the first lookup and this point, either its close walk
+        // drains the new record or this check observes the closed handle and
+        // drains it with `noproc`; the record cannot be silently stranded.
+        if !is_live_socket_resource(&rref) {
+            notify_socket_down(key, &socket_monitor_reason("noproc"));
+        }
+    }
+
+    Ok(mref)
 }
 
 /// `inet:cancel_monitor(MRef) -> boolean()`
@@ -4377,15 +4410,24 @@ pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
 /// reference (already cancelled, or never tracked) returns `false`, a
 /// non-reference raises `badarg`.
 ///
-/// DREAM does not track the references minted by [`bif_inet_monitor_1`] (it has
-/// no DOWN-on-close delivery to cancel -- see that function's bounded-gap note),
-/// so every cancel of a reference returns `false`, which is exactly OTP's
-/// "monitor not found / already cancelled" answer. A non-reference raises
-/// `badarg`, matching OTP's final clause.
+/// An active monitor owned by the caller returns `true` and is removed. An
+/// unknown, already-fired, or already-cancelled reference returns `false`. A
+/// non-reference raises `badarg`, matching OTP's final clause.
 #[dreamvm_bif_macro::bif(module = "inet", name = "cancel_monitor", arity = 1, cost = 2)]
 pub fn bif_inet_cancel_monitor_1(mref_term: Term) -> Result<Term, Exception> {
     match mref_term.view() {
-        ReprView::Ref(_) => Ok(Term::atom(crate::atoms::atom_false())),
+        ReprView::Ref(_) => {
+            let cancelled = async_bif::owning_pid_attribution().is_some_and(|watcher| {
+                crate::monitor::current_or_standalone_monitor_registry()
+                    .cancel(&mref_term, &watcher)
+            });
+            let result = if cancelled {
+                crate::atoms::atom_true()
+            } else {
+                crate::atoms::atom_false()
+            };
+            Ok(Term::atom(result))
+        }
         // OTP `cancel_monitor/1` final clause: `erlang:error(badarg, [MRef])`.
         _ => Err(badarg()),
     }
@@ -4487,10 +4529,21 @@ fn inet_info_map(is_live: bool, owner: Option<dreamvm_term::Pid>) -> Term {
 /// Whether a resource ref is one of DREAM's own sockets -- a live TCP socket,
 /// listener, or UDP socket, or a once-live handle that has since closed.
 fn is_known_socket_resource(rref: &dreamvm_term::ResourceRef) -> bool {
+    is_live_socket_resource(rref) || is_closed_handle(rref)
+}
+
+fn is_live_socket_resource(rref: &dreamvm_term::ResourceRef) -> bool {
     lookup_socket(rref).is_some()
         || lookup_listener(rref).is_some()
         || crate::udp::is_live_udp_socket(rref)
-        || is_closed_handle(rref)
+}
+
+pub(crate) fn notify_socket_down(socket_key: usize, reason: &Term) {
+    crate::monitor::current_or_standalone_monitor_registry().socket_down(socket_key, reason);
+}
+
+pub(crate) fn socket_monitor_reason(name: &str) -> Term {
+    Term::atom(name.parse().expect("socket monitor reason atom is valid"))
 }
 
 /// Mint a fresh reference for [`bif_inet_monitor_1`].
@@ -10979,8 +11032,7 @@ mod tests {
         let _ = bif_inet_close_1_inner(udp);
     }
 
-    /// `inet:cancel_monitor/1` of a reference returns `false` (DREAM does not
-    /// track these monitors, which is OTP's "monitor not found" answer); a
+    /// `inet:cancel_monitor/1` of an untracked reference returns `false`; a
     /// non-reference raises `badarg`.
     #[test]
     fn inet_cancel_monitor_ref_false_nonref_badarg() {

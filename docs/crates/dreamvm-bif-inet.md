@@ -80,8 +80,11 @@ the production ownership model.
 
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,
-ownership transfer, active delivery, and owner-exit cleanup. Both IPv4 and IPv6
-stream and datagram sockets are supported.
+ownership transfer, active delivery, socket monitoring, and owner-exit cleanup.
+`inet:monitor/1` delivers the classic
+`{'DOWN', Ref, port, Socket, Reason}` shape on explicit close or owner death;
+`inet:cancel_monitor/1` retires an active monitor. Both IPv4 and IPv6 stream
+and datagram sockets are supported.
 
 TCP framing supports raw packets; 1-, 2-, and 4-byte length prefixes; line
 mode; HTTP and HTTP header parsing; ASN.1; CDR; FCGI; TPKT; and Sun RPC. Binary
@@ -128,13 +131,15 @@ claims that the behavior is permanently out of scope.
   entry points are intercepted so ordinary `gen_tcp`, `gen_udp`, and `inet`
   use works, but user code that directly tests `is_port(Socket)` observes a
   different value.
+- Closed-handle classification currently uses the resource allocation's generic
+  closed bit. A foreign NIF resource whose implementation also closes that bit
+  can therefore be mistaken for a once-live inet socket by closed-handle query
+  paths such as `inet:monitor/1`; the marker needs an inet-specific provenance
+  check.
 - `prim_inet:open/3,4` returns `{error, eafnosupport}`. Standard OTP can create
   an inet driver socket through these functions. DREAM's native high-level
   socket operations bypass the stub, but direct and unshadowed lower-level use
   still differs.
-- `inet:monitor/1` returns a reference without installing a monitor, and
-  `inet:cancel_monitor/1` always reports `false`. Closing a socket therefore
-  does not deliver OTP's `{'DOWN', Ref, port, Socket, Reason}` message.
 - `inet:info/1` reports incomplete metadata. In particular, a listener lacks
   the `listen` state and owner link, memory and queue figures are zero, and the
   reported counters do not reflect all live socket activity.

@@ -40,6 +40,18 @@ impl Scheduler {
     /// the no-op path is correct. Called from the same exit cleanup path for all
     /// exit sub-branches.
     pub(super) fn close_owned_ports(&mut self, pid: &ErlPid) {
+        let normal = Term::atom_indexed(
+            self.env
+                .atom_table
+                .intern("normal")
+                .expect("atom table cap"),
+        );
+        self.close_owned_ports_with_reason(pid, &normal);
+    }
+
+    /// Release owned resources while preserving the process's exit reason for
+    /// classic-inet socket monitors.
+    pub(super) fn close_owned_ports_with_reason(&mut self, pid: &ErlPid, reason: &Term) {
         // Scrub any post-migration override entry for the dying pid
         // (multi-scheduler M1). The override directory maps a migrated pid to its
         // current home; on exit that mapping must go so the entry does not leak
@@ -51,23 +63,35 @@ impl Scheduler {
         self.env.migration_override.remove(pid);
 
         let term_pid = dreamvm_term::Pid::new(pid.clone());
+        // The exiting watcher cannot observe future DOWN messages. Purge its
+        // records before closing resources so self-monitors are not stranded in
+        // the VM delivery inbox.
+        self.env.inet_monitor_registry.remove_watcher(&term_pid);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let closed_ports = self.io.port_table.close_ports_for_owner(pid, &handle);
             for (port, _) in closed_ports {
                 self.kernel.table.unregister_port(&port);
             }
             // Release every socket owned by the dying process.
-            dreamvm_bif_inet::close_owned_sockets_for_owner(
+            dreamvm_bif_inet::close_owned_sockets_for_owner_with_reason(
                 &self.env.tcp_registry,
+                &self.env.inet_monitor_registry,
                 &term_pid,
                 &handle,
+                reason,
             );
             dreamvm_bif_ssl::close_owned_sockets_for_owner(
                 &self.env.tls_registry,
                 &term_pid,
                 &handle,
             );
-            dreamvm_bif_inet::close_owned_udp_for_owner(&self.env.udp_registry, &term_pid, &handle);
+            dreamvm_bif_inet::close_owned_udp_for_owner_with_reason(
+                &self.env.udp_registry,
+                &self.env.inet_monitor_registry,
+                &term_pid,
+                &handle,
+                reason,
+            );
         }
         // A raw prim_socket can be opened without a tokio runtime.
         self.env.prim_socket_registry.close_owned_by(&term_pid);

@@ -32,3 +32,28 @@ fn independent_vms_own_tcp_registries_despite_colliding_nonode_pids() {
     assert!(!Arc::ptr_eq(&a_registry, &recreated_a.tcp_registry()));
     assert!(!Arc::ptr_eq(&b_registry, &recreated_a.tcp_registry()));
 }
+
+#[test]
+fn independent_vms_own_disjoint_classic_socket_monitor_registries() {
+    let a = scheduler();
+    let b = scheduler();
+    let a_registry = a.inet_monitor_registry();
+    let b_registry = b.inet_monitor_registry();
+
+    assert!(!Arc::ptr_eq(&a_registry, &b_registry));
+
+    let sibling = a.new_sibling(SchedulerId(2));
+    assert!(Arc::ptr_eq(&a_registry, &sibling.inet_monitor_registry()));
+
+    drop(sibling);
+    drop(a);
+    let recreated_a = scheduler();
+    assert!(!Arc::ptr_eq(
+        &a_registry,
+        &recreated_a.inet_monitor_registry()
+    ));
+    assert!(!Arc::ptr_eq(
+        &b_registry,
+        &recreated_a.inet_monitor_registry()
+    ));
+}

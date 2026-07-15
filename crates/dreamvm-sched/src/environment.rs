@@ -358,6 +358,9 @@ pub struct Environment {
     /// Live TCP listener and socket resources owned by this VM.
     pub tcp_registry: Arc<dreamvm_bif_inet::TcpRegistry>,
 
+    /// Active monitors of classic TCP and UDP resources owned by this VM.
+    pub inet_monitor_registry: Arc<dreamvm_bif_inet::InetMonitorRegistry>,
+
     /// Live modern `socket` resources owned by this VM.
     pub prim_socket_registry: Arc<dreamvm_bif_inet::PrimSocketRegistry>,
 
@@ -593,6 +596,7 @@ impl Environment {
             inet_async_inbox: Arc::new(InetAsyncInbox::new()),
             udp_registry: Arc::new(dreamvm_bif_inet::UdpRegistry::new()),
             tcp_registry: Arc::new(dreamvm_bif_inet::TcpRegistry::new()),
+            inet_monitor_registry: Arc::new(dreamvm_bif_inet::InetMonitorRegistry::new()),
             prim_socket_registry: Arc::new(dreamvm_bif_inet::PrimSocketRegistry::new()),
             tls_registry: Arc::new(dreamvm_bif_ssl::TlsRegistry::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),

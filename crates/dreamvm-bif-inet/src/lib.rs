@@ -35,6 +35,7 @@ mod dispatch;
 // `function_clause`s -- this shadows the Erlang path.
 mod getifaddrs;
 mod http_parser;
+mod monitor;
 // Native `prim_net` host: the modern `net` API backend (ADR 0025). Intercepts
 // the `prim_net` public API (called cross-module from `net.erl`) so
 // `net:getaddrinfo/gethostname/getifaddrs/if_*/getservby*` work natively over
@@ -56,14 +57,17 @@ mod trap;
 pub(crate) mod udp;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use monitor::{
+    InetMonitorRegistry, clear_current_monitor_registry, set_current_monitor_registry,
+};
 pub use resource::{ListenerState, SocketState};
 pub use socket_nif::{
     PrimSocketRegistry, clear_current_prim_socket_registry, set_current_prim_socket_registry,
 };
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
-pub use tcp::close_owned_sockets_for_owner;
 pub use tcp::{TcpRegistry, clear_current_tcp_registry, set_current_tcp_registry};
+pub use tcp::{close_owned_sockets_for_owner, close_owned_sockets_for_owner_with_reason};
 // True iff the pid owns a live TCP socket or listener. The scheduler uses this
 // to keep registry-local resources on their home scheduler.
 pub use tcp::any_socket_owned_by;
@@ -85,6 +89,7 @@ pub use tcp::extract_socket_fd;
 pub use tcp::is_sync_input_message;
 // UDP equivalent of the above.
 pub use udp::close_owned_udp_for_owner;
+pub use udp::close_owned_udp_for_owner_with_reason;
 // UDP flush-predicate for gen_udp:controlling_process/2's mailbox sweep leg.
 // The interpreter drives the sweep; this predicate identifies which queued
 // messages belong to the transferred socket (OTP inet.erl:4666 udp_sync_input/2).
