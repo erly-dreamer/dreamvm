@@ -175,6 +175,11 @@ move-only and cannot be supervised. `Node::spawn_typed_gen_server` is the
 shortest anonymous form for an already-built value that needs no additional
 policy.
 
+Rust supervision uses `SupervisorSpec::intensity(max_restarts, period)` for
+restart limits. The period is a `Duration`, making the unit explicit. OTP
+allows `max_restarts` to be zero and accepts only positive, whole-second
+periods; `SupervisorSpec::validate` reports an invalid period before startup.
+
 A service that BEAM code starts through
 `dreamvm:spawn_native/2,3` also supplies a fallible constructor from its
 initialization term and registers with

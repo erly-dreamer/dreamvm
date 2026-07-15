@@ -317,7 +317,7 @@ fn one_for_all_settles_reverse_shutdown_before_forward_restart() {
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .strategy(SupervisorStrategy::OneForAll)
-                .intensity(5, 60)
+                .intensity(5, Duration::from_secs(60))
                 .children([a, b, c]),
         )
         .expect("start one_for_all tree");
@@ -374,7 +374,7 @@ fn one_for_all_restarts_non_temporary_siblings_only() {
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .strategy(SupervisorStrategy::OneForAll)
-                .intensity(5, 60)
+                .intensity(5, Duration::from_secs(60))
                 .children([permanent, transient, temporary]),
         )
         .expect("start mixed restart-kind tree");
@@ -457,7 +457,7 @@ fn rest_for_one_leaves_earlier_children_running() {
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .strategy(SupervisorStrategy::RestForOne)
-                .intensity(5, 60)
+                .intensity(5, Duration::from_secs(60))
                 .children(children),
         )
         .expect("start rest_for_one tree");
@@ -512,7 +512,7 @@ fn rest_for_one_replays_a_sibling_failure_buffered_during_shutdown() {
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .strategy(SupervisorStrategy::RestForOne)
-                .intensity(5, 60)
+                .intensity(5, Duration::from_secs(60))
                 .children(children),
         )
         .expect("start buffered-event tree");
@@ -581,7 +581,7 @@ fn timed_shutdown_escalates_before_one_for_all_restarts() {
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .strategy(SupervisorStrategy::OneForAll)
-                .intensity(5, 60)
+                .intensity(5, Duration::from_secs(60))
                 .children([a, b, c]),
         )
         .expect("start timeout tree");
@@ -638,7 +638,7 @@ fn group_restart_counts_once_against_intensity_and_then_stops() {
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .strategy(SupervisorStrategy::OneForAll)
-                .intensity(1, 60)
+                .intensity(1, Duration::from_secs(60))
                 .children([a, b]),
         )
         .expect("start intensity tree");
@@ -695,7 +695,7 @@ fn one_for_all_restarts_a_nested_process_home_tree() {
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .strategy(SupervisorStrategy::OneForAll)
-                .intensity(5, 60)
+                .intensity(5, Duration::from_secs(60))
                 .children([crashing, nested]),
         )
         .expect("start nested one_for_all tree");
@@ -747,7 +747,7 @@ fn brutal_kill_of_a_nested_supervisor_releases_its_subtree_before_restart() {
     node.spawn_supervisor_blocking(
         SupervisorSpec::new()
             .strategy(SupervisorStrategy::OneForAll)
-            .intensity(5, 60)
+            .intensity(5, Duration::from_secs(60))
             .children([trigger, nested]),
     )
     .expect("start nested brutal-kill tree");
@@ -800,7 +800,7 @@ fn timed_shutdown_of_a_nested_supervisor_escalates_the_whole_subtree() {
     node.spawn_supervisor_blocking(
         SupervisorSpec::new()
             .strategy(SupervisorStrategy::OneForAll)
-            .intensity(5, 60)
+            .intensity(5, Duration::from_secs(60))
             .children([trigger, nested]),
     )
     .expect("start nested timeout tree");

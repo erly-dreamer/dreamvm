@@ -322,7 +322,9 @@ mod tests {
         );
         let supervisor = node
             .spawn_supervisor_blocking(
-                SupervisorSpec::new().intensity(5, 60).child(child),
+                SupervisorSpec::new()
+                    .intensity(5, Duration::from_secs(60))
+                    .child(child),
             )
             .expect("start typed service under Rust supervision");
 

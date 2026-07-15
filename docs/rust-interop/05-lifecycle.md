@@ -287,6 +287,10 @@ An abnormal post-start exit follows the ordinary BEAM process rules:
 - A supervisor applies the child's configured `RestartType` and restart
   intensity.
 
+`SupervisorSpec::intensity(max_restarts, period)` takes a `Duration`. OTP
+accepts zero restarts but requires a positive whole-second period; invalid
+periods fail specification validation rather than being rounded at startup.
+
 For a transient child, `normal`, `shutdown`, and `{shutdown, _}` are graceful
 and do not trigger a restart. Use an abnormal reason from `ExitReason::stop`
 when a transient child should be restarted.

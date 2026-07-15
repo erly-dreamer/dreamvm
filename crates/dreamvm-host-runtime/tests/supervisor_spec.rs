@@ -456,7 +456,7 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
 
     let spec = SupervisorSpec::new()
         .named(atom("top_sup"))
-        .intensity(5, 60)
+        .intensity(5, Duration::from_secs(60))
         .child(registered_raw_service::<RestartWorker>(
             atom("top_worker"),
             EtfTerm::Atom(atom("top")),
@@ -511,22 +511,24 @@ fn supervised_restart_reuses_capacity_at_the_process_limit() {
 
     vm.node()
         .spawn_supervisor_blocking(
-            SupervisorSpec::new().intensity(3, 5).child(
-                Child::process(atom("capacity_child"), move || {
-                    let body_starts = Arc::clone(&factory_starts);
-                    ProcessSpec::async_task(move |mut ctx| async move {
-                        let generation = body_starts.fetch_add(1, Ordering::SeqCst);
-                        ctx.ready();
-                        if generation == 0 {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            Err(ExitReason::shutdown("restart probe".to_owned()))
-                        } else {
-                            std::future::pending::<Result<(), ExitReason>>().await
-                        }
+            SupervisorSpec::new()
+                .intensity(3, Duration::from_secs(5))
+                .child(
+                    Child::process(atom("capacity_child"), move || {
+                        let body_starts = Arc::clone(&factory_starts);
+                        ProcessSpec::async_task(move |mut ctx| async move {
+                            let generation = body_starts.fetch_add(1, Ordering::SeqCst);
+                            ctx.ready();
+                            if generation == 0 {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                Err(ExitReason::shutdown("restart probe".to_owned()))
+                            } else {
+                                std::future::pending::<Result<(), ExitReason>>().await
+                            }
+                        })
                     })
-                })
-                .restart(RestartType::Permanent),
-            ),
+                    .restart(RestartType::Permanent),
+                ),
         )
         .expect("supervisor and first child exactly fill the process limit");
 
@@ -548,26 +550,28 @@ fn supervised_restart_starts_with_fresh_pending_message_accounting() {
     let supervisor = vm
         .node()
         .spawn_supervisor_blocking(
-            SupervisorSpec::new().intensity(3, 5).child(
-                Child::process(atom("pending_child"), move || {
-                    let starts = Arc::clone(&factory_starts);
-                    let release_first = Arc::clone(&factory_release);
-                    ProcessSpec::async_task(move |mut ctx| async move {
-                        let generation = starts.fetch_add(1, Ordering::SeqCst);
-                        ctx.ready();
-                        if generation == 0 {
-                            while !release_first.load(Ordering::SeqCst) {
-                                tokio::time::sleep(Duration::from_millis(5)).await;
+            SupervisorSpec::new()
+                .intensity(3, Duration::from_secs(5))
+                .child(
+                    Child::process(atom("pending_child"), move || {
+                        let starts = Arc::clone(&factory_starts);
+                        let release_first = Arc::clone(&factory_release);
+                        ProcessSpec::async_task(move |mut ctx| async move {
+                            let generation = starts.fetch_add(1, Ordering::SeqCst);
+                            ctx.ready();
+                            if generation == 0 {
+                                while !release_first.load(Ordering::SeqCst) {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Err(ExitReason::shutdown("restart probe".to_owned()))
+                            } else {
+                                std::future::pending::<Result<(), ExitReason>>().await
                             }
-                            Err(ExitReason::shutdown("restart probe".to_owned()))
-                        } else {
-                            std::future::pending::<Result<(), ExitReason>>().await
-                        }
+                        })
+                        .pending_work_limits(pending_limits)
                     })
-                    .pending_work_limits(pending_limits)
-                })
-                .restart(RestartType::Permanent),
-            ),
+                    .restart(RestartType::Permanent),
+                ),
         )
         .expect("supervisor starts its first child");
 
@@ -638,7 +642,7 @@ fn tree_knobs_map_to_otp_values() {
         default_tree.restart_strategy(),
         SupervisorStrategy::OneForOne
     );
-    assert_eq!(default_tree.intensity_bounds(), (1, 5));
+    assert_eq!(default_tree.intensity_bounds(), (1, Duration::from_secs(5)));
     assert_eq!(default_tree.auto_shutdown_policy(), AutoShutdown::Never);
     assert!(default_tree.name().is_none());
 
@@ -646,9 +650,9 @@ fn tree_knobs_map_to_otp_values() {
     let tuned_tree = SupervisorSpec::new()
         .named(atom("sup"))
         .strategy(SupervisorStrategy::RestForOne)
-        .intensity(7, 11)
+        .intensity(7, Duration::from_secs(11))
         .auto_shutdown(AutoShutdown::AllSignificant);
-    assert_eq!(tuned_tree.intensity_bounds(), (7, 11));
+    assert_eq!(tuned_tree.intensity_bounds(), (7, Duration::from_secs(11)));
     assert_eq!(
         tuned_tree.auto_shutdown_policy(),
         AutoShutdown::AllSignificant
@@ -658,6 +662,41 @@ fn tree_knobs_map_to_otp_values() {
         tuned_tree.restart_strategy(),
         SupervisorStrategy::RestForOne
     );
+}
+
+#[test]
+fn zero_restart_intensity_is_valid() {
+    let tree = SupervisorSpec::new().intensity(0, Duration::from_secs(1));
+
+    assert_eq!(tree.intensity_bounds(), (0, Duration::from_secs(1)));
+    tree.validate().expect("OTP accepts zero restart intensity");
+}
+
+#[test]
+fn zero_restart_period_is_rejected() {
+    let err = SupervisorSpec::new()
+        .intensity(1, Duration::ZERO)
+        .validate()
+        .expect_err("OTP requires a positive restart period");
+
+    assert!(matches!(
+        err,
+        SpecError::InvalidRestartPeriod { period } if period == Duration::ZERO
+    ));
+}
+
+#[test]
+fn fractional_restart_period_is_rejected() {
+    let period = Duration::from_millis(1_500);
+    let err = SupervisorSpec::new()
+        .intensity(1, period)
+        .validate()
+        .expect_err("OTP accepts only whole-second restart periods");
+
+    assert!(matches!(
+        err,
+        SpecError::InvalidRestartPeriod { period: got } if got == period
+    ));
 }
 
 // Invalid trees fail validation before startup.

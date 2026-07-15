@@ -128,6 +128,7 @@ move once. Return fresh state from the child factory:
 
 ```rust,ignore
 use dreamvm_native::process::{Child, ServiceSpec, SupervisorSpec};
+use std::time::Duration;
 
 let counter = Child::service(
     // The supervisor's id and the process's registered name serve different
@@ -140,7 +141,7 @@ let supervisor = node
     .spawn_supervisor(
         SupervisorSpec::new()
             .named(atom("counter_supervisor"))
-            .intensity(3, 60)
+            .intensity(3, Duration::from_secs(60))
             .child(counter),
     )
     .await?;
@@ -166,6 +167,7 @@ fresh process body because the body closure is consumed when it starts:
 
 ```rust,ignore
 use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
+use std::time::Duration;
 
 let worker = Child::process(atom("worker"), || {
     ProcessSpec::async_task(|mut ctx| async move {
@@ -182,7 +184,7 @@ let supervisor = node
     .spawn_supervisor(
         SupervisorSpec::new()
             .named(atom("worker_supervisor"))
-            .intensity(3, 60)
+            .intensity(3, Duration::from_secs(60))
             .child(worker),
     )
     .await?;

@@ -409,12 +409,16 @@ fn supervised_service_restarts_with_fresh_state_and_retains_its_spec() {
     )
     .registered(name.clone())
     .pending_work_limits(policy);
-    let supervisor =
-        vm.node()
-            .spawn_supervisor_blocking(SupervisorSpec::new().intensity(3, 5).child(
-                Child::service(atom("service_slot"), service).restart(RestartType::Permanent),
-            ))
-            .expect("start service tree");
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new()
+                .intensity(3, Duration::from_secs(5))
+                .child(
+                    Child::service(atom("service_slot"), service).restart(RestartType::Permanent),
+                ),
+        )
+        .expect("start service tree");
 
     wait_until(
         || hibernations.load(Ordering::SeqCst) >= 1,
@@ -980,9 +984,14 @@ fn supervised_hibernating_async_service_restarts_with_fresh_state() {
     .registered(name.clone());
     let supervisor = vm
         .node()
-        .spawn_supervisor_blocking(SupervisorSpec::new().intensity(3, 5).child(
-            Child::service(atom("async_service_slot"), service).restart(RestartType::Permanent),
-        ))
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new()
+                .intensity(3, Duration::from_secs(5))
+                .child(
+                    Child::service(atom("async_service_slot"), service)
+                        .restart(RestartType::Permanent),
+                ),
+        )
         .expect("start async service tree");
 
     wait_until(

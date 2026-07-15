@@ -77,7 +77,7 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     let supervisor = node.spawn_supervisor_blocking(
         SupervisorSpec::new()
             .named(atom("job_supervisor"))
-            .intensity(3, 60),
+            .intensity(3, Duration::from_secs(60)),
     )?;
     let first_worker = supervisor.start_child_blocking(worker)?;
 

@@ -298,6 +298,10 @@ supervisors. `Child::service` accepts a `ServiceSpec`; `Child::process` accepts
 a factory for fresh `ProcessSpec` values. DREAM invokes those factories for the
 initial start and every restart, so typed services, raw services, and process
 homes receive fresh state while retaining their configured policy.
+`SupervisorSpec::intensity(max_restarts, period)` takes a `Duration`. OTP
+allows zero restarts but requires the period to be a positive whole number of
+seconds; validation reports `SpecError::InvalidRestartPeriod` before DREAM
+lowers that duration to OTP's integer-seconds representation.
 `SupervisorSpec::pending_work_limits` applies only to the supervisor process.
 Each child keeps the policy from its own `ServiceSpec` or `ProcessSpec` across
 initial start, dynamic start, nested lowering, and restart.

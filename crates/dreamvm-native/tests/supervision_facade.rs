@@ -142,7 +142,7 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .named(atom("doubler_sup"))
-                .intensity(5, 60)
+                .intensity(5, Duration::from_secs(60))
                 .child(child),
         )
         .expect("start supervisor through Node");
@@ -213,7 +213,7 @@ fn async_and_fiber_process_specs_are_restartable_children() {
     let _supervisor = node
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
-                .intensity(5, 60)
+                .intensity(5, Duration::from_secs(60))
                 .children([async_child, fiber_child]),
         )
         .expect("start mixed-home supervisor");

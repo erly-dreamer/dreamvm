@@ -26,6 +26,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dreamvm_process::PendingWorkLimits;
 use dreamvm_sched::{ChildSpawnError, Scheduler};
@@ -50,7 +51,7 @@ type RuntimeChildFactory =
 /// OTP `?default_flags` restart intensity (`supervisor.erl:444`): at most 1
 /// restart in a 5-second window.
 const DEFAULT_MAX_RESTARTS: u32 = 1;
-const DEFAULT_MAX_SECONDS: u64 = 5;
+const DEFAULT_RESTART_PERIOD: Duration = Duration::from_secs(5);
 
 /// OTP default child shutdown for a `worker` (`supervisor.erl:267`): 5000ms
 /// then escalate to `kill`. A `supervisor` child defaults to `infinity`
@@ -85,10 +86,17 @@ impl SupervisorStrategy {
 
 /// Why a [`SupervisorSpec`] was invalid or could not start.
 ///
-/// The significant-child and duplicate-id variants mirror OTP's child-spec
-/// validation.
+/// Restart-period, significant-child, and duplicate-id variants mirror OTP's
+/// supervisor and child-spec validation.
 #[derive(Debug, Error)]
 pub enum SpecError {
+    /// OTP requires the restart period to be a positive integer number of
+    /// seconds (`supervisor.erl` `validPeriod`).
+    #[error("restart period must be a positive whole number of seconds, got {period:?}")]
+    InvalidRestartPeriod {
+        /// The period supplied to [`SupervisorSpec::intensity`].
+        period: Duration,
+    },
     /// Two children in one supervisor share an id. OTP requires unique child
     /// ids (`supervisor.erl` `check_startspec` -> `already_present`).
     #[error("duplicate child id `{}` in supervisor spec", id.as_str())]
@@ -370,7 +378,7 @@ pub struct SupervisorSpec {
     name: Option<Atom>,
     strategy: SupervisorStrategy,
     max_restarts: u32,
-    max_seconds: u64,
+    restart_period: Duration,
     auto_shutdown: AutoShutdown,
     pending_work_limits: PendingWorkLimits,
     children: Vec<Child>,
@@ -391,7 +399,7 @@ impl SupervisorSpec {
             name: None,
             strategy: SupervisorStrategy::OneForOne,
             max_restarts: DEFAULT_MAX_RESTARTS,
-            max_seconds: DEFAULT_MAX_SECONDS,
+            restart_period: DEFAULT_RESTART_PERIOD,
             auto_shutdown: AutoShutdown::Never,
             pending_work_limits: PendingWorkLimits::new(),
             children: Vec::new(),
@@ -411,10 +419,14 @@ impl SupervisorSpec {
     }
 
     /// Set the restart intensity: at most `max_restarts` restarts within
-    /// `max_seconds`. Defaults to OTP's 1-in-5.
-    pub fn intensity(mut self, max_restarts: u32, max_seconds: u64) -> Self {
+    /// `period`. Defaults to OTP's 1-in-5-seconds.
+    ///
+    /// OTP accepts zero restarts but requires `period` to be a positive whole
+    /// number of seconds. [`Self::validate`] reports an invalid period before
+    /// the tree starts.
+    pub fn intensity(mut self, max_restarts: u32, period: Duration) -> Self {
         self.max_restarts = max_restarts;
-        self.max_seconds = max_seconds;
+        self.restart_period = period;
         self
     }
 
@@ -450,9 +462,9 @@ impl SupervisorSpec {
         self.name.as_ref()
     }
 
-    /// The restart-intensity bounds `(max_restarts, max_seconds)`.
-    pub fn intensity_bounds(&self) -> (u32, u64) {
-        (self.max_restarts, self.max_seconds)
+    /// The restart-intensity bounds `(max_restarts, period)`.
+    pub fn intensity_bounds(&self) -> (u32, Duration) {
+        (self.max_restarts, self.restart_period)
     }
 
     /// The configured named-child restart strategy.
@@ -470,9 +482,16 @@ impl SupervisorSpec {
     /// the same validation first. Validation recurses into nested supervisors,
     /// so a bad grandchild fails the whole tree.
     ///
-    /// Rejects duplicate child ids and the two `significant` bad-combinations
-    /// (`supervisor.erl:2207-2210`).
+    /// Rejects a zero or fractional-second restart period, duplicate child ids,
+    /// and the two `significant` bad-combinations
+    /// (`supervisor.erl:2207-2210`). Zero restart intensity is valid.
     pub fn validate(&self) -> Result<(), SpecError> {
+        if self.restart_period.is_zero() || self.restart_period.subsec_nanos() != 0 {
+            return Err(SpecError::InvalidRestartPeriod {
+                period: self.restart_period,
+            });
+        }
+
         let mut seen: HashSet<&Atom> = HashSet::new();
         for child in &self.children {
             if !seen.insert(&child.spec.id) {
@@ -511,6 +530,7 @@ impl SupervisorSpec {
         scope: VmScopeId,
     ) -> Result<StartedSupervisor, SpecError> {
         self.validate()?;
+        let max_seconds = self.restart_period.as_secs();
         let children = self.lower_children(runtime, Arc::clone(&thread_pool), scope);
         let dynamic_runtime = runtime.clone();
         let dynamic_thread_pool = Arc::clone(&thread_pool);
@@ -522,7 +542,7 @@ impl SupervisorSpec {
             self.name.clone(),
             self.strategy.into_core(),
             self.max_restarts,
-            self.max_seconds,
+            max_seconds,
             self.auto_shutdown,
             children,
             runtime,
