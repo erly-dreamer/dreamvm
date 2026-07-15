@@ -14,7 +14,7 @@ use erly_symbols::{Atom, Pid, Ref};
 ///
 /// Each variant corresponds to one OTP io request shape that this host
 /// handles. Unrecognised shapes are surfaced as [`IoRequest::Other`] so the
-/// consumer can observe them.
+/// caller can observe them.
 ///
 /// # OTP references
 ///
@@ -68,7 +68,7 @@ pub enum IoRequest {
     ///
     /// The `requests` field holds the decoded sub-requests. The host calls
     /// `IoSink::handle` for each sub-request individually (not once for the
-    /// `Requests` variant itself) and stops at the first failure. Consumer
+    /// `Requests` variant itself) and stops at the first failure. Caller
     /// sinks therefore see individual `PutChars` / `Other` events, not a
     /// single `Requests` event.
     Requests {
@@ -77,7 +77,7 @@ pub enum IoRequest {
     },
     /// An io request shape this decoder does not recognise.
     ///
-    /// The raw OTP term is preserved for consumer inspection. The host
+    /// The raw OTP term is preserved for caller inspection. The host
     /// replies `{error, request}` for these.
     Other(Term),
 }

@@ -16,7 +16,7 @@
 //!   [`drive_pending`](SupervisorHost::drive_pending)) that own the
 //!   `AsyncMailbox::recv` await and the shutdown deadline clock.
 //!
-//! Bring-your-own-substrate consumers link
+//! Bring-your-own-substrate callers link
 //! [`erly_supervisor_host_core`] directly.
 //!
 //! ## Quick start
@@ -228,7 +228,7 @@ impl ChildSpec {
 /// [`RestartStrategy::SimpleOneForOne`] the shared dynamic spec's starter is
 /// held separately (the OTP shared-spec semantics).
 ///
-/// The supervisor does not own a task; the consumer drives it from their own
+/// The supervisor does not own a task; the caller drives it from their own
 /// async loop via [`handle_mailbox_event`](Self::handle_mailbox_event) +
 /// [`drive_retries`](Self::drive_retries).
 pub struct SupervisorHost {
@@ -499,7 +499,7 @@ impl SupervisorHost {
     /// Process one driver-fed [`SubstrateEvent`].
     ///
     /// Lower-level than [`handle_mailbox_event`](Self::handle_mailbox_event):
-    /// the consumer constructs the [`SubstrateEvent`] (e.g. when driving the
+    /// the caller constructs the [`SubstrateEvent`] (e.g. when driving the
     /// supervisor over a custom event source).
     pub async fn handle_event(
         &mut self,

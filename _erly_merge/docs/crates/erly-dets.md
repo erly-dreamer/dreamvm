@@ -22,7 +22,7 @@ analysers, cluster explorers, mnesia migration validators,
 forensic tools -- reaches for "open this file, give me the
 tuples" as the first hour of work. The OTP-side path is
 `dets:open_file/2` followed by `dets:traverse/2`; programmatic
-Rust consumers want a value-shaped iterator, not a subprocess.
+Rust callers want a value-shaped iterator, not a subprocess.
 
 References:
 `~/github/erlang/otp/lib/stdlib/src/dets_v9.erl` (the v9 layout
@@ -47,7 +47,7 @@ sorted-by-key TOML of decoded tuples per fixture.
 A single crate exposing one parser entry point and one typed
 value with a small set of accessors. The parser is sans-io:
 byte slice in, typed value out. Random-access patterns over
-multi-gigabyte DETS files are served by the consumer mmap'ing
+multi-gigabyte DETS files are served by the caller mmap'ing
 the file and passing a slice; the crate itself performs no I/O.
 
 ### Public API
@@ -78,7 +78,7 @@ impl<'a> DetsFile<'a> {
     pub fn header(&self) -> &DetsHeader;
 
     /// The underlying byte slice, returned at the original
-    /// borrow lifetime. Consumers that want to render raw
+    /// borrow lifetime. Callers that want to render raw
     /// regions alongside parsed values (forensic tools,
     /// hex-dumpers, region annotators) reach for this.
     pub fn bytes(&self) -> &'a [u8];
@@ -91,7 +91,7 @@ impl<'a> DetsFile<'a> {
     /// - *Object-level errors* (`ObjectOverflow`, `Etf`,
     ///   `ObjectNotTuple`, `KeyposOutOfRange`) are yielded as
     ///   `Err` for the offending object and iteration continues
-    ///   with the next slot. Consumers decide whether to halt.
+    ///   with the next slot. Callers decide whether to halt.
     /// - *Collection-level errors* (`PointerOutOfRange`,
     ///   `CollectionOverflow`, and other framing failures from
     ///   `decode_collection`) yield an `Err` for the offending
@@ -100,7 +100,7 @@ impl<'a> DetsFile<'a> {
     ///   so one bad pointer does not implicate later slots. This
     ///   mirrors OTP `dets_v9.erl::bin2objs2`, which processes
     ///   each slot's chain to exhaustion regardless of failures
-    ///   in other slots. Consumers that prefer to halt on the
+    ///   in other slots. Callers that prefer to halt on the
     ///   first error can `take_while(Result::is_ok)` or similar.
     pub fn objects(&self)
         -> impl Iterator<Item = Result<DetsObject, DetsError>> + '_;
@@ -173,7 +173,7 @@ pub struct DetsHeader {
 }
 
 /// Closed-properly flag from the header. The file is rejected
-/// at parse time when `NotProperlyClosed`; consumers that want
+/// at parse time when `NotProperlyClosed`; callers that want
 /// to inspect a possibly-corrupt file call
 /// [`parse_permissive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +213,7 @@ pub enum HashMethod {
 /// conditions, AND silently bypasses the MD5 digest check on the
 /// 156-byte digested header span (OTP's `has_md5` validation in
 /// `dets_v9.erl:515-534`). Returns the same [`DetsFile`] shape;
-/// consumer inspects `header().closed_properly` to discover the
+/// caller inspects `header().closed_properly` to discover the
 /// `NotProperlyClosed` condition and can re-run
 /// [`DetsFile::verify_header_md5`] manually if a deferred MD5
 /// check is wanted. Iteration may surface partial collections at
@@ -253,7 +253,7 @@ pub enum DetsError {
     InvalidClosedFlag { code: u32 },
     /// `closed_properly` flag was zero. Strict parser rejects;
     /// permissive parser surfaces.
-    #[error("DETS file was not closed properly (consumer \
+    #[error("DETS file was not closed properly (caller \
              may retry with parse_permissive)")]
     NotClosed,
     /// Header trailer self-consistency check failed: the
@@ -403,11 +403,11 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
 
 - **Writing.** v0.1 is read-only. Writing DETS files requires
   buddy-system allocation and incremental flushes that have
-  no consumer in this toolbox; rebuilding via OTP and re-
+  no caller in this toolbox; rebuilding via OTP and re-
   reading is the right shape for analysis tools.
 - **Repair.** OTP rewrites `NOT_PROPERLY_CLOSED` files in
   place. Sans-io discipline forbids in-place rewrites.
-  Consumers wanting repair drive `dets:open_file/2` against
+  Callers wanting repair drive `dets:open_file/2` against
   a real OTP node (which performs the repair) and re-read
   the cleaned file with this crate.
 - **DETS v8 file-format version.** No code path in OTP 24+
@@ -420,7 +420,7 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
 - **Hash-function reproduction.** `phash` and `phash2` are
   Erlang-emulator-internal functions; reproducing them
   faithfully is non-trivial. v0.1 enumerates all objects;
-  consumers needing key lookup either filter the iterator or
+  callers needing key lookup either filter the iterator or
   reach for `dets:lookup/2` against a live OTP node.
   Deferred entry below carries the engineering reason.
 - **Mnesia `.DCL` files.** Disk-log on-disk format. Belongs
@@ -446,14 +446,14 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
   `parse_permissive` accepts a `NotProperlyClosed` flag or a
   trailer mismatch, v0.1 silently allows iteration without
   flagging the condition through the iterator surface.
-  Consumers that want to know whether the parse was strict
+  Callers that want to know whether the parse was strict
   vs permissive inspect `header().closed_properly` and
   recompute the trailer themselves. *Engineering reason:*
   emitting warnings via the iterator requires either (a)
   injecting an extra `Result::Err` item at iteration start,
   which mixes cardinality of "objects" with "diagnostics", or
   (b) a parallel `warnings()` accessor on `DetsFile`.
-  Choosing between them needs a real consumer's read pattern;
+  Choosing between them needs a real caller's read pattern;
   v0.1 keeps the surface tight.
 - **Lookup by key.** A `lookup(&self, key: &Term)
   -> Result<Vec<Term>, DetsError>` API is in domain. v0.1
@@ -465,9 +465,9 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
   hash with specific mixing constants;
   `dets_v9.erl::slot_position` is the canonical slot
   derivation). v0.1 ships full traversal which covers every
-  consumer use case at correctness cost; lookup is a
+  caller use case at correctness cost; lookup is a
   performance optimisation that earns its place when a
-  consumer surfaces a workload where iteration is too slow.
+  caller surfaces a workload where iteration is too slow.
 - **Free-list parsing.** The buddy-system free-lists section
   (between the segment region and the trailer) carries the
   allocator state. v0.1 ignores it -- traversal does not
@@ -476,12 +476,12 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
   collections, which the slot table reaches directly.
 - **Streaming `parse(&mut Read)`.** A streaming-read variant
   that does not require the file to fit in memory has clear
-  shape but no v0.1 consumer. *Engineering reason:* the
+  shape but no v0.1 caller. *Engineering reason:* the
   layout requires random access (header at front, slots in
   the middle, trailer at end); streaming is implementable
   via a buffered reader with seeking but adds an I/O API to
-  a sans-io crate. Consumers with > RAM files mmap; a
-  read-from-stream variant lands when a consumer cannot mmap
+  a sans-io crate. Callers with > RAM files mmap; a
+  read-from-stream variant lands when a caller cannot mmap
   (e.g. piped input) and articulates a workload.
 - **Criterion benchmarks.** Per the stewardship deferred-
   benchmark pattern. *Engineering reason:* DETS reads are
@@ -489,7 +489,7 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
   inspecting state once, forensic snapshot import once per
   case). Workload-budget framing in *Performance budget*
   below establishes the bar; benchmarks land when a
-  consumer's workload says they need to.
+  caller's workload says they need to.
 
 ## Definition of done for v0.1
 
@@ -599,24 +599,24 @@ Sans-io per ADR 0002. Pure data + parser. No salsa
    strict (rejects `NotProperlyClosed`) and offers
    `parse_permissive` as the opt-in. The alternative is
    `parse` always returns `Ok` with the status surfaced and
-   consumers branch. The strict default mirrors OTP's
+   callers branch. The strict default mirrors OTP's
    `dets:open_file/2`, which refuses to open a not-properly-
-   closed file without `repair => force`. If a real consumer
+   closed file without `repair => force`. If a real caller
    surfaces a workload where most files in their corpus are
    in-progress writes (e.g. crash-snapshot inspection), we
    loosen to surface-by-default.
 2. **`DetsObject` shape vs raw `Term` iterator.** v0.1
    surfaces a `(key, object)` pair extracted via `keypos`.
    A simpler alternative is to return the raw `Term` and let
-   the consumer extract. The pair shape is ergonomic for the
+   the caller extract. The pair shape is ergonomic for the
    common "filter by key" pattern; the raw shape is one
    less abstraction. This is reversible -- promoting
    `DetsObject` to public-only or demoting to a `terms()`
-   method as well -- and lands when a second consumer
+   method as well -- and lands when a second caller
    surfaces.
 3. **Linear hashing's `n`/`m`/`next` exposure.** v0.1
    surfaces all three on `DetsHeader` since they're free
-   information consumers may want for correctness checks
+   information callers may want for correctness checks
    (e.g. "does this file's slot count match the configured
    minimum?"). If a future API takes a higher-level
    `slot_count() -> u32` accessor, we keep the raw fields
@@ -641,9 +641,9 @@ Four load-bearing decisions:
 - **Pair `(key, object)` instead of raw tuples.** DETS's
   on-disk model already separates the key-prefixed
   collection from the per-object body; surfacing the pair
-  matches the on-disk shape. Consumers that want the raw
+  matches the on-disk shape. Callers that want the raw
   tuple call `obj.object` directly.
 - **Strict default + permissive opt-in.** Mirrors OTP's
   default. `parse_permissive` is named the same way OTP
   names its `repair => force` opt-in: explicit, asks the
-  consumer to acknowledge the risk.
+  caller to acknowledge the risk.

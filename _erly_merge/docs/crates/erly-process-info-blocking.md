@@ -22,7 +22,7 @@ owns the connection-driving wrapper:
 - `ProcessInfoClient::with_adapter(adapter, rpc, peer_info)` --
   ADR-0024 constructor for sharing an existing adapter across
   multiple BIF families or wiring a non-default transport (TLS,
-  bespoke). Bypasses `connect` when the consumer already holds
+  bespoke). Bypasses `connect` when the caller already holds
   an authenticated adapter + Rpc; useful for multi-family
   wrappers that chain several client constructors on a single
   connection. Also the entry point tests use to drive the
@@ -35,7 +35,7 @@ owns the connection-driving wrapper:
   `Node::start_process_info_blocking` borrows a real local pid
   from the Node's `ProcessRegistry`, wires this client to the
   Node-owned adapter, and returns `(ProcessInfoClient, Pid)` so
-  the consumer can `recv` on the mailbox. See
+  the caller can `recv` on the mailbox. See
   *Identity sources* below.
 - Three typed methods (`info`, `info_items`, `list_processes`)
   each calling the sans-io sibling's encoder, driving the RPC
@@ -47,12 +47,12 @@ owns the connection-driving wrapper:
   Includes `BadRpc` lifted from the codec for top-level visibility.
 - **Async sibling.** Lives in `erly-process-info-tokio`, which has
   shipped and provides the async surface for long-running server
-  consumers that need non-blocking I/O (per ADR 0028).
+  callers that need non-blocking I/O (per ADR 0028).
 
 Tool builders that want only the encoders / decoders without
 the I/O stack compose against `erly-process-info` directly;
 the cluster-toolkit `erly-cluster::process` (chunk 2 of
-cluster consolidation) is the canonical sans-io consumer.
+cluster consolidation) is the canonical sans-io caller.
 
 Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl`.
 
@@ -70,21 +70,21 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   peer, serves only as the originator-slot value the wire
   format demands, and inherits the `block_call` Gleader
   divergence (see `docs/by-design.md`). Mode-A initiator-only
-  consumers with no `erly-node-blocking` use this path. This is the
+  callers with no `erly-node-blocking` use this path. This is the
   only constructor shipping today.
 
 - **Node-bound** (`Node::start_process_info_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025 -- the representative
   Node-hosted `-blocking` family).
-  When a consumer is running a `erly_node_blocking::Node`, the
+  When a caller is running a `erly_node_blocking::Node`, the
   Node-bound constructor borrows a real local pid from the
   Node's `ProcessRegistry`, binds this client to it, and
-  returns the pid to the consumer so they can `recv` on the
+  returns the pid to the caller so they can `recv` on the
   mailbox. Reply routing lands in a real mailbox;
   `group_leader: self_pid` becomes meaningful (IO arrives as
   messages, not silent drops); peer-side
   `process_info(Pid, ...)` sees a real live pid. Lands when
-  the first Node-hosted consumer materialises (likely Wave-4
+  the first Node-hosted caller materialises (likely Wave-4
   alongside `erly-node-blocking`'s buildout).
 
 The two constructors share the rest of the public surface; the
@@ -130,7 +130,7 @@ What this crate adds on top of the codec:
 - **Streaming `list_processes`.** Cluster-of-thousands
   workloads may want sharded enumeration via
   `erlang:processes_iterator/0`. *Engineering reason:* no
-  consumer profile yet; the all-at-once form is fine for
+  caller profile yet; the all-at-once form is fine for
   small / medium nodes.
 
 ## Definition of done for v0.1
@@ -175,7 +175,7 @@ Benchmarks deferred-with-trigger per ADR 0015.
 ## Runtime stance
 
 `Send` (the underlying `DistConnection` is `Send`); `!Sync`
-(one consumer per connection -- `&mut self` on every call; share
+(one caller per connection -- `&mut self` on every call; share
 across threads by wrapping in a `Mutex`).
 
 ## Open questions

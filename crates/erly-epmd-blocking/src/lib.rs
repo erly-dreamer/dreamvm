@@ -93,7 +93,7 @@ use erly_epmd::{
     encode_kill, encode_names, encode_port_please, encode_register,
 };
 
-// Re-export wire types and negotiation helpers so consumers do not need to add
+// Re-export wire types and negotiation helpers so callers do not need to add
 // erly-epmd as a direct dependency just to work with the typed responses.
 pub use erly_epmd::{
     KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, OUR_DIST_HIGH,
@@ -459,7 +459,7 @@ impl EpmdRegistration {
     ///
     /// Returns `Ok(true)` if the socket is still alive, `Ok(false)` if the
     /// daemon closed it (node is no longer registered). Does **not**
-    /// reconnect; reconnect policy is the consumer's choice.
+    /// reconnect; reconnect policy is the caller's choice.
     ///
     /// Uses a 1-byte `peek` with a near-zero read timeout to avoid blocking.
     /// Restores the original read timeout on exit.

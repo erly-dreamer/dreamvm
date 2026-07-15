@@ -25,7 +25,7 @@ use crate::{Language, cst::build_green_tree, span::ByteRange};
 /// the live tree-sitter tree so callers can perform incremental re-parses via
 /// [`tree_sitter::Tree::edit`] + [`parse_with_options`].
 ///
-/// Consumers wanting a hashable/comparable parse result (e.g. for memoisation)
+/// Callers wanting a hashable/comparable parse result (e.g. for memoisation)
 /// should compare on `green` and `kind_strings`, since `tree_sitter::Tree` is
 /// `!PartialEq`.
 pub struct ParsedSource {
@@ -33,14 +33,14 @@ pub struct ParsedSource {
     /// The original source text. `Arc<str>` so callers can hold references
     /// without copying.
     pub source: Arc<str>,
-    /// The live tree-sitter tree. Kept so consumers can do incremental
+    /// The live tree-sitter tree. Kept so callers can do incremental
     /// re-parses (`tree_sitter::Tree::edit` plus [`parse_with_options`]).
     pub tree: tree_sitter::Tree,
     /// Rowan green-tree mirror of the tree-sitter parse. Walk via
     /// `rowan::SyntaxNode::new_root(parsed.green.clone())`.
     pub green: rowan::GreenNode,
     /// Tree-sitter `kind` strings in pre-order traversal order, parallel to
-    /// the green tree's nodes. Consumers that want grammar-level classification
+    /// the green tree's nodes. Callers that want grammar-level classification
     /// beyond [`crate::SyntaxKind`]'s opaque hash can match on these strings.
     ///
     /// Synthetic `"$gap"` entries appear for source bytes not assigned to any
@@ -58,7 +58,7 @@ pub struct ParsedSource {
 pub struct ParseError {
     /// Byte range of the error in the source.
     pub span: ByteRange,
-    /// Short human-readable description. Not a stable API surface; consumers
+    /// Short human-readable description. Not a stable API surface; callers
     /// must not parse this string.
     pub message: String,
 }

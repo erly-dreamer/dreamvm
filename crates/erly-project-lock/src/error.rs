@@ -1,6 +1,6 @@
 //! Error type for `erly-project-lock`.
 //!
-//! All variants carry enough context for a consumer to locate the problem
+//! All variants carry enough context for a caller to locate the problem
 //! in the source file. Parsers never panic on user-supplied input; every
 //! structural problem surfaces as one of these variants.
 

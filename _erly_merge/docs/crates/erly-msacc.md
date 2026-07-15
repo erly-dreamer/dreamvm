@@ -22,7 +22,7 @@ term, or a pre-decoded `erly_etf::Term`) into typed
 
 This is the fourth profiler-format crate, completing the
 eprof / fprof / cprof / msacc family. Forcing function:
-consumers building thread-state regression detectors,
+callers building thread-state regression detectors,
 scheduler-pressure dashboards, or per-state busy-wait audits
 want to read archived msacc outputs without re-running msacc or
 driving an Erlang shell.
@@ -264,13 +264,13 @@ parser does not range-check them.
   9.5).
 - **Pretty-printing.** msacc's own `print/1,2,3` produces a
   tabular representation; that is presentation work and lives
-  at the consumer.
+  at the caller.
 - **`msacc:to_file/1` text format.** msacc's text dump uses
   `io_lib:format("~p.~n", ...)` and `file:consult/1` for
   read-back. Decoding requires an Erlang term-text parser
   (`erly-erl-term` could be added as a dep), and the format
   is rarely persisted -- ETF is the dominant carry-on-wire
-  shape. Out-of-domain at v0.1; may revisit if a consumer
+  shape. Out-of-domain at v0.1; may revisit if a caller
   surfaces.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not log.
@@ -281,7 +281,7 @@ parser does not range-check them.
   two msacc captures (per-state delta-microseconds, per-thread
   busy-wait drift) is the natural follow-on. *Engineering
   reason:* not earned at v0.1; a `erly-msacc-diff` view-crate
-  is the right shape but waits for a consumer's diff semantics
+  is the right shape but waits for a caller's diff semantics
   (paired-by-id vs aggregated-across-types) to be concrete.
 - **Criterion benchmarks.** Per the deferred-benchmark pattern.
   *Engineering reason:* parse cost is dominated by ETF decode
@@ -418,7 +418,7 @@ call site, not persisted.
   percentages in a microseconds-shaped field). The
   `MsaccCounter` enum keeps the shapes honest.
 - **`Vec<(MsaccState, MsaccCounter)>` rather than HashMap.**
-  Order from the source term is preserved. A consumer that
+  Order from the source term is preserved. A caller that
   needs constant-time lookup builds a HashMap themselves.
 - **`u64` for microseconds.** `non_neg_integer()` has no upper
   bound in Erlang; `u64` accommodates a thread that has been

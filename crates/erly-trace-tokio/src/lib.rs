@@ -129,12 +129,12 @@ pub use erly_trace_blocking::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 pub use erly_trace_events::TraceEvent;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

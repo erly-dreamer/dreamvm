@@ -32,7 +32,7 @@ pub type ChunkId = [u8; 4];
 /// by OTP 20-or-earlier carry the legacy latin-1 `Atom` chunk instead.
 ///
 /// Both are decoded transparently, but the variant is reported so a
-/// consumer can apply C BEAM's policy. The C BEAM loader **rejects** a
+/// caller can apply C BEAM's policy. The C BEAM loader **rejects** a
 /// file that has only the obsolete `Atom` chunk: `beamfile_read` sets
 /// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE` when the `AtU8` chunk is absent and
 /// the `Atom` chunk is present, and `beam_load.c` turns that into the load
@@ -44,7 +44,7 @@ pub type ChunkId = [u8; 4];
 /// verified against OTP 29.
 ///
 /// This crate surfaces the variant as a fact and does not enforce a policy.
-/// A consumer matching C BEAM rejects when
+/// A caller matching C BEAM rejects when
 /// [`atom_encoding`](ParsedBeam::atom_encoding) returns
 /// [`AtomEncoding::Latin1Obsolete`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -228,9 +228,9 @@ impl<'a> ParsedBeam<'a> {
     ///
     /// [`AtomEncoding::Utf8`] for the modern `AtU8` chunk (OTP 20+),
     /// [`AtomEncoding::Latin1Obsolete`] for the legacy latin-1 `Atom` chunk
-    /// (OTP 20-or-earlier). erly decodes both; this lets a consumer apply
+    /// (OTP 20-or-earlier). erly decodes both; this lets a caller apply
     /// C BEAM's policy of rejecting obsolete-`Atom`-only files. See
-    /// [`AtomEncoding`] for the OTP citation. A consumer matching C BEAM
+    /// [`AtomEncoding`] for the OTP citation. A caller matching C BEAM
     /// rejects when this returns [`AtomEncoding::Latin1Obsolete`].
     pub fn atom_encoding(&self) -> AtomEncoding {
         self.atom_encoding
@@ -328,7 +328,7 @@ impl<'a> ParsedBeam<'a> {
     /// Decoded `Docs` chunk as an ETF term, or `None` if absent.
     ///
     /// `Docs` follows the EEP 48 shape when present; the payload is
-    /// returned as a raw [`Term`] for the consumer to interpret.
+    /// returned as a raw [`Term`] for the caller to interpret.
     pub fn documentation(&self) -> Option<Result<Term, BeamError>> {
         self.chunk(b"Docs")
             .map(|c| decode_etf_blob(*b"Docs", c.data))
@@ -457,9 +457,9 @@ impl<'a> ParsedBeam<'a> {
     /// `vsn` (the MD5 stored in the `Attr` chunk as a module attribute) is
     /// **not** the same value: `vsn` is computed by the compiler from
     /// abstract-code essentials before the BEAM file is written and digests
-    /// the source-derived forms, not the chunk bytes. Consumers wanting a
+    /// the source-derived forms, not the chunk bytes. Callers wanting a
     /// stable module-identity digest derived from the *file* should use
-    /// `module_md5`; consumers wanting the compiler-assigned `vsn` should
+    /// `module_md5`; callers wanting the compiler-assigned `vsn` should
     /// call `attributes()` and extract the `vsn` key from the resulting
     /// `Term::Map`.
     pub fn module_md5(&self) -> [u8; 16] {
@@ -561,7 +561,7 @@ fn funt_for_md5(data: &[u8]) -> Vec<u8> {
 /// plain u8. See `decode_arg_val/1` in `lib/stdlib/src/beam_lib.erl`.
 ///
 /// Returns the decoded atoms alongside an [`AtomEncoding`] tag identifying
-/// which chunk supplied them. The tag is the signal a consumer uses to apply
+/// which chunk supplied them. The tag is the signal a caller uses to apply
 /// C BEAM's reject-on-obsolete policy: C BEAM accepts `AtU8` and rejects a
 /// file whose only atom table is the legacy `Atom` chunk
 /// (`BEAMFILE_READ_OBSOLETE_ATOM_TABLE` -> `PLEASE_RECOMPILE` load error).

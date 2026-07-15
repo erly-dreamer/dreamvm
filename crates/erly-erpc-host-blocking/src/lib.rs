@@ -1,7 +1,7 @@
 //! Answer inbound `erpc:call` requests from a blocking (thread-pool) Rust node.
 //!
 //! [`ErpcHost`] reacts to inbound spawn-request events whose MFA is
-//! `erpc:execute_call/4`, dispatches the consumer's callback on a crossbeam
+//! `erpc:execute_call/4`, dispatches the caller's callback on a crossbeam
 //! thread pool, and replies over the OTP erpc wire protocol: a local pid is
 //! allocated and reported as `Accepted`, then the call result is delivered as
 //! `exit(pid, {Ref, return, ReturnValue})` for the caller's `erpc:call` to
@@ -47,7 +47,7 @@
 //! This host implements the peer (server) side of that exchange.
 //!
 //! The host dispatches each accepted call to a worker thread from a bounded
-//! crossbeam pool; the consumer's handler is an ordinary `Fn(ErpcCall) -> Term`
+//! crossbeam pool; the caller's handler is an ordinary `Fn(ErpcCall) -> Term`
 //! closure, with no async runtime required. The substrate-facing methods are
 //! generic over [`erly_node_substrate::NodeSubstrate`], so a custom substrate
 //! can drive the same host; [`ErpcHost::handle_node_events`] is the ready-made

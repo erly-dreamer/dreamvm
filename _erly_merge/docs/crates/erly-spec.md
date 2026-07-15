@@ -15,7 +15,7 @@ plus a source-level pretty-printer. Input is a `Vec<Form>` from
 `erly-symbols` identities (function and type references). The
 crate decides nothing about subtyping, type inhabitation, or
 satisfaction; it surfaces the *shape* of declared specs and
-types, normalised once so consumers do not redo the per-form
+types, normalised once so callers do not redo the per-form
 sifting work.
 
 This is the first crate of phase 6 (HCR safety primitives).
@@ -45,7 +45,7 @@ does not define a parallel `FunctionRef` or `TypeRef`.
 `erly-symbols` does not currently have `FunctionRef` or
 `TypeRef`. Both are identity types per ADR 0004 ("atom / module
 / pid / ref / term live once"); they earn their place in
-`erly-symbols` because two known consumers exist in this same
+`erly-symbols` because two known callers exist in this same
 phase (`erly-spec`). The identity-types extension landed as a
 focused `erly-symbols` update before this crate's skeleton.
 
@@ -92,7 +92,7 @@ declarations that have no finite inhabitant (ill-founded). See
 rules.
 
 `BTreeMap` / `BTreeSet` (not `HashMap` / `HashSet`) so iteration
-order is deterministic; consumers diffing two `SpecDb`s benefit
+order is deterministic; callers diffing two `SpecDb`s benefit
 from stable order, and the pretty-printer's output reproduces
 source-order-after-normalisation rather than hash-bucket-order.
 
@@ -136,7 +136,7 @@ read: the *parser* is `erly-erl-ast` (which already produces
 `TypeExpr`); erly-spec is the *view + pretty-printer*. This
 scope doc is the place that distinction lands.
 
-`Anno` is preserved on every entry so consumers (e.g. an LSP
+`Anno` is preserved on every entry so callers (e.g. an LSP
 diagnostic emitter) can report source positions back from the
 spec database.
 
@@ -192,7 +192,7 @@ Pattern-matching callers dereference transparently
 
 `UnsupportedFormVariant` is the catch-all for forms whose shape
 this crate does not yet understand (e.g. a future OTP attribute
-extension); it is a `Result::Err`, not a panic, so consumers can
+extension); it is a `Result::Err`, not a panic, so callers can
 choose to skip-and-continue. `DuplicateSpec` / `DuplicateType` /
 `DuplicateCallback` cover the OTP compiler's own duplicate-
 attribute error class -- in normal compilation these never reach
@@ -259,7 +259,7 @@ surface returns the uninhabited `TypeRef`s only.
   `erly-types` (now ready v0.1) does the lattice work;
   structural diff over surface shape is a higher-tier concern.
 - **Type inhabitation / satisfaction.** "Does this `Term`
-  satisfy this `TypeExpr`?" is not in scope. Consumers that
+  satisfy this `TypeExpr`?" is not in scope. Callers that
   need it (e.g. a Dialyzer-equivalent at HCR time) build the
   inhabitation predicate on top of `erly-spec` and
   `erly-types`.
@@ -271,7 +271,7 @@ surface returns the uninhabited `TypeRef`s only.
   Different research problem; entire crates' worth of work.
 - **Cross-module name resolution.** A `module:type()` reference
   inside a `TypeExpr` stays a `TypeCall { module: Some(...) }`;
-  this crate does not chase the link. A consumer with a
+  this crate does not chase the link. A caller with a
   multi-module index resolves remote types itself.
 - **Source-text reconstruction with comments.** `erly-erl-ast`
   works on absform, which has no comments. The pretty-printer
@@ -294,13 +294,13 @@ surface returns the uninhabited `TypeRef`s only.
   cross-module resolution of behaviour declarations (the
   `-behaviour(gen_server)` directive) plus pulling in the
   behaviour module's `-callback` set. Multi-module work
-  belongs in a higher-tier consumer; this crate stays
+  belongs in a higher-tier caller; this crate stays
   single-module.
 - **Spec-from-Elixir test fixtures.** Tool-builder test: an
   Elixir module's compiled `.beam` carries `-spec` attributes
   (Elixir's `@spec` compiles to Erlang abstract format). A
   fixture from a real Elixir module would exercise the
-  consumer's path. Engineering reason: Elixir compiler
+  caller's path. Engineering reason: Elixir compiler
   toolchain is `mise`-pinned but adds setup cost to the
   fixture-regeneration step. Lands alongside the next batch
   of cross-toolchain real fixtures.
@@ -374,7 +374,7 @@ surface as `SpecError`, not panics.
   printing a single `Spec` is microseconds; printing a full
   `SpecDb` is a hundred microseconds at the upper end.
 - Benchmarks: not earned. The crate is not in any hot loop;
-  consumers build a `SpecDb` once per module per analysis pass.
+  callers build a `SpecDb` once per module per analysis pass.
   If a future incremental analyzer surfaces a performance concern,
   reconsider.
 
@@ -421,17 +421,17 @@ no panics on user input.
    sub-form shapes is currently private; erly-spec reuses
    `print_form` via a synthetic-Form wrap-and-slice. This works
    and is test-covered, but couples erly-spec to erly-erl-ast's
-   `print_form` output format. If a future consumer (erly-spec-
+   `print_form` output format. If a future caller (erly-spec-
    diff, erly-types) wants direct access to those printers, the
    forcing-function trigger lands and the extraction earns its
    place. Until then, the synthetic-wrap approach is fine.
 1. **`FunctionRef` and `TypeRef` arity width.** v0.1 uses `u8`
-   per OTP's documented 255 max. If a consumer later wants to
+   per OTP's documented 255 max. If a caller later wants to
    model the BIF arity space (some BIFs go higher in older OTP
    releases) the field widens. Revisit when forced.
 2. **`-spec` vs `-spec_for_erlang`.** OTP-26+ added an internal
    spec-attribute variant for the compiler's own use. We do
-   not surface it; if a real-world consumer encounters one,
+   not surface it; if a real-world caller encounters one,
    document the gap and decide whether to extend the
    `TypeDeclKind` enum.
 3. **Constraint normalisation.** `-spec foo(X) -> X when X ::
@@ -439,7 +439,7 @@ no panics on user input.
    integer().`. v0.1 preserves the source shape (the `when`
    clause survives in `FunctionType::constraints`); a
    normalising pass that inlines simple constraints lands when
-   a consumer finds the un-normalised shape painful.
+   a caller finds the un-normalised shape painful.
 4. **Pretty-printer output stability.** See Out of scope /
    Deferred. Track which OTP version's `erl_pp` output we
    match.
@@ -466,13 +466,13 @@ Three load-bearing decisions:
   `spec_view` shape; erly's design is independent but lands at
   a similar place because the OTP source forces it.
 - **`BTreeMap` / `BTreeSet` for stable iteration.** A
-  `SpecDb`'s consumers benefit from deterministic order. The
+  `SpecDb`'s callers benefit from deterministic order. The
   cost over `HashMap` is `O(log n)` lookup vs `O(1)` average;
   on the scales we hit (hundreds to low thousands of entries per
   module), the log-factor is invisible against the surrounding work.
 - **`FunctionRef` and `TypeRef` in `erly-symbols`, not
   here.** ADR 0004 is non-negotiable for identity types; multiple
-  known consumers in this phase, so the time to extract is now,
+  known callers in this phase, so the time to extract is now,
   not later.
 
 ## Notes on shape

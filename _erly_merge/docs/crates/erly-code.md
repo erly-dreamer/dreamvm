@@ -39,13 +39,13 @@ Destructive mutation (code-server side-effects):
 
 No static-analysis counterpart. The wire shapes are straightforward; this
 crate is at once the codec and the offline representation. The live
-consumer `erly-code-blocking` wraps this crate to drive the RPC round trips.
+caller `erly-code-blocking` wraps this crate to drive the RPC round trips.
 
-Consumer profile: tool builders writing hot-code-reload safety auditors,
+Caller profile: tool builders writing hot-code-reload safety auditors,
 deployment orchestration tools, module-state dashboards, or any Rust
 service that needs to inspect or manage BEAM module state from outside the
 VM. The sans-io shape lets the same encoders and decoders appear in a
-sans-io consumer (a future `erly-cluster` delegation path) without
+sans-io caller (a future `erly-cluster` delegation path) without
 pulling in the blocking-I/O stack.
 
 Reference: `lib/kernel/src/code.erl` and
@@ -59,7 +59,7 @@ Nine public encoders, nine public decoders, one shared error type. All
 functions are pure: `Term` in, `Result<T, CodeError>` out. No I/O, no
 `Adapter`, no connection management.
 
-The live consumer `erly-code-blocking` calls these encoders, drives the
+The live caller `erly-code-blocking` calls these encoders, drives the
 round trip through an `Adapter`, and feeds replies to these decoders.
 
 ### Encoders
@@ -94,7 +94,7 @@ deferred to a separate control crate) per the session decision for this
 wishlist sweep: mutating verbs land in the existing `-live` crate alongside
 the reads when they belong to the same code-server BIF family. Future
 tier-based feature flags can carve out read-only-by-construction subsets if
-a consumer surfaces who needs that property. That carve-out is not earned
+a caller surfaces who needs that property. That carve-out is not earned
 at v0.1.
 
 Trust implications: these verbs take the BEAM down a side-effect path with
@@ -208,7 +208,7 @@ consolidation discipline.
   Out of domain for a BIF-wrapper codec.
 - **`code:get_object_code/1`.** Returns the raw `.beam` bytes; closer to
   a format extraction tool than a code-server status query. Not the same
-  consumer profile.
+  caller profile.
 - **`code:ensure_loaded/1`, `code:ensure_modules_loaded/1`.**
   Load-on-demand verbs with side effects at the module-loader level;
   out of the inspection + purge domain this crate covers.
@@ -267,7 +267,7 @@ oracle landed in the same release pass.)
 ## Trust model
 
 Format-crate tier. The decoder trusts that the remote node is one the
-consumer chose to connect to; it does not defend against adversarial BEAM
+caller chose to connect to; it does not defend against adversarial BEAM
 replies. Decode errors surface as typed `CodeError` values; no panics on
 malformed input. `unwrap` after a length guard is fine; `unwrap` on
 user-supplied input is never.
@@ -286,7 +286,7 @@ decoder is allocation-proportional to the module count and the charlist
 path lengths; `Vec::with_capacity` on known-length lists.
 
 **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a second
-consumer whose performance profile makes the codec a bottleneck.
+caller whose performance profile makes the codec a bottleneck.
 
 ## Test strategy
 
@@ -364,7 +364,7 @@ alongside the read verbs rather than in a speculative `-control` sibling.
 The session decision: mutating verbs belong in the existing `-live` crate
 when they belong to the same BIF family and there is no stronger
 architectural reason to split. Future feature flags can carve out a
-read-only subset for consumers who need that guarantee statically; not
+read-only subset for callers who need that guarantee statically; not
 earned at v0.1.
 
 **`SoftPurgeResult` is a sum type, not a boolean.** OTP's `soft_purge/1`

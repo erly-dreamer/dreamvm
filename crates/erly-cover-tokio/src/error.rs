@@ -4,7 +4,7 @@
 //! transport variants with tokio-specific `DriveError` variants.
 //!
 //! [`TermDescription`] is the canonical type re-exported from `erly-etf`,
-//! so consumers pattern-matching [`UnexpectedReply`] can name it without
+//! so callers pattern-matching [`UnexpectedReply`] can name it without
 //! adding `erly-etf` as a direct dep.
 //!
 //! [`UnexpectedReply`]: CoverTokioClientError::UnexpectedReply
@@ -36,7 +36,7 @@ pub enum CoverTokioClientError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// Peer reported `coverage_support() = false` and the consumer asked for
+    /// Peer reported `coverage_support() = false` and the caller asked for
     /// `CoverPath::Native` explicitly (or `Auto` resolved to no viable native
     /// path).
     #[error("native coverage not available on peer: {reason}")]
@@ -77,7 +77,7 @@ pub enum CoverTokioClientError {
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3`). The full reason term is preserved so
-    /// consumers can write cross-capability retry logic against the uniform
+    /// callers can write cross-capability retry logic against the uniform
     /// top-level `BadRpc` convention. Mirrors
     /// `erly_cover_blocking::CoverClientError::BadRpc`.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]

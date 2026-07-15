@@ -23,7 +23,7 @@ layer up combines these rules with diff data and upgrade intent
 to reach safety verdicts.
 
 This is the first crate of phase 7 (HCR safety primitives
-consumer). It answers "if we load this new module while these
+caller). It answers "if we load this new module while these
 processes hold references to the old one, what happens?"
 
 Reference: `lib/kernel/src/code_server.erl` (the canonical
@@ -70,7 +70,7 @@ pub struct ModuleState {
     /// Version is the value of the module's `-vsn(...)` attribute
     /// when present, or a synthetic identifier (e.g. an MD5 of the
     /// `Code` chunk) for modules that don't declare a `-vsn`.
-    /// Derived by the consumer from beam-format or similar; the model
+    /// Derived by the caller from beam-format or similar; the model
     /// treats versions as opaque labels.
     pub current: Option<ModuleVersion>,
 
@@ -93,7 +93,7 @@ pub struct ModuleVersion(pub Cow<'static, str>);
 The `holders_of_old` set is the load-bearing piece: it captures
 the runtime state that determines whether a `soft_purge` would
 succeed or whether a `load_file` would auto-purge-and-kill
-holders. The model does not generate this set; consumers (live
+holders. The model does not generate this set; callers (live
 cluster snapshot via `erly-cluster`, or hand-construction)
 populate it.
 
@@ -103,7 +103,7 @@ populate it.
 /// Predict the outcome of loading new module bytes under auto-purge
 /// semantics (matching `code:load_binary/3` or a force-load workflow).
 /// `code:load_file/1` differs in that it returns `not_purged` when both
-/// slots are full; consumers wanting strict load_file semantics should
+/// slots are full; callers wanting strict load_file semantics should
 /// call `would_load` only after verifying `is_safe_to_load` is true.
 ///
 /// Returns the new snapshot plus a `LoadOutcome` describing what
@@ -252,9 +252,9 @@ documents and the source of `LoadedWithAutoPurge`.
 
 **Label-as-identity contract.** `ModuleVersion` labels are treated
 as object identity. The model treats two distinct OTP code objects
-with the same label as indistinguishable. Consumers using
+with the same label as indistinguishable. Callers using
 content-derived labels (e.g. MD5 of the `Code` chunk) avoid this
-ambiguity by construction; consumers using user-supplied
+ambiguity by construction; callers using user-supplied
 `-vsn(...)` attributes accept the simplification.
 
 This applies in two places:
@@ -266,7 +266,7 @@ arrives with the same label `v`, `would_load` returns
 in both slots (which would violate the `CurrentEqualsOld`
 invariant). Under the label-as-identity contract, loading "the
 same label" when it already occupies the old slot is a no-op.
-Consumers that must distinguish same-label reloads should
+Callers that must distinguish same-label reloads should
 soft-purge the old slot first, then load.
 
 *Current-slot same-label case.* When the module has a current
@@ -284,7 +284,7 @@ model instead takes the label-as-identity no-op stance:
 labels match, so analysis treats this as no change.
 Analysis impact: the model's `holders_of_old` survive the
 same-label reload where OTP's would not (under Purge=true).
-Consumers that need to model the kill-holders behaviour must
+Callers that need to model the kill-holders behaviour must
 call `would_purge` (or `would_soft_purge`) first, then
 `would_load`.
 
@@ -362,7 +362,7 @@ pub fn is_safe_to_load_file(snap: &Snapshot, module: &Atom) -> bool;
 ```
 
 These are pure predicate accessors; they exist as named entries
-because consumers ask these specific questions repeatedly and
+because callers ask these specific questions repeatedly and
 naming them locks the contract.
 
 ### Error type
@@ -392,26 +392,26 @@ node satisfy these invariants by construction.
 ### Out of domain
 
 - **Live code-server simulation.** This crate models the *rules*;
-  it does not run a live BEAM. Consumers wanting to verify
+  it does not run a live BEAM. Callers wanting to verify
   predictions against a real node connect via `erly-cluster` /
   `erly-erldist` and compare. That comparison logic lives in
-  the consumer, not here.
+  the caller, not here.
 - **`-on_load` callback execution.** OTP's on-load handlers run
   in a dedicated process during module load. The model knows
   on-load can fail-and-prevent-load (because the docs say so)
   but does not simulate the callback body. A failed on-load
   is exposed at the `LoadOutcome` level via a future
-  `LoadFailed { reason: OnLoadFailed }` variant if a consumer
+  `LoadFailed { reason: OnLoadFailed }` variant if a caller
   needs it; v0.1 ships without on-load modelling.
 - **Code path resolution.** `code:load_file/1` walks `code:get_path/0`
   to find the `.beam` file. Path resolution is an I/O concern
-  and lives one layer up (the consumer that decided which beam
+  and lives one layer up (the caller that decided which beam
   to feed in).
 - **Module version derivation from BEAM bytes.** Whether the
   `-vsn` attribute is present, what its value is, what the
   fallback synthetic identifier looks like -- all of that lives
   in `erly-beam-format` (which exposes attributes) plus the
-  consumer (which decides the synthetic-id strategy).
+  caller (which decides the synthetic-id strategy).
   `ModuleVersion` here is opaque.
 - **Sticky directories.** OTP's sticky-directory mechanism
   prevents reloading kernel/stdlib modules. Static analysis
@@ -446,7 +446,7 @@ node satisfy these invariants by construction.
 - **Process linking and exit-signal propagation on auto-purge.**
   When an auto-purge kills a holder, that process's links
   may propagate the exit signal to other processes. Modelling
-  the supervision-tree fallout is a higher-tier consumer's job
+  the supervision-tree fallout is a higher-tier caller's job
   (it knows the supervision tree from the appup / release
   context); this crate just reports the directly-killed pids.
 
@@ -521,7 +521,7 @@ model.
   this stays well under the 10us budget; the analyzer is not
   in any hot loop.
 - Benchmarks: not earned at v0.1. The crate is not in any
-  hot loop; consumers run a handful of operations per
+  hot loop; callers run a handful of operations per
   upgrade-analysis pass. If a future incremental analyzer
   surfaces a perf concern, reconsider.
 
@@ -574,31 +574,31 @@ input.
    `Attr` chunk, or "absent" as a sentinel that prevents
    shift-to-old (forcing a delete-then-load workflow). v0.1
    treats `ModuleVersion` as opaque and pushes the strategy
-   to the consumer; revisit when the consumer settles on one.
+   to the caller; revisit when the caller settles on one.
 2. **`Snapshot::default()` semantics.** Empty snapshot vs.
    "core OTP loaded" snapshot. v0.1 ships empty (no modules
-   loaded). If a consumer surfaces a need for "the default OTP
+   loaded). If a caller surfaces a need for "the default OTP
    set" as a constructor, add `Snapshot::otp_default()`.
 3. **`process_call` and `process_exit` transitions.**
    v0.1 does not include functions for "process X made an
    FQ call to module Y, transferring its hold to current"
    or "process X exited, releasing its old-code hold." The
-   consumer manages holder churn directly via the
+   caller manages holder churn directly via the
    `holders_of_old` field. If the manipulation pattern
    becomes verbose, surface as named methods.
 4. **On-load failure modeling.** See Out of scope /
-   Deferred. Lands when a consumer needs it.
+   Deferred. Lands when a caller needs it.
 5. **Snapshot diffing.** Two snapshots differ in which
    modules are loaded, which versions are current, who
    holds what. A `diff_snapshots` accessor would be useful
    for rendering upgrade progress. Lands as a follow-on if
-   a consumer asks.
+   a caller asks.
 
 ## Notes on design choices
 
 Three load-bearing decisions:
 
-- **Immutable snapshot, pure functions.** The consumer
+- **Immutable snapshot, pure functions.** The caller
   explores hypotheticals ("if we did X, then Y, what
   would happen?"); a mutable model would require
   defensive cloning at every branch. Immutability via
@@ -609,7 +609,7 @@ Three load-bearing decisions:
   version label from a BEAM (vsn attribute, MD5 of code
   chunk, etc.) is a higher-layer policy decision, not a
   code-server-rule fact. Pushing it out of this crate
-  keeps the model narrow and lets the consumer evolve the
+  keeps the model narrow and lets the caller evolve the
   strategy without churning the model crate.
 - **No live-cluster simulation.** The crate's value is in
   *predicting* runtime behaviour from a static snapshot,
@@ -619,4 +619,4 @@ Three load-bearing decisions:
   questions the model has no data to answer (timing,
   scheduler behaviour, GC pauses). Static rule-modelling
   is the focused crate; runtime correlation is the
-  consumer's concern.
+  caller's concern.

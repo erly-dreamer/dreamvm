@@ -1,6 +1,6 @@
 //! `From<MailboxEvent> for SubstrateEvent`.
 //!
-//! The driver-supplied bridge: a consumer's poll loop drains concrete
+//! The driver-supplied bridge: a caller's poll loop drains concrete
 //! [`MailboxEvent`]s from a [`Mailbox`](crate::Mailbox) and converts each into
 //! the substrate-neutral [`SubstrateEvent`] a generic host
 //! (`erly-genserver-blocking`, ...) consumes. Every variant maps 1:1.

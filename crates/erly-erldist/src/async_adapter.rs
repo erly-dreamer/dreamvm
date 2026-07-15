@@ -16,7 +16,7 @@
 //!    `Closed`-exactly-once contract depends on batched delivery; single-
 //!    event semantics would push event queueing into every async adapter
 //!    implementation. `Vec<DistEvent>` preserves the codec contract for
-//!    free. Allocation cost is trivial; consumers never touch `poll()`
+//!    free. Allocation cost is trivial; callers never touch `poll()`
 //!    directly (they go through typed client methods).
 
 use crate::{DFlags, DistEvent, DistMessage};
@@ -70,7 +70,7 @@ pub trait LocalAsyncAdapter {
 
     /// The capability flags negotiated for this connection at handshake time.
     ///
-    /// Consumers driving the connection (the dist pool, RPC drivers) read
+    /// Callers driving the connection (the dist pool, RPC drivers) read
     /// this to decide which protocol features the peer agreed to -- most
     /// notably [`DFlag::Spawn`](crate::DFlag::Spawn), which gates the erpc
     /// (`spawn_request`) entry points. A connection that did not negotiate

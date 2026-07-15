@@ -10,7 +10,7 @@ use std::sync::Arc;
 /// [`host`](NodeName::host) slices can be returned without re-scanning.
 ///
 /// Ordering is lexicographic on the canonical `name@host` string, matching
-/// the natural sort order consumers (fan-out, cluster diffing) expect.
+/// the natural sort order callers (fan-out, cluster diffing) expect.
 ///
 /// ## Validation rules
 ///

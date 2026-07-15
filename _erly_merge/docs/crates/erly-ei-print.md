@@ -43,9 +43,9 @@ not "improving":
   sign-extends to a negative `int`, fails the `c >= ' '` printable
   test, and renders as the 32-bit two's-complement `\xffffffNN`.
 
-The consumer profile: any non-BYO-substrate Rust tool that prints terms the
-way `erl_call` does -- the near-term concrete consumer is the
-the consumer-side `erl_call`-compatible CLI's result-printing stage. The
+The caller profile: any non-BYO-substrate Rust tool that prints terms the
+way `erl_call` does -- the near-term concrete caller is the
+the caller-side `erl_call`-compatible CLI's result-printing stage. The
 tool-builder test passes regardless: any `ei`-style Rust client
 builder that wants to show RPC results the way `erl_call` does wants
 exactly this formatter.
@@ -59,7 +59,7 @@ against real `ei` C code.
 Reference (read directly; do not trust summaries):
 `lib/erl_interface/src/misc/ei_printterm.c` -- THE formatter
 (`print_term` recursive by type, `print_string`, `ei_big_to_str`);
-`lib/erl_interface/src/prog/erl_call.c` -- the consumer
+`lib/erl_interface/src/prog/erl_call.c` -- the caller
 (`ei_print_term(stdout, reply.buff, &i)` on the reply path);
 `lib/erl_interface/src/decode/decode_fun.c` -- how `EI_FUN_CLOSURE`
 fills `closure.index` (the new-fun index) and `closure.uniq` (the
@@ -85,7 +85,7 @@ for callers writing into an existing sink; it propagates the sink's
 `fmt::Error` and fails for no other reason (the formatter itself is
 total over every `Term` variant).
 
-`Term` is re-exported (`pub use erly_etf::Term`) so consumers need not
+`Term` is re-exported (`pub use erly_etf::Term`) so callers need not
 add `erly-etf` as a direct dependency to name the input type.
 
 ### The string-vs-list dispatch model (load-bearing)
@@ -189,7 +189,7 @@ it over the whole corpus.
   nothing to reproduce). Engineering reason to keep it additive
   rather than mirror `ei`'s `-1`: the deliverable is useful output
   for a `Term` the formatter can structurally walk; the day `ei`
-  grows a `RECORD_EXT` arm (or a consumer needs byte-exact
+  grows a `RECORD_EXT` arm (or a caller needs byte-exact
   pre-OTP-29 `ei` behaviour for records), revisit. Recorded in
   `docs/by-design.md`.
 
@@ -212,7 +212,7 @@ it over the whole corpus.
   this crate casts `i32 as u32` (the realistic positive-hash case).
   `old_uniq` is a small positive compiler hash in practice. Funs in
   RPC results are rare and this exact bit-pattern rarer still; the
-  faithful 64-bit-`%lu` path is deferred until a consumer needs it.
+  faithful 64-bit-`%lu` path is deferred until a caller needs it.
 
 - **32-bit `ei` build thresholds.** `ei_big_to_str`'s `EI_ULONGLONG`
   decimal path and `print_string`'s signed-char read are reproduced
@@ -251,7 +251,7 @@ it over the whole corpus.
 ## Trust model
 
 Format-crate trust model. The input is a `Term` that has already
-passed the `erly-etf` decoder's validation (the consumer decodes an
+passed the `erly-etf` decoder's validation (the caller decodes an
 RPC reply's wire bytes into a `Term`, then prints it). The formatter
 is total over every constructible `Term` and never panics. Same-access
 caveat applies.
@@ -342,10 +342,10 @@ Load-bearing decisions:
 ## Open questions
 
 1. **`NativeRecord` rendering shape.** The additive `#Record{...}`
-   form is a judgment call (no `ei` precedent). If a consumer needs
+   form is a judgment call (no `ei` precedent). If a caller needs
    either strict `ei` `-1`-equivalent behaviour (decline to print) or
-   a specific record syntax, revisit when that consumer appears.
+   a specific record syntax, revisit when that caller appears.
 2. **Char-count return value.** `ei_print_term` returns the written
    char count; the Rust surface returns `String` / `fmt::Result`. If
-   a consumer needs the count without measuring the `String`, add it
+   a caller needs the count without measuring the `String`, add it
    then -- speculative ergonomics, not in-domain functionality.

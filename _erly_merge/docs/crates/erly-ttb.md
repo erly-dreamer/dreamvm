@@ -28,7 +28,7 @@ This is the second crate of phase 9's tracing slice (after
 production trace recording -- post-mortem inspectors, profiling
 tools, distributed-system debuggers -- works with TTB sessions,
 not raw `dbg` bytes. The OTP-side path is `ttb:format/1`;
-programmatic Rust consumers want a typed value over the
+programmatic Rust callers want a typed value over the
 session directory, not a stateful subprocess.
 
 References:
@@ -212,7 +212,7 @@ pub struct TtbMetadata {
     /// `handler`, `shell`, `timer`, `overload_check`, `flush`,
     /// `queue_size`, `resume`, plus any user-defined keys
     /// written via `ttb:write_trace_info/2`). Surfaced raw so
-    /// consumers do not couple to the open-shape value side.
+    /// callers do not couple to the open-shape value side.
     pub config: Vec<(Term, Term)>,
     /// Pid -> process info, accumulated from `{pid, PI}`
     /// records emitted at session start and on
@@ -402,12 +402,12 @@ clock-skew correction (TTB does not do it either).
   node in the priority queue; the materialised Vec is
   bounded by total events across all nodes, which for
   realistic post-mortem recordings is well under a million.
-  When a consumer surfaces with a multi-GB recording where
+  When a caller surfaces with a multi-GB recording where
   the eager Vec is the bottleneck, a `merged_iter() ->
   impl Iterator<...>` lands.
 - **`format_handler` projection.** TTB's format handler can
   be a custom function the user supplies. v0.1 returns the
-  raw `TraceEvent` shape; consumers wanting a formatted-text
+  raw `TraceEvent` shape; callers wanting a formatted-text
   rendering write their own handler over the iterator.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
@@ -528,7 +528,7 @@ Layer 4 composition crate. Per-file parsers are sans-io
 ## Open questions
 
 1. **Wrap-log support timing.** Deferred above. If a
-   consumer surfaces wrap-log usage at TTB level, we land
+   caller surfaces wrap-log usage at TTB level, we land
    the multi-segment walker over `erly-disk-log`'s
    `.idx` reader. Until then, single-segment is the
    v0.1 contract.
@@ -540,9 +540,9 @@ Layer 4 composition crate. Per-file parsers are sans-io
    merged shape carries `(node, event)` pairs. The
    alternative is `Vec<(Atom, Vec<TraceEvent>)>`
    (per-node groups in timestamp-merged order). v0.1
-   picks the pair shape because the canonical consumer
+   picks the pair shape because the canonical caller
    ("walk every event in time order") matches it; if a
-   consumer surfaces wanting per-node groups, both are
+   caller surfaces wanting per-node groups, both are
    cheap to add.
 
 ## Notes on design choices
@@ -556,5 +556,5 @@ Layer 4 composition crate. Per-file parsers are sans-io
   shape (DCD records / DCL ops as Vecs); streaming is the
   deferred follow-on once a workload demands it.
 - **No clock-skew correction.** Mirrors TTB's behaviour.
-  Documented so a consumer hitting cross-node timestamp
+  Documented so a caller hitting cross-node timestamp
   weirdness understands it is not a erly-ttb bug.

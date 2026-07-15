@@ -61,7 +61,7 @@ pub enum CallReply<S> {
     /// Defer the reply and arm a receive-timeout.
     ///
     /// OTP's `{noreply, State, Timeout}` returned from `handle_call`
-    /// (gen_server.erl:148): reply later (the consumer holds the envelope) and
+    /// (gen_server.erl:148): reply later (the caller holds the envelope) and
     /// deliver the atom `timeout` to [`GenServer::handle_info`] after `after_ms`
     /// ms if no other message arrives first.
     DeferTimeout {
@@ -310,7 +310,7 @@ pub trait GenServer: Send + 'static {
     /// the timeout surface" shape as the `…Timeout` reply variants. A timeout
     /// that depends on a value computed in `init` but neither stored in `state`
     /// nor derivable from `args` is the one shape this cannot express; no
-    /// consumer needs that today.
+    /// caller needs that today.
     fn init_timeout(_state: &Self::State) -> Timeout
     where
         Self: Sized,

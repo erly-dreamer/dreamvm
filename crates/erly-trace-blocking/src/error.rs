@@ -30,7 +30,7 @@ pub enum TraceClientError {
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3` lines 306-323 and
     /// `rpcify_exception/1` lines 540-563). The `reason` field preserves the
-    /// full reason term so consumers can distinguish `nodedown` from
+    /// full reason term so callers can distinguish `nodedown` from
     /// `{'EXIT', system_limit}` and other crash shapes.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
@@ -62,7 +62,7 @@ pub enum TraceClientError {
     /// `{ok, [...]}` reply from `dbg:tp` / `dbg:tpl` / `dbg:p`.
     ///
     /// OTP's `dbg:do_tp_on_nodes` (dbg.erl lines 656-665) produces this
-    /// shape when the per-node `trace:function/4` call fails. The consumer
+    /// shape when the per-node `trace:function/4` call fails. The caller
     /// would otherwise see a successful return with zero matching patterns,
     /// masking the failure entirely.
     #[error("trace pattern refused on {node:?} for {call}: {rpc_error:?}")]

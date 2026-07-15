@@ -1,6 +1,6 @@
 //! Error types for `erly-anchor`.
 //!
-//! [`TermDescription`] is re-exported from `erly-etf` so consumers
+//! [`TermDescription`] is re-exported from `erly-etf` so callers
 //! pattern-matching [`AnchorError::UnexpectedReply`] can name the type
 //! without adding `erly-etf` as a direct dependency.
 
@@ -59,7 +59,7 @@ pub struct ActionCountOverflow {
 /// Errors returned by [`Anchor`](crate::Anchor) methods.
 ///
 /// Generic over the adapter's error type `E` so the error chain is
-/// typed end-to-end and consumers can downcast to `E` when needed.
+/// typed end-to-end and callers can downcast to `E` when needed.
 #[derive(Debug, thiserror::Error)]
 pub enum AnchorError<E: std::error::Error + 'static> {
     /// Companion library is missing, mismatched, or returned its own
@@ -70,7 +70,7 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     /// The remote `rex` process returned `{badrpc, Reason}`
     /// (`nodedown`, `undef` for an unloaded companion, `system_limit`
     /// on spawn, or a caught exception). Carries the call label and
-    /// the raw reason term verbatim so consumers can downcast for
+    /// the raw reason term verbatim so callers can downcast for
     /// programmatic recovery.
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in
@@ -104,7 +104,7 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     /// The RPC was cancelled before this error is returned; `Rpc::cancel`
     /// removes the pending entry and its alias-index entry, so a
     /// subsequent `poll` on the same id returns `Status::Unknown` (not
-    /// `Status::Pending`). Consumers distinguish "still waiting" from
+    /// `Status::Pending`). Callers distinguish "still waiting" from
     /// "gave up waiting" by matching this variant.
     #[error("rpc timed out waiting for reply to {call}")]
     Timeout {
@@ -276,7 +276,7 @@ pub enum CompanionError {
 
     /// A `CleanupAction` shape passed the Rust-side type check but
     /// failed the companion's validation (`{error, {bad_action, Action}}`).
-    /// The offending action term is preserved verbatim so consumers can
+    /// The offending action term is preserved verbatim so callers can
     /// correlate it against their registered action list.
     #[error("companion rejected action: {reason} (offending: {offending_action:?})")]
     InvalidAction {

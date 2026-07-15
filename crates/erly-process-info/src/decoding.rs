@@ -11,7 +11,7 @@
 //!
 //! **Unknown atom keys** (from OTP versions newer than this crate knows
 //! about) are silently ignored. This gives forward-compatibility for
-//! consumers running against a newer peer OTP than the crate was built
+//! callers running against a newer peer OTP than the crate was built
 //! against. The rule applies only to top-level proplist keys; nested tagged
 //! shapes such as `monitors` choose typed enum variants, so unknown tags are
 //! typed decode errors instead of silently discarded.

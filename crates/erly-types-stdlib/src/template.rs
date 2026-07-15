@@ -48,7 +48,7 @@ fn with_template<R>(f: impl FnOnce(&TypeCtx) -> R) -> R {
 ///
 /// User-type bodies that come from the analysed program (not the
 /// stdlib) should still be registered into the returned ctx via the
-/// consumer's own program-context loader.
+/// caller's own program-context loader.
 pub fn fresh_ctx() -> TypeCtx {
     with_template(|t| t.fork())
 }

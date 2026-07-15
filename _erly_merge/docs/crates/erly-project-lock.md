@@ -23,7 +23,7 @@ concern), or whether the dep graph is *acyclic*; it surfaces
 the *shape* of the file. Stewardship matches the other phase-8
 view crates.
 
-The named consumer is security-audit / reproducibility tooling
+The named caller is security-audit / reproducibility tooling
 that wants to walk pinned deps without invoking rebar3 or mix
 as a subprocess. Beyond that, the standard tool-builder test
 applies: a developer writing a CVE scanner, an SBOM exporter,
@@ -137,7 +137,7 @@ pub enum PackageSource {
         /// a human-readable string. For mix.lock entries
         /// this is raw source text; for rebar.lock entries
         /// it is a Debug-formatted ETF representation.
-        /// Lossy; consumers needing structured access
+        /// Lossy; callers needing structured access
         /// prompt this crate to add a dedicated variant.
         payload: String,
     },
@@ -179,14 +179,14 @@ pub enum LockfileError {
    list order is preserved by `erly-erl-term::parse_term`.
 2. **Casing preserved.** rebar3 writes hex-checksum strings
    uppercase; mix writes them lowercase. Neither is wrong;
-   we preserve. Consumers that need a normalised form
+   we preserve. Callers that need a normalised form
    uppercase / lowercase before comparing.
 3. **Unknown source tags do not fail.** The `PackageSource`
    enum covers `Hex`, `Git`, and `Unrecognised` (forward-
    compat catch-all); a new source kind in either tool
    surfaces as `Unrecognised { tag, payload }` rather than
    `BadDepEntry` or `BadMixEntry`. Future versions add
-   typed variants when consumers surface them.
+   typed variants when callers surface them.
 4. **Empty lockfiles parse to empty `packages`.** rebar3's
    degenerate `[].` and a mix.lock with `%{}` both produce
    `Lockfile { format_version: ..., packages: vec![] }`.
@@ -221,7 +221,7 @@ pub enum LockfileError {
   filesystem work outside this crate's mandate.
 - **Checksum verification.** Cryptographic verification
   against downloaded artefacts is a separate concern;
-  consumers compute SHA-256 and compare.
+  callers compute SHA-256 and compare.
 - **Dep-graph cycle detection.** A graph view over the
   locked deps lives in a future `erly-deps-graph` crate
   (anticipated; not yet on the roadmap).
@@ -236,17 +236,17 @@ pub enum LockfileError {
   at v0.1. *Engineering reason:* relative-path
   resolution against the lockfile's parent directory is
   filesystem work; the typed `Path { absolute: PathBuf }`
-  variant lands when a consumer needs it.
+  variant lands when a caller needs it.
 - **Mix `:hex` build-tools shape.** The `[:mix]` /
   `[:rebar3]` build-tools list in mix entries is parsed
   and stored in `PackageSource::Hex::build_tools` as a
   `Vec<String>` (atom names). A typed enum
   (`BuildTool::Mix | Rebar3 | Make | Custom(String)`)
-  earns its place when a consumer wants to filter by
+  earns its place when a caller wants to filter by
   build tool.
 - **Custom hex repos with auth tokens.** Some mix.lock
   files carry private-repo references. The `repo` field
-  surfaces them by name; auth-token retrieval is consumer
+  surfaces them by name; auth-token retrieval is caller
   responsibility.
 
 ## Definition of done for v0.1
@@ -325,13 +325,13 @@ never panics).
 ## Open questions
 
 1. **Mix `:path` source kind typed variant.** Earns
-   its place when a consumer needs local-path resolution.
+   its place when a caller needs local-path resolution.
 2. **Cross-format dep-graph view.** A `DepGraph` view
    over `Vec<Lockfile>` (for monorepos with both
-   rebar3 and mix lockfiles) would let consumers see
+   rebar3 and mix lockfiles) would let callers see
    the unified picture. v0.1 ships per-file parsing;
    the graph view earns its place when a monorepo-aware
-   consumer surfaces.
+   caller surfaces.
 
 ## Notes on design choices
 
@@ -345,11 +345,11 @@ never panics).
 - **`level` and `repo` as `Option`.** rebar3 has level,
   mix doesn't; mix has repo, rebar3 doesn't. Carrying
   both as `Option` honestly surfaces "not present in this
-  format" without the consumer needing to know which
+  format" without the caller needing to know which
   format the value came from.
 - **`Unrecognised` source variant.** Both tools may add
   source kinds in the future. Forward-compat as a
-  catch-all is cheaper than a parse failure; consumers
+  catch-all is cheaper than a parse failure; callers
   needing a typed variant request one.
 - **Strings, not Atoms, for package names.** Lock-file
   names are user-facing identifiers; the

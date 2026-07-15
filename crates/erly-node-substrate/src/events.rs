@@ -1,4 +1,4 @@
-//! Consumer-facing node lifecycle event vocabulary shared by every
+//! Caller-facing node lifecycle event vocabulary shared by every
 //! [`NodeSubstrate`](crate::NodeSubstrate) implementor.
 //!
 //! [`PeerDirection`] and [`NodeDownCause`] surface in the
@@ -24,7 +24,7 @@ pub enum PeerDirection {
 
 /// Why a peer node disconnected.
 ///
-/// Consumer-facing node-level disconnect reason.
+/// Caller-facing node-level disconnect reason.
 ///
 /// Distinct from `erly_erldist::NodeDownReason` (the wire-level enum whose
 /// variant names mirror OTP's `nodedown_reason` atom vocabulary). The wire
@@ -45,7 +45,7 @@ pub enum NodeDownCause {
 
 impl From<erly_erldist::NodeDownReason> for NodeDownCause {
     /// Map the wire-level (`erly-erldist`) disconnect reason onto the
-    /// consumer-facing event reason, preserving OTP's `nodedown_reason`
+    /// caller-facing event reason, preserving OTP's `nodedown_reason`
     /// at the node boundary rather than coarsening every disconnect to
     /// `Closed`.
     fn from(reason: erly_erldist::NodeDownReason) -> Self {

@@ -54,7 +54,7 @@ impl<A: Adapter> CodeClient<A> {
     ///
     /// Constructor for sharing an existing adapter across multiple BIF
     /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`CodeClient::connect`] when the consumer already holds
+    /// Bypasses [`CodeClient::connect`] when the caller already holds
     /// an authenticated `(adapter, rpc, peer_info)` triple -- chain
     /// several client constructors on a single connection without
     /// re-running EPMD lookup + dist handshake. Also the entry point

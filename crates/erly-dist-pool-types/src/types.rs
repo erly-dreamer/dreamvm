@@ -13,11 +13,11 @@ use erly_symbols::NodeName;
 /// Reconnect behaviour after a peer drops.
 ///
 /// `None` means no reconnect: on the first error the peer transitions to
-/// `Failed` and stays there until the consumer re-arms it via
+/// `Failed` and stays there until the caller re-arms it via
 /// `Pool::add_peer`.
 ///
 /// `FixedDelay` fires reconnects at a fixed cadence without jitter.
-/// Consumers wanting jittered fixed delays use `ExponentialBackoff {
+/// Callers wanting jittered fixed delays use `ExponentialBackoff {
 /// multiplier: 1.0, ... }`.
 ///
 /// `ExponentialBackoff` scales the delay up to `max`, optionally with
@@ -78,7 +78,7 @@ pub struct PoolConfig {
 
     /// Maximum number of events buffered in the pool's internal queue.
     ///
-    /// Events past this cap are dropped oldest-first. Consumers wanting
+    /// Events past this cap are dropped oldest-first. Callers wanting
     /// lossless delivery drain frequently via `poll_events` /
     /// `EventStream` (tokio) or `tick` (blocking).
     pub max_pending_events: usize,
@@ -153,7 +153,7 @@ pub enum PoolEvent {
     /// A peer transitioned to the `Up` state.
     ///
     /// Fires on initial connect after `add_peer` and on every successful
-    /// reconnect. Consumers distinguishing "first connect" from "reconnect"
+    /// reconnect. Callers distinguishing "first connect" from "reconnect"
     /// correlate by tracking [`PeerSnapshot::failure_count`] (zero on cold
     /// start, non-zero thereafter); per its contract, the count advances on
     /// each teardown / failed (re)connect and so identifies which connection
@@ -208,12 +208,12 @@ pub enum PoolEvent {
     },
 
     /// One or more events were dropped from the pool's bounded queue
-    /// because the consumer fell behind `PoolConfig::max_pending_events`.
+    /// because the caller fell behind `PoolConfig::max_pending_events`.
     ///
-    /// Emitted at the head of the next event drain so the consumer
+    /// Emitted at the head of the next event drain so the caller
     /// learns about the gap before processing any subsequent events.
     /// The `dropped` count aggregates everything lost since the last
-    /// `EventsDropped` marker; a consumer maintaining a local mirror
+    /// `EventsDropped` marker; a caller maintaining a local mirror
     /// of peer state should reconcile via `Pool::peers` on receipt,
     /// since lifecycle events (`PeerUp`, `PeerDown`) may be among the
     /// lost ones.
@@ -249,13 +249,13 @@ pub enum PeerDownReason {
     /// A periodic liveness probe failed on a peer that had gone silent.
     ///
     /// This is an erly-level reason, not an OTP `nodedown_reason` mapping:
-    /// the liveness probe is the pool's own consumer-supplied health check,
+    /// the liveness probe is the pool's own caller-supplied health check,
     /// layered above the distribution protocol. OTP has no `nodedown_reason`
     /// counterpart. A missed `net_ticktime` surfaces as
     /// `PeerNotResponding`, whereas this reason is raised by an explicit
     /// probe the pool ran against a peer that had gone quiet.
     ///
-    /// `source` carries the typed probe error so consumers can downcast to
+    /// `source` carries the typed probe error so callers can downcast to
     /// the concrete error type rather than parsing a string. The source
     /// chain is preserved through the `Arc<dyn Error>`. `Arc` permits
     /// `Clone` on the outer event type.
@@ -265,7 +265,7 @@ pub enum PeerDownReason {
     },
     /// An adapter-level error broke the connection.
     ///
-    /// `source` carries the typed adapter error so consumers can downcast
+    /// `source` carries the typed adapter error so callers can downcast
     /// to the concrete error type. The source chain is preserved through
     /// the `Arc<dyn Error>`. `Arc` permits `Clone` on the outer event
     /// type.
@@ -296,13 +296,13 @@ pub enum PeerDownReason {
     Panicked(String),
     /// The local pool initiated the teardown for this peer (via
     /// `Pool::remove_peer` or `Pool::shutdown`). The connection was not
-    /// lost on its own; the consumer asked for it to go away.
+    /// lost on its own; the caller asked for it to go away.
     ///
     /// Matches OTP `net_kernel`'s `nodedown_reason => disconnect`, which is
     /// surfaced via `monitor_nodes/2` when the local node initiated the
     /// disconnect (see `kernel/src/net_kernel.erl` `do_disconnect/3`:
     /// `exit(Ctrlr, disconnect)`, and the `nodedown_reasons` documentation
-    /// block). Consumers maintaining a mirror of peer state see the same
+    /// block). Callers maintaining a mirror of peer state see the same
     /// lifecycle shape for every peer departure (crash, transport failure,
     /// or local removal) and distinguish causes via this `reason` rather
     /// than by tracking which API call caused the change.
@@ -359,7 +359,7 @@ pub enum PeerState {
         next_try_at: Instant,
         /// Stringified error from the most recent failed attempt (the
         /// cause of the current `Reconnecting` state). Mirrors
-        /// `PeerState::Failed::last_error`: a consumer can observe why
+        /// `PeerState::Failed::last_error`: a caller can observe why
         /// a peer is mid-backoff, not only why it gave up.
         last_error: String,
     },
@@ -391,13 +391,13 @@ pub struct PeerSnapshot {
     /// (an established `Up` connection lost) or per failed connect /
     /// reconnect attempt, and never while a live connection remains
     /// `Up`. It is therefore a per-connection generation signal: a
-    /// consumer may treat any change in `failure_count` between two
+    /// caller may treat any change in `failure_count` between two
     /// observations of the same peer as proof that the established
     /// connection was replaced, even if both observations see the peer
     /// `Up`. A full `Up -> Down -> Up` cycle in the gap bumps the count
     /// without leaving a `Down` snapshot to witness.
     ///
-    /// Consumers that cache per-connection state on a peer (for example
+    /// Callers that cache per-connection state on a peer (for example
     /// an RPC handle bound to a specific socket) use this counter to
     /// detect that the underlying connection has been replaced and the
     /// cached state must be discarded.
@@ -434,7 +434,7 @@ pub enum FanOutError {
     /// The peer left the pool between the start-of-call `Up` snapshot and
     /// dispatch (it was removed, or its actor exited mid-call). This is
     /// peer churn, not a timeout: a cluster losing and regaining peers
-    /// produces `PeerGone`, and a consumer tuning `per_peer_timeout` to
+    /// produces `PeerGone`, and a caller tuning `per_peer_timeout` to
     /// chase these is chasing the wrong signal.
     PeerGone,
 }
@@ -488,7 +488,7 @@ pub enum SkipReason {
 ///
 /// For `erly-dist-pool-blocking`: `joined` holds peers whose threads
 /// joined before the 10-second deadline; `abandoned` holds peers whose
-/// threads did not join in time. Consumers on resource-constrained
+/// threads did not join in time. Callers on resource-constrained
 /// hardware care about the abandoned set.
 ///
 /// For `erly-dist-pool-tokio`: every peer's actor task is awaited to

@@ -29,7 +29,7 @@ pub enum GleamCacheError {
     InvalidUtf8 { field: &'static str, detail: String },
 
     /// A union variant in the schema is unset or carries an out-of-range tag.
-    /// Surfaces the schema field so a debugging consumer can correlate against
+    /// Surfaces the schema field so a debugging caller can correlate against
     /// `schema.capnp`.
     #[error("unrecognised union variant in schema node `{schema_node}`")]
     InvalidUnion { schema_node: &'static str },

@@ -89,7 +89,7 @@ pub use client::SysClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::SysClientError;
 
-// Re-export the sans-io sibling's public surface so live-client consumers
+// Re-export the sans-io sibling's public surface so live-client callers
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
 pub use erly_sys::{
@@ -100,6 +100,6 @@ pub use erly_sys::{
     parse_statistics_reply, parse_suspend_reply,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;

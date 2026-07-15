@@ -3,7 +3,7 @@
 //! The `GenCallEnvelope` and `GenCallTag` value types (and their
 //! `try_from_term` decoder) live in `erly-node-substrate`, the canonical home
 //! shared by the `NodeSubstrate` trait and every implementor. They are
-//! re-exported here so consumer import paths (`erly_node_blocking::GenCallEnvelope`,
+//! re-exported here so caller import paths (`erly_node_blocking::GenCallEnvelope`,
 //! `erly_node_blocking::GenCallTag`) keep working.
 //!
 //! The `alias` atom helper stays here as a node implementation detail. The

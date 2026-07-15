@@ -215,7 +215,7 @@ fn parse_call(
             args,
         }) => {
             // Reduce arg-list form to arity form. The arg list
-            // is dropped for the typed `Call` variant; consumers
+            // is dropped for the typed `Call` variant; callers
             // that need argument values can read the arg-list
             // form by enabling fprof's `arity=false` flag and
             // walking the raw events directly. For v0.1 the

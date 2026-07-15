@@ -93,7 +93,7 @@ impl RegisterRequest {
     /// `node_type = Normal`, `protocol = TcpIpv4`,
     /// `highest_version = 6`, `lowest_version = 6`, `extra = []`.
     ///
-    /// Consumers that need hidden-node registration or non-default
+    /// Callers that need hidden-node registration or non-default
     /// version fields go through the struct-literal path.
     pub fn new(name: impl Into<String>, port: u16) -> Self {
         Self {
@@ -112,7 +112,7 @@ impl RegisterRequest {
 ///
 /// Accepts both `ALIVE2_X_RESP` (tag 118, 32-bit creation, OTP 23+)
 /// and the legacy `ALIVE2_RESP` (tag 121, 16-bit creation); the 16-bit
-/// creation is widened to `u32` so consumers do not branch on tag age.
+/// creation is widened to `u32` so callers do not branch on tag age.
 ///
 /// A successful decode is **not** a successful registration -- check
 /// [`accepted`](RegisterResponse::accepted). Reference:
@@ -142,7 +142,7 @@ impl RegisterResponse {
 /// when the queried node is present.
 ///
 /// Field order mirrors `epmd_srv.c:875-891`'s emission order.
-/// Consumers typically only need `port` and the version range;
+/// Callers typically only need `port` and the version range;
 /// remaining fields are exposed for parity with the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NodeRegistration {

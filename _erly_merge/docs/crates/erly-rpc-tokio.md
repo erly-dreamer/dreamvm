@@ -136,11 +136,11 @@ pub struct ShutdownResult {
 }
 
 /// Standalone async client base. Spawns its own driver task
-/// via `drive_loop`; consumers who already have a pool / node
+/// via `drive_loop`; callers who already have a pool / node
 /// task should use `drive_loop` directly with their existing
 /// task.
 ///
-/// Generic over the consumer's wrapping error type `E`. The
+/// Generic over the caller's wrapping error type `E`. The
 /// per-capability client crates (`erly-X-tokio`) define their
 /// own concrete error enum and pass it as `E`. There is no
 /// `BlockingError`-equivalent trait in `erly-rpc-tokio`; the bound on `E` is
@@ -284,7 +284,7 @@ at the pool tier and above, and `erly-rpc-tokio` is below it.
 - **`step()` polling cadence / explicit `poll` timeout.** Whether
   `step()` should impose its own timeout around `adapter.poll()`
   via `tokio::time::sleep`. Idle waiting is parked-task-cheap on
-  tokio; defer until first consumer complains.
+  tokio; defer until first caller complains.
 
 ## Definition of done
 

@@ -190,11 +190,11 @@ pub fn parse_system_info_reply(
 
         // ----- Widened keys -----
 
-        // OpaqueTerm: complex sub-shapes deferred to consumer-side decoders.
+        // OpaqueTerm: complex sub-shapes deferred to caller-side decoders.
         SystemInfoKey::AllocatedAreas
         | SystemInfoKey::Allocator
         // {allocator, Alloc} and {allocator_sizes, Alloc} return allocator-specific
-        // proplists. Typed reply decoder deferred; sub-shape is consumer-specific.
+        // proplists. Typed reply decoder deferred; sub-shape is caller-specific.
         // Reference: erlang.erl:10419-10424; erl_bif_info.c:2508-2537.
         | SystemInfoKey::AllocatorInfo(_)
         | SystemInfoKey::AllocatorSizes(_)

@@ -58,7 +58,7 @@ pub enum DetsError {
     /// `closed_properly` flag was zero. Strict [`parse`](crate::parse)
     /// rejects with this error; [`parse_permissive`](crate::parse_permissive)
     /// surfaces the file for inspection.
-    #[error("DETS file was not closed properly (consumer may retry with parse_permissive)")]
+    #[error("DETS file was not closed properly (caller may retry with parse_permissive)")]
     NotClosed,
     /// Trailer self-consistency check failed: the 4-byte trailer
     /// at end-of-file did not match `eof - fl_base`.

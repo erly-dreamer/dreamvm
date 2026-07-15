@@ -1,7 +1,7 @@
 //! The standalone async RPC client.
 //!
 //! [`AsyncClient`] spawns its own driver task via [`drive_loop`] and exposes
-//! a single typed call round-trip via [`AsyncClient::run_rpc`]. Consumers who
+//! a single typed call round-trip via [`AsyncClient::run_rpc`]. Callers who
 //! already have a pool / node task should use [`drive_loop`] directly with
 //! their existing task instead.
 
@@ -30,7 +30,7 @@ pub struct ShutdownResult {
 
 /// Standalone async RPC client.
 ///
-/// Spawns its own driver task via [`drive_loop`]; consumers who already have a
+/// Spawns its own driver task via [`drive_loop`]; callers who already have a
 /// pool / node task should use [`drive_loop`] directly.
 ///
 /// Generic over the adapter `A` (so tests substitute a mock) and the wrapping

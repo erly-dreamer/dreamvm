@@ -3,7 +3,7 @@
 //! Identification is structural: any `Call` whose callee is the remote
 //! `bump_call_module:bump_call_function` is removed. If a user's original
 //! source legitimately called the configured `M:F`, those calls are removed
-//! too; consumers that care should choose a bump-call name unlikely to
+//! too; callers that care should choose a bump-call name unlikely to
 //! collide.
 //!
 //! Round-trip guarantee: `Uninstrument::run(Instrument::run(m))` == `m` for
@@ -19,7 +19,7 @@
 //! `Module` whose semantics diverge from the original: the user wrote
 //! `Mod:fun(), Mod:fun()` expecting two calls, we would hand back `ok`,
 //! and the user has no signal that the assumed-unique bump `M:F` actually
-//! collided. Surfacing as a typed error lets the consumer pick a different
+//! collided. Surfacing as a typed error lets the caller pick a different
 //! bump `M:F` and retry.
 
 use erly_erl_ast::{Clause, Expr, Form, Module};

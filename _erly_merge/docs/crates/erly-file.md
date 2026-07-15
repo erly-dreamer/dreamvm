@@ -17,10 +17,10 @@ inspection BIFs. Covers three BIFs from the `file` module:
 
 No static-analysis counterpart. The wire shapes are straightforward
 enough that this crate is at once the codec and the offline
-representation. The live consumer `erly-file-blocking` wraps this crate
+representation. The live caller `erly-file-blocking` wraps this crate
 to drive the RPC round trips.
 
-Consumer profile: tool builders writing deployment agents, observability
+Caller profile: tool builders writing deployment agents, observability
 sidecars, forensic tools, configuration introspection utilities, or any
 Rust service that needs to read files or inspect file-system metadata on
 a remote BEAM node. The sans-io shape lets the same encoders and
@@ -43,7 +43,7 @@ for `read_file_info`), supporting types (`FileType`, `Access`,
 (`FileError`). All functions are pure: `Term` in, `Result<T, FileError>`
 out. No I/O, no `Adapter`, no connection management.
 
-The live consumer `erly-file-blocking` calls these encoders, drives the
+The live caller `erly-file-blocking` calls these encoders, drives the
 round trip through an `Adapter`, and feeds replies to these decoders.
 
 ### Encoders
@@ -204,7 +204,7 @@ The live error type `FileClientError` wraps `FileError` via `#[from]`.
 `PosixError` provides typed variants for every error reason atom in
 OTP's current `file:posix()` typespec (`kernel/src/file.erl:315-333`).
 Atoms outside that set (e.g., a future OTP addition not yet represented)
-surface as `PosixError::Other(String)` so the consumer still sees the
+surface as `PosixError::Other(String)` so the caller still sees the
 raw reason; they are never silently mapped to a known variant.
 
 ### Behavioural guarantees
@@ -234,7 +234,7 @@ and want to express that bound explicitly. Exposing both shapes avoids
 the "magic constant or no cap at all" false choice.
 
 At the codec level, `parse_read_file_reply(term, max_bytes)` takes an
-`Option<usize>` so that sans-io consumers can apply their own policy
+`Option<usize>` so that sans-io callers can apply their own policy
 independently of the live client's defaults.
 
 **Why `FileType::Unknown` for forward-compat file types but not for
@@ -356,7 +356,7 @@ when they asked for epoch seconds.
 ## Trust model
 
 Format-crate tier. The decoder trusts that the remote node is one the
-consumer chose to connect to; it does not defend against adversarial
+caller chose to connect to; it does not defend against adversarial
 BEAM replies. Decode errors surface as typed `FileError` values; no
 panics on malformed input. The `max_bytes` cap is a correctness bound,
 not a security limit.
@@ -375,7 +375,7 @@ allocation-proportional to the content (binary bytes, charlist-to-string
 filename decoding, 14-field tuple). No unnecessary clones.
 
 **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a second
-consumer whose performance profile makes the codec a bottleneck.
+caller whose performance profile makes the codec a bottleneck.
 
 ## Test strategy
 

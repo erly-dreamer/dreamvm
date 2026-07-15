@@ -11,13 +11,13 @@ use rustls_pki_types::pem::PemObject;
 
 use crate::error::{ConfigError, TlsDistBlockingError, VerifyError};
 
-// Re-exports that consumers need.
+// Re-exports that callers need.
 pub use erly_epmd_blocking::{AddressFamily, ConnectOptions as EpmdConnectOptions};
 pub use erly_erldist_blocking::TickConfig;
 pub use erly_symbols::NodeName;
 
 // ---------------------------------------------------------------------------
-// ServerCertVerifier (consumer-facing trait)
+// ServerCertVerifier (caller-facing trait)
 // ---------------------------------------------------------------------------
 
 /// Additional server cert verification hook, equivalent to OTP's `verify_fun`.
@@ -45,7 +45,7 @@ pub trait ServerCertVerifier: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// ClientCertVerifier (consumer-facing trait)
+// ClientCertVerifier (caller-facing trait)
 // ---------------------------------------------------------------------------
 
 /// Additional client cert verification hook for the acceptor side.
@@ -352,7 +352,7 @@ pub struct TlsAcceptOptions {
 ///
 /// Loads the CA bundle from `ca_pem` and builds a `TlsConfig` with
 /// `allowed_versions = [TLSv1.2]` and `server_name_override = None`.
-/// Consumers wanting different defaults build `TlsConfig` by hand.
+/// Callers wanting different defaults build `TlsConfig` by hand.
 pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig, ConfigError> {
     let root_store = load_ca_store(ca_pem)?;
     Ok(TlsConfig {
@@ -806,7 +806,7 @@ pub(crate) fn build_server_config(
             // Step 1: build the WebPki chain verifier from the operator's
             // trust store.  This mirrors what build_client_config does on the
             // initiator side: chain validation is always delegated to a real
-            // WebPki verifier so the consumer hook truly fires "after chain
+            // WebPki verifier so the caller hook truly fires "after chain
             // validation passes," matching OTP's verify_client/3 model.
             let chain_verifier = rustls::server::WebPkiClientVerifier::builder(client_cert_store)
                 .build()
@@ -815,7 +815,7 @@ pub(crate) fn build_server_config(
                 })?;
 
             // Step 2: wrap both in CatchUnwindClientVerifier, which does
-            // chain validation first and then calls the consumer hook.
+            // chain validation first and then calls the caller hook.
             let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
                 Arc::new(crate::verifier::CatchUnwindClientVerifier {
                     chain: chain_verifier,

@@ -30,7 +30,7 @@
 /// will probe `true`, even if it is not valid Erlang. TOML, JSON,
 /// Markdown, Elixir source, or `.erl` source files may all probe
 /// `true` if they happen to start with one of these characters. This
-/// is an in-domain limitation of cheap text probes; consumers are
+/// is an in-domain limitation of cheap text probes; callers are
 /// expected to run the probe last.
 ///
 /// False negatives: none for files that `file:consult/1` would

@@ -10,7 +10,7 @@ use crate::error::RewriteError;
 /// each other. The canonical composition primitive is [`run_passes`],
 /// which threads a `Module` through a slice of passes in order.
 ///
-/// Consumers implementing custom passes (e.g. a mutation-testing fault
+/// Callers implementing custom passes (e.g. a mutation-testing fault
 /// injector) implement this trait without forking the crate.
 pub trait Pass {
     /// A short, stable name for the pass used in diagnostics and error

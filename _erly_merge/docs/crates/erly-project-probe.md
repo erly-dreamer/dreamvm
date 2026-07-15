@@ -31,7 +31,7 @@ Tool builders reach for this crate when they need:
   for security auditors, license scanners, build-reproducibility
   tools, and supply-chain analysis.
 - A common Rust surface across the three build tools so
-  consumers can treat dependency-resolution output uniformly,
+  callers can treat dependency-resolution output uniformly,
   with the build-tool asymmetries surfaced (not hidden) where
   they exist.
 
@@ -61,7 +61,7 @@ References:
 A single crate exposing per-tool subprocess wrappers, typed
 parsed outputs, a sans-io text-parser surface for each tool, and
 a typed `ProbeError`. The subprocess wrappers and the pure
-parsers are separate entry points so consumers can run a wrapper
+parsers are separate entry points so callers can run a wrapper
 end-to-end OR feed captured tool output into the parser without
 spawning a subprocess.
 
@@ -77,11 +77,11 @@ pub fn rebar3_tree(root: &Path) -> Result<DepTree, ProbeError>;
 pub fn gleam_deps_tree(root: &Path) -> Result<DepTree, ProbeError>;
 
 /// Flat resolved-package list (Gleam only). Cheaper than tree
-/// when the consumer just wants "what packages are pulled in."
+/// when the caller just wants "what packages are pulled in."
 pub fn gleam_deps_list(root: &Path) -> Result<Vec<ResolvedDep>, ProbeError>;
 
 /// Convenience adapter: dispatches based on `Project::build_tool`.
-/// Available when `erly-project` is in the consumer's deps anyway.
+/// Available when `erly-project` is in the caller's deps anyway.
 pub fn probe_deps(project: &Project) -> Result<DepTree, ProbeError>;
 
 /// Pure parsers. Take captured tool output, return parsed trees.
@@ -93,10 +93,10 @@ pub fn parse_gleam_deps_list(text: &str) -> Result<Vec<ResolvedDep>, ParseError>
 ```
 
 The subprocess wrappers accept a project root (`&Path`) directly
-rather than requiring a `Project` value, so consumers that
+rather than requiring a `Project` value, so callers that
 already know the build tool can call the right wrapper without
 running detection again. `probe_deps` is the convenience for
-consumers that have a `Project` in hand.
+callers that have a `Project` in hand.
 
 ### Output shape
 
@@ -127,7 +127,7 @@ pub struct DepNode {
 /// `mix.exs` (e.g. `~> 1.4`), not the resolved/pinned version --
 /// the latter requires reading `mix.lock`, which is out of
 /// scope for this crate. rebar3 and gleam report the resolved
-/// pinned version. Consumers must handle both shapes.
+/// pinned version. Callers must handle both shapes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionSpec {
     /// The tool emitted no version for this node. Mix's root
@@ -145,7 +145,7 @@ pub enum VersionSpec {
 ///
 /// `Unknown` is forward-compat: any tag the build tool
 /// introduces post-pin shows up here rather than as a parse
-/// error, so a future tool release does not break consumers.
+/// error, so a future tool release does not break callers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceTag {
     /// Hex package (default for Mix and rebar3 hex deps).
@@ -154,7 +154,7 @@ pub enum SourceTag {
     /// (rebar3 verbose mode for git deps, Mix git deps).
     Git { url: Option<String>, ref_: Option<String> },
     /// Mercurial dep (rebar3 hg source). Distinct from Git so
-    /// downstream consumers can dispatch on VCS kind.
+    /// downstream callers can dispatch on VCS kind.
     Hg { url: Option<String>, ref_: Option<String> },
     /// Local path dep. The `PathBuf` is whatever the build tool
     /// emits verbatim; for Mix's `(path repo)` tag the parser
@@ -238,15 +238,15 @@ pub struct ParseError {
   subprocess.
 - **Calling the build tool to fetch / compile / publish.** This
   crate runs read-only diagnostic subcommands. Triggering builds
-  is the consumer's job.
+  is the caller's job.
 - **Cross-tool unification.** Where Mix shows requirement specs
   and rebar3 / gleam show pinned versions, we surface the
   asymmetry via `VersionSpec`; we do not paper over it. A
-  consumer that wants "all deps as pinned versions" must
+  caller that wants "all deps as pinned versions" must
   combine this crate's output with lockfile reads.
 - **Build-tool installation / discovery.** If `mix` / `rebar3` /
   `gleam` is not on PATH, we return `ProbeError::Spawn`. The
-  consumer decides whether to install, vendor, or fail.
+  caller decides whether to install, vendor, or fail.
 - **Hex / Git / SCM resolution.** We surface the source tag the
   build tool emitted; we do not look up package metadata
   ourselves.
@@ -256,12 +256,12 @@ pub struct ParseError {
 - **mix DOT format support.** Mix has `--format=dot`, which is
   more parser-friendly than the indented text format. v0.1 uses
   `--format=plain` because `--output=-` (writing DOT to stdout)
-  is Elixir 1.20+, while this crate probes the consumer
+  is Elixir 1.20+, while this crate probes the caller
   project's Mix toolchain rather than erly's pinned toolchain.
   Without `--output=-`, Mix writes DOT to a file in the project
   root and emits prose to stdout, which adds filesystem
   side-effects we do not want. Switching to DOT becomes worth
-  evaluating when the consumer profile no longer needs older Mix
+  evaluating when the caller profile no longer needs older Mix
   toolchains.
 - **`mix deps` output (resolved pins from Mix).** `mix deps`
   emits resolved versions in a less-structured format than
@@ -272,17 +272,17 @@ pub struct ParseError {
 - **`gleam deps tree --invert <name>` and `--package <name>`.**
   These are useful flags for "what depends on X" and "tree
   rooted at X" queries. v0.1 ships the unfiltered tree;
-  filter flags land when a consumer surfaces the need.
+  filter flags land when a caller surfaces the need.
 - **`rebar3 tree --verbose`.** The verbose flag adds URL+ref
   for git/hg deps. v0.1 always runs without verbose; verbose
-  output earns its place when a consumer requests git-ref
+  output earns its place when a caller requests git-ref
   capture for non-hex deps. Engineering reason: the non-verbose
   shape covers the typical hex-only case and the parser
   surface is simpler.
 - **Concurrent multi-tool probing.** A multi-language workspace
   (Mix project with a Gleam sub-package) might want to probe
   both. v0.1 ships the per-tool wrappers; orchestration is the
-  consumer's. A future `probe_all` helper that fans out and
+  caller's. A future `probe_all` helper that fans out and
   merges trees lands when the multi-tool combiner question in
   `erly-project` is resolved.
 
@@ -346,10 +346,10 @@ correctness bounds, not security limits.
   (`mix deps.tree` does dep resolution if no lockfile exists).
 - Budget: parsing under 50 milliseconds for projects with up to
   500 transitive deps (the wrapper itself; subprocess time is
-  the consumer's concern). Subprocess invocation overhead is
+  the caller's concern). Subprocess invocation overhead is
   whatever the OS reports.
 - Benchmarks: not earned at v0.1. Same posture as the
-  phase-7.5 view crates: measurement comes when a consumer
+  phase-7.5 view crates: measurement comes when a caller
   surfaces a workload the budget needs to be defended against.
 
 ## Test strategy
@@ -397,9 +397,9 @@ output.
    `erly-mix-lock` format crate, (b) an extension to
    `erly-project`, or (c) a method on this crate that reads
    the lockfile after running `deps.tree` is unresolved.
-   Decision waits on the first consumer that surfaces the need.
+   Decision waits on the first caller that surfaces the need.
 2. **Multi-tool combiner.** When a Mix project contains a Gleam
-   sub-package or vice versa, how do consumers want the
+   sub-package or vice versa, how do callers want the
    combined tree? Open in `erly-project` (multi-tool
    combiner question 1 there); this crate inherits the same
    open question for its own `probe_deps` shape.
@@ -415,18 +415,18 @@ output.
 ## Notes on design choices
 
 - **Per-tool wrappers + a convenience dispatch.** Three
-  per-tool entry points let consumers pick directly without
+  per-tool entry points let callers pick directly without
   detection. `probe_deps(project)` is the wrapper for the
   `Project`-in-hand case. Mirrors `erly-project`'s `detect`
   shape.
 - **Pure parsers exposed.** The pure-text parsers are
-  reachable on the public surface so consumers can test their
+  reachable on the public surface so callers can test their
   pipelines without a real toolchain (CI sandboxes, embedded
   use cases). Also makes our own oracle tests subprocess-free.
 - **VersionSpec enum, not a normalisation layer.** Where Mix and
   rebar3 disagree about whether to report requirement-spec or
   pinned-version, we surface the asymmetry rather than
-  pretending it does not exist. A consumer that wants "all pins"
+  pretending it does not exist. A caller that wants "all pins"
   has a decision to make (read `mix.lock` themselves, or accept
   Requirement-spec for Mix); the type forces the choice into
   the open.

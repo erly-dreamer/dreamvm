@@ -71,7 +71,7 @@
 //! [`ParamId`](erly_types::ParamId) rather than flattening to `any()`.
 //! So `lists:map/2` is `(fun((A) -> B), [A]) -> [B]` and
 //! `lists:reverse/1` is `([T]) -> [T]`; the element and return links
-//! are real. Consumers instantiate these `Param`s at the call site
+//! are real. Callers instantiate these `Param`s at the call site
 //! via [`erly_types::substitute_params`]. An uninstantiated `Param`
 //! is an opaque "some type" placeholder, not a wildcard, so
 //! `integer()` is not a subtype of a bare `param(N)`.
@@ -89,7 +89,7 @@
 //! A signature may reference a named `-type` (transparent alias) or
 //! `-opaque` declaration. Opaque references stay nominal: their body
 //! is hidden outside the defining module. Transparent aliases resolve
-//! to their body only after the consumer calls
+//! to their body only after the caller calls
 //! [`register_stdlib_types`] once on its `TypeCtx`; until then they
 //! remain unresolved nominal references.
 //!

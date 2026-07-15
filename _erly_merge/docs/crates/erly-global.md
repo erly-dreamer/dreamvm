@@ -22,7 +22,7 @@ reply shapes, and the codec error type. Pure functions over
 `erly_etf::Term`; no I/O, no connection management, no
 `Adapter`.
 
-Two consumer profiles compose against this surface:
+Two caller profiles compose against this surface:
 
 - **Blocking**: `erly-global-blocking::GlobalClient` owns a
   `erly-erldist-blocking` adapter, calls these encoders, drives
@@ -84,7 +84,7 @@ but any term is legal. Encoders take `Term` directly; the
 Closed-typing names as `Atom` here would reject the long tail
 (global-registered names keyed by tuples, e.g. `{shard, 17}`);
 an open `Name` enum adds bookkeeping over plain `Term` with no
-consumer that wants the discrimination yet.
+caller that wants the discrimination yet.
 
 ### Error type
 
@@ -106,13 +106,13 @@ variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
 reply carries a `{badrpc, Reason}` envelope. OTP's `rpc:call/4`
 wraps remote crashes and nodedown failures in this shape at
 `rpc.erl::rpcify_exception/1` lines 540-563. The `reason` field
-preserves the full reason term so consumers can distinguish
+preserves the full reason term so callers can distinguish
 `nodedown` from `{'EXIT', system_limit}` and other crash shapes.
 
 `UnexpectedReply` fires when the reply is neither a list (for
 `registered_names`) nor a `pid()` / `undefined` (for
 `whereis_name`). The full term is preserved in the error so
-consumers can diagnose without re-issuing the call.
+callers can diagnose without re-issuing the call.
 
 The former `RpcEncode` variant is gone: `Rpc::new` is
 infallible (`LocalCaller::creation` is `NonZeroU32`; ADR 0012),
@@ -143,7 +143,7 @@ deletes. Dropped before ship.
    atoms, tuples stay tuples, etc.
 4. **Order is whatever OTP returns.** `global:registered_names/0`
    is backed by an ETS `select` (`global.erl` line 534-535);
-   ETS table-scan order is unspecified. Consumers that need a
+   ETS table-scan order is unspecified. Callers that need a
    stable ordering sort at the call site.
 
 ## Out of scope
@@ -245,7 +245,7 @@ expectations.
 ## Performance budget
 
 - **Workload.** Encoder + decoder calls are microseconds of
-  work each; live consumers serialise many calls per session
+  work each; live callers serialise many calls per session
   but the BIF round-trip dominates total cost.
   `registered_names` on a busy cluster returns a list of all
   globally-registered names; decoding cost stays linear in

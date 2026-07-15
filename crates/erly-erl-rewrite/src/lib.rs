@@ -76,7 +76,7 @@
 //!   (every clause body, every branch arm, or every source line).
 //! - [`Uninstrument`] - strip the bump calls inserted by [`Instrument`].
 //! - [`BranchKind`] / [`BranchLabel`] - vocabulary shared with
-//!   coverage consumers that key on arm identity.
+//!   coverage callers that key on arm identity.
 //! - [`RewriteError`] - typed errors for malformed or unsupported
 //!   inputs.
 //!
@@ -84,7 +84,7 @@
 //!
 //! - `erly-erl-ast` - parses `.beam` abstract code into the `Module`
 //!   this crate rewrites.
-//! - `erly-cover-types` / `erly-cover-blocking` - consumers that
+//! - `erly-cover-types` / `erly-cover-blocking` - callers that
 //!   drive the instrumentation passes for branch coverage.
 //!
 //! ## Runtime stance

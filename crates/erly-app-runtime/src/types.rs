@@ -160,7 +160,7 @@ pub struct StartPhase {
 /// A typed application-spec key value.
 ///
 /// Each `ApplicationKey` yields one variant when decoded from the BIF reply.
-/// Consumers pattern-match on the arm matching their key.
+/// Callers pattern-match on the arm matching their key.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplicationKeyValue {
     /// String value: `description`, `vsn`, `id`.

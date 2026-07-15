@@ -123,7 +123,7 @@ The crate re-exports all typed shapes from `erly-process-info` (`Item`,
 `LinkTarget`, `MaxHeapSize`, `MessageQueueData`, `Mfa`, `MfaLocation`,
 `MonitorBy`, `MonitorTarget`, `ProcessPriority`, `ProcessStatus`,
 `RpcEnvelope`, `StackFrame`, `StackFrameArity`, `Suspending`) so
-live-client consumers do not need a second dep to name these types.
+live-client callers do not need a second dep to name these types.
 
 ## Out of scope
 
@@ -144,10 +144,10 @@ live-client consumers do not need a second dep to name these types.
 - **Node-bound construction** (`Node::start_process_info_tokio`).
   *Engineering reason:* the layer rule (this crate is layer 5;
   `erly-node-tokio` is layer 7) prevents hosting the constructor here.
-  Per ADR 0025, it lands on `erly-node-tokio` when a Node-hosted consumer
+  Per ADR 0025, it lands on `erly-node-tokio` when a Node-hosted caller
   materialises.
 - **Streaming `list_processes`.** Same deferral as the blocking sibling:
-  no consumer profile for sharded enumeration via
+  no caller profile for sharded enumeration via
   `erlang:processes_iterator/0` yet.
 
 ## Definition of done for v0.1

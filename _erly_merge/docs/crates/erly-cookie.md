@@ -11,7 +11,7 @@ the cookie using OTP's two-tier path search (`$HOME/.erlang.cookie`,
 falling back to the XDG config path on Linux), validates owner-only
 permissions, parses the cookie text, and exposes the result as an
 [`Atom`]. Creates a fresh random cookie file when none exists, matching
-OTP's `auth:read_cookie` read-or-create semantics. Two consumers (the
+OTP's `auth:read_cookie` read-or-create semantics. Two callers (the
 EPMD client and the distribution protocol crate) need the same
 path-and-permission rules; centralising them here prevents drift.
 
@@ -19,7 +19,7 @@ Reference: `lib/kernel/src/auth.erl::read_cookie/1`,
 `create_cookie/1`, and the surrounding `check_attributes/4` and
 `check_cookie/2` clauses in the OTP source tree.
 
-This crate is small -- a single file's worth -- but its consumers are
+This crate is small -- a single file's worth -- but its callers are
 load-bearing for cluster connectivity, so it commits to the exact OTP
 rules rather than approximations.
 
@@ -65,7 +65,7 @@ A `Cookie` newtype wrapping `Atom`, plus four entry points:
   `ensure_default`.
 - `Cookie` provides `as_atom() -> &Atom` and `into_atom() -> Atom`
   plus `Display` / `Debug` impls. Construction is private to
-  this crate; consumers always go through one of the entry points
+  this crate; callers always go through one of the entry points
   above.
 
 `CookieError` variants (no `panic!` on user input, no I/O hidden
@@ -130,7 +130,7 @@ pulling in a full `std::fs::FileType` re-export. There is no
   source; callers that have a cookie from a flag or env var pass it
   there or route it through `read_from_path` against a temp file.
   If a `Cookie::trusted_from_str`-shaped constructor surfaces a real
-  consumer, it belongs in this crate, but the need has not arisen.
+  caller, it belongs in this crate, but the need has not arisen.
 - **Windows ACL permission validation.** OTP's `check_attributes/4`
   skips the mode check on non-Unix targets; we do the same. Windows
   ACL validation is a distinct system-level concern, not part of
@@ -200,7 +200,7 @@ pulling in a full `std::fs::FileType` re-export. There is no
 
 ## Performance budget
 
-- Workload: cold path. Called once at consumer startup
+- Workload: cold path. Called once at caller startup
   (EPMD probe, distribution-protocol handshake). Not in any
   hot loop.
 - Budget: "don't be embarrassing." The whole operation is a
@@ -261,14 +261,14 @@ for any runtime.
    Trigger for revisiting: a deployment surface on macOS or Windows
    where `$HOME` is unset surfaces a failing test or a filed issue.
 2. **Flag and env-var cookie sources.** If a `Cookie::trusted_from_str`
-   consumer emerges (likely an embedded tool wanting
+   caller emerges (likely an embedded tool wanting
    `RELEASE_COOKIE` semantics without the file dance), the
    constructor belongs here with a safety-aware name and a
-   documented contract. No concrete consumer has surfaced.
+   documented contract. No concrete caller has surfaced.
 3. **Cookie length cap.** OTP does not impose a documented cap
    on cookie length beyond the atom-name 255-character limit.
    v0.1 inherits whatever `Atom::from_utf8` enforces.
-   Re-evaluate if a consumer wants stricter validation.
+   Re-evaluate if a caller wants stricter validation.
 4. **~~Oracle input-passing protocol.~~** RESOLVED at item 14.
    Option (b) chosen: inputs.toml declares `content_hex` +
    `mode` per entry, the xtask materialises temp files with
@@ -279,7 +279,7 @@ for any runtime.
    `gen-cookie-oracle` run.
 5. **Committed fixture files.** Pre-considered and decided
    against in v0.1: see Test strategy. Re-evaluate if a
-   consumer surfaces a workflow where setting modes at runtime
+   caller surfaces a workflow where setting modes at runtime
    is awkward (a system test against a real BEAM installation,
    perhaps).
 6. **Atomic cookie file creation.** `create_at_path` uses
@@ -287,7 +287,7 @@ for any runtime.
    `O_EXCL`-then-rename pattern. Two processes racing to create
    the same cookie file can both write partial content; OTP's
    `create_cookie/1` has the same window. For single-process
-   tooling this is not a problem. Revisit if a consumer
+   tooling this is not a problem. Revisit if a caller
    deployment spins up multiple processes that each try to
    `ensure_default` concurrently (containers, CI workers).
 
@@ -299,7 +299,7 @@ Three load-bearing decisions:
   directly would let cookies be mistakenly compared against
   unrelated atoms in user code. The newtype prevents that
   while allowing the underlying `Atom` to be extracted when
-  a consumer genuinely needs it (the dist crate, when
+  a caller genuinely needs it (the dist crate, when
   passing cookie atoms over the wire).
 - **No `from_str` public constructor.** A `Cookie::from_str`
   that accepts arbitrary strings would let callers bypass the

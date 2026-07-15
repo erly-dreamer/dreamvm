@@ -1,11 +1,11 @@
-//! rustls verifier shims that wrap consumer-supplied verifier traits.
+//! rustls verifier shims that wrap caller-supplied verifier traits.
 //!
 //! Two shims:
 //! - [`CatchUnwindServerVerifier`]: client-side, wraps [`ServerCertVerifier`]
 //!   under `catch_unwind` and delegates to rustls's built-in WebPki verifier
 //!   for chain validation first.
 //! - [`CatchUnwindClientVerifier`]: server-side, delegates chain validation to
-//!   a rustls `WebPkiClientVerifier` first, then calls the consumer's
+//!   a rustls `WebPkiClientVerifier` first, then calls the caller's
 //!   [`ConsumerClientVerifier`] hook under `catch_unwind`.
 //!
 //! Both convert caught panics to `rustls::Error::General` carrying a rendered
@@ -156,7 +156,7 @@ fn ring_supported_schemes() -> Vec<SignatureScheme> {
 /// 2. If `require_ocsp_staple` is set, rejects servers that do not staple an
 ///    OCSP response (enforced via the `ocsp_response` slice passed to
 ///    `verify_server_cert` by rustls 0.23).
-/// 3. Calls the consumer's [`ConsumerServerVerifier`] hook under `catch_unwind`
+/// 3. Calls the caller's [`ConsumerServerVerifier`] hook under `catch_unwind`
 ///    (only when `extra` is `Some`).
 pub(crate) struct CatchUnwindServerVerifier {
     pub(crate) inner: Arc<rustls::client::WebPkiServerVerifier>,
@@ -203,7 +203,7 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
             ));
         }
 
-        // Step 3: consumer hook under catch_unwind (when provided).
+        // Step 3: caller hook under catch_unwind (when provided).
         if let Some(extra) = &self.extra {
             let cert_bytes = end_entity.to_vec();
             let intermediates_bytes: Vec<Vec<u8>> =
@@ -249,10 +249,10 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
 
 /// rustls [`ClientCertVerifier`] shim that:
 /// 1. Delegates chain validation to the inner WebPki verifier.
-/// 2. Calls the consumer's [`ConsumerClientVerifier`] hook under `catch_unwind`.
+/// 2. Calls the caller's [`ConsumerClientVerifier`] hook under `catch_unwind`.
 ///
 /// Mirrors [`CatchUnwindServerVerifier`]'s two-step structure so the
-/// consumer hook runs after X.509 chain validation passes on both the
+/// caller hook runs after X.509 chain validation passes on both the
 /// client and server sides.
 pub(crate) struct CatchUnwindClientVerifier {
     pub(crate) chain: Arc<dyn ClientCertVerifier>,
@@ -281,7 +281,7 @@ impl ClientCertVerifier for CatchUnwindClientVerifier {
         self.chain
             .verify_client_cert(end_entity, intermediates, now)?;
 
-        // Step 2: consumer hook under catch_unwind.
+        // Step 2: caller hook under catch_unwind.
         let cert_bytes = end_entity.to_vec();
         let intermediates_bytes: Vec<Vec<u8>> = intermediates.iter().map(|c| c.to_vec()).collect();
 

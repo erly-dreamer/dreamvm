@@ -332,7 +332,7 @@ pub struct Limits {
     /// Read timeout per `next_event` call. Bounded so a
     /// quiet node does not hang the iterator past
     /// `max_duration`. `None` is allowed for advanced
-    /// consumers; `Limits::validate()` rejects when both
+    /// callers; `Limits::validate()` rejects when both
     /// `max_duration` and `read_timeout` are `Some` and
     /// `read_timeout > max_duration`
     /// (see *Behavioural guarantees*).
@@ -434,7 +434,7 @@ Node as the 5th element of the trace tuple:
 For the after-N timeout branch, ERTS passes `am_clock_service` as
 the from-arg; the Node slot surfaces as the atom `clock_service`.
 For real message consumption, Node is the actual node atom (e.g.
-`nonode@nohost` or `node@host`). Consumers distinguish the two
+`nonode@nohost` or `node@host`). Callers distinguish the two
 cases by checking `Node == clock_service AND Msg == timeout`; the
 AND-Msg condition rules out `time_offset` monitor messages, which
 also originate from clock_service but carry a 5-tuple `'CHANGE'`
@@ -645,7 +645,7 @@ disambiguation).
 These wait for a concrete authoring use case to anchor the API
 shape. The functional surface they would sugar over is complete
 today; per `docs/stewardship/scope-and-completeness.md` (§
-"Where 'no consumer yet' *is* a valid wait"), "no caller yet"
+"Where 'no caller yet' *is* a valid wait"), "no caller yet"
 is a valid reason to defer convenience layers.
 
 - **Built-in match-spec helpers (capture-arg-N, count-only,

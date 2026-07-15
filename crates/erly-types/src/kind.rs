@@ -110,7 +110,7 @@ pub struct MapShape {
 }
 
 /// The structural view of a type, reconstructed on demand from the BDD
-/// via `view::to_kind`. Layered consumers
+/// via `view::to_kind`. Layered callers
 /// match on this shape; the lattice itself works in BDD form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeKind {
@@ -135,7 +135,7 @@ pub enum TypeKind {
 /// `mu X. term | Cons(head, X)`. The constructor is crate-private so
 /// callers outside `erly-types` cannot fabricate an `ImproperListAtom`
 /// without going through [`TypeCtx`](crate::ctx::TypeCtx)'s validated
-/// constructors. The accessor methods are `pub` so external consumers
+/// constructors. The accessor methods are `pub` so external callers
 /// (oracle emitters, pretty-printers, view layers) can read the fields
 /// after matching on [`AtomKind::ImproperList`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

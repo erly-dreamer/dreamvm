@@ -245,13 +245,13 @@ expectations.
 ## Performance budget
 
 - **Workload.** Encoder + decoder calls are microseconds of work each;
-  live consumers serialise many calls per session but the BIF round-trip
+  live callers serialise many calls per session but the BIF round-trip
   dominates total cost. `get/0` on a large persistent-term table returns a
   list; decoding cost stays linear in the wire size.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a workload
   that issues hundreds of `get/0` calls per second against a table with
-  hundreds of entries, or a consumer that needs sub-microsecond decode
+  hundreds of entries, or a caller that needs sub-microsecond decode
   latency.
 
 ## Test strategy
@@ -291,12 +291,12 @@ functions). Sans-io per ADR 0002 -- this crate is foundation-tier for the
 
 ## Open questions
 
-1. **Typed key dispatch.** When a consumer profile surfaces that routes on
+1. **Typed key dispatch.** When a caller profile surfaces that routes on
    the structure of persistent-term keys (e.g. `{Module, SubKey}` tuples),
    a helper that pattern-matches `get/0` output by key shape would improve
    ergonomics. The primary design question is whether a partial typed-key
    enum (covering common shapes like `Atom` and `{Atom, Atom}`) is worth the
-   incompleteness risk. Earns its place when a consumer profile surfaces.
+   incompleteness risk. Earns its place when a caller profile surfaces.
 
 ## Notes on design choices
 

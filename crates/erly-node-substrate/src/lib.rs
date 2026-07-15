@@ -7,13 +7,13 @@
 //! `poll`, awaits an async mailbox, or yields at reduction boundaries
 //! inside a cooperative scheduler. The trait carries no `recv`, no
 //! `poll(timeout)`, no `await`: every operation is a non-blocking state
-//! mutation, and the consumer's drive loop produces the
+//! mutation, and the caller's drive loop produces the
 //! [`SubstrateEvent`]s the host handles.
 //!
 //! ## Quick start
 //!
 //! A host is generic over the substrate and calls only synchronous,
-//! non-blocking ops. Waiting lives in the consumer's drive loop, never
+//! non-blocking ops. Waiting lives in the caller's drive loop, never
 //! behind a trait method.
 //!
 //! ```
@@ -46,7 +46,7 @@
 //! ## Main entry points
 //!
 //! - [`NodeSubstrate`] - the trait. Implement once per runtime.
-//! - [`SubstrateEvent`] - the inbound event the consumer's drive loop
+//! - [`SubstrateEvent`] - the inbound event the caller's drive loop
 //!   produces and feeds into a host.
 //! - [`SpawnOptions`] - options carried into `spawn_local`.
 //! - [`SendTarget`] / [`LinkTarget`] - target enums for `send` and
@@ -83,7 +83,7 @@
 //! Sans-io. No socket, no runtime, no threads, no async executor. Every
 //! op is non-blocking; all waiting is the driver's job. The trait is
 //! synchronous by design: an `async` variant would force a
-//! function-colour split and defeat the cooperative-scheduler consumer.
+//! function-colour split and defeat the cooperative-scheduler caller.
 //!
 //! Two deliberate gaps:
 //!

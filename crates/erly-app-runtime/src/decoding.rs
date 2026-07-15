@@ -75,7 +75,7 @@ pub fn parse_which_applications_reply(
 /// Parse the reply from `application:loaded_applications/0`.
 ///
 /// Wire shape is identical to `which_applications()`: a list of
-/// `{Name, Description, Vsn}` 3-tuples. This wrapper exists so consumers
+/// `{Name, Description, Vsn}` 3-tuples. This wrapper exists so callers
 /// get the correct call label in error messages without having to pass the
 /// right string by hand.
 ///

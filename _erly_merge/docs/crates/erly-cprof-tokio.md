@@ -63,7 +63,7 @@ impl CprofTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// ADR-0024 constructor for sharing an existing adapter across
     /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses `connect` when the consumer already holds an
+    /// bespoke). Bypasses `connect` when the caller already holds an
     /// authenticated `(adapter, rpc, peer_info)` triple. Also the entry
     /// point tests use to drive the lifecycle through a recording
     /// `MockAsyncAdapter`.
@@ -162,7 +162,7 @@ itself exits unexpectedly mid-call.
      is returned.
    - *Analyse succeeds but `stop` fails:* the analyse result is
      returned; the `stop` error is silently discarded, leaving the
-     consumer aware that breakpoints may remain on the remote.
+     caller aware that breakpoints may remain on the remote.
    - *Caller wants to detect `stop` failure:* use the fine-grained
      API (`start` / `analyse` / `stop` called separately) and inspect
      the `stop` result. The trade-off is documented in `docs/by-design.md`
@@ -170,14 +170,14 @@ itself exits unexpectedly mid-call.
      errors?".
 2. **`start`/`stop`/`restart` return counts, not unit.** The OTP
    BIFs return the number of matching instrumented functions as a
-   non-negative integer. This count is surfaced as `u64` so consumers
+   non-negative integer. This count is surfaced as `u64` so callers
    can confirm scope (e.g. `start(Module(m)) == 0` means `m` has no
    BEAM functions to instrument).
 3. **`analyse/*` passes the reply verbatim to `erly_cprof::parse_term`.**
    No defensive coercion. `UnexpectedReply` fires for non-tuple shapes;
    `Decode` fires for tuple shapes that fail parse.
 4. **Sleep timeout is window-aware.** The `timer:sleep/1` RPC deadline
-   is `DEFAULT_RPC_TIMEOUT + duration` so a consumer-supplied 30-second
+   is `DEFAULT_RPC_TIMEOUT + duration` so a caller-supplied 30-second
    window does not trip the baseline 5-second timeout. This leg does
    not use the client value from `set_rpc_timeout`; that value covers
    fine-grained BIF methods and the start/analyse/stop legs of `sample`.
@@ -190,7 +190,7 @@ itself exits unexpectedly mid-call.
    usable for subsequent calls. Errors at the dist layer (`Adapter`,
    `NodeDown`, `DriverGone`) invalidate the connection.
 7. **No Drop cleanup RPC.** `cprof:stop/0` is only called explicitly
-   (by the consumer or by `sample`'s cleanup step). `close()` shuts down
+   (by the caller or by `sample`'s cleanup step). `close()` shuts down
    the async driver task cleanly. This matches the blocking sibling's
    pattern: lifecycle responsibility stays with the caller for the
    fine-grained API; `sample` handles its own teardown.
@@ -220,30 +220,30 @@ itself exits unexpectedly mid-call.
 - **`cprof:pause/*` wrappers.** The use case (suspend counting, read a
   clean snapshot, resume counting) is real but the "clean snapshot" goal
   is served better by restart + analyse. Engineering reason: surfacing
-  pause as a separate wrapper invites consumers to build pause/resume
+  pause as a separate wrapper invites callers to build pause/resume
   state machines that are harder to reason about than a clean
-  start/restart/stop sequence. Lands when a consumer surfaces a workload
+  start/restart/stop sequence. Lands when a caller surfaces a workload
   that specifically needs the pause semantics.
 - **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
   `restart/1,2,3` mirror the `start/*` arity table. Engineering reason:
   scoped teardown is only useful if multiple overlapping scopes are
   active simultaneously, which the current single-scope session model
-  does not encourage. Lands when a consumer surfaces multi-scope
+  does not encourage. Lands when a caller surfaces multi-scope
   interleaving.
 - **`sample` with immediate analysis (no sleep).** A variant of `sample`
   that issues start, triggers a single RPC on the remote (e.g. a
   user-supplied function call), then analyses. Engineering reason:
   requires a way to express the "workload RPC" generically, which is a
-  separate API design question. Lands when a consumer surfaces it.
+  separate API design question. Lands when a caller surfaces it.
 - **Real-OTP integration tests for the async path.** The blocking
   sibling's `tests/realotp.rs` exercises the same OTP BIFs end-to-end;
   the async path exercises the same wire protocol via the shared
   `_internals`. Engineering reason: a parallel async integration test
   requires a tokio runtime around the same OTP test node fixture, which
   adds infra complexity with no new signal beyond what the blocking test
-  already covers. Lands when a consumer surfaces an async-specific
+  already covers. Lands when a caller surfaces an async-specific
   integration scenario.
-- **Criterion benchmarks.** Per ADR 0015. Trigger: a consumer with a
+- **Criterion benchmarks.** Per ADR 0015. Trigger: a caller with a
   sustained high-frequency profiling workload.
 
 ## Definition of done for v0.1
@@ -285,7 +285,7 @@ itself exits unexpectedly mid-call.
   network round trip plus window duration).
 - Memory: O(reply size). The decoder allocates the full `CprofAnalysis`
   value; v0.1 does not stream.
-- Benchmarks: deferred per ADR 0015. Trigger: a consumer with a
+- Benchmarks: deferred per ADR 0015. Trigger: a caller with a
   sustained high-frequency profiling workload.
 
 ## Test strategy
@@ -316,11 +316,11 @@ the hot path.
    uses `DEFAULT_RPC_TIMEOUT` (5s) plus `duration` for the sleep step.
    `set_rpc_timeout` tunes the fine-grained BIF methods and the
    start/analyse/stop legs of `sample`, but not the sleep leg's
-   additional base budget. A consumer with very large modules (slow
+   additional base budget. A caller with very large modules (slow
    `analyse`) or very tight latency budgets may want separate control
    over these values. Same trigger as the blocking sibling: surfaces
-   when a consumer hits the default.
-2. **Scoped `stop/restart`.** Deferred; see Out of scope. If a consumer
+   when a caller hits the default.
+2. **Scoped `stop/restart`.** Deferred; see Out of scope. If a caller
    builds a multi-scope profiling harness, scoped teardown becomes
    necessary. The `CprofScope` enum is already in place; encoding
    scoped stop/restart is mechanical once the need surfaces.
@@ -335,21 +335,21 @@ the hot path.
 - **`sample(scope, duration)` calls `timer:sleep/1` remotely.** Unlike
   `msacc:start(Tmo)` which blocks on the BEAM side internally, cprof has
   no built-in windowed start. The cleanest way to hold the remote for a
-  measurement window without requiring the consumer to orchestrate a
+  measurement window without requiring the caller to orchestrate a
   second connection or a process-based timer is a single `timer:sleep/1`
   RPC between start and analyse. The remote-sleep approach is standard
   practice in OTP profiling scripts.
 - **`CprofScope` over raw arities.** Exposing `start/0,1,2,3` as
   separate methods would work, but a single `start(&scope)` entry point
-  is cleaner for consumers building configurable profiling harnesses.
+  is cleaner for callers building configurable profiling harnesses.
 - **`analyse`, `analyse_limit`, `analyse_module` as separate methods.**
   Three distinct signatures are cleaner than a single overloaded
   `analyse` that accepts optional parameters. The names directly mirror
   the OTP BIF arities.
 - **`start` and `stop` return `u64` counts.** The raw OTP return value
-  is the number of functions instrumented. Surfacing it lets consumers
+  is the number of functions instrumented. Surfacing it lets callers
   detect scope misses. Discarding it would require a separate probe call.
-- **No Drop cleanup RPC.** Fine-grained lifecycle is the consumer's
+- **No Drop cleanup RPC.** Fine-grained lifecycle is the caller's
   responsibility. `sample` handles its own stop cleanup. Mirrors the
   blocking sibling and avoids surprising network calls during drop.
 - **`DriverGone` as a distinct error variant.** In the blocking tier,
@@ -369,7 +369,7 @@ Foundation primitives this live crate composes with:
   generic on `CprofTokioClient` accepts any transport without code change
   at the call site.
 - **Cleanup on disconnect (high relevance).** `cprof:start/*` installs
-  call-count breakpoints on the remote node; if the consumer hard-exits
+  call-count breakpoints on the remote node; if the caller hard-exits
   mid-window, those breakpoints persist until an operator runs
   `cprof:stop/0`. Pair the start with `erly-anchor` so a remote anchor
   process trapping EXIT runs `cprof:stop()` when the dist channel drops.

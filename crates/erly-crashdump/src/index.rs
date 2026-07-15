@@ -168,7 +168,7 @@ pub struct SectionIndex<'a> {
     pub sections: Vec<SectionRef<'a>>,
     /// The original source bytes; used by `body_at` to return body
     /// slices. Skipped during serialization -- the bytes are already
-    /// the input the consumer holds, and including them would
+    /// the input the caller holds, and including them would
     /// quadruple typical JSON output.
     #[cfg_attr(feature = "serde", serde(skip, default = "empty_bytes"))]
     pub source: &'a [u8],
@@ -218,7 +218,7 @@ impl<'a> SectionIndex<'a> {
 
 /// Set of section tags whose bodies should be scanned into [`AtomHints`].
 ///
-/// Term-decoded sections are the ones consumers want to atom-search;
+/// Term-decoded sections are the ones callers want to atom-search;
 /// scanning header / atoms / memory etc. is wasted work because their
 /// shape is already typed.
 const TERM_SECTION_TAGS: &[&str] = &[
@@ -300,7 +300,7 @@ pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bo
 
         if tag == "end" {
             // `=end` is the termination sentinel; it has no body and is not
-            // part of the section list. `is_truncated()` is the consumer-facing
+            // part of the section list. `is_truncated()` is the caller-facing
             // surface for whether `=end` was present.
             found_end = true;
             continue;

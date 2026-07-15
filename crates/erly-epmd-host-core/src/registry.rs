@@ -119,7 +119,7 @@ impl<C: CreationClock> Registry<C> {
     }
 
     /// Iterate over registered `(name, record)` pairs. Order is
-    /// unspecified (OTP walks a linked list; `NAMES_RESP` consumers do
+    /// unspecified (OTP walks a linked list; `NAMES_RESP` callers do
     /// not depend on order).
     pub fn iter(&self) -> impl Iterator<Item = (&str, &NodeRecord)> {
         self.nodes.iter().map(|(n, r)| (n.as_str(), r))

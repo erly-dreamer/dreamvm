@@ -1,8 +1,8 @@
-//! [`ModuleEntry`]: one entry in the consumer-supplied module table.
+//! [`ModuleEntry`]: one entry in the caller-supplied module table.
 
 use std::path::PathBuf;
 
-/// One entry in the consumer-supplied module table.
+/// One entry in the caller-supplied module table.
 ///
 /// Describes a single module that the [`CodeHost`](crate::CodeHost) presents
 /// to peer queries. The host returns `{Module, Binary, Filename}` for

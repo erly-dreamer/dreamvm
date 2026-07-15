@@ -269,7 +269,7 @@ for `v == 0` (`erl_alloc_util.c:7567-7591`). OTP 26 used
 `u64_log2(v + 1)` (`erl_alloc_util.c:7612-7615` at the
 OTP-26.0 tag), which produces different slot assignments and
 therefore different bucket boundaries (OTP-26 boundaries would
-be 1, 3, 7, 15, ... rather than 1, 2, 4, 8, ...). Consumers
+be 1, 3, 7, 15, ... rather than 1, 2, 4, 8, ...). Callers
 reading OTP-26-generated `instrument` snapshots would see
 different bucket boundaries and should not use the formulas
 here. OTP 26 support is deferred in
@@ -323,16 +323,16 @@ retrying.
   belong to `erly-instrument-blocking` (live-node, ready;
   pairs with this crate).
 - **Pretty-printing.** OTP's example `instrument(3)` output
-  is presentation work; consumers render their own tables /
+  is presentation work; callers render their own tables /
   flame graphs.
 - **Histogram bucket bounds as concrete byte ranges.** The
   parser exposes `histogram_start` and the bucket vector;
   computing the `[histogram_start * 2^(i-1), histogram_start
   * 2^i)` range per bucket (i >= 1; bucket 0 is
-  `[0, histogram_start)`) is a one-liner the consumer writes
+  `[0, histogram_start)`) is a one-liner the caller writes
   once for their presentation. Adding it to the typed surface
   would impose a presentation choice (open vs closed last
-  bucket) on every consumer.
+  bucket) on every caller.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not
   log.
@@ -344,7 +344,7 @@ retrying.
   growth, free-block fragmentation change) is the natural
   follow-on. *Engineering reason:* not earned at v0.1; a
   `erly-instrument-diff` view-crate is the right shape but
-  waits for a consumer's diff semantics (paired-by-origin vs
+  waits for a caller's diff semantics (paired-by-origin vs
   aggregated-across-types) to be concrete, paralleling the
   same deferral on `erly-msacc`.
 - **Criterion benchmarks.** Per the deferred-benchmark
@@ -445,8 +445,8 @@ Std-only at the public surface plus `erly-etf`,
    in OTP 28, etc.). The parser preserves them as `Atom` rather
    than a closed enum; this is the right call (closed enum
    would force a breaking release per OTP minor) but means
-   consumers iterating known types build their own mapping.
-   Documented; revisit if a strict-typed consumer surfaces.
+   callers iterating known types build their own mapping.
+   Documented; revisit if a strict-typed caller surfaces.
 2. **Origin variant union.** Default `instrument:allocations/0`
    options (no flags) only produce atom origins. The
    `Mfa`/`Pid`/`Port` variants exist for `flags =>
@@ -463,7 +463,7 @@ Std-only at the public surface plus `erly-etf`,
   `instrument:carriers/0,1` are operationally distinct BIFs
   with distinct outputs; folding both into a single
   `InstrumentResult { Allocations(_), Carriers(_) }` would
-  force a runtime tag-check on consumers that already know
+  force a runtime tag-check on callers that already know
   which BIF produced their bytes. Two parsers keep the
   surface honest.
 - **`Vec<u64>` for histogram buckets.** `histogram_width` is

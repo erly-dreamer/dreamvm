@@ -89,7 +89,7 @@ mod error;
 pub use client::NetKernelClient;
 pub use error::NetKernelClientError;
 
-// Re-export the sans-io sibling's public surface so tokio-client consumers
+// Re-export the sans-io sibling's public surface so tokio-client callers
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
 pub use erly_net_kernel::{
@@ -99,11 +99,11 @@ pub use erly_net_kernel::{
     parse_get_state_reply, parse_nodename_reply,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

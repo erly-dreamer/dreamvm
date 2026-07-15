@@ -92,7 +92,7 @@ pub use client::CodeClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::CodeClientError;
 
-// Re-export the sans-io sibling's public surface so blocking-client consumers
+// Re-export the sans-io sibling's public surface so blocking-client callers
 // do not need a second dep just to name `CodeError`, `ModuleEntry`, etc.
 // Per ADR 0017's API-stability commitment.
 pub use erly_code::{
@@ -104,6 +104,6 @@ pub use erly_code::{
     parse_module_status_reply, parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;

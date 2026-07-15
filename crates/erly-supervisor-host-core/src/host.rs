@@ -226,8 +226,8 @@ impl<M> SupervisorHost<M> {
     /// rather than spawning one via the substrate.
     ///
     /// The counterpart of [`with_substrate`](Self::with_substrate) for a
-    /// consumer whose supervisor process is created outside the substrate and
-    /// whose mailbox is driven by the consumer's own runtime -- for example,
+    /// caller whose supervisor process is created outside the substrate and
+    /// whose mailbox is driven by the caller's own runtime -- for example,
     /// when the supervisor is a real scheduled process with a driven
     /// trap-exit mailbox and `NodeSubstrate::spawn_local` only mints a bare
     /// pid with no process-table slot. The child monitors this host installs
@@ -235,14 +235,14 @@ impl<M> SupervisorHost<M> {
     /// ([`register_started_child`](Self::register_started_child) calls
     /// `substrate.monitor(self_pid, child)`), so `self_pid` must be the pid
     /// whose mailbox actually receives the resulting `MonitorDown` signals:
-    /// the consumer's own supervisor-process pid, not a substrate-minted
+    /// the caller's own supervisor-process pid, not a substrate-minted
     /// placeholder.
     ///
-    /// `mailbox` is the associated `NodeSubstrate::Mailbox`; a consumer that
+    /// `mailbox` is the associated `NodeSubstrate::Mailbox`; a caller that
     /// drives its supervisor mailbox out-of-band (not through this handle)
     /// passes its placeholder mailbox type. The supervisor traps exits by
     /// construction (OTP `supervisor` sets `process_flag(trap_exit, true)`);
-    /// the consumer is responsible for having spawned `self_pid` with that
+    /// the caller is responsible for having spawned `self_pid` with that
     /// flag set.
     pub fn with_pid(
         self_pid: Pid,

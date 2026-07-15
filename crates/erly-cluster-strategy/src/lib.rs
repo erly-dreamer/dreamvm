@@ -1,9 +1,9 @@
 //! Discover BEAM nodes to connect to by polling a pluggable strategy.
 //!
-//! A consumer polls a [`DiscoveryStrategy`] and receives a typed diff
+//! A caller polls a [`DiscoveryStrategy`] and receives a typed diff
 //! ([`DiscoveryUpdate`]) against the last poll: which nodes joined, which
 //! left, and whether the membership is steady. The output is advisory; the
-//! consumer decides whether to act on it, typically by opening or closing
+//! caller decides whether to act on it, typically by opening or closing
 //! connections in a pool.
 //!
 //! ## Quick start
@@ -41,7 +41,7 @@
 //! typed diff are this crate's own, not a port.
 //!
 //! For a Rust reader: a strategy returns node names only. Opening an
-//! actual distribution connection to a discovered node is the consumer's
+//! actual distribution connection to a discovered node is the caller's
 //! job (a connection-pool crate layered above this one).
 //!
 //! ## Main entry points
@@ -106,7 +106,7 @@ pub use static_strategy::StaticStrategy;
 /// Pluggable cluster-discovery source.
 ///
 /// A strategy is polled by a single driver at a time; it does not need to be
-/// `Sync`. Consumers needing concurrent polling wrap in a `Mutex` themselves.
+/// `Sync`. Callers needing concurrent polling wrap in a `Mutex` themselves.
 pub trait DiscoveryStrategy: Send + 'static {
     /// Poll the strategy for cluster membership updates.
     ///
@@ -145,7 +145,7 @@ pub struct DiscoveryUpdate {
     /// [`StaticStrategy`] flips this on after its first poll;
     /// [`EpmdLocalStrategy`] and [`DnsStrategy`] always leave it `false`.
     /// Drivers honouring `steady` should reset their polling cadence on any
-    /// external signal (SIGHUP, config reload, consumer command); a strategy
+    /// external signal (SIGHUP, config reload, caller command); a strategy
     /// that reports `steady = true` is *not* permanently quiescent.
     pub steady: bool,
 }
@@ -165,7 +165,7 @@ impl DiscoveryUpdate {
 ///
 /// Boxed so the variant remains the same shape across backends with
 /// different error types (`erly_epmd_blocking::EpmdBlockingError`,
-/// `std::io::Error`, custom-strategy errors). Consumers wanting to
+/// `std::io::Error`, custom-strategy errors). Callers wanting to
 /// introspect downcast via `Error::source()`; the typed value is
 /// preserved end-to-end.
 pub type DiscoverySource = Box<dyn StdError + Send + Sync + 'static>;
@@ -173,7 +173,7 @@ pub type DiscoverySource = Box<dyn StdError + Send + Sync + 'static>;
 /// Errors a discovery strategy can return.
 ///
 /// Variants are intentionally coarse: a discovery error is advisory in the
-/// same sense the success path is, and consumers typically log and retry on
+/// same sense the success path is, and callers typically log and retry on
 /// the next poll interval. Fine-grained error introspection lives in the
 /// underlying crates and is preserved via `source`; callers can
 /// downcast `Error::source()` to the concrete backend type (e.g.

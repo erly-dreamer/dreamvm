@@ -49,7 +49,7 @@ const TAG_CHALLENGE_ACK: u8 = b'a';
 const TAG_LEGACY_SEND_NAME: u8 = b'n';
 
 /// The named mandatory flags erly models, reported per-flag as
-/// `MissingMandatoryFlag` for consumer-actionable diagnostics.
+/// `MissingMandatoryFlag` for caller-actionable diagnostics.
 ///
 /// This is the subset of [`DFLAG_DIST_MANDATORY`] whose bits map to a named
 /// [`DFlag`] variant. The full mandatory set (including the legacy always-on
@@ -205,7 +205,7 @@ pub enum HandshakeState {
     /// Status `alive` received; awaiting a [`Handshake::resolve_alive`] call.
     ///
     /// The machine is paused: the acceptor is asking whether to replace the
-    /// existing connection. The consumer decides by calling `resolve_alive`:
+    /// existing connection. The caller decides by calling `resolve_alive`:
     /// `true` claims the existing connection and continues with
     /// [`AwaitingChallenge`](Self::AwaitingChallenge); `false` sends `"sfalse"` and transitions to
     /// `Failed(ConnectionAliveDeclined)`.
@@ -247,7 +247,7 @@ pub enum HandshakeState {
     /// `dist_util.erl`) sends `{wait_pending, Node}` to the kernel and blocks
     /// until the kernel confirms the old connection is dead before the ack is
     /// sent. In the sans-io model, the ack bytes and peer identity are stashed
-    /// in the `Handshake` struct; the consumer drives whatever coordination is
+    /// in the `Handshake` struct; the caller drives whatever coordination is
     /// needed, then calls `resolve_pending()` to emit `WriteBytes(ack)` +
     /// `HandshakeComplete`.
     ///
@@ -270,7 +270,7 @@ impl HandshakeState {
         matches!(self, Self::Complete | Self::Failed(_))
     }
 
-    /// Returns `true` if the state machine is paused awaiting a consumer
+    /// Returns `true` if the state machine is paused awaiting a caller
     /// decision via [`Handshake::resolve_alive`],
     /// [`Handshake::assign_dynamic_peer`], or [`Handshake::resolve_pending`].
     fn is_paused(&self) -> bool {
@@ -389,7 +389,7 @@ pub enum HandshakeEvent {
     /// the `recv_name` frame arrives. The state machine has already sent
     /// `WriteBytes("salive")` (the `"alive"` status) and transitioned to
     /// [`HandshakeState::AwaitingAliveReply`]; this event carries the peer's
-    /// identity for the consumer's bookkeeping. No further resolution call is
+    /// identity for the caller's bookkeeping. No further resolution call is
     /// required -- the machine drives the initiator's reply automatically.
     ///
     /// Reference: `dist_util.erl` `mark_pending/1` ~line 326-368,
@@ -401,12 +401,12 @@ pub enum HandshakeEvent {
     },
 
     /// The acceptor has validated `recv_challenge_reply` on the up_pending
-    /// path and is waiting for the consumer to coordinate the death of the
+    /// path and is waiting for the caller to coordinate the death of the
     /// old connection before the wire-level ack is sent.
     ///
     /// The state machine transitions to
     /// [`HandshakeState::AwaitingPendingResolution`] and pauses. The
-    /// consumer must perform whatever coordination is needed (e.g. signal
+    /// caller must perform whatever coordination is needed (e.g. signal
     /// the old connection's teardown, wait for a kernel acknowledgment),
     /// then call [`Handshake::resolve_pending`] to emit `WriteBytes(ack)` +
     /// [`HandshakeEvent::HandshakeComplete`] and transition to
@@ -415,13 +415,13 @@ pub enum HandshakeEvent {
     /// Mirrors OTP's `wait_pending/1` (~line 371-381 in `dist_util.erl`),
     /// which sends `{wait_pending, Node}` to the kernel and blocks on
     /// `{Kernel, pending}` before calling `send_challenge_ack`. In the
-    /// sans-io model, the consumer drives this coordination; the state
+    /// sans-io model, the caller drives this coordination; the state
     /// machine holds the stashed ack bytes until `resolve_pending` is called.
     ///
     /// Reference: `dist_util.erl:237-240` (the up_pending branch before
     /// `send_challenge_ack`) and `dist_util.erl:371-381` (`wait_pending/1`).
     WaitPending {
-        /// The peer node name; passed so the consumer knows which node's old
+        /// The peer node name; passed so the caller knows which node's old
         /// connection to coordinate teardown for (mirrors the `Node` argument
         /// in OTP's `{wait_pending, Node}` kernel message).
         peer_name: NodeName,
@@ -434,7 +434,7 @@ pub enum HandshakeEvent {
     /// `send_name` (OTP `dist_util.erl:784-790`). The acceptor is responsible
     /// for assigning the full node name (via `epmd` registration or an
     /// internal counter). In the sans-io model, the name field carries only a
-    /// raw host string; the consumer decides what full name to assign.
+    /// raw host string; the caller decides what full name to assign.
     ///
     /// After emitting this event the state machine pauses in
     /// [`HandshakeState::AwaitingDynamicNameAssignment`]. The adapter must
@@ -535,7 +535,7 @@ pub enum HandshakeEvent {
 /// `recv_challenge_reply` is validated. At that point, instead of immediately
 /// emitting `WriteBytes(ack)` + `HandshakeComplete`, the state machine emits
 /// [`HandshakeEvent::WaitPending`] and transitions to
-/// [`HandshakeState::AwaitingPendingResolution`]. The consumer calls
+/// [`HandshakeState::AwaitingPendingResolution`]. The caller calls
 /// [`Handshake::resolve_pending`] once it has coordinated teardown of the old
 /// connection; `resolve_pending` emits the stashed `WriteBytes(ack)` +
 /// `HandshakeComplete` and transitions to [`HandshakeState::Complete`].
@@ -586,7 +586,7 @@ pub struct Handshake {
     /// emitted and this field is set; the acceptor's handshake continues
     /// normally (emitting status + challenge). The `peer_name` field holds
     /// a synthesised placeholder (`undefined@<host>`) for internal state
-    /// machine use; the consumer uses the host from the `DynamicPeerName`
+    /// machine use; the caller uses the host from the `DynamicPeerName`
     /// event (or from this field via `peer_dynamic_host()`) to assign a
     /// real name.
     ///
@@ -606,7 +606,7 @@ pub struct Handshake {
 /// Data stashed when the up_pending path reaches `AwaitingPendingResolution`.
 ///
 /// Holds everything needed to emit `WriteBytes(ack)` + `HandshakeComplete`
-/// once the consumer calls [`Handshake::resolve_pending`].
+/// once the caller calls [`Handshake::resolve_pending`].
 #[derive(Debug)]
 struct PendingResolution {
     ack_bytes: Vec<u8>,
@@ -817,11 +817,11 @@ impl Handshake {
     /// Calling it in any other state is a no-op (returns an empty event list
     /// and leaves state unchanged).
     ///
-    /// - `accept == true`: the consumer claims/replaces the existing connection.
+    /// - `accept == true`: the caller claims/replaces the existing connection.
     ///   Emits `WriteBytes("strue")` and transitions to
     ///   [`HandshakeState::AwaitingChallenge`]; the handshake continues
     ///   normally.
-    /// - `accept == false`: the consumer declines the takeover.
+    /// - `accept == false`: the caller declines the takeover.
     ///   Emits `WriteBytes("sfalse")` and transitions to
     ///   `Failed(ConnectionAliveDeclined)`.
     ///
@@ -866,7 +866,7 @@ impl Handshake {
     /// Mirrors OTP's `wait_pending/1` return (~line 381 in `dist_util.erl`),
     /// which unblocks after the kernel sends `{Kernel, pending}` and then falls
     /// through to `send_challenge_ack`. In the sans-io model, `resolve_pending`
-    /// is called by the consumer once its own coordination is complete.
+    /// is called by the caller once its own coordination is complete.
     ///
     /// Reference: `dist_util.erl:237-240` and `dist_util.erl:371-381`.
     pub fn resolve_pending(&mut self) -> Vec<HandshakeEvent> {
@@ -1176,7 +1176,7 @@ impl Handshake {
                 // The acceptor reports that a connection from this node is already
                 // active and asks whether to replace it.  Per dist_util.erl
                 // `recv_status` ~1070: the initiator replies "true" to claim/replace
-                // or "false" to abort.  We pause here and let the consumer decide
+                // or "false" to abort.  We pause here and let the caller decide
                 // via `resolve_alive`.
                 let peer_name = self
                     .peer_name
@@ -1662,7 +1662,7 @@ impl Handshake {
             // (~line 371-381) sends {wait_pending, Node} to the kernel and blocks
             // on {Kernel, pending} until the old connection is dead. In the sans-io
             // model, we stash the ack and peer info, transition to the
-            // AwaitingPendingResolution pause, and emit WaitPending so the consumer
+            // AwaitingPendingResolution pause, and emit WaitPending so the caller
             // can drive the coordination before calling resolve_pending().
             let peer = PeerInfo {
                 name: peer_name.clone(),

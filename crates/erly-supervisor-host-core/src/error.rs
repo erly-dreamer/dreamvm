@@ -13,7 +13,7 @@ pub type StartError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// Generic over the substrate's error `E` (`NodeSubstrate::Error`): the
 /// blocking bridge specialises this to `SupervisorHostError<NodeError>`; a
 /// foreign substrate gets `SupervisorHostError<its own error>`. The typed
-/// substrate error is preserved as the source, not stringified, so consumers
+/// substrate error is preserved as the source, not stringified, so callers
 /// can downcast through the standard error source chain.
 #[derive(Debug, Error)]
 pub enum SupervisorHostError<E> {
@@ -135,7 +135,7 @@ pub enum SupervisorHostError<E> {
     ///
     /// Mirrors OTP `do_auto_shutdown/2`'s `{shutdown, State}` result, which
     /// makes the supervisor `gen_server` return `{stop, shutdown, State}`
-    /// (`supervisor.erl:1291-1292`, `1446-1470`). On this error the consumer
+    /// (`supervisor.erl:1291-1292`, `1446-1470`). On this error the caller
     /// should tear down the supervisor (terminate its remaining children).
     #[error("auto_shutdown triggered: a significant child terminated")]
     AutoShutdownTriggered,
@@ -153,7 +153,7 @@ pub enum SupervisorHostError<E> {
          for child '{child_id}' but no starter is registered. This indicates \
          the bridge's starters map fell out of sync with core state -- likely \
          a bridge bug (drain_pending_starts / reconcile_starters), not a \
-         consumer error"
+         caller error"
     )]
     MissingStarter {
         /// The child id whose starter was expected but not found.
@@ -165,7 +165,7 @@ pub enum SupervisorHostError<E> {
     ///
     /// OTP semantics: a supervisor that receives a kill signal stops, and its
     /// children are no longer monitored by this host. Their pids may still be
-    /// alive. On this error the consumer should inspect
+    /// alive. On this error the caller should inspect
     /// [`SupervisorHost::which_children`](crate::SupervisorHost::which_children)
     /// for the surviving pids and decide whether to terminate them.
     ///

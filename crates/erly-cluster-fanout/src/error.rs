@@ -11,7 +11,7 @@ use erly_etf::Term;
 /// from single-answer aggregation
 /// helpers (`whereis_anywhere`, `partition_view`).
 ///
-/// Each variant preserves the typed source so consumers can distinguish
+/// Each variant preserves the typed source so callers can distinguish
 /// retryable failures (`Timeout`, `NodeDown`) from fatal ones (`BadRpc`,
 /// `BadReply`) programmatically, without string-matching on a flattened
 /// message.
@@ -35,7 +35,7 @@ pub enum FleetError {
     ///
     /// Boxed because the adapter error type is open (the generic `A::Error`
     /// from `SessionError<E>` cannot be named in a non-generic `FleetError`).
-    /// The source chain is preserved; consumers can downcast to the concrete
+    /// The source chain is preserved; callers can downcast to the concrete
     /// adapter error type when needed.
     Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
     /// The per-peer call timed out before a reply arrived.
@@ -56,7 +56,7 @@ pub enum FleetError {
     ///
     /// This is pool-level churn, distinct from [`FleetError::NodeDown`] (a
     /// dist-layer disconnect detected *during* an in-flight RPC, which may
-    /// carry a `NodeDownReason`). A consumer chasing `PeerGone` by tuning
+    /// carry a `NodeDownReason`). A caller chasing `PeerGone` by tuning
     /// per-peer timeouts is chasing the wrong signal: the peer was already
     /// gone before the call was sent. Mirrors
     /// `erly_dist_pool_blocking::FanOutError::PeerGone`.

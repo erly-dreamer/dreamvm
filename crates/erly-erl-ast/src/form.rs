@@ -137,7 +137,7 @@ pub enum Form {
     /// Abstract-form native record declaration. OTP 29 source syntax is
     /// `-record #name{field [= default], ...}.`; the historical
     /// `native_record` abstract tag remains a dedicated variant so
-    /// consumers can distinguish native records from tuple records.
+    /// callers can distinguish native records from tuple records.
     NativeRecord {
         /// Record name.
         name: Atom,
@@ -147,7 +147,7 @@ pub enum Form {
         anno: Anno,
     },
     /// Any user-defined attribute `-attr(Term).` not specially
-    /// recognised. Value is surfaced as a raw `Term` so consumers
+    /// recognised. Value is surfaced as a raw `Term` so callers
     /// can structurally match without us choosing a one-true-shape
     /// per attribute name.
     WildAttribute {

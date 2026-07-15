@@ -131,7 +131,7 @@ pub use session::{StopReason, TraceClient, TraceSession, TraceSummary};
 
 /// Internal recipe-encoding helpers, exposed for tests only.
 ///
-/// Production consumers should not depend on this module: shape and
+/// Production callers should not depend on this module: shape and
 /// signatures may change without notice. The integration tests under
 /// `tests/recipe_encoding.rs` exercise the encoders here.
 #[doc(hidden)]
@@ -142,7 +142,7 @@ pub mod _recipe_internals {
     };
 }
 
-// Re-export upstream types consumers compose with.
+// Re-export upstream types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
 pub use erly_trace_events::TraceEvent;

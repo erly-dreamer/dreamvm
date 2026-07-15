@@ -291,12 +291,12 @@ from a dedicated task.
   `parse_*_from_bytes` helpers remain private implementation details.
   The crate-level allow in `src/lib.rs` covers those private helpers
   and their imports until the file constructors are exercised by an
-  in-tree consumer. Trigger to flip: a `erly-node-tokio` consumer or a
+  in-tree caller. Trigger to flip: a `erly-node-tokio` caller or a
   node-management tool reads TLS material from disk via these helpers in
   production code.
 - **TLS 1.2 fallback knob.** Default supports TLS 1.2 only (matching OTP
   `inet_tls_dist` default); TLS 1.3 is an explicit opt-in. Fine-grained
-  version negotiation knobs deferred until a consumer needs them.
+  version negotiation knobs deferred until a caller needs them.
 - **OTP-live TLS integration test.** The in-process `rcgen` harness covers
   the full handshake and lifecycle contract. A test against a real
   OTP-started TLS distribution peer (equivalent to the plaintext
@@ -317,7 +317,7 @@ from a dedicated task.
   acceptor skips the OTP coordination phase; the existing "ok" + challenge
   path runs instead, potentially admitting a duplicate connection where OTP
   would have entered `up_pending`. The same limitation exists in the
-  blocking sibling (`erly-erldist-tls-blocking`). Trigger: a consumer
+  blocking sibling (`erly-erldist-tls-blocking`). Trigger: a caller
   surfaces a real "two nodes connecting at the same time over TLS" workload
   that requires the OTP coordination semantics.
 
@@ -341,11 +341,11 @@ from a dedicated task.
 ## Trust model
 
 TLS-authenticated peer plus cookie auth. Cert verification is the
-consumer's policy (configured via `TlsConfig` / `TlsServerConfig`):
+caller's policy (configured via `TlsConfig` / `TlsServerConfig`):
 `ServerAuth` validates the peer cert chain; `MutualAuth` adds a
 client-cert requirement; `Insecure` skips cert verification and is
 suitable for test fixtures only. The optional `additional_verifier`
-hook (post-chain callback) lets consumers enforce CN/SAN matching or
+hook (post-chain callback) lets callers enforce CN/SAN matching or
 fingerprint pinning. Cookie digest mismatch surfaces as `AuthFailed`.
 A TLS handshake I/O error (including TLS alert, peer cert failure, or
 timeout) surfaces as `TlsHandshakeIo` or `TlsCertVerification`.
@@ -371,7 +371,7 @@ policy. Decode errors surface typed; format boundary errors do not panic.
   (parked tasks).
 - **Benchmarks.** Deferred for v0.1 per ADR 0015, matching the
   plaintext tokio and TLS blocking siblings. The benchmark lands when
-  a consumer provides a representative tokio TLS workload shape rather
+  a caller provides a representative tokio TLS workload shape rather
   than a synthetic number guessed from the test harness.
 
 ## Runtime stance

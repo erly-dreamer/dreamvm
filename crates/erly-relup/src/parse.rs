@@ -8,7 +8,7 @@
 //!
 //! High-level appup instruction tags (`update`, `load_module`, etc.)
 //! surface as `RelupError::HighLevelInstructionInRelup` rather than
-//! `UnknownInstructionTag`, giving consumers a useful diagnostic when
+//! `UnknownInstructionTag`, giving callers a useful diagnostic when
 //! a build pipeline bypassed `systools:make_relup`.
 
 // Mirrors erly_appup::parse::* (term-shape helpers, sub-type parsers).

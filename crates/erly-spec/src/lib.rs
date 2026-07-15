@@ -56,7 +56,7 @@
 //! - `erly-erl-ast` - the parsed `Form` / `TypeExpr` / `FunctionType`
 //!   types this crate indexes. The shared AST types that appear on the
 //!   public surface (`Anno`, `FunctionType`, `TypeConstraint`,
-//!   `TypeExpr`) are re-exported here so most consumers do not need a
+//!   `TypeExpr`) are re-exported here so most callers do not need a
 //!   direct `erly-erl-ast` dependency.
 //! - `erly-symbols` - the `ModuleRef` / `FunctionRef` / `TypeRef` /
 //!   `Atom` identity types used as keys.
@@ -91,7 +91,7 @@ pub use print::{
 pub use types::{Callback, Spec, SpecDb, TypeDecl, TypeDeclKind};
 
 // Re-export the erly-erl-ast types that appear on `Spec`, `TypeDecl`,
-// `Callback`, and the public printer surface. Consumers should not have
+// `Callback`, and the public printer surface. Callers should not have
 // to add a separate `erly-erl-ast` dependency just to name a
 // `FunctionType` or `TypeExpr` returned by this crate.
 pub use erly_erl_ast::{Anno, FunctionType, TypeConstraint, TypeExpr};

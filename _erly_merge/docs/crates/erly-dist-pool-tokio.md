@@ -35,7 +35,7 @@ selected via `PoolLayout`:
   wrapper runs under `TaskPerPeer` for symmetric semantics --
   one shape, two hosts.
 
-Consumer profile: high-throughput async workloads and long-
+Caller profile: high-throughput async workloads and long-
 running services -- native Rust services connecting to BEAM
 clusters (Redis-like, queueing, analytics), observability
 agents, cluster-member controllers, anything where idle CPU
@@ -168,7 +168,7 @@ impl futures_util::Stream for EventStream { /* Item = PoolEvent */ }
 ### Errors
 
 `PoolError` and `ConnectError` are re-exported from
-`erly-dist-pool-types`; consumers depend on this crate only.
+`erly-dist-pool-types`; callers depend on this crate only.
 Peer-actor panics surface as `PoolEvent::PeerDown { reason:
 PeerDownReason::Panicked(_) }` and trigger the same supervisor-
 driven state transition + reconnect path as adapter close --
@@ -196,7 +196,7 @@ the contract.
 
 The one tokio-specific addition is `subscribe_events()`: a
 `Stream` alongside `poll_events()`. Stream-shape suits reactive
-consumers (a tokio task watching for `PeerDown` to trigger
+callers (a tokio task watching for `PeerDown` to trigger
 recovery). Backed by `tokio::sync::broadcast`; lag surfaces as
 `EventsDropped` markers, matching `poll_events`'s bounded-queue
 behaviour.
@@ -248,33 +248,33 @@ drop.
 - **TLS configuration / cookie management.** Connector
   closure's responsibility.
 - **Multi-cluster identity.** One pool per cluster.
-- **Single-threaded async / `LocalSet` consumers.** Defaults
+- **Single-threaded async / `LocalSet` callers.** Defaults
   require `Send` actor futures. A `LocalSet` / thread-per-core
   sibling is anticipated but not in v0.1 (see Deferred below).
 
 #### Deferred (with engineering reason)
 - **Single-threaded async pool variant
-  (`erly-dist-pool-tokio-local`).** Pattern G consumers
+  (`erly-dist-pool-tokio-local`).** Pattern G callers
   (per-core `LocalSet` / glommio shapes) want a
   non-`Send`-bounded variant. The actor abstraction is the
   same; the host (`LocalSet::spawn_local` vs `tokio::spawn`)
-  differs. Trigger: a consumer surfaces a concrete per-core
+  differs. Trigger: a caller surfaces a concrete per-core
   shape. Carried as a Wave 3 follow-up.
 - **Bounded peer count + admission control.** Same as the
   blocking sibling: today the pool grows freely (bounded only
   by per-task overhead and runtime capacity). A bounded
   variant with `add_peer -> PoolError::AtCapacity` plus
-  consumer-supplied eviction is real policy-design work.
+  caller-supplied eviction is real policy-design work.
   Trigger: a deployment that needs admission control.
 - **First-class multi-cluster operator API.** Today, multiple
   `Pool` instances. A `MultiClusterPool` / `ClusterFleet`
   managing instances + cross-cluster fan-out is real design
   work spanning pool / node / client tiers. Trigger: a
-  consumer surfaces concrete shapes.
+  caller surfaces concrete shapes.
 - **Direct `AbortHandle` exposure on per-peer tasks.** Today
   `remove_peer` is the only termination path. Direct
   `AbortHandle` exposure is an ergonomic question; defer until
-  a consumer asks.
+  a caller asks.
 
 #### Deferred test coverage
 
@@ -282,20 +282,20 @@ drop.
   Selected `OtpFixture` scenarios run against both pools and produce
   the same lifecycle-event sequence. The ADR-0030 blocking-pool
   re-architecture has landed; pre-1.0 this is deferred until a
-  downstream consumer surfaces the need for cross-runtime parity
+  downstream caller surfaces the need for cross-runtime parity
   assertions.
 - **Idle-CPU benchmark** (parked-task draw on Pi-class hardware
   with 100 peers, target: indistinguishable from baseline process
   overhead). Per ADR 0015 (deferred-with-trigger benchmarks at
   v0.1); promoted when a measured performance question surfaces or
-  a consumer reports unexpected overhead.
+  a caller reports unexpected overhead.
 - **10K-`with_peer` stress test** (10K concurrent calls across 100
   peers complete without deadlock or resource leak). Bounded-
   workload test that requires substantial fixture setup; trigger:
   a deployment surfaces a high-fan-in shape, or admission-control
   work lands.
 - **`tokio-console` smoke test** under the `console` feature.
-  Trigger: tokio-console adoption surfaces as a real consumer use
+  Trigger: tokio-console adoption surfaces as a real caller use
   case, or the existing `console` feature's surface needs a
   contract-pin (currently a passthrough).
 
@@ -396,7 +396,7 @@ they ship before the `ready` flip.
 - **Reconnect lifecycle test** for the connect-time failure
   path (`ReconnectFailed` / `ReconnectGaveUp` event sequence).
 - **OtpFixture integration tests** (via `erly-erldist-tokio`)
-  -- deferred until a downstream consumer surfaces the need.
+  -- deferred until a downstream caller surfaces the need.
 - **Sibling-equivalence tests** vs `erly-dist-pool-blocking`
   for shared semantics -- deferred until the blocking-pool
   re-architecture per ADR 0030 lands; sibling equivalence is
@@ -411,7 +411,7 @@ underlying `AsyncAdapter`; no pool-specific oracle.
 Tokio multi-thread by default. `AsyncAdapter`-bounded (`Send`
 futures, hosted via `tokio::spawn` over the work-stealing
 pool, or under a coordinator task driving a `FuturesUnordered`
-under `Multiplexed`). Single-threaded consumers (`LocalSet`,
+under `Multiplexed`). Single-threaded callers (`LocalSet`,
 glommio) are the anticipated `erly-dist-pool-tokio-local`
 sibling's domain.
 
@@ -448,16 +448,16 @@ Dev:
 These remain deferred-with-engineering-reason:
 
 1. **`erly-dist-pool-tokio-local` (Pattern G).** Per-core /
-   `LocalSet` consumers need a non-`Send` sibling. Same actor
+   `LocalSet` callers need a non-`Send` sibling. Same actor
    abstraction; different host. Trigger: a concrete per-core
-   consumer shape surfaces.
+   caller shape surfaces.
 2. **Bounded peer count + eviction.** Mirrors the blocking
    sibling. Trigger: a deployment needing admission control.
 3. **First-class multi-cluster operator API.** Mirrors the
-   blocking sibling. Trigger: a consumer surfaces concrete
+   blocking sibling. Trigger: a caller surfaces concrete
    shapes.
 4. **Direct `AbortHandle` exposure.** Ergonomic question;
-   defer to first consumer asking.
+   defer to first caller asking.
 
 ## Notes on design choices
 
@@ -467,7 +467,7 @@ OTP's `net_kernel` is passive on connection drops: the peer that
 wants the link back must re-establish it (only application code
 calling `connect_node` re-connects; there is no reconnect
 timer). This pool instead reconnects automatically under a
-configurable `ReconnectPolicy`. A BEAM-familiar consumer should
+configurable `ReconnectPolicy`. A BEAM-familiar caller should
 not be surprised by that divergence -- it is deliberate.
 
 The rationale is identical to the blocking sibling's and lives
@@ -478,14 +478,14 @@ application layer, so the reconnect loop lives in the pool
 itself; configurable policy (backoff, max attempts, give-up)
 keeps the shape composable without hardcoding one retry shape.
 On the tokio pool the loop runs on a per-peer reconnect-timer
-task rather than a coordinator tick. Consumers wanting OTP's
+task rather than a coordinator tick. Callers wanting OTP's
 passive posture set `ReconnectPolicy::None` (a dropped peer goes
 straight to `Failed` and stays there until re-armed via
 `add_peer`).
 
 ### Why `TaskPerPeer` default + `Multiplexed` config knob
 
-`TaskPerPeer` is the clearest answer for medium-N consumers:
+`TaskPerPeer` is the clearest answer for medium-N callers:
 panic isolation is per-task, per-peer reasoning is local, the
 runtime's work-stealing scheduler handles balance. `Multiplexed`
 serves the very-high-N case where per-task overhead dominates
@@ -530,7 +530,7 @@ ran to completion either way -- cancel-safety preserved.
 `for<'a> FnOnce(&'a mut A, &'a mut Rpc) -> Pin<Box<dyn Future
 <Output = R> + Send + 'a>>` lets the closure's returned future
 borrow the adapter and Rpc for the duration of the call
-without requiring `'static` bounds. Consumers write
+without requiring `'static` bounds. Callers write
 `Box::pin(async move { /* use adapter, rpc */ })` at the call
 site -- the only ergonomic cost of the safety. Without HRTB
 the future would have to be `'static`, defeating the whole
@@ -545,11 +545,11 @@ pattern in `docs/design/07-concurrency-patterns.md`.
 
 ### Why `subscribe_events` alongside `poll_events`
 
-Stream-shape suits reactive consumers (a tokio task watching
+Stream-shape suits reactive callers (a tokio task watching
 for `PeerDown` to trigger recovery). Backed by
 `tokio::sync::broadcast`; lag surfaces as `EventsDropped`
 markers (matching the bounded-queue behaviour of
-`poll_events`). `poll_events` stays for consumers preferring
+`poll_events`). `poll_events` stays for callers preferring
 the explicit drain shape.
 
 ### Why `Multiplexed` ships in v0.1 (not deferred)
@@ -558,9 +558,9 @@ The `PeerActor::run` abstraction works the same for both
 layouts. Multiplexed adds ~200 lines (the coordinator + body
 wrapper + fill-up placement) and unlocks the very-high-N
 regime. The trade-off (no panic isolation between coordinators)
-is dissolved by the `catch_unwind` wrapping; consumers picking
+is dissolved by the `catch_unwind` wrapping; callers picking
 Multiplexed get the same per-peer isolation guarantees as
-TaskPerPeer. Not a "no consumer yet" deferral candidate per
+TaskPerPeer. Not a "no caller yet" deferral candidate per
 stewardship.
 
 ## Notes on shape

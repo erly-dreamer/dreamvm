@@ -12,7 +12,7 @@
 //! `PosixError::Other(String)` for forward-compatibility; they are
 //! never silently mapped to a default.
 //!
-//! `TermDescription` is re-exported from `erly-etf` so consumers
+//! `TermDescription` is re-exported from `erly-etf` so callers
 //! pattern-matching on `UnexpectedReply` (and similar variants
 //! carrying a description) can name the type without adding
 //! `erly-etf` as a direct dependency.
@@ -325,7 +325,7 @@ pub enum FileError {
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3` lines 306-323 and
     /// `rpcify_exception/1` lines 540-563). The `reason` field preserves the
-    /// full reason term so consumers can distinguish `nodedown` from
+    /// full reason term so callers can distinguish `nodedown` from
     /// `{'EXIT', system_limit}` and other crash shapes.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {

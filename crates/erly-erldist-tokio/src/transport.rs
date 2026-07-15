@@ -266,7 +266,7 @@ impl AsyncDistState {
     }
 
     /// Drain `event_queue`, counting ticks and emitting `TickReceived`
-    /// lifecycle events for each. Returns the consumer-visible events.
+    /// lifecycle events for each. Returns the caller-visible events.
     ///
     /// Used by `poll` so that ticks arriving via the remainder path (pipelined
     /// bytes after the final handshake frame, pushed into `event_queue` by
@@ -280,7 +280,7 @@ impl AsyncDistState {
                 DistEvent::Tick => {
                     self.ticks_received += 1;
                     self.push_lifecycle(DistConnectionEvent::TickReceived);
-                    // Ticks are not surfaced to the consumer.
+                    // Ticks are not surfaced to the caller.
                 }
                 other => {
                     if matches!(other, DistEvent::Closed { .. }) {

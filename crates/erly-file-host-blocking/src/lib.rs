@@ -9,7 +9,7 @@
 //! parameter) and a [`handle_mailbox_event`] helper that lifts a blocking
 //! [`MailboxEvent`] into a [`SubstrateEvent`] and dispatches it to the host.
 //!
-//! Bring-your-own-substrate consumers link [`erly_file_host_core`] directly.
+//! Bring-your-own-substrate callers link [`erly_file_host_core`] directly.
 //!
 //! ## Quick start
 //!
@@ -77,7 +77,7 @@ pub use erly_file_host_core::{FileHostConfig, FileHostError, FileRoot};
 /// A `file_server_2` host bound to the blocking `Node`'s mailbox type.
 ///
 /// This is a concrete type alias over
-/// `erly_file_host_core::FileHost<erly_node_blocking::Mailbox>`. Consumers
+/// `erly_file_host_core::FileHost<erly_node_blocking::Mailbox>`. Callers
 /// use this alias rather than the generic form; the mailbox type parameter
 /// is hidden at the bridge tier.
 pub type FileHost = erly_file_host_core::FileHost<erly_node_blocking::Mailbox>;

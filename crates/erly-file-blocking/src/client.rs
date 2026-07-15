@@ -56,7 +56,7 @@ impl<A: Adapter> FileClient<A> {
     ///
     /// Constructor for sharing an existing adapter across multiple BIF families
     /// or wiring a non-default transport (TLS, bespoke). Bypasses
-    /// [`FileClient::connect`] when the consumer already holds an
+    /// [`FileClient::connect`] when the caller already holds an
     /// authenticated `(adapter, rpc, peer_info)` triple, letting several client
     /// constructors share a single connection without re-running EPMD lookup +
     /// dist handshake. Also the entry point tests use to drive the lifecycle

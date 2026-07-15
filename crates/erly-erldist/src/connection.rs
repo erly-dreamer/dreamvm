@@ -100,7 +100,7 @@ enum FragOutcome {
 /// Why an established distribution connection went down.
 ///
 /// Mirrors OTP's `net_kernel` `nodedown_reason` vocabulary (the post-handshake
-/// subset a dist link can actually produce), so a consumer familiar with
+/// subset a dist link can actually produce), so a caller familiar with
 /// `net_kernel:monitor_nodes/2`'s `nodedown_reason` recognises these directly.
 /// Carried by [`DistEvent::Closed`]. Handshake-phase closure has its own,
 /// transport-shaped [`CloseReason`](crate::CloseReason) -- this type is for an
@@ -124,7 +124,7 @@ pub enum NodeDownReason {
     /// wire shape).
     ///
     /// The typed cause rides on the variant payload at event-emission time,
-    /// so a consumer does not need a second `poll` to learn why the channel
+    /// so a caller does not need a second `poll` to learn why the channel
     /// went down. `Arc` permits `Clone` on the enum.
     SendNetTickFailed {
         /// The typed transport error that prevented the tick from being sent.
@@ -216,7 +216,7 @@ pub enum DistEvent {
     /// Emitted at most once per connection lifetime, at the moment
     /// closure is detected (peer EOF, dead-peer timeout, decode failure
     /// requiring socket shutdown). After this event, the adapter
-    /// returns errors on further `send`/`poll` calls; consumers should
+    /// returns errors on further `send`/`poll` calls; callers should
     /// stop using the connection.
     ///
     /// The companion `Rpc` state machine handles this event by calling
@@ -224,11 +224,11 @@ pub enum DistEvent {
     /// style loops that feed every `DistEvent` to `Rpc::on_event` and
     /// then check `Rpc::poll(pending_id)` will see `Status::Unknown` for
     /// any in-flight call -- the natural signal for "peer went down."
-    /// Consumers that drive the wire directly without `Rpc` can match on
+    /// Callers that drive the wire directly without `Rpc` can match on
     /// this variant themselves.
     ///
     /// `reason` carries the OTP-`nodedown_reason`-faithful coarse cause at
-    /// event-emission time, so a consumer no longer needs a second `poll` to
+    /// event-emission time, so a caller no longer needs a second `poll` to
     /// learn *why* the channel went down. The precise typed cause (an
     /// `io::Error` or a [`DistError`]), where there is one, is still available
     /// on the `Err(..)` the adapter returns on the next poll/operation; the
@@ -249,7 +249,7 @@ pub enum DistEvent {
     /// reconstructed message surfaces as [`DistEvent::Message`] instead; this
     /// variant never fires on the negotiated path. It exists as a safety valve:
     /// if a non-standard peer sends a fragment frame anyway (e.g. after a
-    /// consumer cleared `DFLAG_FRAGMENTS`), we skip it gracefully rather than
+    /// caller cleared `DFLAG_FRAGMENTS`), we skip it gracefully rather than
     /// failing the connection with a protocol error.
     ///
     /// OTP wire format reference:
@@ -303,7 +303,7 @@ pub struct Connection {
     /// Populated only when `DFLAG_DIST_HDR_ATOM_CACHE` is in the
     /// negotiated flag set; `None` when the flag is absent.
     atom_cache: Option<AtomCache>,
-    /// Optional consumer hook observing every decoded / encoded frame.
+    /// Optional caller hook observing every decoded / encoded frame.
     /// `None` (the default) is zero-cost; set via [`Connection::set_traffic_observer`].
     observer: Option<Arc<dyn TrafficObserver>>,
     /// Monotonically-increasing outbound sequence-id counter.
@@ -322,7 +322,7 @@ pub struct Connection {
 
 impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // `TrafficObserver` is not `Debug` (it is consumer-supplied); show only
+        // `TrafficObserver` is not `Debug` (it is caller-supplied); show only
         // whether one is registered.
         f.debug_struct("Connection")
             .field("buffer_len", &self.buffer.len())
@@ -1131,7 +1131,7 @@ fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEv
                 // When DFLAG_FRAGMENTS is negotiated (the v0.1 default) the
                 // reassembly arm in feed_bytes consumes these frames and emits
                 // a Message event with the rebuilt body; control only reaches
-                // this match arm when the flag was cleared by the consumer or
+                // this match arm when the flag was cleared by the caller or
                 // never negotiated.  Emit FragmentFrame rather than failing
                 // the connection with UnknownTag so a non-standard peer that
                 // ignores the negotiated flag set is logged, not torn down.
@@ -2431,20 +2431,20 @@ pub trait AdapterWaker: Send + Sync {
 /// so generic `drive_pending`-style loops surface the closure as
 /// `Status::Unknown` without needing per-adapter closure detection. Adapters
 /// that do not honour this contract leak the peer-drop signal into the
-/// generic `Adapter(_)` error variant of their consumers.
+/// generic `Adapter(_)` error variant of their callers.
 pub trait Adapter {
     /// Errors this adapter can produce.
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Concrete waker type for this adapter.
     ///
-    /// `Send + Sync + Clone` so consumers can hand wakers to other threads
+    /// `Send + Sync + Clone` so callers can hand wakers to other threads
     /// cheaply. The `Clone` bound allows the pool coordinator, worker
-    /// thread, and consumer code to each hold an independent waker handle
+    /// thread, and caller code to each hold an independent waker handle
     /// without additional heap allocation (the concrete impl shares the
     /// write-end fd via `Arc`).
     ///
-    /// Consumers who need type erasure can box manually:
+    /// Callers who need type erasure can box manually:
     /// `let boxed: Box<dyn AdapterWaker + Send + Sync> = Box::new(adapter.waker());`
     type Waker: AdapterWaker + Send + Sync + Clone + 'static;
 

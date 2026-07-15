@@ -629,7 +629,7 @@ fn expand_multi_alias(dot: tree_sitter::Node<'_>, source: &str) -> Vec<AliasCall
         });
     }
 
-    // Empty or non-literal brace group yields no entries; consumers see an
+    // Empty or non-literal brace group yields no entries; callers see an
     // empty Vec rather than a fabricated whole-call record.
     result
 }

@@ -7,7 +7,7 @@
 //!   exactly: every tree-sitter node becomes a rowan node, every leaf becomes
 //!   a rowan token.
 //! - A `Vec<String>` of raw tree-sitter `kind` strings in pre-order traversal
-//!   order, parallel to the green tree's nodes. Consumers that need
+//!   order, parallel to the green tree's nodes. Callers that need
 //!   grammar-level classification beyond the coarse [`SyntaxKind`] hash can
 //!   index into this vec.
 //!
@@ -25,7 +25,7 @@
 /// Rowan `SyntaxKind` tag for a node or token in the green tree.
 ///
 /// The numeric value is a stable hash of the corresponding tree-sitter kind
-/// string. Consumer code should not match on numeric values; use
+/// string. Caller code should not match on numeric values; use
 /// [`ParsedSource`](crate::ParsedSource)'s `kind_strings` field for
 /// grammar-level classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,7 +45,7 @@ impl From<rowan::SyntaxKind> for SyntaxKind {
 
 /// Language-agnostic rowan language tag.
 ///
-/// Implements [`rowan::Language`] so that consumers can work with fully typed
+/// Implements [`rowan::Language`] so that callers can work with fully typed
 /// rowan nodes without depending on `rowan` directly (re-exported from
 /// [`crate`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -68,7 +68,7 @@ impl rowan::Language for RowanLanguage {
 /// Gaps between tree-sitter nodes (whitespace, comments, or other source text
 /// that tree-sitter treats as "extras" not attached to any named node) are
 /// emitted as rowan tokens with this kind. The kind string recorded in
-/// `kind_strings` is `"$gap"` so consumers can distinguish them.
+/// `kind_strings` is `"$gap"` so callers can distinguish them.
 const GAP_KIND: &str = "$gap";
 
 /// Walk the tree-sitter tree rooted at `root` and build a rowan green tree.
@@ -81,7 +81,7 @@ const GAP_KIND: &str = "$gap";
 ///   extra tokens not attached to any named node in the tree).
 /// - `kind_strings` lists every tree-sitter kind string in pre-order traversal
 ///   order, one entry per node/token in the green tree. Gap tokens use the
-///   sentinel string `"$gap"`. Consumers can index into this vec for
+///   sentinel string `"$gap"`. Callers can index into this vec for
 ///   grammar-level classification.
 ///
 /// # Lossless round-trip
@@ -182,7 +182,7 @@ fn walk_node(
 ///
 /// Gap tokens represent source bytes that tree-sitter does not assign to any
 /// node -- typically whitespace between tokens. They carry the `"$gap"` kind
-/// string so consumers can identify them.
+/// string so callers can identify them.
 fn emit_gap(
     start: usize,
     end: usize,

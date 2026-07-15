@@ -66,7 +66,7 @@
 //!
 //! Sans-io: no sockets, no runtime, no threads, no logging. [`encode`]
 //! is a pure function over the reader's data model; the file-write edge
-//! (`std::fs::write`) is a one-line consumer concern and stays out of
+//! (`std::fs::write`) is a one-line caller concern and stays out of
 //! the core.
 //!
 //! The `serde` feature (off by default) pulls the matching feature on

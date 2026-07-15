@@ -20,9 +20,9 @@
 //! }
 //! ```
 //!
-//! The harness intentionally does not construct the consumer's `Live`
-//! type itself: that constructor is consumer-specific (one per crate)
-//! and the rest of the scaffolding is what every consumer duplicates.
+//! The harness intentionally does not construct the caller's `Live`
+//! type itself: that constructor is caller-specific (one per crate)
+//! and the rest of the scaffolding is what every caller duplicates.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -80,7 +80,7 @@ impl std::error::Error for MockError {}
 /// Recording control-plane adapter for unit tests.
 ///
 /// Records every `DistMessage` sent through `send` into a shared
-/// `Arc<Mutex<Vec<_>>>` the consumer can inspect, and returns one
+/// `Arc<Mutex<Vec<_>>>` the caller can inspect, and returns one
 /// canned reply per outgoing `RegSend` from its `replies` queue,
 /// re-using the outgoing alias for the inbound `AliasSend` so the
 /// upstream `Rpc` state machine pairs the request with the reply.
@@ -133,9 +133,9 @@ enum Mode {
     ///
     /// Differs from `DroppingAfterSend`: that mode predicates the
     /// close event on a send having fired first, which suits RPC-style
-    /// consumers that always send before polling. This mode fires
+    /// callers that always send before polling. This mode fires
     /// `Closed` unconditionally on the first poll, which suits pool-
-    /// style consumers (e.g. `erly-dist-pool-blocking`) that drive owned
+    /// style callers (e.g. `erly-dist-pool-blocking`) that drive owned
     /// adapters via `poll` in their lifecycle loop without ever calling
     /// `send` on the adapter being closed.
     Closing {
@@ -144,7 +144,7 @@ enum Mode {
     },
     /// Every `poll` emits a single [`DistEvent::Tick`]. Models a healthy
     /// idle peer that sends periodic dist ticks (every `net_ticktime/4`)
-    /// without application traffic. Pool-style consumers use it to assert
+    /// without application traffic. Pool-style callers use it to assert
     /// that inbound ticks count as liveness and keep an `Up` peer's
     /// silence timer fresh.
     Ticking,
@@ -154,7 +154,7 @@ enum Mode {
     /// alias capture, no reply.
     ///
     /// Used by `erly-node-blocking` / `erly-rpc` tests that need to verify
-    /// `trap_exit = true` vs `trap_exit = false` consumer routing without
+    /// `trap_exit = true` vs `trap_exit = false` caller routing without
     /// booting a real OTP peer.
     WithExit { pending: Option<(Pid, Pid, Term)> },
     /// One-shot multi-pid fanout delivery. The first `poll` drains
@@ -171,7 +171,7 @@ enum Mode {
     /// Each `poll` saturating-decrements `pending_polls` by 1 and
     /// returns `[]`. `poll` never emits events.
     ///
-    /// The counter models a consumer's drain loop: a `send_blocking`-
+    /// The counter models a caller's drain loop: a `send_blocking`-
     /// style caller sends then polls repeatedly until "drained" (here,
     /// until `pending_polls` reaches zero). With `per_send_polls = N`,
     /// each send requires N subsequent poll calls to drain, giving the
@@ -185,7 +185,7 @@ enum Mode {
     /// a single `DistEvent::Message(Box<DistMessage::RegSend { .. }>)`
     /// carrying a `{'$gen_call', {From, [alias | Tag]}, Payload}` envelope
     /// addressed to `target`; subsequent polls return `[]`. `send`
-    /// silently records into `sent` -- this is how the consumer's reply
+    /// silently records into `sent` -- this is how the caller's reply
     /// (sent via `Node::reply_gen_call`) is captured.
     ///
     /// The fabricated `From` pid and alias `Tag` ref are returned to the
@@ -221,7 +221,7 @@ impl MockAdapter {
     /// `Err(MockError("send failure"))`.
     ///
     /// Returned alongside the same `sent`-handle shape as
-    /// [`MockAdapter::new`] so consumers can swap one for the other
+    /// [`MockAdapter::new`] so callers can swap one for the other
     /// without restructuring their test builders. The handle stays
     /// empty in practice (sends fail before reaching the recorder),
     /// but exists so the signatures line up.
@@ -242,7 +242,7 @@ impl MockAdapter {
     /// emits [`DistEvent::Closed`] on the next `poll`, modelling a dist
     /// channel closing mid-RPC. The companion [`Rpc::on_event`] handles
     /// `Closed` by calling [`Rpc::on_disconnect`] internally, so the
-    /// consumer's next `Rpc::poll(pending_id)` returns
+    /// caller's next `Rpc::poll(pending_id)` returns
     /// [`Status::Unknown`] and `drive_pending`-style loops surface
     /// `NodeDown`.
     ///
@@ -268,12 +268,12 @@ impl MockAdapter {
     ///
     /// Distinct from [`MockAdapter::dropping_after_send`]: that
     /// constructor predicates the close event on a send having fired,
-    /// which suits RPC-style consumers that always send before polling.
+    /// which suits RPC-style callers that always send before polling.
     /// This constructor fires `Closed` on the first poll regardless,
-    /// which suits pool-style consumers (e.g. `erly-dist-pool-blocking`) that
+    /// which suits pool-style callers (e.g. `erly-dist-pool-blocking`) that
     /// drive owned adapters via `poll` in their lifecycle loop without
     /// calling `send` on the adapter being closed. `send` silently
-    /// records into `sent` so non-pool consumers that send before
+    /// records into `sent` so non-pool callers that send before
     /// polling still get a usable handle.
     ///
     /// Subsequent polls return `[]`. The close carries
@@ -284,9 +284,9 @@ impl MockAdapter {
     }
 
     /// Like [`MockAdapter::closing`] but the emitted [`DistEvent::Closed`]
-    /// carries `reason`. Lets pool-style consumers assert that an OTP
+    /// carries `reason`. Lets pool-style callers assert that an OTP
     /// nodedown reason (e.g. `NetTickTimeout`) maps onto the right
-    /// consumer-facing down-reason.
+    /// caller-facing down-reason.
     pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let adapter = Self {
@@ -303,7 +303,7 @@ impl MockAdapter {
     /// [`DistEvent::Tick`], modelling a healthy idle peer that sends
     /// periodic dist ticks without application traffic.
     ///
-    /// Pool-style consumers (`erly-dist-pool-blocking`) use this to assert that
+    /// Pool-style callers (`erly-dist-pool-blocking`) use this to assert that
     /// inbound ticks register as liveness -- e.g. that a peer ticking
     /// faster than the periodic-liveness-probe interval is never probed.
     /// `send` silently records into `sent`.
@@ -320,7 +320,7 @@ impl MockAdapter {
     /// envelope addressed to `target` on the first `poll`, then returns
     /// `[]` on all subsequent polls.
     ///
-    /// **Consumer test pattern.** The consumer calls `Node::poll`, which
+    /// **Caller test pattern.** The caller calls `Node::poll`, which
     /// returns a `NodeEvent::GenCall { envelope, .. }` (or routes through a
     /// mailbox subscription); the test then calls `Node::reply_gen_call` with
     /// the envelope and the expected reply term. That call dispatches either a
@@ -337,7 +337,7 @@ impl MockAdapter {
     ///   pid's node name to find the dist connection, so the caller does not
     ///   normally need to inspect it beyond asserting the reply target.
     /// - `fabricated_tag` -- the alias `[alias | Ref]` cons cell embedded as
-    ///   `Tag`. For the OTP 24+ alias path the consumer's
+    ///   `Tag`. For the OTP 24+ alias path the caller's
     ///   `Node::reply_gen_call` sends back a `DistMessage::AliasSend` whose
     ///   `alias` field matches the `Ref` inside this list; the test can assert
     ///   the captured reply by destructuring `sent`.
@@ -413,7 +413,7 @@ impl MockAdapter {
     /// Use for testing the orphan-aware error path of multi-RPC
     /// install flows: the first N RPCs of the sequence complete
     /// normally, the final (orphan-zone) RPC's reply is lost to a
-    /// dist-channel close, and the consumer is expected to surface
+    /// dist-channel close, and the caller is expected to surface
     /// its "orphan with disconnect-fired" error variant.
     pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Arc<Mutex<Vec<DistMessage>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -429,15 +429,15 @@ impl MockAdapter {
     }
 
     /// Build a `MockAdapter` that models a slow peer by requiring
-    /// `per_send_polls` calls to `poll` per `send` before the consumer's
+    /// `per_send_polls` calls to `poll` per `send` before the caller's
     /// drain loop considers the channel flushed.
     ///
-    /// **Consumer test pattern.** A `send_blocking`-style drain loop
+    /// **Caller test pattern.** A `send_blocking`-style drain loop
     /// calls `send` then repeatedly calls `poll` until "drained" (e.g.
     /// a deadline fires or a drain-budget counter reaches zero). With
     /// `MockAdapter::with_slow_drain(N)`, each `send` increments an
     /// internal `pending_polls` counter by `N`; each `poll` decrements
-    /// it by 1 (saturating). The consumer's loop therefore takes at
+    /// it by 1 (saturating). The caller's loop therefore takes at
     /// least `N` polls after each `send` to drain, exercising the
     /// blocks-until-drain-or-deadline path without blocking the send
     /// itself (the `Adapter::send` signature is synchronous -- "latency"
@@ -468,10 +468,10 @@ impl MockAdapter {
     /// distinct local pids in a single `poll`, for `erly-node-blocking`
     /// mailbox-routing tests.
     ///
-    /// **Consumer test pattern.** Construct with a `Vec<(Pid, Term)>`
+    /// **Caller test pattern.** Construct with a `Vec<(Pid, Term)>`
     /// where each pair is a destination pid and its message. Call
     /// `poll` once; it returns all N `DistEvent::Message` events in
-    /// order. The consumer routes each message to the right `Mailbox`
+    /// order. The caller routes each message to the right `Mailbox`
     /// and the test asserts each `Mailbox` observed only its own
     /// subset. Subsequent polls return `[]`.
     ///
@@ -505,11 +505,11 @@ impl MockAdapter {
     /// Build a `MockAdapter` that emits one [`DistMessage::Exit`] signal on
     /// the first `poll`, then returns `[]` on all subsequent polls.
     ///
-    /// **Consumer test pattern.** Lets `erly-node-blocking` / `erly-rpc`
+    /// **Caller test pattern.** Lets `erly-node-blocking` / `erly-rpc`
     /// subscription tests verify `trap_exit = true` vs `trap_exit = false`
-    /// consumer-side routing without booting a real OTP peer. The test
+    /// caller-side routing without booting a real OTP peer. The test
     /// constructs `MockAdapter::with_exit(from_pid, to_pid, reason)`, calls
-    /// `poll`, then asserts the consumer's handler received (or propagated)
+    /// `poll`, then asserts the caller's handler received (or propagated)
     /// the exit signal correctly.
     ///
     /// **Wire shape.** `DistMessage::Exit { from, to, reason, trace_token }`
@@ -529,7 +529,7 @@ impl MockAdapter {
     /// **Signature choice.** Three-arg `(from, to, reason)` rather than
     /// a two-arg shape because:
     /// (a) the wire `Exit` variant carries all three fields,
-    /// (b) consumer tests need control over the `to` slot to assert their
+    /// (b) caller tests need control over the `to` slot to assert their
     ///     subscription-routing logic,
     /// (c) it matches the pattern used by other modes that wrap
     ///     multi-field `DistMessage` variants (e.g. `RegSend`).
@@ -577,7 +577,7 @@ impl Adapter for MockAdapter {
             }
             Mode::DroppingAfterSend { closed_emitted } => {
                 // Match real `DistConnection::send`: once the close has been
-                // signalled to the consumer (via the prior poll's `Closed`
+                // signalled to the caller (via the prior poll's `Closed`
                 // event), subsequent sends fail immediately rather than
                 // hanging in a drive loop waiting for a reply that will
                 // never come. See `erly-erldist-blocking::connection`'s
@@ -636,7 +636,7 @@ impl Adapter for MockAdapter {
                 Ok(())
             }
             Mode::InboundCall { .. } => {
-                // Capture the consumer's reply without synthesising anything back.
+                // Capture the caller's reply without synthesising anything back.
                 self.sent.lock().unwrap().push(msg);
                 Ok(())
             }
@@ -649,7 +649,7 @@ impl Adapter for MockAdapter {
     /// queue, post-close, etc.), `poll` sleeps for `timeout` before returning
     /// `Ok(vec![])`. This mirrors real `DistConnection::poll`, which blocks
     /// until I/O arrives or the timeout fires. Without the sleep, pool-style
-    /// consumers whose worker threads call `poll` in a tight loop would
+    /// callers whose worker threads call `poll` in a tight loop would
     /// busy-spin at full CPU speed, starving sibling workers and causing
     /// non-deterministic event-ordering races under parallel test load.
     /// `timeout == Duration::ZERO` skips the sleep so `poll_events(ZERO)`
@@ -663,7 +663,7 @@ impl Adapter for MockAdapter {
     /// **Never returns `Err(PeerNotResponding)`.** Real
     /// `DistConnection::poll` returns `Err(PeerNotResponding)` when no
     /// inbound data arrives within `net_ticktime`. The mock has no clock
-    /// and no tick machinery; consumers that test the `PeerNotResponding`
+    /// and no tick machinery; callers that test the `PeerNotResponding`
     /// path need a real connection or a purpose-built stub.
     ///
     /// **Never emits `BadFrame`.** Real `poll` can surface decode errors
@@ -798,7 +798,7 @@ fn idle(timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
 /// Peeks the alias FIRST; only consumes the reply if the alias is already
 /// captured. Mirroring the async sibling's approach: in the blocking mock
 /// the send fires before poll, so the alias is always available when there
-/// are replies. But defensive ordering prevents a lost reply if a consumer
+/// are replies. But defensive ordering prevents a lost reply if a caller
 /// calls poll before send (in which case we simply return `[]` and leave
 /// the reply queued for the next poll after send fires).
 fn synthesise_alias_reply(
@@ -896,7 +896,7 @@ pub fn extract_alias(msg: &DistMessage) -> Option<(Ref, Pid)> {
 
 /// Canonical test [`LocalCaller`] -- `erly@127.0.0.1`, creation = 1.
 ///
-/// Matches what every per-crate duplicate used. A consumer that needs
+/// Matches what every per-crate duplicate used. A caller that needs
 /// a different identity for a specific test constructs one inline; the
 /// canonical default is plenty for the lifecycle and reply-unwrapping
 /// suites every live-wrapper crate ships.
@@ -1281,7 +1281,7 @@ mod tests {
 
         let (mut adapter, _sent) = MockAdapter::with_exit(from, to, reason);
 
-        // Send something first (consumer may call send before polling).
+        // Send something first (caller may call send before polling).
         let mut rpc = mock_rpc();
         let msg = make_named_call(&mut rpc, "server", Term::Atom(atom("req")));
         adapter.send(msg).expect("send ok");

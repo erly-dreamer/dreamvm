@@ -34,7 +34,7 @@ pub struct Relup {
 /// A single `{FromOrToVsn, Descr, Instructions}` triple within a relup.
 ///
 /// Note: this is a **3-tuple** (not a 2-tuple like appup). `Descr` is an
-/// opaque term carried through unchanged; consumers inspect it themselves.
+/// opaque term carried through unchanged; callers inspect it themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionedScript {
     /// The version this script upgrades from (or downgrades to).

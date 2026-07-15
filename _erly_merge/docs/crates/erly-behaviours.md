@@ -43,7 +43,7 @@ References:
   callbacks; we surface the same information as a typed
   result rather than as a warning string
 
-This is a phase 8 analysis crate. Consumers include HCR-safety
+This is a phase 8 analysis crate. Callers include HCR-safety
 tooling (knowing whether a `code_change/3` callback is present
 gates the upgrade path), linters, documentation generators, and
 LSP completion providers for behaviour-implementing modules.
@@ -60,7 +60,7 @@ pub struct DeclaredBehaviour {
     /// Behaviour module name (e.g. `gen_server`).
     pub name: Atom,
     /// The attribute-name spelling actually used in source
-    /// (`behaviour` or `behavior`); preserved so consumers
+    /// (`behaviour` or `behavior`); preserved so callers
     /// rendering back to source round-trip the spelling.
     pub attribute_atom: Atom,
 }
@@ -86,7 +86,7 @@ pub struct CallbackDecl {
     pub arity: u32,
     /// Function-type clauses, one per `;`-separated clause in
     /// the source `-callback`. Carried verbatim from
-    /// `erly-erl-ast::FunctionType` so consumers that need the
+    /// `erly-erl-ast::FunctionType` so callers that need the
     /// argument / return type structure can pattern-match.
     pub clauses: Vec<FunctionType>,
 }
@@ -107,7 +107,7 @@ pub struct Validation {
     /// Optional callbacks present in the impl's exports.
     pub present_optional: Vec<FunRef>,
     /// Optional callbacks not present in the impl. Surfaced
-    /// for completeness; consumers needing only a "is the
+    /// for completeness; callers needing only a "is the
     /// impl complete?" check can ignore this field.
     pub absent_optional: Vec<FunRef>,
 }
@@ -191,14 +191,14 @@ compile time and never reaches Dbgi. Trust the form list.
    module's parsed forms.
 3. **`behaviour` / `behavior` spelling preserved.**
    `DeclaredBehaviour::attribute_atom` carries the spelling
-   actually used so consumers rendering back to source
+   actually used so callers rendering back to source
    round-trip cleanly.
 4. **Multi-behaviour impls supported.** A module declaring
    two behaviours yields two `DeclaredBehaviour` entries;
-   consumers run `validate` once per behaviour.
+   callers run `validate` once per behaviour.
 5. **Callback `clauses` carried verbatim.** Each
    `CallbackDecl` carries its full `Vec<FunctionType>` so
-   consumers needing argument-type or return-type
+   callers needing argument-type or return-type
    information have it without a second pass through the
    forms. Per-clause content fidelity (args / result /
    constraints / anno) is asserted directly by the
@@ -215,7 +215,7 @@ compile time and never reaches Dbgi. Trust the form list.
 - **Behaviour module discovery from disk.** The crate takes
   parsed `Module` values; loading `.beam` files and lifting
   them through `erly-beam-format` + `erly-erl-ast` is the
-  consumer's responsibility, or a future composition crate
+  caller's responsibility, or a future composition crate
   that owns the load-and-extract pipeline.
 - **Callback type validation.** Checking whether a
   callback's implementation conforms to its declared
@@ -233,16 +233,16 @@ compile time and never reaches Dbgi. Trust the form list.
 - **Reporting unused exports.** A function exported but not
   in any behaviour's surface is fine: modules export
   their public API alongside callbacks. Filtering those
-  out is a separate consumer concern.
+  out is a separate caller concern.
 - **Salsa, async, logging.** Sans-io per ADR 0002. No
   incremental adapter at v0.1.
 
-### Speculative ergonomics (wait for a consumer)
+### Speculative ergonomics (wait for a caller)
 
 These are convenience layered on an already-complete
 functional surface (extraction + validation), not in-domain
 gaps. Per `scope-and-completeness.md`, speculative
-ergonomics may wait for a consumer to justify their shape;
+ergonomics may wait for a caller to justify their shape;
 the functional surface itself is not missing anything.
 
 - **Catalogue helper for the OTP standard set.** A
@@ -256,7 +256,7 @@ the functional surface itself is not missing anything.
   under validation) yields the surface. A pre-baked
   catalogue is sugar over that one call, and building it
   would require per-OTP-version snapshots, the maintenance
-  cost the core design deliberately avoids. If a consumer
+  cost the core design deliberately avoids. If a caller
   shows the single-call path is friction, the surfaces
   would come from the `multi-otp-fixtures` infrastructure,
   not a hardcoded table.
@@ -265,7 +265,7 @@ the functional surface itself is not missing anything.
   (e.g. the gen_server surface from OTP 27 vs OTP 28).
   `CallbackSurface`'s fields (`behaviour`, `callbacks`,
   `optional`) are all public and complete, so a
-  release-validation consumer diffs two extracted surfaces
+  release-validation caller diffs two extracted surfaces
   directly in a few lines. A built-in diff is convenience
   sugar over an already-complete surface.
 
@@ -408,7 +408,7 @@ no logging.
    prose, not of its `-callback` / `-optional_callbacks`
    declarations, so a crate that is generic over any
    behaviour cannot extract it from the forms alone. A
-   consumer wanting this composes the `absent_optional`
+   caller wanting this composes the `absent_optional`
    field with behaviour-specific knowledge.
 2. **Cross-behaviour conflict detection.** A module
    declaring multiple behaviours where two behaviours
@@ -418,7 +418,7 @@ no logging.
    A consolidated `Validation` shape that classifies
    conflicts ("ambiguous: required by A, optional by B")
    would help linters; v0.1 leaves the join to the
-   consumer, since per-behaviour validation is already
+   caller, since per-behaviour validation is already
    complete and the join is a few lines over two results.
 
 ## Notes on design choices
@@ -433,17 +433,17 @@ no logging.
   same OTP install is what compiled the impl module they're
   validating.
 - **`Validation` carries both presence and absence
-  fields.** A consumer answering "is this impl complete?"
+  fields.** A caller answering "is this impl complete?"
   uses `is_complete()`. A linter wanting to suggest
   optional callbacks the impl could implement reads
   `absent_optional`. Carrying both costs nothing (Vec
   pointers are cheap); choosing one shape over the other
-  forces the consumer to recompute.
+  forces the caller to recompute.
 - **Re-exports of `FunRef`, `FunctionType`, `Module`.**
-  Consumers using `erly-behaviours` are working with
+  Callers using `erly-behaviours` are working with
   callback surfaces and behaviour validations; needing to
   also depend on `erly-erl-ast` to get the basic types
-  is unnecessary friction. Re-exports keep the consumer
+  is unnecessary friction. Re-exports keep the caller
   surface narrow.
 - **`-optional_callbacks` parsing drops malformed lists
   wholesale.** A list whose elements are not all

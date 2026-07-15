@@ -14,7 +14,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls_pki_types::pem::PemObject;
 
 // Re-export AliveResolution + DynamicNameAssigner from erly-erldist-tokio so
-// consumers do not need a direct erly-erldist-tokio dep AND do not get a fork
+// callers do not need a direct erly-erldist-tokio dep AND do not get a fork
 // of the type alias (the closure type is identical; identity-type discipline
 // per ADR 0004 applies even to `pub type` aliases).
 pub use erly_erldist_tokio::{AliveResolution, DynamicNameAssigner};
@@ -23,12 +23,12 @@ pub use erly_erldist_tokio::{AliveResolution, DynamicNameAssigner};
 // VerifyError
 // ---------------------------------------------------------------------------
 
-/// Error returned by consumer-supplied cert verifier callbacks.
+/// Error returned by caller-supplied cert verifier callbacks.
 ///
 /// Carries a human-readable `reason` and an optional typed `source`. OTP's
 /// `verify_fun` returns `{fail, Reason}` with an arbitrary term
 /// (`inet_tls_dist.erl:482-499`), preserving structure; the `source` field is
-/// the Rust analogue so a consumer's typed verification cause survives the
+/// the Rust analogue so a caller's typed verification cause survives the
 /// error chain instead of being flattened to a string. Construct via
 /// [`VerifyError::new`] (no cause) or [`VerifyError::with_source`] (typed
 /// cause).
@@ -61,7 +61,7 @@ impl VerifyError {
     /// Construct a `VerifyError` carrying a typed source cause.
     ///
     /// The source is preserved through [`std::error::Error::source`] so
-    /// consumers can downcast back to the original error type.
+    /// callers can downcast back to the original error type.
     pub fn with_source(
         reason: impl Into<String>,
         source: impl std::error::Error + Send + Sync + 'static,
@@ -88,7 +88,7 @@ impl std::error::Error for VerifyError {
 }
 
 // ---------------------------------------------------------------------------
-// ServerCertVerifier (consumer-facing trait)
+// ServerCertVerifier (caller-facing trait)
 // ---------------------------------------------------------------------------
 
 /// Additional server cert verification hook, equivalent to OTP's `verify_fun`.
@@ -111,7 +111,7 @@ pub trait ServerCertVerifier: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// ClientCertVerifier (consumer-facing trait)
+// ClientCertVerifier (caller-facing trait)
 // ---------------------------------------------------------------------------
 
 /// Additional client cert verification hook for the acceptor side.

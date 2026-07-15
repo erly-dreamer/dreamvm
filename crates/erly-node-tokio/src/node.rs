@@ -65,7 +65,7 @@ pub struct Node {
     pending_outbounds: Arc<StdMutex<std::collections::HashMap<NodeName, usize>>>,
     /// Shared routing + registry state.
     core: Arc<Mutex<NodeCore>>,
-    /// Wakes consumers awaiting [`Node::pending_events_notified`] on push.
+    /// Wakes callers awaiting [`Node::pending_events_notified`] on push.
     events_notify: Arc<Notify>,
     /// Aborts the accept loop when the last `Node` clone drops.
     _accept_task: Option<Arc<AcceptTaskAbort>>,
@@ -516,7 +516,7 @@ impl Node {
     // Pending events (polling + awaitable API)
     // -----------------------------------------------------------------------
 
-    /// Drain and return any queued consumer-facing events.
+    /// Drain and return any queued caller-facing events.
     pub async fn take_pending_events(&self) -> Vec<NodeEvent> {
         self.core.lock().await.take_pending_events()
     }
@@ -560,14 +560,14 @@ impl Node {
     }
 
     // -----------------------------------------------------------------------
-    // Outbound capture (Mode-A consumer transport seam)
+    // Outbound capture (Mode-A caller transport seam)
     // -----------------------------------------------------------------------
 
     /// Enable outbound capture on a Mode-A node.
     ///
     /// After this, a `Node::send` to a `SendTarget::RemotePid` / `RemoteName`
     /// that finds no live peer sender is queued as a [`CapturedSend`] instead of
-    /// being dropped. A consumer running its own distribution transport
+    /// being dropped. A caller running its own distribution transport
     /// underneath this node (e.g. DREAM hosting a `erly-pg-host-tokio` `PgHost`)
     /// drains the queue with [`Node::drain_captured_outbound`] and re-emits each
     /// entry over its transport.
@@ -584,7 +584,7 @@ impl Node {
     /// Drain every [`CapturedSend`] queued since the last drain.
     ///
     /// Returns an empty `Vec` when capture is disabled or nothing was captured.
-    /// The consumer typically calls this once per service cycle and re-emits
+    /// The caller typically calls this once per service cycle and re-emits
     /// each entry over its own transport.
     ///
     /// [`CapturedSend`]: crate::CapturedSend

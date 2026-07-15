@@ -31,10 +31,10 @@ Destructive:
 - `soft_purge(module)` -- conditionally remove old code. Returns a typed
   sum (`SoftPurgeResult`) not a boolean.
 
-Consumer profile: same as `erly-code` -- deployment orchestration tools,
+Caller profile: same as `erly-code` -- deployment orchestration tools,
 HCR safety auditors, module-state dashboards. The blocking client is the
 default way to reach those tools; the sans-io codec is available for
-consumers with their own I/O strategy.
+callers with their own I/O strategy.
 
 This crate is the blocking client half of the `erly-code` capability
 triplet (ADR 0029). The sans-io codec is `erly-code`; the tokio sibling
@@ -59,7 +59,7 @@ the codec's public surface.
 ### Entry points
 
 - **`CodeClient::connect(local, peer, cookie, options)`** -- standalone
-  Mode-A consumer per ADR 0022. Fabricates the local caller identity from
+  Mode-A caller per ADR 0022. Fabricates the local caller identity from
   the `HandshakeIdentity`; no `erly-node-blocking` needed. Returns
   `CodeClient<DistConnection>`.
 - **`CodeClient::with_adapter(adapter, rpc, peer_info)`** -- generic over
@@ -98,7 +98,7 @@ and adds blocking-layer failure modes. Seven variants:
   failure from the underlying `Adapter`.
 - `BadRpc { call, reason: Box<Term> }` -- the remote node returned a
   `{badrpc, Reason}` envelope. Lifted top-level from
-  `CodeError::BadRpc` for consumer-uniform retry logic across the
+  `CodeError::BadRpc` for caller-uniform retry logic across the
   `-blocking` family (see `docs/stewardship/capability-family-shape.md`).
 - `Codec(CodeError)` -- transparent; codec-side decode failure for any
   non-BadRpc codec error.
@@ -147,7 +147,7 @@ This crate is blocking-only.
 
 Inherits from `erly-code` (format-crate tier) and from
 `erly-erldist-blocking` (authenticated-peer tier for the connection).
-The blocking client trusts the remote node is one the consumer chose to
+The blocking client trusts the remote node is one the caller chose to
 connect to. Decode errors surface as typed values; no panics on malformed
 replies.
 

@@ -24,7 +24,7 @@ use crate::waker::PipeWaker;
 /// `close`) take `&mut self`, so concurrent calls from multiple threads
 /// still require the caller to wrap with a `Mutex`; the `Sync` bound just
 /// permits an `Arc<Mutex<DistConnection>>` to be shared across threads.
-/// The adapter does not spawn internal threads; the consumer drives the
+/// The adapter does not spawn internal threads; the caller drives the
 /// connection via [`DistConnection::poll`].
 ///
 /// Reference: `lib/kernel/src/dist_util.erl` `con_loop`.
@@ -255,7 +255,7 @@ impl Drop for DistConnection {
 }
 
 // The canonical `Adapter` trait lives in `erly-erldist` (sans-io tier) so
-// consumers like `erly-cluster` can name it without pulling in this
+// callers like `erly-cluster` can name it without pulling in this
 // crate's I/O machinery. Re-exported from lib.rs; the canonical
 // `impl Adapter for DistConnection` lives here next to the type it impls.
 

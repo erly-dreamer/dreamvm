@@ -62,7 +62,7 @@ where
     ///
     /// Constructor for sharing an existing adapter across multiple clients or
     /// wiring a non-default transport (TLS, custom). Bypasses
-    /// [`connect`](Self::connect) when the consumer already holds an
+    /// [`connect`](Self::connect) when the caller already holds an
     /// authenticated `(adapter, rpc, peer_info)` triple and wants to chain
     /// several clients on a single connection without re-running the EPMD
     /// lookup and dist handshake.

@@ -100,7 +100,7 @@ pub use client::ProcessInfoTokioClient;
 pub use erly_erldist::AsyncAdapter;
 pub use error::ProcessInfoTokioClientError;
 
-// Re-export the sans-io sibling's typed shapes so live-client consumers
+// Re-export the sans-io sibling's typed shapes so live-client callers
 // do not need a second dep just to name `ProcessInfo`, `Item`, etc.
 pub use erly_process_info::{
     BinaryRef, DictionaryEntry, GarbageCollection, Item, LastCalls, LinkTarget, MaxHeapSize,
@@ -109,12 +109,12 @@ pub use erly_process_info::{
     TermDescription,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export `ShutdownResult` so consumers of `close()` can name the type
+// Re-export `ShutdownResult` so callers of `close()` can name the type
 // without adding `erly-rpc-tokio` as a direct dep.
-// Re-export `ClosedReason` so consumers pattern-matching `NodeDown { reason }`
+// Re-export `ClosedReason` so callers pattern-matching `NodeDown { reason }`
 // can name the type without a second import.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

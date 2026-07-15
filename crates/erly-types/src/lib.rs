@@ -61,7 +61,7 @@
 //!   (`union`, `intersection`, `negation`) for convenience.
 //! - [`AtomKind`] / [`TypeKind`] - the data shapes stored in the BDD and
 //!   the structural view reconstructed on demand for pattern-matching
-//!   consumers.
+//!   callers.
 //! - [`pretty::render`] - render a type back to Erlang typespec syntax.
 //! - [`WideningParams`] / [`WideningPreset`] - configure how eagerly the
 //!   lattice collapses large unions and bounds recursive unfolding.

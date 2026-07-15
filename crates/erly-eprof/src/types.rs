@@ -142,7 +142,7 @@ pub struct EprofRow {
 
 /// The `Total:` row at the bottom of each block. The pct slot
 /// is always the literal `100.00%` in eprof output; this type
-/// omits it (consumers do not need to read it).
+/// omits it (callers do not need to read it).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EprofTotalRow {

@@ -236,7 +236,7 @@ pub enum DistTokioError {
   `HandshakeIdentity::creation` with the value EPMD returned, so every
   accepted connection advertises the current incarnation's creation
   (`DistConnection::local_creation` reflects it) and `DistListener::creation()`
-  exposes it for a consumer minting local pids/ports/refs. Mirrors OTP's
+  exposes it for a caller minting local pids/ports/refs. Mirrors OTP's
   `net_kernel:set_node(Node, Creation)` -> `erlang:setnode(Node, Creation)`
   (`lib/kernel/src/net_kernel.erl`), where the `erl_epmd:register_node/3`
   creation becomes the node's own.
@@ -257,7 +257,7 @@ pub enum DistTokioError {
 - **`LocalAsyncAdapter` (non-`Send`) impl.** This crate
   implements only `AsyncAdapter` (Send-bounded). A future
   `erly-erldist-tokio-local` would slot in for thread-per-
-  core / `LocalSet` consumers.
+  core / `LocalSet` callers.
 
 #### Deferred
 - None at v0.1. The crate ships as a complete I/O adapter for
@@ -324,16 +324,16 @@ nothing to cover here that isn't already covered there.
   over the raw socket. Idle: zero CPU (parked at the read future).
 - Benchmarks: deferred per ADR 0015. No benchmark has been earned
   yet: the crate ships as a foundational async I/O wrapper with no
-  performance-sensitive consumer workloads identified. Trigger:
-  a consumer reports that handshake latency or post-handshake
+  performance-sensitive caller workloads identified. Trigger:
+  a caller reports that handshake latency or post-handshake
   message throughput is a measurable bottleneck in a real workload.
 
 ## Runtime stance
 
 Tokio multi-thread runtime. `AsyncAdapter` futures are
-`Send`-bounded. Consumers wanting single-threaded async use
+`Send`-bounded. Callers wanting single-threaded async use
 the future `erly-erldist-tokio-local` sibling (deferred --
-no consumer yet, but trait machinery supports it).
+no caller yet, but trait machinery supports it).
 
 MSRV per the workspace pin (1.75+ per ADR 0028).
 
@@ -355,8 +355,8 @@ Dev-only:
 ## Open questions
 
 1. **`erly-erldist-tokio-local` for `LocalAsyncAdapter`**:
-   serves Pattern G / per-core consumers. Same crate shape
-   with `Rc` instead of `Arc`. Trigger: a consumer surfaces
+   serves Pattern G / per-core callers. Same crate shape
+   with `Rc` instead of `Arc`. Trigger: a caller surfaces
    the need. Currently shipped is `LocalAsyncAdapter`-as-
    trait in `erly-erldist`; a concrete impl lands when
    needed.
@@ -365,5 +365,5 @@ Dev-only:
 
 Direct sibling of `erly-erldist-blocking`. Public API
 mirrors as closely as the sync/async distinction allows.
-Consumers switching between blocking and async typically
+Callers switching between blocking and async typically
 need only `use` path changes plus `.await` insertion.

@@ -75,7 +75,7 @@ impl EprofTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     // ADR-0024 constructor for sharing an existing adapter across
     // multiple BIF families or wiring a non-default transport (TLS,
-    // bespoke). Bypasses connect when the consumer already holds an
+    // bespoke). Bypasses connect when the caller already holds an
     // authenticated (adapter, rpc, peer_info) triple. Also the entry
     // point tests use to drive the lifecycle through a recording
     // MockAsyncAdapter. Gleader bootstrap intentionally skipped --
@@ -257,10 +257,10 @@ async-specific notes:
   requires a tokio runtime around the same OTP test node fixture, which
   adds infra complexity. The blocking sibling's realotp tests already
   exercise the gleader bootstrap logic end-to-end (the fprof-tokio
-  crate is the same deferral). Lands when a consumer surfaces an
+  crate is the same deferral). Lands when a caller surfaces an
   async-specific integration scenario.
 - **Configurable temp file path** -- same deferral as the blocking sibling.
-- **Criterion benchmarks.** Per ADR 0015. Trigger: a consumer with a
+- **Criterion benchmarks.** Per ADR 0015. Trigger: a caller with a
   sustained high-frequency profiling workload.
 
 ## Definition of done for v0.1
@@ -346,14 +346,14 @@ node; in single-tenant deployments this is acceptable.
    The non-suffixed methods retain `ANALYZE_RPC_TIMEOUT` (30s) as the
    safe default for small-to-medium nodes.
 2. **Should `NothingToAnalyze` be `Ok(None)` instead of `Err`?** Same
-   question as the blocking sibling; revisit if consumers surface the
+   question as the blocking sibling; revisit if callers surface the
    distinction as actionable.
 
 ## Notes on design choices
 
 - **`&self` on all BIF methods.** The async driver task owns the adapter.
   `EprofTokioClient` is a handle, not a state machine with mutable
-  per-call state. `&self` allows consumers to issue concurrent calls.
+  per-call state. `&self` allows callers to issue concurrent calls.
   Differs from the blocking sibling's `&mut self` (which drives the
   adapter directly on the caller's thread).
 - **Gleader bootstrap before spawn.** `bootstrap_gleader_on_rpc` runs

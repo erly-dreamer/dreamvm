@@ -36,7 +36,7 @@ pub struct DepNode {
 /// `~> 1.4`), not the resolved/pinned version. The locked version requires
 /// reading `mix.lock`, which is out of scope for this crate. rebar3 and
 /// gleam report the resolved pinned version. The Mix root line and Mix
-/// path-deps emit no version at all; those cases use `None`. Consumers
+/// path-deps emit no version at all; those cases use `None`. Callers
 /// must handle all three shapes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionSpec {
@@ -54,7 +54,7 @@ pub enum VersionSpec {
 ///
 /// `Unknown` carries the tag verbatim: any source tag a future tool
 /// release introduces shows up there rather than as a parse error, so
-/// consumers do not break when the tool adds a new source kind.
+/// callers do not break when the tool adds a new source kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceTag {
     /// Hex package (default for Mix and rebar3 hex deps).
@@ -68,7 +68,7 @@ pub enum SourceTag {
     /// Local path dep.
     Path(PathBuf),
     /// Mercurial dep (rebar3 `hg` source). Distinct from `Git` because some
-    /// downstream consumers will dispatch differently on VCS kind.
+    /// downstream callers will dispatch differently on VCS kind.
     Hg {
         url: Option<String>,
         ref_: Option<String>,

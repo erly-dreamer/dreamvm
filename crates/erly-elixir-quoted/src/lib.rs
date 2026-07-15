@@ -65,7 +65,7 @@
 //! Sans-io: no sockets, no runtime, no threads, no logging. [`extract`] and
 //! [`probe`] are total over their `&str` input. Tree-sitter's error recovery
 //! surfaces any recognisable forms in malformed source and silently skips
-//! unrecognisable regions; consumers wanting parse-error diagnostics use
+//! unrecognisable regions; callers wanting parse-error diagnostics use
 //! `erly-source` directly.
 //!
 //! The scanner is deliberately narrow. It does not:

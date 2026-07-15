@@ -44,7 +44,7 @@ impl LimitTracker {
     }
 
     /// Account for one delivered trace event. Call after the event
-    /// has been handed to the consumer.
+    /// has been handed to the caller.
     pub(crate) fn record_event(&mut self) -> LimitDecision {
         self.events_seen += 1;
         if let Some(cap) = self.limits.max_events

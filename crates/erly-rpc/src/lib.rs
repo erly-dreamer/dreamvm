@@ -2,7 +2,7 @@
 //!
 //! Encodes typed RPC requests as [`erly_erldist::DistMessage`] values and
 //! matches inbound [`erly_erldist::DistEvent`] replies back to the pending
-//! caller. Owns no sockets, no timers, no runtime; the consumer drives the
+//! caller. Owns no sockets, no timers, no runtime; the caller drives the
 //! underlying connection (typically via `erly-erldist-blocking` or
 //! `erly-erldist-tokio`) and feeds the codec dist events as they arrive.
 //!
@@ -101,7 +101,7 @@
 //! move the whole machine between threads rather than sharing it.
 //!
 //! Timeouts are not enforced here. The state machine has no clock; the
-//! adapter or consumer drives cancellation via [`Rpc::cancel`] when a
+//! adapter or caller drives cancellation via [`Rpc::cancel`] when a
 //! deadline fires.
 //!
 //! Two limitations worth noting:

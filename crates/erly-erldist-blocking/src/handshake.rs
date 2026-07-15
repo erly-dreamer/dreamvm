@@ -254,7 +254,7 @@ fn run_handshake(
                     return Err(map_close_reason(reason));
                 }
                 // StatusAlive: machine paused in AwaitingAliveDecision.
-                // Resolve per the consumer's knob, write the resulting bytes,
+                // Resolve per the caller's knob, write the resulting bytes,
                 // and continue the loop.  resolve_alive(true) -> "strue" ->
                 // AwaitingChallenge; resolve_alive(false) -> "sfalse" ->
                 // Failed(ConnectionAliveDeclined), which will surface as
@@ -717,7 +717,7 @@ pub(crate) fn run_acceptor_state_machine_inner(
 
 /// Acceptor handshake for the up_pending simultaneous-connect path.
 ///
-/// Called when the consumer's accept predicate returns
+/// Called when the caller's accept predicate returns
 /// [`AcceptDecision::UpPending`]. Feeds the already-read `send_name` bytes
 /// into an acceptor state machine that has been pre-configured to take the
 /// `up_pending` branch via [`Handshake::mark_up_pending`]:
@@ -1105,9 +1105,9 @@ pub(crate) fn run_manual_acceptor_handshake_inner(
     // OTP sends PreThisFlags (the make_this_flags output) in send_challenge at
     // dist_util.erl:228; adjust_flags (intersection with the peer) happens at
     // :232 AFTER the frame is on the wire. In this crate's flag model the
-    // consumer pre-configures the complete advertised set in
+    // caller pre-configures the complete advertised set in
     // HandshakeIdentity.dflags (DFLAG_PUBLISHED / DFLAG_NAME_ME / the mandatory
-    // set are the consumer's responsibility per DFlags::default's docs), so
+    // set are the caller's responsibility per DFlags::default's docs), so
     // local.dflags IS the make_this_flags analogue; send it raw. This matches
     // the non-manual acceptor path, which also sends local.dflags.bits()
     // verbatim (erly-erldist handshake.rs continue_acceptor_after_name).

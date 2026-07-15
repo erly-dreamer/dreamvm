@@ -37,7 +37,7 @@
 //!
 //! [`encode_halt_log`] is pure: items in, bytes out, no filesystem.
 //! [`write_halt_log`] is the thin `std::fs` whole-file wrapper, mirroring
-//! the [`crate::parse_segment`] (sans-io) / consumer-side I/O split.
+//! the [`crate::parse_segment`] (sans-io) / caller-side I/O split.
 
 use std::io;
 use std::path::Path;

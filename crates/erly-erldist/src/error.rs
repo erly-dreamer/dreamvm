@@ -177,7 +177,7 @@ pub enum DistError {
         cap: usize,
     },
 
-    /// The consumer attempted to encode a message whose opcode requires a
+    /// The caller attempted to encode a message whose opcode requires a
     /// dflag that was not agreed during the handshake.
     ///
     /// This is a programmer-error guard: the channel stays open, so the

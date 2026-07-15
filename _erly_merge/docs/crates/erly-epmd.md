@@ -70,7 +70,7 @@ back into the decoder until a typed value surfaces.
   the legacy `ALIVE2_RESP` (tag 121, 16-bit creation) and
   surfaces a typed `RegisterResponse { raw_result: u8, creation: u32 }`
   with an `accepted() -> bool` method. The 16-bit creation is
-  widened to `u32` so consumers do not branch on tag age.
+  widened to `u32` so callers do not branch on tag age.
   Reference: `epmd_srv.c:817-830` (daemon-side selection on
   `highvsn >= 6`) and `erl_epmd.erl:489-510` (client-side parser).
 - `pub fn decode_port_response(bytes: &[u8]) -> Result<PortResponse, EpmdError>`
@@ -87,7 +87,7 @@ back into the decoder until a typed value surfaces.
   The leading `EpmdPortNo` is a 32-bit big-endian integer; we
   surface it as `u32` (the wire width). Real EPMD always emits
   a value that fits `u16`, but narrowing in this crate would
-  invent a typed error for an unrealistic input -- consumers
+  invent a typed error for an unrealistic input -- callers
   that need narrowing do `try_into()` themselves.
 - `pub fn decode_kill_response(bytes: &[u8]) -> Result<KillResponse, EpmdError>`
   -- parses the 2-byte ASCII reply: `b"OK"` -> `KillResponse::Ok`,
@@ -133,14 +133,14 @@ negotiate the version in `PortResponse::Found(NodeRegistration)`.
   wire carries the *short* node name (the `name` part of
   `name@host`) without the host -- registration is per-host and
   the host is implicit in which EPMD the client reaches.
-  Consumers that hold a `erly_symbols::NodeName` pass
-  `node_name.name()` directly; consumers that hold an `Atom`
+  Callers that hold a `erly_symbols::NodeName` pass
+  `node_name.name()` directly; callers that hold an `Atom`
   pass `atom.as_str()`.
 - `NamesEntry::name` and `NodeRegistration::name` are owned
   `String` rather than `Atom`. EPMD's reply is bytes; we do not
-  intern unless a consumer asks. The bytes are validated UTF-8
+  intern unless a caller asks. The bytes are validated UTF-8
   on decode and surfaced as `String`; an `Atom`-typed
-  convenience accessor lands when a consumer needs interning.
+  convenience accessor lands when a caller needs interning.
 
 ### `RegisterRequest` shape
 
@@ -175,7 +175,7 @@ names are rejected (`epmd_srv.c:771-775`). Rejection is at encode
 time; a malformed request never reaches the wire.
 
 `RegisterRequest::new(name: impl Into<String>, port: u16) -> Self`
-is the default-everything constructor; consumers that need
+is the default-everything constructor; callers that need
 hidden-node registration or non-default version fields go through
 the struct-literal path.
 
@@ -196,7 +196,7 @@ NodeRegistration {
 }
 ```
 
-This mirrors `epmd_srv.c:875-891`'s emission order. Consumers
+This mirrors `epmd_srv.c:875-891`'s emission order. Callers
 typically only need `port` and the version range (to negotiate
 the dist protocol version downstream); the rest is exposed for
 parity.
@@ -266,7 +266,7 @@ daemon emits `1` in every error path (`epmd_srv.c:820`) so we do
 not synthesise typed reject reasons. The historical OTP client
 returns `duplicate_name` for any non-zero result
 (`erl_epmd.erl:498`); our typed posture leaves the byte raw and
-lets consumers decide. A successful decode is not a successful
+lets callers decide. A successful decode is not a successful
 registration; `accepted()` must be checked.
 
 ## Out of scope
@@ -302,7 +302,7 @@ registration; `accepted()` must be checked.
 - **Salsa, async, logging.** Per ADRs 0002 and 0003 a
   `erly-epmd-tokio` adapter is a focused crate with clear shape
   and purpose; it ships when its scope doc is nailed down, not on
-  consumer demand. This crate stays sans-io and
+  caller demand. This crate stays sans-io and
   `Send + Sync + 'static`.
 - **DoS hardening.** Per stewardship trust model, protocol
   crates trust authenticated peers; EPMD is unauthenticated but
@@ -545,14 +545,14 @@ are tempting:
   (`ALIVE2_RESP`, 16-bit creation) and widens both to a `u32`
   creation; the encoder always emits an `ALIVE2_REQ` with
   highest version >= 6 so the daemon picks tag 118 in reply
-  (`epmd_srv.c:821-824`). Consumers never branch on reply-tag
+  (`epmd_srv.c:821-824`). Callers never branch on reply-tag
   age; the typed `RegisterResponse` is uniform.
 - **Names parsed at decode, not handed back as raw bytes.**
   `NAMES_RESP` is text-formatted (`name X at port N\n`) per
   `erl_epmd.erl:691-721`. We could surface raw bytes and let
-  consumers parse; we choose to parse here so the
+  callers parse; we choose to parse here so the
   cross-implementation truth (the format string) lives in one
-  place and the oracle pins it. A consumer that wants the raw
+  place and the oracle pins it. A caller that wants the raw
   bytes can ignore the structural parse and read the captured
   buffer directly.
 

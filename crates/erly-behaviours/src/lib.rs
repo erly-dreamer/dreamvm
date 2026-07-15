@@ -116,7 +116,7 @@ pub mod types;
 
 pub use types::{CallbackDecl, CallbackSurface, DeclaredBehaviour, Validation};
 
-// Re-exports so consumers do not need a direct dep on erly-erl-ast.
+// Re-exports so callers do not need a direct dep on erly-erl-ast.
 pub use erly_erl_ast::{FunRef, FunctionType, Module};
 
 /// Discover all OTP behaviour declarations in an implementation module.

@@ -64,7 +64,7 @@
 //!
 //! - [`erly_trace_events`] - the binary framing layer this crate
 //!   composes. Re-exports [`StreamItem`], [`Timestamp`], and
-//!   [`ExceptionClass`] so consumers need no direct dep on it.
+//!   [`ExceptionClass`] so callers need no direct dep on it.
 //! - [`erly_etf`] - decodes the ETF body of each frame.
 //! - [`erly_symbols`] - the identity types ([`erly_symbols::Pid`],
 //!   [`erly_symbols::Mfa`], [`erly_symbols::Atom`]) carried by events.
@@ -101,7 +101,7 @@ pub use flags::ObservedFlags;
 pub use profile::{FprofProfile, open, parse};
 pub use stream::EventStream;
 
-// Re-export canonical types from erly-trace-events so consumers do
+// Re-export canonical types from erly-trace-events so callers do
 // not need a direct dep on that crate.
 pub use erly_trace_events::{ExceptionClass, StreamItem, Timestamp};
 

@@ -82,7 +82,7 @@ impl Snapshot {
 pub struct ModuleState {
     /// The current loaded version. `None` if the module is not loaded.
     ///
-    /// The version value is whatever label the consumer assigns -- typically
+    /// The version value is whatever label the caller assigns -- typically
     /// the `-vsn` attribute value or a synthetic MD5-based identifier for
     /// modules that do not declare one. This crate treats versions as opaque
     /// labels.

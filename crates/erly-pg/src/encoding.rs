@@ -10,7 +10,7 @@
 //! `get_members/2`, `get_local_members/2`). The no-scope shortcut
 //! (`which_groups/0` etc.) is a BEAM-side convenience that adds no
 //! expressive power on the wire; [`default_scope`] exposes the atom
-//! `pg` so consumers do not type the literal at every call site.
+//! `pg` so callers do not type the literal at every call site.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -25,7 +25,7 @@ pub use erly_rpc::RpcEnvelope;
 ///
 /// `pg:which_groups/0` and `pg:get_members/1` / `pg:get_local_members/1`
 /// use the default scope `pg` (the module name) when no scope is supplied.
-/// This helper centralises the atom so consumers do not type the literal at
+/// This helper centralises the atom so callers do not type the literal at
 /// every call site.
 ///
 /// Reference: `lib/kernel/src/pg.erl` line 180 (`?DEFAULT_SCOPE = ?MODULE`).

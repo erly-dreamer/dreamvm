@@ -68,7 +68,7 @@
 //! What this crate does not do:
 //!
 //! - Parse Markdown bodies. ExDoc bodies are Markdown; rendering or
-//!   validating them is a consumer concern.
+//!   validating them is a caller concern.
 //! - Expand sigils (`~S"..."`, `~s"..."`) or interpolation (`#{...}`).
 //!   Sigil arguments fall through to [`AttributeBody::Other`].
 //! - Process escape sequences (`\n`, `\"`, ...) inside string literals;

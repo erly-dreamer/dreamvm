@@ -34,9 +34,9 @@ Destructive:
 - `delete_child(sup_ref, id)` -- remove a child spec from the supervisor.
 - `start_child(sup_ref, child_spec_or_args)` -- dynamically start a new child.
 
-Consumer profile: same as `erly-supervisor` -- deployment orchestration
+Caller profile: same as `erly-supervisor` -- deployment orchestration
 tools, HCR safety auditors, supervision-tree walkers. The tokio client
-serves the same consumer profile as the blocking sibling in an async
+serves the same caller profile as the blocking sibling in an async
 runtime context; both clients are available per ADR 0029.
 
 This crate is the tokio client half of the `erly-supervisor` capability
@@ -63,7 +63,7 @@ accessors, one peer accessor, one graceful shutdown method, one error type
 ### Entry points
 
 - **`SupervisorClient::connect(local, peer, cookie, options).await`** --
-  standalone Mode-A consumer per ADR 0022. Performs EPMD lookup + dist
+  standalone Mode-A caller per ADR 0022. Performs EPMD lookup + dist
   handshake via `erly-erldist-tokio`, fabricates the local caller identity
   from the `HandshakeIdentity`, spawns the inner `AsyncClient` driver task.
   Returns `SupervisorClient<DistConnection>`.
@@ -74,7 +74,7 @@ accessors, one peer accessor, one graceful shutdown method, one error type
 - **Node-bound construction** lives on the node crate per ADR 0025 (the
   layer rule prevents this crate at layer 5 from depending on
   `erly-node-tokio` at layer 7). Lands when the first node-hosted tokio
-  consumer materialises and `erly-node-tokio` reaches readiness.
+  caller materialises and `erly-node-tokio` reaches readiness.
 
 #### Timeout accessors
 
@@ -133,7 +133,7 @@ pub enum SupervisorClientError {
 `Connect` -- dist handshake failed.
 `Adapter` -- mid-call control-plane failure from the underlying `AsyncAdapter`.
 `BadRpc` -- the remote node returned a `{badrpc, Reason}` envelope. Lifted
-top-level from `SupervisorError::BadRpc` for consumer-uniform retry logic
+top-level from `SupervisorError::BadRpc` for caller-uniform retry logic
 across the `-tokio` family per `docs/stewardship/capability-family-shape.md`.
 `UnexpectedReply` -- the remote returned a well-formed term whose shape
 does not match the codec's typed reply expectation for the named call
@@ -233,7 +233,7 @@ variants. Explicit `match` arm (not `#[from]`) per the family convention.
 Inherits from `erly-supervisor` (format-crate tier: decode errors surface
 as typed values, not panics) and from `erly-erldist-tokio` (authenticated-
 peer tier for the connection). The tokio client trusts the remote node is
-one the consumer chose to connect to. Same-access caveat: a user attacking
+one the caller chose to connect to. Same-access caveat: a user attacking
 their own toolchain is out of scope.
 
 ## Performance budget
@@ -292,13 +292,13 @@ driver side.
 1. **Connection re-use across multiple `-tokio` families.** A tool builder
    driving cluster-style queries across multiple BIF families currently
    builds one client per family. A shared-connection abstraction earns its
-   place when a consumer surfaces multi-wrapper composition; not earned
+   place when a caller surfaces multi-wrapper composition; not earned
    at v0.1.
 2. **Supervision tree walk at the async live tier.** Recursive traversal
    (call `which_children`, extract child supervisor pids, recurse) is a
    live-tier composition that tool builders often want. A typed
    `tree_walk(sup_ref)` stream would compose the three query BIFs across
-   a tree. Earns its place when a cluster-explorer or HCR-safety consumer
+   a tree. Earns its place when a cluster-explorer or HCR-safety caller
    surfaces a concrete traversal need.
 
 ## Notes on design choices

@@ -204,7 +204,7 @@ syntax is `erly-dialect`'s job.
 `AtomKind::ImproperList` carries an `ImproperListAtom` newtype (not a raw
 `(Type, Type)` pair). `ImproperListAtom` has `pub fn head(&self) -> Type`
 and `pub fn term(&self) -> Type` accessors; its constructor is
-`pub(crate)`. External consumers pattern-match on the variant and read
+`pub(crate)`. External callers pattern-match on the variant and read
 fields via the accessors; they cannot fabricate an `ImproperListAtom`
 without going through `TypeCtx::improper_list_tail` or the higher-level
 constructors. The newtype enforces a structural invariant the raw atom
@@ -245,8 +245,8 @@ shape cannot.
 
 - **`serde` on `Type` / `TypeCtx`.** A `Type` is an arena index,
   meaningless without its ctx; serializing it is a snapshot-of-the-arena
-  problem, not a derive. No consumer needs it at v0.1 (the inference
-  crate holds the ctx in-process). Trigger: a persistent-cache consumer
+  problem, not a derive. No caller needs it at v0.1 (the inference
+  crate holds the ctx in-process). Trigger: a persistent-cache caller
   that wants to serialize a resolved type independent of its arena (e.g.
   a primed-signature cache) -- at which point a `PrimedType`-style
   serializable projection is the right shape, per ADR 0014. A `PrimedType`-
@@ -257,7 +257,7 @@ shape cannot.
   subsuming. This is a sound under-approximation -- it never reports a
   non-empty line empty -- so correctness holds; it can just miss some
   provably-empty lines whose shapes differ structurally. Trigger: a
-  consumer whose analysis materially loses precision on map negation (the
+  caller whose analysis materially loses precision on map negation (the
   precise rule needs the ctx and in-flight assumptions, both already
   threaded to the call site). Pre-1.0 the conservative rule is the right
   shape; the precise rule earns its place on contact.
@@ -271,7 +271,7 @@ shape cannot.
   (default 8, balanced 32), so a deeply nested improper-list type with
   a large in-flight assumption set pays O(depth * |assumptions|) in
   clone overhead. `ExpandDepthGuard` bounds the depth factor, and the
-  owned-map shape is the readable choice. Trigger: a realistic consumer
+  owned-map shape is the readable choice. Trigger: a realistic caller
   benchmark showing >X% of total emptiness-check time landing in
   `check_list_kind_with_improper` from the clone, at which point a
   persistent / chained assumption map (im-rc style or hand-rolled
@@ -305,7 +305,7 @@ not an oracle gap.
 
 ## Trust model
 
-Pure in-process algebra over typed inputs constructed by the consumer. No
+Pure in-process algebra over typed inputs constructed by the caller. No
 untrusted bytes reach this crate (the format boundary upstream already
 rejected malformed input). The bounded expand limits are correctness
 guards against pathological BDD growth, not security limits (per the
@@ -369,11 +369,11 @@ These were open during design and are settled as shipped in v0.1.
   `TypeCtx` that minted it; mixing indices across contexts is a
   construction bug, and neither release nor debug builds assert against
   it (out-of-bounds access panics on the arena lookup). A future
-  revision may add ctx-id tagging if a consumer surfaces the misuse
+  revision may add ctx-id tagging if a caller surfaces the misuse
   class (`lib.rs` crate docs).
 - **`WideningParams` ownership split.** Resolved: the five knobs
   (`set_size_limit`, `tuple_arity_widen`, `expand_depth`,
   `expand_limit`, `solver_iteration_limit`) live in one
   `WideningParams` struct in `widening.rs`, applied at ctx
-  construction; consumer-level convergence config layers on top in the
+  construction; caller-level convergence config layers on top in the
   eventual inference crate.

@@ -16,7 +16,7 @@ segment parser; see `encode_halt_log` / `write_halt_log`).
 Mnesia transaction-log files
 (`.DCL`) are halt-logs in this format and parse identically;
 their per-entry payload shape (commit tuples plus a leading
-`#log_header{}` term) is consumer-interpreted.
+`#log_header{}` term) is caller-interpreted.
 
 This is the second crate of phase 9's storage slice, pairing
 with `erly-dets` (already at v0.1). Forcing function: anyone
@@ -26,7 +26,7 @@ walkers -- reaches for "open this file, give me the terms"
 as the first hour of work. The OTP-side path is
 `disk_log:open/1` followed by a `disk_log:chunk/2` loop over
 the resulting `chunk_continuation()` values; programmatic
-Rust consumers want a typed iterator over a byte slice, not
+Rust callers want a typed iterator over a byte slice, not
 a stateful subprocess.
 
 References:
@@ -59,7 +59,7 @@ A single crate exposing three parser entry points and a
 halt-log writer:
 
 - `parse_segment` -- one halt-log file or one wrap-log
-  segment file; consumer iterates entries.
+  segment file; caller iterates entries.
 - `parse_index` -- a wrap-log `.idx` sidecar.
 - `parse_size` -- a wrap-log `.siz` sidecar.
 - `encode_halt_log` -- frame a sequence of already-encoded
@@ -75,7 +75,7 @@ halt-log writer:
 All three are sans-io: byte slice in, typed value out.
 Wrap-log multi-segment orchestration (which segment is
 oldest, how to walk segments in arrival order) is composed
-*on top of* the index reader by consumers; v0.1 does not
+*on top of* the index reader by callers; v0.1 does not
 take a directory or thread filesystem I/O into the crate.
 
 ### Public API
@@ -135,7 +135,7 @@ impl<'a> DiskLogSegment<'a> {
     // OTP itself does; the digest protects the size header from silent
     // corruption (a corrupted size would cascade into framing failures
     // for every following entry) but does NOT protect the ETF payload
-    // from corruption. A consumer that wants payload-integrity
+    // from corruption. A caller that wants payload-integrity
     // verification must hash the payload bytes themselves and compare
     // against an out-of-band digest.
     //
@@ -361,9 +361,9 @@ the same 8-byte file header but no per-entry framing -- the
 remaining bytes are arbitrary user payload. v0.1 cannot
 detect "external" from the header alone (OTP records this
 in the disk_log_server side, not in the file). When a
-consumer parses an external-format file as internal, the
+caller parses an external-format file as internal, the
 iterator surfaces `EntryBadMagic` from the first entry and
-all subsequent bytes scan as bad. Documented; consumers
+all subsequent bytes scan as bad. Documented; callers
 that know they're handling external-format files do not
 call `parse_segment` on them.
 
@@ -375,7 +375,7 @@ call `parse_segment` on them.
   complete halt-log in one shot (`encode_halt_log` /
   `write_halt_log`); it does not implement OTP's stateful
   in-process append model (open log, append items over time,
-  rotate wrap segments, flush/sync on a cache). A consumer
+  rotate wrap segments, flush/sync on a cache). A caller
   producing a snapshot has all items in hand, so whole-file
   encoding is the right shape; live append-logging is a
   runtime concern outside this format crate.
@@ -383,7 +383,7 @@ call `parse_segment` on them.
   written. Producing a wrap-log set (`Name.1` ... `Name.N`
   plus `.idx` / `.siz` sidecars) is the same directory-
   orchestration concern called out below for reading; the
-  format crate frames one segment, consumers compose.
+  format crate frames one segment, callers compose.
 - **Repair.** OTP's `repair => force` mode rewrites the
   segment with the bad bytes removed. Sans-io discipline
   forbids in-place rewrites; `read_only`-equivalent
@@ -394,13 +394,13 @@ call `parse_segment` on them.
   deferred -- there is no parsing work.
 - **Wrap-log directory orchestration.** Threading filesystem
   I/O to find `Name.1`, `Name.2`, ..., `Name.idx`,
-  `Name.siz` is consumer territory. The crate parses each
-  file given its bytes; consumers compose. A blocking
-  adapter (`erly-disk-log-blocking`) lands when a consumer
+  `Name.siz` is caller territory. The crate parses each
+  file given its bytes; callers compose. A blocking
+  adapter (`erly-disk-log-blocking`) lands when a caller
   asks.
 - **Continuation cookies.** OTP's `chunk/2` returns a
   `Continuation` opaque value the next call passes back. The
-  Rust iterator API is the natural shape; consumers wanting
+  Rust iterator API is the natural shape; callers wanting
   to pause iteration save the byte offset themselves.
 - **DoS hardening.** Per stewardship trust model; format
   crates fail clean on corrupt input but are not tuned to
@@ -419,16 +419,16 @@ call `parse_segment` on them.
   the scanner performs one check per remaining byte, so the
   total work is O(remaining-bytes) in the worst case. v0.1
   walks one byte at a time matching OTP's behaviour.
-  *Engineering reason:* the only consumers we know of feed
+  *Engineering reason:* the only callers we know of feed
   this crate well-formed disk_log output from a real OTP
   node; the worst-case linear scan is acceptable. A bounded
   scan (`max_consecutive_bad_bytes` cap) lands when a
-  forensic consumer's input shape demands it.
+  forensic caller's input shape demands it.
 - **Continuation token API.** A `Continuation` opaque value
-  matching OTP's `chunk_continuation()` shape (so consumers
+  matching OTP's `chunk_continuation()` shape (so callers
   porting from `disk_log:chunk/2` keep their state machine)
   is in domain. *Engineering reason:* the Rust iterator
-  shape covers every workload we know of. If a consumer
+  shape covers every workload we know of. If a caller
   needs explicit suspend / resume across iterator drops,
   expose the `iter_at_offset(offset: u64)` constructor.
 - **Criterion benchmarks.** Per the deferred-benchmark
@@ -542,7 +542,7 @@ Sans-io per ADR 0002. Pure data + parser. No salsa
 
 1. **Surface `Opened` as a warning vs accept silently.**
    v0.1 surfaces `SegmentStatus::Opened` on the header
-   without rejecting at parse time; consumers branch on
+   without rejecting at parse time; callers branch on
    `status` themselves. The alternative is a strict
    `parse_segment` (rejects `Opened`) plus a
    `parse_segment_permissive` (accepts) mirroring
@@ -551,10 +551,10 @@ Sans-io per ADR 0002. Pure data + parser. No salsa
    in read-only mode (`disk_log_1.erl:384-387`); the strict
    variant would only mirror an explicit `dets`-style
    `repair => force` pattern that disk_log lacks. If a
-   future consumer wants "fail at parse on uncleanly
+   future caller wants "fail at parse on uncleanly
    closed", a `parse_segment_strict` lands as a follow-on.
 2. **Mnesia commit-tuple decoding helper.** A `.DCL`
-   consumer always wants the leading `#log_header{}` and
+   caller always wants the leading `#log_header{}` and
    the per-entry `{{Tab, Key}, Value, Op}` shape. v0.1
    surfaces raw `Term` values; mnesia-aware decoding is
    downstream. Resolution: a `erly-mnesia` crate (deferred
@@ -565,7 +565,7 @@ Sans-io per ADR 0002. Pure data + parser. No salsa
    rest is missing). v0.1 treats a non-zero-leading-byte
    `.idx` as v0 per OTP's `print_index_file/1` fallback;
    the parser is tolerant rather than strict, matching OTP.
-   A consumer surfacing a corpus where strict detection
+   A caller surfacing a corpus where strict detection
    matters lands a strict-mode follow-on.
 
 ## Notes on design choices
@@ -575,7 +575,7 @@ Three load-bearing decisions:
 - **Segment-file granularity, not log-name granularity.**
   v0.1 takes one segment-file's bytes. Wrap-log
   multi-segment orchestration (which file is oldest,
-  walk in arrival order) is a consumer's job. This keeps
+  walk in arrival order) is a caller's job. This keeps
   the crate sans-io and sidesteps the directory-scanning
   surface OTP's `mf_int_chunk_read_only/4` opens.
 - **One iterator over `Result<DiskLogEntry, _>` rather
@@ -583,12 +583,12 @@ Three load-bearing decisions:
   returns `(Continuation, Terms, BadBytes)` -- terms in
   one list, bad-byte counts in another. The Rust iterator
   surfaces both interleaved as `Ok` and `Err` items in
-  source order; consumers building per-region forensic
+  source order; callers building per-region forensic
   views need the position information that the Erlang
   shape elides.
 - **`DiskLogIndex.file_counters` widened to `u64`.** v0
   and v1 use 32-bit counts; v2 uses 64-bit. v0.1 widens
-  unconditionally so consumers do not branch on version
+  unconditionally so callers do not branch on version
   to read counts. The `version` field is preserved for
-  consumers that genuinely care about the original
+  callers that genuinely care about the original
   encoding.

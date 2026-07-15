@@ -30,7 +30,7 @@ pub struct ChildInfo {
     /// supervisors use it automatically as a sentinel (all dynamic children
     /// share one spec), and standard supervisors may use it when a child
     /// spec sets `id := undefined`. From the wire alone these are
-    /// indistinguishable; consumers needing to distinguish them should query
+    /// indistinguishable; callers needing to distinguish them should query
     /// the supervisor's `restart_strategy` separately.
     pub id: Term,
     /// Current state of the child process.

@@ -14,10 +14,10 @@ encodes, and emits exactly the responses that client decodes. It owns no
 sockets, no timers, no clock beyond an injected creation seed -- the tokio
 listener (`erly-epmd-host-tokio`) drives the wire.
 
-This is the consumer's CB-5 (the consumer design docs
+This is the caller's CB-5 (the caller design docs
 workspace): a drop-in BEAM replacement that *requires* a system OTP epmd
 to be installed is not actually drop-in, so erly ships the daemon, and
-the consumer wraps it.
+the caller wraps it.
 
 **Dependencies:** `erly-epmd` (the EPMD client crate; this crate reuses
 its shared wire tags `erly_epmd::tags` and the `NodeType` / `Protocol`
@@ -32,7 +32,7 @@ semantics whatsoever: it is a pure TCP-protocol registry. It consumes the
 layer-3 client crate for shared constants and types, so it sits at layer 4
 next to the distribution-protocol crates (`erly-erldist`). The `-host-core`
 suffix marks it as the daemon (server) half of the `erly-epmd` family,
-per the naming convention (ADR 0032) and the consumer's CB-5 naming.
+per the naming convention (ADR 0032) and the caller's CB-5 naming.
 
 Reference: `erts/epmd/src/epmd_srv.c` (the OTP daemon) and
 `erts/doc/guides/erl_dist_protocol.md` (the EPMD wire-format spec). Every
@@ -159,7 +159,7 @@ lookups per node lifetime; the table is a `HashMap` keyed by node name.
 - **`DUMP_REQ`** (deferred): the local-only full-registry dump
   (`epmd_srv.c:952`) is a debug surface (`epmd -dump`); the tag constant
   is exposed in `erly_epmd::tags::DUMP_REQ` for completeness but the
-  daemon does not serve it. No consumer (the consumer's CB-5 needs
+  daemon does not serve it. No caller (the caller's CB-5 needs
   register/lookup/names/stop); add on demand.
 - **Local-peer enforcement** (lives in the driver): OTP's `s->local_peer`
   checks that gate `ALIVE2`/`STOP`/`KILL`/`DUMP` to local addresses

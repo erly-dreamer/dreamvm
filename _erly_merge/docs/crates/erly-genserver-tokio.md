@@ -105,10 +105,10 @@ and `supervisor` behaviour belongs to `erly-supervisor-host-*`.
 
 - **No automatic name unregistration on stop** (deferred, same trade-off
   as the blocking sibling): the drive loop does not call `unregister` when
-  the server stops via a `Stop` reply. Consumers that need auto-unregister
+  the server stops via a `Stop` reply. Callers that need auto-unregister
   should call it from `terminate`.
-- **No `trap_exit` opt-in from `spawn_genserver`** (deferred; low consumer
-  demand): the default mailbox uses `trap_exit = false`. Consumers that
+- **No `trap_exit` opt-in from `spawn_genserver`** (deferred; low caller
+  demand): the default mailbox uses `trap_exit = false`. Callers that
   want to trap exits must subscribe a custom mailbox and wire the drive loop
   manually.
 

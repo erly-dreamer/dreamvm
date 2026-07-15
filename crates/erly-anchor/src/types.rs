@@ -39,7 +39,7 @@ pub enum CleanupAction {
     DeleteEtsTable(Atom),
 
     /// Generic last-resort MFA. The companion validates shape but not
-    /// semantics; consumers using `Apply` own the safety of what they
+    /// semantics; callers using `Apply` own the safety of what they
     /// invoke.
     Apply {
         /// Module atom.

@@ -8,7 +8,7 @@
 //! Every cerl node carries an [`Anno`] (annotation list). In OTP these are
 //! arbitrary Erlang terms used for line numbers, type info, and compiler
 //! metadata. This crate carries them as `Vec<erly_etf::Term>`; typed
-//! projections (e.g. location extraction) are left to the consumer.
+//! projections (e.g. location extraction) are left to the caller.
 //!
 //! # VarName polymorphism
 //!
@@ -27,7 +27,7 @@ use erly_symbols::Atom;
 
 /// Annotation list attached to every cerl node.
 ///
-/// Annotations are carried as opaque `erly_etf::Term` values. Consumers
+/// Annotations are carried as opaque `erly_etf::Term` values. Callers
 /// that want typed projections (line numbers, type info) build their own
 /// helpers over this list.
 pub type Anno = Vec<Term>;

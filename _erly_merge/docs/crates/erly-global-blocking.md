@@ -26,7 +26,7 @@ connection-driving wrapper:
   layer 7, this crate is layer 5); `Node::start_global_blocking`
   borrows a real local pid from the Node's `ProcessRegistry`,
   wires this client to the Node-owned adapter, and returns
-  `(GlobalClient, Pid)` so the consumer can `recv` on the
+  `(GlobalClient, Pid)` so the caller can `recv` on the
   mailbox. See *Identity sources* below.
 - Two typed methods, one per BIF (`registered_names`,
   `whereis_name`), each of which encodes its arguments via the
@@ -58,16 +58,16 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   `LocalCaller`. The pid is never registered with any peer,
   serves only as the originator-slot value the wire format
   demands, and inherits the `block_call` Gleader divergence
-  (see `docs/by-design.md`). Mode-A initiator-only consumers
+  (see `docs/by-design.md`). Mode-A initiator-only callers
   with no `erly-node-blocking` use this path. This is the only
   constructor shipping today.
 
 - **Node-bound** (`Node::start_global_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025). When
-  a consumer is running a `erly_node_blocking::Node`, the Node-bound
+  a caller is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
-  pid to the consumer so they can `recv` on the mailbox.
+  pid to the caller so they can `recv` on the mailbox.
   Reply routing lands in a real mailbox; `group_leader:
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
@@ -93,7 +93,7 @@ What this crate adds on top of the codec:
 - The `GlobalClient` type and its `connect` constructor.
 - `with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self` --
   non-connecting constructor; used by tests with `MockAdapter` and by
-  consumers that bring their own pre-established adapter (TLS, bespoke
+  callers that bring their own pre-established adapter (TLS, bespoke
   transport).
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
@@ -128,15 +128,15 @@ definition.
 
 - **Async drive loop.** The `Adapter` trait is generic over
   blocking-vs-async; a future async backend would land as a
-  sibling adapter. *Engineering reason:* a consumer profile
+  sibling adapter. *Engineering reason:* a caller profile
   that needs non-blocking I/O has not surfaced. The blocking
-  shape is sufficient for the cluster-toolkit consumers.
+  shape is sufficient for the cluster-toolkit callers.
 - **Batched `whereis_many`.** A helper that overlaps multiple
   `whereis_name` calls through a single adapter would
   amortise RPC round-trip cost for tools that look up dozens
   of names. *Engineering reason:* OTP exposes no batched BIF;
   the blocking-tier composition is straightforward but adds
-  surface that no consumer currently wants. Lands when one
+  surface that no caller currently wants. Lands when one
   does.
 
 ## Definition of done for v0.1
@@ -211,7 +211,7 @@ of the live-node blocking family.
    tool builder driving cluster-style queries across multiple
    BIF families currently builds one `XClient` per family. A
    shared-connection abstraction earns its place when a
-   consumer surfaces multi-wrapper composition; not earned at
+   caller surfaces multi-wrapper composition; not earned at
    v0.1.
 
 ## Notes on design choices
@@ -249,11 +249,11 @@ Foundation primitives this blocking crate composes with:
   observability around long-running monitoring sessions;
   `lifecycle_events()` returns a `DistConnectionEvent` stream
   for reacting to disconnect / reconnect in supervisor-style
-  consumers.
+  callers.
 - **Backpressure.** `DistConnection::send_blocking` for
   OTP-faithful sender suspension when the dist port is busy.
   The non-blocking `send` returning `WriteBufferFull` is the
-  right call for event-loop consumers that prefer to surface
+  right call for event-loop callers that prefer to surface
   backpressure to the application.
 
 This crate installs no peer-side state (name registrations are

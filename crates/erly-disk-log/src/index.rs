@@ -17,7 +17,7 @@ const MAX_FILES: u32 = 65000;
 /// Parsed `.idx` content. The `cur_file` field names the segment
 /// currently being written; the oldest segment to read from is
 /// `(cur_file mod max_files) + 1` per OTP's `find_first_file/1`
-/// (which is consumer-side orchestration).
+/// (which is caller-side orchestration).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskLogIndex {
     /// On-disk format version (0, 1, or 2).

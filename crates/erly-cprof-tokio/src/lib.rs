@@ -71,7 +71,7 @@
 //! - `close` - async shutdown.
 //!
 //! The typed reply types ([`CprofAnalysis`], [`CprofModule`],
-//! [`CprofFunction`]) are re-exported from `erly-cprof` so consumers do
+//! [`CprofFunction`]) are re-exported from `erly-cprof` so callers do
 //! not need a separate dependency for the common cases.
 //!
 //! ## Related crates
@@ -98,23 +98,23 @@ pub use client::CprofTokioClient;
 pub use erly_erldist::AsyncAdapter;
 pub use error::CprofTokioClientError;
 
-// Re-export CprofScope from the blocking sibling so consumers need only
+// Re-export CprofScope from the blocking sibling so callers need only
 // one dep for the live client and its argument vocabulary.
 pub use erly_cprof_blocking::{CprofScope, WireEncodeError};
 
-// Re-export erly-cprof public types so consumers get the full typed
+// Re-export erly-cprof public types so callers get the full typed
 // output without needing a direct dep on erly-cprof.
 pub use erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofMfa, CprofModule};
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
-// Re-export Term so consumers pattern-matching on BadRpc { reason } or
+// Re-export Term so callers pattern-matching on BadRpc { reason } or
 // UnexpectedReply { term } variants do not need a direct erly-etf dep.
 pub use erly_etf::Term;

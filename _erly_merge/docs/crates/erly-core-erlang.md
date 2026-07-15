@@ -37,13 +37,13 @@ The crate exposes:
 This crate does **not** lift abstract-format forms (erly-erl-ast)
 into Core Erlang. The OTP compiler does that via `v3_core.erl`
 (~5000 lines of subtle transformations); porting it earns its own
-release. Consumers that want Core Erlang from a `.beam`'s Dbgi
+release. Callers that want Core Erlang from a `.beam`'s Dbgi
 abstract forms today either drive `compile:forms` over RPC or use
 a captured oracle. See *Out of scope -> Deferred* for the lifter
 discussion.
 
 This crate is **not** a Core Erlang interpreter, type-checker, or
-optimiser. It surfaces the typed shape; consumers reason about it.
+optimiser. It surfaces the typed shape; callers reason about it.
 
 References (each treated as authority — no fabrication):
 
@@ -111,7 +111,7 @@ pub struct FunctionName {
 /// A cerl tree node. cerl treats expressions, patterns, and guards
 /// as one syntactic category; context is determined by position
 /// (a `Cerl` under `c_clause.pats[0]` is a pattern, under
-/// `c_clause.body` is an expression). Consumers that want
+/// `c_clause.body` is an expression). Callers that want
 /// pattern-only or expression-only views build their own typed
 /// projections.
 pub enum Cerl {
@@ -144,7 +144,7 @@ pub enum Cerl {
 
 /// Annotation list. cerl annotations are arbitrary terms (used for
 /// line numbers, types, tracking metadata). v0.1 carries them as
-/// `Vec<erly_etf::Term>`; consumers that want typed projections
+/// `Vec<erly_etf::Term>`; callers that want typed projections
 /// over specific annotation shapes (e.g. `[location, ...]`,
 /// `[compiler_generated]`) build their own helpers.
 pub type Anno = Vec<erly_etf::Term>;
@@ -351,7 +351,7 @@ Curated inputs cover (each one a small, hand-written `.erl`):
   upstream. We accept any cerl tree that fits the structural
   schema; semantic checks (variable scoping, unique function
   names, well-typed map operations) belong in a notional
-  `erly-core-erlang-lint` consumer.
+  `erly-core-erlang-lint` caller.
 
 ### Deferred (with engineering reason)
 
@@ -374,7 +374,7 @@ Curated inputs cover (each one a small, hand-written `.erl`):
   text parser itself. Once the owning text parser lands, a
   borrowed variant is feasible (Core Erlang's grammar is regular
   enough) but earns its place when a benchmark surfaces a real
-  consumer pushing against the allocation cost.
+  caller pushing against the allocation cost.
 
 - **Pretty-print stability across OTP versions.** `render` matches
   `core_pp.erl` output for the pinned OTP version. If a future
@@ -383,13 +383,13 @@ Curated inputs cover (each one a small, hand-written `.erl`):
   remains structurally valid. Engineering reason: structural
   round-trip is the load-bearing invariant; textual stability is
   a presentation concern that earns work when an LSP-shaped
-  consumer needs it.
+  caller needs it.
 
 - **Source-format newline preservation.** Core Erlang text
   includes line annotations; v0.1 carries them in the `Anno`
   vec but does not preserve original whitespace through any
   round-trip. Engineering reason: byte-for-byte round-trip is
-  not earned without a formatter consumer.
+  not earned without a formatter caller.
 
 - **Byte-exact float rendering.** `render` emits floats via
   Rust's `{:.17e}` (e.g. `1.2345e+02`); `core_pp.erl` uses
@@ -398,7 +398,7 @@ Curated inputs cover (each one a small, hand-written `.erl`):
   semantically equivalent but visually distinct. Closing the
   gap requires a Ryu / Grisu-style shortest-decimal renderer
   in Rust; not earned at v0.1, and the scope-doc "best-effort"
-  framing for `render` covers the gap. A consumer wanting
+  framing for `render` covers the gap. A caller wanting
   byte-for-byte parity with `core_pp` would surface the
   forcing function.
 
@@ -442,7 +442,7 @@ but are not tuned to defeat attackers.
 - Budget: under 5 milliseconds per `from_term` call on a typical
   module-sized cerl tree (kernel.beam's largest module).
 - Benchmarks: not earned at v0.1. Same posture as the phase-6
-  view crates: measurement comes when a consumer surfaces a
+  view crates: measurement comes when a caller surfaces a
   workload the budget needs to be defended against.
 
 ## Test strategy
@@ -488,27 +488,27 @@ No `unsafe`, no panics on user input, no logging.
 1. **`Anno` typed projections.** v0.1 carries annotations as
    `Vec<erly_etf::Term>`. A future helper `Anno::location(&self)
    -> Option<(u32, u32)>` extracts `[Line]` or `[{location, {Line,
-   Col}}]` shapes. Lands when a consumer (LSP, error formatter)
+   Col}}]` shapes. Lands when a caller (LSP, error formatter)
    surfaces the need.
 2. **`Cerl` as a sum type vs trait object.** All cerl trees share
    `anno`. A common trait `pub trait Cerlish { fn anno(&self) ->
-   &Anno; }` would let consumers walk annotations generically.
+   &Anno; }` would let callers walk annotations generically.
    v0.1 ships the sum and a `Cerl::anno(&self) -> &Anno` accessor;
-   trait elaboration earns its place when a consumer profile
+   trait elaboration earns its place when a caller profile
    shapes up.
 3. **Lifter follow-on shape and text-parser landing.** When
    `erly-erl-ast-lift` (or whatever the lifter is named) lands,
    it likely sits at layer 4 (depends on erly-erl-ast and
    erly-core-erlang). The text parser for `.core` files is a
    separate and independent follow-on; both earn their own focused
-   releases when a consumer surfaces the need.
+   releases when a caller surfaces the need.
 
 ## Notes on design choices
 
 - **Single `Cerl` enum vs separate Expression / Pattern types.**
   cerl itself uses a single category; the same syntactic node
   appears in expression, pattern, and guard contexts depending
-  on position. Splitting in Rust would force consumers to do
+  on position. Splitting in Rust would force callers to do
   conversions at every position-changing boundary, and would
   diverge from the canonical reference. We mirror cerl: one
   `Cerl` enum, context determined by position.
@@ -516,11 +516,11 @@ No `unsafe`, no panics on user input, no logging.
   deferred.** Mirror of erly-app-resource convention reactivates
   when the text parser lands. ETF is the natural input from
   `compile:forms(_, [to_core, binary])`; text is the natural input
-  from `.core` files, and those consumers are not blocked because
+  from `.core` files, and those callers are not blocked because
   `compile:file(_, [to_core, binary])` plus `from_term` covers the
   use case without a text parser.
 - **Defer the lifter.** Porting `v3_core.erl` is ~5000 lines of
-  delicate transformation. v0.1 is useful without it; consumers
+  delicate transformation. v0.1 is useful without it; callers
   with abstract forms either drive `compile:forms` over RPC,
   feed compiled `.beam`s through OTP's compiler-as-a-service,
   or use captured oracle outputs. The lifter earns its own

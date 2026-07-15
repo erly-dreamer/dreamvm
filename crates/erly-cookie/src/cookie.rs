@@ -9,7 +9,7 @@ use crate::error::{CookieError, FileKind};
 
 /// An Erlang authentication cookie.
 ///
-/// Newtype wrapping an [`Atom`] so consumers cannot accidentally
+/// Newtype wrapping an [`Atom`] so callers cannot accidentally
 /// compare a cookie against an unrelated atom. The underlying
 /// `Atom` is recoverable via [`Cookie::as_atom`] / [`Cookie::into_atom`]
 /// for the dist-protocol crate that needs to send it on the wire.

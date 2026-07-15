@@ -222,7 +222,7 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
         // Short-circuit on a once-closed connection so post-NodeDown calls
         // surface the same `NodeDown` shape as the call that first observed
         // the close. Without this, the adapter's `send` returns its own
-        // closed error and the consumer would see `Adapter(_)` for every
+        // closed error and the caller would see `Adapter(_)` for every
         // call after the first.
         if self.rpc.close_reason().is_some() {
             return Err(RunRpcError::before_send(E::from_node_down(label)));
@@ -239,7 +239,7 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
             // the established workspace contract (every `-blocking` client's
             // reply-unwrapping tests pin it) and the resilience discipline's
             // preference for surfacing the typed source over flattening it.
-            // A consumer driving reconnection matches `Adapter` (which carries
+            // A caller driving reconnection matches `Adapter` (which carries
             // the broken-pipe / reset cause) alongside `NodeDown`. Distinct
             // from the once-closed short-circuit above, which has already
             // observed `NodeDown` and has no fresh transport error to report.

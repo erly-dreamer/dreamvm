@@ -50,7 +50,7 @@
 //! parsers; this crate owns the connection lifecycle and the
 //! request/reply round-trip. The typed output ([`Allocations`],
 //! [`Carriers`]) is the same shape `erly-instrument` produces from a
-//! saved ETF blob, so the same consumer code handles a live snapshot
+//! saved ETF blob, so the same caller code handles a live snapshot
 //! and an offline capture.
 //!
 //! If you are coming from the BEAM side: this is the Rust equivalent of
@@ -107,20 +107,20 @@ pub use erly_erldist_blocking::Adapter;
 pub use error::InstrumentClientError;
 pub use options::{AllocationFlags, AllocationsOptions, CarriersOptions};
 
-// Re-export erly-instrument public types so consumers get the full
+// Re-export erly-instrument public types so callers get the full
 // typed output without needing a direct dep on erly-instrument.
 pub use erly_instrument::{
     AllocationOrigin, Allocations, CarrierAllocation, CarrierEntry, Carriers, OriginEntry,
     TypeHistogram,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
 
 /// Internal option-encoding helpers, exposed for tests only.
 ///
-/// Production consumers should not depend on this module: shape and
+/// Production callers should not depend on this module: shape and
 /// signatures may change without notice. The integration tests under
 /// `tests/options_encoding.rs` exercise the encoders here.
 #[doc(hidden)]

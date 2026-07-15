@@ -47,7 +47,7 @@ Reference: `kernel/src/file.erl:1075-1076`, `1044-1045`, `665-666` and
 
 ## Entry points
 
-Per ADR 0024, three constructors serve three distinct consumer profiles:
+Per ADR 0024, three constructors serve three distinct caller profiles:
 
 1. **`FileClient::connect(local, peer, cookie, options)`** -- standalone
    Mode-A. Opens its own `erly-erldist-blocking` connection, fabricates
@@ -78,7 +78,7 @@ What this crate adds:
 
 - `FileClient<A>` and its constructors.
 - `pub const DEFAULT_MAX_BYTES: usize` -- the default cap applied by
-  `read_file` (16 MiB). Re-exported at the crate root so consumers
+  `read_file` (16 MiB). Re-exported at the crate root so callers
   can reference the constant without naming the internal module.
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
@@ -107,7 +107,7 @@ What this crate adds:
 - `FileClientError` with the full variant set.
 - Re-exports of the sans-io sibling's public surface (`FileInfo`,
   `FileType`, `Access`, `FileTime`, `FileTimeFormat`, `PosixError`,
-  `FileError`) so live-client consumers do not need a second dep.
+  `FileError`) so live-client callers do not need a second dep.
 
 **Default cap rationale.** `read_file` applies 16 MiB by default because
 deployment agents, configuration readers, and forensic tools typically
@@ -134,7 +134,7 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 - **Multi-node fan-out.** One `FileClient` per peer.
 - **Embedded TLS.** A `TlsDistConnection` passed to `with_adapter`
   provides TLS; TLS machinery does not live here.
-- **Cookie reading from disk.** Consumer's job or `erly-cookie`.
+- **Cookie reading from disk.** Caller's job or `erly-cookie`.
 - **Reconnection / backoff.** Same posture as `erly-erldist-blocking`.
 
 ### Deferred (with engineering reason)
@@ -178,7 +178,7 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 
 ## Trust model
 
-Same-access caveat. The remote node is one the consumer chose to connect
+Same-access caveat. The remote node is one the caller chose to connect
 to; authentication is at the dist layer. RPC replies are typed-error-
 mapped without panics. No defence against a hostile peer.
 

@@ -8,7 +8,7 @@ use std::fmt;
 
 use erly_symbols::Atom;
 
-// Re-export canonical TermDescription so consumers need not depend on
+// Re-export canonical TermDescription so callers need not depend on
 // erly-etf directly for error introspection. The canonical type lives in
 // erly-etf; we do NOT define a local copy (AGENTS.md pitfall).
 pub use erly_etf::TermDescription;

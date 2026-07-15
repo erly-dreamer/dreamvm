@@ -31,7 +31,7 @@ typed reply shapes, and the codec error type. Pure functions
 over `erly_etf::Term`; no I/O, no connection management, no
 `Adapter`.
 
-Two consumer profiles compose against this surface:
+Two caller profiles compose against this surface:
 
 - **Blocking**: `erly-pg-blocking::PgClient` owns a
   `erly-erldist-blocking` adapter, calls these encoders, drives
@@ -104,13 +104,13 @@ pub fn default_scope() -> Atom;
 `group() :: term()` per the OTP type definition. Groups are
 arbitrary Erlang terms -- usually atoms in practice, but any
 term is legal (tuples, integers, binaries). Encoders take
-`Term` directly so the consumer is not lossy about non-atom
+`Term` directly so the caller is not lossy about non-atom
 groups; decoders return `Vec<Term>` from `which_groups`.
 
-Consumers that statically know their groups are atoms can call
+Callers that statically know their groups are atoms can call
 `Term::Atom(...)` at the call site without an intermediate
 type. Closed-typing groups as `Atom` here would force atoms-
-only consumers and reject the long tail; an open `Group` enum
+only callers and reject the long tail; an open `Group` enum
 adds no value over `Term`.
 
 ### Error type
@@ -159,7 +159,7 @@ so the encode path cannot fail.
    transient `{Group, [], LocalPids}` row in the ETS table
    until the next local update. `which_groups` returns
    whatever rows the ETS match yields; the decoder does not
-   filter. Consumers that need a hard non-empty guarantee
+   filter. Callers that need a hard non-empty guarantee
    cross-check `get_members(Scope, Group)` and treat an empty
    reply as "group not really present" themselves. *(The
    multi-node transient-empty behaviour is predicted from
@@ -184,7 +184,7 @@ so the encode path cannot fail.
    current, permanent OTP-23-through-29 behaviour -- the pg
    scope gen_server is not involved and does not crash. The
    asymmetry with item 3 lives in OTP, not in this codec;
-   consumers that want a uniform "unknown scope -> empty" view
+   callers that want a uniform "unknown scope -> empty" view
    either pre-check the scope or treat `BadRpc` carrying an
    `{'EXIT', {badarg, _}}` reason as the same outcome at the
    call site.
@@ -193,7 +193,7 @@ so the encode path cannot fail.
    atoms, tuples stay tuples, etc.
 6. **Order is whatever OTP returns.** `pg.erl` documents both
    `which_groups` and `get_members` as returning processes /
-   groups "in no specific order"; consumers that need a stable
+   groups "in no specific order"; callers that need a stable
    ordering sort at the call site.
 
 ## Out of scope
@@ -290,7 +290,7 @@ panics. No DoS hardening, no adversarial-input expectations.
 ## Performance budget
 
 - **Workload.** Encoder + decoder calls are microseconds of
-  work each; live consumers serialise many calls per session
+  work each; live callers serialise many calls per session
   but the BIF round-trip dominates total cost. `get_members`
   on a process-heavy group still returns a few KB of pids per
   KLOC; decoding cost stays linear in the wire size.
@@ -359,14 +359,14 @@ foundation-tier for the `pg` codec.
   shortcut (`which_groups/0` etc.) is a syntactic convenience
   on the BEAM side; on the wire we always send the explicit
   `(Scope, ...)` arg list. `default_scope()` exposes the atom
-  `pg` so consumers do not type the literal at every call
+  `pg` so callers do not type the literal at every call
   site. Two codepaths in the encoder would multiply test
   surface without expressive gain.
 - **`Group = Term`, not `Group = Atom`.** Per the OTP type
   definition `group() :: term()`. Closed-typing as `Atom`
   would reject the long tail (process groups keyed by
   tuples, integers, etc.); an open `Group` enum adds
-  bookkeeping over plain `Term` with no consumer that wants
+  bookkeeping over plain `Term` with no caller that wants
   the discrimination yet.
 - **Shared member-list decoder.** `get_members` and
   `get_local_members` have identical wire shapes (list of

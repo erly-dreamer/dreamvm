@@ -95,23 +95,23 @@ pub use erly_erldist::AsyncAdapter;
 pub use error::FprofTokioClientError;
 
 // Re-export FprofProcs and FprofServerIdentity from the blocking sibling
-// so consumers need only one dep for the live client, its argument
+// so callers need only one dep for the live client, its argument
 // vocabulary, and the error-variant payload types.
 pub use erly_fprof_blocking::{FprofProcs, FprofServerIdentity};
 
-// Re-export erly-fprof public types so consumers get the full typed
+// Re-export erly-fprof public types so callers get the full typed
 // output without needing a direct dep on erly-fprof.
 pub use erly_fprof::{FprofError, FprofEvent, FprofMfaArgs, FprofProfile, GcKind};
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
 // Re-export identity types that appear in public error variant fields so
-// consumers can name them without adding a direct dep on erly-symbols.
+// callers can name them without adding a direct dep on erly-symbols.
 pub use erly_symbols::Pid;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

@@ -102,7 +102,7 @@ pub const MAX_TERM_DEPTH: usize = 10;
 /// the three source languages that compile to BEAM.
 ///
 /// The enum is intentionally closed: the BEAM language set is not
-/// user-extensible, so consumers can match exhaustively.
+/// user-extensible, so callers can match exhaustively.
 ///
 /// # Serde
 ///
@@ -300,7 +300,7 @@ impl Dialect {
 
 // ---------------------------------------------------------------------------
 // Public wrapper types for each formatter method.
-// These are public so consumers can store a `PidDisplay<'a>` in a struct
+// These are public so callers can store a `PidDisplay<'a>` in a struct
 // field without re-calling the method -- per ADR 0021.
 // ---------------------------------------------------------------------------
 

@@ -28,7 +28,7 @@ that only read reach for `erly-cluster` and never see the
 mutation surface.
 
 Same sans-io shape as `erly-cluster`: each verb is a
-`(PendingId, DistMessage, ReplyParser<T>)` triple. The consumer
+`(PendingId, DistMessage, ReplyParser<T>)` triple. The caller
 threads the `DistMessage` through whichever `erly-erldist`
 adapter they have. A `MutateSession` ergonomics layer collapses
 the (build, send, poll, parse) dance for the synchronous case.
@@ -53,7 +53,7 @@ References:
 
 ### 1. Full vs curated mutation surface
 
-**Decision: CURATED, expanding on consumer demand.**
+**Decision: CURATED, expanding on caller demand.**
 
 The full documented mutating BIF surface across `erlang`, `code`,
 `application`, and `supervisor` is wide. Shipping every last
@@ -78,14 +78,14 @@ The five submodules (`process`, `code`, `app`, `name`, `flag`)
 map to the five clusters of concern a cluster-mutation tool
 reaches for. Each submodule stays internally coherent. Adding
 a sixth submodule later (e.g. `net_kernel_mutate` once
-`set_net_ticktime` earns consumer demand) does not break the
+`set_net_ticktime` earns caller demand) does not break the
 existing surface.
 
 Justification against the simplicity discipline: three similar
 verbs per submodule > premature merge; each submodule's concerns
 are distinct enough to keep separate rather than flatten. The
 five-submodule structure mirrors `erly-cluster` exactly, which
-consumers using both crates already know.
+callers using both crates already know.
 
 ### 2. Process-flag enum split
 
@@ -99,7 +99,7 @@ form (which uses `process_flag/2` under the hood but is a
 associated value is typed per-flag.
 
 The resource-vs-behaviour split the stub proposed would add
-abstraction without a load-bearing reason pre-1.0. A consumer
+abstraction without a load-bearing reason pre-1.0. A caller
 reaching for `ProcessFlag::Priority(PriorityLevel::High)` does
 not benefit from it living in a `BehaviourFlag` sub-enum vs
 sitting at the top level. If a post-v0.1 extension wave finds
@@ -191,7 +191,7 @@ return `Ok(())` for already-started applications rather than
 the session, not the verbs.**
 
 `erly-authorization` is anticipated (roadmap, post-buildout),
-but its scope doc does not exist yet and no consumer has asked
+but its scope doc does not exist yet and no caller has asked
 for capability-tier gating. Baking an authorization seam into
 `erly-cluster-mutate` now would be speculative API hardening
 before we know the shape -- exactly the pre-1.0 pattern the
@@ -206,7 +206,7 @@ functions and the `MutateSession` struct stay policy-free; the
 authorization layer wraps from the outside.
 
 This is the same "local complexity > global complexity" principle
-that keeps `erly-cluster`'s `Session` policy-free: consumers
+that keeps `erly-cluster`'s `Session` policy-free: callers
 that need gating add it at the composition boundary, not inside
 the toolkit crate.
 
@@ -238,7 +238,7 @@ impl<T> ReplyParser<T> {
 
 `is_badrpc` detection runs before the success-shape
 pattern-match inside every `parse` call (per the AGENTS.md
-pitfall). Consumers building their own (build, send, poll)
+pitfall). Callers building their own (build, send, poll)
 loop feed the polled `Term` here; `MutateSession` calls
 `parse` internally after polling.
 
@@ -352,7 +352,7 @@ erly_code::PurgeResult` and `pub use erly_code::SoftPurgeResult`.
 declines and returns `BlockedByProcess` if any process is
 still running the old code. The HCR-safety / hot-code-reload
 lattice is out of domain here; this crate exposes the primitives,
-safety analysis is a higher-tier consumer's concern.
+safety analysis is a higher-tier caller's concern.
 
 ### `app` submodule
 
@@ -412,7 +412,7 @@ names.
 
 `global` and `pg` registries are separate concerns (`erly-global`
 ships the read side; the mutation side earns a sibling when a
-consumer surfaces the need). This submodule is the local
+caller surfaces the need). This submodule is the local
 `erlang:register/2` surface only.
 
 ### `flag` submodule
@@ -601,7 +601,7 @@ impl<'a, A: Adapter> MutateSession<'a, A> {
 ```
 
 `MutateSession` follows the same (build, send, poll, parse)
-collapse as `erly-cluster::Session`. Consumers using both
+collapse as `erly-cluster::Session`. Callers using both
 `erly-cluster::Session` and `MutateSession` against the same
 connection build separate session objects over the shared
 `rpc` and `adapter`.
@@ -650,7 +650,7 @@ pub enum ReplyParseError {
 `Clone` / `PartialEq`): the two delegated-codec variants carry
 typed sources from `erly-code` and `erly-supervisor` which are
 `Debug`-only by design (thiserror-derived error enums per ADR
-0017). Consumers needing structural compare on this crate's
+0017). Callers needing structural compare on this crate's
 errors do so on a per-variant projection.
 
 `TermDescription` is `pub use erly_etf::TermDescription` (the
@@ -685,7 +685,7 @@ canonical type per the AGENTS.md pitfall; no local copy).
   `global:re_register_name/3`, `global:unregister_name/1`,
   `pg:join/2,3`, `pg:leave/2,3`. The global/pg read sides live
   in `erly-global`; the mutation sides earn sibling crates when
-  a consumer profile surfaces the need.
+  a caller profile surfaces the need.
 - **`erlang:system_flag/2`.** Mutates node-wide settings
   (scheduler count, allocation strategy, max processes, etc.).
   Out of domain: the blast radius is the whole node, not a
@@ -696,7 +696,7 @@ canonical type per the AGENTS.md pitfall; no local copy).
   application-controller logic. This crate's `app` submodule
   covers remote RPC calls to a real OTP peer's controller.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
-  Consumers pick their adapter.
+  Callers pick their adapter.
 
 ### Deferred (with engineering reason)
 
@@ -709,7 +709,7 @@ canonical type per the AGENTS.md pitfall; no local copy).
   caution, as code auto-loading depends on the correct operation
   of the error handling module"). A production tool almost never
   sets this remotely. This is the only flag deferred; the other
-  nine are shipped. **Trigger:** a consumer profile surfaces that
+  nine are shipped. **Trigger:** a caller profile surfaces that
   needs it (a remote process's error-handler needs replacing as
   part of a surgical debugging workflow).
 - **`net_kernel` mutation verbs** (`set_net_ticktime/1,2`,
@@ -720,7 +720,7 @@ canonical type per the AGENTS.md pitfall; no local copy).
   reason: the surface is small but cohesive with `erly-net-kernel`
   (the read-side codec), not with the verbs here. Keeping them
   co-located with their read-side codec (or in a thin sibling)
-  avoids split doc ownership. **Trigger:** a consumer profile
+  avoids split doc ownership. **Trigger:** a caller profile
   surfaces the need for remote ticktime control or forced
   connect/disconnect; at that point `erly-net-kernel` grows a
   mutate surface or a thin `erly-net-kernel-mutate` crate is
@@ -731,11 +731,11 @@ canonical type per the AGENTS.md pitfall; no local copy).
   older peers get a `BadRpc` at runtime (the BIF is undefined
   there). A compile-time version gate or a `try_exit_opts` that
   issues the `/2` form as a fallback earns its place when a
-  consumer that needs cross-version compatibility surfaces.
+  caller that needs cross-version compatibility surfaces.
   Engineering reason: OTP version gating at the codec tier
   requires plumbing the target OTP version through as a
   parameter; that is a workspace-wide design question not yet
-  resolved. **Trigger:** cross-version consumer appears.
+  resolved. **Trigger:** cross-version caller appears.
 - **Async-adapter bridge (`erly-cluster-mutate-tokio`-style).**
   The `Adapter` trait makes async adapters straightforward, and
   `erly-erldist-tokio` (Status: ready) provides the async
@@ -746,7 +746,7 @@ canonical type per the AGENTS.md pitfall; no local copy).
   is mechanical wiring (no design questions outstanding), so it
   lands when the next `-tokio` capability sweep is scheduled.
   **Trigger:** the next `-tokio` capability sweep, or a
-  consumer that drives cluster mutation from a tokio runtime,
+  caller that drives cluster mutation from a tokio runtime,
   whichever lands first.
 - **`erly-authorization` capability-tier gating.** See Q4
   resolution above. Engineering reason: `erly-authorization`
@@ -783,10 +783,10 @@ Cookie-authenticated peer at the dist layer, same as
 `erly-cluster`. Mutation operations have higher blast radius than
 introspection (`exit/2` can kill a process; `application:stop`
 can take down a subtree; `code:purge` kills processes running old
-code), but the trust-tier discipline does not change: the consumer
+code), but the trust-tier discipline does not change: the caller
 owns the authorization decision.
 
-A consumer that needs capability-based gating between "read this
+A caller that needs capability-based gating between "read this
 cluster" and "mutate this cluster" adds that at the session
 composition layer; see Q4 resolution and the Deferred entry for
 `erly-authorization`.
@@ -853,7 +853,7 @@ Sans-io per ADR 0002. Pure data + parsers. `Send + Sync +
 (delegated codec for the supervisor mutation verbs).
 
 The canonical `impl Adapter for DistConnection` lives in
-`erly-erldist-blocking`; consumers wanting that wiring add it
+`erly-erldist-blocking`; callers wanting that wiring add it
 as their own dep. This crate stays runtime-agnostic.
 
 ## Definition of done

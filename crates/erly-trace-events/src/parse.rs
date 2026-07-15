@@ -43,7 +43,7 @@ fn parse_drop(term: Term) -> Result<TraceEvent, TraceError> {
     {
         // A non-integer N is a shape mismatch (caller can retry with a
         // different parser); an overflowing N is a typed integer error
-        // worth surfacing to the consumer rather than silently truncated.
+        // worth surfacing to the caller rather than silently truncated.
         match term_to_u32(&els[1]) {
             Ok(n) => return Ok(TraceEvent::Drop(n)),
             Err(TermConvertError::NotInteger) => {
@@ -157,7 +157,7 @@ fn parse_timestamp(term: &Term) -> Result<Timestamp, TraceError> {
             // {MonotonicTime, UniqueInteger} -- StrictMonotonic.
             //
             // BigInt overflow at either component surfaces as
-            // `IntegerOverflow` so consumers retain the "value did not
+            // `IntegerOverflow` so callers retain the "value did not
             // fit i64" signal rather than seeing it flattened into the
             // generic "monotonic component not an integer" detail.
             let mono = parse_strict_monotonic_i64(

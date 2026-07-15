@@ -21,7 +21,7 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// The host portion of every produced [`NodeName`] is the configured host,
 /// not a per-entry value: an EPMD daemon answers for exactly one host (its
 /// own); `NAMES_RESP` carries name + port pairs, not name + host pairs.
-/// Consumers surveying multiple EPMD daemons instantiate one strategy per
+/// Callers surveying multiple EPMD daemons instantiate one strategy per
 /// host and merge externally.
 ///
 /// `steady` is always `false`: EPMD's registration set is inherently
@@ -69,7 +69,7 @@ impl EpmdLocalStrategy {
     /// Apply a [`NamesResponse`] (already obtained from EPMD) and diff
     /// against the strategy's last-known set.
     ///
-    /// Public so consumers driving EPMD themselves (multi-host fan-out,
+    /// Public so callers driving EPMD themselves (multi-host fan-out,
     /// custom timeouts) can reuse the diff logic without re-implementing it.
     ///
     /// Returns [`DiscoveryError::Configuration`] when `self.host` would
@@ -133,7 +133,7 @@ impl DiscoveryStrategy for EpmdLocalStrategy {
 /// (malformed reply, daemon rejection) surface as
 /// [`DiscoveryError::Resolution`]: the source responded but the response
 /// did not yield usable hostnames. The typed `EpmdBlockingError` is
-/// preserved as the boxed `source` so consumers can downcast for
+/// preserved as the boxed `source` so callers can downcast for
 /// fine-grained introspection.
 fn map_epmd_error(host: &str, source: EpmdBlockingError) -> DiscoveryError {
     match source {
@@ -292,7 +292,7 @@ mod tests {
         let source = EpmdBlockingError::RegistrationRejected { raw_result: 7 };
         let err = map_epmd_error("box", source);
         // The boxed source on the variant must be downcastable back to
-        // EpmdBlockingError so consumers can read structured fields.
+        // EpmdBlockingError so callers can read structured fields.
         let DiscoveryError::Resolution { source: boxed, .. } = err else {
             panic!("expected Resolution");
         };

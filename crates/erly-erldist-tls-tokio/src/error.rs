@@ -9,7 +9,7 @@ use erly_symbols::NodeName;
 
 use crate::config::VerifyError;
 
-// Re-export AuthStage and CloseReason so consumers can pattern-match variants
+// Re-export AuthStage and CloseReason so callers can pattern-match variants
 // without a direct erly-erldist dep.
 pub use erly_erldist::{AuthStage as ReExportedAuthStage, CloseReason as ReExportedCloseReason};
 

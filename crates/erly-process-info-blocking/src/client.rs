@@ -50,7 +50,7 @@ impl<A: Adapter> ProcessInfoClient<A> {
     ///
     /// Used in two scenarios:
     /// 1. Tests drive the lifecycle through a recording mock adapter.
-    /// 2. Sharing an existing adapter across BIF families. A consumer
+    /// 2. Sharing an existing adapter across BIF families. A caller
     ///    that already holds an authenticated `(adapter, rpc,
     ///    peer_info)` triple chains several client constructors on a
     ///    single connection without re-running EPMD lookup and the dist

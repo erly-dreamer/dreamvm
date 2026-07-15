@@ -26,9 +26,9 @@ per ADR 0017); this crate owns the connection-driving wrapper:
   violating the layer rule (`erly-node-blocking` is layer 7, this crate is
   layer 5); `Node::start_cluster_blocking` borrows a real local pid from
   the Node's `ProcessRegistry`, wires this client to the Node-owned
-  adapter, and returns `(ClusterClient, Pid)` so the consumer can
+  adapter, and returns `(ClusterClient, Pid)` so the caller can
   `recv` on the mailbox. Anticipated; lands when the first
-  Node-hosted consumer materialises.
+  Node-hosted caller materialises.
 - `ClusterClient::probe()` -- a zero-side-effect liveness check
   (`erlang:node/0`), matching the convention adopted across the
   `-blocking` family. Used as the sentinel for
@@ -64,11 +64,11 @@ conventions (entry points, BadRpc lifting, group-leader handling, test strategy)
 
 ## Why this exists
 
-Two consumer profiles, one seam (per ADR 0017's "split when the seam is
+Two caller profiles, one seam (per ADR 0017's "split when the seam is
 load-bearing"):
 
 - The borrow-based `erly-cluster::Session<'a, A>` (sans-io) fits
-  consumers that multiplex non-RPC work over the same dist channel and
+  callers that multiplex non-RPC work over the same dist channel and
   keep ownership of `(DistConnection, Rpc)`.
 - The owning `ClusterClient` (this crate) fits the common case where a
   tool just wants a typed connection to a cluster: it owns the adapter
@@ -191,7 +191,7 @@ observed in the same poll batch.
   is read-only at v0.1; `ClusterClient` reflects that. `erly-cluster-mutate-blocking`
   is its sibling for the mutating side once `erly-cluster-mutate` lands.
 - **Multi-node fan-out.** `erly-cluster-fanout` handles N-peer composition.
-  `ClusterClient` is single-peer; consumers wanting fan-out use
+  `ClusterClient` is single-peer; callers wanting fan-out use
   `erly-dist-pool-blocking` + `erly-cluster-fanout` over `ClusterClient`-shaped
   composition.
 - **Trace streaming.** `erly-trace-blocking` owns trace event subscription;
@@ -205,12 +205,12 @@ observed in the same poll batch.
   ADR 0028. This crate is blocking-only.**
 - **`Node::start_cluster_blocking` constructor.** Per ADR 0025, the
   Node-bound entry point lives on `erly-node-blocking` rather than
-  `ClusterClient`. Lands with the first Node-hosted consumer (likely
+  `ClusterClient`. Lands with the first Node-hosted caller (likely
   alongside `erly-node-blocking`'s Wave-4 buildout).
 - **Per-call timeout overrides.** v0.1 carries a single client-wide
   default plus the explicit `set_timeout` mutator. Per-call overrides
   on each method (`process_list_with_timeout(...)`) are mechanical
-  but multiply the surface; lands if a consumer surfaces the need.
+  but multiply the surface; lands if a caller surfaces the need.
 
 ## Definition of done for v0.1
 
@@ -286,7 +286,7 @@ blocking-adapter shape).
 1. **Should `process_info` return `Result<Option<ProcessInfo>>` or
    surface the "process exited" case as a distinct error variant?**
    `Session::process_info` returns `Option<ProcessInfo>` today. The
-   blocking wrapper inherits this. Revisit if a consumer pattern surfaces
+   blocking wrapper inherits this. Revisit if a caller pattern surfaces
    that benefits from the distinct error.
 
 2. **Should `supervision_tree` walk recursively in `ClusterClient`?**
@@ -302,18 +302,18 @@ blocking-adapter shape).
 ## Notes on design choices
 
 - **Owns adapter + rpc internally.** Matches every other `-blocking`
-  crate. Consumers that want to multiplex over the same channel
+  crate. Callers that want to multiplex over the same channel
   continue to use the sans-io `Session` directly.
 - **One method per Session verb, no new verbs.** The sans-io aggregator
   is the canonical surface for verbs; this crate is purely an
   ownership / ergonomics shift. New verbs always go to
   `erly-cluster` first.
 - **Re-export of typed shapes.** Like every other `-blocking`, this crate
-  `pub use`s the relevant types from `erly-cluster` so consumers
+  `pub use`s the relevant types from `erly-cluster` so callers
   don't need a second dep for the typed reply shapes.
 - **`probe()` as a first-class method, not a hidden helper.** Matches
   the `TraceClient::probe` pattern. Useful both for the realotp test
-  helper and for production consumers that need a liveness check.
+  helper and for production callers that need a liveness check.
 
 ## Cross-references
 

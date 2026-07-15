@@ -76,12 +76,12 @@
 //! ## Runtime stance and limitations
 //!
 //! Sans-io: no sockets, no runtime, no threads, no logging. [`CrashDump`]
-//! borrows the input bytes for zero-copy section bodies; consumers wanting
+//! borrows the input bytes for zero-copy section bodies; callers wanting
 //! owned data clone individual fields.
 //!
 //! The `serde` feature (off by default) adds `Serialize` and `Deserialize`
 //! derives on public types. The input bytes themselves are skipped during
-//! serialization (the consumer already holds them).
+//! serialization (the caller already holds them).
 //!
 //! The parser accepts dump format versions up to 0.5, matching OTP's
 //! `crashdump_viewer` maximum-version check. Pid and port creation is not
@@ -133,7 +133,7 @@ pub fn probe(bytes: &[u8]) -> bool {
 ///
 /// Returns a [`CrashDump`] value whose lifetime is bound to `bytes`. The
 /// returned value borrows `bytes` directly for zero-copy section bodies;
-/// consumers wanting owned data clone individual fields.
+/// callers wanting owned data clone individual fields.
 ///
 /// # Errors
 ///
@@ -195,7 +195,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
 
     // Step 5: parse all typed projections. Per-line malformed values
     // inside a section body skip-and-continue, recording a warning the
-    // consumer can inspect via `CrashDump::parse_warnings`. Hard errors
+    // caller can inspect via `CrashDump::parse_warnings`. Hard errors
     // remain for "this isn't a crash dump" cases (atom-count cap, etc).
     let mut parse_warnings: Vec<types::ParseWarning> = Vec::new();
 
@@ -280,7 +280,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     let funs = parse::fun::parse_funs(&section_index.sections, bytes);
 
     // Term-decoded sections stay lazy: the fields below start empty
-    // and consumers materialise on demand via the methods on
+    // and callers materialise on demand via the methods on
     // `CrashDump` (see `parse_proc_heap`, `iter_proc_heaps`, etc.) or
     // populate them in one pass with `load_all_terms`.
 

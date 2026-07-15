@@ -3,7 +3,7 @@
 //!
 //! This crate is the blocking sibling in the gen_server family. It adds two
 //! concrete helpers on top of the substrate-generic `erly-genserver-core`
-//! model and re-exports that crate's full public surface, so consumers of
+//! model and re-exports that crate's full public surface, so callers of
 //! `erly-genserver-blocking` do not need a second dependency to name the
 //! callback and dispatch types.
 //!
@@ -84,7 +84,7 @@
 //! - [`GenServer`], [`CallReply`], [`CastReply`], [`InfoReply`],
 //!   [`SysReply`], [`dispatch_event`], [`apply_outcome`],
 //!   [`spawn_genserver`], and [`GenServerError`] are re-exported from
-//!   `erly-genserver-core` so consumers name them without a second
+//!   `erly-genserver-core` so callers name them without a second
 //!   dependency.
 //!
 //! ## Related crates

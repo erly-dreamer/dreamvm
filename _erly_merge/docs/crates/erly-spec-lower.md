@@ -19,8 +19,8 @@ this crate lowers that shape into `erly-types` `Type` values in a
 "I have lattice types I can subtype, intersect, and reason about."
 
 It is a reusable substrate primitive (see
-`docs/design/04-analysis-substrate.md`), not a one-consumer helper. Known
-consumers: the `erly-types-stdlib` generator (lowers OTP stdlib specs to
+`docs/design/04-analysis-substrate.md`), not a one-caller helper. Known
+callers: the `erly-types-stdlib` generator (lowers OTP stdlib specs to
 build the signature corpus), the future signature-inference / IR layer
 (lifts user-module `-spec`s as upper bounds), and any spec-aware tool (an
 LSP hover that shows a function's declared type as a lattice value, a
@@ -85,10 +85,10 @@ pub struct LoweredSpecs {
     pub callbacks: BTreeMap<FunctionRef, LoweredSpec>,
     /// The lowered local `-type` / `-opaque` bodies, in declaration
     /// order. `lower_spec_db` registers these into the ctx body table
-    /// for resolution; it also surfaces them here so a consumer that
+    /// for resolution; it also surfaces them here so a caller that
     /// re-emits the lowered types into a *different* ctx (the stdlib
     /// corpus generator) can reconstruct the body registrations. Opaque
-    /// bodies are flagged so the consumer can honour D-OPAQUE-VIEW (emit
+    /// bodies are flagged so the caller can honour D-OPAQUE-VIEW (emit
     /// opaque references nominally, without re-registering the body).
     pub type_bodies: Vec<LoweredTypeBody>,
 }
@@ -103,9 +103,9 @@ pub struct LoweredTypeBody {
 pub struct TypeParamScope { /* name -> ParamId bindings */ }
 ```
 
-The `type_bodies` field is an additive surface for re-emitting consumers;
+The `type_bodies` field is an additive surface for re-emitting callers;
 the lattice itself still resolves references through the ctx body table
-that `lower_spec_db` populates as a side effect, so consumers that lower
+that `lower_spec_db` populates as a side effect, so callers that lower
 and use types in the *same* ctx ignore it.
 
 ### Type-form coverage
@@ -147,7 +147,7 @@ OTP-26+ semantics. `record/0` (the OTP-29 native-records predefined
 type) is recognised and lowered to the `tuple()` approximation: every
 record value is a tagged tuple, so `tuple()` is a sound supertype that
 participates correctly in subtyping. A dedicated record lattice variant
-is out of scope until a consumer surfaces that needs to distinguish a
+is out of scope until a caller surfaces that needs to distinguish a
 record from an arbitrary tagged tuple at the lattice level.
 
 ### `when`-constraints and parametric polymorphism
@@ -191,7 +191,7 @@ as a fresh `Param`, so the linkage survives just like a
 - **Elixir/Gleam-specific lowering nuances.** The Erlang absform path
   covers Elixir specs structurally (shared grammar). Elixir struct types,
   protocol types, and Gleam HM-imported types may need dedicated handling.
-  Trigger: an Elixir/Gleam analysis consumer in active work. Erlang is the
+  Trigger: an Elixir/Gleam analysis caller in active work. Erlang is the
   canonical reference (AGENTS.md); asymmetric depth is by design.
 - **Precise tagged-tuple record lowering.** `record/1` lowers to
   `tuple()` (any-arity tuple) rather than the concrete tagged tuple
@@ -204,7 +204,7 @@ as a fresh `Param`, so the linkage survives just like a
   soundness hazard the sister analyzer guards against by widening to
   `any()` when the table is absent); `tuple()` is the sound
   approximation (a concrete tagged tuple is a subtype of it). Trigger: a
-  consumer threads a record table (a `BTreeMap<TypeRef, Vec<Atom>>`
+  caller threads a record table (a `BTreeMap<TypeRef, Vec<Atom>>`
   field-order map) into the lowering entry points, at which point
   `record/1` can lower to the precise tagged tuple with overrides applied
   by position and unoverridden fields defaulting to `any()`.

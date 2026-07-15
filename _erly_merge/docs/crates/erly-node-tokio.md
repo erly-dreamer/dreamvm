@@ -76,7 +76,7 @@ loop.
   also `docs/by-design.md` "Inbound Link to dead local pid".
 - Inbound `UNLINK_ID` (op 35) removes the link and sends back the `UNLINK_ID_ACK`.
 - Inbound `GROUP_LEADER` (op 7) surfaces as
-  `NodeEvent::IncomingGroupLeader { from, to }` so the consumer can update
+  `NodeEvent::IncomingGroupLeader { from, to }` so the caller can update
   its own process state. erly-node-tokio does not maintain internal
   per-process group-leader state.
 - Inbound `MONITOR_P` (op 19) records the entry in the monitor registry
@@ -98,14 +98,14 @@ loop.
   mailbox, so there are no `NodeUp` / `NodeDown` arms.
 - `Node::monitor(from, target)`: allocates ref; remote wire-send
   remains deferred to the monitor-registry work.
-- `Node::take_pending_events()` -- drain consumer-facing lifecycle
+- `Node::take_pending_events()` -- drain caller-facing lifecycle
   events (`PeerConnected`, `PeerDisconnected`,
   `InboundHandshakeFailed`).
 - `Node::peers()` / `Node::peer_count()` -- connected peer info.
 - `Node::enable_outbound_capture()` / `Node::drain_captured_outbound()`
-  -- the Mode-A consumer-transport seam. With capture enabled, a remote
+  -- the Mode-A caller-transport seam. With capture enabled, a remote
   `send` that finds no live peer sender is queued as a `CapturedSend`
-  (`ToPid` / `ToName`) instead of dropped, so a consumer running its own
+  (`ToPid` / `ToName`) instead of dropped, so a caller running its own
   distribution transport underneath a Mode-A node (e.g. a BYO-substrate runtime hosting an
   `erly-pg-host-tokio` `PgHost`) can re-emit the host's self-initiated
   `discover` / `local_data` / `update` sends over that transport. Opt-in
@@ -115,7 +115,7 @@ loop.
   nodes.
 - `Node::substrate()` (async) -- awaits the `Arc<Mutex<NodeCore>>`
   lock and returns a `NodeSubstrateGuard<'_>`, the `NodeSubstrate`
-  entry point. The consumer awaits the lock once in its drive loop,
+  entry point. The caller awaits the lock once in its drive loop,
   then calls the sync trait ops on the guard. All waiting stays in
   the driver; no trait method is async.
 - `Node::reply_spawn_request(ref_, response)` -- answer a stashed
@@ -173,7 +173,7 @@ intake and `AsyncAdapter::poll().await`.
   signal back to the drive loop to propagate backpressure to the
   inbound TCP stream. The variant has been removed from
   `MailboxOverflowPolicy` until that design lands; only `Unbounded`
-  is wired. **Trigger**: a consumer with a real bounded-mailbox
+  is wired. **Trigger**: a caller with a real bounded-mailbox
   backpressure workload.
 - **Alias-targeted signal delivery** (alias registry / RPC-reply
   correlation): routing an alias-targeted signal to the local pid
@@ -190,7 +190,7 @@ intake and `AsyncAdapter::poll().await`.
   OTP-28+ alias-targeted `rpc:call` / `gen_server:call` reply
   delivery **on the node-hosted mailbox path** -- a reply addressed
   to a local pid's alias arrives as `AltactSigSend(Alias, ..)` and
-  is dropped, so a consumer awaiting it on a `Node` mailbox never
+  is dropped, so a caller awaiting it on a `Node` mailbox never
   sees it.
 
   This does **not** affect the `erly-rpc-tokio` client path: that
@@ -198,7 +198,7 @@ intake and `AsyncAdapter::poll().await`.
   alias replies for both op 33 and op 37 against its own pending
   table, independently of the node mailbox (see
   `erly-rpc/src/state.rs` `correlate_alias_reply` and the op-37
-  arm of `on_event`). The hang applies only when a consumer hosts
+  arm of `on_event`). The hang applies only when a caller hosts
   the reply target as a `Node` mailbox pid, not when it issues the
   call through `erly-rpc-tokio`.
 
@@ -212,10 +212,10 @@ intake and `AsyncAdapter::poll().await`.
   local pid dies, so process-lifecycle cleanup is complete. What is
   deferred is *peer-driven* teardown: there is no automatic unsubscribe
   on peer churn, and none is currently owed. Local pids are minted
-  through the *consumer-facing* surface (`Node::spawn_local`,
-  `spawn_local_named`, `subscribe`) and owned by the consumer, not by a
+  through the *caller-facing* surface (`Node::spawn_local`,
+  `spawn_local_named`, `subscribe`) and owned by the caller, not by a
   peer connection; a peer-driven `SpawnRequest` is accepted with a
-  consumer-allocated pid (via `Node::reply_spawn_request`), so the node
+  caller-allocated pid (via `Node::reply_spawn_request`), so the node
   never subscribes a mailbox of its own to leak on peer churn.
   `NodePeerHandle` holds only a peer name and an mpsc sender -- it does
   not track which pids (if any) a future Mode B/C hosted client would
@@ -276,7 +276,7 @@ connection token before sending or routing messages.
 
 Every inbound `SPAWN_REQUEST` auto-defers: the node stashes a reply
 slot keyed by `request.ref_` and surfaces
-`NodeEvent::SpawnRequest { request: Box<SpawnRequest> }`. The consumer
+`NodeEvent::SpawnRequest { request: Box<SpawnRequest> }`. The caller
 decides accept / refuse / dispatch and replies via
 `Node::reply_spawn_request(&request.ref_, response)` (or the equivalent
 guard method from a `Node::substrate().await` drive loop). The public
@@ -293,7 +293,7 @@ used by OTP `erpc:call/4`.
 ### `NodeSubstrate` implementation
 
 `NodeSubstrate` is implemented on `NodeSubstrateGuard<'a>`, which wraps
-`tokio::sync::MutexGuard<'a, NodeCore>`. The consumer's drive loop awaits
+`tokio::sync::MutexGuard<'a, NodeCore>`. The caller's drive loop awaits
 `Node::substrate()` once to acquire the guard, then calls the sync trait ops
 on it directly. All waiting (the `await`) lives in `Node::substrate()`, never
 behind a trait method -- so the sync `NodeSubstrate` trait serves the
@@ -415,7 +415,7 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
   or released cleanly by the `Drop` of the guard). This is a
   correctness property, not a throughput claim.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015.
-  Trigger: a consumer workload where per-message dispatch
+  Trigger: a caller workload where per-message dispatch
   latency or per-peer task scheduling overhead becomes
   visible (e.g. a a BYO-substrate runtime node driving tens of peers with
   thousands of messages per second, or a
@@ -428,7 +428,7 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 
 Async only. Tokio runtime required (tasks spawned by
 `Node::start` / `connect_to`). `Node` is `Send + Sync +
-Clone` (`Arc<tokio::sync::Mutex<NodeCore>>`); consumer
+Clone` (`Arc<tokio::sync::Mutex<NodeCore>>`); caller
 can share the handle freely across tasks. `!Send` is
 deliberately rejected: the ownership model is the
 rewrite-vs-port distinction from ADR 0028.

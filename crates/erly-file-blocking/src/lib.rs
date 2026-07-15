@@ -85,7 +85,7 @@ pub use client::{DEFAULT_MAX_BYTES, FileClient};
 pub use erly_file::{Access, FileError, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 pub use error::FileClientError;
 
-// Re-export the upstream dist / connection types consumers compose with, so a
-// live-client consumer does not need a second dep just to name them.
+// Re-export the upstream dist / connection types callers compose with, so a
+// live-client caller does not need a second dep just to name them.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::{Adapter, ConnectOptions};

@@ -18,10 +18,10 @@ captured by the compiler at compile time.
 This crate is the Elixir counterpart of `erly-erl-ast`: same
 layer, same Term-as-input pattern, same role as substrate for
 analyses that want the post-macro-expansion shape of a module.
-Every consumer that wants more than chunk-level information out
+Every caller that wants more than chunk-level information out
 of an Elixir BEAM enters through this crate. It sits alongside
 `erly-etf` and `erly-beam-format` at layer 2 (per ADR 0009);
-consumers do the chunk read first and hand the `metadata` term
+callers do the chunk read first and hand the `metadata` term
 to us.
 
 The crate is the BEAM-binary twin of `erly-elixir-quoted`:
@@ -32,7 +32,7 @@ names (`Elixir.A.B.C` mangled atoms), expanded macros,
 canonical line metadata, full clause-by-clause definitions.
 `erly-elixir-quoted` sees the source-text-fidelity view with
 comments, sigils, and pre-expansion shape. A tool builder picks
-the tier they need; consumers wanting both can compose.
+the tier they need; callers wanting both can compose.
 
 ### v0.1 scope tier
 
@@ -41,7 +41,7 @@ Module-level and definition-level metadata is in scope:
 - The module's mangled name atom (`Elixir.A.B.C`).
 - The `:elixir_v1` Dbgi version atom (forward-compatible: an
   unknown version surfaces as `DbgiError::UnknownVersion`,
-  preserving the raw payload for consumer inspection).
+  preserving the raw payload for caller inspection).
 - Function-flavored `:definitions` entries: name, arity, kind
   (`:def` / `:defp` / `:defmacro` / `:defmacrop`), and per-
   clause metadata (line, original source file, body as raw
@@ -54,13 +54,13 @@ Module-level and definition-level metadata is in scope:
 
 Deep-typed expression / pattern / guard trees inside each
 clause's body are NOT in v0.1 scope. The body surfaces as raw
-`Term`; consumers wanting deep traversal walk the term shape
+`Term`; callers wanting deep traversal walk the term shape
 themselves or wait on a future `erly-elixir-expr` sibling.
 Prior-art experience suggests this is substantial separable
 work; toolbox philosophy ships small focused crates rather than
 bundling.
 
-Concrete consumer: `erly-elixir-spec` (Status: ready) consumes
+Concrete caller: `erly-elixir-spec` (Status: ready) consumes
 the raw `Spec` / `TypeDef` / `Callback` `Term`s this crate
 surfaces and parses the Elixir typespec grammar (which is
 Erlang absform, so it reuses `erly-erl-ast`'s type-expression
@@ -68,9 +68,9 @@ parser). More broadly this is the substrate for any analysis
 wanting the post-macro-expansion shape of an Elixir module
 (callgraph, HCR safety).
 
-Consumer note (corrected post-build): an earlier draft named the
+Caller note (corrected post-build): an earlier draft named the
 Elixir *branch* reverse-mapping in `erly-cover-blocking` as the
-consumer this crate unblocks. That was wrong -- the
+caller this crate unblocks. That was wrong -- the
 reverse-mapping (tier-A) needs *neither* this crate nor
 `erly-elixir-quoted`. Elixir's `elixir_erl:debug_info(erlang_v1,
 ...)` conversion preserves `.ex` source lines on branch nodes (and
@@ -78,7 +78,7 @@ reverse-mapping (tier-A) needs *neither* this crate nor
 erly-cover-blocking's form-patch path already has what it needs (verified
 via probe + realotp). Elixir *line* coverage likewise ships
 without this crate via the same conversion. So this crate's
-trigger was its real consumer above (`erly-elixir-spec`,
+trigger was its real caller above (`erly-elixir-spec`,
 now Status: ready), not coverage work.
 
 References:
@@ -257,7 +257,7 @@ Detailed during pickup. Headline guarantees:
    panic.
 3. **Module-mangled names verbatim.** The module atom is what
    the compiler emitted (`Elixir.A.B.C`); no demangling at
-   this tier (consumers compose the source-text view via
+   this tier (callers compose the source-text view via
    `erly-elixir-quoted` if they want it).
 4. **Bodies as raw Term.** Per the v0.1 tier; deep typing
    earns its place in a sibling crate.
@@ -268,19 +268,19 @@ Detailed during pickup. Headline guarantees:
 
 - **Expression / pattern / guard typing.** A future
   `erly-elixir-expr` sibling crate is anticipated when a
-  consumer surfaces the need. v0.1 surfaces bodies as raw
-  `Term` so consumers can walk them.
+  caller surfaces the need. v0.1 surfaces bodies as raw
+  `Term` so callers can walk them.
 - **Macro expansion.** The compiler has already expanded
   macros by the time the Dbgi chunk is written; this crate
   reads what's there. Capturing pre-expansion source is
   erly-elixir-quoted's domain.
 - **Module-name demangling.** The compiler-emitted atom
   (`Elixir.A.B.C`) is what we surface; converting back to
-  source dotted-path form is consumer-side work.
+  source dotted-path form is caller-side work.
 - **Cross-module resolution.** `import` / `alias` / `use` /
   `require` semantics are reflected in the compiled output's
   resolved-name shape, but this crate does not synthesise a
-  "what was imported" view -- consumers read attributes /
+  "what was imported" view -- callers read attributes /
   specs / definitions and compose.
 - **Type-grammar typed parsing.** `Spec`, `TypeDef`, and
   `Callback` carry raw `Term` for their spec / definition
@@ -298,7 +298,7 @@ Detailed during pickup. Headline guarantees:
 - **`Module.put_attribute/3` post-expansion attribute
   rewriting** -- the compiler may rewrite `@doc` etc. at
   compile time; we surface what the Dbgi chunk records, which
-  is the final state. Consumers wanting the original source-
+  is the final state. Callers wanting the original source-
   written attribute use erly-exdoc.
 
 ## Test strategy
@@ -379,7 +379,7 @@ for `Term` / `TermDescription`.
    `Term`; erly-elixir-spec (Status: ready) consumes those terms
    and produces typed parses. Revisit only if the Elixir
    typespec parser turns out to be small enough (< ~500 LOC)
-   to bundle cleanly *and* a consumer surfaces the need for
+   to bundle cleanly *and* a caller surfaces the need for
    them together.
 2. **Pickup order: `erly-elixir-quoted` first, then this
    crate.** *Default decided.* quoted-first because: (a) it
@@ -387,16 +387,16 @@ for `Term` / `TermDescription`.
    typed expression tree, no oracle); (b) it validates the
    structural-scanner pattern under pinned-toolchain fixture-
    compile; (c) it ships as a single-commit buildout shape;
-   (d) consumer pressure for the dbgi side (callgraph, HCR
+   (d) caller pressure for the dbgi side (callgraph, HCR
    safety) does not have a forcing function yet -- those
    crates are not next on the roadmap. Revisit only if a
-   concrete dbgi consumer surfaces before quoted lands.
+   concrete dbgi caller surfaces before quoted lands.
 3. **Silent-Nil-substitution -- rejected and
    documented in `docs/by-design.md`.** Reasoning is captured
    there ("Why does `erly-elixir-dbgi` reject the silent-Nil
    substitution pattern?"); the short version is
    that an analyser can own its downstream rules,
-   while erly is a toolbox whose consumers we cannot see.
+   while erly is a toolbox whose callers we cannot see.
    This Open Question is resolved -- the entry stays as an
    audit trail.
 
@@ -412,7 +412,7 @@ for `Term` / `TermDescription`.
   philosophy bar argues we ship a smaller, complete v0.1 and
   let a sibling expression crate earn its place later.
 - **Raw Term in clause bodies.** Honest about what's there
-  without committing to a typed expression enum. Consumers
+  without committing to a typed expression enum. Callers
   that want typed traversal walk the Term shape themselves
   (which is fine -- `erly-etf::Term` is well-typed and
   ergonomic to walk).
@@ -430,5 +430,5 @@ for `Term` / `TermDescription`.
   source-text crate's `ModuleName { parts: Vec<String> }`
   and this crate's compiler-mangled `Atom` are
   legitimately different. Forcing a shared shape creates
-  conversion noise. Consumers that want both compose
+  conversion noise. Callers that want both compose
   themselves.

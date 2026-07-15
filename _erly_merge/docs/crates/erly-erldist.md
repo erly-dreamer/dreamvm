@@ -9,7 +9,7 @@ Release: v0.1
     `ChallengeReplyMismatch` / `FlagNegotiationFailed`
     handshake events, 2 oracle scenarios -- request-side basic
     and with-options; reply-side scenarios deferred until a
-    consumer demands typed reply-decode coverage)
+    caller demands typed reply-decode coverage)
 Layer: 4 (see xtask layer map; depends on `erly-symbols`, `erly-etf`)
 
 ## What this crate is
@@ -36,7 +36,7 @@ the `enum dop` opcode enumeration).
 This crate is the largest and riskiest crate in the foundation
 stack. The cluster-introspection dataflow in
 `docs/design/01-architecture.md` puts it between `erly-epmd`
-(port lookup before connecting) and `erly-rpc` (the consumer
+(port lookup before connecting) and `erly-rpc` (the caller
 above). The validation plateau spans phases 3+4+5, with
 `erly-cluster` in phase 5 the first non-trivial exerciser.
 Per the phase-3 sequencing prose in `docs/design/02-roadmap.md`,
@@ -90,7 +90,7 @@ public surface and the OTP-source-cited subset each item maps to.
   `on_outbound(bytes, &DistMessage)`; registered via
   `Connection::set_traffic_observer` / `clear_traffic_observer`,
   exposed also on the blocking and TLS-blocking `DistConnection`s.
-  Frame-aligned full wire bytes; consumer owns buffering; zero-cost
+  Frame-aligned full wire bytes; caller owns buffering; zero-cost
   when unset.
 - **Full mandatory-flag-set enforcement.** The handshake enforces
   OTP's full `DFLAG_DIST_MANDATORY` (=
@@ -124,7 +124,7 @@ public surface and the OTP-source-cited subset each item maps to.
   successfully, the machine emits
   `HandshakeEvent::WaitPending { peer_name }` and pauses at
   `HandshakeState::AwaitingPendingResolution` instead of sending the
-  ack immediately. The consumer calls
+  ack immediately. The caller calls
   `Handshake::resolve_pending()` once coordination is complete;
   `resolve_pending` emits `WriteBytes(ack)` + `HandshakeComplete`
   and transitions to `Complete`. The blocking adapter
@@ -141,7 +141,7 @@ public surface and the OTP-source-cited subset each item maps to.
   `spawn_reply_error`): would require the probe to fabricate
   SPAWN_REPLY frames in response to OTP's SPAWN_REQUEST.
   Request-side scenarios shipped in Wave 1; reply-side adds
-  when a consumer demands typed reply-decode coverage.
+  when a caller demands typed reply-decode coverage.
 
 ## Scope
 
@@ -151,7 +151,7 @@ A two-stage state machine: a `Handshake` driver that consumes
 takes over once the handshake completes and parses the
 post-handshake message stream. Plus the typed `DistMessage` /
 `DistEvent` / `HandshakeEvent` / `DistError` enums that surface
-the protocol's shapes to consumers.
+the protocol's shapes to callers.
 
 ### Entry points
 
@@ -206,7 +206,7 @@ post-handshake state machine.
   before calling this; the method is a programmer-error
   guard.
 - `pub fn Handshake::resolve_pending(&mut self) -> Vec<HandshakeEvent>`
-  -- resumes the up_pending path after the consumer finishes
+  -- resumes the up_pending path after the caller finishes
   coordinating teardown of the old connection. Must be called
   after `HandshakeEvent::WaitPending` is emitted and the state
   machine is in `HandshakeState::AwaitingPendingResolution`;
@@ -468,7 +468,7 @@ enum HandshakeState {
 - `WaitPending { peer_name: NodeName }` -- challenge_reply has
   been validated on the up_pending path; the state machine is
   paused at `HandshakeState::AwaitingPendingResolution` waiting
-  for the consumer to coordinate teardown of the old connection
+  for the caller to coordinate teardown of the old connection
   before the wire-level ack is sent. The adapter must call
   `Handshake::resolve_pending()` once coordination is complete;
   `resolve_pending` emits `WriteBytes(ack)` +
@@ -596,7 +596,7 @@ v0.1 supports the following control-message variants
   options so the encoder can round-trip what the decoder saw,
   preserving forward-compat with options OTP adds. The encoder
   only emits these variants when `DFLAG_SPAWN` is negotiated;
-  if a consumer attempts `Connection::send(SpawnRequest { .. })`
+  if a caller attempts `Connection::send(SpawnRequest { .. })`
   on a connection where the flag was not agreed, the call
   returns `DistError::FeatureNotNegotiated { flag: DFlag::Spawn }`.
 
@@ -614,7 +614,7 @@ v0.1 supports the following control-message variants
   needing a specific option (e.g. `async_dist` for fire-and-
   forget cluster control) construct `Other(...)` with the
   literal term; a future release adds named variants when a
-  consumer surfaces.
+  caller surfaces.
 
   **`_TT` trace-token wire shape** (verified at
   `dist.c:1873-1879` for the emit side and `dist.c:2884-2890`
@@ -627,9 +627,9 @@ v0.1 supports the following control-message variants
   same pattern: `{32, ReqRef, To, Flags, Result, Token}` per
   the `erts_dsig_send_spawn_reply` emit logic at
   `dist.c:1881-1928`. The opaque-`Term` treatment is the
-  right shape for v0.1 because the spawn-side consumer (the
+  right shape for v0.1 because the spawn-side caller (the
   receiving node's process) treats the token opaquely too;
-  consumers running their own sequential-trace inspector
+  callers running their own sequential-trace inspector
   surface the token typed via a future `erly-seqtrace` shape.
 
 ### Trace-token (`_TT`) opcode enumeration
@@ -700,10 +700,10 @@ when the flag bit is set, absent otherwise).
 The trace token is **pass-through only**: the codec
 preserves what arrived (decode) and emits what the caller
 supplied (encode). The dist layer does not interpret the
-token's contents. A consumer wiring distributed tracing on
+token's contents. A caller wiring distributed tracing on
 top of erly-erldist (or erly-node-blocking) extracts the token
 from the `DistMessage` variant and routes it however the
-consumer's tracing model requires; the typed
+caller's tracing model requires; the typed
 `erly-seqtrace` shape that decodes the canonical token
 tuple `{Flags, Label, Serial, From, LastCnt}` per
 `seq_trace.erl` is a future crate, not v0.1 scope here.
@@ -830,7 +830,7 @@ be present in both directions for the cache to engage. If
 either side clears it, the protocol falls back to the `'p'`
 PASS_THROUGH header path that the rest of this scope doc
 documents. `DFlags::default()` sets `DFLAG_DIST_HDR_ATOM_CACHE`
-in our outgoing flag set; consumers can clear it via
+in our outgoing flag set; callers can clear it via
 `DFlags::default().clear(DFlag::DistHdrAtomCache)` for testing or for
 deployments that prefer the simpler pass-through path.
 
@@ -881,7 +881,7 @@ see in peer's set fires `MissingMandatoryFlag` /
   `erly-etf` does not constrain the shape.
 - `DFLAG_UNICODE_IO` (`0x1000`) -- I/O-translation concern,
   set for parity with OTP defaults; no wire-shape impact at
-  the dist layer (consumers translating to/from binary IO
+  the dist layer (callers translating to/from binary IO
   handle it).
 - `DFLAG_MANDATORY_25_DIGEST` (`0x4000000`) -- a *signal*
   that the peer asserts the OTP-25 mandatory set; does not
@@ -949,14 +949,14 @@ into a single "handshake failed" shape.
 - `ChallengeReplyMismatch { expected: [u8; 16], received: [u8; 16] }`
   -- the MD5 digest we computed locally did not match the
   digest the peer sent in `recv_challenge_reply`. The 16-byte
-  arrays let a consumer log the mismatch for cookie-debugging
+  arrays let a caller log the mismatch for cookie-debugging
   purposes; the state transitions to `Failed` (refines the
   previously-coarse `AuthFailed { stage }` event by carrying
   the bytes when the stage is `ChallengeReply`).
 - `FlagNegotiationFailed { missing: DFlag, peer_offered: DFlags }`
   -- a finer-grained companion to `MissingMandatoryFlag`. The
   `peer_offered` field carries the full negotiated set so
-  consumers can diagnose what the peer was prepared to do.
+  callers can diagnose what the peer was prepared to do.
   Emitted alongside `MissingMandatoryFlag` for callers that
   want the broader context; the older event stays for
   compatibility with the existing surface.
@@ -987,21 +987,21 @@ Events emerging from `Connection::feed_bytes`:
   follow-up `Err`). The companion `erly-rpc::Rpc::on_event`
   handles `Closed` by calling `Rpc::on_disconnect()` internally,
   so `drive_pending`-style loops surface it as `Status::Unknown`
-  without per-consumer bridging.
+  without per-caller bridging.
 
 `NodeDownReason` is a public `Clone` enum mirroring `net_kernel`'s
 `nodedown_reason` (post-handshake subset); it is distinct from
 the handshake-phase `CloseReason`. `Copy` was dropped when
 `SendNetTickFailed` was widened to carry
 `source: Arc<dyn Error + Send + Sync + 'static>` at event-
-emission time, so consumers downcasting the typed transport
+emission time, so callers downcasting the typed transport
 error do not need a second poll. Variant-level `PartialEq` / `Eq`
 / `Hash` are derived where the payload allows.
 
 ### `Adapter` / `AdapterWaker` / `AsyncAdapter` traits
 
 The contract every transport implementation honours. Lives
-here (sans-io tier) so consumers like `erly-cluster` and the
+here (sans-io tier) so callers like `erly-cluster` and the
 8 live-node live wrappers can name it without coupling to any
 specific I/O runtime. `erly-erldist-blocking` provides the
 canonical `impl Adapter for DistConnection` over
@@ -1035,11 +1035,11 @@ pub trait AsyncAdapter: LocalAsyncAdapter + Send { /* generated */ }
 post-handshake decode failure), the adapter MUST emit
 `DistEvent::Closed` exactly once before returning errors on
 further `send`/`poll` calls. The `Rpc::on_event` handler for
-`Closed` drains pending state; consumers that drive the wire
+`Closed` drains pending state; callers that drive the wire
 without `Rpc` can match on the event themselves. Adapters
 that do not honour this contract leak the peer-drop signal
 into the generic `Adapter(_)` error variant of their
-consumers.
+callers.
 
 ### `DistError`
 
@@ -1085,9 +1085,9 @@ bytes; no `unwrap` outside tests.
   message, exceeded
   `ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES` = 255, or carried a
   segment index that disagreed with the slot. Surfaces the
-  cache-specific variant directly so consumers can branch on
+  cache-specific variant directly so callers can branch on
   the particular desync.
-- `FeatureNotNegotiated { flag: DFlag }` -- the consumer
+- `FeatureNotNegotiated { flag: DFlag }` -- the caller
   attempted to encode a message whose op requires a flag that
   was not agreed at handshake (e.g. `Connection::send` with a
   `SpawnRequest` value on a connection where `DFLAG_SPAWN` is
@@ -1164,7 +1164,7 @@ crate does.
   different protocol family layered on top of TCP, not a
   variant of this one. The blocking adapter
   (`erly-erldist-blocking`) is the layer that pulls in
-  `rustls` if a consumer needs it.
+  `rustls` if a caller needs it.
 - **Legacy old-`send_name` (`'n'` packet, dist version 5).**
   Pre-OTP-23, outside the supported toolchain range.
   Targeting OTP 23+ does not require accepting the legacy
@@ -1193,7 +1193,7 @@ crate does.
   seq_trace, which is its own OTP subsystem. The natural home is
   a future focused `erly-seqtrace` crate, not this transport
   crate; this is the toolbox's "point at the future focused
-  crate" pattern (cf. node-monitoring fanout above). Consumers
+  crate" pattern (cf. node-monitoring fanout above). Callers
   that want the decoded shape today re-decode the `Term`
   themselves.
 - **Salsa, async, logging.** Sans-io per ADR 0002; opt-in
@@ -1202,7 +1202,7 @@ crate does.
   crates (`erly-erldist-blocking`, `erly-erldist-tokio`)
   own those choices; each adapter is a focused crate with
   clear shape and purpose, shipping when its scope doc is
-  nailed down rather than on consumer demand.
+  nailed down rather than on caller demand.
 - **DoS hardening.** Per the stewardship trust model, protocol
   crates trust authenticated peers (cookie-based) for the
   protocol's claims about identity and framing. We bound
@@ -1266,7 +1266,7 @@ crate does.
   feeds the reply for B through the decoder, feeds the
   reply for A, and asserts both pending request IDs resolve
   to their correct typed results without cross-talk.
-  Exercises the request-id correlation that consumers like
+  Exercises the request-id correlation that callers like
   `erly-rpc` rely on.
 - Per-phase typed error coverage: one test per refined
   `HandshakeEvent` variant (`EarlyStatus`,
@@ -1332,7 +1332,7 @@ crate does.
     plus state-transition under 100 microseconds on any
     platform.
   - Warm path: post-handshake message decode. A `erly-rpc`
-    consumer or a long-running `erly-cluster` monitor will
+    caller or a long-running `erly-cluster` monitor will
     pump thousands of dist messages per second through the
     state machine. Warm-path metric: decode plus dispatch of
     a `Send` carrying a 100-byte ETF payload under 5
@@ -1348,7 +1348,7 @@ crate does.
   call-site allocation cost matters (see Open questions,
   item 4).
 - **Benchmarks.** Deferred for v0.1. The oracle pins correctness;
-  benchmarks land when a consumer surfaces a workload they need
+  benchmarks land when a caller surfaces a workload they need
   to defend against. A Criterion target at
   `crates/erly-erldist/benches/dist_throughput.rs` lands
   then with three input sizes: a single small `Send`, a
@@ -1554,10 +1554,10 @@ rather than kept for history.
    boundary.
 3. **`DistMessage` vs raw control tuple** (deferred;
    escape-hatch shape design). v0.1 surfaces a typed enum;
-   consumers cannot send arbitrary control-tuple shapes
+   callers cannot send arbitrary control-tuple shapes
    through the connection. A
    `Connection::send_raw(tuple: Term, payload: Option<Term>)`
-   escape hatch lands when a consumer needs to speak
+   escape hatch lands when a caller needs to speak
    unsupported ops without us blessing every one in
    `DistMessage`.
 4. **`Vec<DistEvent>` vs iterator return** (deferred;
@@ -1624,7 +1624,7 @@ rather than kept for history.
    reason). The audit-checklist entry in
    `docs/upstream-footguns.md` plus the inline comments in
    `connection.rs` are the current mitigation. Trigger: a
-   consumer needs reply-direction `_TT` decode against
+   caller needs reply-direction `_TT` decode against
    bytes-from-OTP; lands alongside the SPAWN reply-side
    probe fabrication when that work happens.
 

@@ -5,7 +5,7 @@
 //! `erly-dist-pool-blocking` and `erly-dist-pool-tokio` both depend on
 //! this crate so the two are siblings rather than one re-exporting the
 //! other's types. Each runtime pool re-exports everything here from its
-//! own prelude, so most consumers name this crate only when they want
+//! own prelude, so most callers name this crate only when they want
 //! to share types across both runtimes.
 //!
 //! ## Quick start
@@ -31,7 +31,7 @@
 //! A BEAM distribution link is a long-lived TCP connection between two
 //! nodes, supervised by `net_ticktime`. A *dist pool* owns a set of
 //! these links: it tracks per-peer state, reconnects on drop according
-//! to a policy, and emits lifecycle events the consumer can drain. The
+//! to a policy, and emits lifecycle events the caller can drain. The
 //! blocking and tokio pools expose the same public surface; collecting
 //! the shared types here keeps that surface in one place so a change
 //! lands in both pools at once.

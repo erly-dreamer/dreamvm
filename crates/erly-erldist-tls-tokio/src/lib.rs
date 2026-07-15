@@ -92,7 +92,7 @@
 #![warn(missing_docs)]
 // File-based TLS config constructors are public API for operator code that
 // loads PEM material at startup. Their private load/parse helpers have no
-// in-tree consumer outside those constructors, hence the crate-level allow.
+// in-tree caller outside those constructors, hence the crate-level allow.
 // The eligibility for removing this allow is documented in the scope doc's
 // Deferred section (`docs/crates/erly-erldist-tls-tokio.md`, "File-based TLS
 // config helpers" entry).
@@ -105,7 +105,7 @@ mod handshake;
 mod listener;
 mod verifier;
 
-// Re-export erly-erldist public types so consumers do not need it as a direct
+// Re-export erly-erldist public types so callers do not need it as a direct
 // dependency.
 pub use erly_erldist::{
     AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag, DFlags, DistError,
@@ -126,9 +126,9 @@ pub use handshake::{connect, connect_at};
 pub use listener::{
     TlsAcceptOptions, TlsDistListener, TlsDistListenerNoEpmd, bind, bind_without_epmd,
 };
-// Re-export check_ip helpers so consumers can customise the iface provider.
+// Re-export check_ip helpers so callers can customise the iface provider.
 pub use erly_erldist_blocking::{IfaceProvider, SharedIfaceProvider, system_iface_provider};
-// Re-export erly-erldist-tokio lifecycle types so consumers do not need it as a
+// Re-export erly-erldist-tokio lifecycle types so callers do not need it as a
 // direct dependency; `TlsDistConnection::lifecycle_events` and `::stats` return
 // these types.
 pub use erly_erldist_tokio::{DistConnectionEvent, DistConnectionStats};

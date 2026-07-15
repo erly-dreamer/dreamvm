@@ -8,7 +8,7 @@ Layer: 8
 
 Local `erpc` participant hosted by `erly-node-blocking`. An `ErpcHost`
 intercepts inbound `SPAWN_REQUEST` dist messages whose MFA is
-`erpc:execute_call/4`, dispatches the call to a consumer-supplied handler on
+`erpc:execute_call/4`, dispatches the call to a caller-supplied handler on
 a crossbeam-channel-backed thread pool, allocates a local pid for the spawned
 process, replies with `SPAWN_REPLY` carrying that pid, and delivers the result
 via `Node::exit(pid, {Ref, return | error, ...})` -- the monitor-down envelope
@@ -37,7 +37,7 @@ stable across the supported range.
   `SubstrateEvent::SpawnRequest` events (ADR 0035 event model). Returns just
   the host.
 - `handler_fn: Fn(ErpcCall) -> Term + Send + Sync + 'static` -- the
-  consumer's call handler. Receives a decoded `ErpcCall { ref_, module,
+  caller's call handler. Receives a decoded `ErpcCall { ref_, module,
   function, args, from }`; returns the result `Term` on success. Panics
   inside the handler are caught (`catch_unwind` with `AssertUnwindSafe`) and
   translated to the OTP `{Ref, error, erpc_panic, [{M, F, A, []}]}` exit
@@ -94,16 +94,16 @@ stable across the supported range.
 #### Out of domain
 
 - **Built-in handler-registry / dispatch table**: the host is intentionally a
-  single `Fn(ErpcCall) -> Term` dispatch. Consumers that want to route by MFA
+  single `Fn(ErpcCall) -> Term` dispatch. Callers that want to route by MFA
   build their own dispatch inside the handler; the host does not impose a
   registry shape.
 - **OTP `erpc_server`-style supervised lifecycle**: the host has no
-  supervision tree; the consumer owns the lifecycle. Composes with
-  `erly-supervisor-host-blocking` if the consumer wants OTP-style supervision
+  supervision tree; the caller owns the lifecycle. Composes with
+  `erly-supervisor-host-blocking` if the caller wants OTP-style supervision
   around the worker pool.
 - **Thread ownership of the drive loop**: the host owns the thread pool (an
   internal implementation detail) but does not own the drive loop that calls
-  `handle_node_events` / `drain_results`; consumers drive from their
+  `handle_node_events` / `drain_results`; callers drive from their
   `Node::poll` loop on the node's owning thread.
 
 #### Deferred (with engineering reason)
@@ -111,18 +111,18 @@ stable across the supported range.
 - **Reply-mode flags (`no_reply`, `error_only`)**: `erpc:cast` and the
   `error_only` mode (return value suppressed, exit signal only on failure)
   require decoding additional spawn-opts and branching the reply path.
-  Trigger: a consumer using `erpc:cast` or `erpc:multicall` with mode flags.
+  Trigger: a caller using `erpc:cast` or `erpc:multicall` with mode flags.
 - **`noconnection` handling**: when the requesting peer disconnects before the
   work completes, the `Node::exit` call fails. The current behaviour returns
   the error from `drain_results`; OTP cleans up silently. Adding silent
-  drop-on-disconnect is mechanical but requires deciding whether the consumer
-  wants observability. Trigger: a consumer that needs the OTP-faithful silent
+  drop-on-disconnect is mechanical but requires deciding whether the caller
+  wants observability. Trigger: a caller that needs the OTP-faithful silent
   cleanup behaviour for partition-tolerant workloads.
 - **`spawn_request_abandon` (OTP 26+)**: OTP 26 added a cancellation message
   to the spawn-request protocol that lets the caller withdraw an in-flight
   request. Implementing this requires the node to surface
   `spawn_request_abandon` messages and the host to drop the corresponding
-  `PendingEntry` (cancelling the queued work). Trigger: a consumer using
+  `PendingEntry` (cancelling the queued work). Trigger: a caller using
   `spawn_request_abandon` for cancellation-aware erpc.
 - **Real Rust stack traces in the error envelope**: the inner `[]` of the
   single synthetic frame in `{Ref, error, erpc_panic, [{M, F, A, []}]}` is
@@ -130,26 +130,26 @@ stable across the supported range.
   `trim_stack/4` guarantees, but does not walk the Rust panic into
   Erlang-shape frames. Producing those requires either a frame-walking
   dependency or a textual fallback (e.g., a list of `{rust_frame, "..."}`
-  tuples). Trigger: a consumer that needs panic-site visibility in
+  tuples). Trigger: a caller that needs panic-site visibility in
   cross-language erpc.
 - **`throw` and `exit` exit shapes**: OTP's `execute_call/4` builds
   `{Ref, throw, Reason}` and `{Ref, exit, Reason}` when the handler throws or
   exits. Rust has no direct equivalent; mapping a `Result::Err` to `throw`
   would require a richer handler signature (returning `Result<Term, ErpcError>`
   where `ErpcError` encodes the throw/exit/error trichotomy). Trigger: a
-  consumer that needs to surface non-panic structured failures on the wire.
+  caller that needs to surface non-panic structured failures on the wire.
 - **Pool-death observability**: if all worker threads exit unexpectedly (panic
   + unwind or OS thread failure) the pool's `work_tx` sender becomes
   disconnected; subsequent `work_tx.send` returns `Err`, which the host
   surfaces as `ErpcEvent::PoolShutdown`. However the host has no proactive
   health signal: it never joins or polls the worker `JoinHandle`s, so a pool
   collapse is only observable the next time a work item arrives (at
-  `handle_node_events` time). A consumer that needs a closed / health signal
+  `handle_node_events` time). A caller that needs a closed / health signal
   before the next inbound request would require either background `JoinHandle`
   monitoring (its own task / thread) or a watchdog channel that the workers
   ping. The `JoinHandle`-monitor shape is straightforward but the right
-  deployment (separate task vs consumer-threaded) depends on the consumer's
-  drive-loop topology. Trigger: a consumer that needs to detect and recover
+  deployment (separate task vs caller-threaded) depends on the caller's
+  drive-loop topology. Trigger: a caller that needs to detect and recover
   from pool collapse between incoming requests.
 ---
 
@@ -189,7 +189,7 @@ v0.1 ships:
 - **Budget:** pool dispatch is `O(1)` lock-protected channel send; the
   bounded crossbeam channel (256 work slots, 1024 result slots) provides
   back-pressure. Worker contention scales with `worker_threads`; tune to
-  match the consumer's CPU budget.
+  match the caller's CPU budget.
 - Deferred benchmarks per ADR 0015.
 
 ---
@@ -235,7 +235,7 @@ stashed reply context, and an unanswered request leaves the peer's spawn monitor
 pending, exactly as OTP does for an unanswered `spawn_request`. The
 `reply_spawn_request` reply is sent immediately, since the host holds
 `&mut substrate` in the drive loop (the ADR-0023 `NodeReplyHandle` cross-thread
-reply mechanism was cut from the seam -- no consumer needed it once replies come
+reply mechanism was cut from the seam -- no caller needed it once replies come
 from the drive loop; ADR 0035 update note).
 
 ### No shared pending map
@@ -252,7 +252,7 @@ the `ErpcCall` for building the exit-reason term later.
 
 If all worker threads have exited (the pool was dropped), `work_tx.send`
 returns `Err`. The host surfaces this as `ErpcEvent::PoolShutdown` rather
-than aborting `handle_event`; the consumer's drive loop must decide
+than aborting `handle_event`; the caller's drive loop must decide
 whether to tear down the host.
 
 ### `is_loaded` / `get_object_code` are not erpc

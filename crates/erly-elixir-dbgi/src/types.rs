@@ -33,7 +33,7 @@ pub struct ElixirDbgi {
     /// `@callback` / `@macrocallback` declarations from the sibling `specs` term.
     pub callbacks: Vec<Callback>,
     /// Compile options (`compile_opts` key in the metadata map). Raw term;
-    /// consumers can walk the keyword list themselves.
+    /// callers can walk the keyword list themselves.
     pub compile_opts: Term,
 
     // -- Additional ModuleMap keys -----------------------------------------
@@ -273,7 +273,7 @@ pub struct TypeDef {
     ///
     /// Carries the parameters verbatim, including phantom params (declared
     /// but unused in the body, e.g. `_ignored`) and annotation-only vars.
-    /// `vars.len() == arity` always holds. Consumers should source the
+    /// `vars.len() == arity` always holds. Callers should source the
     /// declaration-order parameter list from here rather than reconstructing
     /// it from the body, which loses phantoms and declaration order.
     pub vars: Vec<Atom>,
@@ -315,7 +315,7 @@ pub struct Callback {
     /// syntax, so only the compiler's macrocallback mangling produces it and
     /// detection is unambiguous. [`name`](Self::name) and
     /// [`arity`](Self::arity) are surfaced verbatim (`MACRO-transform`, `2`);
-    /// no demangling is applied. A consumer wanting the logical form strips
+    /// no demangling is applied. A caller wanting the logical form strips
     /// the `MACRO-` prefix and subtracts 1 from the arity.
     ///
     pub is_macro: bool,

@@ -16,7 +16,7 @@ Layer: 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 
 - A concrete **`IoHost<S>` type alias** over
   `erly_io_host_core::IoHost<erly_node_blocking::Mailbox, S>`, hiding the
-  mailbox type parameter from consumers.
+  mailbox type parameter from callers.
 - A **`handle_mailbox_event`** free function that converts a blocking
   `MailboxEvent` into a `SubstrateEvent` (via the existing `From<MailboxEvent>`
   impl in `erly-node-blocking`) and dispatches to `IoHost::handle_event`.
@@ -84,7 +84,7 @@ loop {
 
 OTP routes I/O through the per-process `group_leader()` BIF (not a registered
 name lookup). The `group_leader` atom registration is a DISCOVERY convenience
-only. The consumer must point target processes' group leader at
+only. The caller must point target processes' group leader at
 `io.pid()` on the OTP side (e.g. `erlang:group_leader/2`). See
 `docs/crates/erly-io-host-core.md` for the full routing contract.
 
@@ -139,7 +139,7 @@ logging scenario).
 
 ## Runtime stance
 
-Blocking-runtime bridge over `erly-io-host-core`. Drive-loop on the consumer's
+Blocking-runtime bridge over `erly-io-host-core`. Drive-loop on the caller's
 blocking thread.
 
 ## Test strategy

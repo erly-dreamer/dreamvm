@@ -88,7 +88,7 @@ pub use client::CodeTokioClient;
 pub use erly_erldist::AsyncAdapter;
 pub use error::CodeTokioClientError;
 
-// Re-export the sans-io sibling's public surface so consumers do not need a
+// Re-export the sans-io sibling's public surface so callers do not need a
 // second dep just to name `CodeError`, `ModuleEntry`, etc.
 pub use erly_code::{
     CodeError, CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, RpcEnvelope,
@@ -99,11 +99,11 @@ pub use erly_code::{
     parse_module_status_reply, parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

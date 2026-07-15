@@ -16,7 +16,7 @@ pub enum NodeError {
         /// source (plaintext `std::io::Error` from the TCP path,
         /// `TlsBindError` from the TLS `TlsListener::bind` path, or
         /// `EpmdBlockingError` from the EPMD-registration path) rather
-        /// than stringified, so consumers can downcast to distinguish
+        /// than stringified, so callers can downcast to distinguish
         /// `AddrInUse` / TLS-config-invalid / EPMD-down. Boxed because
         /// the bind path is heterogeneous over plaintext / TLS / EPMD;
         /// mirrors `ConnectFailed`'s boxed source.
@@ -112,7 +112,7 @@ pub enum NodeError {
         /// The underlying connect error. Preserved as a typed, downcastable
         /// source (the plaintext `DistBlockingError` or the TLS
         /// `TlsDistBlockingError`, depending on the configured transport)
-        /// rather than stringified, so a consumer can distinguish
+        /// rather than stringified, so a caller can distinguish
         /// peer-not-registered / auth-failed / timeout / version-too-old.
         /// Boxed because the connect path is heterogeneous over the two
         /// transports; symmetric with `BindFailed`'s boxed source.

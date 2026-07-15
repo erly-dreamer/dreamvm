@@ -88,7 +88,7 @@ pub use client::NetKernelClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::NetKernelClientError;
 
-// Re-export the sans-io sibling's public surface so blocking-client consumers
+// Re-export the sans-io sibling's public surface so blocking-client callers
 // do not need a second dep just to name the codec types.
 pub use erly_net_kernel::{
     AllowedNodes, DistState, NameDomain, NameType, NetKernelError, NetTicktime, NodeName,
@@ -97,6 +97,6 @@ pub use erly_net_kernel::{
     parse_get_state_reply, parse_nodename_reply,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;

@@ -158,7 +158,7 @@ impl<A: Adapter> EprofClient<A> {
     ///
     /// Constructor for sharing an existing adapter across multiple BIF
     /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`EprofClient::connect`] when the consumer already
+    /// Bypasses [`EprofClient::connect`] when the caller already
     /// holds an authenticated `(adapter, rpc, peer_info)` triple: chain
     /// several client constructors on a single connection without
     /// re-running EPMD lookup + dist handshake.
@@ -713,7 +713,7 @@ fn bootstrap_default_gleader<A: Adapter>(
         Term::Pid(p) => inner.set_default_gleader(Some(p)),
         // Atom `undefined` is the legitimate "user is not registered" reply on
         // stripped-down BEAMs. Leave the default unset; the self_pid fallback
-        // applies and the consumer accepts the documented hang risk.
+        // applies and the caller accepts the documented hang risk.
         Term::Atom(a) if a.as_str() == "undefined" => {}
         other => {
             return Err(EprofClientError::UnexpectedReply {

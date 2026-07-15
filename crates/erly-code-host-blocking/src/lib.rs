@@ -8,7 +8,7 @@
 //! [`handle_mailbox_event`] helper that lifts a blocking [`MailboxEvent`] into
 //! a [`SubstrateEvent`] and dispatches it to the host.
 //!
-//! Bring-your-own-substrate consumers link [`erly_code_host_core`] directly.
+//! Bring-your-own-substrate callers link [`erly_code_host_core`] directly.
 //!
 //! ## Quick start
 //!
@@ -81,7 +81,7 @@ pub use erly_code_host_core::{CodeHostError, CodeHostEvent, ModuleEntry};
 /// A `code_server` host bound to the blocking `Node`'s mailbox type.
 ///
 /// This is a concrete type alias over
-/// `erly_code_host_core::CodeHost<erly_node_blocking::Mailbox>`. Consumers
+/// `erly_code_host_core::CodeHost<erly_node_blocking::Mailbox>`. Callers
 /// use this alias rather than the generic form; the mailbox type parameter
 /// is hidden at the bridge tier.
 pub type CodeHost = erly_code_host_core::CodeHost<erly_node_blocking::Mailbox>;

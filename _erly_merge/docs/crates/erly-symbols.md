@@ -111,9 +111,9 @@ Identity types and their construction / conversion helpers:
   documented bound (`erlang:fun_info/2`'s `arity` field, 255 max).
 - **`MonitorTarget`** -- the canonical target of a monitor operation:
   `Pid(Pid)` for a direct process, `Name(Atom)` for a registered name.
-  Used by both wire-protocol consumers (`erly-erldist`: `MONITOR_P`,
+  Used by both wire-protocol callers (`erly-erldist`: `MONITOR_P`,
   `DEMONITOR_P`, `MONITOR_P_EXIT` control messages) and static-dump
-  consumers (`erly-crashdump`: `Link list` monitor entries). Note:
+  callers (`erly-crashdump`: `Link list` monitor entries). Note:
   `erly-cluster`'s `MonitorInfo` extends this shape with a `node`
   identity in its `Name` variant for the live-introspection case; that
   extension is a legitimate divergence that lives in `erly-cluster`.
@@ -182,7 +182,7 @@ of `erly-erldist` (see `02-roadmap.md` phase 3).
   `TypeRef`** (record names, variable names, behaviour names).
   Those live with the source crate that produces them, keyed on
   `Atom` where they need cross-crate equality. Function and type
-  references earn their place here because known consumers
+  references earn their place here because known callers
   (`erly-spec`, and higher-layer signature-diff tools) exist,
   satisfying ADR 0004's identity-once trigger. Other source-language
   names remain out of domain unless and until the same identity-once
@@ -198,13 +198,13 @@ of `erly-erldist` (see `02-roadmap.md` phase 3).
 - **Provenance metadata on identity types** (originating BEAM,
   originating node, lifecycle). When provenance varies, it lives
   in a side-table on the consuming crate keyed on the shared
-  identity. ADR 0004 spells this out. Consumer-side concern; not
+  identity. ADR 0004 spells this out. Caller-side concern; not
   part of the identity layer.
 - **Salsa wiring.** Foundation types here are plain
   `Send + Sync + 'static` data; salsa integration is a different
   layer. Per ADR 0003 that lives in a `erly-symbols-salsa` adapter
   crate, which is a focused crate with clear shape and purpose --
-  it ships when its scope is nailed down, not on consumer demand.
+  it ships when its scope is nailed down, not on caller demand.
 
 ### Deferred (with engineering reason)
 
@@ -264,7 +264,7 @@ implemented or classified as out-of-domain above.
 - Public API has no `unsafe`, no panics on user input (`panic!`
   reserved for invariant violations per stewardship), no `unwrap`
   in non-test code.
-- `FunctionRef` and `TypeRef` derive `Ord` (consumers like
+- `FunctionRef` and `TypeRef` derive `Ord` (callers like
   `erly-spec` use them as `BTreeMap` keys for deterministic
   iteration); `ModuleRef` and `ModuleParts` derive `PartialOrd +
   Ord` to support that. Lexicographic ordering: variant order,
@@ -303,7 +303,7 @@ implemented or classified as out-of-domain above.
 
 ## Performance budget
 
-- Workload: hot in every consumer. Atom equality in chunk readers
+- Workload: hot in every caller. Atom equality in chunk readers
   and identity comparisons; atom hashing for `HashMap` keys; atom
   cloning when threading through APIs.
 - Budget:
@@ -346,7 +346,7 @@ implemented or classified as out-of-domain above.
   bottleneck, a `erly-symbols-intern` adapter crate or an
   opt-in `Atom::intern()` upgrade path can layer hash-cons on
   top of the same public type. That adapter crate ships when its
-  scope is nailed down, not on consumer demand.
+  scope is nailed down, not on caller demand.
 
 ## Test strategy
 
@@ -406,7 +406,7 @@ implemented or classified as out-of-domain above.
   `src/mfa.rs` (9), `src/type_ref.rs` (7), `src/node_name.rs` (1).
 - **Fuzz targets.** Not in v0.1. Atom construction is finite
   (length-capped, single decode rule); ModuleRef conversions are
-  pure string manipulation. Revisit if a real consumer surfaces
+  pure string manipulation. Revisit if a real caller surfaces
   a parser shape that warrants fuzzing.
 
 ## Runtime stance
@@ -430,11 +430,11 @@ enforced on deserialize.
    default `Display` for `Pid` writes `<node.id.serial>` with
    the node atom included; the OTP shell shows local pids as
    `<0.id.serial>` and Elixir's iex shows `#PID<0.id.serial.0>`.
-   Operators expect their language's format. Today consumers
+   Operators expect their language's format. Today callers
    that need this carry their own dialect logic
    (`erly-crashdump-inspector`'s engine has a `Dialect` trait
    doing exactly this, duplicated across every pid-printing
-   tool). Options when a second consumer surfaces:
+   tool). Options when a second caller surfaces:
    (a) per-dialect format methods on each identity type
    (`pid.format_erlang()`, `pid.format_elixir()`); (b) a
    `Dialect` enum + `format` method; (c) a separate
@@ -461,16 +461,16 @@ Three load-bearing decisions, surfaced briefly because the
 alternatives are tempting:
 
 - **One `Atom` type, not one per source language.** Splitting
-  atoms by language forces every cross-language consumer to
+  atoms by language forces every cross-language caller to
   convert at boundaries. The BEAM shares an atom table across
   languages by design; the crate reflects that. Language flavour
   lives on `ModuleRef`, which names a producer; `Atom` carries
   only the canonical bytes.
 - **`Arc<str>` backing, no global interner.** A foundation crate
   should not impose process-global mutable state on its
-  consumers. `Arc<str>` is `Send + Sync + 'static`, cheap to
+  callers. `Arc<str>` is `Send + Sync + 'static`, cheap to
   clone, and content-equal across construction paths -- which
-  is what every realistic consumer in phases 1-9 needs. Hash-
+  is what every realistic caller in phases 1-9 needs. Hash-
   consing is a future opt-in if a profiled workload (likely the
   deferred analyzer pipeline) demands sub-nanosecond equality.
 - **`NodeName` permissive host validation.** The `host` portion is
@@ -488,4 +488,4 @@ alternatives are tempting:
   refs whose word count does not match.
 - **Canonical OTP-26 wide forms for `Pid` / `Port` / `Ref`.**
   Once an identity reaches this crate it is in canonical shape;
-  consumers never branch on encoding age.
+  callers never branch on encoding age.

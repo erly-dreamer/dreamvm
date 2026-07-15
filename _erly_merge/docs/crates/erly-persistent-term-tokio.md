@@ -60,12 +60,12 @@ hosting node's `ProcessRegistry` is the source of truth for the local pid).
   fabricated `self_pid` against the supplied `LocalCaller`. The pid is never
   registered with any peer, serves only as the originator-slot value the wire
   format demands, and inherits the `block_call` Gleader divergence (see
-  `docs/by-design.md`). Mode-A initiator-only consumers with no
+  `docs/by-design.md`). Mode-A initiator-only callers with no
   `erly-node-tokio` use this path. This is the only constructor shipping today.
 
 - **Node-bound** (`Node::start_persistent_term_tokio`, anticipated; hosted on
   `erly-node-tokio` per ADR 0025). Lands when `erly-node-tokio` reaches ready
-  and a Node-hosted consumer materialises. The layer rule (this crate is
+  and a Node-hosted caller materialises. The layer rule (this crate is
   layer 5; `erly-node-tokio` is layer 7) prevents the Node-bound constructor
   from living here.
 
@@ -96,7 +96,7 @@ What this crate adds on top of the codec:
   only `DriverGone`, having no async driver task).
 - `From<DriveError<A::Error>>` required by `AsyncClient`.
 - `From<PersistentTermError>` so codec errors flatten naturally via `?`.
-- Re-exports of the codec's public surface so tokio-client consumers do not
+- Re-exports of the codec's public surface so tokio-client callers do not
   need a second dep to name codec types (per ADR 0017's API-stability
   commitment).
 
@@ -124,7 +124,7 @@ What this crate adds on top of the codec:
   `Node::start_persistent_term_tokio` per ADR 0025. Deferred until
   `erly-node-tokio` reaches ready and stabilises its API surface (ADR 0028).
 - **Connection re-use across multiple BIF families.** A shared-connection
-  abstraction earns its place when a consumer surfaces multi-wrapper
+  abstraction earns its place when a caller surfaces multi-wrapper
   composition; not earned at v0.1.
 
 ## Definition of done for v0.1
@@ -215,7 +215,7 @@ access across tasks does not require `Mutex`.
   engineering cost without differential value. Per ADR 0016 (adapter-crate
   oracle carve-out), an adapter crate inherits its codec's oracle discipline.
 - **Re-exporting codec surface.** `lib.rs` re-exports the sans-io codec's
-  public functions and types so tokio consumers do not need a separate
+  public functions and types so tokio callers do not need a separate
   `erly-persistent-term` dep. Per ADR 0017's API-stability commitment and
   consistent with other Wave 4 tokio siblings.
 

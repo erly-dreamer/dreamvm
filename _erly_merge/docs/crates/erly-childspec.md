@@ -15,7 +15,7 @@ restart, shutdown, type, modules}` as `Resolved<T>` fields.
 This is an analysis-tier (layer 5) crate that walks the typed Core
 Erlang tree and surfaces supervisor child registrations. `erly-app-resource`
 exposes only the `mod_callback` attribute; the actual child specs require
-`init/1`-return-shape analysis over Core Erlang. Named consumers:
+`init/1`-return-shape analysis over Core Erlang. Named callers:
 tooling that needs to know which modules are child-spec'd (dead-code
 analysis, cross-module dependency analysis, HCR-safety tooling).
 
@@ -225,10 +225,10 @@ matched as a child list).
   supervisor invariants is a different concern from structural child-spec
   extraction.
 - **Source spans.** `erly-core-erlang::Anno` optionally carries line
-  numbers; the extractor drops them. Consumers needing per-spec location
+  numbers; the extractor drops them. Callers needing per-spec location
   reach back to the `Module` directly.
 - **Diagnostic emission.** This crate produces typed values, not
-  findings. Consumers build diagnostics on top of the typed surface.
+  findings. Callers build diagnostics on top of the typed surface.
 - **Salsa, async, logging.** ADR 0002 / 0003.
 
 ### Deferred (with engineering reason)
@@ -238,7 +238,7 @@ matched as a child list).
   statically-extracted specs would expose runtime-added children. This
   requires `erly-supervisor-blocking` and a cluster connection -- both are
   layer-4/5+ dependencies that would violate the layer rule if taken here.
-  The natural shape is a separate consumer that combines
+  The natural shape is a separate caller that combines
   `erly-childspec` output with `erly-supervisor-blocking` output.
   *Engineering reason:* the harness dep would pull a blocking-client stack
   into a sans-io analysis crate.
@@ -388,6 +388,6 @@ total.
    audience also wants the restart topology in the same typed value.
 2. **Live supervisor cross-check.** Comparing static child specs against
    `supervisor:which_children/1` output would surface runtime-added
-   children. The natural home is a consumer that combines
+   children. The natural home is a caller that combines
    `erly-childspec` with `erly-supervisor-blocking`. Not in scope here
    (would require a blocking-client dep at a sans-io layer).

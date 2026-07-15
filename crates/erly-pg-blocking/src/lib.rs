@@ -96,7 +96,7 @@ pub use client::PgClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::PgClientError;
 
-// Re-export the sans-io sibling's public surface so blocking-client consumers
+// Re-export the sans-io sibling's public surface so blocking-client callers
 // do not need a second dep just to name `PgError`, `RpcEnvelope`, or
 // `default_scope`. Per ADR 0017's API-stability commitment.
 pub use erly_pg::{
@@ -105,7 +105,7 @@ pub use erly_pg::{
     parse_get_members_reply, parse_which_groups_reply,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
 pub use erly_symbols::Pid;

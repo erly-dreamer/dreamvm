@@ -8,7 +8,7 @@
 //! with `.await` on each callback. A foreign runtime writes its own loop
 //! over the same core functions; only the waiting differs.
 //!
-//! [`handle_node_event`] is the helper for consumers writing their own drive
+//! [`handle_node_event`] is the helper for callers writing their own drive
 //! loops: it maps `NodeEvent::PeerConnected` / `PeerDisconnected` onto
 //! `SubstrateEvent::NodeUp` / `NodeDown`, then threads them through
 //! [`classify`] + [`apply_outcome`] exactly as mailbox events are. Other
@@ -66,7 +66,7 @@ fn normal_atom() -> Term {
 ///
 /// When the mailbox has `trap_exit = true`, `MailboxEvent::Exit { from, reason }`
 /// is surfaced as `{'EXIT', from_pid, reason}` to `handle_info`. The mailbox
-/// option is not set by default in `spawn_genserver`; consumers that want to
+/// option is not set by default in `spawn_genserver`; callers that want to
 /// trap exits should use a custom `MailboxOptions` and wire the drive loop
 /// manually.
 ///

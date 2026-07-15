@@ -135,7 +135,7 @@ pub struct AliasCall {
     pub module: ModuleName,
     /// Optional `:as` rename, e.g. `alias Foo, as: F` ->
     /// `Some(["F"])`. The default name (last segment) is not
-    /// materialised; consumers default to `module.parts.last()`
+    /// materialised; callers default to `module.parts.last()`
     /// when `as` is `None`.
     pub as_alias: Option<ModuleName>,
     /// Byte range of the full `alias ...` call (or the specific
@@ -153,7 +153,7 @@ pub struct RequireCall {
     /// Optional `:as` rename, e.g. `require Foo, as: Bar` ->
     /// `Some(["Bar"])`. `require` accepts the same `as:` option as
     /// `alias`. The default name (last segment) is not materialised;
-    /// consumers default to `module.parts.last()` when `as` is `None`.
+    /// callers default to `module.parts.last()` when `as` is `None`.
     pub as_alias: Option<ModuleName>,
     /// Byte range of the full `require ...` call (or the specific
     /// identifier within a multi-require brace expansion).
@@ -167,7 +167,7 @@ pub struct RequireCall {
 pub enum TopLevelForm {
     /// A top-level expression (not a defmodule). Span anchors the
     /// expression; `kind_string` carries the tree-sitter node kind
-    /// for consumers that want to dispatch on it.
+    /// for callers that want to dispatch on it.
     Expression {
         /// Byte range of the expression.
         span: ByteRange,

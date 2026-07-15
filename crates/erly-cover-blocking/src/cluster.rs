@@ -692,7 +692,7 @@ fn fan_to_fleet<T>(fan: FanOutResult<Result<T, CoverClientError>, FanOutError>) 
     }
 
     // Carry the pool's SkipReason through verbatim: `FleetResult::skipped` is
-    // `Vec<(NodeName, SkipReason)>`, so a consumer can tell a peer still
+    // `Vec<(NodeName, SkipReason)>`, so a caller can tell a peer still
     // dialing in from one that has exhausted its reconnect budget.
     let skipped = fan.skipped;
 

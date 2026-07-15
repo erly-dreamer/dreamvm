@@ -59,7 +59,7 @@
 //! primitives the host needs (test pid liveness, classify
 //! local-vs-remote, deliver a message). The blocking and tokio sibling
 //! crates provide concrete substrate implementations; a
-//! bring-your-own-runtime consumer implements the trait once and gets
+//! bring-your-own-runtime caller implements the trait once and gets
 //! the host with no runtime porting effort.
 //!
 //! ## Main types

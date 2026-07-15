@@ -26,7 +26,7 @@ fprof-dialect terms itself.
 
 This is the third crate of phase 9's tracing slice (after
 `erly-trace-events` and `erly-ttb`). Forcing function:
-consumers building flamegraph exporters, custom timing
+callers building flamegraph exporters, custom timing
 dashboards, post-mortem profilers, or per-MFA aggregations want
 the parsed fprof event stream directly rather than driving fprof
 through a subprocess and parsing its text analysis. The
@@ -107,7 +107,7 @@ impl<'a> Iterator for EventStream<'a> {
     fn next(&mut self) -> Option<Self::Item>;
 }
 
-// Re-exported from erly-trace-events for consumer ergonomics.
+// Re-exported from erly-trace-events for caller ergonomics.
 pub use erly_trace_events::StreamItem;
 
 /// A parsed fprof profile.
@@ -178,7 +178,7 @@ pub enum FprofEvent {
 
     /// `{trace_ts, Pid, gc_*_start, Info, TS}`. `Info` is the
     /// raw OTP-supplied descriptor (heap/stack sizes etc.);
-    /// preserved verbatim for consumers that want to surface
+    /// preserved verbatim for callers that want to surface
     /// it.
     GcStart {
         pid: Pid,
@@ -233,7 +233,7 @@ pub enum FprofEvent {
 
     /// `{drop, N}` framing-level event (op==1) or in-band
     /// `{drop, N}` term: `N` trace messages were dropped
-    /// under load. Surfaced as a typed variant so consumers
+    /// under load. Surfaced as a typed variant so callers
     /// can detect timing-invalidating gaps.
     Drop { dropped: u32 },
 
@@ -270,7 +270,7 @@ pub enum FprofMfaArgs {
     /// `{Module, Function, Arity}`.
     Arity(Mfa),
     /// `{Module, Function, ArgList}`. The arg list is
-    /// preserved as raw `Term`s; consumers wanting typed
+    /// preserved as raw `Term`s; callers wanting typed
     /// argument projection can walk it themselves.
     Args {
         module: Atom,
@@ -466,7 +466,7 @@ v0.1 accepts both per the variant union.
   accepts these (lines 2497-2543) but they do not contribute
   to profiling. *Engineering reason for not splitting them
   into typed variants:* fprof does not surface them in its
-  own analysis; modelling them here without a consumer is
+  own analysis; modelling them here without a caller is
   costume.
 
 **Plain `trace` (no `_ts`) records.** `fprof:tracer_loop/2`
@@ -510,7 +510,7 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
   as `FprofEvent::Unknown` rather than dropping them. Giving
   them dedicated typed variants is general trace-forensics
   work -- `erly-trace`'s domain, not the fprof profiling
-  reader's. A consumer wanting every BEAM trace tag typed
+  reader's. A caller wanting every BEAM trace tag typed
   reaches for the trace crate; here `Unknown` is the
   faithful, lossless representation.
 - **Salsa, async.** ADR 0002 / 0003.
@@ -523,9 +523,9 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
   pretty-printed Erlang source-text file (default
   `fprof.analysis`). v0.1 does not parse it. *Engineering
   reason:* parsing Erlang source via `erl_scan`/`erl_parse`
-  is a separate engineering lift, and the consumer profile
+  is a separate engineering lift, and the caller profile
   for v0.1 is "read the trace and aggregate yourself" not
-  "read fprof's pre-aggregated text". Lands when a consumer
+  "read fprof's pre-aggregated text". Lands when a caller
   surfaces with archived analysis files but no original
   trace.
 - **Wrap-log multi-segment enumeration.** fprof's tracer can
@@ -533,7 +533,7 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
   v0.1 reads exactly one trace file. *Engineering reason:*
   the same as in `erly-ttb`: wrap-segment ordering requires
   `erly-disk-log`'s `.idx` reader and per-segment
-  threading. Lands when a consumer with a multi-segment
+  threading. Lands when a caller with a multi-segment
   fprof recording surfaces.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
@@ -545,7 +545,7 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
   recorded alongside the trace at collection time) would let
   engines surface precision findings ("OWN time includes
   scheduler wait because `running_procs` was off"). Deferred
-  until a concrete tool consumer surfaces with the use case;
+  until a concrete tool caller surfaces with the use case;
   defining a new file format without that demand risks
   over-fitting. Tracked in the companion toolkit's fprof wishlist.
 
@@ -664,7 +664,7 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
    `FprofAnalysis::compute`, differential-tested against
    `fprof:analyse/1` per ADR 0008. A split to a separate
    `erly-fprof-analyse` layer-4 crate stays available if the
-   aggregation surface grows substantially; no consumer has
+   aggregation surface grows substantially; no caller has
    surfaced demand for it.
 2. **`Pid` creation==0 interaction.** Resolved by ADR 0012.
    `Pid::new` now accepts `creation==0`; the fixture generator
@@ -694,7 +694,7 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
   trace tags) without forcing every recognised-but-
   irrelevant tag into the typed enum.
 - **`{cp, CP}` annotation modelled as `caller: Option<Mfa>`.**
-  Consumers thinking about fprof traces think in terms of
+  Callers thinking about fprof traces think in terms of
   "callee called by caller", not in terms of "the cp
   annotation"; the typed shape matches the mental model.
   `caller == None` matches the `{cp, undefined}` case

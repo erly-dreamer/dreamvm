@@ -45,7 +45,7 @@ where
 /// failures surface as [`DriveError::Adapter`] with the typed error intact.
 ///
 /// `timeout` bounds the whole call. `pending_id` is the slot returned when the
-/// envelope was enqueued on the `Rpc` (e.g. by `Rpc::call`). Consumers wrap
+/// envelope was enqueued on the `Rpc` (e.g. by `Rpc::call`). Callers wrap
 /// this to attach a call label and map [`DriveError`] into their own error
 /// type.
 pub fn drive<A: Adapter>(

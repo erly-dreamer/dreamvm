@@ -34,7 +34,7 @@ for one grammar. We build zero: the grammar parser is shared. This is a case
 where erly's layering does strictly better than the prior art.
 
 It is the Elixir counterpart of how `erly-spec` consumes `erly-erl-ast`,
-and the real consumer that justifies `erly-elixir-dbgi`'s raw-`Term`
+and the real caller that justifies `erly-elixir-dbgi`'s raw-`Term`
 spec/type/callback fields.
 
 References:
@@ -119,7 +119,7 @@ pub enum ElixirSpecError {
 2. **Fail loud.** An unparseable or unexpected form surfaces a typed
    `ElixirSpecError`; no `any()`/`nil` fabrication.
 3. **Output is `erly_spec::SpecDb`.** Erlang and Elixir typed specs
-   share one representation; consumers analysing both languages do not
+   share one representation; callers analysing both languages do not
    branch on source language at the type level.
 4. **Macrocallback distinction preserved** via dbgi's `is_macro`.
 
@@ -219,7 +219,7 @@ toolchain (the Dbgi chunk). Decode errors surface as typed
   already exist. Building a parallel parser would be the duplication
   the project's simplicity discipline forbids.
 - **Fail loud.** Unlike "infallible by design" lifters that substitute
-  `any()`/`nil`, this crate surfaces typed errors so consumers decide
+  `any()`/`nil`, this crate surfaces typed errors so callers decide
   recovery -- the toolbox resilience posture.
 - **Cross-language differential is the right oracle.** It validates the
   reuse premise end-to-end rather than re-testing a grammar the lower

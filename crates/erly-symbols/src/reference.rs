@@ -58,7 +58,7 @@ pub struct Ref {
 }
 
 /// Wire shape for [`Ref`] (de)serialization. Private to the `serde`
-/// feature so consumers see a flat JSON view with the significant
+/// feature so callers see a flat JSON view with the significant
 /// `ids` slice; deserialize routes through [`Ref::new`] to enforce
 /// the `1..=REF_MAX_IDS` length invariant.
 #[cfg(feature = "serde")]

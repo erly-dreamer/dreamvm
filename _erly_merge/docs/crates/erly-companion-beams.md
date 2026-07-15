@@ -16,11 +16,11 @@ constants. The crate has a tiny API: enumerate supported peer
 OTP versions, fetch the .beam bytes that match a given peer's
 runtime version, and expose the companion's module name and
 `vsn` attribute. The crate ships compiled artifacts
-so consumers can load the companion onto a peer at runtime via
+so callers can load the companion onto a peer at runtime via
 `code:load_binary/3` over rpc, without requiring the peer to
 have a build toolchain or a rebar3 / mix.exs dependency.
 
-Three consumer profiles, all served by the same shape:
+Three caller profiles, all served by the same shape:
 
 1. **`erly-anchor`** -- needs the companion's
    `install_anchor/2` entry point loaded on the peer before it
@@ -50,12 +50,12 @@ Three deployment shapes were considered:
 - **(a) Bundled .beam (this crate).** erly's build (xtask)
   compiles `erly_companion.erl` to .beam against the
   `mise.toml`-pinned OTP. The .beam blobs ship as
-  `include_bytes!()` constants. Consumers load via
+  `include_bytes!()` constants. Callers load via
   `code:load_binary/3` over rpc. Zero peer-side build
   dependency.
 
 - **(b) Standalone OTP application** (rebar3 / mix.exs). Ship
-  companion as an `application:start`-able OTP app; consumers
+  companion as an `application:start`-able OTP app; callers
   add it as a build dep to their BEAM project. Familiar to
   BEAM developers but creates a dual-language build story and
   does not work for "Rust tool connects to a peer BEAM we do
@@ -71,7 +71,7 @@ Three deployment shapes were considered:
 (a) is the default at v0.1 because it matches the "Rust tool
 connects to a peer we do not own" case the wider erly toolbox
 is designed for. (b) remains viable as a parallel path for
-consumers who explicitly want rebar3 integration; the .erl
+callers who explicitly want rebar3 integration; the .erl
 source ships in this crate's `companion/` directory and is
 identical to what (b) would distribute. (c) is deferred --
 becomes viable when erly has enough AST / compile machinery
@@ -110,7 +110,7 @@ pub fn all() -> &'static [CompanionBeam];
 
 /// Pick the .beam whose `otp_major` matches the peer's OTP
 /// major version. Returns `None` if the peer is outside the
-/// bundled range; consumers (typically `erly-anchor`) surface
+/// bundled range; callers (typically `erly-anchor`) surface
 /// this as a typed error naming the OTP version they saw and
 /// the range they support.
 pub fn for_otp_major(major: u32) -> Option<&'static CompanionBeam>;
@@ -127,11 +127,11 @@ pub const COMPANION_PROTOCOL_VSN: u32 = /* set at build time */;
 
 - `Atom` from `erly-symbols`. The companion's module name is
   an atom; the API surfaces it via the canonical type to keep
-  consumers from re-parsing.
+  callers from re-parsing.
 - No other identity types appear at the public surface; the
   .beam bytes are opaque payloads.
 
-### How consumers use this
+### How callers use this
 
 `erly-anchor::Anchor::install` (and parallel installers in
 `erly-cluster`, etc.) follow this sequence:
@@ -156,7 +156,7 @@ network protocol.
 The companion `.erl` source compiles against multiple OTP
 majors; erly ships one .beam per supported OTP major. The
 matrix grows linearly with the supported peer-OTP range
-(per `docs/stewardship/peer-otp-range.md`), not with consumer
+(per `docs/stewardship/peer-otp-range.md`), not with caller
 count.
 
 **Build-time policy.** `xtask gen-companion-beams` invokes
@@ -188,7 +188,7 @@ matrix; the alternative is brittleness we cannot guarantee.
 ### Out of domain
 
 - **The companion's Erlang source-level API and lifecycle
-  contract.** Owned by the consumer that calls into it
+  contract.** Owned by the caller that calls into it
   (erly-anchor, erly-cluster, future). This crate ships
   bytes and an OTP-version selector; it does not document
   the `install_anchor/2` callback signature or the message
@@ -201,15 +201,15 @@ matrix; the alternative is brittleness we cannot guarantee.
 
 ### Deferred (with engineering reason)
 
-- **Source-side `companion/` directory shipped to consumers
+- **Source-side `companion/` directory shipped to callers
   who want option (b).** The .erl source already lives in
   this crate's tree (it's what xtask compiles). Publishing a
   rebar3-installable package out of the same source is
   additional work (a `rebar.config`, an OTP app file, a
   release process for the standalone package) that earns its
-  place when a consumer asks. Lower-cost path until then:
+  place when a caller asks. Lower-cost path until then:
   this crate's `companion/` directory is reachable via
-  `git` and a consumer who wants rebar3 integration can
+  `git` and a caller who wants rebar3 integration can
   copy the source.
 - **Hot upgrade of the companion on a peer that already has
   an older `vsn` loaded.** Initially, `Anchor::install`
@@ -273,11 +273,11 @@ matrix; the alternative is brittleness we cannot guarantee.
   `Attr` chunks parse cleanly and the `vsn` attribute matches
   what the API claims. This is the integration point with the
   rest of the format-crate stack -- if a .beam ever ships
-  malformed, the test catches it before consumers do.
+  malformed, the test catches it before callers do.
 - **Cross-OTP-major round trip.** The release matrix runs the
   live OTP suites once per row in `otp-matrix.toml`; companion
   load paths are exercised there by the anchor / cluster /
-  cover consumers that install the bundled module on a real
+  cover callers that install the bundled module on a real
   peer.
 
 ## Runtime stance
@@ -285,7 +285,7 @@ matrix; the alternative is brittleness we cannot guarantee.
 This crate is data + a tiny picker function. No state machine,
 no I/O, no async. The bundled .beams are `'static` byte slices.
 The `CompanionBeam` struct is `Clone + Send + Sync + 'static`.
-It is not `Copy`: `Atom` is `Arc<str>`-backed. Consumers integrate
+It is not `Copy`: `Atom` is `Arc<str>`-backed. Callers integrate
 with `erly-rpc` to push the bytes over the wire; the
 networking concerns live in those crates.
 
@@ -300,10 +300,10 @@ networking concerns live in those crates.
    future reader does not propose merging the two.
 
 2. **Should the source `companion/erly_companion.erl` be
-   visible to consumers as a `companion::SOURCE` constant
-   (for documentation, audit, or option-(b) consumers)?** v0.1
+   visible to callers as a `companion::SOURCE` constant
+   (for documentation, audit, or option-(b) callers)?** v0.1
    says no; the source is in the tree (under git) but not in
-   the API. If a consumer asks for programmatic access, expose
+   the API. If a caller asks for programmatic access, expose
    it as `pub const SOURCE: &'static str = include_str!(...);`.
    No cost to add later.
 
@@ -322,7 +322,7 @@ Three load-bearing decisions:
 - **Bytes-as-data, not a runtime artefact fetcher.** An
   alternative shape: have erly-anchor fetch the .beam from a
   CDN or build-output URL at install time. Rejected. The
-  erly-tool author cannot guarantee their consumers have
+  erly-tool author cannot guarantee their callers have
   network access to a CDN, and audit trails for "what bytes
   did we load onto the peer" become impossible if the source
   is mutable. `include_bytes!` is reproducible, auditable, and

@@ -175,9 +175,9 @@ pub enum ReleaseError {
     /// A path in the tarball escaped the archive root via `..` segments or
     /// an absolute path. Always rejected regardless of output format.
     ///
-    /// This crate never writes to disk, but downstream consumers that use our
+    /// This crate never writes to disk, but downstream callers that use our
     /// exposed path strings as filesystem paths must not encounter `..`. Rejecting
-    /// at the parser boundary is cheap insurance against consumer foot-guns.
+    /// at the parser boundary is cheap insurance against caller foot-guns.
     #[error("path traversal attempt in tarball: {path:?}")]
     PathTraversal {
         /// The offending path as found in the tar header.

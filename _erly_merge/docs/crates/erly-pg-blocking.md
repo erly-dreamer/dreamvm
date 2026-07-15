@@ -23,7 +23,7 @@ connection-driving wrapper:
 - `PgClient::with_adapter(adapter, rpc, peer_info)` --
   ADR-0024 constructor for sharing an existing adapter across
   multiple BIF families or wiring a non-default transport (TLS,
-  bespoke). Bypasses `connect` when the consumer already holds
+  bespoke). Bypasses `connect` when the caller already holds
   an authenticated adapter + Rpc; useful for multi-family
   wrappers that chain several client constructors on a single
   connection. Also the entry point tests use to drive the
@@ -35,7 +35,7 @@ connection-driving wrapper:
   this crate is layer 5); `Node::start_pg_blocking` borrows a
   real local pid from the Node's `ProcessRegistry`, wires
   this client to the Node-owned adapter, and returns
-  `(PgClient, Pid)` so the consumer can `recv` on the mailbox.
+  `(PgClient, Pid)` so the caller can `recv` on the mailbox.
   See *Identity sources* below.
 - Three typed methods, one per BIF (`which_groups`,
   `get_members`, `get_local_members`), each of which encodes
@@ -77,15 +77,15 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   `LocalCaller`. The pid is never registered with any peer,
   serves only as the originator-slot value the wire format
   demands, and inherits the `block_call` Gleader divergence
-  (see `docs/by-design.md`). Mode-A initiator-only consumers
+  (see `docs/by-design.md`). Mode-A initiator-only callers
   with no `erly-node-blocking` use this path. This is the only
   constructor shipping today.
 
 - **Node-bound** (`Node::start_pg_blocking`, **shipped**; hosted on
-  `erly-node-blocking` per ADR 0025). When a consumer is running
+  `erly-node-blocking` per ADR 0025). When a caller is running
   a `erly_node_blocking::Node`, the Node-bound constructor
   borrows a real local pid from the Node's `ProcessRegistry`,
-  binds this client to it, and returns the pid to the consumer
+  binds this client to it, and returns the pid to the caller
   so they can `recv` on the mailbox. Reply routing lands in a
   real mailbox; `group_leader: self_pid` becomes meaningful (IO
   arrives as messages, not silent drops); peer-side
@@ -123,7 +123,7 @@ What this crate adds on top of the codec:
 
 The blocking methods take their scope and group arguments through
 the codec's wire shape: scopes are atoms, groups are arbitrary
-`Term`. Consumers calling against the default scope use
+`Term`. Callers calling against the default scope use
 `erly_pg::default_scope()` (re-exported from this crate).
 
 ## Out of scope
@@ -215,7 +215,7 @@ access across threads requires wrapping in `Arc<Mutex<PgClient>>`
    tool builder driving cluster-style queries across multiple
    BIF families currently builds one `XBlocking` per family. A
    shared-connection abstraction earns its place when a
-   consumer surfaces multi-wrapper composition; not earned at
+   caller surfaces multi-wrapper composition; not earned at
    v0.1.
 
 ## Notes on design choices
@@ -223,9 +223,9 @@ access across threads requires wrapping in `Arc<Mutex<PgClient>>`
 - **Connection-owning, not borrowing.** Same call as the rest
   of the live-node blocking family. v0.1 keeps the connection-
   owning shape for symmetry; a borrowed-connection abstraction
-  earns its place when a consumer surfaces.
+  earns its place when a caller surfaces.
   `erly-cluster::Session<'a, A>` is the borrowed-adapter
-  alternative for that consumer profile; the two shapes are
+  alternative for that caller profile; the two shapes are
   first-class and coexist.
 - **Error wrapping over flattening.** `PgClientError` has its
   own variants (`BadRpc`, `UnexpectedReply`, `DecodeMember`)

@@ -84,9 +84,9 @@ mod error;
 pub use client::{TracerClient, TracerClientBuilder, connect};
 pub use error::TracerError;
 
-// Re-export the event types from erly-trace-events so consumers do not need
+// Re-export the event types from erly-trace-events so callers do not need
 // to depend on that crate directly. `EtfDecodeError` is also re-exported
-// for consumers matching on `TraceError::Etf(e)`.
+// for callers matching on `TraceError::Etf(e)`.
 pub use erly_trace_events::{
     EtfDecodeError, ExceptionClass, GcInfo, Mfa, PortRunningWhat, SendTarget, SeqEndpoint,
     SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceError, TraceEvent,

@@ -102,7 +102,7 @@ mod tick;
 mod transport;
 pub mod waker;
 
-// Re-export erly-erldist public types so consumers do not need it as a direct
+// Re-export erly-erldist public types so callers do not need it as a direct
 // dependency.
 pub use erly_erldist::{
     Adapter, AdapterWaker, AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag,

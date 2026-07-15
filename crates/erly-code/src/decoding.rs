@@ -253,7 +253,7 @@ pub fn parse_soft_purge_reply(term: Term) -> Result<SoftPurgeResult, CodeError> 
 /// (`parse_module_status_all_reply`), so the caller passes a distinct `call`
 /// label -- for example `"code:module_status/1[list]"` versus the no-arg
 /// form's `"code:module_status/0"`. The label flows into every error variant
-/// so consumers can distinguish which entry point produced the failure.
+/// so callers can distinguish which entry point produced the failure.
 ///
 /// Returns `Ok(vec![])` for an empty list.
 /// Returns `Err(CodeError::BadRpc)` when OTP wraps the reply in a

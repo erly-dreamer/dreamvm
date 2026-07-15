@@ -13,7 +13,7 @@ use erly_types::ParamId;
 /// `A` inside the body resolves to `Param(0)`. A `-spec`'s `when` clause
 /// binds each constraint variable to a fresh id before the inner fun is
 /// lowered, so references inside the fun's args / return resolve to the
-/// same `Param`; the consumer materialising the signature substitutes
+/// same `Param`; the caller materialising the signature substitutes
 /// those params with the constraint bounds.
 ///
 /// Empty when lowering a `-spec` whose only variables come from `when`

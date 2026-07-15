@@ -4,7 +4,7 @@
 //! fall-through for shapes we do not recognise (an unknown built-in
 //! name, a malformed arity, a stray variable) is [`TypeCtx::any`]: this
 //! crate never panics on a type form, so a newer OTP's grammar addition
-//! degrades to `any()` rather than crashing the consumer.
+//! degrades to `any()` rather than crashing the caller.
 
 use std::collections::BTreeSet;
 
@@ -72,14 +72,14 @@ pub fn lower_type_expr(ctx: &TypeCtx, expr: &TypeExpr, scope: &TypeParamScope) -
 /// This contrasts with the bare [`lower_type_expr`]: that entry point has
 /// no module identity, so an unrecognised local type call (a reference to
 /// a user `-type` alias) widens to [`TypeCtx::any`] -- which is wrong for
-/// any consumer that compares types nominally, because an opaque unknown
+/// any caller that compares types nominally, because an opaque unknown
 /// is *not* the top type (`my_type()` is not a supertype of `integer()`).
 /// This entry mints a `ctx.user_type(TypeRef::new(module, name, arity),
 /// args)` for the unresolved call, so two distinct user-type names stay
 /// distinct (incomparable) and the same name stays reflexively equal.
 ///
 /// No type bodies are registered, so the minted `user_type` reference
-/// stays opaque (its body is never unfolded); a consumer that wants alias
+/// stays opaque (its body is never unfolded); a caller that wants alias
 /// resolution registers bodies in the `ctx` before lowering.
 pub fn lower_type_expr_in_module(
     ctx: &TypeCtx,
@@ -494,7 +494,7 @@ fn lower_builtin(
         ("any", 0) | ("term", 0) => ctx.any(),
         ("none", 0) | ("no_return", 0) => ctx.none(),
         // `dynamic()` erases to its bound (`any()`); provenance, if a
-        // consumer wants it, is recovered at the SpecDb layer.
+        // caller wants it, is recovered at the SpecDb layer.
         ("dynamic", 0) => ctx.any(),
 
         // Atoms.
@@ -604,7 +604,7 @@ fn lower_builtin(
 
         // `iolist` / `iodata`: recursive aliases in the `erlang` prelude.
         // Emit a user-type reference into the `erlang` module so a
-        // consumer that registers the prelude bodies resolves them
+        // caller that registers the prelude bodies resolves them
         // transparently; without a registered body the lattice treats
         // the reference as opaque (safe).
         ("iolist", 0) => ctx.user_type(erlang_type_ref("iolist", 0), Vec::new()),

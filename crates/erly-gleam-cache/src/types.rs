@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleInterface {
     /// Module name, e.g. `"gleam/option"`. The cache stores the
-    /// Gleam-side path with `/` separators; consumers that need
+    /// Gleam-side path with `/` separators; callers that need
     /// the BEAM-side `gleam@option` form perform the canonical
     /// rewrite themselves.
     pub name: String,

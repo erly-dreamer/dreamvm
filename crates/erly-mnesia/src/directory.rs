@@ -136,7 +136,7 @@ pub struct DirectoryState {
 /// optional typed [`MnesiaError`] (`dcl_recovery`), whose `Io` variant
 /// wraps a non-clonable `std::io::Error`. Preserving the typed source
 /// chain (per the resilience discipline) takes priority over the
-/// derives, which had no consumer.
+/// derives, which had no caller.
 #[derive(Debug)]
 pub enum TableView {
     RamCopies,

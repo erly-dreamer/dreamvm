@@ -9,14 +9,14 @@ use crate::error::FleetError;
 ///
 /// Built by [`FleetSession::partition_view`](crate::FleetSession::partition_view) from each peer's
 /// `erlang:nodes(connected)` view. `views_by_node` preserves the raw per-peer
-/// `nodes(connected)` output verbatim (so consumers see exactly what each peer
+/// `nodes(connected)` output verbatim (so callers see exactly what each peer
 /// reported); the derived `consensus_set` and `disagreement` treat every
 /// observer as a member of its own view, matching OTP semantics where
 /// `erlang:nodes(connected)` lists every visible or hidden peer *except* self.
 ///
 /// The consensus computation runs over the peers that answered
 /// (`views_by_node`). Peers that failed to answer or were not in `Up` state
-/// are surfaced separately in `unreachable` and `skipped`, so a consumer can
+/// are surfaced separately in `unreachable` and `skipped`, so a caller can
 /// distinguish "node did not answer" from "node answered with a divergent
 /// view." Silently folding non-answering peers into the consensus would
 /// compute agreement over a partial subset and hide a partitioned fleet
@@ -42,7 +42,7 @@ pub struct PartitionView {
     /// Peers that were in `Up` state at survey start but failed to answer
     /// the `nodes(connected)` query (timeout, adapter error, mid-call
     /// disconnect, ...). These contribute *nothing* to `consensus_set` or
-    /// `disagreement`; a consumer inspects this set to tell "node
+    /// `disagreement`; a caller inspects this set to tell "node
     /// unreachable" from "node sees a different cluster." Empty when the
     /// view is built via [`PartitionView::compute`] from constructed input.
     pub unreachable: Vec<(NodeName, FleetError)>,
@@ -87,7 +87,7 @@ impl PartitionView {
     ///
     /// `views_by_node` drives the consensus / disagreement computation
     /// exactly as in [`PartitionView::compute`]; `unreachable` and `skipped`
-    /// are carried verbatim so a consumer can tell a non-answering peer from
+    /// are carried verbatim so a caller can tell a non-answering peer from
     /// a divergent one. A partition diagnostic that ignored the
     /// non-answering peers would compute a falsely-confident consensus over a
     /// partial subset.

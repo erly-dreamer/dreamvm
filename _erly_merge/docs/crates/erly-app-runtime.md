@@ -33,7 +33,7 @@ typed reply shapes, the typed key enum, and the codec error
 type. Pure functions over `erly_etf::Term`; no I/O, no
 connection management, no `Adapter`.
 
-Two consumer profiles compose against this surface:
+Two caller profiles compose against this surface:
 
 - **Live**: `erly-app-runtime-blocking::AppRuntimeClient` owns a
   `erly-erldist-blocking` adapter, calls these encoders, drives
@@ -43,12 +43,12 @@ Two consumer profiles compose against this surface:
 - **Sans-io**: `erly-cluster::app` calls these encoders + a
   `ReplyParser` wrapped around these decoders to build its own
   `(PendingId, DistMessage, ReplyParser<T>)` triple, letting the
-  consumer drive the round trip. Tool builders that need to
+  caller drive the round trip. Tool builders that need to
   multiplex RPC with trace events use that path.
 
 ADR 0017 split this crate from a previously-conflated shape
 (codec + live client in one layer-5 crate) so the sans-io
-property of consumers like `erly-cluster` is preserved by
+property of callers like `erly-cluster` is preserved by
 construction at the dep-graph level.
 
 References:
@@ -391,7 +391,7 @@ adversarial-input expectations.
 ## Performance budget
 
 - **Workload.** Encoder + decoder calls are microseconds of
-  work each; live consumers serialize many calls per session
+  work each; live callers serialize many calls per session
   but the BIF round-trip dominates total cost.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger
@@ -470,13 +470,13 @@ foundation-tier for the application-BIF codec.
 - **Closed `ApplicationKey` enum at v0.1.** Thirteen typed
   variants cover the OTP `.app` resource catalogue. Vendor /
   long-tail keys land in `AppKeys::other` from `get_all_key`
-  without forcing the consumer through an escape hatch.
+  without forcing the caller through an escape hatch.
 - **`Option<Option<T>>` for `mod_callback` / `start_phases`.**
   The outer `Option` is "not present in the reply"; the inner
   `Option` is "present but degenerate." Two distinct
   observable states; flattening them would lose information
   the OTP wire carries.
 - **Re-export sans-io types from `-live`.** Live-client
-  consumers do not need a direct dep on this crate just to
+  callers do not need a direct dep on this crate just to
   name `ApplicationEntry` etc. -- the `-live` sibling
   re-exports per ADR 0017's API-stability commitment.

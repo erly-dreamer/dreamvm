@@ -5,7 +5,7 @@
 //! construction time and answers offset <-> (line, column) queries in O(log n).
 //!
 //! Both line and column numbers are **1-based**. Column is measured in UTF-8
-//! bytes, not Unicode codepoints or UTF-16 code units. LSP consumers that need
+//! bytes, not Unicode codepoints or UTF-16 code units. LSP callers that need
 //! UTF-16 column widths must apply their own transformation.
 
 /// A half-open byte range `[start, end)` within a source file.
@@ -37,7 +37,7 @@ impl ByteRange {
 /// A 1-based line / 1-based column position.
 ///
 /// Column is measured in UTF-8 bytes within the line (not codepoints, not
-/// UTF-16). LSP consumers must apply their own column-width conversion.
+/// UTF-16). LSP callers must apply their own column-width conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineColumn {
     /// 1-based line number.

@@ -110,21 +110,21 @@ pub use erly_erldist::AsyncAdapter;
 pub use error::EprofTokioClientError;
 
 // Re-export EprofScope and EprofPattern from the blocking sibling so
-// consumers need only one dep for the live client and its argument
+// callers need only one dep for the live client and its argument
 // vocabulary.
 pub use erly_eprof_blocking::{EprofPattern, EprofScope, PatternArity, PatternPart};
 
-// Re-export erly-eprof public types so consumers get the full typed
+// Re-export erly-eprof public types so callers get the full typed
 // output without needing a direct dep on erly-eprof.
 pub use erly_eprof::{
     EprofAnalysis, EprofError, EprofMfa, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

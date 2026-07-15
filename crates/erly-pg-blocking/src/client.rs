@@ -49,7 +49,7 @@ impl<A: Adapter> PgClient<A> {
     ///
     /// Use this when sharing an existing adapter across multiple BIF
     /// families or wiring a non-default transport (TLS, bespoke). It
-    /// bypasses [`PgClient::connect`] when the consumer already holds
+    /// bypasses [`PgClient::connect`] when the caller already holds
     /// an authenticated `(adapter, rpc, peer_info)` triple; chain
     /// several client constructors on a single connection without
     /// re-running EPMD lookup + dist handshake. Also the entry point

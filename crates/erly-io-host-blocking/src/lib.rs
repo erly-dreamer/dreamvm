@@ -9,7 +9,7 @@
 //! and a [`handle_mailbox_event`] helper that lifts a blocking
 //! [`MailboxEvent`] into a [`SubstrateEvent`] and dispatches it to the host.
 //!
-//! Bring-your-own-substrate consumers link [`erly_io_host_core`] directly.
+//! Bring-your-own-substrate callers link [`erly_io_host_core`] directly.
 //!
 //! ## Quick start
 //!
@@ -88,7 +88,7 @@ use erly_node_substrate::SubstrateEvent;
 /// An io_protocol group-leader host bound to the blocking `Node`'s mailbox type.
 ///
 /// This is a concrete type alias over
-/// `erly_io_host_core::IoHost<erly_node_blocking::Mailbox, S>`. Consumers
+/// `erly_io_host_core::IoHost<erly_node_blocking::Mailbox, S>`. Callers
 /// use this alias rather than the generic form; the mailbox type parameter
 /// is hidden at the bridge tier.
 pub type IoHost<S> = erly_io_host_core::IoHost<erly_node_blocking::Mailbox, S>;

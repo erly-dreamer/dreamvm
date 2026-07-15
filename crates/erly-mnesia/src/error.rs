@@ -83,7 +83,7 @@ pub enum MnesiaError {
         source: erly_dets::DetsError,
     },
 
-    /// Consumer asked for a table that does not appear in the
+    /// Caller asked for a table that does not appear in the
     /// schema.
     #[error("unknown table: `{name}`")]
     UnknownTable { name: Atom },

@@ -212,11 +212,11 @@ impl Item {
     /// Every unit variant of [`Item`], in declaration order.
     ///
     /// Excludes the parameterized [`Item::DictionaryKey`] because it
-    /// requires a per-call `Term` argument; consumers wanting
+    /// requires a per-call `Term` argument; callers wanting
     /// dictionary-key queries mix them into a custom `Vec<Item>`.
     ///
     /// This is the authoritative source for "every process_info key the
-    /// codec knows about". Consumers (e.g. `erly-cluster::ProcessInfoKeys::all`)
+    /// codec knows about". Callers (e.g. `erly-cluster::ProcessInfoKeys::all`)
     /// delegate here so that adding a new variant to `Item` does not
     /// silently leave them out.
     pub fn all_unit_variants() -> &'static [Item] {

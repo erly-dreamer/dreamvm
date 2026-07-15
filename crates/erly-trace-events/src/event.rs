@@ -107,7 +107,7 @@ pub enum Tracee {
 /// values only; the derived impl orders enum variants by declaration
 /// order (NowStyle < Monotonic < StrictMonotonic) for collections
 /// that need a total order, but mixing variants in a single sorted set
-/// is generally a consumer bug.
+/// is generally a caller bug.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Timestamp {
@@ -628,7 +628,7 @@ pub enum ReceiveMessage {
     /// Wire shape was `{trace, Pid, 'receive', timeout}` with no
     /// 5th-element discriminator. Fundamentally ambiguous: either a
     /// real `Pid ! timeout` consumption from a trace captured without
-    /// the match-spec setup, or an after-N timeout branch. Consumer
+    /// the match-spec setup, or an after-N timeout branch. Caller
     /// applies policy (count separately, treat as timeout).
     UndiscriminatedTimeoutAtom,
 }

@@ -1,7 +1,7 @@
 //! Parse error types for `erly-erl-term`.
 //!
 //! Every public error carries a source position (`line`, `col`, both 1-indexed)
-//! and a typed [`ParseErrorKind`] so consumers can branch on the failure mode
+//! and a typed [`ParseErrorKind`] so callers can branch on the failure mode
 //! without string-matching.
 
 use thiserror::Error;

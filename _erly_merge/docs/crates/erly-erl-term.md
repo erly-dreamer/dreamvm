@@ -13,7 +13,7 @@ of source bytes (UTF-8 only; latin-1 deferred -- see Out of scope); output
 is one or more `erly_etf::Term` values, the same value type
 the rest of the erly ecosystem already speaks. The crate
 decides nothing about what the terms *mean*; it surfaces the
-canonical Erlang shape so consumers (`erly-appup`,
+canonical Erlang shape so callers (`erly-appup`,
 `erly-relup`, `erly-release`, the anticipated
 `erly-app-resource`) can hand the result to their existing
 `from_term` entry points.
@@ -21,7 +21,7 @@ canonical Erlang shape so consumers (`erly-appup`,
 This is the foundation crate the phase-6 trio (erly-appup,
 erly-relup, erly-release) named as the forcing function for
 their deferred `from_source_bytes` paths. With four confirmed
-consumers (those three plus the anticipated `erly-app-
+callers (those three plus the anticipated `erly-app-
 resource`), the scope is fully earned.
 
 Reference: `lib/stdlib/src/erl_parse.yrl` (the canonical
@@ -61,7 +61,7 @@ pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError>;
 Erlang term source file: valid UTF-8 whose first non-whitespace character
 (after skipping comments) is a legal term starter (`{`, `[`, `"`, `'`, a
 digit, `$`, `<`, `-`, `#`, or a lowercase letter). This is a **weak
-probe** -- consumers must run it last, after all binary-format probes.
+probe** -- callers must run it last, after all binary-format probes.
 Never panics; no allocation. Per ADR 0018.
 
 `parse_terms` is the general form: parses zero or more
@@ -80,7 +80,7 @@ content with typed errors.
 The output `Term` is `erly_etf::Term` -- the same value the
 ETF decoder produces. No new term type. This is the
 load-bearing decision: a single canonical term shape across
-the workspace means consumers do not need to convert between
+the workspace means callers do not need to convert between
 "source-parsed terms" and "ETF-decoded terms" before passing
 to `from_term`.
 
@@ -132,7 +132,7 @@ The ETF variants this crate does **not** produce:
 - `Term::Reference`, `Term::Pid`, `Term::Port`,
   `Term::ExternalFun`, `Term::NewFun`, `Term::Export`,
   `Term::BitBinary` -- runtime-only or non-source-form
-  values. A consumer encountering these in a real `.appup` or
+  values. A caller encountering these in a real `.appup` or
   `.rel` would be a build-pipeline bug or a synthetic input
   outside `file:consult/1`'s acceptable surface.
 
@@ -182,7 +182,7 @@ counter starts at 1; `col` starts at 1.
 boundary: records (`#name{}`), variables (`_X`, `Var`),
 expressions (`1 + 2`), function calls. These are
 syntactically valid Erlang but not term-source; a parser that
-silently accepts them would mask consumer bugs.
+silently accepts them would mask caller bugs.
 
 `BadMapKeyDuplicate` fires when a `#{...}` literal contains
 the same key twice. Per `erl_parse:parse_term/1`'s behaviour
@@ -190,7 +190,7 @@ the same key twice. Per `erl_parse:parse_term/1`'s behaviour
 the last value wins. v0.1 surfaces them as a typed error,
 matching the conservative "don't paper over a foot-gun" stance
 the rest of erly takes; the lenient mode lands as a
-configuration switch if a consumer surfaces a need.
+configuration switch if a caller surfaces a need.
 
 ### Pretty-printer
 
@@ -221,7 +221,7 @@ printer is not the bar.
 - **Erlang expressions.** Parsing `1 + 2`, `case ... of`,
   function calls, and the full statement-level surface is not
   in scope. That's `erly-erl-source` (anticipated, layer 2)
-  if a consumer ever wants it. We parse only the term-source
+  if a caller ever wants it. We parse only the term-source
   subset that `file:consult/1` accepts.
 - **Records.** `#name{f1 = 1}` is part of the `erl_parse`
   grammar but requires `-record(...)` definitions to lift
@@ -257,9 +257,9 @@ printer is not the bar.
   `parse_term(b"#{a => 1, a => 2}")` succeeds, last value
   wins (matching OTP's `erl_parse:parse_term/1`). Engineering
   reason: making the parser permissive by default papers over
-  a foot-gun consumers should know about. v0.1 surfaces
+  a foot-gun callers should know about. v0.1 surfaces
   duplicate keys as a typed error; a `parse_terms_lenient`
-  variant lands when a real consumer surfaces a need.
+  variant lands when a real caller surfaces a need.
 - **`erlang:abs(-2147483648)`-class integer-min boundary.**
   Tool-builder test: a literal `-2147483648` parses correctly
   even though `2147483648` overflows `i32`. Engineering
@@ -284,7 +284,7 @@ printer is not the bar.
   `%% coding: utf-8` directive at the top. Modern tooling
   (rebar3, Mix) emits UTF-8. v0.1 accepts UTF-8 only and
   surfaces non-UTF-8 input as `InvalidUtf8`. Latin-1 mode
-  lands when a real-world consumer surfaces a fixture this
+  lands when a real-world caller surfaces a fixture this
   rejects.
 - **`utf16` and `utf32` binary segment specifiers.** v0.1
   rejects `<<X/utf16>>` and `<<X/utf32>>` with
@@ -293,14 +293,14 @@ printer is not the bar.
   depend on endianness flags), which warrants an `encoding_rs`
   dep evaluation or hand-rolled conversion in its own focused
   commit. `file:consult/1` files rarely use these specifiers
-  in practice; surfaces when a real consumer hits the gap.
+  in practice; surfaces when a real caller hits the gap.
 - **Non-byte-aligned binary segment sizes.** v0.1 rejects
   segments where `size_bits % 8 != 0` (e.g. `<<X:3>>`).
   Engineering reason: bit-precision tracking through the term
   tree adds modelling cost (`Term::Binary` would need to carry
   sub-byte trailing bits, or a new `Term::Bitstring` variant).
   `file:consult/1` files rarely carry non-byte-aligned
-  binaries; surfaces when a real consumer hits the gap.
+  binaries; surfaces when a real caller hits the gap.
 - **`signed`, `little`, and `native` binary segment
   specifiers.** v0.1 rejects `<<X/signed>>`, `<<X/little>>`,
   and `<<X/native>>` with `BadBinarySegment` (only `big`,
@@ -312,7 +312,7 @@ printer is not the bar.
   path and reconciling them with explicit sizes, which warrants
   its own focused commit. Same framing as `utf16` / `utf32`
   above: `file:consult/1` files rarely use these specifiers;
-  surfaces when a real consumer hits the gap.
+  surfaces when a real caller hits the gap.
 
 ## Definition of done for v0.1
 
@@ -331,7 +331,7 @@ printer is not the bar.
   successfully and produce term values that match the ETF
   blobs the existing probe escripts emit. This is the
   primary correctness gate -- the foundation crate must
-  successfully parse what its three consumers' tests produce.
+  successfully parse what its three callers' tests produce.
 - Differential oracle (ADR 0008): probe escript runs
   `file:consult/1` over a curated input set and emits the
   resulting terms as ETF; our parser's output, encoded back
@@ -385,9 +385,9 @@ boundary.
   pass over bytes; parser is a recursive-descent walk over
   tokens; both are `O(n)` in input size.
 - Benchmarks: not earned at v0.1. The crate is not in any
-  hot loop; consumers parse one source file per artefact per
+  hot loop; callers parse one source file per artefact per
   analysis pass. If a future incremental analyzer or LSP-
-  shaped consumer surfaces a perf concern, reconsider.
+  shaped caller surfaces a perf concern, reconsider.
 
 ## Test strategy
 
@@ -401,7 +401,7 @@ boundary.
   malformed input.
 - **Real-fixture round-trip.** `tests/realfixture.rs`
   (2 tests). Decode every committed `.appup` / `.relup` /
-  `.rel` fixture from the three consumer crates; assert the
+  `.rel` fixture from the three caller crates; assert the
   resulting `Term` matches the ETF blob the existing probe
   escripts produce.
 - **Differential oracle.** `cargo xtask gen-erl-term-oracle`
@@ -422,7 +422,7 @@ boundary.
   (bare atom, quoted atom, integer, float, tuple, list,
   binary, multi-term file); negative cases for 22 binary
   formats confirming probe returns false and does not
-  conflict with other binary-format probes. Consumers must
+  conflict with other binary-format probes. Callers must
   run this probe last, after all binary-format probes, per
   the ADR 0018 contract.
 - **No fuzz target at v0.1.** A targeted fuzz harness over
@@ -450,9 +450,9 @@ bounds-checked by a preceding guard (peek/match/length-check).
    workspace settles on a canonical map-equality semantics
    for `Term`. Track in plan.md *Open questions*; revisit
    when `erly-etf` surfaces a forcing function (likely a
-   second consumer of `Term::Map` beyond erly-erl-term).
+   second caller of `Term::Map` beyond erly-erl-term).
 2. **Latin-1 source bytes.** Documented as deferred above.
-   If a consumer ships a `.appup` written in latin-1, add a
+   If a caller ships a `.appup` written in latin-1, add a
    `parse_terms_with_encoding` entry that takes an explicit
    encoding hint.
 3. **Long-string handling.** The parser always emits
@@ -481,18 +481,18 @@ Three load-bearing decisions:
   live once. `erly-etf::Term` is the canonical Erlang term
   shape across the workspace; reusing it for source-parsed
   terms means `erly-appup`'s `from_term`, etc. just compose.
-  A parallel `SourceTerm` would force every consumer to
+  A parallel `SourceTerm` would force every caller to
   convert -- pure waste.
 - **Source positions in errors, but not in Terms.** Errors
-  carry `line` / `col` because they are the consumer-visible
+  carry `line` / `col` because they are the caller-visible
   diagnostic surface. Successful `Term` values have no source
   positions because `erly-etf::Term` has no `Anno` field --
   that's a recurring decision back through ADR 0004 and the
   by-design entry on Anno asymmetry. Adding source positions
   to terms would require either a wrapper (pure waste, every
-  consumer pays for what most don't use) or a parallel
+  caller pays for what most don't use) or a parallel
   `Term` shape (rejected per ADR 0004). v0.1 keeps positions
-  in errors only; consumers wanting positional diagnostics
+  in errors only; callers wanting positional diagnostics
   for *valid* terms re-tokenise the input themselves.
 - **Format-crate, not view-crate.** ADR 0008's oracle
   discipline applies in full per ADR 0010's criterion: this

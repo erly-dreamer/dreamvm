@@ -6,7 +6,7 @@
 Sans-io trait crate. `erly-node-blocking` and `erly-node-tokio` both
 implement it (the tokio node via `NodeSubstrateGuard<'a>`). Host crates
 (layer 8) compose against the trait so they can target either runtime
-without a recompile of consumer code. Cross-substrate behaviour is
+without a recompile of caller code. Cross-substrate behaviour is
 pinned by `erly-node-substrate-conformance::run_all`.
 
 **Layer:** 6 (sans-io trait crate; below `erly-node-{blocking,tokio}`
@@ -18,7 +18,7 @@ graph in `crates/xtask/src/main.rs::layer_map` at build time).
 `Atom`, `NodeName`, `MonitorTarget`), `erly-etf` (`Term` for message /
 reason payloads), and `erly-erldist` -- the wire-level `NodeDownReason`
 maps into [`NodeDownCause`](src/events.rs) via `From` so the node-tier
-boundary lowers the wire reason to the consumer-facing event without
+boundary lowers the wire reason to the caller-facing event without
 forcing each Node crate to duplicate the mapping. (`erly-erldist`
 itself is sans-io; no runtime crosses this seam.) No `erly-node-*`, no
 runtime (`tokio` / threads / `nix`). Sans-io per ADR 0002.
@@ -33,7 +33,7 @@ The seam ADR 0034 introduces: a single **sans-io** trait,
 concrete `&mut Node`. It is *sans-io applied to the process substrate*
 -- the trait exposes only the **non-blocking** operations the host
 logic performs (spawn, send, monitor, link, exit, register, timers,
-reply); **all *waiting* is driver-supplied** (the consumer polls its own
+reply); **all *waiting* is driver-supplied** (the caller polls its own
 substrate and feeds events into the host). The trait carries no `recv`,
 no `poll(timeout)`, no `await`.
 
@@ -43,7 +43,7 @@ Three runtime shapes implement it from one synchronous definition:
   trait ops are direct `NodeCore` (`Rc<RefCell<…>>`) mutations.
 - `erly-node-tokio` -- the trait is implemented on
   `NodeSubstrateGuard<'a>` (wraps `tokio::sync::MutexGuard<'a, NodeCore>`),
-  returned by `Node::substrate().await`. The consumer awaits the lock in
+  returned by `Node::substrate().await`. The caller awaits the lock in
   its drive loop; trait ops are then sync mutations on the guard.
   The `await` lives in `Node::substrate()`, never behind a trait method,
   so the sync trait suffices unchanged.
@@ -53,11 +53,11 @@ Three runtime shapes implement it from one synchronous definition:
   the impl charges reductions / yields *inside itself*, invisible to
   the host.
 
-The host crate is the consumer; this crate is the contract. A
+The host crate is the caller; this crate is the contract. A
 BYO-runtime gets erly's supervisor / gen_server / pg / global / code /
 io / net_kernel / erpc host-service logic for free by implementing this
 one trait (the host-tier analogue of ADR 0029's "what the BYO-scheduler
-consumer gets for free" at the codec tier).
+caller gets for free" at the codec tier).
 
 ## Scope
 
@@ -148,7 +148,7 @@ API in `docs/crates/erly-node-blocking.md`):
 
 - **gen_call reply** (non-blocking):
   - `reply_gen_call(&mut self, envelope: &GenCallEnvelope, reply: Term)
-    -> Result<(), Self::Error>`. Deferred replies are consumer-controlled
+    -> Result<(), Self::Error>`. Deferred replies are caller-controlled
     (ADR 0023): a worker thread hands the `Send` `GenCallEnvelope` back to the
     owning thread, which replies via this `&mut self` op. No `Send + Sync` node
     reply handle is on the trait -- the ADR-0023 `NodeReplyHandle` mechanism was
@@ -183,7 +183,7 @@ API in `docs/crates/erly-node-blocking.md`):
     (`io_lib:get_until` driving an arbitrary tokenizer such as `erl_scan:tokens`)
     yield its single loaded-bytecode apply step to a VM-backed substrate without
     forking the tokenizer. Must not block; one apply outstanding per device. Only
-    a substrate that hosts a BEAM VM (the consumer, a test mock) can honour it; a
+    a substrate that hosts a BEAM VM (the caller, a test mock) can honour it; a
     Rust-side participant with no VM (`erly-node-blocking`, `erly-node-tokio`)
     returns a typed error, and is never driven with a `get_until` request. The
     re-delivery wire shape `{'$file_io_apply_result', Token, Result}` is built by
@@ -218,7 +218,7 @@ API in `docs/crates/erly-node-blocking.md`):
   `NodeDownCause` onto a term so the host stays decoupled from any one
   substrate's error model. The trait specifies the *event type* the host
   handles; it does NOT own a blocking `recv` that produces them. The
-  consumer's loop produces events (by blocking, awaiting, or yielding on
+  caller's loop produces events (by blocking, awaiting, or yielding on
   its own substrate) and hands them to the host's `handle_event`. This is
   the load-bearing line: keeping the wait in the driver is what lets one
   sync trait serve all three runtimes.
@@ -251,7 +251,7 @@ API in `docs/crates/erly-node-blocking.md`):
   *The `erly-supervisor-host-blocking` retrofit (ADR 0034, second host) forced
   NO new trait or `SubstrateEvent` extension.* Despite being "the hard one"
   (its synchronous shutdown blocked on a `Mailbox::recv`), the resolution was a
-  consumer-side state-machine inversion -- send the exit via the existing
+  caller-side state-machine inversion -- send the exit via the existing
   `exit` op, record the awaited child, complete on the fed-in
   `SubstrateEvent::MonitorDown` -- composing only ops already on the seam
   (`exit` / `monitor` / `demonitor` / `spawn_local`) and events already in the
@@ -281,7 +281,7 @@ API in `docs/crates/erly-node-blocking.md`):
   supervisor) and not derivable from its own pid (unlike pg, which has a
   self_pid; the global host holds none -- it is a pure registry). They are
   coarse, non-blocking, OTP-faithful, and trivially answerable by a foreign
-  substrate (the consumer checks its process table / node identity), so they fit the
+  substrate (the caller checks its process table / node identity), so they fit the
   trait's character. *(Alternative weighed and rejected for `is_local_pid`: a
   bare `SendTarget::Pid(pid)` that lets the substrate route local-vs-remote
   internally -- `Node::send` already recomputes that from the pid -- would dodge
@@ -312,7 +312,7 @@ API in `docs/crates/erly-node-blocking.md`):
   `NodeSubstrateGuard<'a>` (a `tokio::sync::MutexGuard<'a, NodeCore>` wrapper)
   and adopts the event model (dropping its own `SpawnHandler` / `SpawnDecision` /
   `NodeReplyHandle` / `NodeConfig::spawn_handler`). The sync trait served the
-  `Arc<Mutex<NodeCore>>` async node unchanged -- the consumer awaits the lock in
+  `Arc<Mutex<NodeCore>>` async node unchanged -- the caller awaits the lock in
   `Node::substrate()` and then calls sync ops on the guard. This closes the
   temporary blocking/tokio asymmetry the ADR 0035 Consequences section flagged,
   and is the strongest seam-validation signal to date: the sync trait predicted
@@ -356,7 +356,7 @@ API in `docs/crates/erly-node-blocking.md`):
     `SystemMessage` variant (`GetStatus`, `GetState`, `Resume`,
     `Suspend`, etc.). `{debug, What}` envelopes route into a typed
     `DebugCmd` per `sys.erl:debug_cmd/2` (`sys.erl:1025-1070`). Available
-    to consumers that have already unpacked the outer envelope.
+    to callers that have already unpacked the outer envelope.
   - `monitor_target_to_term(target: &MonitorTarget, node: &NodeName) -> Term`
     -- encodes a `MonitorTarget` to its dist wire-format `Term` (pid
     for `Process`, `{name, node}` 2-tuple for named targets). Used by
@@ -373,7 +373,7 @@ API in `docs/crates/erly-node-blocking.md`):
     `Pid(Pid)` for a pid-target monitor, `Name { name, node }` for a
     name-target monitor per `erl_proc_sig_queue.c:4946-4960` and
     `erlang.erl:4546-4560`. Replaces the prior raw `Term` shape on
-    `SubstrateEvent::MonitorDown.target` so consumers pattern-match the
+    `SubstrateEvent::MonitorDown.target` so callers pattern-match the
     two cases without re-decoding the wire tuple. `to_term()` renders
     back to the wire `Term` for inclusion in the canonical
     `{'DOWN', MonitorRef, process, Object, Reason}` 5-tuple.
@@ -393,7 +393,7 @@ API in `docs/crates/erly-node-blocking.md`):
 - **The VM / scheduler hot path** (out-of-domain). Instruction
   dispatch, the reduction loop, term packing, GC -- those never cross
   this seam. The substrate impl may *charge* reductions inside an op,
-  but the loop itself is the consumer's, untouched.
+  but the loop itself is the caller's, untouched.
 - **Wire encoding / dist protocol** (out-of-domain; that is
   `erly-erldist` and the Node crates). The trait is above the wire:
   `send` takes a `SendTarget` + `Term`, not bytes.
@@ -403,7 +403,7 @@ API in `docs/crates/erly-node-blocking.md`):
   already-connected peers the substrate exposes.
 - **`async` trait variants** (out-of-domain per ADR 0034's
   alternatives): an async `NodeSubstrate` would force a function-colour
-  split and defeat the cooperative-scheduler consumer. One sync trait.
+  split and defeat the cooperative-scheduler caller. One sync trait.
 - **Salsa, tokio, threads** (ADR 0002 / 0003 -- sans-io trait crate).
 
 ## Design notes
@@ -414,8 +414,8 @@ The adapter tier (`erly-erldist`) needs the `trait-variant`
 sync-vs-async split because *its* operations (`send` / `poll` over a
 socket) intrinsically wait on I/O. `NodeSubstrate` operations do not
 wait: they are state mutations against an in-process structure. The
-only thing that waits is the consumer's outer loop, and that loop is the
-consumer's own code, not a trait method. So the function-colour problem
+only thing that waits is the caller's outer loop, and that loop is the
+caller's own code, not a trait method. So the function-colour problem
 never arises here, and a single sync trait is correct for the blocking,
 tokio, and yielding drivers alike. This is the core asymmetry between
 this crate and `erly-erldist`'s adapter traits.
@@ -436,9 +436,9 @@ default.
 
 Every op is called single-threaded on the substrate-owning thread,
 matching both `erly-node-blocking`'s `!Send` `Rc<RefCell<…>>` model and
-the consumer's single-scheduler-per-node model. The trait therefore forces no
+the caller's single-scheduler-per-node model. The trait therefore forces no
 locking the concrete path did not already pay. Deferred replies are
-consumer-controlled (ADR 0023): a worker thread hands the reply back to the
+caller-controlled (ADR 0023): a worker thread hands the reply back to the
 owning thread (the `Send` `GenCallEnvelope` for a gen_call, or a spawn-request
 ref) which replies via the `&mut self` op. No `Send + Sync` node reply handle is
 needed -- the ADR-0023 `NodeReplyHandle` mechanism was superseded by the event
@@ -456,7 +456,7 @@ The timer surface adds exactly **two** ops and **zero** new
   `send_after`-shaped one. No `SubstrateEvent::TimerFired`: one delivery
   channel, no special case, and the trait stays sans-io because the wheel
   and the monotonic clock live entirely substrate-side. The trait only
-  **names** the contract; it owns no engine (the consumer already ships a
+  **names** the contract; it owns no engine (the caller already ships a
   complete per-scheduler `TimerWheel`, and the two ops travel its
   existing `HostOp` push/drain path to the owner's home-scheduler wheel).
 
@@ -472,8 +472,8 @@ The timer surface adds exactly **two** ops and **zero** new
   where each non-VM impl hand-returns its own `ApplyUnsupported` variant):
   timers land as an **additive amendment**, so a default keeps every
   existing impl -- `erly-node-blocking`, `erly-node-tokio`, the
-  conformance stub, and the consumer's the consumer substrate -- compiling
-  unmodified. Errors-as-values at the boundary: a consumer that needs
+  conformance stub, and the caller's the caller substrate -- compiling
+  unmodified. Errors-as-values at the boundary: a caller that needs
   timers probes `is_unsupported()` and falls back rather than crashing.
 
 - **`cancel_timer`'s read-back follows OTP.** `Some(remaining_ms)` for a
@@ -492,7 +492,7 @@ supported path). The delivery / cancel-timing / cancel-after-fire
 semantics are exercised against the stub's deterministic wheel in
 `erly-node-substrate-conformance`'s `tests/timer_delivery.rs`.
 
-**Follow-on (LANDED in `erly-genserver-core`):** the consumer half --
+**Follow-on (LANDED in `erly-genserver-core`):** the caller half --
 wiring `{noreply, State, Timeout}` / `{reply, Reply, State, Timeout}` /
 `{ok, State, Timeout}` onto these two ops (arm a wrapped timer to self on
 return, cancel on the next delivered event, filter a stale timeout message
@@ -624,7 +624,7 @@ drifting (a `normal`-from-link drift bug already shipped on the tokio side and
 was caught only by review). The differential is the top design follow-up in
 `plan.md`: extend the spike's `differential.rs` to the exit/link/monitor surface,
 add the tokio node as a subject, factor the scenarios as a reusable battery so
-a consumer can run them post-v0.5, and graduate it out of the `-spike` crate.
+a caller can run them post-v0.5, and graduate it out of the `-spike` crate.
 
 ## Runtime stance
 
@@ -642,7 +642,7 @@ de-risking spike (since graduated to `erly-node-substrate-conformance`):
    types (`SendTarget`, `LinkTarget`, `GenCallEnvelope`, `GenCallTag`, plus
    `GenCallEnvelope::try_from_term`) now live in
    `erly-node-substrate::value_types`; `erly-node-blocking` `pub use`s them
-   so existing consumer import paths (`erly_node_blocking::SendTarget`,
+   so existing caller import paths (`erly_node_blocking::SendTarget`,
    etc.) keep working unchanged. One canonical definition, no identity fork
    (ADR 0004). The node-internal `system`-message tag decoder and the
    `alias`-atom helper stayed in `erly-node-blocking` -- they are node
@@ -651,7 +651,7 @@ de-risking spike (since graduated to `erly-node-substrate-conformance`):
    *Resolved: both -- they are not exclusive.* `Mailbox` stays an
    associated type the host treats opaquely (the handle a spawned local
    pid owns), and the inbound side is the `SubstrateEvent` event-feed
-   contract: the consumer's drive loop reads its own substrate and feeds
+   contract: the caller's drive loop reads its own substrate and feeds
    `SubstrateEvent`s into the host's event handler. The trait owns no
    `recv`. The spike's `EchoHost::handle_event(&mut S, SubstrateEvent)`
    confirmed this composes naturally over both `Node` and the stub.

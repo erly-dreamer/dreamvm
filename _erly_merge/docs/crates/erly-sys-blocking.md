@@ -26,7 +26,7 @@ layer 4); this crate owns the connection-driving wrapper:
   this crate is layer 5); `Node::start_sys_blocking` borrows a
   real local pid from the Node's `ProcessRegistry`, wires this
   client to the Node-owned adapter, and returns
-  `(SysClient, Pid)` so the consumer can `recv` on the mailbox.
+  `(SysClient, Pid)` so the caller can `recv` on the mailbox.
   See *Identity sources* below.
 - Six typed methods, one per BIF (`get_status`, `get_state`,
   `log`, `statistics`, `suspend`, `resume`), each of which
@@ -62,16 +62,16 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   `LocalCaller`. The pid is never registered with any peer,
   serves only as the originator-slot value the wire format
   demands, and inherits the `block_call` Gleader divergence
-  (see `docs/by-design.md`). Mode-A initiator-only consumers
+  (see `docs/by-design.md`). Mode-A initiator-only callers
   with no `erly-node-blocking` use this path. This is the only
   constructor shipping today.
 
 - **Node-bound** (`Node::start_sys_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025). When a
-  consumer is running a `erly_node_blocking::Node`, the Node-bound
+  caller is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
-  pid to the consumer so they can `recv` on the mailbox.
+  pid to the caller so they can `recv` on the mailbox.
   Reply routing lands in a real mailbox; `group_leader:
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
@@ -86,7 +86,7 @@ was used.
 
 This crate adds no new BIF coverage beyond `erly-sys` -- it is
 the I/O adapter for the codec, plus a re-export of the codec's
-public surface so consumers do not need a second dep just to
+public surface so callers do not need a second dep just to
 name the codec types (see "What this crate adds" below). The
 full BIF coverage, behavioural guarantees, type rationale,
 performance budget, test strategy, and design notes live in
@@ -98,7 +98,7 @@ What this crate adds on top of the codec:
 - The `SysClient` type and its `connect` constructor.
 - `with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self` --
   non-connecting constructor; used by tests with `MockAdapter` and by
-  consumers that bring their own pre-established adapter (TLS, bespoke
+  callers that bring their own pre-established adapter (TLS, bespoke
   transport).
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
@@ -114,7 +114,7 @@ What this crate adds on top of the codec:
   blocking error during `?` propagation.
 - A re-export of the codec's public surface (`LogFlag`,
   `StatisticsFlag`, `TermDescription`, the parse / encode
-  functions, etc.) so consumers compose against this crate alone
+  functions, etc.) so callers compose against this crate alone
   without pulling `erly-sys` as a second dep (the ADR 0017
   API-stability commitment).
 
@@ -217,14 +217,14 @@ the live-node blocking family.
 1. **Connection re-use across multiple `XLive` families.** A
    tool builder driving cluster-style queries across multiple
    BIF families currently builds one `XLive` per family. A
-   shared-connection abstraction earns its place when a consumer
+   shared-connection abstraction earns its place when a caller
    surfaces multi-wrapper composition; not earned at v0.1.
 2. **Process-walk composition.** Given a `which_children` result
    from `erly-supervisor-blocking`, walking each child pid through
    `SysClient::get_status` is a natural composition. A helper
    that takes `&[Pid]` and returns `Vec<SysStatus>` would
    amortise some setup cost. Earns its place when a
-   cluster-explorer or HCR-safety consumer surfaces a concrete
+   cluster-explorer or HCR-safety caller surfaces a concrete
    walk need.
 3. **Realotp choice of target gen_server.** `code_server` is
    used because it is always present and has a non-trivial
@@ -282,7 +282,7 @@ Foundation primitives this blocking crate composes with:
 
 This crate's read-only BIFs install no peer-side state, so the
 `erly-anchor` cleanup-on-disconnect pattern is not relevant
-for `SysClient` itself. A consumer that wires `sys:log(_, true)`
+for `SysClient` itself. A caller that wires `sys:log(_, true)`
 or `sys:statistics(_, true)` (currently out of scope -- both
 mutate the target gen_server's debug flags) would want anchor
 to ensure the flag is cleared on disconnect.

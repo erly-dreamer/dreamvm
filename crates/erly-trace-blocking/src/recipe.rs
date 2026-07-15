@@ -208,7 +208,7 @@ pub struct Limits {
     pub max_duration: Option<Duration>,
     /// Read timeout per `next_event` call. Bounded so a quiet node
     /// does not hang the iterator past `max_duration`. `None` is
-    /// allowed for advanced consumers; pairing `max_duration: Some(_)`
+    /// allowed for advanced callers; pairing `max_duration: Some(_)`
     /// with `read_timeout: None` is permitted but `read_timeout` MUST
     /// NOT exceed `max_duration` when both are set (see
     /// [`Limits::validate`]).
@@ -360,7 +360,7 @@ pub fn encode_stop_call() -> RpcEnvelope {
 /// For the after-N timeout branch, ERTS passes `am_clock_service` as
 /// the from-arg; Node surfaces as the atom `clock_service`. For real
 /// message consumption, Node is the actual node atom (e.g.
-/// `nonode@nohost` or `node@host`). Consumers distinguish the two
+/// `nonode@nohost` or `node@host`). Callers distinguish the two
 /// cases by checking `Node == clock_service AND Msg == timeout` (the
 /// AND-Msg condition rules out `time_offset` monitor messages which
 /// also originate from clock_service but carry a 5-tuple `'CHANGE'`
@@ -516,7 +516,7 @@ fn p_envelope(dbg: Atom, selector: Term, flags: &Term) -> RpcEnvelope {
 /// - `cx` -> caller_line + exception_trace combined
 ///
 /// None of those map cleanly to "just a call event with no extra
-/// metadata," which is what consumers expect from `Default`.
+/// metadata," which is what callers expect from `Default`.
 /// Encoding the literal match spec removes the ambiguity.
 fn encode_action(action: &PatternAction) -> Result<Term, TraceClientError> {
     match action {

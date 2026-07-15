@@ -16,7 +16,7 @@ an iterator of typed `TraceEvent` values, each one a fully
 decoded send / receive / call / spawn / gc / running / port /
 seq_trace / drop event keyed on `erly-symbols` identities. The
 crate decides nothing about *why* a trace is interesting; it
-surfaces the *shape* of the events, normalised once so consumers
+surfaces the *shape* of the events, normalised once so callers
 do not redo the per-tag tuple-shape sifting work.
 
 This is the first crate of phase 9 (forensics and
@@ -26,7 +26,7 @@ post-mortem, a profile flame-graph generator, a custom
 `dbg`-style filter, or a CI test-failure trace inspector reaches
 for a typed trace-event reader as their first hour of work. The
 OTP `dbg:trace_client(file, ...)` callback API is geared toward
-streaming display in a live shell; programmatic consumers end up
+streaming display in a live shell; programmatic callers end up
 re-implementing the per-tag tuple matching by hand. This crate
 replaces that hand-rolled matching with a typed value.
 
@@ -68,7 +68,7 @@ cheap structural check for format detection (per ADR 0018);
 still-undecoded ETF payload borrowed from the input, or a `Drop`
 frame from an Op == 1 header); and `parse_event(term)` consumes a
 single `erly_etf::Term` and returns a typed `TraceEvent`. Together
-they cover the two consumer shapes: replay tools that want
+they cover the two caller shapes: replay tools that want
 event-by-event semantics, and lower-level tools that want to
 inspect the framing (drop counts, raw ETF bodies for unknown
 tags, byte offsets) without committing to per-tag decoding.
@@ -83,7 +83,7 @@ tags, byte offsets) without committing to per-tag decoding.
 ///
 /// Known cross-family overlap: disk_log files begin with a 5-byte
 /// header that satisfies the Op==1 + 4-byte-size shape this probe
-/// accepts. Consumers should run `erly-disk-log::probe` before
+/// accepts. Callers should run `erly-disk-log::probe` before
 /// this one in detection ladders. Hard-coding a disk_log-specific
 /// rejection would couple this crate to an unrelated format.
 pub fn probe(bytes: &[u8]) -> bool;
@@ -122,8 +122,8 @@ pub fn parse_event(term: erly_etf::Term) -> Result<TraceEvent, TraceError>;
 /// Convenience: decode the raw ETF body bytes of an Op==0 frame
 /// (without the preceding Op/Size header) directly to a typed
 /// `TraceEvent`. Runs `erly_etf` decode + `parse_event` in one call.
-/// For consumers that have already framed and sliced their own body
-/// bytes -- e.g. custom framing adapters or `frames()` consumers
+/// For callers that have already framed and sliced their own body
+/// bytes -- e.g. custom framing adapters or `frames()` callers
 /// that want to decode a specific frame without going through the
 /// full decoded `Term`.
 pub fn decode_event(body: &[u8]) -> Result<TraceEvent, TraceError>;
@@ -171,11 +171,11 @@ allocates the `Term` tree (owned by the iterator yield); the
 file framing itself is a borrowed view.
 
 The crate reads from a `&[u8]`. File I/O, mmap, and
-streaming-from-socket live in the consumer per the sans-io
+streaming-from-socket live in the caller per the sans-io
 discipline (ADR 0002). Tools that need to stream a multi-GB
 trace file without loading it whole will get a streaming
 adapter (`erly-trace-events-blocking` or similar) when a
-consumer surfaces the need; v0.1 covers the in-memory case
+caller surfaces the need; v0.1 covers the in-memory case
 which is the common shape for replay and post-mortem tools.
 
 ### Output shape
@@ -241,7 +241,7 @@ pub enum Timestamp {
     NowStyle { mega_seconds: u32, seconds: u32, micro_seconds: u32 },
     /// A native-monotonic integer, emitted under the
     /// `monotonic_timestamp` flag. Units are
-    /// `erlang:system_info(time_unit)`-relative; consumers that
+    /// `erlang:system_info(time_unit)`-relative; callers that
     /// need wall-clock absolute time apply the system offset
     /// themselves.
     Monotonic(i64),
@@ -601,7 +601,7 @@ pub enum StreamItem<E, Err = TraceError> {
 }
 ```
 
-The `Error` / `Corruption` distinction is load-bearing for consumers:
+The `Error` / `Corruption` distinction is load-bearing for callers:
 `Error` = well-framed payload that parsed wrong (skip and continue);
 `Corruption` = bytes were lost (gap, reset state).
 
@@ -630,7 +630,7 @@ pub enum TraceError {
 
     /// The decoded term did not match any known
     /// trace-message tuple shape. Carries the raw term so the
-    /// consumer can inspect it. Typical causes: a future OTP
+    /// caller can inspect it. Typical causes: a future OTP
     /// version added a tag we do not yet enumerate, or the
     /// file came from a non-standard tracer NIF.
     UnknownTraceShape { term: erly_etf::Term },
@@ -676,15 +676,15 @@ conversion is needed at this layer.
   NIFs, or stream from `dbg:trace_port(ip, ...)`. Live
   subscription is `erly-cluster::trace`'s domain.
 - **Trace rendering.** No `Display` for `TraceEvent` that emits
-  the `dbg`-style human-readable line. Consumers wanting that
+  the `dbg`-style human-readable line. Callers wanting that
   format render their own; the typed value is the substrate
   for rendering, not a substitute for it. Helper `Display` impls
   are provided on constituent types (`TraceEventKind` tag-name,
   `Timestamp` formatted, `Tracee`, `Mfa` with proper atom quoting,
-  `ExceptionClass`, `SendTarget`) so consumers can compose their
+  `ExceptionClass`, `SendTarget`) so callers can compose their
   own line renderers without re-implementing atom quoting.
 - **File / stream I/O.** Sans-io per ADR 0002. The crate
-  consumes `&[u8]`; consumers own the I/O policy. A streaming
+  consumes `&[u8]`; callers own the I/O policy. A streaming
   adapter (`erly-trace-events-blocking` or similar) lands as
   a separate crate when a tool builder wants to consume a
   multi-GB file without loading it whole.
@@ -692,7 +692,7 @@ conversion is needed at this layer.
   `erl_tracer` callback module shape) is an Erlang concern;
   this crate reads what tracers emit, it does not host them.
 - **Profile aggregation.** Building a flame graph or call
-  histogram from `call` / `return_from` events is a consumer
+  histogram from `call` / `return_from` events is a caller
   concern. The typed event stream is the substrate; the
   aggregation algorithm is not.
 - **Match-spec compilation.** The `match_spec` action
@@ -716,7 +716,7 @@ conversion is needed at this layer.
 - **The `ip` trace port.** `dbg:trace_port(ip, _)` writes a
   TCP-streamed shape that the `dbg` client reads identically to
   a file. The shape is the same Op/Size frames, so v0.1's
-  parser is byte-compatible -- but the consumer story (TCP
+  parser is byte-compatible -- but the caller story (TCP
   stream rather than disk file) is different and the streaming
   adapter is the missing piece. *Engineering reason:* sans-io
   by design; the streaming adapter has not landed yet.
@@ -732,7 +732,7 @@ conversion is needed at this layer.
   emit subtly different tag spellings (e.g. `gc_start` vs
   `gc_minor_start`/`gc_major_start`). v0.1 targets OTP 26+;
   back-compat surfaces as `UnknownTraceShape` and is deferred
-  until a consumer surfaces the need (per the
+  until a caller surfaces the need (per the
   `mise.toml`-pinned toolchain discipline). *Engineering
   reason:* fixture corpus for older OTP releases is not yet
   built.
@@ -751,7 +751,7 @@ conversion is needed at this layer.
   Read)` adapter is plausible but couples the crate to `std::io`
   in a way that the sans-io discipline declines at the base
   layer. *Engineering reason:* belongs in an adapter crate per
-  ADR 0002; lands when a streaming consumer surfaces the need.
+  ADR 0002; lands when a streaming caller surfaces the need.
 - **Parallel iteration / chunked decode.** The frame format is
   inherently sequential (no synchronisation marker), so
   parallelism would need a per-byte resync strategy. Single-
@@ -956,7 +956,7 @@ own derives or manual impls. `TraceError` does not derive `Hash`
 three variants are not cross-comparable (different units, different
 epochs), the `Ord` impl is primarily useful for same-variant
 ordering inside sorted collections; mixing variants in a sorted set
-is a consumer bug. The variant order is by declaration
+is a caller bug. The variant order is by declaration
 (NowStyle < Monotonic < StrictMonotonic).
 
 `Timestamp::delta_to(&self, later: &Timestamp) -> Option<i64>`:
@@ -1001,17 +1001,17 @@ validation; for parsed data use `parse_event` / `events`):
    distinct variants based on the on-the-wire term shape. We
    do *not* resolve registered names back to pids -- that
    requires live runtime state we do not have. This is the
-   right shape; it is called out here so consumers know the
+   right shape; it is called out here so callers know the
    crate does not fabricate the pid for a registered-name
    send.
 2. **`call` extra-value shape.** The `message` match-spec
    action lets a tracer attach an arbitrary value to a `call`
    event. v0.1 surfaces it as a raw `erly_etf::Term` in
    `Call.extra`. Some match specs encode structured payloads
-   here; v0.1 does not interpret them. Consumers needing
+   here; v0.1 does not interpret them. Callers needing
    structured interpretation parse the term themselves. This
    is a deliberate cut, not a deferral -- the structured
-   shape is consumer-defined and not part of the trace
+   shape is caller-defined and not part of the trace
    format.
 3. **`process_dump` action.** A match spec with
    `{return_trace}` plus a `process_dump` element emits a
@@ -1020,12 +1020,12 @@ validation; for parsed data use `parse_event` / `events`):
    inside `Call.extra` without further decoding. Decoding
    the process-dump format is `erly-crashdump`'s domain (the
    format is similar but not identical); cross-crate use is
-   the consumer's choice.
+   the caller's choice.
 4. **Timestamp comparability across `Timestamp` variants.** The
    three timestamp variants are not directly comparable to one
    another (different units, different epochs). v0.1 carries
    them as the emulator emitted them; comparison is a
-   consumer concern. We do not attempt a unified `Instant`-style
+   caller concern. We do not attempt a unified `Instant`-style
    abstraction because the unit conversion requires
    `erlang:system_info(time_unit)` from the originating VM,
    which is not in the trace file.
@@ -1037,15 +1037,15 @@ validation; for parsed data use `parse_event` / `events`):
    `TraceError::UnknownTraceShape`, which is the conservative
    behaviour -- the alternative (a `TraceEvent::Other(Term)`
    variant) would push the discrimination cost onto every
-   consumer.
+   caller.
 6. **`{drop, N}` in-band term vs Op==1 framing.** The format
    admits two shapes for drop notifications: an Op == 1 frame
    header (no body), and an Op == 0 frame whose body is the
    ETF term `{drop, N}`. Both appear in real captures. v0.1
    normalises both shapes into `TraceEvent::Drop(N)` so
-   consumers do not need to discriminate. The `Frame` API
+   callers do not need to discriminate. The `Frame` API
    exposes only the Op == 1 case (because `Frame::Term`'s body
-   is an undecoded ETF blob); consumers using `frames()`
+   is an undecoded ETF blob); callers using `frames()`
    directly will see the in-band `{drop, N}` as a Term frame
    and need to decode it themselves if they want it
    normalised. `events()` does the normalisation.
@@ -1071,11 +1071,11 @@ validation; for parsed data use `parse_event` / `events`):
 Three load-bearing decisions:
 
 - **Two-layer API (`frames` + `parse_event`, with `events` as
-  the convenience).** Some consumers want raw frame access
+  the convenience).** Some callers want raw frame access
   (drop counts, byte offsets, unknown-tag diagnostics); others
   want the typed event stream. The split lets us serve both
   without a second crate. The convenience `events()`
-  composition is the path most consumers take.
+  composition is the path most callers take.
 - **`Tracee` distinguishes pid from port at the type level.**
   The OTP `tracee()` type is `port() | pid() | undefined`,
   with `undefined` reserved for tracer-NIF callbacks (not
@@ -1083,12 +1083,12 @@ Three load-bearing decisions:
   per-tag analysis often cares which it is (a `gc_minor_start`
   on a port is a bug; a `closed` on a pid is a bug). Erasing
   the distinction would push that discrimination cost onto
-  every consumer.
+  every caller.
 - **Per-tag enum variants, not a `tag: Atom` field.** The
   alternative shape -- `TraceEventKind { tag: Atom, payload:
   Term }` -- is smaller code but pushes the per-tag tuple
-  matching onto every consumer. The whole point of this crate
+  matching onto every caller. The whole point of this crate
   is to do that matching once. The 30-variant enum is the
-  cost of the decision; in exchange, consumers get exhaustive
+  cost of the decision; in exchange, callers get exhaustive
   match-checking from the compiler when they handle trace
   events.

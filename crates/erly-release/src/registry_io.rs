@@ -7,7 +7,7 @@
 //!
 //! The edge is deliberately thin: it does `std::fs::read` / `write` /
 //! `rename` / `remove_file` and defers all parsing and encoding to the
-//! core, so the consumer owns the byte source and the decode logic stays
+//! core, so the caller owns the byte source and the decode logic stays
 //! runtime-neutral.
 //!
 //! ## Atomic write

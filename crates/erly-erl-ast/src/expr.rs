@@ -2,7 +2,7 @@
 //!
 //! A single [`Expr`] enum spans both expression and pattern positions
 //! (mirroring OTP's `expr_max` / `pattern` overlap in `erl_parse.yrl`).
-//! Consumers that want a strict pattern grammar layer their own
+//! Callers that want a strict pattern grammar layer their own
 //! predicate on top.
 
 use erly_etf::{BigInt, EtfFloat};
@@ -79,7 +79,7 @@ pub enum Expr {
     },
     /// Integer literal that exceeds `i64::MAX`. Carries the wire-shape
     /// `BigInt` from `erly-etf` because its construction cost was
-    /// already paid at ETF decode; consumers needing arithmetic
+    /// already paid at ETF decode; callers needing arithmetic
     /// convert at the boundary.
     BigInteger {
         /// Big-integer value.

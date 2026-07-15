@@ -91,7 +91,7 @@ pub struct CrashDump<'a> {
 /// Crash dumps in the wild are unreliable (OOM, disk-full, and ad-hoc
 /// truncation are routine), so typed projections fall back to defaults
 /// when a line within their feeding section is malformed: the parser
-/// skips the line and continues, recording a `ParseWarning` so consumers
+/// skips the line and continues, recording a `ParseWarning` so callers
 /// can detect the degradation via [`CrashDump::parse_warnings`].
 ///
 /// Things that are *not* per-line degradations (header missing, atom
@@ -196,7 +196,7 @@ impl<'a> CrashDump<'a> {
     /// True when the dump lacks the canonical `=end` marker.
     ///
     /// Most real-world dumps from disk-full or out-of-memory failures
-    /// lack it; consumers should not treat truncation as a hard error
+    /// lack it; callers should not treat truncation as a hard error
     /// unless they need a specific section that did not finish writing.
     pub fn is_truncated(&self) -> bool {
         self.truncated
@@ -207,7 +207,7 @@ impl<'a> CrashDump<'a> {
     /// Crash dumps in the wild are routinely truncated or mangled by
     /// OOM and disk-full conditions and are unregenerable. Per-line
     /// parsers skip malformed lines and continue rather than rejecting
-    /// the whole dump; each skipped line is recorded here so consumers
+    /// the whole dump; each skipped line is recorded here so callers
     /// who care about the degradation can surface it. Hard errors (no
     /// header, atom-count cap exceeded, invalid UTF-8) still come back
     /// from [`crate::from_bytes`] as `Err`.
@@ -229,7 +229,7 @@ impl<'a> CrashDump<'a> {
     /// recorded as [`ParseWarning`]s in the second element of the
     /// returned tuple. When the section is present but its body is not
     /// valid UTF-8, returns an empty heap plus a [`WarningTag::ProcHeap`]
-    /// warning rather than a silent `None`, so consumers can tell a
+    /// warning rather than a silent `None`, so callers can tell a
     /// present-but-skipped section from an absent one.
     pub fn parse_proc_heap(&self, pid_str: &str) -> Option<(ProcessHeap, Vec<ParseWarning>)> {
         let section = self
@@ -472,7 +472,7 @@ impl<'a> CrashDump<'a> {
     /// `Some` for a successfully decoded section; `None` when the body could
     /// not be decoded (malformed size header, base64 decode failure). The
     /// `warnings` vec is non-empty when `data` is `None`, describing the
-    /// decode failure so consumers can observe the malformed section without
+    /// decode failure so callers can observe the malformed section without
     /// inspecting it themselves. Well-formed sections produce `Some(data)` and
     /// an empty warnings vec.
     pub fn iter_binaries<F>(&self, mut f: F)
@@ -502,7 +502,7 @@ impl<'a> CrashDump<'a> {
 
     /// Populate every term-decoded section field on `self`.
     ///
-    /// Convenience for consumers that want every term parsed up
+    /// Convenience for callers that want every term parsed up
     /// front. Subsequent reads of `proc_heaps` / `proc_messages_list`
     /// / etc. see the materialised data. Idempotent.
     pub fn load_all_terms(&mut self) {
@@ -798,7 +798,7 @@ pub struct ProcessSummary<'a> {
 /// `erts/emulator/beam/erl_monitor_link.h:503`) controls which shape OTP
 /// emits; the nested-tuple form is printed at `break.c:220`.
 ///
-/// Re-exported from `erly-symbols` so consumers of this crate do not need
+/// Re-exported from `erly-symbols` so callers of this crate do not need
 /// a direct `erly-symbols` dependency to name the type.
 pub use erly_symbols::MonitorTarget;
 
@@ -959,7 +959,7 @@ pub struct EtsTableEntry<'a> {
     pub size: u64,
     /// Bytes consumed by the table. The dump emits this as `Words: <N>`;
     /// we multiply by 8 (the BEAM's word size on every supported
-    /// platform) so consumers do not have to know the conversion.
+    /// platform) so callers do not have to know the conversion.
     pub memory_bytes: u64,
     /// Protection level: "public", "protected", "private".
     pub protection: &'a str,
@@ -1335,7 +1335,7 @@ pub enum TermValue {
     SmallInt(i64),
     /// Bignum carried verbatim because the dump may emit it in
     /// either decimal or hex form (e.g. `B16#FF`, `B-12345`).
-    /// Kept as a string so consumers preserve the source form.
+    /// Kept as a string so callers preserve the source form.
     BigInt(String),
     /// Float carried verbatim as the dump's textual representation.
     Float(String),
@@ -1351,7 +1351,7 @@ pub enum TermValue {
     /// inline rather than via heap entries.
     Map(Vec<(TermValue, TermValue)>),
     /// External-encoding pid (`P<a.b.c>`). The crash dump strips
-    /// the creation field; consumers needing a `erly_symbols::Pid`
+    /// the creation field; callers needing a `erly_symbols::Pid`
     /// supply the local node atom.
     Pid {
         /// Node-id integer (a-component of `<a.b.c>`).
@@ -1376,7 +1376,7 @@ pub enum TermValue {
     ExternalFormat(Vec<u8>),
     /// Heap pointer (`H<hex_addr>`) -- a reference to an addressed
     /// entry elsewhere in the dump's heap. Resolution is the
-    /// consumer's responsibility (see `ProcessHeap::entries`).
+    /// caller's responsibility (see `ProcessHeap::entries`).
     HeapPointer(u64),
     /// Diagnostic info string (`S...`) emitted by the dump in
     /// place of a term it could not encode.
@@ -1388,7 +1388,7 @@ pub enum TermValue {
 ///
 /// Heap entries are emitted as `<hex_addr>:<payload>` lines in
 /// `=proc_heap` and `=literals` sections. The address is preserved
-/// in the enclosing `Vec<(u64, HeapEntry)>` so consumers can build
+/// in the enclosing `Vec<(u64, HeapEntry)>` so callers can build
 /// an address-to-entry map for `HeapPointer` resolution.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
@@ -1452,7 +1452,7 @@ pub enum HeapEntry {
 /// OTP's crash dump emits maps in one of three forms depending on
 /// representation: flat (small maps), hash-head (large map root),
 /// or hash-node (large map internal node). All three are surfaced
-/// verbatim; consumers needing a normalized `(key, value)` view
+/// verbatim; callers needing a normalized `(key, value)` view
 /// reconstruct it themselves from `Flat::keys` / `Flat::values`
 /// or by walking the hash trie.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1487,7 +1487,7 @@ pub enum MapData {
 
 /// One process's heap from a `=proc_heap:Pid` section.
 ///
-/// Heap entries are stored as `(address, entry)` pairs so consumers
+/// Heap entries are stored as `(address, entry)` pairs so callers
 /// can build a global `addr -> entry` map for `HeapPointer`
 /// resolution.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1515,7 +1515,7 @@ pub struct ProcessMessages {
 /// Each entry is the term that was put with `erlang:put/2`. OTP
 /// emits the entries as standalone terms; the dump does not encode
 /// the dictionary's `(key, value)` pairing inline, only the values
-/// (and consumers can find the keys via the heap entries the
+/// (and callers can find the keys via the heap entries the
 /// `HeapPointer` values point to).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
@@ -1529,7 +1529,7 @@ pub struct ProcessDictionary {
 /// One persistent-term entry from the `=persistent_terms` section.
 ///
 /// Each entry is a `key | value` pair. Both sides may be heap
-/// pointers; consumers resolve via the literal area or process
+/// pointers; callers resolve via the literal area or process
 /// heaps as appropriate.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]

@@ -5,7 +5,7 @@
 //! file that Erlang's `file:consult/1` accepts, and get back typed
 //! [`Term`] values in the same shape the rest of the erly ecosystem
 //! uses. No conversion is needed before passing the result to a
-//! consumer's `from_term` entry point.
+//! caller's `from_term` entry point.
 //!
 //! ## Quick start
 //!
@@ -80,7 +80,7 @@
 //! ## Runtime stance and limitations
 //!
 //! Sans-io: no sockets, no runtime, no threads, no logging. The parser
-//! is a single linear pass over the input bytes; consumers typically
+//! is a single linear pass over the input bytes; callers typically
 //! parse one source file per artefact per analysis pass.
 //!
 //! Input must be valid UTF-8; latin-1 source bytes are rejected. The
@@ -105,5 +105,5 @@ pub use parse::{parse_term, parse_terms};
 pub use print::{print_term, print_terms};
 pub use probe::probe;
 
-// Re-export Term so consumers can use it without importing erly-etf directly.
+// Re-export Term so callers can use it without importing erly-etf directly.
 pub use erly_etf::Term;

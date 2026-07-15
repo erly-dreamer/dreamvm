@@ -10,7 +10,7 @@ use erly_symbols::Pid;
 /// types, not part of the substrate contract.
 pub use erly_node_substrate::SystemMessage;
 
-/// Consumer-supplied handler for `sys`-protocol system messages.
+/// Caller-supplied handler for `sys`-protocol system messages.
 pub trait SystemMessageHandler: Send + Sync {
     /// Return `Some(reply)` to reply to the calling process. `None` drops the
     /// message and the peer's `sys:` call times out.

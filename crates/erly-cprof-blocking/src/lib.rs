@@ -109,17 +109,17 @@ pub use error::CprofClientError;
 pub use scope::CprofScope;
 pub use wire::WireEncodeError;
 
-// Re-export erly-cprof public types so consumers get the full typed
+// Re-export erly-cprof public types so callers get the full typed
 // output without needing a direct dep on erly-cprof.
 pub use erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofMfa, CprofModule};
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
 
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///
-/// Production consumers should not depend on this module: shape and
+/// Production callers should not depend on this module: shape and
 /// signatures may change without notice.
 #[doc(hidden)]
 pub mod _internals {

@@ -2,7 +2,7 @@
 //! with reconnect and fleet-wide fan-out.
 //!
 //! Each peer runs on its own OS thread that drives the adapter's `poll`
-//! loop, so consumers never call `recv` on a socket directly. They
+//! loop, so callers never call `recv` on a socket directly. They
 //! register peers, observe lifecycle via [`Pool::poll_events`], and run
 //! closures on a peer's adapter with [`Pool::with_peer`] or across every
 //! `Up` peer at once with [`Pool::fan_out`].
@@ -57,7 +57,7 @@
 //! A BEAM distribution link is a long-lived TCP connection between two
 //! nodes, supervised by `net_ticktime`. A *dist pool* owns a set of these
 //! links: it tracks per-peer state, reconnects on drop according to a
-//! [`ReconnectPolicy`], and emits [`PoolEvent`]s the consumer can drain.
+//! [`ReconnectPolicy`], and emits [`PoolEvent`]s the caller can drain.
 //! OTP's `net_kernel:connect/1` plays the same role inside the VM; this
 //! crate is the Rust-side equivalent for callers that drive their own
 //! adapters.
@@ -87,7 +87,7 @@
 //! - [`Pool::shutdown`] - explicit teardown; also runs on `Drop`.
 //!
 //! The shared configuration, event, snapshot, and fan-out types live in
-//! [`erly_dist_pool_types`] and are re-exported here, so most consumers do
+//! [`erly_dist_pool_types`] and are re-exported here, so most callers do
 //! not name that crate directly.
 //!
 //! ## Related crates

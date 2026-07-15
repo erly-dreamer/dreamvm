@@ -67,7 +67,7 @@ pub fn decode_version<E: std::error::Error + 'static>(reply: Term) -> Result<u32
 /// with the original term; we surface the actual shape we got rather than
 /// fabricate a `PeerOtpUnsupported { saw: 0 }`, because a future OTP shape
 /// like `"27.1"` or `"rc-28"` is something we have not seen and the
-/// consumer deserves the real term, not a fabricated zero.
+/// caller deserves the real term, not a fabricated zero.
 /// `PeerOtpUnsupported` is reserved for the case where the parsed major
 /// is genuinely outside the bundled `for_otp_major` matrix: that check
 /// lives in the caller (`Anchor::install`), not here.
@@ -348,7 +348,7 @@ pub fn decode_dismiss_anchor<E: std::error::Error + 'static>(
 /// - anything else -> `CompanionError::PeerError` (forwarded verbatim)
 fn map_companion_error<E: std::error::Error + 'static>(reason: Term) -> AnchorError<E> {
     // {bad_action, Action} -- companion validation rejected the action list.
-    // Capture elems[1] (the offending action term) so consumers can correlate
+    // Capture elems[1] (the offending action term) so callers can correlate
     // the rejection with their registered action list.
     if let Term::Tuple(elems) = &reason
         && elems.len() == 2
@@ -524,10 +524,10 @@ mod tests {
     /// The offending action term (`{bad_action, Action}` second element)
     /// must be preserved verbatim in `InvalidAction::offending_action`.
     ///
-    /// A multi-action install might register several actions; the consumer
+    /// A multi-action install might register several actions; the caller
     /// needs the actual offending term to correlate the rejection with the
     /// list they registered. Discarding it (the pre-fix behaviour) forced
-    /// consumers to guess which action was rejected.
+    /// callers to guess which action was rejected.
     #[test]
     fn decode_install_anchor_bad_action_captures_offending_term() {
         // Use a distinctive tuple as the offending action so we can

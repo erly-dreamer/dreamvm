@@ -50,7 +50,7 @@
 //! parsers; this crate owns the async connection lifecycle and the
 //! request/reply round-trip. The typed output ([`Allocations`],
 //! [`Carriers`]) is the same shape `erly-instrument` produces from a saved
-//! ETF blob, so the same consumer code handles a live snapshot and an
+//! ETF blob, so the same caller code handles a live snapshot and an
 //! offline capture.
 //!
 //! If you are coming from the BEAM side: this is like calling
@@ -101,21 +101,21 @@ pub use erly_erldist::AsyncAdapter;
 pub use error::InstrumentTokioClientError;
 
 // Re-export AllocationsOptions / CarriersOptions from the blocking sibling
-// so consumers need only one dep for the live client and its argument vocabulary.
+// so callers need only one dep for the live client and its argument vocabulary.
 pub use erly_instrument_blocking::{AllocationFlags, AllocationsOptions, CarriersOptions};
 
-// Re-export erly-instrument public types so consumers get the full typed
+// Re-export erly-instrument public types so callers get the full typed
 // output without needing a direct dep on erly-instrument.
 pub use erly_instrument::{
     AllocationOrigin, Allocations, CarrierAllocation, CarrierEntry, Carriers, InstrumentError,
     OriginEntry, TypeHistogram,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

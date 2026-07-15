@@ -55,7 +55,7 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
     ///
     /// Constructor for sharing an existing adapter across multiple BIF
     /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`MsaccTokioClient::connect`] when the consumer already
+    /// Bypasses [`MsaccTokioClient::connect`] when the caller already
     /// holds an authenticated `(adapter, rpc, peer_info)` triple: chain
     /// several client constructors on a single connection without
     /// re-running EPMD lookup + dist handshake. Also the entry point
@@ -176,7 +176,7 @@ impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
     /// (pure `msacc:stats/0`).
     ///
     /// Useful when accounting was already running on the remote and the
-    /// consumer just wants a snapshot. Returns [`MsaccData`] of kind
+    /// caller just wants a snapshot. Returns [`MsaccData`] of kind
     /// [`MsaccKind::Data`](crate::MsaccKind::Data).
     pub async fn stats(&self) -> Result<MsaccData, MsaccTokioClientError> {
         let reply = self.0.run_rpc(encode_stats_call()).await?;

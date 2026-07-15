@@ -23,7 +23,7 @@ design notes.
 
 - A concrete **`CodeHost` type alias** over
   `erly_code_host_core::CodeHost<erly_node_blocking::Mailbox>`, hiding the
-  mailbox type parameter from consumers.
+  mailbox type parameter from callers.
 - A **`handle_mailbox_event`** free function that lifts a blocking
   [`MailboxEvent`] into a [`SubstrateEvent`] (via the existing
   `From<MailboxEvent>` impl in `erly-node-blocking`) and dispatches it to
@@ -34,7 +34,7 @@ design notes.
 ## Runtime stance
 
 Blocking. Wraps `erly-node-blocking`'s synchronous `MailboxEvent` drive loop.
-All substrate ops are sync; the consumer drives from a single thread.
+All substrate ops are sync; the caller drives from a single thread.
 
 ## Blocking-node gen_call delivery path
 

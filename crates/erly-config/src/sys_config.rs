@@ -29,7 +29,7 @@ pub enum SysConfigEntry {
         env: Vec<(Atom, Term)>,
     },
     /// A string-literal include directive. The raw path is surfaced;
-    /// resolving it against the filesystem is the consumer's job (the
+    /// resolving it against the filesystem is the caller's job (the
     /// crate performs no I/O). Use [`SysConfig::resolved_with`] to
     /// flatten includes via a caller-supplied resolver.
     Include {
@@ -118,7 +118,7 @@ impl SysConfig {
     /// The returned `BTreeMap` orders applications alphabetically
     /// by `AppName` (and per-app keys alphabetically as well).
     /// Source order is preserved by `SysConfig::entries`; the merged
-    /// view sorts. Consumers that need source order should fold over
+    /// view sorts. Callers that need source order should fold over
     /// `self.entries` directly.
     pub fn merged_env(&self) -> BTreeMap<Atom, BTreeMap<Atom, Term>> {
         let mut per_app: BTreeMap<Atom, Vec<(Atom, Term)>> = BTreeMap::new();
@@ -481,7 +481,7 @@ fn list_elements(term: &Term) -> Option<&[Term]> {
 /// list passes the include-branch guard and OTP attempts to load it,
 /// failing at `erl_prim_loader:read_file_info`. This parser matches
 /// that shape: an empty path surfaces as `Include { path: "" }` and
-/// the consumer encounters the failure at resolution time.
+/// the caller encounters the failure at resolution time.
 fn string_to_utf8(term: &Term) -> Result<Option<String>, String> {
     let Some(elements) = list_elements(term) else {
         return Ok(None);

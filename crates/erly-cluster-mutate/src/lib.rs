@@ -147,7 +147,7 @@ impl<T> std::fmt::Debug for ReplyParser<T> {
 /// The transport adapter trait, re-exported from `erly-erldist`.
 ///
 /// The canonical `impl Adapter for DistConnection` lives in
-/// `erly-erldist-blocking`; consumers wanting the blocking shape add that
+/// `erly-erldist-blocking`; callers wanting the blocking shape add that
 /// crate as their own dep. This crate stays runtime-agnostic.
 pub use erly_erldist::Adapter;
 

@@ -63,7 +63,7 @@ References:
   - `stats/0` (line 306): collects the current
     accounting data and tags it `'$type' => msacc_data`.
   - `stats/2` (line 337): pure analysis transformation;
-    not wrapped (consumers compose it client-side over the
+    not wrapped (callers compose it client-side over the
     parsed `MsaccData`).
 - `~/github/erlang/otp/erts/preloaded/src/erlang.erl`:
   - `statistics(microstate_accounting)` (referenced by
@@ -142,7 +142,7 @@ impl<A: Adapter> MsaccClient<A> {
 
     /// Read the current accounting data without starting a window
     /// (pure `msacc:stats/0`). Useful when accounting was already
-    /// running on the remote and the consumer just wants a
+    /// running on the remote and the caller just wants a
     /// snapshot. Returns `MsaccData` of kind [`MsaccKind::Data`].
     pub fn stats(&mut self) -> Result<MsaccData, MsaccClientError>;
 
@@ -169,15 +169,15 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
   the `block_call` Gleader divergence (see `docs/by-design.md`).
-  Mode-A initiator-only consumers with no `erly-node-blocking` use this
+  Mode-A initiator-only callers with no `erly-node-blocking` use this
   path. This is the only constructor shipping today.
 
 - **Node-bound** (`Node::start_msacc_blocking`, **shipped**; hosted
   on `erly-node-blocking` per ADR 0025). When a
-  consumer is running a `erly_node_blocking::Node`, the Node-bound
+  caller is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
-  pid to the consumer so they can `recv` on the mailbox.
+  pid to the caller so they can `recv` on the mailbox.
   Reply routing lands in a real mailbox; `group_leader:
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
@@ -205,7 +205,7 @@ pub enum MsaccClientError {
     Decode { call: &'static str, source: MsaccError },
     /// Caller passed a `duration` of zero to `sample`; the BIF
     /// would accept it but produce a zero-window snapshot, which
-    /// is almost certainly not what the consumer intended.
+    /// is almost certainly not what the caller intended.
     /// Validated client-side because the cost of one round-trip
     /// for a useless result is real.
     InvalidWindow(&'static str),
@@ -260,7 +260,7 @@ pub enum MsaccClientError {
    not required to avoid a crash on a standard node.
 3. **Window timeouts scale with `duration`.** The internal
    per-call envelope timeout (5s default) is added to the
-   `duration` argument for `sample` calls, so the consumer's
+   `duration` argument for `sample` calls, so the caller's
    blocking budget reflects "BEAM-side window + reasonable
    network slack" rather than "5s minus window."
 4. **Reentrant in sequence.** Multiple sequential calls on
@@ -289,24 +289,24 @@ pub enum MsaccClientError {
   cleanup, a Rust process that calls `start` and dies leaves
   the runtime accumulating counters indefinitely; with paired
   cleanup, we are committing to lifecycle ownership of a
-  global flag we do not own. Consumers who need the primitives
+  global flag we do not own. Callers who need the primitives
   use `sample(duration)` (self-contained window) or accept
   responsibility for `start`/`stop` calls themselves via the
   raw RPC layer. Deferred listing below covers the case where
-  a consumer surfaces a workload that needs the standalone
+  a caller surfaces a workload that needs the standalone
   primitives.
 - **`stats/2` analysis transformations
   (`system_realtime`, `runtime`, `realtime`, `type`).** These
   are pure data manipulations over an `MsaccData` value and
-  fit naturally in a consumer's analysis pipeline. Wrapping
+  fit naturally in a caller's analysis pipeline. Wrapping
   them as RPC calls would round-trip data we already have
   client-side. `erly-msacc` does not currently surface these
   analyses either; that is the right place for them when a
-  consumer surfaces the need.
+  caller surfaces the need.
 - **`to_file` / `from_file` / `print*` helpers.** I/O and
   formatting; out-of-domain for a live RPC adapter. Saved
   files are read by `erly-msacc` from disk; pretty-printing
-  is consumer-side. **Additional constraint on `print/N`:**
+  is caller-side. **Additional constraint on `print/N`:**
   `msacc.erl:258` calls `io:format(group_leader(), ...)`
   against the worker's group leader. If this crate ever
   exposed `print/N` as RPC, the worker's `group_leader()`
@@ -333,12 +333,12 @@ pub enum MsaccClientError {
   `MsaccClient::start()` returns a `MsaccSession<'a>` whose
   Drop calls `stop()`. *Engineering reason:* the global
   system flag means lifecycle ownership has to handle "two
-  consumers connected to the same node, only one of them
+  callers connected to the same node, only one of them
   meant to control the flag" -- not solvable by per-instance
-  RAII alone. Either we ship without that property (consumers
+  RAII alone. Either we ship without that property (callers
   trample each other) or we layer in a coordination protocol
   that turns this into a phase-10-flavoured analysis crate.
-  Lands when a consumer surfaces a workload that pressures
+  Lands when a caller surfaces a workload that pressures
   the `sample(duration)` model -- e.g. "control accounting
   across a 60-second profiling pass while doing other RPC
   work in between."
@@ -353,11 +353,11 @@ pub enum MsaccClientError {
 - **Criterion benchmarks.** Per ADR 0015. The hot path is
   per-call ETF decode owned by `erly-etf` and
   `erly-msacc`; the wrapper's overhead is one RPC envelope
-  per call. Trigger: a consumer with a high-frequency
+  per call. Trigger: a caller with a high-frequency
   snapshot workload that pressures wrapper overhead.
 - **`stats/2`-style analysis on the live path.** The static
   parser does not expose the analysis transformations
-  either; the right home is `erly-msacc` or a consumer-side
+  either; the right home is `erly-msacc` or a caller-side
   helper. Lands when `erly-msacc` adds those.
 
 ## Definition of done for v0.1
@@ -447,7 +447,7 @@ property.
   at typical reply sizes.
 - Memory: O(reply size). The decoder allocates the full
   `MsaccData` value; v0.1 does not stream.
-- Benchmarks: deferred per ADR 0015. Trigger: a consumer
+- Benchmarks: deferred per ADR 0015. Trigger: a caller
   with a sustained snapshot workload that pressures
   wrapper overhead.
 
@@ -479,21 +479,21 @@ tokio, no async-std, no salsa, no logging. `Send`; not
 1. **Should `available() == false` short-circuit `sample` /
    `stats` with a typed `NotAvailable` error?** **Decided:
    no.** No `NotAvailable` variant; the wrapper does not
-   pre-check `available()` on behalf of the consumer. Per
+   pre-check `available()` on behalf of the caller. Per
    `docs/stewardship/resilience.md`, the blocking wrapper returns
    data and surfaces the dist transport's typed errors --
    baking the policy "treat disabled accounting as
    `NotAvailable`" would commit this crate to a remote
    pre-check on every call and define a synthetic error class
-   that does not exist at the BIF layer. Consumers compose
+   that does not exist at the BIF layer. Callers compose
    `available()` then `stats()` / `sample()` themselves; the
    crash path on accounting-disabled remotes (Guarantee 2)
    surfaces as `Decode` / `UnexpectedReply`, which is the
-   honest signal that the consumer skipped the composition.
+   honest signal that the caller skipped the composition.
 2. **Per-call configurable timeout knob.** Like
    instrument-blocking, v0.1 uses a fixed envelope-timeout
    constant (plus the window adjustment for `sample`). The
-   trigger to expose this is the same: a consumer surfaces a
+   trigger to expose this is the same: a caller surfaces a
    workload that pressures the default.
 3. **Surface `MsaccKind::Stats` results.** The static parser
    accepts both `msacc_data` (raw counters) and `msacc_stats`
@@ -501,7 +501,7 @@ tokio, no async-std, no salsa, no logging. `Send`; not
    `msacc_data`. To produce `msacc_stats` over the wire, we
    would need to either ship a small remote helper or wrap
    `msacc:stats/2` analyses round-trip-style. Neither earns
-   its place at v0.1; the consumer can transform `MsaccData`
+   its place at v0.1; the caller can transform `MsaccData`
    client-side.
 4. **Cross-instance `sample` interleaving.** Behavioural
    guarantee 4 covers reentrant-in-sequence on a single
@@ -525,7 +525,7 @@ tokio, no async-std, no salsa, no logging. `Send`; not
   `sample(duration)` is self-contained on the BEAM side
   (the BIF always ends in `stop()`), so it has no leak
   shape. Standalone primitives are deferred until a
-  consumer surfaces a workload that needs them.
+  caller surfaces a workload that needs them.
 - **No `Drop` cleanup RPC.** Same reasoning as
   instrument-blocking: both `available` and `stats` are
   read-only, and `sample` self-cleans on the BEAM side.
@@ -533,10 +533,10 @@ tokio, no async-std, no salsa, no logging. `Send`; not
 - **Connection-owning, not borrowing.** Same as
   instrument-blocking -- consistent live-node shape; a
   shared-connection abstraction earns its place when a
-  consumer surfaces multi-wrapper composition.
+  caller surfaces multi-wrapper composition.
 - **Window-timeout arithmetic baked into `sample`.** The
   per-call envelope deadline is `DEFAULT_RPC_TIMEOUT +
-  duration`. Without that, a consumer asking for a 10-
+  duration`. Without that, a caller asking for a 10-
   second window would always see `RpcTimeout` because the
   default is 5s. Hard-coded baseline plus user-supplied
   window is the simplest correct shape.
@@ -567,7 +567,7 @@ Foundation primitives this live crate composes with:
   the `microstate_accounting` system flag on the remote node;
   the flag persists until `msacc:stop/0` runs. `sample()` always
   ends in `stop` on the BEAM side, so graceful exits are clean,
-  but a hard-killed consumer mid-window leaves accounting
+  but a hard-killed caller mid-window leaves accounting
   enabled. Pair the start with `erly-anchor` so a remote
   anchor process trapping EXIT runs `msacc:stop()` when the
   dist channel drops.

@@ -3,7 +3,7 @@
 //! Registers `code_server` on a [`NodeSubstrate`], routes inbound
 //! [`SubstrateEvent`] messages for the `{code_call, Pid, Req}` internal
 //! protocol and `SubstrateEvent::GenCall` envelopes, dispatches recognised
-//! requests against the consumer-supplied module table, and replies through
+//! requests against the caller-supplied module table, and replies through
 //! the substrate. Generic over `S: NodeSubstrate`. Never bound to a concrete
 //! `erly-node`; a custom runtime consumes this crate directly without pulling
 //! in `erly-node-blocking` or `erly-node-tokio`.
@@ -47,7 +47,7 @@ use crate::module_table::ModuleEntry;
 /// or `{'$gen_call', _, {is_loaded, M}}` hits the catch-all
 /// (`code_server.erl:373-375`) and returns `{noreply, S}` with no reply. The
 /// host mirrors that: `is_loaded` over code_call or gen_call falls through
-/// to the no-reply path. Consumers query loaded status via the direct
+/// to the no-reply path. Callers query loaded status via the direct
 /// [`CodeHost::is_loaded`] method.
 ///
 /// # Why parameterized by the mailbox type `M`, not the substrate `S`
@@ -68,7 +68,7 @@ use crate::module_table::ModuleEntry;
 ///
 /// # Module table
 ///
-/// The consumer supplies a `Vec<ModuleEntry>` at construction. The host builds
+/// The caller supplies a `Vec<ModuleEntry>` at construction. The host builds
 /// an internal `HashMap<Atom, ModuleEntry>` for O(1) lookups. The table is
 /// read-only; the host does not support dynamic loading or unloading.
 ///
@@ -107,7 +107,7 @@ impl<M> CodeHost<M> {
     /// # Errors
     ///
     /// Returns [`CodeHostError::Substrate`] if `spawn_local_named` fails --
-    /// typically because `code_server` is already registered. Consumers
+    /// typically because `code_server` is already registered. Callers
     /// wanting to distinguish that case pattern-match on the substrate's
     /// typed error (for the shipped nodes,
     /// `NodeError::NameAlreadyRegistered { name, .. }` with `name ==
@@ -253,7 +253,7 @@ impl<M> CodeHost<M> {
     /// lookup (`code.erl:755` -> `code_server.erl:75-79`), so `{is_loaded, Mod}`
     /// has no `handle_call/3` clause and hits the catch-all. The host mirrors
     /// that: `is_loaded` over code_call or gen_call falls through to the
-    /// no-reply path. Consumers query loaded status via [`CodeHost::is_loaded`].
+    /// no-reply path. Callers query loaded status via [`CodeHost::is_loaded`].
     fn dispatch_request(&self, request: &Term) -> Option<Term> {
         // `all_loaded` is a bare atom request, not a {Op, Module} tuple.
         if matches!(request, Term::Atom(a) if a.as_str() == "all_loaded") {
@@ -355,7 +355,7 @@ impl<M> CodeHost<M> {
 // Public event type
 // ---------------------------------------------------------------------------
 
-/// An event surfaced to the consumer's drive loop by [`CodeHost`].
+/// An event surfaced to the caller's drive loop by [`CodeHost`].
 #[derive(Debug)]
 pub enum CodeHostEvent {
     /// A `{code_call, ...}` message was handled and a reply was sent.

@@ -54,7 +54,7 @@ pub struct OriginEntry {
     pub origin: AllocationOrigin,
     /// Per-block-type histograms for this origin. Order is the
     /// source map's iteration order (which is hash-bucket order
-    /// in OTP, not lex; consumers that want lex order sort
+    /// in OTP, not lex; callers that want lex order sort
     /// themselves).
     pub types: Vec<TypeHistogram>,
 }
@@ -145,7 +145,7 @@ pub struct CarrierEntry {
     ///
     /// The list preserves OTP's emission order, which is reversed
     /// allocator-enum order (`ERTS_ALC_A_MAX` down to `ERTS_ALC_A_MIN`;
-    /// the emitter builds the list by prepending with CONS). Consumers
+    /// the emitter builds the list by prepending with CONS). Callers
     /// wanting alphabetical or any other ordering must sort.
     pub allocations: Vec<CarrierAllocation>,
     /// Free-block histogram rooted at [`Carriers::histogram_start`]

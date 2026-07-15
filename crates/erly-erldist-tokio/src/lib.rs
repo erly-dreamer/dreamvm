@@ -107,7 +107,7 @@ mod listener;
 mod options;
 mod transport;
 
-// Re-export erly-erldist public types so consumers do not need it as a direct
+// Re-export erly-erldist public types so callers do not need it as a direct
 // dependency.
 pub use erly_erldist::{
     AsyncAdapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag, DFlags, DistError,

@@ -88,7 +88,7 @@ single `io:format` request's worth of output (kilobytes, not
 megabytes). Budget: "don't be embarrassing" -- single linear
 pass over the format string and a recursive walk of the term;
 no quadratic blowups. Benchmark deferred with trigger per ADR
-0015: revisit if a consumer renders large terms on a hot path.
+0015: revisit if a caller renders large terms on a hot path.
 
 ## Out of scope
 
@@ -102,7 +102,7 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
   multi-line break algorithm is a self-contained ~400-line
   sub-problem; reproducing it byte-for-byte is deferred with a
   concrete reason (disproportionate to the rest of the directive
-  set) rather than out-of-domain. When a consumer needs wrapped
+  set) rather than out-of-domain. When a caller needs wrapped
   output, the layout machine is the forcing function. The oracle
   corpus is curated to single-line-fitting `~p` cases so the
   committed fixtures stay green; wrapping cases are tracked, not

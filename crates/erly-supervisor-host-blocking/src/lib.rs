@@ -16,7 +16,7 @@
 //!   the `Mailbox::recv` wait and the shutdown deadline clock, so a blocking
 //!   caller sees `terminate_child` return only once the child is dead.
 //!
-//! Bring-your-own-substrate consumers link
+//! Bring-your-own-substrate callers link
 //! [`erly_supervisor_host_core`] directly.
 //!
 //! ## Quick start

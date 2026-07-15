@@ -1,4 +1,4 @@
-//! Multi-peer mock factory for pool-consumer tests.
+//! Multi-peer mock factory for pool-caller tests.
 //!
 //! [`MultiMockAdapter`] builds N peer-distinct [`MockAdapter`] instances
 //! in one call, each with its own independent recording buffer and
@@ -33,7 +33,7 @@ use crate::mock::MockAdapter;
 // MultiMockAdapter
 // ---------------------------------------------------------------------------
 
-/// Multi-peer mock factory for pool-consumer tests.
+/// Multi-peer mock factory for pool-caller tests.
 ///
 /// Constructs N peer-distinct [`MockAdapter`] instances, one per [`PeerInfo`]
 /// in the supplied list, plus a keyed index so tests can look up each peer's

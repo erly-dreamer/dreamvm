@@ -43,7 +43,7 @@ pub enum ProbeError {
 }
 
 /// Errors from the pure (sans-subprocess) parsers. Holds the same payload as
-/// `ProbeError::Parse` so consumers can call pure parsers in tests without
+/// `ProbeError::Parse` so callers can call pure parsers in tests without
 /// spawning anything.
 #[derive(Debug, Error)]
 #[error("`{tool}` parse error at line {line}: {detail}")]

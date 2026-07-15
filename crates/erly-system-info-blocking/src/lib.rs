@@ -111,6 +111,6 @@ pub use erly_system_info::{
     TermDescription, TimeOffset, TimeWarpMode,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;

@@ -50,9 +50,9 @@ pub enum AnchorPolicy {
     /// arrays) runs on disconnect. Safe default.
     RequireAnchor,
     /// Install an anchor if the companion library is present; skip otherwise.
-    /// Consumer accepts the risk of leaked instrumentation on crash.
+    /// Caller accepts the risk of leaked instrumentation on crash.
     OptionalAnchor,
-    /// Skip the anchor entirely. Consumer manages cleanup via `end()` / `Drop`.
+    /// Skip the anchor entirely. Caller manages cleanup via `end()` / `Drop`.
     NoAnchor,
 }
 

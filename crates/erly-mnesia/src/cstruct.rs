@@ -209,7 +209,7 @@ pub(crate) fn cstruct_from_proplist(
     let mut disc_only_copies: Vec<Atom> = Vec::new();
     let mut external_copies: Vec<(Atom, Vec<Atom>)> = Vec::new();
     // Mnesia's data model fixes keypos to 2 (record name at slot 1,
-    // key at slot 2). We surface it on Cstruct for consumers building
+    // key at slot 2). We surface it on Cstruct for callers building
     // DETS-style readers, but it is not encoded in the proplist.
     let keypos: u32 = 2;
     // OTP default: [key, val] per mnesia_schema.erl::list2cs/2 line 807.

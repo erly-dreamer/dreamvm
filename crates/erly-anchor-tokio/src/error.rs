@@ -18,7 +18,7 @@ use erly_etf::Term;
 use erly_rpc::SpawnNotNegotiated;
 use erly_rpc_tokio::{ClosedReason, DriveError};
 
-// Re-export so consumers see the full anchor error vocabulary from one crate.
+// Re-export so callers see the full anchor error vocabulary from one crate.
 pub use erly_anchor::{ActionCountOverflow, AnchorError, CompanionError, OrphanState};
 pub use erly_etf::TermDescription;
 pub use erly_rpc::Status;
@@ -133,7 +133,7 @@ pub enum AnchorTokioClientError {
     /// `status` carries the [`erly_rpc::Status`] at the point the channel
     /// closed: `Status::Pending` means the call was cancelled mid-flight;
     /// `Status::Unknown` means the channel closed before the reply state
-    /// was recorded. Consumers can distinguish the two for recovery logic.
+    /// was recorded. Callers can distinguish the two for recovery logic.
     ///
     /// Boxed to prevent the `Status::Ready(Term)` payload from inflating
     /// the overall enum size; in practice only `Pending` and `Unknown`

@@ -302,7 +302,7 @@ impl<M> FileHost<M> {
     /// Route one mailbox event for a spawned device pid back into its device.
     ///
     /// erly's foreign-substrate model has no per-process driver loop, so the
-    /// consumer's drive loop reads each device pid's mailbox and hands the
+    /// caller's drive loop reads each device pid's mailbox and hands the
     /// resulting [`SubstrateEvent`] here, keyed by the device pid the event was
     /// delivered to. The host looks the device up and:
     ///

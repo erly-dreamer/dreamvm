@@ -209,7 +209,7 @@ deltas:
    the blocking sibling; surfaced as a typed variant.
 4. **Decode errors do not invalidate the connection.** A `Decode`
    error leaves the client usable. `NodeDown` and adapter errors
-   do not -- the consumer must reconnect.
+   do not -- the caller must reconnect.
 5. **Cancellation-state-safe.** Dropping `allocations` / `carriers`
    futures is state-safe: `AsyncClient` leaves the correlation
    table consistent. Not promptly cancellable at the closure
@@ -220,7 +220,7 @@ deltas:
 
 ### Out of domain
 
-- **In-place histogram reshaping.** Consumer logic.
+- **In-place histogram reshaping.** Caller logic.
 - **Aggregation across nodes.** Single-node; compose with
   `erly-dist-pool-tokio` for cluster-wide snapshots.
 - **Tagging configuration changes.** Requires node restart; out
@@ -240,15 +240,15 @@ deltas:
 - **Criterion benchmarks.** Per ADR 0015. Hot-path cost is the
   network round-trip and ETF decode owned by `erly-etf` /
   `erly-instrument`; the wrapper overhead is one `AsyncClient`
-  dispatch per call. *Trigger:* a consumer with a high-frequency
+  dispatch per call. *Trigger:* a caller with a high-frequency
   async snapshot workload that pressures wrapper overhead.
 - **Streaming / paginated snapshots.** Same engineering reason as
   the blocking sibling: OTP's BIFs return monolithic terms;
   synthesised pagination would require multiple calls with
-  `scheduler_ids` partitions. Lands when a consumer surfaces a
+  `scheduler_ids` partitions. Lands when a caller surfaces a
   workload where per-call reply size is the bottleneck.
 - **Per-call read-timeout knob.** v0.1 uses a 5s default
-  matching the blocking sibling. *Trigger:* consumer workload
+  matching the blocking sibling. *Trigger:* caller workload
   needing per-call deviation.
 
 ## ADR-0008 oracle posture
@@ -284,7 +284,7 @@ oracle file at this tier.
   `erly-instrument` output types (`Allocations`, `Carriers`,
   `OriginEntry`, `TypeHistogram`, `AllocationOrigin`,
   `CarrierEntry`, `CarrierAllocation`, `InstrumentError`)
-  re-exported so consumers need no direct dep on the upstream
+  re-exported so callers need no direct dep on the upstream
   crates.
 - Re-exports of `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
   `HandshakeRole`, `PeerInfo`, `ConnectOptions`.
@@ -322,7 +322,7 @@ typed-error-mapped; no panics on malformed remote responses.
 - "Don't be embarrassing": a 1-Hz async snapshot loop on a
   modestly-sized BEAM delivers without the wrapper becoming the
   bottleneck.
-- Benchmarks: deferred per ADR 0015. Trigger: a consumer with a
+- Benchmarks: deferred per ADR 0015. Trigger: a caller with a
   sustained-snapshot workload that pressures wrapper overhead.
 
 ## Test strategy
@@ -370,13 +370,13 @@ Deps: `erly-symbols`, `erly-etf`, `erly-instrument`,
    internally (FIFO per the implementation); callers issuing
    concurrent `allocations` and `carriers` futures get results in
    call-initiated order, not reply-arrived order. Documented to
-   spare the next consumer a debug session. No design change needed.
+   spare the next caller a debug session. No design change needed.
 2. **`DriverGone` vs `NodeDown` distinguishability.** On adapter
    send failure the driver drains wakers as `NodeDown`; if the
    driver task ends for another reason, `DriverGone` fires. A
-   consumer that catches `NodeDown` does not need a separate
+   caller that catches `NodeDown` does not need a separate
    `DriverGone` arm for reconnect logic; both indicate "connection
-   lost, reconnect." Documented; revisit if a consumer needs to
+   lost, reconnect." Documented; revisit if a caller needs to
    distinguish the two shutdown paths.
 
 ## Notes on design choices
@@ -395,7 +395,7 @@ Deps: `erly-symbols`, `erly-etf`, `erly-instrument`,
   `encode_carriers_call`) live in `erly-instrument-blocking::_internals`
   and are shared. This keeps the two clients in sync by
   construction and avoids the three-types / three-modules drift
-  problem. Consumers that use both blocking and tokio clients need
+  problem. Callers that use both blocking and tokio clients need
   only one import path.
 - **`DriverGone` as a distinct variant.** The blocking error type
   has no analogue because a blocking `BlockingClient` does not

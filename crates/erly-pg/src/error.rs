@@ -29,7 +29,7 @@ pub enum PgError {
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3` lines 306-323 and
     /// `rpcify_exception/1` lines 540-563). The `reason` field preserves the
-    /// full reason term so consumers can distinguish `nodedown` from
+    /// full reason term so callers can distinguish `nodedown` from
     /// `{'EXIT', system_limit}` and other crash shapes.
     ///
     /// For `which_groups`, the `{badrpc, {'EXIT', {badarg, _}}}` shape also

@@ -378,7 +378,7 @@ fn route_message(peer_name: &NodeName, msg: DistMessage, core: &mut NodeCore) {
         // arriving here is unsolicited; no pending table to match against.
         // Mirrors blocking node.rs:2099-2107.
         DistMessage::SpawnReply { .. } => {}
-        // Op 7: GROUP_LEADER. Surface it to the consumer so group-leader
+        // Op 7: GROUP_LEADER. Surface it to the caller so group-leader
         // ownership can be tracked outside the node core, matching the
         // blocking sibling's event model.
         DistMessage::GroupLeader { from, to } => {

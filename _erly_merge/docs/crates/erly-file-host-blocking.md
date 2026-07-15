@@ -15,7 +15,7 @@ Layer: 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 
 - A concrete **`FileHost` type alias** over
   `erly_file_host_core::FileHost<erly_node_blocking::Mailbox>`, hiding the
-  mailbox type parameter from consumers.
+  mailbox type parameter from callers.
 - A **`handle_mailbox_event`** helper that lifts a blocking
   [`MailboxEvent`] into a [`SubstrateEvent`] (via the existing
   `From<MailboxEvent>` impl in `erly-node-blocking`) and dispatches it to
@@ -97,7 +97,7 @@ hundreds per boot) and "don't be embarrassing" framing per ADR 0015.
 ## Runtime stance
 
 Inherits the blocking node's drive-loop stance; `std::fs` runs on the
-consumer's drive thread.
+caller's drive thread.
 
 ## Out of scope
 

@@ -32,7 +32,7 @@ pub struct NodeConfig {
     pub global_strategy: GlobalStrategy,
     /// How to respond to `net_kernel` queries from peers.
     pub net_kernel_strategy: NetKernelStrategy,
-    /// Optional consumer-supplied handler for `sys`-protocol system messages.
+    /// Optional caller-supplied handler for `sys`-protocol system messages.
     pub system_message_handler: Option<Box<dyn SystemMessageHandler>>,
     /// Default mailbox overflow policy used by `subscribe`.
     pub mailbox_overflow_default: MailboxOverflowPolicy,
@@ -80,7 +80,7 @@ pub struct NodeConfig {
 
     /// Auto-refuse stale stashed `SPAWN_REQUEST`s after this duration.
     ///
-    /// When `None` (the default), inbound `SPAWN_REQUEST`s that the consumer
+    /// When `None` (the default), inbound `SPAWN_REQUEST`s that the caller
     /// never replies to accumulate in the stash indefinitely. The requesting
     /// peer's `spawn_request` / `erpc:call` will hang until its own timeout
     /// fires or the peer disconnects (which prunes the stash entry via

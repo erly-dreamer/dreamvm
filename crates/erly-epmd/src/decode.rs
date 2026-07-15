@@ -22,7 +22,7 @@ use crate::tags::{
 /// `RegisterResponse`.
 ///
 /// The 16-bit creation in the legacy response is widened to `u32` so
-/// consumers do not branch on tag age.
+/// callers do not branch on tag age.
 ///
 /// Returns `Err(EpmdError::Truncated)` if the buffer is too short,
 /// `Err(EpmdError::BadResponseTag)` if the leading tag is not 118 or

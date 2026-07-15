@@ -15,7 +15,7 @@ pub enum CodeHostError<E: std::error::Error + Send + Sync + 'static> {
     /// A substrate operation failed (pid allocation, name registration, send,
     /// or gen_call reply).
     ///
-    /// Consumers wanting to distinguish "code_server already registered" from
+    /// Callers wanting to distinguish "code_server already registered" from
     /// other failures pattern-match on the substrate's typed error -- for the
     /// shipped nodes, `NodeError::NameAlreadyRegistered { name, .. }` with
     /// `name == code_server_atom()`.

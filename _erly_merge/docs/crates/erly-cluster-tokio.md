@@ -150,7 +150,7 @@ under the unqualified name `NodeName` (returned by `nodes` /
 `nodes_filtered`). The OTP sentinel enum `erly_net_kernel::NodeName`
 (`Named(Atom) | Ignored`, returned by `peer_node_name`) is re-exported as
 `KernelNodeName` to avoid the name collision. `Term` is re-exported from
-`erly-etf` so consumers of `globally_registered_names` and
+`erly-etf` so callers of `globally_registered_names` and
 `whereis_globally` need no direct dep on `erly-etf`.
 
 ### Error type
@@ -185,7 +185,7 @@ in the same poll batch.
 ### Re-exports
 
 All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
-`erly-erldist` are re-exported so consumers need a single dep:
+`erly-erldist` are re-exported so callers need a single dep:
 
 - `erly_cluster::process::{BinaryRef, DictionaryEntry, GarbageCollection,
   Item as ProcessInfoItem, LastCalls, LinkTarget, MaxHeapSize,
@@ -229,7 +229,7 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
   companion-module query support at the tokio tier. The blocking sibling uses
   a synchronous companion load; the async equivalent needs a design pass.
   Deferred pending async anchor or companion-module query support.
-- **`system_info` (multi-key bulk form).** <!-- allowed-no-consumer -->
+- **`system_info` (multi-key bulk form).** <!-- allowed-no-caller -->
   Deferred -- composable over `system_info_one`; the bulk form is
   speculative ergonomics on an already-complete single-key surface.
 - **`nodes_connected` (`erlang:nodes(connected)`).** Deferred for consistency
@@ -237,10 +237,10 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
   `nodes_filtered(NodeFilter::Connected)` once that is confirmed equivalent.
 - **`Node::start_cluster_tokio` constructor.** Per ADR 0025, the Node-bound
   entry point lives on `erly-node-tokio`. Lands with the first Node-hosted
-  consumer.
+  caller.
 - **Per-call timeout overrides.** v0.1 carries a client-wide default plus
   `set_timeout`. Per-call overrides are mechanical but multiply the surface;
-  lands if a consumer surfaces the need.
+  lands if a caller surfaces the need.
 - **Differential oracle.** Not applicable per ADR 0016 (adapter-crate
   carve-out); the wire-format oracle lives in `erly-cluster`, `erly-etf`,
   and the codec siblings it aggregates. `ClusterTokioClient` exercises the
@@ -259,7 +259,7 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
 - `ClusterTokioClientError` with the mapping described above; `map_session_error`
   public for integration-test coverage. `Send + Sync + 'static` verified via
   compile-time assert.
-- All typed reply shapes re-exported at the crate level (consumers need only
+- All typed reply shapes re-exported at the crate level (callers need only
   one dep). Includes `WhereisTarget` (required by `whereis`) and
   `erly_net_kernel::NodeName` (required by `peer_node_name`, `nodes`,
   `nodes_filtered`).
@@ -289,7 +289,7 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
 - No real-OTP integration test at v0.1 for the tokio path. The blocking
   sibling's real-OTP integration suite exercises the same codec paths; no
   async-specific OTP scenario has emerged that the mock suite cannot cover.
-  Deferred until a consumer surfaces the need.
+  Deferred until a caller surfaces the need.
 - No oracle file per ADR 0016 (adapter-crate carve-out; wire-format oracle
   lives in `erly-cluster`, `erly-etf`, and the codec siblings).
 - Layer 7 entry in `crates/xtask/src/main.rs::layer_map`.
@@ -342,7 +342,7 @@ practice the BEAM RPC model is request-reply and calls are sequential).
 
 1. **Should `process_info` surface "process exited" as a distinct error
    variant?** `Session::process_info` returns `Option<ProcessInfo>` today.
-   Revisit if a consumer pattern benefits from the distinct error.
+   Revisit if a caller pattern benefits from the distinct error.
 
 2. **Should `supervision_tree` walk recursively in `ClusterTokioClient`?**
    `Session::supervision_tree` walks one level. The recursive walk

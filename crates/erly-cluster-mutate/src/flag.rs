@@ -349,7 +349,7 @@ fn list3(a: Term, b: Term, c: Term) -> Term {
 /// Map decoding strictly enforces the documented value types: `size`
 /// must be a non-negative integer and the three boolean keys must be
 /// boolean atoms. Missing keys map to `None` (OTP only emits the keys
-/// that are explicitly set; consumers wanting to distinguish "unset"
+/// that are explicitly set; callers wanting to distinguish "unset"
 /// from "set to system default" rely on this).
 fn parse_max_heap_size_value(
     t: &Term,
@@ -825,7 +825,7 @@ mod tests {
     #[test]
     fn set_flag_max_heap_size_map_reply_partial_keys() {
         // OTP only emits keys that are set; missing keys stay None so
-        // consumers can distinguish "unset" from "set to false".
+        // callers can distinguish "unset" from "set to false".
         let mut rpc = test_rpc();
         let (_id, _msg, parser) = set_flag(
             &mut rpc,

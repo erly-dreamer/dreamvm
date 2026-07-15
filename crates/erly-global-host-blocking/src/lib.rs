@@ -5,7 +5,7 @@
 //! [`GlobalHostError`] from `erly-global-host-core`. The blocking `Node`
 //! implements the `NodeSubstrate` trait directly, so every `GlobalHost`
 //! method takes `&node` (or `&mut node`) with no wrapper in between. The
-//! crate exists as the discoverable name a consumer pairing the registry
+//! crate exists as the discoverable name a caller pairing the registry
 //! with `erly-node-blocking` reaches for.
 //!
 //! ## Quick start
@@ -82,7 +82,7 @@ pub use erly_global_host_core::GlobalHostError as CoreError;
 /// The substrate-generic [`CoreError`] specialised to the blocking node's
 /// substrate error.
 ///
-/// Consumers pattern-matching the registry variants (`AlreadyRegistered`,
+/// Callers pattern-matching the registry variants (`AlreadyRegistered`,
 /// `NotRegistered`, `PidAlreadyRegistered`) do not need to name
 /// `erly_node_blocking::NodeError` directly; it appears only as the source
 /// of the `Substrate` variant.

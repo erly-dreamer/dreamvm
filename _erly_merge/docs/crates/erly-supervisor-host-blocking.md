@@ -38,9 +38,9 @@ takes no direct `erly-etf` runtime dependency.
 - For the concrete `S = Node`: **synchronous shutdown ergonomics** --
   `terminate_child`, `handle_mailbox_event`, and a private `drive_pending`
   pump that owns the `Mailbox::recv` wait and the shutdown deadline clock so
-  blocking consumers see `terminate_child` return only once the child is dead.
+  blocking callers see `terminate_child` return only once the child is dead.
 
-BYO-substrate consumers  link `erly-supervisor-host-core` directly
+BYO-substrate callers  link `erly-supervisor-host-core` directly
 instead.
 
 ## Runtime stance
@@ -147,7 +147,7 @@ via `Arc` requires the closure to be re-callable without `&mut self`).
       replays buffered events) and surfaces
       `SupervisorHostError::SupervisorTerminated { reason }` so the caller
       stops. The surviving child pids stay in `which_children` for the
-      consumer to terminate before dropping the host. Matches the tokio
+      caller to terminate before dropping the host. Matches the tokio
       bridge's `RecvOutcome::Closed` handling.
     - Once the deadline elapses for a `Timeout` child: calls
       `escalate_in_flight`.
@@ -223,7 +223,7 @@ the `Node`-specific synchronous shutdown pump.
 #### Out of domain
 
 - **No task ownership.** The supervisor does not own or spawn threads;
-  consumers drive it from their poll loop.
+  callers drive it from their poll loop.
 - **No distributed supervisor** (local-node only).
 
 #### Deferred (with engineering reason)

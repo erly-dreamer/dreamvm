@@ -112,7 +112,7 @@ pub enum DFlag {
     /// Peer wants to use the in-band atom-cache distribution header.
     ///
     /// Set in [`DFlags::default`]; the cache engages when both peers
-    /// set this flag.  Consumers can clear it via
+    /// set this flag.  Callers can clear it via
     /// `DFlags::default().clear(DFlag::DistHdrAtomCache)` for
     /// testing or for deployments that prefer the simpler
     /// `'p'` pass-through path.
@@ -393,7 +393,7 @@ impl Default for DFlags {
     /// - Excluded: `PUBLISHED`. OTP's `DFLAG_DIST_DEFAULT` does not include
     ///   `DFLAG_PUBLISHED`; OTP sets it conditionally in `adjust_flags` based
     ///   on the node's hidden/published policy (`dist_util.erl:adjust_flags/1`,
-    ///   `publish_flag/1`). Consumers that want the legacy node-publication
+    ///   `publish_flag/1`). Callers that want the legacy node-publication
     ///   marker should set it explicitly:
     ///   `DFlags::default().set(DFlag::Published)`.
     ///
@@ -402,7 +402,7 @@ impl Default for DFlags {
     /// does. Once negotiated, an OTP-28+ peer delivers alias-targeted and
     /// priority signals as `ALTACT_SIG_SEND` (op 37) rather than `ALIAS_SEND`
     /// (op 33) -- in particular every `rpc:call` / `gen_server:call` reply
-    /// (which is sent to an alias). Consumers that decode replies must handle
+    /// (which is sent to an alias). Callers that decode replies must handle
     /// [`crate::DistMessage::AltactSigSend`] accordingly (`erly-rpc` does).
     ///
     /// The individual mandatory-25 flag bits (`EXTENDED_REFERENCES`,

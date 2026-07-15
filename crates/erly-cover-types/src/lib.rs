@@ -91,9 +91,9 @@
 //! Pure data types with public fields, no logic, no I/O, no async, no
 //! logging. Every type is `Send + Sync + 'static`.
 //!
-//! There is no `serde` impl at this revision; consumers work with the
+//! There is no `serde` impl at this revision; callers work with the
 //! model in-process. Add one behind an optional feature when a
-//! serialization consumer surfaces.
+//! serialization caller surfaces.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

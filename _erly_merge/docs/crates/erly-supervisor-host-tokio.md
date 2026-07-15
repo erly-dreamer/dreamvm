@@ -38,11 +38,11 @@ tests to construct `Term` values.
   terminate_child completion) do not leak.
 - **Async drive helpers** -- `handle_mailbox_event`, `terminate_child`, and
   `drive_pending` -- that own the `AsyncMailbox::recv` await and the shutdown
-  deadline clock so tokio consumers see `terminate_child` return only once the
+  deadline clock so tokio callers see `terminate_child` return only once the
   child is dead.
 - The **`MailboxEvent::Killed` intercept** (see below and by-design.md).
 
-BYO-substrate consumers  link `erly-supervisor-host-core` directly.
+BYO-substrate callers  link `erly-supervisor-host-core` directly.
 
 ## Runtime stance
 
@@ -60,7 +60,7 @@ in-flight termination cleanly (synthesises the awaited DOWN as `killed`,
 then replays buffered events) and returns
 `Err(SupervisorHostError::SupervisorTerminated { reason })` carrying the
 exit reason. The user's `?` propagates the death so their event loop
-breaks; surviving child pids remain in `which_children` for the consumer
+breaks; surviving child pids remain in `which_children` for the caller
 to terminate before dropping the host.
 
 The same intercept fires inside `drive_pending` when the mailbox closes
@@ -116,7 +116,7 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
   Not blocking; use `terminate_child` for the await-to-dead variant.
 - `handle_event(&Node, SubstrateEvent) -> impl Future<Output = Result<(), _>>`
   -- substrate-neutral event dispatch (lower-level than `handle_mailbox_event`;
-  for consumers constructing events from a custom source). Drains pending
+  for callers constructing events from a custom source). Drains pending
   starts after.
 - `handle_mailbox_event(MailboxEvent, &Node) -> impl Future<Output = Result<(), _>>`
   -- **Killed intercept** (see above), then converts to `SubstrateEvent` via
@@ -192,7 +192,7 @@ async drive helpers, and the Killed intercept.
 #### Out of domain
 
 - **No task ownership.** The supervisor does not spawn a tokio task;
-  consumers drive it from their async loop.
+  callers drive it from their async loop.
 - **No distributed supervisor** (local-node only).
 
 #### Deferred (with engineering reason)

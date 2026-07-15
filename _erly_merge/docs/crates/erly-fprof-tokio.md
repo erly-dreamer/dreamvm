@@ -73,7 +73,7 @@ impl FprofTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     /// ADR-0024 constructor for sharing an existing adapter across
     /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses connect() when the consumer already holds an
+    /// bespoke). Bypasses connect() when the caller already holds an
     /// authenticated (adapter, rpc, peer_info) triple. Also the entry
     /// point tests use to drive the lifecycle through a recording
     /// MockAsyncAdapter. Gleader bootstrap intentionally skipped --

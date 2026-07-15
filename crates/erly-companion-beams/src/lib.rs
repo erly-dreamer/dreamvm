@@ -1,7 +1,7 @@
 //! Bundled `erly_companion` `.beam` matrix for the erly toolbox.
 //!
 //! Ship the compiled `erly_companion` Erlang module as bundled `.beam`
-//! bytes, one per supported peer-OTP major version. Consumers load the
+//! bytes, one per supported peer-OTP major version. Callers load the
 //! matching blob onto a peer at runtime via `code:load_binary/3` over
 //! rpc; the peer needs no build toolchain, no rebar3 dependency, and no
 //! pre-deployed library.
@@ -44,7 +44,7 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-anchor` is the primary consumer; `Anchor::install` loads the
+//! - `erly-anchor` is the primary caller; `Anchor::install` loads the
 //!   matching companion onto the peer before installing its lifecycle
 //!   hook.
 //! - `erly-beam-format` parses the `.beam` bytes (used internally to
@@ -211,7 +211,7 @@ fn parse_vsn(bytes: &[u8]) -> Result<u32, String> {
 /// Pick the `.beam` whose `otp_major` matches the peer's OTP major version.
 ///
 /// Returns `None` if the peer's OTP major is outside the bundled range;
-/// consumers (typically `erly-anchor`) surface this as a typed error naming
+/// callers (typically `erly-anchor`) surface this as a typed error naming
 /// the OTP version they saw and the supported range.
 pub fn for_otp_major(major: u32) -> Option<&'static CompanionBeam> {
     all().iter().find(|b| b.otp_major == major)

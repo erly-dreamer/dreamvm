@@ -105,7 +105,7 @@ pub struct ModuleDiff {
 impl ModuleDiff {
     /// Returns `true` when no differences were found on any axis.
     ///
-    /// Consumers that only care about "is anything different?" can
+    /// Callers that only care about "is anything different?" can
     /// short-circuit on this rather than walking each sub-type.
     pub fn is_empty(&self) -> bool {
         matches!(self.module_name, ModuleNameDiff::Same(_))

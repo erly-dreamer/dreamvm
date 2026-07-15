@@ -286,7 +286,7 @@ pub struct Node {
 /// touch: the process / named / peer registries, the mailbox manager, the
 /// link and monitor registries, and the installed handlers. Both
 /// [`Node::poll`] and a Node-hosted client's adapter drive this core; the
-/// split keeps the consumer-facing `Node` API ergonomic while letting an
+/// split keeps the caller-facing `Node` API ergonomic while letting an
 /// internal handle share access.
 pub(crate) struct NodeCore {
     name: NodeName,
@@ -305,7 +305,7 @@ pub(crate) struct NodeCore {
     /// [`NodeEvent::SpawnRequest`] and is awaiting a reply for, keyed by request
     /// ref. `reply_spawn_request` consumes the entry to dispatch the
     /// `SPAWN_REPLY`. There is no synchronous spawn handler; every request is
-    /// surfaced to the consumer's event loop.
+    /// surfaced to the caller's event loop.
     pending_spawn_requests: HashMap<Ref, SpawnRequestHandle>,
     global_strategy: GlobalStrategy,
     net_kernel_strategy: NetKernelStrategy,
@@ -315,7 +315,7 @@ pub(crate) struct NodeCore {
 /// The synthetic `Closed` event a hosted client's poll returns when its peer
 /// connection is gone or has failed. The `Rpc` turns any `Closed` into
 /// `Status::Unknown` (NodeDown) regardless of the reason payload; the precise
-/// cause is reported on the Node's consumer-facing `PeerDisconnected` event.
+/// cause is reported on the Node's caller-facing `PeerDisconnected` event.
 fn client_closed() -> DistEvent {
     DistEvent::Closed {
         reason: erly_erldist::NodeDownReason::ConnectionClosed,
@@ -650,7 +650,7 @@ impl Node {
     ///
     /// `erly-genserver-blocking::spawn_genserver` and
     /// `erly-supervisor-host-blocking::start_child` use this to establish
-    /// the pid + mailbox + name in one step before returning to the consumer.
+    /// the pid + mailbox + name in one step before returning to the caller.
     pub fn spawn_local_named(
         &mut self,
         name: Atom,
@@ -846,7 +846,7 @@ impl NodeCore {
     /// Composite over the process registry (allocate a pid) and the mailbox
     /// manager (create its slot), so it lives on `NodeCore` rather than on
     /// `ProcessRegistry` alone. Used by the `Node::start_<family>_blocking`
-    /// constructors; the returned `Mailbox` is the consumer's `recv` handle.
+    /// constructors; the returned `Mailbox` is the caller's `recv` handle.
     pub(crate) fn allocate_client_pid(&mut self) -> (Pid, Mailbox) {
         let pid = self.process_registry.allocate_pid();
         let options = MailboxOptions {
@@ -1523,7 +1523,7 @@ impl NodeCore {
         }
     }
 
-    /// Drain and return the queued consumer-facing events.
+    /// Drain and return the queued caller-facing events.
     fn take_pending_events(&mut self) -> Vec<NodeEvent> {
         self.pending_events.drain(..).collect()
     }
@@ -1608,7 +1608,7 @@ impl NodeCore {
     }
 
     /// Tear down a peer that went down under a hosted client's poll: emit the
-    /// consumer-facing `PeerDisconnected` event and run the disconnect cleanup.
+    /// caller-facing `PeerDisconnected` event and run the disconnect cleanup.
     /// Mirrors the disconnect handling in [`Self::poll_peer`].
     fn peer_down_cleanup(&mut self, peer: &NodeName, reason: NodeDownCause) {
         self.pending_events.push_back(NodeEvent::PeerDisconnected {
@@ -1645,7 +1645,7 @@ impl NodeCore {
         // Unregister any name the pid held first: the OTP-fidelity
         // `register_name` check enforces "registered pid is alive
         // (subscribed)", so leaving a registered-name -> dead-pid
-        // mapping would violate that invariant for any consumer that
+        // mapping would violate that invariant for any caller that
         // walks `whereis` afterwards. `terminate_local` already does
         // this before calling here; the `client_host` teardown path
         // reaches us directly and would otherwise leak the mapping.
@@ -1703,14 +1703,14 @@ impl NodeCore {
     /// given alias `Ref` has an outstanding RPC call registered against it.
     /// `Rpc::has_pending_alias` satisfies this. When the caller cannot access
     /// `Rpc` (e.g. the `NodePeerHandle` Adapter impl, where the hosted
-    /// client's `Rpc` is owned by the consumer that holds the adapter and is
+    /// client's `Rpc` is owned by the caller that holds the adapter and is
     /// therefore unreachable from inside `adapter.poll`), pass `|_| true`.
     ///
     /// The `|_| true` path is safe today for two reasons that compound:
     /// erly-node-blocking has no alias-minting API, so no inbound `AliasSend` carries
     /// an alias the Node itself owns; and the hosted client's `Rpc::on_event`
     /// drops any `AliasSend` whose alias is not in its `alias_index` via
-    /// `correlate_alias_reply`'s lookup (returns `None`, no consumer-side
+    /// `correlate_alias_reply`'s lookup (returns `None`, no caller-side
     /// effect).
     pub(crate) fn is_rpc_reply(
         m: &DistMessage,
@@ -1840,7 +1840,7 @@ impl Node {
 
         if let Some(ref tls_opts) = self.tls_connect {
             // TLS outbound path. The TlsConnectOptions (including tick and cert
-            // config) is shared via Arc; consumers set tick to match net_ticktime
+            // config) is shared via Arc; callers set tick to match net_ticktime
             // at NodeConfig construction time.
             let conn = tls_connect_peer(&identity, peer, &self.cookie, tls_opts).map_err(|e| {
                 NodeError::ConnectFailed {
@@ -2258,7 +2258,7 @@ impl Node {
     ///
     /// Like [`Node::start_rpc`] but wraps the `Rpc` + [`NodePeerHandle`] in the
     /// family's typed client via its `with_adapter` entry point, so the
-    /// consumer calls `ProcessInfoClient::info(..)` directly. `process_info`
+    /// caller calls `ProcessInfoClient::info(..)` directly. `process_info`
     /// uses the rex `gen_server:call` path (no spawn negotiation), matching
     /// `ProcessInfoClient::connect`. The same constructor shape hosts every
     /// other `-blocking` BIF family on the Node.
@@ -2617,7 +2617,7 @@ impl NodeCore {
             }
             DistMessage::GroupLeader { from, to } => {
                 // erly-node-blocking does not maintain per-process group_leader state.
-                // Surface as a typed NodeEvent so the consumer can act on it.
+                // Surface as a typed NodeEvent so the caller can act on it.
                 // OTP: dist.c:1832-1839 (encode), dist.c:2881 (ERTS_PSQ_GROUP_LEADER signal).
                 self.pending_events
                     .push_back(NodeEvent::IncomingGroupLeader { from, to });
@@ -2631,7 +2631,7 @@ impl NodeCore {
                 // and never reaches this arm. General-purpose inbound alias
                 // routing is deferred: scope doc OQ-8 (lines 2360-2371) and
                 // the opcode-coverage bullet (lines 247-257). Trigger:
-                // consumer surfaces who needs to mint outbound aliases for use
+                // caller surfaces who needs to mint outbound aliases for use
                 // as reply-to targets.
             }
             DistMessage::SpawnReply { .. } => {
@@ -2870,8 +2870,8 @@ impl NodeCore {
         };
 
         // Stash the reply context keyed by the request ref, then surface the
-        // request to the consumer's event loop. There is no synchronous spawn
-        // handler: the consumer decides accept / refuse / dispatch and replies
+        // request to the caller's event loop. There is no synchronous spawn
+        // handler: the caller decides accept / refuse / dispatch and replies
         // via `reply_spawn_request` (with `&mut Node`, from the drive loop).
         // Until it replies, the requesting peer's spawn monitor stays pending --
         // which is exactly OTP's behaviour for an unanswered spawn_request.

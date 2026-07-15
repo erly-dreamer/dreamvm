@@ -14,7 +14,7 @@ A parser for the `.coverdata` files OTP's `cover` tool writes via
 `cover:export/1,2`. `cover` instruments BEAM modules with line-coverage
 counters; `export/1,2` walks the in-process
 `cover_collected_remote_data_table` ETS table and serialises its
-contents to disk. Consumers re-load via `cover:import/1`.
+contents to disk. Callers re-load via `cover:import/1`.
 
 Input is a single `.coverdata` file (path or bytes); output is a
 typed [`CoverData`] containing a sequence of file-declaration items
@@ -114,14 +114,14 @@ pub struct CoverData {
     /// file is the concatenation of several exports or when
     /// a re-export of imported data round-trips through
     /// `cover_server`. The parser preserves whatever ordering
-    /// the file carries; consumers that want a flat
+    /// the file carries; callers that want a flat
     /// `{module -> bumps}` view aggregate themselves.
     items: Vec<CoverItem>,
 }
 
 impl CoverData {
     /// Construct from a pre-built item list. The result carries no
-    /// [`Path`]. For consumer-side composition (merge, diff, enrich,
+    /// [`Path`]. For caller-side composition (merge, diff, enrich,
     /// in-memory fixtures). **Not** a write path; the crate stays
     /// read-only and there is no encoder back to the on-disk
     /// framing.
@@ -337,8 +337,8 @@ produces an empty file. The parser yields an empty
 - **Coverage analysis & reporting.** Computing per-line / per-
   function / per-module hit-vs-miss percentages, generating
   HTML reports, ranking least-covered functions, and similar
-  presentation work belong to consumer-side tooling. This
-  crate exposes the raw bumps; the consumer aggregates.
+  presentation work belong to caller-side tooling. This
+  crate exposes the raw bumps; the caller aggregates.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not log.
 - **OTP 26 `.coverdata` files.** OTP 26's
@@ -352,7 +352,7 @@ produces an empty file. The parser yields an empty
   OTP 26 files. erly-cover matches OTP's upstream
   breaking-change decision and surfaces
   `CoverError::Otp26ClauseDataNotSupported { item_index }`
-  rather than parsing the legacy shape. Consumers needing
+  rather than parsing the legacy shape. Callers needing
   OTP 26 coverage data must run them through
   `cover:export/2` on OTP 26 itself; erly-cover does not
   bridge the format.
@@ -360,13 +360,13 @@ produces an empty file. The parser yields an empty
 ### Deferred (with engineering reason)
 
 - **Cross-coverdata merging.** Aggregating bump counts across
-  multiple exports is the single most common consumer operation
+  multiple exports is the single most common caller operation
   on top of this crate, but the merge semantics
   (sum-by-`(module, function, arity, clause, line)`) are
-  trivial enough that consumers can do it inline; the
+  trivial enough that callers can do it inline; the
   [`CoverData::from_items`] constructor is the primitive a
-  consumer composes the result into. *Engineering reason:*
-  a merge helper earns its place when a consumer surfaces a
+  caller composes the result into. *Engineering reason:*
+  a merge helper earns its place when a caller surfaces a
   non-trivial merge variant (weighted, time-windowed, or
   per-PR-attributed); the obvious shape is too simple to
   justify the abstraction ahead of that signal.
@@ -375,14 +375,14 @@ produces an empty file. The parser yields an empty
   ETF decode of small compressed blobs, sibling profiler
   crates (`erly-cprof`, `erly-fprof`) defensibly establish
   the workload-described budget; a measured budget belongs in
-  this crate when a consumer surfaces a latency regression.
+  this crate when a caller surfaces a latency regression.
 - **Round-trip writer.** Writing a `CoverData` value back out
   as a `.coverdata` file. *Engineering reason:* the typical
   workflow is read + analyse, not read + transform + write;
   `term_to_binary([compressed])` output is non-deterministic
   across zlib versions, so a byte-exact round-trip against OTP
   requires re-encoding through the same runtime that wrote the
-  file. Lands when a consumer (e.g. a coverage-data filtering
+  file. Lands when a caller (e.g. a coverage-data filtering
   or anonymising tool) surfaces with a write requirement.
 - **Native coverage BIF codec location: resolved as same-layer
   share.** The sans-io codec helpers for OTP 27+'s four
@@ -508,7 +508,7 @@ their only invariant is structural shape (any combination of
 fields the parser can produce is valid; the validating step lives
 at the `Atom` boundary). `CoverData` is intentionally **not**
 serde-derived: its `Option<PathBuf>` field is filesystem-bound
-and not portable across machines. Consumers that need to
+and not portable across machines. Callers that need to
 serialize an aggregated view round-trip through the underlying
 `Vec<CoverItem>` and reconstruct via [`CoverData::from_items`].
 `CoverError` is intentionally not serde-derived either -- errors
@@ -525,7 +525,7 @@ are returned at the call site, not persisted.
    for `File`. The parser accepts `Term::Nil` and a proper
    `Term::List` of small integers and rejects every other
    shape (including `Term::Binary`) as
-   `CoverError::InvalidItemShape`. Consumers that want to
+   `CoverError::InvalidItemShape`. Callers that want to
    normalise the path (relativise, strip build prefixes) do
    so themselves on the resulting `String`.
 2. **Bump-record schema drift.** The `#bump{}` record has
@@ -549,7 +549,7 @@ are returned at the call site, not persisted.
   writes the `{file, M, F}` declaration immediately before
   that module's bumps, so file order is already
   module-grouped. We preserve it instead of imposing our own
-  grouping. Consumers that want a `HashMap<Atom, Vec<Bump>>`
+  grouping. Callers that want a `HashMap<Atom, Vec<Bump>>`
   build it themselves in O(n).
 - **No `merge` helper.** See *Out of scope / Deferred*.
 - **`u32` for clause / line.** Real-world line numbers and

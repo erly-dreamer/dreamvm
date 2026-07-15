@@ -6,7 +6,7 @@
 /// [`NodeSubstrate`](erly_node_substrate::NodeSubstrate)): the blocking
 /// bridge gets `IoHostError<NodeError>`; a foreign substrate gets
 /// `IoHostError<its own error>`. The typed substrate error is preserved as
-/// the source, not stringified, so consumers can downcast and inspect it.
+/// the source, not stringified, so callers can downcast and inspect it.
 #[derive(Debug, thiserror::Error)]
 pub enum IoHostError<E: std::error::Error + Send + Sync + 'static> {
     /// A substrate operation failed (pid allocation, name registration, or

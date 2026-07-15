@@ -120,11 +120,11 @@ pub enum AnchorTokioClientError {
 
 `CompanionError`, `OrphanState`, `ActionCountOverflow`, `CleanupAction`,
 `MIN_COMPANION_VERSION`, and `min_cleanup_timeout` are re-exported from
-`erly-anchor` so consumers need only one dep for the tokio client and
+`erly-anchor` so callers need only one dep for the tokio client and
 its companion vocabulary.
 
 `TermDescription` is the canonical type from `erly-etf`, re-exported
-at the crate root through `erly-anchor` so consumers can name public
+at the crate root through `erly-anchor` so callers can name public
 error fields without adding `erly-etf` directly.
 
 ## Oracle carve-out
@@ -166,7 +166,7 @@ inline rather than inherited by reference.
 - **Integration into sibling crates** (`erly-cover-tokio`'s form-patch
   path, `ClusterCoverSession` fan-out). This crate ships the
   `AsyncAnchorClient` surface; wiring it into a downstream session is
-  the consumer crate's scope. `erly-cover-tokio` already tracks the
+  the caller crate's scope. `erly-cover-tokio` already tracks the
   form-patch deferral in its own scope doc.
 
 ### Deferred (with engineering reason)
@@ -207,7 +207,7 @@ inline rather than inherited by reference.
   round-trip should be under 100ms on loopback with a healthy peer;
   any crate-local overhead above that is a regression.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger: first
-  consumer reports unacceptable install/update latency, OR another
+  caller reports unacceptable install/update latency, OR another
   `-tokio` capability crate gains a real bench harness we can mirror
   (e.g. `erly-rpc-tokio`). The async drive-loop adds scheduling
   overhead absent in the blocking sibling; a benchmark is the right

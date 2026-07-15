@@ -38,7 +38,7 @@
 //! If you are coming from Rust and have not worked with Erlang before:
 //! `disk_log` is a durable append-only journal in OTP's standard
 //! library, comparable to a write-ahead log. The two OTP entry points
-//! a Rust consumer usually reimplements are `disk_log:open/1` (start
+//! a Rust caller usually reimplements are `disk_log:open/1` (start
 //! a log) and `disk_log:chunk/2` (iterate entries); this crate gives
 //! you the iteration directly over a byte slice, no Erlang process
 //! required.
@@ -85,12 +85,12 @@
 //!
 //! Wrap-log multi-segment orchestration (which segment is oldest,
 //! walking segments in arrival order) is composed on top of
-//! [`parse_index`] by consumers. The crate does not take a directory
+//! [`parse_index`] by callers. The crate does not take a directory
 //! or open files on its own.
 //!
 //! Only internal-format files are handled. OTP's external-format
 //! `disk_log` files share the 8-byte file header but carry no
-//! per-entry framing; consumers that know they have one should slice
+//! per-entry framing; callers that know they have one should slice
 //! off the header themselves. Repair (`{repair, force}`) and live
 //! append-mode writing are out of scope.
 

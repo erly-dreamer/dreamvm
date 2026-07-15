@@ -844,7 +844,7 @@ fn decode_fun_arity_list(term: Term) -> Result<Vec<FunArity>, DbgiError> {
 /// Used for the `impls` key whose entries are complex 7-tuples whose internal
 /// shape is implementation-coupled (`{{name, arity}, context, defaults, kind,
 /// line, file, value}`; see `Module.compile_impl/7` in `module.ex`). The list
-/// items are surfaced as raw `Term` values; consumers walk them directly.
+/// items are surfaced as raw `Term` values; callers walk them directly.
 fn decode_term_list(term: Term) -> Result<Vec<Term>, DbgiError> {
     expect_list(term, "term list")
 }
@@ -1041,7 +1041,7 @@ fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError>
 /// whose name carries the `MACRO-` macro-mangling prefix (and arity+1 for the
 /// implicit `__CALLER__` argument). `MACRO-` is not valid Elixir identifier
 /// syntax, so only the compiler's macrocallback mangling produces it. The name
-/// and arity are surfaced verbatim; the consumer strips the prefix and
+/// and arity are surfaced verbatim; the caller strips the prefix and
 /// subtracts 1 for the logical form. Returns `Err(DbgiError::UnexpectedShape)`
 /// when the payload is malformed.
 fn decode_callback(payload: Term, line: u32) -> Result<Callback, DbgiError> {

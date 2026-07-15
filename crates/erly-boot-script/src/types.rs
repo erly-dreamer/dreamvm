@@ -109,7 +109,7 @@ pub enum Instruction {
 ///
 /// `args` is `Vec<Term>` because `apply/3` semantics make the arguments
 /// arbitrary terms; the boot-script reader does not interpret them.
-/// Consumers that want typed MFA payloads layer their own projection pass.
+/// Callers that want typed MFA payloads layer their own projection pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyMfa {
     /// The module atom.

@@ -26,17 +26,17 @@ bridge owns:
 - The per-call shim: each operation that touches the substrate acquires the
   guard, dispatches to `erly_global_host_core::GlobalHost`, and drops the
   guard.
-- The async surface that consumers see (`async fn register_name`,
+- The async surface that callers see (`async fn register_name`,
   `async fn whereis_name`, `async fn send`).
 - The error type alias: `GlobalHostError = CoreError<NodeError>` so
-  consumers do not see the substrate-error type parameter.
+  callers do not see the substrate-error type parameter.
 
 `unregister_name`, `registered_names`, and `registered_count` are pure
 registry operations -- no node lock is acquired.
 
 ## Surface
 
-- `pub use erly_global_host_core::GlobalHostError as CoreError;` -- re-export of the substrate-generic error enum so consumers can name variants without a direct `erly-global-host-core` dep.
+- `pub use erly_global_host_core::GlobalHostError as CoreError;` -- re-export of the substrate-generic error enum so callers can name variants without a direct `erly-global-host-core` dep.
 - `pub type GlobalHostError = CoreError<NodeError>;` -- concrete error alias projecting `CoreError` over the tokio NodeError.
 - `GlobalHost::new() -> Self` -- OTP-default duplicate-name behavior.
 - `GlobalHost::new_allowing_multi_name() -> Self` -- opt into
@@ -63,7 +63,7 @@ All deferred and out-of-domain items live on `erly-global-host-core`:
 #### Deferred (with engineering reason)
 
 - Cluster-wide lock-set protocol (substantial engineering cost; trigger:
-  cluster-wide consumer).
+  cluster-wide caller).
 - `global:register_name/3` with resolve function (follows from cluster
   deferral).
 - `global:trans/3,4` (requires lock-set protocol).
@@ -73,7 +73,7 @@ All deferred and out-of-domain items live on `erly-global-host-core`:
 
 - `global:send/3` with resolver (function-dispatch indirection layer, not
   local-registry state).
-- Thread ownership (async dispatch is the consumer's responsibility via the
+- Thread ownership (async dispatch is the caller's responsibility via the
   tokio runtime; this bridge owns only the substrate-guard shim).
 
 This bridge declares no additional scope beyond the core.
@@ -114,7 +114,7 @@ there.
 
 Inherits from `erly-global-host-core`: cold-path HashMap ops; per-call
 guard acquisition adds one tokio mutex acquire/release. Benchmarks deferred
-per ADR 0015; trigger: a consumer with a measured name-resolution latency
+per ADR 0015; trigger: a caller with a measured name-resolution latency
 concern.
 
 ---

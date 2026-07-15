@@ -75,7 +75,7 @@ impl Release<'_> {
     /// failures surface as [`ReleaseError::Relup`] carrying the typed
     /// `erly-relup` error.
     ///
-    /// The parse runs on each call; consumers that need the value repeatedly
+    /// The parse runs on each call; callers that need the value repeatedly
     /// should cache the result themselves.
     pub fn relup(&self) -> Option<Result<Relup, ReleaseError>> {
         self.relup_bytes.map(|bytes| {
@@ -93,7 +93,7 @@ impl Release<'_> {
     /// surface as [`ReleaseError::BootScript`] carrying the typed
     /// `erly-boot-script` error.
     ///
-    /// The parse runs on each call; consumers that need the value repeatedly
+    /// The parse runs on each call; callers that need the value repeatedly
     /// should cache the result themselves.
     pub fn boot(&self) -> Option<Result<BootScript, ReleaseError>> {
         self.boot_bytes.map(|bytes| {
@@ -119,7 +119,7 @@ impl Release<'_> {
     /// `start.boot` -- so this is `None` for standard OTP tarballs and only
     /// populated when a non-OTP tool includes a `.script` entry.
     ///
-    /// The parse runs on each call; consumers that need the value repeatedly
+    /// The parse runs on each call; callers that need the value repeatedly
     /// should cache the result themselves.
     pub fn script(&self) -> Option<Result<BootScript, ReleaseError>> {
         self.script_bytes.map(|bytes| {
@@ -150,7 +150,7 @@ pub struct ApplicationDir<'a> {
     /// Module name -> compiled `.beam` bytes.
     ///
     /// Keys are the module name atoms derived from the filename stem (e.g.
-    /// `lists`, `gen_server`). Consumers wanting to parse the bytes into a
+    /// `lists`, `gen_server`). Callers wanting to parse the bytes into a
     /// typed [`erly_beam_format::ParsedBeam`] call `ParsedBeam::from_bytes`
     /// on each value.
     pub beams: BTreeMap<Atom, &'a [u8]>,
@@ -172,7 +172,7 @@ impl ApplicationDir<'_> {
     /// failures surface as [`ReleaseError::AppResource`] carrying the typed
     /// `erly-app-resource` error.
     ///
-    /// The parse runs on each call; consumers that need the value repeatedly
+    /// The parse runs on each call; callers that need the value repeatedly
     /// should cache the result themselves.
     pub fn app(&self) -> Option<Result<App, ReleaseError>> {
         self.app_file_bytes.map(|bytes| {
@@ -190,7 +190,7 @@ impl ApplicationDir<'_> {
 /// `systools_make:mandatory_applications/4` return value.
 ///
 /// Warnings are returned as data, not logged.  Callers decide how to surface
-/// these to users.  A relup-context consumer (one building a hot-code upgrade
+/// these to users.  A relup-context caller (one building a hot-code upgrade
 /// with `systools:make_relup/3,4`) should treat [`RelWarning::MissingSasl`]
 /// as a fatal error: `systools_relup` promotes the `missing_sasl` warning to
 /// a hard error when the old or new release lacks `sasl`.  See

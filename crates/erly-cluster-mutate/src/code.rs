@@ -39,7 +39,7 @@ pub use erly_code::SoftPurgeResult;
 
 fn map_code_error(e: erly_code::CodeError) -> ReplyParseError {
     // Preserve the typed source per ADR 0017 / AGENTS.md "stringifying a
-    // typed error" pitfall. Consumers can downcast through `source()` or
+    // typed error" pitfall. Callers can downcast through `source()` or
     // pattern-match on `ReplyParseError::CodeCodec(inner)` to recover the
     // full codec-side diagnostic (`call`, `got`, etc.).
     ReplyParseError::CodeCodec(e)
@@ -148,7 +148,7 @@ mod tests {
     fn map_code_error_preserves_typed_source() {
         // A delegated codec error should surface as the typed
         // `CodeCodec(inner)` variant, with the source chain intact so
-        // consumers can recover the codec-side diagnostic context.
+        // callers can recover the codec-side diagnostic context.
         let inner = erly_code::CodeError::UnexpectedReply {
             call: "code:purge",
             got: erly_etf::TermDescription::Atom("weird".to_owned()),

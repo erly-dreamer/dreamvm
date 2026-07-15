@@ -50,7 +50,7 @@ impl<'a> DetsFile<'a> {
     /// Iterate every active object in slot order. Free collections
     /// are skipped silently. The iterator yields `Err` per-object
     /// for malformed payloads (it does not stop on the first
-    /// error; consumers decide whether to halt).
+    /// error; callers decide whether to halt).
     pub fn objects(&self) -> impl Iterator<Item = Result<DetsObject, DetsError>> + '_ {
         ObjectIter::new(self)
     }
@@ -96,7 +96,7 @@ impl<'a> DetsFile<'a> {
 /// stored MD5 is non-zero). Matches OTP's `dets:open_file/2` ->
 /// `dets_v9:check_file_header/2` behavior.
 ///
-/// Consumers wanting to inspect a possibly-corrupt file (one OTP
+/// Callers wanting to inspect a possibly-corrupt file (one OTP
 /// would refuse to open) call [`parse_permissive`].
 ///
 /// # Errors

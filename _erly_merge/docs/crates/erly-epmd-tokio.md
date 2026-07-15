@@ -24,7 +24,7 @@ registration.
 ### Public surface
 
 ```rust
-// Re-exports from erly-epmd so consumers need no direct dep.
+// Re-exports from erly-epmd so callers need no direct dep.
 pub use erly_epmd::{
     KillResponse, NamesEntry, NamesResponse, NodeType,
     OUR_DIST_HIGH, OUR_DIST_LOW, PortResponse, Protocol,
@@ -124,12 +124,12 @@ impl EpmdRegistration {
   reconnects with a 2-second backoff (`erl_epmd.erl` ~335-346, `?RECONNECT_TIME`
   = 2000ms). `EpmdRegistration` is a passive handle: when the daemon restarts
   (e.g. `epmd -kill` then relaunch) it silently holds a dead socket and keeps
-  reporting stale `creation()` / `name()` / `listen_port()`; the consumer only
+  reporting stale `creation()` / `name()` / `listen_port()`; the caller only
   learns of the disconnect when an unrelated distribution operation fails.
   Deferred because transparent reconnect needs a background task (or a
-  poll/liveness API) whose runtime-ownership model the consumer should choose,
-  not have imposed by the handle. Trigger: a long-running consumer that needs
-  the registration to survive a daemon restart -> add either a consumer-driven
+  poll/liveness API) whose runtime-ownership model the caller should choose,
+  not have imposed by the handle. Trigger: a long-running caller that needs
+  the registration to survive a daemon restart -> add either a caller-driven
   liveness probe (`is_alive()`) or an opt-in background reconnect task.
 
 ## Definition of done

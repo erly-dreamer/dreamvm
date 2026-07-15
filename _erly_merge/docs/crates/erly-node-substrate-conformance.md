@@ -120,7 +120,7 @@ Pinning the OTP-correct value fails a shared regression too, not
 only a divergence -- with the ADR 0008 OTP oracle in each node's
 realotp suite as the backstop for the shared-bug class.
 
-Consumers: `erly-node-blocking` and `erly-node-tokio` each run
+Callers: `erly-node-blocking` and `erly-node-tokio` each run
 `run_all` in their `tests/conformance.rs`; post-v0.5, a BYO-substrate runtime runs
 the same battery against its own `NodeSubstrate` impl.
 
@@ -260,7 +260,7 @@ signal-tier table above.
   `StubError`, `StubOpLog`, `StubSubstrateOp`, and `EchoHost` are the
   public surface, re-exported from the crate root. `DownTarget` is the
   enum carried by `Observed::Down { target: DownTarget }` to distinguish
-  a monitored `Pid` from a monitored `Name`; consumers matching
+  a monitored `Pid` from a monitored `Name`; callers matching
   `Observed::Down` need it to pattern-match on the target.
 - Both node crates run `run_all` against their real `Node` in
   `tests/conformance.rs`; the stub runs `run_identity` in this
@@ -288,7 +288,7 @@ trivially.
 N/A. Nothing here is on any hot path. The battery is a handful of
 synchronous ops per scenario against an in-memory substrate; it
 runs in microseconds and is dominated by node setup / teardown in
-the consumers, not by the battery itself.
+the callers, not by the battery itself.
 
 ## Test strategy
 

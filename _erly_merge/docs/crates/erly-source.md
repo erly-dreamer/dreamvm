@@ -9,7 +9,7 @@ Layer: 2 (no workspace dependencies; tree-sitter + rowan)
 Tree-sitter-backed source parsing for Erlang, Elixir, and Gleam,
 producing rowan green trees plus byte-range and line-column
 projections. The rowan tree is the lossless concrete syntax tree
-(CST) representation that's been adopted by IDE-shaped consumers
+(CST) representation that's been adopted by IDE-shaped callers
 (rust-analyzer is the canonical example); tree-sitter is the
 incremental, error-tolerant parser that produces it.
 
@@ -31,7 +31,7 @@ analysis substrate is BEAM bytes (`erly-beam-format`,
 
 The crate is **sans-io**: it accepts source bytes and produces a
 parse result. File reading, project discovery, and incremental
-buffer management belong to consumers (`erly-project`, an LSP
+buffer management belong to callers (`erly-project`, an LSP
 adapter, etc.).
 
 References:
@@ -102,7 +102,7 @@ pub struct ParsedSource {
     /// The original source text. `Arc<str>` so callers can hold
     /// references without copying.
     pub source: Arc<str>,
-    /// The live tree-sitter tree. Kept so consumers can do
+    /// The live tree-sitter tree. Kept so callers can do
     /// incremental re-parses (`tree_sitter::Tree::edit` plus
     /// `parse_with_options(prev_tree)`).
     pub tree: tree_sitter::Tree,
@@ -110,7 +110,7 @@ pub struct ParsedSource {
     /// via `rowan::SyntaxNode::new_root(green.clone())`.
     pub green: GreenNode,
     /// Tree-sitter `kind` strings, in pre-order traversal order,
-    /// parallel to the green tree's nodes. Consumers that want
+    /// parallel to the green tree's nodes. Callers that want
     /// finer-grained classification than rowan's `SyntaxKind`
     /// hash can match on the raw grammar names.
     ///
@@ -129,7 +129,7 @@ pub struct ParseError {
     pub span: ByteRange,
     /// Short human-readable description ("syntax error at ...",
     /// "missing close bracket", etc.). Not a stable API surface;
-    /// consumers do not parse this string.
+    /// callers do not parse this string.
     pub message: String,
 }
 
@@ -148,7 +148,7 @@ pub struct ByteRange {
 }
 
 /// One-based line / one-based column. Column is in UTF-8 bytes
-/// (NOT codepoints, NOT UTF-16). LSP consumers transform via the
+/// (NOT codepoints, NOT UTF-16). LSP callers transform via the
 /// `LineMap` API.
 pub struct LineColumn {
     pub line: u32,
@@ -174,7 +174,7 @@ impl LineMap {
     pub fn offset(&self, lc: LineColumn) -> Option<u32>;
 }
 
-/// Rowan SyntaxKind. The numeric tag is consumer-opaque; consumers
+/// Rowan SyntaxKind. The numeric tag is caller-opaque; callers
 /// rely on the `kind_strings` field of `ParsedSource` for grammar-
 /// level classification. The kind values are stable within a
 /// erly-source release but not across releases (treat as opaque).
@@ -182,7 +182,7 @@ impl LineMap {
 pub struct SyntaxKind(pub u16);
 
 /// Type alias for the rowan SyntaxNode parameterised over a
-/// language-agnostic kind. Consumers typically work with this
+/// language-agnostic kind. Callers typically work with this
 /// type for tree walking.
 pub type SyntaxNode = rowan::SyntaxNode<RowanLanguage>;
 pub type SyntaxToken = rowan::SyntaxToken<RowanLanguage>;
@@ -192,7 +192,7 @@ pub type SyntaxElement = rowan::SyntaxElement<RowanLanguage>;
 `RowanLanguage` is an empty (uninhabited) enum implementing
 `rowan::Language` with `Kind = SyntaxKind`. Re-exported from `rowan` are
 `GreenNode`, `Direction`, `NodeOrToken`, `WalkEvent`, etc. so
-consumers do not need to depend on `rowan` directly.
+callers do not need to depend on `rowan` directly.
 `NodeOrToken` is the sum type used for pattern-matching on tree
 walk results.
 
@@ -220,19 +220,19 @@ the crate does not arm).
   above source; source is the substrate.
 - **Suppression/comment-attribute extraction.** Analyser-specific
   concept tied to a rule engine; not portable as a foundation primitive.
-  A consumer that wants suppressions builds its own visitor over
+  A caller that wants suppressions builds its own visitor over
   the rowan tree.
 - **Salsa-aware parsing.** Per ADR 0003, salsa adapters are
-  separate crates (`erly-source-salsa` if and when a consumer
+  separate crates (`erly-source-salsa` if and when a caller
   needs it).
 - **File I/O, project discovery.** Belongs to `erly-project`
-  and consumers.
-- **LSP framing.** A consumer pulls in `lsp-server` directly.
+  and callers.
+- **LSP framing.** A caller pulls in `lsp-server` directly.
 
 ### Deferred (with engineering reason)
 
-- **Per-language `kind` enums.** Rather than the consumer-opaque
-  `SyntaxKind(u16)`, an Erlang consumer might want
+- **Per-language `kind` enums.** Rather than the caller-opaque
+  `SyntaxKind(u16)`, an Erlang caller might want
   `ErlangSyntaxKind::Module`, `ErlangSyntaxKind::Function`, etc.
   v0.1 ships the raw `kind_strings` for explicit string matches;
   generated typed enums per language would be ergonomic but
@@ -242,15 +242,15 @@ the crate does not arm).
   for tool builders to ship.
 - **Incremental re-parse helper.** `parse_with_options` accepts
   a previous tree, but doesn't ship a higher-level "apply edit
-  to source and re-parse" helper. Consumers wire that up
+  to source and re-parse" helper. Callers wire that up
   themselves. Engineering reason: the edit-application model
-  varies per consumer (LSP textDocument/didChange, rope buffer,
+  varies per caller (LSP textDocument/didChange, rope buffer,
   raw byte offsets); shipping one shape would constrain the
   others.
 - **Span queries by node-name.** A `find_first_node(syntax: &SyntaxNode,
-  name: &str)` helper would reduce boilerplate for consumers
+  name: &str)` helper would reduce boilerplate for callers
   walking the tree to find named productions. v0.1 expects
-  consumers to use rowan's standard traversal API; the helper
+  callers to use rowan's standard traversal API; the helper
   earns its place when the boilerplate becomes load-bearing.
 
 ## Definition of done for v0.1
@@ -302,7 +302,7 @@ hardening per ADR's foundation-tier trust posture.
   the dominant cost; rowan green-tree construction is linear in
   node count.
 - Benchmarks: not earned at v0.1. Same posture as the phase-7.5
-  view crates: measurement comes when a consumer surfaces a
+  view crates: measurement comes when a caller surfaces a
   workload the budget needs to be defended against.
 
 ## Test strategy
@@ -350,12 +350,12 @@ across versions used here). Std-only plus `tree-sitter`,
    Erlang but with a shebang prefix; `.exs` files are Elixir
    scripts. Detection is by extension only at v0.1; content-
    sniffing helpers (e.g. recognise a `#!` line) earn their
-   place when a consumer surfaces the need.
+   place when a caller surfaces the need.
 2. **Incremental re-parse ergonomics.** v0.1 ships
    `parse_with_options(previous_tree)` but no edit-application
    helper. Whether to ship a `Source::apply_edit(edit) -> Self`
-   shape or expect the consumer to drive `tree_sitter::Tree::edit`
-   directly is decided when the first LSP-shaped consumer asks.
+   shape or expect the caller to drive `tree_sitter::Tree::edit`
+   directly is decided when the first LSP-shaped caller asks.
 3. **Tree-sitter grammar version pinning.** v0.1 pins specific
    versions of the three grammar crates in `Cargo.toml`.
    Bumping is deliberate (regenerate fixtures, re-verify
@@ -364,7 +364,7 @@ across versions used here). Std-only plus `tree-sitter`,
 
 ## Notes on design choices
 
-- **`SyntaxKind(u16)` opaque to consumers.** Per-language typed
+- **`SyntaxKind(u16)` opaque to callers.** Per-language typed
   kind enums would be ergonomic but would require build.rs
   generation. v0.1 trades that for a simpler build via
   `kind_strings` for grammar-level classification.
@@ -376,8 +376,8 @@ across versions used here). Std-only plus `tree-sitter`,
   shape; the single-crate shape matches the ergonomics tool builders expect (one dep, one
   crate, one `parse(language, ...)` entry point).
 - **`ParsedSource` carries the live `tree_sitter::Tree`.** This
-  is `!PartialEq`, which means consumers wanting hashable /
+  is `!PartialEq`, which means callers wanting hashable /
   comparable parse results compare on `green` and `kind_strings`
-  instead. The trade-off is intentional: an LSP-shaped consumer
+  instead. The trade-off is intentional: an LSP-shaped caller
   needs the live tree for incremental re-parse, and forcing
   them to re-parse to get it would defeat the point.

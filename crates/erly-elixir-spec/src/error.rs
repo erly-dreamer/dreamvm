@@ -2,14 +2,14 @@
 
 use thiserror::Error;
 
-// Plain `use` for the variant field type; the consumer-facing re-export
+// Plain `use` for the variant field type; the caller-facing re-export
 // (`erly_elixir_spec::TermDescription`) lives once in lib.rs.
 use erly_etf::TermDescription;
 
 /// Error returned by [`crate::parse`].
 ///
 /// Fail-loud: every unparseable or unexpected form surfaces as a typed
-/// error. No `any()`/`nil` fabrication. Consumers decide recovery.
+/// error. No `any()`/`nil` fabrication. Callers decide recovery.
 #[derive(Debug, Error)]
 pub enum ElixirSpecError {
     /// A spec, type, or callback body `Term` did not parse as a valid

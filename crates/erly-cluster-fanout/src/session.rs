@@ -31,7 +31,7 @@ const POOL_FAN_OUT_CEILING: Duration = Duration::from_secs(600);
 /// (re)connect and resets it on reconnect automatically.
 ///
 /// `FleetSession<'a, A>: !Sync` because it borrows the pool mutably. A
-/// consumer wanting concurrent surveys wraps the pool itself with
+/// caller wanting concurrent surveys wraps the pool itself with
 /// `Mutex<Pool<A>>` and rebuilds a `FleetSession` per access.
 pub struct FleetSession<'a, A: erly_erldist::Adapter + Send + 'static> {
     pool: &'a mut Pool<A>,
@@ -103,7 +103,7 @@ where
                 // `Up` snapshot and dispatch. Distinct from a dist-layer
                 // mid-call disconnect (which arrives as
                 // `SessionError::NodeDown` on the success path with a real
-                // `NodeDownReason`). Keep the two apart so a consumer can tell
+                // `NodeDownReason`). Keep the two apart so a caller can tell
                 // "peer was already gone" from "connection dropped mid-RPC."
                 FanOutError::PeerGone => FleetError::PeerGone { node: node.clone() },
             };
@@ -298,7 +298,7 @@ where
     /// over the peers that answered, with the peers that failed to answer
     /// carried in [`PartitionView::unreachable`] and the peers that were not
     /// dispatched to carried in [`PartitionView::skipped`]. The failed and
-    /// skipped peers are *not* silently folded into the consensus: a consumer
+    /// skipped peers are *not* silently folded into the consensus: a caller
     /// must inspect those sets to tell "node unreachable" from "node sees a
     /// different cluster," rather than reading a falsely-confident consensus
     /// computed over a partial subset.

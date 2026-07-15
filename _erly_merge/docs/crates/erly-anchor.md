@@ -12,16 +12,16 @@ Peer-OTP: 26.0+ (default range per
 A peer-side cleanup-on-disconnect primitive. A tool builder
 installs an `Anchor` on a connected BEAM peer with a list of
 typed cleanup actions; when the dist channel drops -- for any
-reason, including `kill -9` of the consumer, network breakage,
+reason, including `kill -9` of the caller, network breakage,
 or orderly shutdown -- a small companion-side process detects
 the loss and runs the registered actions. The class of bug this
-solves is "the consumer died holding cluster state and left
+solves is "the caller died holding cluster state and left
 cover-instrumented modules running / tracers attached / ETS
 tables claimed."
 
 The mechanism is `erlang:monitor_node/2` on the peer side. The
 companion-side anchor process calls `monitor_node(LocalNode,
-true)` for the consumer's claimed local node identity; when the
+true)` for the caller's claimed local node identity; when the
 distribution connection drops, OTP delivers `{nodedown,
 LocalNode}` to the anchor mailbox, the anchor runs its actions
 synchronously, and exits. No reliance on finding the dist
@@ -43,12 +43,12 @@ Two precision points on the BIF, both surfaced from
 - `{nodedown, Node}` delivery from `monitor_node/2` is **not**
   ordered with respect to other link or monitor signals from
   the same node. The companion-side anchor process owns no
-  other links or monitors against the consumer, so the
+  other links or monitors against the caller, so the
   ordering caveat does not materialise here -- the anchor's
   mailbox sees only `{nodedown, _}` plus its own
   control-plane messages from `update_anchor` and
   `cleanup_anchor` (which originate locally, not from the
-  consumer's node). The richer-reason `net_kernel:monitor_nodes/1`
+  caller's node). The richer-reason `net_kernel:monitor_nodes/1`
   surface (which carries `nodedown_reason => connection_closed
   | net_tick_timeout | ...`) is not used; the anchor does not
   need to distinguish how the connection died, only that it
@@ -66,7 +66,7 @@ proceeds with the install. The peer does not need a build
 toolchain, a rebar3 dep, or any pre-deployed Erlang library;
 anchor brings its own companion.
 
-For consumers that want rebar3 / mix.exs integration instead
+For callers that want rebar3 / mix.exs integration instead
 (option (b) in `erly-companion-beams.md`'s "Why bundling"
 section), the `.erl` source remains the same -- a future
 extension can publish the standalone OTP application from the
@@ -108,7 +108,7 @@ Reference:
 
 - `~/github/erlang/otp/erts/preloaded/src/erlang.erl`:
   `monitor_node/2` -- the BIF the companion-side anchor uses
-  to subscribe to `{nodedown, _}` for the consumer's node
+  to subscribe to `{nodedown, _}` for the caller's node
   identity. Documented contract: the receiving process gets
   `{nodedown, Node}` when the connection closes for any
   reason.
@@ -145,7 +145,7 @@ pub enum CleanupAction {
     /// `ets:delete/1` for the named table.
     DeleteEtsTable(Atom),
     /// Generic last-resort MFA. The companion validates
-    /// shape but not semantics; consumers using `Apply`
+    /// shape but not semantics; callers using `Apply`
     /// own the safety of what they invoke.
     Apply { module: Atom, function: Atom, args: Vec<Term> },
 }
@@ -217,7 +217,7 @@ impl<'a, A: erly_erldist::Adapter> Anchor<'a, A> {
     ) -> Result<(), AnchorError<A::Error>>;
 
     /// Peer-side anchor pid. Introspection only; the
-    /// consumer does not message it directly.
+    /// caller does not message it directly.
     pub fn anchor_pid(&self) -> &Pid;
 }
 
@@ -245,7 +245,7 @@ pub const MIN_COMPANION_VERSION: u32;
 
 ### Low-level argument builders
 
-Re-exported at the crate root for consumers that stash only the
+Re-exported at the crate root for callers that stash only the
 `anchor_pid` rather than holding the full `Anchor` handle (e.g.
 `erly-cover-blocking`, which may hand off the pid across a
 boundary and later need to send the cleanup or update RPC args):
@@ -411,7 +411,7 @@ exported functions).
   -> `ok | {error, Reason}`. Sends `{update, NewActions,
   From}` to `AnchorPid`; `AnchorPid` replies with
   `{anchor_reply, ok}` once the state is swapped. The RPC
-  worker forwards that reply to the consumer.
+  worker forwards that reply to the caller.
 - `erly_companion:ping_anchor(AnchorPid)` -> `pong |
   {error, Reason}`. Liveness probe.
 - `erly_companion:cleanup_anchor(AnchorPid, ActionCount)` ->
@@ -453,7 +453,7 @@ in *Behavioural guarantees* below.
 
 1. **`{nodedown, _}` fires on any disconnect.** Per
    `monitor_node/2`'s contract, the anchor receives
-   `{nodedown, LocalNodeName}` whether the consumer exits
+   `{nodedown, LocalNodeName}` whether the caller exits
    cleanly, crashes, gets `kill -9`'d, or the network
    breaks. The detection latency is bounded by
    `net_ticktime` (default 60s) for the network-break case
@@ -465,7 +465,7 @@ in *Behavioural guarantees* below.
    action that throws is logged on the peer side (via the
    companion's own logger; this crate does not log) and the
    next runs. The anchor does not retry. Action ordering is
-   the order the consumer registered them; the runner walks
+   the order the caller registered them; the runner walks
    the full list regardless of how many earlier entries
    failed. Per-action error specifics worth pinning:
    `cover:uncover/1` is synchronous and bounded by cover's
@@ -480,16 +480,16 @@ in *Behavioural guarantees* below.
    already gone" / "table already gone" is the success state
    for a cleanup action.
 3. **`Drop` is fire-and-forget; `cleanup_now` is
-   synchronous.** Consumers who care about cleanup errors
+   synchronous.** Callers who care about cleanup errors
    call `cleanup_now()`. `Drop` issues no RPC of its own
    -- it relies on `{nodedown, _}` to fire on the peer
    when the connection actually closes. The Rust handle
    going out of scope does not by itself drop the dist
-   channel; the consumer's connection lifecycle owns that.
+   channel; the caller's connection lifecycle owns that.
 4. **`install` is idempotent at the per-`Anchor` level,
    not per-peer.** Multiple `Anchor` handles on the same
    peer are independent processes with independent action
-   lists. A consumer that wants a single coalesced
+   lists. A caller that wants a single coalesced
    cleanup set should `update()` rather than installing a
    second anchor.
 5. **Companion version is checked first; load only if absent.**
@@ -526,9 +526,9 @@ in *Behavioural guarantees* below.
    `{nodedown, _}` that would have been delivered to it is
    dropped by the OTP mailbox -- the actions do not run
    twice (after `cleanup_now`) and do not run at all
-   (after `dismiss`). Consumers who want "only on
+   (after `dismiss`). Callers who want "only on
    unexpected disconnect" semantics call `dismiss` on the
-   success path; consumers who want the actions to run on
+   success path; callers who want the actions to run on
    both paths use `cleanup_now` or simply drop the handle.
 
 ## Install failure semantics
@@ -585,7 +585,7 @@ the Rust side returns
 The peer-side anchor process is *not* leaked. It called
 `monitor_node(LocalNodeName, true)` as the first thing its
 loop did; when the underlying dist connection eventually
-drops (now, soon, or whenever the consumer's lifecycle
+drops (now, soon, or whenever the caller's lifecycle
 finishes), `{nodedown, LocalNodeName}` lands in its
 mailbox and `run_actions/1` executes per the *Behavioural
 guarantees* contract. The peer-side process is the
@@ -613,7 +613,7 @@ drops.
   new anchor is a separate process, separately tracked.
   Two anchors monitoring the same `LocalNode` will both
   fire their actions on disconnect; this is by design
-  per *Behavioural guarantees* point 4. Consumers who
+  per *Behavioural guarantees* point 4. Callers who
   must avoid duplicate-action effects should make their
   actions idempotent (deleting an already-deleted ETS
   table is a no-op the runner catches; same for
@@ -621,7 +621,7 @@ drops.
 - **Trust the orphan.** For one-shot Rust processes
   whose only intent is "make sure peer-side state
   evaporates if I die," the orphan does the job. The
-  consumer can treat `OrphanedInstall` as a soft
+  caller can treat `OrphanedInstall` as a soft
   success: the cleanup contract is in force on the peer
   side even though the Rust handle never materialised.
 - **Discover-and-adopt.** A future
@@ -637,12 +637,12 @@ Anchors are scoped to the dist connection they were installed on.
 When the underlying connection drops, the peer-side anchor process
 fires its cleanup actions and exits; the next connection to the
 same peer is a fresh dist context with no anchor state. Service
-consumers maintaining peer-side cleanup coverage across pool
+callers maintaining peer-side cleanup coverage across pool
 reconnections (see `docs/crates/erly-dist-pool-blocking.md`) compose the
 two crates with this loop:
 
 ```text
-Service consumers maintaining anchors across pool reconnections:
+Service callers maintaining anchors across pool reconnections:
 
 1. Track per-peer Anchor handles in your service state.
 2. Subscribe to PoolEvent stream (or call Pool::poll_events).
@@ -659,20 +659,20 @@ is the safety mechanism, not session resumption.
 
 The pool's `PeerUp` event fires on every successful `Up`
 transition -- the initial connect and every reconnect; the
-recipe is uniform across both. Consumers that need to distinguish
+recipe is uniform across both. Callers that need to distinguish
 "first install" from "re-install" track that themselves (the
 `Anchor` handle alone does not carry the distinction).
 
 ## Recipe: anchor-guarded destructive verbs
 
 Anchors compose naturally with operations that must be reverted
-if the consumer dies unexpectedly. Two patterns:
+if the caller dies unexpectedly. Two patterns:
 
 **Symmetric verb** (revert == completion, e.g. `sys:suspend` ->
 `resume`): the cleanup action is the same as the completion
 action. Use `cleanup_now` on the success path -- it runs
 `resume` -- and the anchor fires the same `resume` if the
-consumer dies.
+caller dies.
 
 ```text
 actions = [Apply { sys, resume, [Pid] }]
@@ -688,7 +688,7 @@ anchor.cleanup_now(timeout)?;
 `supervisor:start_child`): the success path should NOT run the
 revert. Use `dismiss` on the success path -- it exits the anchor
 without running actions -- and the anchor fires the revert only
-if the consumer dies.
+if the caller dies.
 
 ```text
 actions = [
@@ -707,7 +707,7 @@ anchor.dismiss(timeout)?;
 Both patterns use `CleanupAction::Apply { module, function, args
 }` -- no new typed variants are needed. The action list is
 shape-validated on install; the semantics of what the MFA does
-are the consumer's responsibility per the scope contract.
+are the caller's responsibility per the scope contract.
 
 ## Companion library contract
 
@@ -758,7 +758,7 @@ Permanent, principled scope cuts.
   the long tail. Shipping Erlang source or bytecode for
   the peer to execute on disconnect is fabrication
   territory and HCR-safety adjacent. This crate does not
-  do it; consumers needing more flexibility extend the
+  do it; callers needing more flexibility extend the
   enum upstream (the companion's `run_actions/1` is the
   closed interpreter).
 - **Async runtimes.** ADR 0002. This crate is the blocking
@@ -774,19 +774,19 @@ Permanent, principled scope cuts.
   is about to. Reconnecting is the connection-pool's
   job (out of this crate's domain).
 - **Discovery of the peer.** Cluster-strategy concern,
-  not this crate's. The consumer brings a `NodeName`
+  not this crate's. The caller brings a `NodeName`
   for the peer; how they found it is out of scope.
 - **System-level cleanup actions.** `code:purge/1`,
   `application:stop/1`, `init:stop/0`, `file:close/_`,
   socket / port close, supervisor-tree teardown. These are
-  application-lifecycle operations, not consumer-scoped
+  application-lifecycle operations, not caller-scoped
   cleanup. A tool that walks in and disconnects should not
   be in the business of stopping the peer's applications or
   unloading its code; the trust boundary belongs to the
   operator who deployed the peer. `code:purge/1` is also
   HCR-safety adjacent (purging code with live processes
   kills those processes) and belongs with safety-aware
-  consumers, not in this crate. Consumers who genuinely
+  callers, not in this crate. Callers who genuinely
   need a system-level operation surface use
   `CleanupAction::Apply` with explicit eyes-open intent.
 
@@ -802,7 +802,7 @@ Permanent, principled scope cuts.
   modules absent on the peer). The right home for this
   is alongside HCR-safety primitives when a safe-fun
   protocol exists. Until then, `CleanupAction::Apply
-  { module, function, args }` covers the cases consumers
+  { module, function, args }` covers the cases callers
   can name in advance.
 - **Discover-and-adopt for orphan anchors.** A future
   `Anchor::list_existing(rpc, adapter, local_node) ->
@@ -863,7 +863,7 @@ Permanent, principled scope cuts.
   `erly_otp_harness::OtpFixture`: loads the
   `erly_companion` library onto the ephemeral node,
   installs an anchor with a `DeleteEtsTable` action,
-  drops the consumer's dist connection, reconnects, and
+  drops the caller's dist connection, reconnects, and
   asserts the ETS table is gone. Second scenario:
   explicit `cleanup_now` runs synchronously and the
   reply confirms. Third scenario: `dismiss` exits the
@@ -1001,7 +1001,7 @@ and `TermDescription`), `erly-erldist`,
    v0.1 supports it trivially -- each `Anchor` is its
    own peer-side process with its own action list. A
    future "coalesced anchor" abstraction that merges
-   multiple consumers' actions into a single peer-side
+   multiple callers' actions into a single peer-side
    process would reduce the peer-side process count for
    fan-out tools. Not earned at v0.1; per-`Anchor`
    isolation is the right default.
@@ -1029,14 +1029,14 @@ and `TermDescription`), `erly-erldist`,
    `dismiss` (keep the child); on caller-death the anchor
    runs the revert. See *Recipe: anchor-guarded destructive
    verbs*.
-5. **Anchor hierarchy / coalesced anchors.** A consumer
+5. **Anchor hierarchy / coalesced anchors.** A caller
    building compound peer-side state (cover instrumentation
    plus a tracer plus an ETS table for the same logical
    workflow) installs three anchors today. A
    parent-child shape -- one parent anchor whose cleanup
    triggers child cleanup, or a single anchor carrying a
-   tagged action set the consumer adds to incrementally --
-   would let the consumer model the compound state as one
+   tagged action set the caller adds to incrementally --
+   would let the caller model the compound state as one
    unit. *Engineering reason for deferral:* the right
    shape (parent-child vs tagged-set vs neither) depends
    on a real workflow profile; designing the abstraction
@@ -1099,32 +1099,32 @@ alternatives are tempting:
   this `LocalNode`"). We deliberately do not. The peer-
   side process is the *authoritative* cleanup mechanism;
   its `monitor_node` subscription is exactly the contract
-  the consumer asked for at `install` time, and it
+  the caller asked for at `install` time, and it
   honours that contract regardless of whether the
   Rust-side handle exists. Killing the orphan would
   *remove* the cleanup safety net during the very window
-  the consumer needs it most -- the failure path. The
+  the caller needs it most -- the failure path. The
   Rust-side handle is the user-facing API for `update`
   / `ping` / `cleanup_now`; its absence after a partial-
   failure install means those interactive operations are
   unavailable, but the cleanup-on-disconnect promise is
   unaffected. `OrphanedInstall` surfaces the situation to
-  the consumer as a typed error so they can choose retry,
+  the caller as a typed error so they can choose retry,
   trust-the-orphan, or (eventually) discover-and-adopt;
-  the choice is the consumer's, not this crate's.
+  the choice is the caller's, not this crate's.
 - **Anchors are not session-resumable across reconnect.**
   The natural temptation is to have anchors auto-resurrect
-  when the pool reconnects -- the consumer would not have to
+  when the pool reconnects -- the caller would not have to
   re-install on every `PeerUp`, and the cleanup contract
-  would feel "always on" from the consumer's perspective. We
+  would feel "always on" from the caller's perspective. We
   deliberately do not. Re-install matches OTP-faithful
   semantics: a new dist connection is a new context, and the
   previous connection's `monitor_node` subscription is gone
   with the peer-side process that owned it. Auto-resurrection
   would require the pool to know which anchors were
   registered against which peer, which contradicts the
-  consumer-side anchor-management discipline (the pool
-  surfaces lifecycle, the consumer composes; see
+  caller-side anchor-management discipline (the pool
+  surfaces lifecycle, the caller composes; see
   `docs/crates/erly-dist-pool-blocking.md`'s *Anchor management*
   out-of-domain entry). The cleanup-on-disconnect promise
   is the safety mechanism that bounds peer-side state to the

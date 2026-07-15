@@ -164,15 +164,15 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
   the `block_call` Gleader divergence (see `docs/by-design.md`).
-  Mode-A initiator-only consumers with no `erly-node-blocking` use this
+  Mode-A initiator-only callers with no `erly-node-blocking` use this
   path. This is the only constructor shipping today.
 
 - **Node-bound** (`Node::start_cprof_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025). When a
-  consumer is running a `erly_node_blocking::Node`, the Node-bound
+  caller is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
-  pid to the consumer so they can `recv` on the mailbox.
+  pid to the caller so they can `recv` on the mailbox.
   Reply routing lands in a real mailbox; `group_leader:
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
@@ -243,7 +243,7 @@ pub enum CprofClientError {
      still attempted; any `stop` error is silently discarded.
    - *Analyse succeeds but `stop` fails:* the analyse result is
      returned; the `stop` error is silently discarded, leaving
-     the consumer unaware that breakpoints remain on the remote.
+     the caller unaware that breakpoints remain on the remote.
    - *Caller wants to detect `stop` failure:* use the fine-grained
      API (`start` / `analyse` / `stop` called separately) and
      inspect the `stop` result. The trade-off is documented in
@@ -252,13 +252,13 @@ pub enum CprofClientError {
 2. **`start`/`stop`/`restart` return counts, not unit.** The OTP
    BIFs return the number of matching instrumented functions as a
    non-negative integer. This count is surfaced as `u64` so
-   consumers can confirm scope (e.g. `start(Module(m)) == 0` means
+   callers can confirm scope (e.g. `start(Module(m)) == 0` means
    `m` has no BEAM functions to instrument).
 3. **`analyse/*` passes the reply verbatim to `erly_cprof::parse_term`.**
    No defensive coercion. `UnexpectedReply` fires for non-tuple
    shapes; `Decode` fires for tuple shapes that fail parse.
 4. **Sleep timeout is window-aware.** The `timer:sleep/1` RPC deadline
-   is `DEFAULT_RPC_TIMEOUT + duration` so a consumer-supplied 30-
+   is `DEFAULT_RPC_TIMEOUT + duration` so a caller-supplied 30-
    second window does not trip the baseline 5-second timeout. This leg
    intentionally does not use the client value from `set_rpc_timeout`;
    that value covers fine-grained BIF methods and the start/analyse/stop
@@ -268,7 +268,7 @@ pub enum CprofClientError {
    usable for subsequent calls. Errors at the dist layer (`Adapter`,
    `NodeDown`) do invalidate the connection.
 6. **No Drop cleanup RPC.** `cprof:stop/0` is only called explicitly
-   (by the consumer or by `sample`'s cleanup step). Drop closes the
+   (by the caller or by `sample`'s cleanup step). Drop closes the
    dist socket. This matches msacc-blocking's and instrument-blocking's
    pattern: lifecycle responsibility stays with the caller for the
    fine-grained API; `sample` handles its own teardown.
@@ -290,24 +290,24 @@ pub enum CprofClientError {
 - **`cprof:pause/*` wrappers.** The use case (suspend counting,
   read a clean snapshot, resume counting) is real but the "clean
   snapshot" goal is served better by restart + analyse. Engineering
-  reason: surfacing pause as a separate wrapper invites consumers
+  reason: surfacing pause as a separate wrapper invites callers
   to build pause/resume state machines that are harder to reason
   about than a clean start/restart/stop sequence. Lands when a
-  consumer surfaces a workload that specifically needs the pause
+  caller surfaces a workload that specifically needs the pause
   semantics.
 - **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
   `restart/1,2,3` mirror the `start/*` arity table. Engineering
   reason: scoped teardown is only useful if multiple overlapping
   scopes are active simultaneously, which the current single-scope
-  session model does not encourage. Lands when a consumer surfaces
+  session model does not encourage. Lands when a caller surfaces
   multi-scope interleaving.
 - **`sample` with immediate analysis (no sleep).** A variant of
   `sample` that issues start, triggers a single RPC on the remote
   (e.g. a user-supplied function call), then analyses. Engineering
   reason: requires a way to express the "workload RPC" generically,
-  which is a separate API design question. Lands when a consumer
+  which is a separate API design question. Lands when a caller
   surfaces it.
-- **Criterion benchmarks.** Per ADR 0015. Trigger: a consumer
+- **Criterion benchmarks.** Per ADR 0015. Trigger: a caller
   with a sustained high-frequency profiling workload.
 - **Tokio runtime -- handled by the sibling crate `erly-cprof-tokio` per
   ADR 0028. This crate is blocking-only.**
@@ -367,7 +367,7 @@ poking; no clearing of unrelated profilers.
   reply sizes.
 - Memory: O(reply size). The decoder allocates the full `CprofAnalysis`
   value; v0.1 does not stream.
-- Benchmarks: deferred per ADR 0015. Trigger: a consumer with a
+- Benchmarks: deferred per ADR 0015. Trigger: a caller with a
   sustained high-frequency profiling workload.
 
 ## Test strategy
@@ -398,12 +398,12 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
    uses `DEFAULT_RPC_TIMEOUT` (5s) plus `duration` for the sleep step.
    `set_rpc_timeout` tunes the fine-grained BIF methods and the
    start/analyse/stop legs of `sample`, but not the sleep leg's
-   additional base budget. A consumer with very large modules (slow
+   additional base budget. A caller with very large modules (slow
    `analyse`) or very tight latency budgets may want separate control
    over these values. Same trigger as msacc-blocking and
-   instrument-blocking: surfaces when a consumer hits the default.
+   instrument-blocking: surfaces when a caller hits the default.
 2. **Scoped `stop/restart`.** `cprof:stop/1,2,3` and `restart/1,2,3`
-   are deferred. If a consumer builds a multi-scope profiling harness,
+   are deferred. If a caller builds a multi-scope profiling harness,
    scoped teardown becomes necessary. The `CprofScope` enum is already
    in place; encoding scoped stop/restart is mechanical once the need
    surfaces.
@@ -413,13 +413,13 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
   Unlike `msacc:start(Tmo)` which blocks on the BEAM side
   internally, cprof has no built-in windowed start. The cleanest
   way to hold the remote for a measurement window without requiring
-  the consumer to orchestrate a second connection or a process-based
+  the caller to orchestrate a second connection or a process-based
   timer is a single `timer:sleep/1` RPC between start and analyse.
   The remote-sleep approach is standard practice in OTP profiling
   scripts.
 - **`CprofScope` over raw arities.** Exposing `start/0,1,2,3`
   as separate methods would work, but a single `start(&scope)`
-  entry point is cleaner for consumers building configurable
+  entry point is cleaner for callers building configurable
   profiling harnesses. The scope enum also makes the intent clear
   in test code.
 - **`analyse`, `analyse_limit`, `analyse_module` as separate methods.**
@@ -428,10 +428,10 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
   mirror the OTP BIF arities.
 - **`start` and `stop` return `u64` counts.** The raw OTP return
   value is the number of functions instrumented. Surfacing it
-  lets consumers detect scope misses (e.g. `start(Module(m)) == 0`
+  lets callers detect scope misses (e.g. `start(Module(m)) == 0`
   means `m` was not loaded or has no instrumentable functions).
   Discarding it would require a separate probe call.
-- **No Drop cleanup RPC.** Fine-grained lifecycle is the consumer's
+- **No Drop cleanup RPC.** Fine-grained lifecycle is the caller's
   responsibility. `sample` handles its own stop cleanup. This
   mirrors instrument-blocking and msacc-blocking and avoids surprising
   network calls during Drop.
@@ -451,7 +451,7 @@ Foundation primitives this live crate composes with:
   generic on `CprofClient` accepts either transport without code change
   at the call site.
 - **Cleanup on disconnect (high relevance).** `cprof:start/*` installs
-  call-count breakpoints on the remote node; if the consumer hard-exits
+  call-count breakpoints on the remote node; if the caller hard-exits
   mid-window, those breakpoints persist until an operator runs
   `cprof:stop/0`. Pair the start with `erly-anchor` so a remote anchor
   process trapping EXIT runs `cprof:stop()` when the dist channel drops.

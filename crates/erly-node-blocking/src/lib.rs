@@ -103,7 +103,7 @@
 //!   with [`Mailbox::recv`] or [`Mailbox::try_recv`].
 //! - [`NodeEvent`] - what [`Node::poll`] returns: peer up/down, inbound
 //!   handshake failures, inbound spawn requests, backpressure transitions,
-//!   handler panics. The consumer's drive loop dispatches on these.
+//!   handler panics. The caller's drive loop dispatches on these.
 //! - [`SendTarget`] / [`LinkTarget`] - typed targets for [`Node::send`] and
 //!   [`Node::link`] (local pid, local name, remote pid, remote name, alias).
 //! - `Node::start_rpc` and the `start_<family>_blocking` constructors host a

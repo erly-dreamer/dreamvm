@@ -137,7 +137,7 @@ pub enum FprofEvent {
 
     /// Framing-level drop (op==1 frame) or in-band
     /// `{drop, N}` term: `N` trace messages were dropped
-    /// under load. Surfaced as a typed variant so consumers
+    /// under load. Surfaced as a typed variant so callers
     /// can detect timing-invalidating gaps.
     Drop {
         /// Number of dropped trace messages.
@@ -177,7 +177,7 @@ pub enum FprofMfaArgs {
     /// `{Module, Function, Arity}`.
     Arity(Mfa),
     /// `{Module, Function, ArgList}`. The arg list is
-    /// preserved as raw [`Term`]s; consumers wanting typed
+    /// preserved as raw [`Term`]s; callers wanting typed
     /// argument projection can walk it themselves.
     Args {
         /// Module atom.

@@ -48,7 +48,7 @@ load-bearing"; for file-host it is, for two reasons the existing hosts
    per-runtime dispatch at all at v0.x. Duplicating the entire host body
    across two runtime crates would be pure copy-paste against the simplicity
    discipline.
-2. **a BYO-substrate runtime consumes `-core` directly.** The named near-term consumer is a
+2. **a BYO-substrate runtime consumes `-core` directly.** The named near-term caller is a
    BYO cooperative scheduler that implements `NodeSubstrate` on its own VM
    process table (ADR 0034). It must consume the host machinery *without*
    pulling in `erly-node-blocking` or `erly-node-tokio`. Only a node-agnostic
@@ -57,19 +57,19 @@ load-bearing"; for file-host it is, for two reasons the existing hosts
    the BYO-runtime promise.
 
 So `-core` is not optional structure; it is the artifact the BYO-runtime
-consumer depends on, with the two runtime crates as thin conveniences for
-the `erly-node-*` consumers.
+caller depends on, with the two runtime crates as thin conveniences for
+the `erly-node-*` callers.
 
 **Streaming-device drive note.** The `file_io_server` device (see *In scope --
 the streaming device*) spawns a device pid with its own mailbox.
 `FileHost::handle_device_event` routes one device-pid mailbox event into the
-device; a consumer's drive loop must read each device pid's mailbox and call it.
-the BYO consumer does this directly against its own process table. The
+device; a caller's drive loop must read each device pid's mailbox and call it.
+the BYO caller does this directly against its own process table. The
 `-blocking` / `-tokio` bridges currently drive only the `file_server_2`
 mailbox; wiring their drive loops to also drain device-pid mailboxes is a
 thin **bridge-tier follow-on** (deferred-with-trigger: an `erly-node-*`
-consumer that needs `file:open`-style streaming, as opposed to the BYO
-consumer that already drives `-core` directly).
+caller that needs `file:open`-style streaming, as opposed to the BYO
+caller that already drives `-core` directly).
 
 ## What this crate is
 
@@ -177,8 +177,8 @@ re-encoded to the OTP wire reply, and answered via
   **Encoding scope note:** the UTF-8 native encoding case (`+fnw` / `+fnuw`)
   is modelled; latin-1 (`+fnl`) and no_translation (`+fnue`) are
   deferred-with-engineering-reason (see *Out of scope*). `get_cwd` renders
-  the consumer-supplied `FileRoot` path via `to_string_lossy` -- a
-  consumer-controlled path tracked as a known edge case under Deferred.
+  the caller-supplied `FileRoot` path via `to_string_lossy` -- a
+  caller-controlled path tracked as a known edge case under Deferred.
 - `get_cwd` / `{get_cwd}` -> `{ok, Cwd} | {error, Posix}` (the `FileRoot`)
 - `{altname, Name}` -> `{error, enotsup}` (faithful to OTP on Linux/macOS:
   `unix_prim_file.c` `efile_altname` unconditionally returns ENOTSUP on
@@ -210,7 +210,7 @@ matching `{io_reply, ReplyAs, Reply}` / `{file_reply, ReplyAs, Reply}`. erly's
 foreign-substrate model has no per-process driver loop, so the host spawns the
 device pid via `NodeSubstrate::spawn_local`, monitors the owner, keys the
 device state by its pid, and routes the device pid's mailbox events back in via
-`FileHost::handle_device_event` (the consumer's drive loop reads each device
+`FileHost::handle_device_event` (the caller's drive loop reads each device
 pid's mailbox and hands the event to this method). The device state machine
 itself (`FileIoDevice`) is pure over the request protocol -- it never reaches
 back to the substrate.
@@ -279,7 +279,7 @@ Unrecognised requests follow OTP's `file_server` catch-all
 (matching the `code-host` no-reply faithfulness for unhandled shapes). It does
 **not** fabricate an error reply.
 
-**`FileRoot` / sandbox root** -- the host serves a consumer-chosen root; every
+**`FileRoot` / sandbox root** -- the host serves a caller-chosen root; every
 path argument resolves relative to it. A correctness bound (don't read outside
 the configured root by accident), **not** a security sandbox (trust model
 below). Traversal outside the root surfaces a posix error
@@ -293,7 +293,7 @@ the `{error, Posix}` reply, never stringified.
 ### Lower seam: `pub mod fs_ops` and `pub mod posix`
 
 The host's filesystem-operation core is exposed as two public modules so a
-BYO-substrate consumer can use the file-host semantics without instantiating
+BYO-substrate caller can use the file-host semantics without instantiating
 `FileHost`:
 
 - `pub mod fs_ops` -- the OTP-faithful `prim_file` operations as standalone
@@ -301,8 +301,8 @@ BYO-substrate consumer can use the file-host semantics without instantiating
   `read_link`, `list_dir`, `write_file`, `make_dir`, `del_dir`, `delete`,
   `rename`, `make_symlink`, `make_link`. Each returns `Result<T,
   PosixError>` mapped from `std::io::Error` via the same table the host
-  uses internally. Consumers like the consumer's host runtime call these directly
-  rather than driving the gen_server request loop; the consumer enforces
+  uses internally. Callers like the caller's host runtime call these directly
+  rather than driving the gen_server request loop; the caller enforces
   its own sandbox (path-resolution against `FileRoot` lives in the host).
 
   **Note on `_all` variants, `get_cwd`, and `altname`:** the `read_link_all`
@@ -315,11 +315,11 @@ BYO-substrate consumer can use the file-host semantics without instantiating
   dispatched inline by the host (`host.rs`) without a `std::fs` backend
   call: `get_cwd` returns the configured `FileRoot` path as a charlist;
   `altname` returns `{error, enotsup}` unconditionally on non-Windows
-  platforms. BYO-substrate consumers handling `ReadLinkAll` / `ListDirAll`
+  platforms. BYO-substrate callers handling `ReadLinkAll` / `ListDirAll`
   call `fs_ops::read_link` / `fs_ops::list_dir` and encode the reply
   themselves using the `encoding` module helpers.
 - `pub mod posix` -- the `std::io::Error` -> OTP posix-atom mapping
-  (`io_error_to_posix`) exposed for consumers building their own file-style
+  (`io_error_to_posix`) exposed for callers building their own file-style
   surfaces (e.g. an analyser that wants posix-atom errors without hosting a
   file_server).
 
@@ -336,7 +336,7 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
   the `filetime` crate or libc `utimensat`; there is no std API. The boot path
   never calls `write_file_info`. The host recognises and answers the request
   with `{error, enotsup}` so a `gen_server:call` peer fails fast rather than
-  hanging. Trigger: a consumer needing server-side metadata writes.
+  hanging. Trigger: a caller needing server-side metadata writes.
 
 - **`{set_cwd, Name}`** -- **deferred-with-engineering-reason**: a faithful
   `set_cwd` needs a *cwd* tracked separately from the immovable sandbox *root*
@@ -346,14 +346,14 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
   sibling or climb back, since `..` would escape the new, smaller root). The
   boot path never sets cwd, so the host recognises and answers `set_cwd` with
   `{error, enotsup}` (fail-fast, never dropped) and defers the cwd/root split.
-  Trigger: a consumer that needs server-side cwd semantics. (`get_cwd`
+  Trigger: a caller that needs server-side cwd semantics. (`get_cwd`
   continues to report the fixed root.)
 
 - **`{copy, ...}`** (the `file:copy/2,3` request that opens both a source and a
   destination device and streams between them) -- **deferred** with an
   engineering reason: it composes two `file_io_server` devices plus a copy
   loop, a distinct protocol the boot path does not exercise. Trigger: a
-  consumer needing server-side `file:copy`.
+  caller needing server-side `file:copy`.
 
 - **Streaming-device io_requests beyond the boot core** -- the
   `file_io_server` device (`{open, Name, ModeList}` -> device pid) is now in
@@ -363,14 +363,14 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
   `gen_server`-style caller fails fast rather than hangs:
   - `{get_until, ...}` / `getopts`-driven custom scanners beyond `get_line` /
     `get_chars` -- `{error, {request, _}}` (`file_io_server.erl:405-408`).
-    Trigger: a consumer using `io:fread`-style custom scan over a file device.
+    Trigger: a caller using `io:fread`-style custom scan over a file device.
   - `advise` / `allocate` / `truncate` / `read_handle_info` file_requests --
-    `{error, enotsup}`. Trigger: a consumer needing sparse-file / advisory
+    `{error, enotsup}`. Trigger: a caller needing sparse-file / advisory
     device I/O. (`close`, `position`, `pread`, `pwrite`, `datasync`/`sync` are
     served.)
   - utf16 / utf32 device encodings (`{encoding, {utf16, _}}` etc.) -- carried
     as `BadEncoding` -> `{error, badarg}` at open, and `{error, badarg}` from
-    `setopts`. latin1 + utf8 are served. Trigger: a consumer opening a device
+    `setopts`. latin1 + utf8 are served. Trigger: a caller opening a device
     under a utf16/utf32 encoding.
 
 - **Latin-1 native filename encoding (`+fnl`) and no_translation error
@@ -380,17 +380,17 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
   `OsStr`/`PathBuf` representations on POSIX. The boot path runs
   under UTF-8 in all currently-supported deployment shapes; adding
   the latin-1 paths is bounded encode/decode work but adds no
-  consumer value until a deployment configures the BEAM peer with
-  `+fnl`. **Trigger**: a consumer surfaces a deployment whose
+  caller value until a deployment configures the BEAM peer with
+  `+fnl`. **Trigger**: a caller surfaces a deployment whose
   peer is configured with `+fnl` or `+fnue`.
 
 - **`get_cwd` lossy filename conversion** -- **deferred** known edge
-  case: the consumer-supplied `FileRoot` path is rendered through
+  case: the caller-supplied `FileRoot` path is rendered through
   `to_string_lossy`, which replaces non-UTF-8 bytes with the Unicode
-  replacement character before sending to the peer. The consumer
+  replacement character before sending to the peer. The caller
   controls the FileRoot it constructs, so a non-UTF-8 root is a
-  consumer choice; the lossy rendering is a graceful fallback rather
-  than an error. **Trigger**: a consumer that needs lossless
+  caller choice; the lossy rendering is a graceful fallback rather
+  than an error. **Trigger**: a caller that needs lossless
   non-UTF-8 `get_cwd` responses (would shift the conversion to
   encode the FileRoot as raw bytes per the peer's filename-encoding
   config, dovetailing with the `+fnl` deferral above).
@@ -399,7 +399,7 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
 
 - **`file:consult/1`'s term scan** -- out-of-domain here. Resolved Open
   question: the host serves whole-file `read_file`; the term scan is the
-  *consumer's* job, faithful to OTP, where `application_controller:make_appl`
+  *caller's* job, faithful to OTP, where `application_controller:make_appl`
   reads the bytes via `erl_prim_loader:read_file` and scans them client-side
   with `erl_scan`/`erl_parse` (it explicitly avoids `file:consult/1` -- see
   the "We can't use file:consult/1 here. Too bad." comment in
@@ -408,7 +408,7 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
 
 - **The VM-side BIF / process wiring** -- out-of-domain: registering the
   `file:` / `prim_file:` BIFs and lazy-loading `file.beam` /
-  `file_server.beam` is the consumer's thin wrapper, not this crate. erly provides
+  `file_server.beam` is the caller's thin wrapper, not this crate. erly provides
   the host; the VM wires it to its dispatch table.
 
 - **Windows-specific surface** (`{get_cwd, DriveLetter}`, `altname`) --
@@ -471,19 +471,19 @@ dominated by the OS, not the host plumbing. No benchmark earned at v0.1
 ## Runtime stance
 
 Sans-io. Substrate-generic via `NodeSubstrate` (ADR 0034). Performs
-synchronous `std::fs` calls on the consumer's drive thread (per-crate
+synchronous `std::fs` calls on the caller's drive thread (per-crate
 decision documented in Design notes).
 
 ## Trust model
 
-Host tier. The host serves a consumer-chosen `FileRoot`; path resolution is
+Host tier. The host serves a caller-chosen `FileRoot`; path resolution is
 relative to it. This is a **correctness bound** (don't read outside the
 configured root by accident), **not** an adversarial sandbox -- erly does not
 defend against a malicious peer crafting path-traversal requests (the
-consumer's deployment-shape decision per the trust-model discipline).
+caller's deployment-shape decision per the trust-model discipline).
 Same-access caveat applies. The write surface is gated behind an explicit
 `FileHostConfig` opt-in because a host that writes its own filesystem on peer
-request is a capability the consumer must enable deliberately.
+request is a capability the caller must enable deliberately.
 
 ## Test strategy
 
@@ -529,29 +529,29 @@ host for free. See ADR 0034.
 ### Blocking file I/O on the drive thread (a per-crate decision)
 
 A fresh decision for this crate, not a citation. The host performs `std::fs`
-calls synchronously on the thread the consumer drives it from. **This crate
+calls synchronously on the thread the caller drives it from. **This crate
 decides a brief blocking `std::fs` read on the drive thread is acceptable at
 v0.x:** the boot-path workload (a `.app` read, on-demand `.beam` reads) is
 whole-file and infrequent, the host is single-threaded on the owning thread
 anyway (matching the `NodeSubstrate` model), and a non-blocking file backend
 is a sizable addition the boot path does not need. `erly-file-host-tokio` can
 later offload to `spawn_blocking` behind a config knob (Open question 2,
-deferred-with-trigger: a consumer whose profile makes drive-thread file I/O a
+deferred-with-trigger: a caller whose profile makes drive-thread file I/O a
 measurable problem).
 
 ## Open questions
 
 1. **Write opt-in shape** -- a `FileHostConfig::read_only` flag (chosen
    default) vs a separate `FileHostWriter` capability type. Settled at v0.1 as
-   the flag; revisit only if a consumer needs finer per-op write gating.
+   the flag; revisit only if a caller needs finer per-op write gating.
 2. **`-tokio` `spawn_blocking` offload** -- whether the async flavour offloads
-   `std::fs` by default or only under a config knob. Deferred until a consumer
+   `std::fs` by default or only under a config knob. Deferred until a caller
    profile makes slot-blocking measurable (lands in `erly-file-host-tokio`).
 3. **`set_cwd` semantics under a sandbox** -- *resolved*: deferred, answered
    `{error, enotsup}` (see Out of scope). The rebind-within-root model
    considered at draft time is broken (irreversible sandbox narrowing); a
    faithful impl needs a cwd tracked separately from the root, deferred until a
-   consumer needs it.
+   caller needs it.
 4. **Differential oracle** -- deferred-with-engineering-reason until the
    real-OTP-as-client host harness shape lands
    (`docs/design/06-concurrency-direction.md`); the carve-out is ADR 0036

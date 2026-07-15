@@ -167,7 +167,7 @@ impl DistConnection {
     /// tick; `NodeDownReason::ConnectionClosed` when user data was also
     /// queued), signals the connection closed, and returns
     /// `Err(DistTokioError::Closed)`. The typed write error is delivered
-    /// to the consumer via the subsequent `NodeDown` event on the next
+    /// to the caller via the subsequent `NodeDown` event on the next
     /// `poll` call.
     ///
     /// This method does NOT read inbound data and therefore does NOT
@@ -198,7 +198,7 @@ impl DistConnection {
             Err(source) => {
                 let reason = if tick_was_idle {
                     // Thread the typed transport error into the variant so
-                    // consumers see the cause at event-emission time. The
+                    // callers see the cause at event-emission time. The
                     // connection is now closed; Err(Closed) is the correct
                     // follow-up since subsequent calls also return Err(Closed).
                     NodeDownReason::SendNetTickFailed {
@@ -362,7 +362,7 @@ impl DistConnection {
                 DistEvent::Tick => {
                     self.state.ticks_received += 1;
                     self.state.push_lifecycle(DistConnectionEvent::TickReceived);
-                    // Ticks are not surfaced to the consumer.
+                    // Ticks are not surfaced to the caller.
                 }
                 other => {
                     if matches!(other, DistEvent::Closed { .. }) {
@@ -416,7 +416,7 @@ impl Drop for DistConnection {
     fn drop(&mut self) {
         // Synchronous drop: just take the socket and let the OS close it.
         // We cannot await here, so we skip the graceful shutdown flush.
-        // Consumers that want a clean close should call `.close().await`.
+        // Callers that want a clean close should call `.close().await`.
         self.socket.take();
     }
 }
@@ -450,7 +450,7 @@ impl AsyncAdapter for DistConnection {
     /// `DistEvent::Closed` exactly once when the transport closes.
     ///
     /// Cancellation: dropping this future mid-read is safe for the socket but
-    /// may lose bytes already received from the OS. Consumers should drive
+    /// may lose bytes already received from the OS. Callers should drive
     /// `poll()` from a dedicated task.
     async fn poll(&mut self) -> Result<Vec<DistEvent>, DistTokioError> {
         // The trait poll reads with a timeout of one full tick interval (so a

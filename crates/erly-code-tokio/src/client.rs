@@ -63,7 +63,7 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     ///
     /// Constructor for sharing an existing adapter across multiple BIF
     /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`CodeTokioClient::connect`] when the consumer already
+    /// Bypasses [`CodeTokioClient::connect`] when the caller already
     /// holds an authenticated `(adapter, rpc, peer_info)` triple, letting
     /// several client constructors share a single connection without
     /// re-running EPMD lookup + dist handshake. Also the entry point

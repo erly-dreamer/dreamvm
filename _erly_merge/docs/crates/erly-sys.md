@@ -33,7 +33,7 @@ This crate owns the wire encoders (including `name_local` and
 and the codec error type. Pure functions over `erly_etf::Term`; no
 I/O, no connection management, no `Adapter`.
 
-Two consumer profiles compose against this surface:
+Two caller profiles compose against this surface:
 
 - **Blocking**: `erly-sys-blocking::SysClient` owns a
   `erly-erldist-blocking` adapter, calls these encoders, drives
@@ -234,7 +234,7 @@ flag). The decoder maps:
 
 `system_event()` is a heterogeneous union per the `sys.erl` type
 definition (lines 163-176) including arbitrary `term()` shapes.
-Events are returned as `Vec<Term>` opaque at v0.1; consumers
+Events are returned as `Vec<Term>` opaque at v0.1; callers
 pattern-match on the `{in, _}` / `{out, _, _}` / etc. shapes they
 care about.
 
@@ -272,7 +272,7 @@ target sys-behaviour process's state on the peer node. They live
 in this crate alongside the read-only verbs rather than in a
 sibling `-control` crate -- mixing read + mutate is the canonical
 workspace decision, and future tier-based crate feature flags
-carve out a read-only-by-construction subset when a consumer
+carve out a read-only-by-construction subset when a caller
 surfaces who needs that property.
 
 `suspend(name)` halts normal mailbox handling on the target until
@@ -331,7 +331,7 @@ path cannot fail.
    construction (`[PDict, SysState, Parent, Debug, Misc]`). A
    list of any other length surfaces as `DecodeStatus`.
 3. **`pdict`, `debug`, `misc`, and `state` are opaque.**
-   Returned as `Term` without deep parsing; consumers pattern-
+   Returned as `Term` without deep parsing; callers pattern-
    match the shape they need. `pdict` is application-defined
    and cannot be typed by a generic codec; `debug` is
    `-opaque` in OTP (`sys.erl` line 178); `misc` is
@@ -497,7 +497,7 @@ adversarial-input expectations.
 ## Performance budget
 
 - **Workload.** Encoder + decoder calls are microseconds of work
-  each; blocking consumers serialise many calls per session but the
+  each; blocking callers serialise many calls per session but the
   BIF round-trip dominates total cost. `get_status` on a busy
   process with a large `Misc` payload returns a deeper term;
   decoding cost stays linear in the wire size and we do not
@@ -505,7 +505,7 @@ adversarial-input expectations.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is
   a workload that issues hundreds of `get_status` calls per
-  second across a node's process table, or a consumer that needs
+  second across a node's process table, or a caller that needs
   sub-microsecond decode latency.
 
 ## Test strategy
@@ -567,7 +567,7 @@ foundation-tier for the `sys` codec.
   user's callback module sits inside `Misc` after
   `format_status/2` runs, when the callback exports it. Surfaced
   by the realotp test in `erly-sys-blocking`; documented here so
-  consumers walking the type don't reach for `SysStatus.module`
+  callers walking the type don't reach for `SysStatus.module`
   expecting their callback name.
 - **`Name = Term`, not an enum.** All four `name()` forms are
   open; an enum would need a `Via(Term, Term)` arm and still
@@ -579,7 +579,7 @@ foundation-tier for the `sys` codec.
 - **Typed flag enums for `LogFlag` / `StatisticsFlag`.**
   Unlike the `name()` argument (open by OTP design), the
   flag arguments are closed unions per the OTP spec. A typed
-  enum gives consumers a total surface and prevents the
+  enum gives callers a total surface and prevents the
   classic mistake of passing the wrong atom (e.g. `enable`
   vs `true`). Encoder constructs the wire term from the
   enum variant.
@@ -596,7 +596,7 @@ foundation-tier for the `sys` codec.
   `large_enum_variant` lint). `Statistics` is 248 bytes; `Ok`
   and `NoStatistics` are zero-sized. Boxing the heavy variant
   keeps the enum cheap to move and pattern-match through.
-  Field access auto-derefs through Box, so consumer code is
+  Field access auto-derefs through Box, so caller code is
   unaffected.
 - **Positional decode of `get_status` items list.** OTP's
   `sys:get_status/5` constructs `[PDict, SysState, Parent,

@@ -7,7 +7,7 @@
 //! shapes, the event routing, and the reply application, with no runtime
 //! dependency. The `erly-genserver-blocking` and `erly-genserver-tokio`
 //! sibling crates supply ready-made drive loops over the shipped node
-//! runtimes; a bring-your-own-runtime consumer links here directly.
+//! runtimes; a bring-your-own-runtime caller links here directly.
 //!
 //! ## Quick start
 //!
@@ -77,7 +77,7 @@
 //! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) trait supplies the
 //! primitives the model needs (spawn a named pid, deliver to a mailbox,
 //! reply to a `gen_call`, arm and cancel timers). The blocking and tokio
-//! crates provide concrete substrates; a bring-your-own-runtime consumer
+//! crates provide concrete substrates; a bring-your-own-runtime caller
 //! implements the trait and gets the full model with no porting of the
 //! dispatch logic.
 //!
@@ -143,7 +143,7 @@ pub use dispatch::{
 pub use error::GenServerError;
 pub use timeout::{Timeout, TimeoutTimer, TimerVerdict};
 
-// Re-export `SystemMessage` so consumers implementing `GenServer::handle_sys`
+// Re-export `SystemMessage` so callers implementing `GenServer::handle_sys`
 // can name the parameter type without taking a direct dep on
 // `erly-node-substrate`.
 pub use erly_node_substrate::SystemMessage;

@@ -139,11 +139,11 @@ can propagate async driver errors.
 - **TLS transport** -- out of domain.
 - **Async `Read` adapter for the tracer stream** -- deferred; `spawn_blocking`
   is sufficient for v0.1 and avoids adding a new async I/O dependency.
-  Revisit when a consumer's workload exposes a latency gap.
+  Revisit when a caller's workload exposes a latency gap.
 - **`max_events` / `max_duration` enforcement client-side** -- the blocking
   sibling enforces these via `LimitTracker`; porting that to async requires
   tracking start time and tying it to the `spawn_blocking` future. Deferred
-  to a follow-up once a consumer anchors the API shape.
+  to a follow-up once a caller anchors the API shape.
 - **`TraceSummary` / `StopReason` type unification with blocking sibling** --
   the two session types have different lifecycles (blocking has `LimitTracker`;
   tokio does not yet), so independently-defined types are the honest shape
@@ -181,7 +181,7 @@ framing; benchmarks deferred per ADR 0015.
   inherits oracle from `erly-trace-events` and `erly-etf`.
 - **No real-OTP integration test at v0.1** for the tokio path; the TCP
   stream runs inside `spawn_blocking` and is covered end-to-end by the
-  blocking sibling's integration suite. Deferred until a consumer
+  blocking sibling's integration suite. Deferred until a caller
   surfaces the need for an async-specific integration scenario.
 
 ## Runtime stance

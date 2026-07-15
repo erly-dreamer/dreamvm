@@ -21,7 +21,7 @@ use crate::Atom;
 /// - `creation` is `u32`; any value is accepted. OTP emits
 ///   `creation = 0` for local-encoding fast paths and for
 ///   non-distributed nodes; rejecting it would recast a valid
-///   wire-format value as corruption. Consumers that care about
+///   wire-format value as corruption. Callers that care about
 ///   the distinction can inspect `pid.creation() == 0`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

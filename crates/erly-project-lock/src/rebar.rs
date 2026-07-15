@@ -424,7 +424,7 @@ fn parse_string(term: &Term) -> Option<String> {
 /// - **Wrapper tuple** `{ref|tag|branch, Inner}`. After lock-resolution
 ///   (see `rebar_git_resource.erl` / `rebar_git_subdir_resource.erl`)
 ///   the inner value is always a fixed commit SHA; the wrapper tag is
-///   dropped because preserving it would mislead consumers about
+///   dropped because preserving it would mislead callers about
 ///   whether re-resolution is needed.
 fn parse_git_ref(term: &Term) -> Option<String> {
     if let Some(s) = parse_string(term) {

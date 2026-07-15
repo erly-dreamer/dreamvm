@@ -1,7 +1,7 @@
 //! `impl NodeSubstrate` for the tokio node, via a lock guard.
 //!
 //! The trait is synchronous; the tokio node's state is behind an async mutex.
-//! The consumer's drive loop awaits the lock (via [`crate::Node::substrate`])
+//! The caller's drive loop awaits the lock (via [`crate::Node::substrate`])
 //! and then calls the sync trait ops on this guard. The `await` lives in the
 //! driver, never behind a trait method, so one sync trait serves blocking,
 //! tokio, and bring-your-own runtimes.
@@ -20,7 +20,7 @@ use crate::mailbox::{AsyncMailbox, MailboxOptions, MailboxOverflowPolicy};
 /// A locked handle to the node's core that implements [`NodeSubstrate`].
 ///
 /// The trait is synchronous; the tokio node's state is behind an async mutex.
-/// The consumer's drive loop awaits the lock (via [`crate::Node::substrate`])
+/// The caller's drive loop awaits the lock (via [`crate::Node::substrate`])
 /// and then calls the sync trait ops on this guard. The `await` lives in the
 /// driver, never behind a trait method, so one sync trait serves blocking,
 /// tokio, and bring-your-own runtimes.

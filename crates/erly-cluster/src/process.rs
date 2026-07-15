@@ -25,7 +25,7 @@
 //! `ProcessInfoKeys::all()` returns every unit variant of
 //! `erly_process_info::Item` (40 keys); the parameterized
 //! `DictionaryKey(Term)` is excluded because it requires a
-//! per-call key argument. Consumers wanting dictionary-key queries
+//! per-call key argument. Callers wanting dictionary-key queries
 //! mix them into a custom `Vec<Item>`.
 
 use erly_etf::Term;
@@ -92,8 +92,8 @@ impl ProcessInfoKeys {
     /// The curated default subset, in a stable order.
     ///
     /// A 23-key set covering the `process_info` keys most useful for
-    /// general introspection. Consumers that want the full unit-variant
-    /// surface use [`ProcessInfoKeys::all`]; consumers that want a
+    /// general introspection. Callers that want the full unit-variant
+    /// surface use [`ProcessInfoKeys::all`]; callers that want a
     /// different mix construct a custom `ProcessInfoKeys` from a
     /// `Vec<Item>` directly.
     pub const DEFAULT: &'static [Item] = &[
@@ -131,7 +131,7 @@ impl ProcessInfoKeys {
     /// [`Item`] (40 keys).
     ///
     /// The parameterized [`Item::DictionaryKey`] is excluded because
-    /// it requires a per-call `Term` argument. Consumers wanting
+    /// it requires a per-call `Term` argument. Callers wanting
     /// dictionary-key queries mix them into a custom `Vec<Item>`.
     ///
     /// Delegates to [`erly_process_info::Item::all_unit_variants`],

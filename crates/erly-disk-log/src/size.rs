@@ -51,7 +51,7 @@ pub fn parse_size(bytes: &[u8]) -> Result<DiskLogSize, DiskLogError> {
         // OTP's `_ ->` catch-all (`disk_log_1.erl:1459-1462`) returns
         // `{{0, 0}, ?VERSION}` for any unrecognised or absent content,
         // including crash-truncated files. Return the same default so
-        // consumers get the same fallback values OTP produces.
+        // callers get the same fallback values OTP produces.
         _ => Ok(default_size()),
     }
 }

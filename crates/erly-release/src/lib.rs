@@ -160,14 +160,14 @@ pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError> {
     from_rel_term(&term)
 }
 
-// Re-exports from sister crates for consumers walking BEAMs or dealing with
+// Re-exports from sister crates for callers walking BEAMs or dealing with
 // start types without needing to add those crates as direct dependencies.
 
 /// Re-exported from `erly_appup`. The start type of an application as listed
 /// in the `.rel` file and materialised by [`from_rel_term`].
 pub use erly_appup::ApplicationStartType;
 
-/// Re-exported from `erly_beam_format`. Consumers that want to parse the raw
+/// Re-exported from `erly_beam_format`. Callers that want to parse the raw
 /// `.beam` bytes exposed by [`ApplicationDir::beams`] into a typed value call
 /// `ParsedBeam::from_bytes` on each slice.
 pub use erly_beam_format::ParsedBeam;
@@ -177,7 +177,7 @@ pub use erly_beam_format::ParsedBeam;
 pub use erly_beam_format::BeamError;
 
 // Re-exports for the typed accessors on `Release` / `ApplicationDir`, so
-// consumers pattern-matching the returned values can name the types without
+// callers pattern-matching the returned values can name the types without
 // adding the sibling parser crates as direct dependencies.
 
 /// Re-exported from `erly_boot_script`. Returned by [`Release::boot`] and

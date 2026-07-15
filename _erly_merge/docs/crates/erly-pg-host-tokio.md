@@ -25,7 +25,7 @@ notes.
 
 - A concrete **`PgHost` type alias** over
   `erly_pg_host_core::PgHost<erly_node_tokio::AsyncMailbox>`, hiding the
-  mailbox type parameter from consumers.
+  mailbox type parameter from callers.
 - An async **`handle_mailbox_event`** function that maps a tokio `MailboxEvent`
   to the corresponding `SubstrateEvent`, acquires the `NodeSubstrateGuard`, and
   dispatches to `PgHost::handle_event`.
@@ -67,7 +67,7 @@ dedicated `handle_node_event` is required. It maps:
   `TickTimeout` / `PeerNotResponding` -> `net_tick_timeout`, `Error` ->
   `send_net_tick_failed`). The lowering lives in `erly-node-substrate`
   (`events.rs`) and is re-exported through `erly-node-tokio`. The pg core
-  ignores the reason payload, but it is lowered faithfully so any consumer
+  ignores the reason payload, but it is lowered faithfully so any caller
   forwarding the raw `SubstrateEvent` gets the OTP-correct atom.
 
 `MailboxEvent::Exit`, `MailboxEvent::Killed`, `MailboxEvent::GenCall`, and
@@ -88,7 +88,7 @@ pg2, and task ownership.
 ### Deferred (with engineering reason)
 
 Inherits `erly-pg-host-core`'s deferred entries: outbound `MonitorP` and the
-live consumer<->OTP interop test.
+live caller<->OTP interop test.
 
 ## Runtime stance
 
@@ -117,7 +117,7 @@ None. The drive-loop tick workaround noted in earlier drafts of this doc --
 bounding `mailbox().recv().await` with a tick to ensure `NodeEvent` draining
 when the mailbox is quiet -- was resolved by the `pending_events_notified()`
 work landed for the tokio node. The awaitable node-event signal is available;
-consumers select on `mailbox().recv()` and `node.pending_events_notified()`
+callers select on `mailbox().recv()` and `node.pending_events_notified()`
 without a polling tick.
 
 ## Test strategy

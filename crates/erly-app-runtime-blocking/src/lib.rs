@@ -98,7 +98,7 @@ pub use client::AppRuntimeClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::AppRuntimeClientError;
 
-// Re-export the sans-io sibling's typed shapes so blocking-client consumers
+// Re-export the sans-io sibling's typed shapes so blocking-client callers
 // do not need a second dep just to name `ApplicationEntry` etc. Per
 // ADR 0017's API-stability commitment, the type set surfaced from this
 // crate matches what the pre-split `erly-app-runtime` exposed.
@@ -108,6 +108,6 @@ pub use erly_app_runtime::{
     TermDescription,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;

@@ -96,7 +96,7 @@ pub use client::PersistentTermClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::PersistentTermClientError;
 
-// Re-export the sans-io sibling's public surface so blocking-client consumers
+// Re-export the sans-io sibling's public surface so blocking-client callers
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
 pub use erly_persistent_term::{
@@ -105,6 +105,6 @@ pub use erly_persistent_term::{
     parse_get_reply, parse_info_reply,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;

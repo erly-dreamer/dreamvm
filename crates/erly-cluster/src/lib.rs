@@ -156,7 +156,7 @@ impl<T> std::fmt::Debug for ReplyParser<T> {
 // `cluster::Session` stays generic over any transport without pulling
 // `erly-erldist-blocking`'s I/O machinery into this crate. The
 // `impl Adapter for DistConnection` lives in `erly-erldist-blocking`
-// alongside `DistConnection` itself; consumers wanting the blocking
+// alongside `DistConnection` itself; callers wanting the blocking
 // shape add `erly-erldist-blocking` as their own dep.
 pub use erly_erldist::Adapter;
 
@@ -227,7 +227,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         // Short-circuit on a once-closed connection so post-NodeDown calls
         // surface the same `NodeDown` shape as the call that first observed
         // the close. Without this, the adapter's `send` returns its own
-        // closed error and the consumer would see `Adapter(_)` for every
+        // closed error and the caller would see `Adapter(_)` for every
         // call after the first, breaking reconnect logic that matches on
         // `NodeDown`. See `erly-rpc::Rpc::close_reason`.
         if let Some(reason) = self.rpc.close_reason().cloned() {
@@ -562,7 +562,7 @@ impl<'a, A: Adapter> Session<'a, A> {
     ///
     /// `nodes/0` returns visible (published) nodes only; hidden initiator-side
     /// peers (no `DFLAG_PUBLISHED`) are invisible. Partition diagnostics and
-    /// consumers that need the full connection set call this instead.
+    /// callers that need the full connection set call this instead.
     pub fn nodes_connected(
         &mut self,
         timeout: Duration,

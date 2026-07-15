@@ -107,11 +107,11 @@
 //!                              recognisable engineering-reason marker (`*Engineering
 //!                              reason:*` or `Engineering reason:`), and does not
 //!                              rely solely on anti-pattern non-reasons
-//!                              ("no consumer yet", "later phase", "future release",
+//!                              ("no caller yet", "later phase", "future release",
 //!                              "API shape is uncertain", etc.). Part of `preflight`.
-//!                              Escape hatch: append `<!-- allowed-no-consumer -->`
+//!                              Escape hatch: append `<!-- allowed-no-caller -->`
 //!                              to an entry that is genuinely speculative-ergonomics
-//!                              and legitimately has no consumer yet.
+//!                              and legitimately has no caller yet.
 //!   gen-app-runtime-oracle     Regenerate the erly-app-runtime BIF-decoder oracle by
 //!                              driving `oracles/app-runtime/probe.erl`: starts one real
 //!                              OTP peer node, loads a synthetic `oracle_app` via
@@ -3296,19 +3296,19 @@ fn normalise_scope_status(status: &str, release: Option<&str>, is_pair: bool) ->
 /// b) Contains no engineering-reason marker at all and is not a trivially
 ///    self-explanatory structural deferral.
 ///
-/// Escape hatch: append `<!-- allowed-no-consumer -->` to an entry that is
+/// Escape hatch: append `<!-- allowed-no-caller -->` to an entry that is
 /// genuinely speculative ergonomics (serde convenience, a Display impl) and
-/// legitimately carries "no consumer yet" without a concrete blocker.
+/// legitimately carries "no caller yet" without a concrete blocker.
 ///
 /// Anti-pattern phrases that count as non-reasons:
-/// - "no internal erly crate consumes" / "no erly consumer"
+/// - "no internal erly crate consumes" / "no erly caller"
 /// - "we will get to it" / "get to it later" / "later phase"
-/// - "api shape is uncertain" / "we need a consumer to anchor"
+/// - "api shape is uncertain" / "we need a caller to anchor"
 /// - "niche; v0" / "niche, v0" (bare niche without real reason)
 /// - "we will refine later" / "will refine later"
 ///
-/// "no consumer yet" is treated as an anti-pattern when the entry also lacks
-/// an engineering-reason marker AND does not carry the `<!-- allowed-no-consumer -->`
+/// "no caller yet" is treated as an anti-pattern when the entry also lacks
+/// an engineering-reason marker AND does not carry the `<!-- allowed-no-caller -->`
 /// escape hatch.
 fn cmd_check_deferrals() -> Result<(), String> {
     let metadata = MetadataCommand::new()
@@ -4928,7 +4928,7 @@ fn extract_deferred_entries(content: &str) -> Vec<String> {
 ///
 /// Tuples are `(phrase_to_match_lowercase, human_label_for_error)`.
 ///
-/// "no consumer yet" (and close variants) is handled separately because it
+/// "no caller yet" (and close variants) is handled separately because it
 /// is allowed for speculative ergonomics -- see `deferral_violation`.
 static HARD_ANTIPATTERNS: &[(&str, &str)] = &[
     (
@@ -4936,8 +4936,8 @@ static HARD_ANTIPATTERNS: &[(&str, &str)] = &[
         "polls wrong audience (scope-and-completeness.md: 'no internal erly crate consumes this yet' is not a valid deferral reason)",
     ),
     (
-        "no erly consumer",
-        "polls wrong audience (scope-and-completeness.md: 'no erly consumer' is not a valid deferral reason)",
+        "no erly caller",
+        "polls wrong audience (scope-and-completeness.md: 'no erly caller' is not a valid deferral reason)",
     ),
     (
         "we will get to it",
@@ -4952,8 +4952,8 @@ static HARD_ANTIPATTERNS: &[(&str, &str)] = &[
         "pre-1.0 shape is cheapest to change; this is the deadlock the toolbox exists to break",
     ),
     (
-        "we need a consumer to anchor",
-        "pre-1.0 shape is cheapest to change; waiting for a consumer deadlocks adoption",
+        "we need a caller to anchor",
+        "pre-1.0 shape is cheapest to change; waiting for a caller deadlocks adoption",
     ),
     (
         "we will refine later",
@@ -4974,18 +4974,18 @@ static HARD_ANTIPATTERNS: &[(&str, &str)] = &[
 /// 1. If the entry has an engineering-reason marker (`*Engineering reason:*`
 ///    or `Engineering reason:`), hard anti-patterns are still flagged (a
 ///    reason marker does not excuse a hard-forbidden phrase), but the
-///    "no consumer yet" soft-anti-pattern is allowed.
+///    "no caller yet" soft-anti-pattern is allowed.
 /// 2. If the entry has NO engineering-reason marker:
 ///    a. Any hard anti-pattern phrase triggers a violation.
-///    b. "no consumer yet" (and close variants) triggers a violation unless
-///    the entry carries the `<!-- allowed-no-consumer -->` escape hatch.
+///    b. "no caller yet" (and close variants) triggers a violation unless
+///    the entry carries the `<!-- allowed-no-caller -->` escape hatch.
 fn deferral_violation(entry: &str) -> Option<String> {
     // Normalise newlines and runs of whitespace to single spaces so that
     // multi-line entries do not break phrase matching when a key word
     // wraps across a line boundary (e.g. "Engineering\nreason:").
     let normalised: String = entry.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = normalised.to_ascii_lowercase();
-    let has_escape_hatch = entry.contains("<!-- allowed-no-consumer -->");
+    let has_escape_hatch = entry.contains("<!-- allowed-no-caller -->");
 
     // A "reason marker" is any signal that the entry contains a substantive
     // engineering explanation.  Recognised forms (all case-insensitive):
@@ -4999,7 +4999,7 @@ fn deferral_violation(entry: &str) -> Option<String> {
     // The bar is intentionally low: if the author wrote a substantive
     // sentence explaining *why*, the marker fires.  What the check catches
     // is entries that skip the explanation entirely (hard anti-patterns,
-    // or entries that only say "no consumer yet" with nothing else).
+    // or entries that only say "no caller yet" with nothing else).
     let has_reason_marker = lower.contains("engineering reason")
         || lower.contains("deferred because")
         || lower.contains("deferred from")
@@ -5046,24 +5046,24 @@ fn deferral_violation(entry: &str) -> Option<String> {
         }
     }
 
-    // "no consumer yet" and close variants are soft: allowed when a reason
+    // "no caller yet" and close variants are soft: allowed when a reason
     // marker is present (speculative-ergonomics entries on a complete surface
-    // may legitimately say "no consumer yet" alongside a real reason) OR when
+    // may legitimately say "no caller yet" alongside a real reason) OR when
     // the escape hatch is present.
     let no_consumer_phrases: &[&str] = &[
-        "no consumer yet",
+        "no caller yet",
         "none do yet",
-        "no consumer needs",
-        "no consumer has",
-        "until a consumer surfaces",
-        "until a consumer needs",
+        "no caller needs",
+        "no caller has",
+        "until a caller surfaces",
+        "until a caller needs",
     ];
     if !has_reason_marker {
         for phrase in no_consumer_phrases {
             if lower.contains(phrase) {
                 return Some(format!(
                     "soft anti-pattern '{phrase}' without an engineering-reason \
-                     explanation or escape hatch (<!-- allowed-no-consumer -->); \
+                     explanation or escape hatch (<!-- allowed-no-caller -->); \
                      if this is speculative ergonomics on a complete surface, \
                      add the escape hatch; otherwise state the concrete blocker"
                 ));
@@ -5255,24 +5255,24 @@ mod tests {
 
     #[test]
     fn deferral_no_consumer_allowed_with_reason_marker() {
-        // "no consumer yet" is soft-anti-pattern but is allowed alongside a real reason.
-        let entry = "**Typed DateTime.** *Engineering reason:* no consumer yet computes \
+        // "no caller yet" is soft-anti-pattern but is allowed alongside a real reason.
+        let entry = "**Typed DateTime.** *Engineering reason:* no caller yet computes \
                      durations from these values; typed decoding adds surface without demand. \
-                     Earns its place when a consumer wants uptime computations.";
+                     Earns its place when a caller wants uptime computations.";
         assert!(
             deferral_violation(entry).is_none(),
-            "'no consumer yet' + *Engineering reason:* should pass"
+            "'no caller yet' + *Engineering reason:* should pass"
         );
     }
 
     #[test]
     fn deferral_no_consumer_allowed_with_escape_hatch() {
         // Speculative-ergonomics entry: no reason marker but has escape hatch.
-        let entry = "**Display impl.** No consumer yet has asked for this. \
-                     <!-- allowed-no-consumer -->";
+        let entry = "**Display impl.** No caller yet has asked for this. \
+                     <!-- allowed-no-caller -->";
         assert!(
             deferral_violation(entry).is_none(),
-            "'no consumer yet' + escape hatch should pass"
+            "'no caller yet' + escape hatch should pass"
         );
     }
 
@@ -5333,11 +5333,11 @@ mod tests {
 
     #[test]
     fn deferral_soft_no_consumer_without_marker_is_violation() {
-        let entry = "**Serde derive.** No consumer yet has asked for serialization.";
+        let entry = "**Serde derive.** No caller yet has asked for serialization.";
         let v = deferral_violation(entry);
         assert!(
             v.is_some(),
-            "'no consumer yet' without marker or hatch must fail"
+            "'no caller yet' without marker or hatch must fail"
         );
         assert!(v.unwrap().contains("soft anti-pattern"));
     }
@@ -5355,7 +5355,7 @@ mod tests {
 
     #[test]
     fn deferral_api_shape_uncertain_is_violation() {
-        let entry = "**Builder API.** API shape is uncertain; we need a consumer to anchor \
+        let entry = "**Builder API.** API shape is uncertain; we need a caller to anchor \
                      the design choice. Will ship once the shape is clearer.";
         let v = deferral_violation(entry);
         assert!(v.is_some(), "'API shape is uncertain' must fail");

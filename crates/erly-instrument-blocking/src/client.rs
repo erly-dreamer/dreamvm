@@ -49,7 +49,7 @@ impl<A: Adapter> InstrumentClient<A> {
     /// Constructor for sharing an existing adapter across
     /// multiple BIF families or wiring a non-default transport (TLS,
     /// bespoke). Bypasses [`InstrumentClient::connect`] when the
-    /// consumer already holds an authenticated `(adapter, rpc,
+    /// caller already holds an authenticated `(adapter, rpc,
     /// peer_info)` triple; chain several client constructors on a
     /// single connection without re-running EPMD lookup + dist
     /// handshake. Also the entry point tests use to drive the
@@ -129,7 +129,7 @@ impl<A: Adapter> InstrumentClient<A> {
 /// `InstrumentError::NotEnabled` (the parser-layer variant).
 ///
 /// Any term that is not a recognisable 2-tuple envelope at all returns
-/// `UnexpectedReply` so the consumer sees a useful diagnostic without
+/// `UnexpectedReply` so the caller sees a useful diagnostic without
 /// having to inspect the raw parser error.
 fn check_not_enabled_or_unexpected(
     term: &Term,

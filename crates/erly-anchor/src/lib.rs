@@ -2,7 +2,7 @@
 //!
 //! Install an [`Anchor`] on a connected BEAM peer with a list of typed
 //! [`CleanupAction`]s. When the distribution channel drops for any reason
-//! (consumer crash, network break, orderly shutdown), a companion process
+//! (caller crash, network break, orderly shutdown), a companion process
 //! on the peer detects the loss via `erlang:monitor_node/2` and runs the
 //! registered actions.
 //!
@@ -90,7 +90,7 @@ pub use anchor::{Anchor, MIN_COMPANION_VERSION, min_cleanup_timeout};
 /// Argument builders re-exported for sibling crates (for example
 /// `erly-cover-blocking`) that stash only the `anchor_pid` rather than the
 /// full [`Anchor`] handle, to avoid sharing it across a session. Those
-/// consumers call `cleanup_anchor` / `update_anchor` over RPC directly;
+/// callers call `cleanup_anchor` / `update_anchor` over RPC directly;
 /// re-exporting the builders avoids duplicating the wire-shape
 /// construction in each one.
 pub use encoding::{args_cleanup_anchor, args_update_anchor};

@@ -14,7 +14,7 @@ implementations. A tool that needs to drive cluster connectivity
 asks "what nodes should I be talking to right now?" by polling a
 `DiscoveryStrategy`; the trait yields a typed diff
 (`added` / `removed`) against the last poll. The output is
-advisory: the consumer decides whether to act on it (typically by
+advisory: the caller decides whether to act on it (typically by
 calling `add_peer(node)` / `remove_peer(node)` on the connection
 pool the strategy feeds).
 
@@ -30,10 +30,10 @@ shape are this crate's own choices.
 
 This crate is the discovery half of the dynamic-cluster picture.
 The connection-pool half is `erly-dist-pool-blocking`. The two compose:
-a consumer wires a `DiscoveryStrategy` to a pool by polling on
+a caller wires a `DiscoveryStrategy` to a pool by polling on
 the strategy's recommended interval and applying each
 `DiscoveryUpdate` to the pool. Neither crate depends on the
-other; the wiring is the consumer's.
+other; the wiring is the caller's.
 
 ## Scope
 
@@ -53,7 +53,7 @@ pub trait DiscoveryStrategy {
 }
 ```
 
-A strategy is `Send + 'static`; consumers may move it across
+A strategy is `Send + 'static`; callers may move it across
 threads but the trait does not require `Sync` -- a strategy is
 polled by one driver at a time.
 
@@ -97,7 +97,7 @@ diffs on a later poll if its underlying state changes (rare
 in `StaticStrategy`, never in the current `EpmdLocal` /
 `Dns` shapes which always leave it `false`). Drivers
 honouring `steady` should reset their polling cadence on
-any external signal (SIGHUP, config reload, consumer
+any external signal (SIGHUP, config reload, caller
 command) rather than treating the strategy as permanently
 quiescent.
 
@@ -133,10 +133,10 @@ pub enum DiscoveryError {
 ```
 
 The error variants are intentionally coarse. A discovery error
-is advisory in the same sense the success path is: the consumer
+is advisory in the same sense the success path is: the caller
 typically logs and retries on the next poll interval. The boxed
 `source` preserves the underlying backend error end-to-end so a
-consumer wanting fine-grained introspection can downcast via
+caller wanting fine-grained introspection can downcast via
 `Error::source()`: `erly_epmd_blocking::EpmdBlockingError` for
 `EpmdLocalStrategy`, `std::io::Error` for `DnsStrategy`, whatever
 type a third-party strategy produces.
@@ -153,7 +153,7 @@ third-party errors to either lose their typed identity (if
 classified into an in-tree variant) or grow a new variant on
 `DiscoveryError` for every backend, which defeats the trait. The
 `Box<dyn Error + Send + Sync + 'static>` shape is the trade-off
-that keeps the trait open while still letting in-tree consumers
+that keeps the trait open while still letting in-tree callers
 downcast the boxed source to the concrete backend type they know
 about. Outlier in the codebase, but a justified one.
 
@@ -216,13 +216,13 @@ impl EpmdLocalStrategy {
 
     /// Replace the underlying `erly-epmd-blocking` connection options
     /// outright (custom timeouts, explicit address, family selection).
-    /// The re-exported alias is `EpmdConnectOptions` (so consumers can
+    /// The re-exported alias is `EpmdConnectOptions` (so callers can
     /// `use erly_cluster_strategy::EpmdConnectOptions` without
     /// pulling in `erly-epmd-blocking` directly).
     pub fn with_epmd_options(self, options: EpmdConnectOptions) -> Self;
 
     /// Apply a `NamesResponse` already obtained from EPMD and diff
-    /// against the strategy's last-known set. Exposed so consumers
+    /// against the strategy's last-known set. Exposed so callers
     /// driving EPMD themselves can reuse the diff logic. Returns
     /// `DiscoveryError::Configuration` when `self.host` would cause
     /// every produced node name to fail to parse.
@@ -253,7 +253,7 @@ The host portion of every produced `NodeName` is the
 configured `self.host`, not a per-entry value. This is
 correct by construction: an EPMD daemon answers for exactly
 one host (its own); `NAMES_RESP` carries name + port pairs,
-not name + host pairs. A consumer that wants to survey
+not name + host pairs. A caller that wants to survey
 multiple EPMD daemons instantiates one `EpmdLocalStrategy`
 per host and merges the updates externally (or wraps them in a
 `CombinedStrategy`).
@@ -308,7 +308,7 @@ impl DnsStrategy {
     pub fn with_poll_interval(self, interval: Duration) -> Self;
 
     /// Apply a set of resolved addresses and diff against the
-    /// strategy's last-known set. Exposed so consumers driving
+    /// strategy's last-known set. Exposed so callers driving
     /// resolution themselves (custom resolver, SRV polyfill, test
     /// harness) can reuse the diff logic. Returns
     /// `DiscoveryError::Configuration` when `node_name_prefix` or
@@ -346,7 +346,7 @@ records (common in Kubernetes), and would couple the
 strategy's correctness to PTR-record hygiene the operator
 cannot always control. Kubernetes headless-Service
 deployments work fine with IP-as-host because the cookie
-handshake uses the IP-form node name directly. Consumers
+handshake uses the IP-form node name directly. Callers
 who genuinely need hostname-form node names (because their
 cookie / TLS cert presents a hostname identity) implement
 their own strategy or wait for the SRV variant (which does
@@ -370,7 +370,7 @@ and rejects IPv6 literals with `?shutdown(Node)`. IPv6
 deployments need the non-default `inet6_tcp_dist`
 (`ipv6strict_address`, lib/kernel/src/inet6_tcp.erl:61-62) or
 the family-agnostic `inet_epmd_dist`. `DnsStrategy` does not
-choose the dist module; that selection belongs to the consumer
+choose the dist module; that selection belongs to the caller
 (typically via `-proto_dist` on the BEAM command line or the
 `net_kernel:start/2` options). Producing `node@::1` from an
 AAAA result is therefore correct at the discovery layer; the
@@ -451,8 +451,8 @@ succeeds and every inner returns `steady = true`.
   selection) and security posture (multicast announces are
   inherently unauthenticated and trivially spoofable on a
   shared L2). Foundation-crate scope-cut for the same
-  reasons as gossip; sibling-crate when a consumer needs it.
-- **Ad-hoc / custom strategies.** Consumers with deployment-
+  reasons as gossip; sibling-crate when a caller needs it.
+- **Ad-hoc / custom strategies.** Callers with deployment-
   specific discovery (a proprietary registry, a shared database
   table, a config-file watcher) implement `DiscoveryStrategy`
   directly. That is the value of the trait shape; the crate is
@@ -464,13 +464,13 @@ succeeds and every inner returns `steady = true`.
   cluster"; the pool says "node X is reachable and the dist
   handshake succeeded." Conflating the two would make this
   crate responsible for connection state it does not own.
-- **Connection-pool wiring.** The consumer takes the
+- **Connection-pool wiring.** The caller takes the
   `DiscoveryUpdate` and calls `pool.add_peer` / `pool.remove_peer`
   themselves. A built-in driver loop that owns both sides would
   push this crate into application territory.
 - **Salsa, async runtimes, logging.** Sans-io discipline per
   ADR 0002 applies at the trait level: the trait is blocking,
-  consumers choose their adapter. An async variant of the
+  callers choose their adapter. An async variant of the
   trait (push-event based) is its own design conversation;
   see Open questions.
 
@@ -492,7 +492,7 @@ succeeds and every inner returns `steady = true`.
   crate's posture. The `AHost` variant covers the common
   A-record case, which is what most Kubernetes
   headless-Service deployments use today. Lands when a
-  consumer surfaces who needs SRV (or when we add the
+  caller surfaces who needs SRV (or when we add the
   resolver crate for another reason). The additive change
   is a new `DnsQuery::Srv { service: String }` variant on
   the existing enum; the SRV path naturally yields hostnames
@@ -557,7 +557,7 @@ succeeds and every inner returns `steady = true`.
 
 ## Trust model
 
-Discovery output is advisory. The consumer (typically
+Discovery output is advisory. The caller (typically
 `erly-dist-pool-blocking`) decides whether to trust a discovered node by
 attempting the dist handshake; an attacker-controlled DNS
 server returning bogus hostnames causes failed connections, not
@@ -656,7 +656,7 @@ Concretely:
 Blocking, `Send + 'static`. Strategies own no state beyond what
 they cache between polls (the `known` set, configuration
 fields). The trait does not require `Sync` because a strategy is
-polled by a single driver at a time; consumers needing
+polled by a single driver at a time; callers needing
 concurrent polling wrap in a `Mutex` themselves. Std-only at the
 public surface plus `erly-symbols` and
 `erly-epmd-blocking`. No async, no salsa, no logging.
@@ -664,7 +664,7 @@ public surface plus `erly-symbols` and
 ## Open questions
 
 1. **DNS SRV record support.** Deferred. Engineering blocker:
-   no DNS resolver crate in the workspace. Trigger: a consumer
+   no DNS resolver crate in the workspace. Trigger: a caller
    profile surfaces who needs SRV (most commonly Consul-managed
    service discovery or Kubernetes Service ports), or an
    unrelated reason brings a DNS resolver into the workspace.
@@ -691,7 +691,7 @@ public surface plus `erly-symbols` and
    stabilised. The trade-off: a transient DNS hiccup that flips
    one record and back would briefly flip `steady` off, which
    might be noisier than just leaving it always false. Trigger:
-   a consumer surfaces a load profile where extending the poll
+   a caller surfaces a load profile where extending the poll
    interval after steady-state would meaningfully reduce DNS
    traffic.
 4. **`CombinedStrategy` refinements.** The base
@@ -703,17 +703,17 @@ public surface plus `erly-symbols` and
    model: prompt-drop-on-failure (vs the current anti-flap
    retention of a failing inner's peers) and active-disagreement
    conflict resolution (two inners with contradictory views).
-   Both fall due only if a consumer profile surfaces a real need;
+   Both fall due only if a caller profile surfaces a real need;
    the additive-union default is safe and complete for the common
    static-bootstrap-plus-dynamic shape.
 5. **Per-strategy retry backoff on `DiscoveryError`.** Today a
-   strategy returning `DiscoveryError` is the consumer's
-   problem -- the consumer typically retries on the next
+   strategy returning `DiscoveryError` is the caller's
+   problem -- the caller typically retries on the next
    poll interval. A built-in backoff (extend the poll
    interval after consecutive failures, reset on success)
    would centralise that logic. Trade-off: drivers that
    already have their own retry / circuit-breaker policy
-   would be fighting the strategy. Trigger: a consumer
+   would be fighting the strategy. Trigger: a caller
    surfaces a load profile where naive constant-interval
    polling against a failing source is the operational
    problem.
@@ -736,9 +736,9 @@ Three load-bearing decisions:
 
 - **Trait-based, not enum-based.** A `Strategy::Static(...) |
   Strategy::EpmdLocal(...) | ...` enum would foreclose
-  third-party strategies (consumers would have to fork the
+  third-party strategies (callers would have to fork the
   crate to add their own variant). The trait shape lets a
-  consumer implement `DiscoveryStrategy` for their proprietary
+  caller implement `DiscoveryStrategy` for their proprietary
   registry, their config-file watcher, their database-backed
   membership table -- whatever discovery source their
   deployment has -- without forking. That extensibility is

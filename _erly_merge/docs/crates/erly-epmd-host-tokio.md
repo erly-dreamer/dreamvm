@@ -13,8 +13,8 @@ EPMD's defining behaviour -- **unregisters a node when its connection
 closes** (`epmd_srv.c:615-635` -> `node_unreg_sock`). Sibling of
 `erly-epmd-tokio` (the EPMD client) at the async-adapter tier.
 
-This is the runtime half of the consumer's CB-5 (`docs/design/compat-binary-
-the consumer design docs): a BYO-substrate runtime auto-starts an embedded epmd the
+This is the runtime half of the caller's CB-5 (`docs/design/compat-binary-
+the caller design docs): a BYO-substrate runtime auto-starts an embedded epmd the
 way `erlexec` does, by serving this host on 4369 unless pointed at an
 external daemon.
 

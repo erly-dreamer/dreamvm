@@ -106,24 +106,24 @@ pub use client::MsaccTokioClient;
 pub use erly_erldist::AsyncAdapter;
 pub use error::MsaccTokioClientError;
 
-// Re-export erly-msacc public types so consumers get the full typed
+// Re-export erly-msacc public types so callers get the full typed
 // output without needing a direct dep on erly-msacc.
 pub use erly_msacc::{
     MsaccCounter, MsaccData, MsaccKind, MsaccState, MsaccThread, MsaccThreadType,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///
-/// Production consumers should not depend on this module: shape and
+/// Production callers should not depend on this module: shape and
 /// signatures may change without notice.
 #[doc(hidden)]
 pub mod _internals {

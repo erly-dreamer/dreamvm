@@ -11,7 +11,7 @@ use erly_symbols::NodeName;
 /// [`erly_erldist::Handshake`]: `node` corresponds to the local node
 /// name used during the handshake, and `creation` corresponds to the
 /// local creation counter negotiated at that time. The state machine
-/// generates fresh pids and references off this base; consumers do not
+/// generates fresh pids and references off this base; callers do not
 /// pass pids in themselves.
 ///
 /// `creation` is [`NonZeroU32`], enforcing at the type level that RPC

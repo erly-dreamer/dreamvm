@@ -56,7 +56,7 @@
 //! specific runtime. The `NodeSubstrate` trait supplies the primitives
 //! the host needs (send to mailbox, spawn a process, reply to a
 //! gen_call). The blocking and tokio crates provide concrete substrate
-//! implementations; a consumer with a custom runtime implements the trait
+//! implementations; a caller with a custom runtime implements the trait
 //! once and gets the code host with no runtime porting effort.
 //!
 //! ## Main types
@@ -64,7 +64,7 @@
 //! - [`CodeHost`] - the host handle. Construct via
 //!   [`CodeHost::with_substrate`]. Drive via [`CodeHost::handle_event`]
 //!   in your event loop.
-//! - [`ModuleEntry`] - one entry in the consumer-supplied module table
+//! - [`ModuleEntry`] - one entry in the caller-supplied module table
 //!   (module atom, BEAM bytes, source path).
 //! - [`CodeHostEvent`] - surfaced to the drive loop when a
 //!   `{code_call, ...}` message is dispatched and a reply is sent.

@@ -16,12 +16,12 @@ the configured `Adapter` impl) and exposes `with_peer`, `fan_out`, and
 **Architecture (thread-per-peer, ADR 0030):** One worker thread per
 peer. Each worker blocks in `adapter.poll(LONG_TIMEOUT)` and wakes on
 I/O or an explicit `waker.wake()` call from the coordinator (via the
-`Adapter::Waker` associated type). Workers self-drive: no consumer-
-driven `tick` call. Consumers use `with_peer` for per-peer operations
+`Adapter::Waker` associated type). Workers self-drive: no caller-
+driven `tick` call. Callers use `with_peer` for per-peer operations
 and `fan_out` for parallel fleet-wide operations. `Pool<A>: Send` when
 `A: Adapter + Send + 'static`.
 
-Consumer profile: medium-N blocking workloads -- analyser CLIs,
+Caller profile: medium-N blocking workloads -- analyser CLIs,
 fleet-survey tools, observer agents that do not want to bring tokio in.
 High-N async workloads use the sibling `erly-dist-pool-tokio`. Both
 pools share `PoolConfig`, `PoolEvent`, `PoolError`, and codec; they
@@ -173,7 +173,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// collected with `per_peer_timeout` as the per-peer budget.
     ///
     /// The closure receives `(&NodeName, &mut A, &mut Rpc)`. The node
-    /// name is included so consumers can look up per-peer state inside
+    /// name is included so callers can look up per-peer state inside
     /// the closure without a separate capture map (blocking-pool
     /// extension over the tokio sibling's signature).
     pub fn fan_out<F, R>(
@@ -297,9 +297,9 @@ and returns the buffered events.
 
 ### `EventsDropped` recovery
 
-When the consumer's `poll_events` cadence falls behind, the queue
+When the caller's `poll_events` cadence falls behind, the queue
 drops oldest events to make room. The next `poll_events` returns an
-`EventsDropped { dropped: N }` marker as the first event. Consumers
+`EventsDropped { dropped: N }` marker as the first event. Callers
 seeing this re-query `peers()` to recover the current state.
 
 ### `fan_out_wait_connecting`
@@ -316,16 +316,16 @@ the tokio sibling and as a config axis for a future follow-up.
 - `Pool::with_liveness_probe_interval(interval)` -- periodic probe on
   silently-wedged peers. Deferred: the worker-thread model can absorb
   this inside the poll loop once a deadline-based probe API is defined.
-  Trigger: a consumer needs sub-`net_ticktime` silent-peer detection.
+  Trigger: a caller needs sub-`net_ticktime` silent-peer detection.
 - `PoolConfig::connect_timeout` -- pool-level connector deadline.
-  Trigger: a consumer needs it; connectors can enforce their own
+  Trigger: a caller needs it; connectors can enforce their own
   timeout inline today.
 - `PeerUp { peer_info: PeerInfo, .. }` -- negotiated flags in the
   event. `PeerInfo` is available to the connector; surfacing it at
   the pool boundary needs a `PeerInfo` in the `PeerUp` event struct
-  (minor API addition; trigger: consumer needs it).
+  (minor API addition; trigger: caller needs it).
 - `fan_out_wait_connecting` active waiting -- the flag exists but the
-  impl does not currently block on connecting peers. Trigger: a consumer
+  impl does not currently block on connecting peers. Trigger: a caller
   needs it and files a concrete use case.
 
 #### Out-of-domain (permanent)
@@ -339,9 +339,9 @@ the tokio sibling and as a config axis for a future follow-up.
 - **Per-peer cookies / per-peer TLS configs.** The connector closure
   can look up per-peer configs based on `&NodeName`; no API change needed.
 - **Bounded peer count + eviction policy.** Trigger: 10K+ peer deployment.
-- **First-class multi-cluster operator API.** Trigger: consumer surfaces
+- **First-class multi-cluster operator API.** Trigger: caller surfaces
   concrete cross-cluster semantics.
-- **Topology consensus.** Consumer policy.
+- **Topology consensus.** Caller policy.
 
 ## Definition of done for v0.1
 
@@ -370,12 +370,12 @@ All items verified:
   event, peer_count tracking, nodedown-reason mapping.
 
 Benchmarks and the ADR 0030 "idle-CPU" and "with_peer latency" targets
-are tracked as deferred (trigger: first consumer performance complaint
+are tracked as deferred (trigger: first caller performance complaint
 or pre-stable review); see `docs/stewardship/performance-bar.md`.
 
 ## Trust model
 
-Per `docs/stewardship/trust-model.md`. Each peer is one the consumer
+Per `docs/stewardship/trust-model.md`. Each peer is one the caller
 chose to connect to (via the connector closure); authentication is at
 the dist layer. Pool forwards what the adapter provides.
 
@@ -400,7 +400,7 @@ the dist layer. Pool forwards what the adapter provides.
 | Memory per peer | ~8KB worker stack + small state |
 | Max peer count | ~1-2K (OS thread limit, ADR 0030) |
 
-Benchmarks deferred to v0.1 post-release (trigger: first consumer).
+Benchmarks deferred to v0.1 post-release (trigger: first caller).
 
 ## Runtime stance
 
@@ -422,7 +422,7 @@ is out-of-domain (use the tokio sibling for Windows deployments).
 
 The tokio pool's `fan_out` closure is `Fn(&mut A, &mut Rpc) -> Future`.
 The blocking pool adds `&NodeName` as the first argument because
-blocking consumers commonly need the node name inside the closure to
+blocking callers commonly need the node name inside the closure to
 look up per-peer state (e.g. `erly-cluster-fanout` looks up per-peer
 Rpc state, `erly-cover-blocking` looks up per-peer cover config). In
 the tokio model this lookup is done in the actor; in the blocking model
@@ -466,9 +466,9 @@ Only `Up` peers have a live connection being torn down.
 
 1. **Bounded peer count + eviction**: not in v0.1. Trigger: 10K+ peer
    deployment; for >1-2K peers, use the tokio sibling.
-2. **First-class multi-cluster API**: not in v0.1. Trigger: consumer
+2. **First-class multi-cluster API**: not in v0.1. Trigger: caller
    surfaces concrete cross-cluster semantics.
 3. **`fan_out_wait_connecting` active waiting**: not yet implemented.
-   Trigger: consumer files a concrete use case.
+   Trigger: caller files a concrete use case.
 4. **`fan_out` parallel benchmark workload**: deferred. Trigger: first
-   consumer with a realistic benchmark workload.
+   caller with a realistic benchmark workload.

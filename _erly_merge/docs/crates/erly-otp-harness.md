@@ -9,7 +9,7 @@ exclusion set)
 
 A test-only support library for erly's real-OTP integration
 and unit tests. It owns the two flavours of boilerplate that
-every consumer's tests were duplicating:
+every caller's tests were duplicating:
 
 1. **Live-OTP fixture (default surface).** Locate a pair of free
    TCP ports, spawn an ephemeral `epmd`, spawn an `erl` node
@@ -34,9 +34,9 @@ every consumer's tests were duplicating:
    `mock` module's compilation. `erly-etf` and `erly-rpc`
    are unconditional dependencies of this crate (the realotp
    fixtures use them too), so the feature no longer gates
-   them out of a consumer's dep graph.
+   them out of a caller's dep graph.
 
-Consumers are the `tests/` directories of the live-node
+Callers are the `tests/` directories of the live-node
 adapter and live-wrapper crates that drive `erly-erldist-
 blocking` against a real BEAM node:
 
@@ -51,7 +51,7 @@ blocking` against a real BEAM node:
 The crate is consumed exclusively as a `[dev-dependencies]`
 entry. It ships no public types intended for production use,
 no oracle, and no ADR 0008 differential surface -- the
-real-OTP differential surface lives in each consumer's own
+real-OTP differential surface lives in each caller's own
 `tests/realotp.rs`. This crate factors out the *plumbing*,
 not the *assertions*.
 
@@ -196,7 +196,7 @@ impl OtpNodeSpec {
     pub fn eval(self, e: impl Into<String>) -> Self;
     pub fn readiness_timeout(self, d: Duration) -> Self;
     /// Override the peer's `-kernel net_ticktime`. Currently no
-    /// consumer adopts this by default; it is the opt-in escape
+    /// caller adopts this by default; it is the opt-in escape
     /// hatch for stress-sensitive test suites.
     pub fn net_ticktime(self, secs: u32) -> Self;
     pub fn extra_pa(self, path: impl Into<String>) -> Self;
@@ -490,7 +490,7 @@ impl OtpFixture {
 
 ### `mock` module (feature-gated)
 
-Enabled via `features = ["mock"]` on the consumer's dev-dep
+Enabled via `features = ["mock"]` on the caller's dev-dep
 line. Gates compilation of the `mock` module. `erly-etf` and
 `erly-rpc` are unconditional dependencies of this crate, so
 the feature no longer toggles them in or out of the dep graph.
@@ -521,14 +521,14 @@ impl MockAdapter {
     /// Unconditional-close mode: emits `DistEvent::Closed` on
     /// the first `poll` regardless of whether a prior `send`
     /// has occurred. Carries `NodeDownReason::ConnectionClosed`.
-    /// Use for pool-style consumers that drive `poll` in their
+    /// Use for pool-style callers that drive `poll` in their
     /// lifecycle loop without sending first.
     pub fn closing() -> (Self, Arc<Mutex<Vec<DistMessage>>>);
 
     /// Like `closing()` but the emitted `DistEvent::Closed`
-    /// carries the supplied `reason`. Lets pool-style consumers
+    /// carries the supplied `reason`. Lets pool-style callers
     /// assert that specific OTP nodedown reasons (e.g.
-    /// `NetTickTimeout`) map onto the right consumer-facing
+    /// `NetTickTimeout`) map onto the right caller-facing
     /// down-reason.
     pub fn closing_with_reason(reason: NodeDownReason) -> (Self, Arc<Mutex<Vec<DistMessage>>>);
 
@@ -552,7 +552,7 @@ impl MockAdapter {
     /// addressed to `target`. Subsequent polls return `[]`. Returns
     /// a 4-tuple: `(adapter, sent, fabricated_from, fabricated_tag)`.
     /// `send` silently records into `sent` -- use to capture the
-    /// consumer's reply (via `Node::reply_gen_call`).
+    /// caller's reply (via `Node::reply_gen_call`).
     pub fn with_inbound_call(
         target: Atom,
         payload: Term,
@@ -604,7 +604,7 @@ The constructors back an internal `Mode` enum
 `Closing` variant. Adding a new mode adds an enum arm, not a struct
 field with conditional invariants.
 
-Per-consumer test wiring shrinks to a thin `build_live`
+Per-caller test wiring shrinks to a thin `build_live`
 helper around the harness primitives:
 
 ```text
@@ -618,13 +618,13 @@ fn build_live(replies: Vec<Term>) -> (MyLive<MockAdapter>, _) {
 ```
 
 The harness deliberately does not construct the `Live` type
-itself: that constructor is consumer-specific (one per crate)
+itself: that constructor is caller-specific (one per crate)
 and the rest of the scaffolding is what every crate was
 duplicating.
 
 ### `mock_async` module (feature-gated)
 
-Enabled via `features = ["mock-tokio"]` on the consumer's dev-dep
+Enabled via `features = ["mock-tokio"]` on the caller's dev-dep
 line. Async counterpart of the `mock` module; shapes mirror the
 sync `MockAdapter` but use `Arc<Mutex<...>>` and `AsyncAdapter`.
 
@@ -697,9 +697,9 @@ pub fn mock_peer_info() -> erly_erldist::PeerInfo;
 
 The foundation buildout (`docs/process/plan.md` *Up next*)
 introduces test patterns the current harness cannot express.
-Each entry lands when its first consumer wave is queued for
+Each entry lands when its first caller wave is queued for
 implementation; this section is the authoritative checklist
-for what the harness owes those consumers.
+for what the harness owes those callers.
 
 **MockAdapter modes:**
 
@@ -709,14 +709,14 @@ for what the harness owes those consumers.
    emits one exit event on first `poll`; subsequent polls return
    `[]`. Lets `erly-node-blocking` / `erly-rpc` subscription tests
    verify the `trap_exit = true` vs `trap_exit = false` branch in
-   their consumer logic. Three-arg signature (not the two-arg doc
-   shape) for OTP-wire fidelity and consumer control over the
+   their caller logic. Three-arg signature (not the two-arg doc
+   shape) for OTP-wire fidelity and caller control over the
    `to` slot. `trace_token` always `None` (op 3, not op 13
    `DOP_EXIT_TT`). Matches the partial-strikethrough convention
    used for shipped item 6 (`compile_and_load`).
 2. **Inbound `$gen_call` delivery.** ~~A mode that delivers a
    `RegSend` to a named pid carrying a `$gen_call`
-   envelope, and records the consumer's reply (via
+   envelope, and records the caller's reply (via
    `Node::reply_gen_call` once that surface exists) for
    shape assertion. Shape: `MockAdapter::with_inbound_call
    (target, payload)`; the recording buffer captures the
@@ -728,7 +728,7 @@ for what the harness owes those consumers.
    `DistEvent::Message(Box<DistMessage::RegSend { .. }>)` carrying
    `{'$gen_call', {From, [alias | Tag]}, payload}` (OTP 24+ alias
    path, op 6 `DOP_REG_SEND`); subsequent polls return `[]`.
-   `send` silently records into `sent`, capturing the consumer's
+   `send` silently records into `sent`, capturing the caller's
    `Node::reply_gen_call` dispatch (an `AliasSend` or `Send`)
    for test assertion. Fabricated identity is deterministic:
    `mockpeer@nohost` pid (id=100, creation=1), alias ref
@@ -781,14 +781,14 @@ for what the harness owes those consumers.
    defaults to record-only mode; re-wrap any slot via the
    regular `MockAdapter` constructors for scripted shapes.
 7. **TLS cert verifier hooks.** Scenarios that drive
-   consumer-supplied `ServerCertVerifier` /
+   caller-supplied `ServerCertVerifier` /
    `ClientCertVerifier` callbacks for
    `erly-erldist-tls-blocking`. Shape:
    `MockAdapter::with_handshake_cert(cert_chain)` so the
    verifier hook fires with a known input; the recording
    buffer captures the verifier's return value.
 8. **Handler panic injection.** A mode that runs the
-   consumer's event handler under `catch_unwind`, asserts
+   caller's event handler under `catch_unwind`, asserts
    the `NodeEvent::HandlerPanicked` event fires, and
    verifies the node continues running. Shape:
    `MockAdapter::with_panicking_handler(panic_at_event_n)`.
@@ -896,7 +896,7 @@ each, with `cite` pointing at the implementation.
   `DistEvent::Closed` on the next poll. The companion
   `Rpc::on_event` handles `Closed` by calling
   `on_disconnect` internally; the test asserts the
-  consumer's `NodeDown` (or `XClientError::Adapter`)
+  caller's `NodeDown` (or `XClientError::Adapter`)
   routing. Used across `erly-process-info`,
   `erly-system-info`, `erly-app-runtime`,
   `erly-trace-blocking`, `erly-instrument-blocking`,
@@ -905,7 +905,7 @@ each, with `cite` pointing at the implementation.
 - **Scripted reply.** `MockAdapter::new(replies)` pops one
   reply per `send` and delivers it as an `AliasSend`
   carrying the captured outgoing alias. The test scripts
-  the canned response shape and asserts the consumer
+  the canned response shape and asserts the caller
   parses it correctly. Cite: `mock::MockAdapter`
   `Mode::Replies` arm + `extract_alias`.
 - **Send failure.** `MockAdapter::failing()` returns
@@ -916,8 +916,8 @@ each, with `cite` pointing at the implementation.
   boots epmd + erl; the test connects via
   `erly-erldist-blocking`, exercises the verb / feature
   under test against the real peer, and asserts behaviour
-  matches the consumer crate's model. Cite:
-  `OtpFixture::start` + each consumer's
+  matches the caller crate's model. Cite:
+  `OtpFixture::start` + each caller's
   `tests/realotp.rs`.
 - **Multi-node cluster.** `OtpFixture::start_cluster(&spec)`
   boots N peers pre-connected into a full mesh; the test
@@ -933,19 +933,19 @@ each, with `cite` pointing at the implementation.
 ### Out of domain
 
 - **Production-grade OTP node lifecycle.** This crate is for
-  test scaffolding. A consumer that wants to run an
+  test scaffolding. A caller that wants to run an
   embedded BEAM in production builds it themselves; nothing
   here is `Send + Sync` for cross-thread reuse.
-- **Differential test assertions.** Each consumer crate owns
+- **Differential test assertions.** Each caller crate owns
   the assertions it makes against the booted node. The
   harness intentionally exposes plumbing only.
 - **Fixture-byte regeneration.** `erly-fixtures` (the
   separate, not-yet-extant crate referenced in the roadmap)
   owns the BEAM-byte / ETF-capture / dist-recording
   regeneration tooling. This crate spawns *live* nodes
-  consumers query directly.
+  callers query directly.
 - **Async / tokio.** This is integration-test scaffolding;
-  the consumers are blocking by construction (every adapter
+  the callers are blocking by construction (every adapter
   is layer 5+ blocking).
 
 ### Deferred (with engineering reason)
@@ -954,7 +954,7 @@ each, with `cite` pointing at the implementation.
   for canned eval scripts, instead of the free-form `eval`
   string. *Engineering reason:* only `erly-trace-blocking`
   needs a custom workload today; canned helpers earn their
-  place at the third consumer.
+  place at the third caller.
 - **Cluster size > `MAX_CLUSTER_SIZE` (10).** Upper bound set
   conservatively as a guard against accidental resource
   exhaustion in tests (each node spawns an `erl` child, opens
@@ -989,15 +989,15 @@ each, with `cite` pointing at the implementation.
   `atom_term`. Plus the `poll_until` + `PollStep` polling
   helper at the crate root (not gated; used by realotp tests
   across the live family). The `mock` feature is off by
-  default; consumers opt in on their dev-dep line.
+  default; callers opt in on their dev-dep line.
 - Workspace registration:
   - `crates/erly-otp-harness` in root
     `Cargo.toml::workspace.members`.
   - In `excluded` set in
     `crates/xtask/src/main.rs::cmd_check_layers` (test-only
     crate, not in `layer_map`).
-- Per-consumer adoption:
-  - The realotp consumers (`erly-cluster`,
+- Per-caller adoption:
+  - The realotp callers (`erly-cluster`,
     `erly-trace-blocking`, `erly-instrument-blocking`,
     `erly-msacc-blocking`, `erly-process-info`,
     `erly-system-info`, `erly-app-runtime`) depend on this
@@ -1014,7 +1014,7 @@ each, with `cite` pointing at the implementation.
   (`cargo build --workspace`, `cargo test --workspace`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --check --all`, `cargo xtask check-layers`).
-- All consumer `tests/realotp.rs` suites pass under
+- All caller `tests/realotp.rs` suites pass under
   `cargo test -p <crate> --test realotp -- --ignored` against
   the mise-pinned OTP toolchain.
 
@@ -1038,7 +1038,7 @@ completes within one or two iterations (50-100ms).
 - **Integration tests in `tests/`.** Six self-skipping
   integration tests (via `OtpFixture::start` returning
   `None` when the toolchain is absent) exercise
-  harness-specific features that consumer tests cannot
+  harness-specific features that caller tests cannot
   cover in isolation:
   - `tests/with_tls.rs` -- boots an OTP node with
     `inet_tls_dist` via `OtpNodeSpec::with_tls`, connects
@@ -1064,13 +1064,13 @@ completes within one or two iterations (50-100ms).
   - `tests/compile_and_load.rs` -- exercises
     `OtpFixture::compile_and_load`; verifies OTP accepts
     the `.beam` via `code:load_binary/3`.
-- **Consumer tests also cover the harness.** Every
-  consumer's `tests/realotp.rs` exercises the live fixture
+- **Caller tests also cover the harness.** Every
+  caller's `tests/realotp.rs` exercises the live fixture
   path; lifecycle / reply-unwrapping suites exercise the
   `mock` feature. A failure in the harness surfaces across
-  the consumer suites.
+  the caller suites.
 - **No oracle.** Per ADR 0008's adapter-crate carve-out
-  (ADR 0016), differential testing belongs to the consumer.
+  (ADR 0016), differential testing belongs to the caller.
 - **`cargo build` covers compile-time correctness.** The
   harness compiles only when its dependents compile (both
   with and without the `mock` feature); the layer-rule
@@ -1078,7 +1078,7 @@ completes within one or two iterations (50-100ms).
 - **`with_slow_drain` models poll-count latency, not
   wall-clock time.** The `pending_polls` counter decrements
   once per `poll` call regardless of wall-clock elapsed
-  time. A consumer using `send_blocking(deadline=100ms)`
+  time. A caller using `send_blocking(deadline=100ms)`
   under this mock observes drain latency in poll-count
   terms; the mock does not block for any measurable wall-
   time duration, so a deadline expressed in milliseconds
@@ -1130,7 +1130,7 @@ logging. `Send`; not `Sync` (one fixture per test).
   maps directly onto "ready / not yet" without a substring
   search through the names listing. It is also the smaller
   EPMD round trip.
-- **No async API.** Every consumer is blocking. An async
+- **No async API.** Every caller is blocking. An async
   facade would add nothing but indirection.
 - **`OtpNodeSpec` is fluent, not builder-typestate.** The
   configuration surface is small (four fields). A typestate

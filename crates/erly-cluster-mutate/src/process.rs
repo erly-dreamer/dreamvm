@@ -511,7 +511,7 @@ mod tests {
         // OTP wraps badarg via rex, but the parser also accepts a raw
         // `badarg` atom defensively (the doc-comment on parse_suspend1_reply
         // calls this out). Verify it classifies to NoSuchProcess rather
-        // than UnexpectedShape so consumers get a typed signal.
+        // than UnexpectedShape so callers get a typed signal.
         let mut rpc = test_rpc();
         let pid = make_pid();
         let (_id, _msg, parser) = suspend(&mut rpc, pid).unwrap();

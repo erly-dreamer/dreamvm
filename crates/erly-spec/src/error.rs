@@ -13,7 +13,7 @@ use erly_symbols::{FunctionRef, TypeRef};
 /// `UnsupportedFormVariant` is the catch-all for forms whose shape this
 /// crate does not understand (a future OTP attribute extension or a
 /// malformed wild-attribute payload). Returning `Result::Err` rather
-/// than panicking lets consumers choose to skip-and-continue.
+/// than panicking lets callers choose to skip-and-continue.
 ///
 /// The `Duplicate*` variants cover the OTP compiler's own
 /// duplicate-attribute error class. In normal compilation these never

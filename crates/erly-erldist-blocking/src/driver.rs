@@ -48,7 +48,7 @@ static NEXT_DIST_INSTANCE: AtomicU64 = AtomicU64::new(0);
 ///
 /// `pub` so the TLS adapter (`erly-erldist-tls-blocking`) can write
 /// `impl From<DriverError> for TlsDistBlockingError` without redefining the
-/// shape. Consumers see the per-adapter error type (`DistBlockingError` or
+/// shape. Callers see the per-adapter error type (`DistBlockingError` or
 /// `TlsDistBlockingError`), not this type directly.
 #[derive(Debug)]
 pub enum DriverError {
@@ -212,7 +212,7 @@ impl BlockingDistState {
     /// Construct a fresh `BlockingDistState` from handshake outputs.
     ///
     /// The lifecycle queue is pre-seeded with `HandshakeBegin` +
-    /// `HandshakeComplete` so consumers see both events regardless of whether
+    /// `HandshakeComplete` so callers see both events regardless of whether
     /// the connection came from `connect` or `accept`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -393,7 +393,7 @@ impl BlockingDistState {
     /// (`send_net_tick_failed`) and from a failed flush of queued *user* data
     /// (a dying connection, `connection_closed`), and the two are
     /// indistinguishable by error shape. The typed `err` still rides on the
-    /// follow-up `Err(..)` for consumers that want the precise cause.
+    /// follow-up `Err(..)` for callers that want the precise cause.
     pub(crate) fn signal_closed_or_err(
         &mut self,
         reason: NodeDownReason,
@@ -655,7 +655,7 @@ pub fn poll<T: BlockingTransport>(
                 }
                 Err(e) => {
                     // A dedicated keepalive-tick send failed. Thread the typed
-                    // io::Error into the variant so consumers see the cause at
+                    // io::Error into the variant so callers see the cause at
                     // event-emission time (the Closed event) rather than having
                     // to poll a second time for a follow-up Err. The follow-up
                     // Err path (signal_closed_or_err's second parameter) records
@@ -1030,7 +1030,7 @@ pub fn send_blocking<T: BlockingTransport>(
 /// Returns `true` if the batch contained a `DistEvent::Closed`: the connection
 /// is going down (peer EOF, net-tick timeout, transport failure surfaced by
 /// `poll` as `Ok([.., Closed])`), so the flush loop must stop. The `Closed`
-/// event is still re-queued so the consumer's next `poll` observes the
+/// event is still re-queued so the caller's next `poll` observes the
 /// lifecycle transition; the caller maps the stop to `Err(Closed)`.
 fn requeue_poll_events(state: &mut BlockingDistState, events: Vec<DistEvent>) -> bool {
     let mut closed = false;
@@ -1179,7 +1179,7 @@ pub fn health_check<T: BlockingTransport>(
 
     // Buffer for application messages that arrive during the probe window
     // but are NOT the probe reply.  These are re-injected into the
-    // connection's inbound queue before every return so the consumer's
+    // connection's inbound queue before every return so the caller's
     // next `poll()` delivers them in original FIFO order.
     let mut non_probe_buf: Vec<DistEvent> = Vec::new();
 
@@ -1357,11 +1357,11 @@ pub fn close<T: BlockingTransport>(
     // Discard the connection state machine; it has no cleanup.
     let _ = state.connection.take();
 
-    // Emit the lifecycle close transition so a consumer polling after `close`
+    // Emit the lifecycle close transition so a caller polling after `close`
     // observes a typed `DistEvent::Closed` rather than only a bare
     // `Err(Closed)`. Mirrors `signal_closed_or_err`: idempotent on
     // `closed_signaled` so a connection torn down by the peer (poll already
-    // signalled) is not double-reported when the consumer then calls `close`.
+    // signalled) is not double-reported when the caller then calls `close`.
     // A local graceful close maps to OTP's `connection_closed` nodedown reason.
     if !state.closed_signaled {
         state.closed_signaled = true;
@@ -2040,7 +2040,7 @@ mod tests {
     // FAILING TEST -- F-0010
     //
     // Before the fix: `close()` discards the state machine but never sets
-    // `closed_signaled` or emits `DistEvent::Closed`. A consumer polling
+    // `closed_signaled` or emits `DistEvent::Closed`. A caller polling
     // after `close()` gets a bare `Err(Closed)` with no lifecycle event.
     //
     // After the fix: `close()` emits the lifecycle `Closed` transition, so the
@@ -2298,11 +2298,11 @@ mod tests {
     // F-0007: PeerNotResponding lifecycle event emitted before Closed
     //
     // Pre-fix: dead-peer detection called signal_closed_or_err directly,
-    // which pushed only Closed. Consumers could not distinguish "peer went
+    // which pushed only Closed. Callers could not distinguish "peer went
     // silent" from a clean TCP close via the lifecycle stream.
     //
     // Post-fix: PeerNotResponding is pushed to the lifecycle queue immediately
-    // before signal_closed_or_err, so consumers see both events in order.
+    // before signal_closed_or_err, so callers see both events in order.
     // -----------------------------------------------------------------------
 
     /// When the dead-peer deadline fires, the lifecycle queue contains
@@ -2381,11 +2381,11 @@ mod tests {
     // F-0006: PeerClosed lifecycle event emitted before Closed on peer TCP FIN
     //
     // Pre-fix: the Ok(0) read branch called signal_closed_or_err directly,
-    // which pushed only Closed. Consumers could not distinguish "peer sent TCP
+    // which pushed only Closed. Callers could not distinguish "peer sent TCP
     // FIN" from a dead-peer timeout in the lifecycle stream.
     //
     // Post-fix: PeerClosed { reason: ConnectionClosed } is pushed to the
-    // lifecycle queue immediately before signal_closed_or_err, so consumers
+    // lifecycle queue immediately before signal_closed_or_err, so callers
     // see PeerClosed then Closed.
     // -----------------------------------------------------------------------
 

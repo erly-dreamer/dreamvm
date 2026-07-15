@@ -78,7 +78,7 @@ pub fn parse_forms(forms: Term) -> Result<Module, ParseError> {
 }
 
 /// Parse a single form term. Useful for tests, REPL-driven
-/// exploration, and consumers that want to validate one form at a
+/// exploration, and callers that want to validate one form at a
 /// time without building a full [`Module`].
 pub fn parse_form(term: Term) -> Result<Form, ParseError> {
     // Dispatch on the tuple tag -- borrow the tag to avoid allocating a
@@ -416,7 +416,7 @@ fn parse_record_field_inner(
             form: "record_field",
         }),
         // Not a tuple at all. Fabricating got: 0 masks the real shape;
-        // ExpectedTuple carries TermDescription so consumers can diagnose.
+        // ExpectedTuple carries TermDescription so callers can diagnose.
         _ => Err(ParseError::ExpectedTuple {
             got: describe(&term),
         }),

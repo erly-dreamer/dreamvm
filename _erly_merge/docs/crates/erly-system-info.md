@@ -30,7 +30,7 @@ key enums, the typed reply shapes (`SystemInfo`,
 `BuildKind`, `TimeOffset`, `TimeWarpMode`, etc.), and the
 codec error type `SystemInfoError`. Pure functions; no I/O.
 
-Two consumer profiles compose against this surface:
+Two caller profiles compose against this surface:
 
 - **Blocking**: `erly-system-info-blocking::SystemInfoClient` owns a
   `erly-erldist-blocking` adapter, calls these encoders,
@@ -93,7 +93,7 @@ pub fn parse_system_flag_reply(
     term: Term, flag: &SystemFlag, call: &'static str,
 ) -> Result<SystemFlagPrevious, SystemInfoError>;
 
-// Multi-call helper for live consumers.
+// Multi-call helper for live callers.
 pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: SystemInfoValue);
 ```
 
@@ -137,7 +137,7 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
   `UnsignedInteger`, `Integer`, `Boolean`, `EmuFlavor`,
   `BuildKind`, `LogicalProcessors`, `TimeOffset`,
   `TimeWarpMode`, `HeapSizes`, `OpaqueTerm` (for keys whose
-  reply shape is complex and deferred to consumer-side
+  reply shape is complex and deferred to caller-side
   decoding), plus the following variant payload types:
   - `DynamicTrace` -- payload of `SystemInfoValue::DynamicTrace`;
     decoded from `system_info(dynamic_trace)`. Variants:
@@ -226,9 +226,9 @@ re-surfaces these five variants and adds the five blocking-only variants
   (`{Alloc, Version, Features, Settings}` for
   `{allocator, Alloc}` and a blocks proplist for
   `{allocator_sizes, Alloc}`) and the nested topology record
-  shape (`{cpu_topology, Variant}`) are rich consumer-specific
+  shape (`{cpu_topology, Variant}`) are rich caller-specific
   structures with no single canonical typing. Typed decoding
-  earns its place when a consumer profile surfaces.
+  earns its place when a caller profile surfaces.
 - **`memory(Type)` typed enum coverage for newer OTP
   releases.** *Engineering reason:* `MemoryType` enumerates
   the OTP-28 categories; newer atoms surface as `DecodeKey`
@@ -236,7 +236,7 @@ re-surfaces these five variants and adds the five blocking-only variants
   cycle.
 - **`statistics(scheduler_wall_time_all)` typed shape.** v0.1
   ships the proplist verbatim in `StatisticsValue`.
-  *Engineering reason:* consumer profile that needs typed
+  *Engineering reason:* caller profile that needs typed
   per-scheduler breakdown has not surfaced.
 
 ## Definition of done for v0.1
@@ -311,7 +311,7 @@ the live client. Sans-io per ADR 0002.
 
 1. **Streaming `nodes_with_info`.** A cluster-of-thousands
    workload may want incremental enumeration. *Engineering
-   reason:* no consumer profile yet; deferred.
+   reason:* no caller profile yet; deferred.
 2. **Per-scheduler `scheduler_wall_time` typed shape.** See
    *Deferred*.
 
@@ -328,6 +328,6 @@ the live client. Sans-io per ADR 0002.
   single-value does one round trip and decodes a u64). Keep
   both.
 - **`apply_system_info_value` exposed as `pub`.** Live
-  consumers use it for the multi-call `system_info_many`
-  shape. Codec consumers that prefer one-shot decoding into
+  callers use it for the multi-call `system_info_many`
+  shape. Codec callers that prefer one-shot decoding into
   a struct can also use it. The function is pure.

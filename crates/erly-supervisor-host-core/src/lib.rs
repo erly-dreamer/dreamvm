@@ -62,7 +62,7 @@
 //! runtime. The [`NodeSubstrate`][erly_node_substrate::NodeSubstrate] trait
 //! supplies the primitives the host needs (spawn, monitor, deliver exit
 //! signals). The blocking and tokio crates provide concrete substrates; a
-//! bring-your-own-runtime consumer implements the trait once and reuses the
+//! bring-your-own-runtime caller implements the trait once and reuses the
 //! host with no porting effort.
 //!
 //! The user-facing `start_fn` closure that starts each child lives in the

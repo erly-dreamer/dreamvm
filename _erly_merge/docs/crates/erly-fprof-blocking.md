@@ -224,15 +224,15 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
   the `block_call` Gleader divergence (see `docs/by-design.md`).
-  Mode-A initiator-only consumers with no `erly-node-blocking` use this
+  Mode-A initiator-only callers with no `erly-node-blocking` use this
   path. This is the only constructor shipping today.
 
 - **Node-bound** (`Node::start_fprof_blocking`, **shipped**; hosted
   on `erly-node-blocking` per ADR 0025). When a
-  consumer is running a `erly_node_blocking::Node`, the Node-bound
+  caller is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
-  pid to the consumer so they can `recv` on the mailbox.
+  pid to the caller so they can `recv` on the mailbox.
   Reply routing lands in a real mailbox; `group_leader:
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
@@ -264,7 +264,7 @@ constructor was used.
   `trace_stop` directly.
 - **Streaming trace events (async tier).** Would need a different
   abstraction (port driver, long-poll, etc.). Deferred until a
-  consumer surfaces with this requirement.
+  caller surfaces with this requirement.
 - **Salsa, async.** ADR 0002 / 0003.
 
 ### Deferred (with engineering reason)
@@ -272,10 +272,10 @@ constructor was used.
 - **`fprof:start/0` / `fprof:stop/0` server lifecycle.** These start
   and stop the fprof gen_server process itself; `trace/1` and
   `profile/0,1` start it automatically if absent. Wrapping them
-  explicitly provides marginal value in v0.1; add them when a consumer
+  explicitly provides marginal value in v0.1; add them when a caller
   surfaces that needs explicit server lifecycle control.
 - **`cpu_time` option.** Timestamps in CPU time instead of wallclock.
-  Deferred until a consumer surfaces with CPU-time measurement needs.
+  Deferred until a caller surfaces with CPU-time measurement needs.
 - **Criterion benchmarks.** Per the deferred-benchmark pattern
   (ADR 0015).
 
@@ -342,7 +342,7 @@ never panics on unexpected input from the peer.
    for large traces (hundreds of MB) this could take longer than
    `FPROF_RPC_TIMEOUT` (30s). For v0.1 the 30s default is
    sufficient for realistic short-window profiling. A caller-supplied
-   timeout override is the natural next step if a consumer surfaces
+   timeout override is the natural next step if a caller surfaces
    with very large trace files.
 
 ## Notes on design choices
@@ -379,7 +379,7 @@ Foundation primitives this blocking crate composes with:
   at the call site.
 - **Cleanup on disconnect (high relevance).** `fprof:trace(start, _)`
   installs call tracing on the remote node and opens an `fprof` server
-  process that writes to the trace file. If the consumer hard-exits
+  process that writes to the trace file. If the caller hard-exits
   mid-trace, both the tracing and the open file handle persist until
   an operator runs `fprof:trace(stop)`. Pair the trace start with
   `erly-anchor` so a remote anchor process trapping EXIT runs

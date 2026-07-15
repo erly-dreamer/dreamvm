@@ -453,7 +453,7 @@ fn map_function_snapshot(
         // The form-patch state carries the printed (instrumented) source, not
         // the original .erl path. Surfacing it as `file` would be misleading.
         // A higher-layer cover-report renderer synthesises `<module>.erl` when
-        // `file` is `None`, which matches the common convention. A consumer
+        // `file` is `None`, which matches the common convention. A caller
         // that needs the actual source path threads it in from outside the
         // cover-live session.
         file: None,
@@ -534,7 +534,7 @@ fn map_branch_snapshot(
         // The form-patch state carries the printed (instrumented) source, not
         // the original .erl path. Surfacing it as `file` would be misleading.
         // A higher-layer cover-report renderer synthesises `<module>.erl` when
-        // `file` is `None`, which matches the common convention. A consumer
+        // `file` is `None`, which matches the common convention. A caller
         // that needs the actual source path threads it in from outside the
         // cover-live session.
         file: None,
@@ -607,7 +607,7 @@ fn map_line_snapshot(
         // The form-patch state carries the printed (instrumented) source, not
         // the original .erl path. Surfacing it as `file` would be misleading.
         // A higher-layer cover-report renderer synthesises `<module>.erl` when
-        // `file` is `None`, which matches the common convention. A consumer
+        // `file` is `None`, which matches the common convention. A caller
         // that needs the actual source path threads it in from outside the
         // cover-live session.
         file: None,

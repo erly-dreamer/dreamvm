@@ -19,7 +19,7 @@ pre-decoded `erly_etf::Term`) into typed
 `CprofAnalysis` values.
 
 This is the third profiler-format crate, completing the
-eprof / fprof / cprof trio. Forcing function: consumers
+eprof / fprof / cprof trio. Forcing function: callers
 building call-count regression detectors, hot-function
 auditors, or per-module-per-function dashboards want to read
 archived cprof outputs without re-running cprof or driving an
@@ -69,7 +69,7 @@ pub fn parse_bytes(bytes: &[u8])
 /// Parse a pre-decoded [`erly_etf::Term`]. Suitable for callers
 /// who already drove `erly-etf` themselves (e.g. inside a salsa
 /// query graph that decodes once and feeds the term to multiple
-/// consumers).
+/// callers).
 pub fn parse_term(term: erly_etf::Term)
     -> Result<CprofAnalysis, CprofError>;
 
@@ -142,7 +142,7 @@ pub struct CprofFunction {
 }
 
 /// Source-compatible alias for [`erly_symbols::Mfa`] per ADR 0019.
-/// Re-exported so consumers do not need a direct `erly-symbols`
+/// Re-exported so callers do not need a direct `erly-symbols`
 /// dependency. `Display` formats as `module:function/arity` with
 /// Erlang-convention atom quoting. Use `mfa.to_string()` for the
 /// string form.
@@ -355,7 +355,7 @@ errors are returned at the call site, not persisted.
    lists. Document and move on.
 2. **Limit-0 vs Limit-1 default.** `analyse/0` defaults to
    `Limit=1`. v0.1 fixtures use `Limit=0` to retain every
-   function for differential testing. Real consumers may
+   function for differential testing. Real callers may
    pass `Limit > 0`; the parser does not care -- it accepts
    whatever entries the source term contains.
 
@@ -363,14 +363,14 @@ errors are returned at the call site, not persisted.
 
 - **Two entry points (`parse_bytes` and `parse_term`).** Same
   shape as other layer-3 crates that consume erly-etf
-  output. Lets a consumer that already decoded once skip the
+  output. Lets a caller that already decoded once skip the
   re-decode.
 - **Single-module 3-tuple lifts to `CprofAnalysis`.** The
   alternative -- a separate `CprofModule` entry point --
-  forces consumers to branch on the cprof variant they
+  forces callers to branch on the cprof variant they
   recorded. Lifting to a uniform shape removes the branch.
 - **`Limit > 0` not signalled in the parsed shape.** The
-  source term does not carry `Limit`; consumers who need it
+  source term does not carry `Limit`; callers who need it
   must record it alongside the term. We do not invent a
   field.
 - **No `ModCallCount` consistency check.** The parser does

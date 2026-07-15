@@ -22,13 +22,13 @@ BIFs. Covers three BIFs:
 
 No static-analysis counterpart. The wire shapes are simple enough that
 this crate is at once the codec and the "offline" representation. The
-blocking consumer `erly-port-info-blocking` wraps this crate to drive the RPC
+blocking caller `erly-port-info-blocking` wraps this crate to drive the RPC
 round trips.
 
-Consumer profile: tool builders writing operator dashboards, port leak
+Caller profile: tool builders writing operator dashboards, port leak
 detectors, OS-process correlation tools, or any Rust service that needs
 to enumerate and inspect BEAM ports from outside the VM. The sans-io
-shape lets the same encoders and decoders appear in a sans-io consumer
+shape lets the same encoders and decoders appear in a sans-io caller
 (a future `erly-cluster` delegation path) without pulling in the
 blocking-I/O stack.
 
@@ -44,7 +44,7 @@ reply types, and one error type. All functions are pure: `Term` in,
 `Result<T, PortInfoError>` out. No I/O, no `Adapter`, no connection
 management.
 
-The blocking consumer `erly-port-info-blocking` calls these encoders, drives
+The blocking caller `erly-port-info-blocking` calls these encoders, drives
 the round trip through an `Adapter`, and feeds replies to these
 decoders.
 
@@ -182,8 +182,8 @@ synthesised string fallbacks (fabrication). The blocking error type
 - **Port link-list order guarantee.** OTP does not guarantee a stable
   ordering of the `links` list. Tests assert list length, not order.
   A normalisation utility (sort by pid fields) is useful but deferred;
-  no consumer has asked for it yet and the tool-builder test does not
-  demand it for v0.1. <!-- allowed-no-consumer --> The `links` surface
+  no caller has asked for it yet and the tool-builder test does not
+  demand it for v0.1. <!-- allowed-no-caller --> The `links` surface
   itself is complete; this would be a sort helper layered on top --
   speculative ergonomics on a complete surface per
   `docs/stewardship/scope-and-completeness.md`.
@@ -216,7 +216,7 @@ synthesised string fallbacks (fabrication). The blocking error type
 ## Trust model
 
 Format-crate tier. The decoder trusts that the remote node is one the
-consumer chose to connect to; it does not defend against adversarial
+caller chose to connect to; it does not defend against adversarial
 BEAM replies. Decode errors surface as typed `PortInfoError` values;
 no panics on malformed input. `unwrap` after a length guard is fine;
 `unwrap` on user-supplied input is never.
@@ -235,7 +235,7 @@ for `name`. No unnecessary clones; `Vec::with_capacity` on known-length
 lists.
 
 **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a second
-consumer whose performance profile makes the codec a bottleneck.
+caller whose performance profile makes the codec a bottleneck.
 
 ## Test strategy
 

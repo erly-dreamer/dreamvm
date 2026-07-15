@@ -55,7 +55,7 @@ pub enum ResolveError {
 /// Reproduces `init.erl::add_var/2`. `lookup` receives a variable name
 /// (no leading `$`) and returns its binding, or `None` if unbound.
 /// Supply at minimum a `ROOT` binding (the emulator root dir); add a
-/// binding per `-boot_var Key Value` flag the consumer honours.
+/// binding per `-boot_var Key Value` flag the caller honours.
 ///
 /// Returns the resolved path, or [`ResolveError::UnboundVariable`] when
 /// a leading `$Var` has no binding; OTP terminates boot in that case.

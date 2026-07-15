@@ -35,7 +35,7 @@ protocol logic; the bridges are glue only.
 `erly-io-host-core` is the runtime-neutral, substrate-generic core of the
 `erly-io-host` family: an io_protocol group-leader host that decodes inbound
 `{io_request, From, MRef, Request}` messages and dispatches them to a
-consumer-supplied `IoSink` over any `NodeSubstrate`.
+caller-supplied `IoSink` over any `NodeSubstrate`.
 
 ## Public surface
 
@@ -47,7 +47,7 @@ consumer-supplied `IoSink` over any `NodeSubstrate`.
     -- unregister `group_leader`, tear down the host. Async runtimes must call
     this explicitly (async-Drop limitation).
   - `pid() -> &Pid` -- the registered group_leader pid.
-  - `mailbox() -> &mut M` -- the consumer drive loop reads this.
+  - `mailbox() -> &mut M` -- the caller drive loop reads this.
   - `handle_event<Sub>(&mut Sub, SubstrateEvent) -> Result<(), IoHostError<Sub::Error>>`
     -- route one event. Acts on `SubstrateEvent::Message` shaped as
     `{io_request, ...}`; silently ignores everything else.
@@ -140,10 +140,10 @@ the pattern every mailbox-owning substrate-generic host must use; see
 ### Deferred (with engineering reason)
 
 - **`get_chars` / `get_until` / `get_line`** -- deferred: input-mode io
-  requests. Trigger: a consumer needs interactive REPL-style IO redirect.
+  requests. Trigger: a caller needs interactive REPL-style IO redirect.
 - **Async IoSink** -- deferred: `IoSink::handle` is synchronous to avoid
   executor coupling. A future `AsyncIoSink` variant would be `async fn handle`.
-  Trigger: a consumer with a slow async sink that blocks the host task.
+  Trigger: a caller with a slow async sink that blocks the host task.
 - **Multiple group leaders per node** -- deferred; architecture question.
 - **Terminal option semantics for `{setopts, ...}` / `{getopts, ...}`** --
   deferred: unsupported requests receive `{error, request}`.
@@ -172,7 +172,7 @@ v0.1 ships:
 **Workload.** Hot logging path: many `io:format/2` calls per second from a
 peer application. **Budget:** "don't be embarrassing" -- the bottleneck is
 the network, not the host plumbing. No benchmark required at v0.1 (ADR 0015
-deferred-with-trigger: a consumer reporting measurable overhead from io_protocol
+deferred-with-trigger: a caller reporting measurable overhead from io_protocol
 dispatch in a high-throughput logging scenario).
 
 ## Runtime stance
@@ -202,7 +202,7 @@ OTP routes I/O through the per-process `group_leader()` BIF -- a PCB field
 read directly (`erts/emulator/beam/bif.c`: `BIF_RET(BIF_P->group_leader)`).
 The `group_leader` atom registration is a DISCOVERY convenience (a peer can
 fetch the pid via `{group_leader, ErlyNode}` / `whereis`); the registration
-does not by itself route any process's I/O here. The consumer must point
+does not by itself route any process's I/O here. The caller must point
 target processes' group leader at this pid on the OTP side
 (e.g. `erlang:group_leader/2`).
 

@@ -26,7 +26,7 @@ layer 4); this crate owns the connection-driving wrapper:
   this crate is layer 5); `Node::start_supervisor_blocking` borrows a
   real local pid from the Node's `ProcessRegistry`, wires this
   client to the Node-owned adapter, and returns
-  `(SupervisorClient, Pid)` so the consumer can `recv` on the
+  `(SupervisorClient, Pid)` so the caller can `recv` on the
   mailbox. See *Identity sources* below.
 - One typed method per BIF -- the read-only queries `which_children`,
   `count_children`, `get_childspec`, and `get_callback_module` (the last
@@ -41,7 +41,7 @@ layer 4); this crate owns the connection-driving wrapper:
   blocking-only failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
   `ZeroCreation`).
 - **Async sibling.** Out of scope here; a `erly-supervisor-tokio` crate
-  will provide the async surface when a long-running server consumer needs
+  will provide the async surface when a long-running server caller needs
   non-blocking I/O (per ADR 0028).
 
 Per ADR 0017, the sans-io codec is `erly-supervisor`. Tool builders
@@ -64,15 +64,15 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   peer, serves only as the originator-slot value the wire
   format demands, and inherits the `block_call` Gleader
   divergence (see `docs/by-design.md`). Mode-A initiator-only
-  consumers with no `erly-node-blocking` use this path. This is the
+  callers with no `erly-node-blocking` use this path. This is the
   only constructor shipping today.
 
 - **Node-bound** (`Node::start_supervisor_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025).
-  When a consumer is running a `erly_node_blocking::Node`, the
+  When a caller is running a `erly_node_blocking::Node`, the
   Node-bound constructor borrows a real local pid from the
   Node's `ProcessRegistry`, binds this client to it, and
-  returns the pid to the consumer so they can `recv` on the
+  returns the pid to the caller so they can `recv` on the
   mailbox. Reply routing lands in a real mailbox;
   `group_leader: self_pid` becomes meaningful (IO arrives as
   messages, not silent drops); peer-side
@@ -242,7 +242,7 @@ the rest of the live-node blocking family.
 1. **Connection re-use across multiple `-blocking` families.** A tool
    builder driving cluster-style queries across multiple BIF families
    currently builds one client per family. A shared-connection
-   abstraction earns its place when a consumer surfaces multi-wrapper
+   abstraction earns its place when a caller surfaces multi-wrapper
    composition; not earned at v0.1.
 2. **Supervision tree walk at the live tier.** Recursive traversal
    (call `which_children`, extract child supervisor pids, recurse)
@@ -292,10 +292,10 @@ Foundation primitives this live crate composes with:
   `DistConnection::stats` (`DistConnectionStats`) for observability
   around long-running supervision-tree monitoring; `lifecycle_events()`
   returns a `DistConnectionEvent` stream for reacting to disconnect /
-  reconnect in supervisor-style consumers.
+  reconnect in supervisor-style callers.
 - **Backpressure.** `DistConnection::send_blocking` for OTP-faithful
   sender suspension when the dist port is busy. The non-blocking `send`
-  returning `WriteBufferFull` is the right call for event-loop consumers.
+  returning `WriteBufferFull` is the right call for event-loop callers.
 
 This crate installs no peer-side state, so the `erly-anchor`
 cleanup-on-disconnect pattern is not relevant here.

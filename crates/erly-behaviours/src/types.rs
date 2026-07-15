@@ -10,7 +10,7 @@ pub struct DeclaredBehaviour {
     /// Behaviour module name (e.g. `gen_server`).
     pub name: Atom,
     /// The attribute atom as written in source: `behaviour` or `behavior`.
-    /// Preserved so consumers rendering back to source round-trip the spelling.
+    /// Preserved so callers rendering back to source round-trip the spelling.
     pub attribute_atom: Atom,
 }
 
@@ -38,7 +38,7 @@ pub struct CallbackDecl {
     pub arity: u32,
     /// Function-type clauses, one per `;`-separated clause in the source
     /// `-callback`. Carried verbatim from `erly-erl-ast::FunctionType` so
-    /// consumers needing argument / return type structure can pattern-match.
+    /// callers needing argument / return type structure can pattern-match.
     pub clauses: Vec<FunctionType>,
 }
 
@@ -54,7 +54,7 @@ pub struct Validation {
     /// Optional callbacks present in the impl's exports.
     pub present_optional: Vec<FunRef>,
     /// Optional callbacks absent from the impl's exports. Surfaced for
-    /// completeness; consumers answering "is this impl complete?" can
+    /// completeness; callers answering "is this impl complete?" can
     /// ignore this field.
     pub absent_optional: Vec<FunRef>,
 }

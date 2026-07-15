@@ -61,7 +61,7 @@ pub struct MsaccThread {
     pub system_percent: Option<f64>,
     /// Per-state counter cells. Order follows the source map's
     /// iteration order (which is hash-bucket order in OTP, not
-    /// guaranteed lex; consumers that want lex order sort
+    /// guaranteed lex; callers that want lex order sort
     /// themselves).
     pub counters: Vec<(MsaccState, MsaccCounter)>,
 }

@@ -55,7 +55,7 @@
 //! ## Related crates
 //!
 //! - [`erly_etf`] - provides the [`Term`] value type this crate
-//!   returns. Re-exported here so consumers need not depend on
+//!   returns. Re-exported here so callers need not depend on
 //!   `erly-etf` directly.
 //! - [`erly_symbols`] - provides the [`Atom`](erly_symbols::Atom)
 //!   carried by `Term::Atom`.
@@ -97,7 +97,7 @@ pub use error::{ParseError, ParseErrorKind};
 pub use probe::probe;
 pub use scan::Parsed;
 
-// Re-export Term so consumers can use it without importing erly-etf.
+// Re-export Term so callers can use it without importing erly-etf.
 pub use erly_etf::Term;
 
 /// Parse a single `ei_format` term from the front of `bytes`.

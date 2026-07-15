@@ -23,7 +23,7 @@ in `handle_node_event`), `erly-node-substrate` (`SubstrateEvent`).
 
 - A concrete **`PgHost` type alias** over
   `erly_pg_host_core::PgHost<erly_node_blocking::Mailbox>`, hiding the mailbox
-  type parameter from consumers.
+  type parameter from callers.
 - A **`handle_mailbox_event`** free function that converts a blocking
   `MailboxEvent` into a `SubstrateEvent` (via the existing `From<MailboxEvent>`
   impl in `erly-node-blocking`) and dispatches to `PgHost::handle_event`. This
@@ -67,7 +67,7 @@ mailbox.
 Peer lifecycle does **not** ride the mailbox: `erly-node-blocking` surfaces
 peer connect/disconnect in the `Vec<NodeEvent>` returned by `Node::poll`
 (the same node-level stream the tokio node exposes via
-`take_pending_events`). The consumer must drive both helpers in its loop --
+`take_pending_events`). The caller must drive both helpers in its loop --
 `for ev in node.poll(..)` -> `handle_node_event`, then drain
 `host.mailbox()` -> `handle_mailbox_event`.
 
@@ -85,7 +85,7 @@ pg2, and task ownership.
 ### Deferred (with engineering reason)
 
 Inherits `erly-pg-host-core`'s deferred entries: outbound `MonitorP` and the
-live consumer<->OTP interop test.
+live caller<->OTP interop test.
 
 ## Runtime stance
 

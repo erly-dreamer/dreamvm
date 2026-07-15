@@ -26,7 +26,7 @@
 //!
 //! `ei_print_term` is OTP's `ei` C library's own text formatter, not
 //! the richer `io_lib:print` the Erlang shell uses
-//! (`io:format("~p")`). A consumer that wants the same text `erl_call`
+//! (`io:format("~p")`). A caller that wants the same text `erl_call`
 //! prints must reproduce its quirks rather than "improve" them:
 //!
 //! - Floats render through C `printf("%f")`: always six fractional
@@ -71,7 +71,7 @@
 //!
 //! - [`erly_etf`] - provides the [`erly_etf::Term`] value type this
 //!   crate formats, plus the encoder whose `STRING_EXT` heuristic
-//!   drives the string-vs-list dispatch. Re-exported here so consumers
+//!   drives the string-vs-list dispatch. Re-exported here so callers
 //!   need not depend on `erly-etf` directly.
 //! - [`erly_symbols`] - provides the identity types
 //!   ([`Pid`](erly_symbols::Pid), [`Port`](erly_symbols::Port),
@@ -100,7 +100,7 @@ use std::fmt;
 
 mod render;
 
-// Re-export Term so consumers can use it without importing erly-etf.
+// Re-export Term so callers can use it without importing erly-etf.
 pub use erly_etf::Term;
 
 /// Format `term` to the exact text `erl_call` prints for it.

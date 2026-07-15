@@ -11,13 +11,13 @@
 //! - `expand_depth`: max depth of recursive user-type unfolding.
 //! - `expand_limit`: max BDD-node count during a single lattice op.
 //! - `solver_iteration_limit`: max fixpoint iterations before a
-//!   consumer's solver widens. Carried for the consumer; the lattice does
+//!   caller's solver widens. Carried for the caller; the lattice does
 //!   not run a solver.
 //!
 //! These knobs are configuration the [`TypeCtx`] is built with
 //! ([`TypeCtx::with_widening`]); the expand-depth / expand-limit knobs are
 //! enforced here, the convergence knobs are applied during `union`
-//! construction, and the solver-iteration knob is the consumer's to read.
+//! construction, and the solver-iteration knob is the caller's to read.
 //! The limit state lives on the ctx ([`TypeCtx`] `expand_depth` /
 //! `bdd_node_count` / `bdd_op_toplevel`).
 

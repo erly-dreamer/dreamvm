@@ -13,7 +13,7 @@ use crate::value_types::{GenCallEnvelope, GenCallTag};
 /// pid-target monitor) or a `{Name, Node}` 2-tuple (for a
 /// registered-name monitor) per `erl_proc_sig_queue.c:4946-4960` and
 /// `erlang.erl:4546-4560` (the `monitor/2` docs). Prior to this typing
-/// the field was carried as a raw `Term`, leaving every consumer to
+/// the field was carried as a raw `Term`, leaving every caller to
 /// re-decode the same two shapes.
 ///
 /// `erly_symbols::MonitorTarget` cannot be reused here even though the
@@ -91,12 +91,12 @@ pub fn try_from_down_object(object: &Term) -> Option<MonitorDownTarget> {
     None
 }
 
-/// An event the consumer's drive loop produces and feeds into a host's
+/// An event the caller's drive loop produces and feeds into a host's
 /// event handler.
 ///
 /// This is the inbound side of the [`NodeSubstrate`](crate::NodeSubstrate)
 /// contract: it specifies the *event type* a host handles, not a blocking
-/// `recv` that produces them. The consumer's loop produces these events
+/// `recv` that produces them. The caller's loop produces these events
 /// by blocking, awaiting, or yielding on its own substrate
 /// (driver-supplied waiting) and hands each one to the host. Keeping
 /// the wait in the driver is what lets one synchronous trait serve the

@@ -69,7 +69,7 @@ impl DnsStrategy {
     /// Apply a set of resolved addresses and diff against the strategy's
     /// last-known set.
     ///
-    /// Public so consumers driving resolution themselves (custom resolver,
+    /// Public so callers driving resolution themselves (custom resolver,
     /// SRV polyfill, test harness) can reuse the diff logic without
     /// re-implementing it.
     ///

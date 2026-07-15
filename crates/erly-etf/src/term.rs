@@ -11,7 +11,7 @@ use erly_symbols::{Atom, Pid, Port, Ref};
 /// An Erlang term as it appears on the wire.
 ///
 /// Variants cover the OTP-29 tag set in scope per the crate's scope
-/// doc. Legacy tags are widened at decode time so consumers see only
+/// doc. Legacy tags are widened at decode time so callers see only
 /// canonical OTP-26+ shapes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -264,7 +264,7 @@ impl<'de> serde::Deserialize<'de> for BitBinary {
 ///
 /// `digits` are little-endian base-256 (`d[0]` is least significant).
 /// No arithmetic operations are provided; this crate carries the wire
-/// value as data. Consumers that need arithmetic convert to
+/// value as data. Callers that need arithmetic convert to
 /// `num-bigint` (or similar) at the boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -308,7 +308,7 @@ pub struct Export {
 
 /// A compiled-fun reference, the `NEW_FUN_EXT` (112) shape.
 ///
-/// All fields are wire-level; consumers analysing fun semantics use
+/// All fields are wire-level; callers analysing fun semantics use
 /// `module`, `index`, and `uniq` together as the canonical fun
 /// identity.
 ///

@@ -22,7 +22,7 @@ function: anyone analysing a node's persistent state offline
 recovery tooling, cluster-state comparators -- reaches for "open
 this mnesia directory, give me each table" as the first hour of
 work. The OTP-side path is `mnesia:start/0` followed by
-`mnesia:dirty_match_object/2`; programmatic Rust consumers want a
+`mnesia:dirty_match_object/2`; programmatic Rust callers want a
 typed view over a directory snapshot, not a live node.
 
 References:
@@ -66,7 +66,7 @@ A composition crate exposing two parallel surfaces:
   composition crate where filesystem orchestration is the point.
 - **Per-file parsers.** `parse_schema(bytes)`, `parse_dcd(bytes)`,
   `parse_dcl(bytes)`, `parse_disc_only(bytes)` are sans-io and
-  re-exported. Consumers who already hold the bytes (tarballs,
+  re-exported. Callers who already hold the bytes (tarballs,
   in-memory snapshots, network-fetched buffers) bypass the
   directory walker.
 
@@ -106,7 +106,7 @@ impl MnesiaDirectory {
 
     /// Filesystem-state report: presence of transaction-log
     /// files, fallback files, and rename-staging files. Surfaces
-    /// the staleness condition without forcing the consumer to
+    /// the staleness condition without forcing the caller to
     /// list the directory themselves.
     pub fn state(&self) -> &DirectoryState;
 
@@ -282,7 +282,7 @@ pub struct IndexSpec {
 pub struct DirectoryState {
     /// `LATEST.LOG` exists. Indicates the active transaction log
     /// holds committed-but-not-yet-flushed records that v0.1
-    /// does not replay. Consumers seeing this flag should treat
+    /// does not replay. Callers seeing this flag should treat
     /// the table view as slightly stale.
     pub latest_log_present: bool,
     /// `PREVIOUS.LOG` exists. Indicates the previous run shut
@@ -292,7 +292,7 @@ pub struct DirectoryState {
     /// `FALLBACK.BUP` exists. A live mnesia would restore from
     /// this instead of reading `schema.DAT`. v0.1 reads
     /// `schema.DAT` regardless and surfaces this flag so a
-    /// consumer can warn or refuse.
+    /// caller can warn or refuse.
     pub fallback_bup_present: bool,
     /// `schema.DAT.tmp` exists. Indicates a crash mid-rename of
     /// the schema; either the new schema was not yet committed
@@ -321,19 +321,19 @@ pub struct DirectoryState {
 /// Not `PartialEq`/`Eq`/`Clone`: `DiscCopies` carries an optional
 /// typed `MnesiaError` (`dcl_recovery`), whose `Io` variant wraps a
 /// non-clonable `std::io::Error`. Preserving the typed source chain
-/// takes priority over derives that had no consumer.
+/// takes priority over derives that had no caller.
 #[derive(Debug)]
 pub enum TableView {
     /// `ram_copies` table: no on-disk content. Surfaced for
-    /// uniformity so consumers iterating every table get a
+    /// uniformity so callers iterating every table get a
     /// consistent shape.
     RamCopies,
     /// `disc_copies` table: snapshot records from `<tab>.DCD`
     /// plus replay ops from `<tab>.DCL` (when the DCL is
     /// present). Records and ops are both surfaced raw; v0.1
     /// does not eagerly fold the redo log over the snapshot
-    /// (consumers that want the current committed view fold
-    /// themselves; consumers that want the audit trail keep
+    /// (callers that want the current committed view fold
+    /// themselves; callers that want the audit trail keep
     /// them separate). Mirroring OTP's `dcd2ets/2`
     /// (`mnesia_log.erl:942-994`), the DCD loads independently of
     /// the DCL: a DCL that fails to read or parse does not discard
@@ -447,7 +447,7 @@ pub enum MnesiaError {
     #[error("schema row is malformed: {detail}")]
     SchemaRowShape { detail: String },
     /// A cstruct field had an unexpected type. Surfaces the key
-    /// and the unexpected term shape so a consumer can debug a
+    /// and the unexpected term shape so a caller can debug a
     /// truly novel mnesia encoding.
     #[error("cstruct field `{key}` has unexpected shape: {detail}")]
     CstructFieldShape {
@@ -501,7 +501,7 @@ pub enum MnesiaError {
         #[source]
         source: erly_dets::DetsError,
     },
-    /// Consumer asked for a table that does not appear in the
+    /// Caller asked for a table that does not appear in the
     /// schema.
     #[error("unknown table: `{name}`")]
     UnknownTable { name: Atom },
@@ -541,7 +541,7 @@ defaults supply (`mnesia_schema:list2cs/2`):
 
 `keypos` is implicit in mnesia (always 2: record name in slot 1,
 key in slot 2). v0.1 surfaces it on `Cstruct` for parity with
-DETS-style consumers.
+DETS-style callers.
 
 Storage is exposed two ways. Mnesia concatenates all storage node
 lists without enforcing mutual exclusivity
@@ -618,7 +618,7 @@ been changed.
 **`<tab>.DAT` shape (disc_only_copies).** Raw DETS v9. Mnesia
 opens it with `keypos = 2` matching the cstruct's implicit
 record-key convention. v0.1 surfaces `DetsObject` values
-verbatim from `erly-dets`; the consumer applies their own
+verbatim from `erly-dets`; the caller applies their own
 record-name validation.
 
 **Directory walk.** `MnesiaDirectory::open` enumerates the root
@@ -650,7 +650,7 @@ missing file is interpreted as "no pending replay ops".
 - **Writing.** v0.1 is read-only. Writing into a mnesia
   directory means coordinating DETS allocator state, disk_log
   framing, schema-version arithmetic, and (transitively)
-  cluster-wide commit protocols. None has a consumer in this
+  cluster-wide commit protocols. None has a caller in this
   toolbox.
 - **Distributed-transaction reconciliation.** Mnesia's
   cross-node commit protocol uses `DECISION_TAB.LOG` and
@@ -662,7 +662,7 @@ missing file is interpreted as "no pending replay ops".
   about their views.
 - **Salsa, async.** ADRs 0002 / 0003. Filesystem orchestration
   belongs at this layer; runtime-async adapters
-  (`erly-mnesia-tokio`) ship when a consumer asks.
+  (`erly-mnesia-tokio`) ship when a caller asks.
 - **Logging.** Composition crates return data; they do not log.
 
 ### Deferred (with engineering reason)
@@ -671,7 +671,7 @@ missing file is interpreted as "no pending replay ops".
   The transaction log carries committed-but-not-yet-dumped
   records. v0.1 surfaces `latest_log_present` /
   `previous_log_present` flags on `DirectoryState` and reads
-  the steady-state DCD+DCL view; a consumer seeing the flags
+  the steady-state DCD+DCL view; a caller seeing the flags
   knows the view is potentially stale by the contents of the
   trans log. *Engineering reason:* the `#commit{}` grammar
   (the per-storage-type triple of `ram_copies` / `disc_copies`
@@ -679,7 +679,7 @@ missing file is interpreted as "no pending replay ops".
   side effects) is wide and not publicly stable across OTP
   releases; faithfully replaying it without the
   `mnesia_decision` ETS state to filter aborted transactions
-  is unsound. Lands when a forensic consumer surfaces a
+  is unsound. Lands when a forensic caller surfaces a
   workload where the staleness gap matters and either (a)
   presents the decision-tab to the reader or (b) accepts
   best-effort replay with explicit "may include aborted
@@ -688,13 +688,13 @@ missing file is interpreted as "no pending replay ops".
   disk_log layer as DCD/DCL but a distinct term grammar
   (`{schema, Tab, CreateList}` / `{schema, Tab}` / `{Tab, Key}`
   / record tuples per `mnesia_bup.erl:209-225`). v0.1 surfaces
-  `fallback_bup_present` so a consumer can warn-or-refuse
+  `fallback_bup_present` so a caller can warn-or-refuse
   rather than silently presenting a `schema.DAT` view that a
   running node would override. *Engineering reason:* the
   backup grammar is a separate parsing surface and the
-  consumer profile is distinct (restore tools, not directory
+  caller profile is distinct (restore tools, not directory
   inspectors). A `parse_backup(bytes) -> Vec<BackupItem>`
-  entry point lands when the consumer profile surfaces.
+  entry point lands when the caller profile surfaces.
 - **Read secondary indexes (`<tab>_<Pos>.DAT`,
   `<tab>_-<Attr>-.DAT`).** mnesia maintains DETS index files
   for `disc_only_copies` tables with declared indexes
@@ -702,10 +702,10 @@ missing file is interpreted as "no pending replay ops".
   declaration on `Cstruct.index` but does not parse the index
   files. *Engineering reason:* the index files are functional
   duplicates of the primary table's content (indexed by an
-  alternate field), and the consumer use case ("show me the
+  alternate field), and the caller use case ("show me the
   table's data") is served by reading the primary file.
   Reading the index file is a verification / forensic concern
-  that lands when a consumer needs it.
+  that lands when a caller needs it.
 - **`external_copies` backend support.** v0.1 surfaces
   `Storage::External { backend, nodes }` in the cstruct and
   `TableView::External { backend, nodes }` for the table
@@ -714,7 +714,7 @@ missing file is interpreted as "no pending replay ops".
   the backend is plug-in code (Erlang modules implementing
   `mnesia_backend_type` callbacks); supporting one means
   picking one to commit fixtures against. Lands when a
-  consumer specifies which backend they need (typical
+  caller specifies which backend they need (typical
   candidates: `mnesia_rocksdb`, `mnesia_eleveldb`).
 - **Eager DCL replay over DCD.** v0.1 surfaces records and ops
   separately on `TableView::DiscCopies`. *Engineering reason:*
@@ -723,11 +723,11 @@ missing file is interpreted as "no pending replay ops".
   semantics for each op (e.g. a `delete_object` on a bag
   removes a specific tuple, while on a set it is equivalent
   to `delete`). The fold is straightforward but encodes a
-  policy decision (which view does the consumer want -- the
+  policy decision (which view does the caller want -- the
   current-committed snapshot, or the audit trail?). Both
-  shapes are useful; v0.1 leaves the fold to the consumer,
+  shapes are useful; v0.1 leaves the fold to the caller,
   who knows which they want. A `TableView::current_state(&self)
-  -> Vec<Term>` helper lands when a second consumer
+  -> Vec<Term>` helper lands when a second caller
   surfaces.
 - **Parse the schema row's `frag_properties` and
   `user_properties` deeply.** v0.1 surfaces these (with `snmp`
@@ -736,9 +736,9 @@ missing file is interpreted as "no pending replay ops".
   structurally decomposed. *Engineering reason:* both fields
   are open shape -- mnesia does not constrain their contents
   (`user_properties` is `[Record]`, arbitrary tuples; `snmp`
-  is a ustruct, not a general proplist). Consumers that need
+  is a ustruct, not a general proplist). Callers that need
   the deep structure parse the raw `Term` themselves; surfacing
-  typed views earns its place when a second consumer surfaces.
+  typed views earns its place when a second caller surfaces.
 - **Differential-oracle coverage for a populated `snmp`
   ustruct and external-backend per-node classification.** The
   `cstruct-fields` fixture directory now differentially covers
@@ -765,7 +765,7 @@ missing file is interpreted as "no pending replay ops".
   backend module to commit fixtures against), not an
   authoring-effort gap. The non-blocked fields are now
   OTP-differential, not merely unit-tested. Close (a) when a
-  consumer needs SNMP-backed table introspection; close (b)
+  caller needs SNMP-backed table introspection; close (b)
   alongside the `external_copies` backend support entry.
 - **Mid-stream `log_header` skip in DCD/DCL readers.** OTP's
   `disk_log` can write a `log_header` term mid-stream when a
@@ -867,7 +867,7 @@ total over input shape, never panic.
   validation, point-in-time cluster state extraction. Typical
   directory sizes range from a few MB (a config-only mnesia
   install) to tens of GB (a busy production node). v0.1 is
-  read-once-per-table; consumers iterate as needed.
+  read-once-per-table; callers iterate as needed.
 - Budget:
   - `MnesiaDirectory::open`: O(directory entries) for the
     walk, plus O(schema-table-count) for cstruct extraction.
@@ -922,9 +922,9 @@ Layer 3 composition crate. Per-file parsers are sans-io
 
 1. **Apply DCL over DCD as a built-in.** v0.1 surfaces records
    and ops separately on `TableView::DiscCopies` so the
-   consumer chooses the view (current snapshot vs audit
+   caller chooses the view (current snapshot vs audit
    trail). The fold is well-defined per mnesia's table-type
-   semantics; if a second consumer surfaces with the
+   semantics; if a second caller surfaces with the
    "current state" workload, a `current_state()` helper lands
    alongside the raw fields. This is reversible.
 2. **Streaming per-table reads.** v0.1 returns
@@ -933,23 +933,23 @@ Layer 3 composition crate. Per-file parsers are sans-io
    `Result<Term, MnesiaError>`) is in domain and avoids loading
    a multi-GB DCD into a single Vec. v0.1 ships eager because
    the disk_log inputs already require the whole-file byte
-   buffer (mmap is the consumer's responsibility) and the
+   buffer (mmap is the caller's responsibility) and the
    per-record overhead beyond that is bounded. Streaming
-   lands when a consumer demonstrates a workload where the
+   lands when a caller demonstrates a workload where the
    eager Vec is the bottleneck, not the file read.
 3. **Schema-row tolerance.** v0.1 fails parse on any
    recognised cstruct key that has an unexpected term shape
    (e.g. `attributes` not a list of atoms). The strict default
    matches mnesia's `mnesia_schema:verify_cstruct/1`. A
    permissive variant that surfaces `Cstruct` with `extras`
-   instead of erroring lands when a forensic consumer surfaces
+   instead of erroring lands when a forensic caller surfaces
    a corpus of corrupt-but-readable schemas.
 4. **`std::fs` vs `Path` vs bytes.** v0.1 takes a path on the
    directory entry point and uses `std::fs::read`. Two
    reversible follow-ons: (a) a `MnesiaDirectory::from_files(map:
    HashMap<String, Vec<u8>>)` constructor for in-memory testing
    harnesses; (b) a `erly-mnesia-async` adapter for tokio. Both
-   land when a consumer asks.
+   land when a caller asks.
 
 ## Notes on design choices
 
@@ -960,11 +960,11 @@ Five load-bearing decisions:
   reach for `std::fs` when filesystem orchestration is the
   point. Forcing tools to pre-load every file in a mnesia
   directory before calling erly-mnesia would push a real
-  cost onto every consumer for no architectural benefit.
+  cost onto every caller for no architectural benefit.
 - **Records and ops surfaced separately.** A `disc_copies`
-  table is a snapshot plus a redo log; consumers diverge on
-  which they want. Eager folding picks the snapshot consumer
-  by default and silently penalises audit-trail consumers;
+  table is a snapshot plus a redo log; callers diverge on
+  which they want. Eager folding picks the snapshot caller
+  by default and silently penalises audit-trail callers;
   separate fields serve both.
 - **`extras` for forward-compat cstruct keys.** Mnesia's
   cstruct has grown over time (the `external_copies` field
@@ -974,10 +974,10 @@ Five load-bearing decisions:
   reader-toolchain boundary.
 - **`schema_tmp_present` and `staging_files` as state, not
   errors.** A mid-rename crash leaves recoverable evidence; a
-  reader that errors out unhelpfully forces every consumer to
-  catch-and-classify. Surfacing the state lets the consumer
+  reader that errors out unhelpfully forces every caller to
+  catch-and-classify. Surfacing the state lets the caller
   decide (warn, refuse, or proceed) per their use case.
 - **`TableView::External` carries metadata, not content.**
   v0.1 cannot read external backends, but it can name them.
-  A consumer reporting "this table is in mnesia_rocksdb on
+  A caller reporting "this table is in mnesia_rocksdb on
   nodes [...]" has more value than an opaque error.

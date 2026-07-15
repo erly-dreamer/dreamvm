@@ -50,7 +50,7 @@
 //!   parse or does not match an expected shape.
 //! - [`TermDescription`] - structural description of the term that
 //!   caused an [`ElixirSpecError::UnexpectedShape`]; re-exported from
-//!   `erly-etf` so consumers can pattern-match without adding it as a
+//!   `erly-etf` so callers can pattern-match without adding it as a
 //!   direct dependency.
 //!
 //! ## Related crates

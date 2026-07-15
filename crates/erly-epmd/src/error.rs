@@ -77,7 +77,7 @@ pub enum EpmdError {
     /// OTP's client uses exact-length pattern matching and surfaces extra
     /// bytes as `{error, {garbage_from_epmd, Garbage}}`
     /// (`erl_epmd.erl:489-510`). This crate surfaces the same condition
-    /// as a typed error so consumers can detect protocol deviations.
+    /// as a typed error so callers can detect protocol deviations.
     TrailingBytes {
         /// The decoder that detected the trailing bytes.
         decoder: &'static str,
@@ -105,7 +105,7 @@ pub enum EpmdError {
     ///
     /// The OTP client silently drops malformed lines
     /// (`erl_epmd.erl:697`); this crate surfaces them so regressions in
-    /// the format are visible to consumers.
+    /// the format are visible to callers.
     MalformedNamesLine {
         /// The malformed line text.
         line: String,

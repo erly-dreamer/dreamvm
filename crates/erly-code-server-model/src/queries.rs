@@ -67,7 +67,7 @@ pub fn is_safe_to_load(snap: &Snapshot, module: &Atom) -> bool {
 /// is NULL there, so the guard short-circuits and the load succeeds
 /// unconditionally (yielding [`crate::LoadOutcome::LoadedIntoDeletedSlot`]).
 ///
-/// Consumers predicting `code:load_file/1` outcomes should gate on this
+/// Callers predicting `code:load_file/1` outcomes should gate on this
 /// predicate rather than on [`is_safe_to_load`].
 pub fn is_safe_to_load_file(snap: &Snapshot, module: &Atom) -> bool {
     match snap.modules.get(module) {

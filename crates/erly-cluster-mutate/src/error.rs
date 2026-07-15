@@ -120,13 +120,13 @@ pub enum ReplyParseError {
     /// The delegated `erly-code` codec returned a decode error.
     ///
     /// The typed source preserves the codec's full diagnostic context
-    /// (`call`, `got`, `key`, etc.) and chains via `source()` so consumers
+    /// (`call`, `got`, `key`, etc.) and chains via `source()` so callers
     /// can downcast / pattern-match on `erly_code::CodeError`.
     CodeCodec(erly_code::CodeError),
     /// The delegated `erly-supervisor` codec returned a decode error.
     ///
     /// The typed source preserves the codec's full diagnostic context and
-    /// chains via `source()` so consumers can downcast / pattern-match on
+    /// chains via `source()` so callers can downcast / pattern-match on
     /// `erly_supervisor::SupervisorError`.
     SupervisorCodec(erly_supervisor::SupervisorError),
 }
@@ -377,7 +377,7 @@ mod tests {
         let e = ReplyParseError::CodeCodec(inner);
         let s = format!("{e}");
         assert!(s.contains("code codec error"), "got: {s}");
-        // Source chain present: consumers can downcast to CodeError.
+        // Source chain present: callers can downcast to CodeError.
         let src = std::error::Error::source(&e).expect("source chain present");
         assert!(src.downcast_ref::<erly_code::CodeError>().is_some());
     }

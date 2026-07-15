@@ -33,7 +33,7 @@ This crate owns the wire encoders, the reply decoders, the typed reply
 shapes, and the codec error type. Pure functions over `erly_etf::Term`;
 no I/O, no connection management, no `Adapter`.
 
-Two consumer profiles compose against this surface:
+Two caller profiles compose against this surface:
 
 - **Blocking**: `erly-net-kernel-blocking::NetKernelClient` owns a
   `erly-erldist-blocking` adapter, calls these encoders, drives the
@@ -346,14 +346,14 @@ not panics. No DoS hardening, no adversarial-input expectations.
 ## Performance budget
 
 - **Workload.** Encoder + decoder calls are microseconds of work each;
-  live consumers serialise calls per session but the BIF round-trip
+  live callers serialise calls per session but the BIF round-trip
   dominates total cost. All three BIFs take no arguments; encoding is
   trivially cheap. `get_state` decodes a small fixed-size map; decoding
   cost is constant.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a
   workload that issues hundreds of calls per second against a hot path,
-  or a consumer that needs sub-microsecond decode latency.
+  or a caller that needs sub-microsecond decode latency.
 
 ## Test strategy
 

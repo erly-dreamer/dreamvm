@@ -21,12 +21,12 @@ This crate is the substrate for static analysis on Erlang
 sources without re-parsing source files: spec extraction,
 behaviour callback discovery, callgraph construction, HCR safety
 analysis, and anything else that wants the post-preprocessor
-shape of a module. Every consumer that wants more than chunk-
+shape of a module. Every caller that wants more than chunk-
 level information out of a BEAM enters through this crate. It
 sits at layer 2 alongside `erly-etf` and `erly-beam-format`
 (per ADR 0009 same-layer DAGs are allowed; this crate consumes
 `erly-etf` `Term`s but does *not* depend on `erly-beam-format`
--- consumers do the chunk read first and hand the
+-- callers do the chunk read first and hand the
 `abstract_code` term to us). Per ADR 0002 it is sans-io.
 
 ## Scope
@@ -54,11 +54,11 @@ representation and our typed AST is mechanical.
     came from the legacy `Abst` chunk shape; `beam_lib`
     re-adds it for compatibility even when the data came from
     `Dbgi`). It is not stored in the `Dbgi` payload, and
-    consumers reaching this crate via `erly-beam-format` do
+    callers reaching this crate via `erly-beam-format` do
     not see it.
 - `pub fn parse_form(term: Term) -> Result<Form, ParseError>` --
   parses a single form term. Useful for tests, REPL-driven
-  exploration, and consumers that want to validate one form at
+  exploration, and callers that want to validate one form at
   a time without building a `Module`.
 - `pub fn print_module(module: &Module) -> String` and
   `pub fn print_form(form: &Form) -> String` -- structural
@@ -72,7 +72,7 @@ representation and our typed AST is mechanical.
   normalises a `Module` for structural-equivalence comparison:
   strips annotations from all forms and expressions, and
   canonicalises literal values. Used by the round-trip oracle
-  and any consumer that wants to compare two modules without
+  and any caller that wants to compare two modules without
   caring about source-position metadata.
 - `pub struct EndLocation { pub line: u32, pub column: Option<u32> }`
   -- the optional end-of-span coordinates carried by `Anno::end`
@@ -81,7 +81,7 @@ representation and our typed AST is mechanical.
 - `pub enum AnnoError` -- the typed decode error for annotation
   terms (negative line, malformed property list). Re-exported at
   the crate root; also surfaces as the source of
-  `ParseError::BadAnnotation`. Consumers that need to
+  `ParseError::BadAnnotation`. Callers that need to
   distinguish bad-anno from other parse failures can match on
   it directly.
 
@@ -98,7 +98,7 @@ Module {
 attribute is mandatory in any compiled module; absence surfaces
 as `ParseError::ModuleAttributeMissing`. `forms` retains every
 form (including the `module` attribute) in source order so
-consumers that want the original sequence get it.
+callers that want the original sequence get it.
 
 ### Form variants
 
@@ -117,18 +117,18 @@ consumers that want the original sequence get it.
   - `-behaviour(M).` / `-behavior(M).` (OTP accepts both as
   separate attribute names; `attribute_atom` carries the
   spelling actually used so pretty-print round-trips, and
-  consumers that don't care can ignore it).
+  callers that don't care can ignore it).
 - `Compile { options: Term, anno: Anno }` - `-compile(Options).`.
   The wire form is `{attribute, ANNO, compile, Options}` where
   `Options` is one term that may be a list of options or a single
-  option. We pass it through verbatim; consumers walk the term
+  option. We pass it through verbatim; callers walk the term
   shape directly.
 - `Record { name: Atom, fields: Vec<RecordFieldDecl>, anno: Anno }`
   - `-record(name, {field [= default] [:: type], ...}).`
 - `NativeRecord { name: Atom, fields: Vec<RecordFieldDecl>, anno:
   Anno }` - OTP 29 `-record #name{field [= default] [:: type],
   ...}.` The abstract tag is `native_record`; we keep a dedicated
-  form so consumers can distinguish native records from tuple
+  form so callers can distinguish native records from tuple
   records.
 - `Type { kind: TypeKind, name: Atom, params: Vec<TypeVar>, body:
   TypeExpr, anno: Anno }` - `-type`, `-opaque`, and `-nominal`
@@ -141,14 +141,14 @@ consumers that want the original sequence get it.
   `-spec M:F/A`) and `-callback`. `SpecTarget` carries `Local |
   Remote { module: Atom } | Callback`. `name` / `arity` ride at
   the form level rather than inside `SpecTarget` because every
-  spec variant carries the same pair, and downstream consumers
+  spec variant carries the same pair, and downstream callers
   iterating specs match-and-grab `(name, arity)` without a
   per-variant destructure.
 - `Function { name: Atom, arity: u32, clauses: Vec<Clause>, anno:
   Anno }` -- a top-level function definition.
 - `WildAttribute { name: Atom, value: Term, anno: Anno }` --
   any user-defined attribute `-attr(Term).`. The value is
-  surfaced as a raw `Term` so consumers can structurally match
+  surfaced as a raw `Term` so callers can structurally match
   without us choosing a one-true-shape per attribute name.
 - `Eof { anno: Anno }` -- emitted by `erl_parse` for a closed
   parse, but Dbgi-stored form lists never contain it. Surfaced
@@ -158,7 +158,7 @@ consumers that want the original sequence get it.
 `erl_parse` can emit `{error, _}` and `{warning, _}` markers in
 its parse output. Per `absform.md` they are not stored in Dbgi
 form lists. We reject them with `ParseError::ParseMarkerInDbgi`
-rather than silently dropping them; if a consumer ever feeds us
+rather than silently dropping them; if a caller ever feeds us
 a freshly-parsed form list they get a typed signal instead of a
 mystery missing form.
 
@@ -171,7 +171,7 @@ layer can refine to a strict pattern grammar if it cares.
 Where the absform distinguishes by context (e.g., `match` is
 legal in both pattern and expression positions; `bin_element`
 size expressions allow guards-only shape), we surface the union
-and document the contextual predicate; consumers that need
+and document the contextual predicate; callers that need
 strict checks layer their own predicate on top.
 
 Variants, grouped by category. Tuple shape on the wire is the
@@ -181,7 +181,7 @@ absform shape per `absform.md`; the typed shape is this crate's:
   `BigInteger { value: erly_etf::BigInt }` overflow form for
   values that exceed `i64`; we reuse `erly-etf::BigInt`
   because its construction cost was paid at ETF decode --
-  consumers that need arithmetic still convert at the
+  callers that need arithmetic still convert at the
   boundary), `Float { value: erly_etf::EtfFloat }`, `Char {
   value: u32 }`, `String { value: Vec<u32> }`. Char and string
   elements are 32-bit codepoints because Erlang strings are
@@ -208,7 +208,7 @@ absform shape per `absform.md`; the typed shape is this crate's:
   Field lookup is by `Atom`. Records are *not* desugared at parse time:
   Dbgi preserves the `record` form, and so do we. Spec-driven
   expansion lives in a downstream crate (`erly-spec` /
-  consumer choice).
+  caller choice).
 - **Operators.** `BinOp { op: BinOpKind, left, right }`,
   `UnaryOp { op: UnaryOpKind, operand }`. `BinOpKind` covers
   every binary operator the grammar admits (arithmetic,
@@ -224,7 +224,7 @@ absform shape per `absform.md`; the typed shape is this crate's:
   variant; otherwise the callee is whatever expression position
   produced it (atom for known locals, var for dynamic, tuple
   for `M:F` resolved via tuple match, etc.). We do not
-  materialise BIF calls specially; consumers classify by atom
+  materialise BIF calls specially; callers classify by atom
   name as needed.
 - **Anonymous funs.** `LocalFun { module: Option<Box<Expr>>,
   name: Box<Expr>, arity: Box<Expr> }` for `fun M:F/A` and
@@ -299,9 +299,9 @@ A `TypeExpr` enum mirrors the absform `Type` grammar:
   `module: None` and the canonical built-in atom name plus the
   full argument list (so `maybe_improper_list(T, U)` keeps both
   arguments rather than collapsing into a `TypeList` variant
-  that loses `U`). Consumers match by atom name. An exhaustive
+  that loses `U`). Callers match by atom name. An exhaustive
   `TypePredefined` enum is deferred to Open questions and lands
-  when a consumer (likely `erly-spec`) earns it.
+  when a caller (likely `erly-spec`) earns it.
 - `TypeFun { spec: FunctionTypeShape }` for `fun((...) -> R)`.
 
 A `FunctionType` for `-spec` and `-callback` carries `args:
@@ -338,7 +338,7 @@ property list keyed by atoms (`location`, `column`, `file`,
 `generated`, `record`, `text`, `end_location`). The
 `location` property's value is itself either a bare line or a
 `{line, column}` tuple -- the property *tag* is `location`,
-not `line`; consumers reading the shape from the wire match
+not `line`; callers reading the shape from the wire match
 the tag, not the field name. Unknown property keys are dropped
 with no error -- OTP's `erl_anno` itself ignores keys it does
 not know. Negative line values surface as
@@ -404,11 +404,11 @@ this is; a future release of this crate does not pick them up.
 - **Preprocessor handling.** `-include`, `-define`, `-ifdef`,
   parse transforms. These are resolved upstream of Dbgi by
   OTP's `epp`; the form list we receive is already
-  post-preprocessor. Consumers that need pre-preprocessor
+  post-preprocessor. Callers that need pre-preprocessor
   structure reach for `erly-source`, not this crate.
 - **Record expansion.** Dbgi preserves `record` forms; expansion
   (field-offset resolution, `R#name.field` to tuple-index
-  rewriting) is an analysis-layer concern. Consumers apply the
+  rewriting) is an analysis-layer concern. Callers apply the
   pass downstream, sourcing field offsets from the record
   declarations on the same `Module`. We surface the structural
   shape and the `RecordFieldAccess` / `RecordIndex` variants
@@ -432,7 +432,7 @@ this is; a future release of this crate does not pick them up.
 - **`-file` directive expansion.** `Anno::file` carries the
   per-form file when present, but we do not synthesise a
   per-form file path by walking `File` forms. That is a
-  consumer-side concern; consumers layer it on top.
+  caller-side concern; callers layer it on top.
 - **Macros and compile-time evaluation.** `?MODULE`,
   `?FUNCTION_NAME`, etc. are resolved by `epp` before reaching
   Dbgi; we never see them.
@@ -443,7 +443,7 @@ this is; a future release of this crate does not pick them up.
 - **Salsa, async, logging.** Sans-io per ADRs 0002 / 0003.
   A `erly-erl-ast-salsa` adapter crate has clear shape and
   purpose; it ships when its scope doc is nailed down, not on
-  consumer demand. This crate stays sans-io and
+  caller demand. This crate stays sans-io and
   `Send + Sync + 'static`.
 - **`serde` impls.** The AST is a domain shape, not a wire
   shape. A `erly-erl-ast-serde` bridge crate is the right
@@ -453,7 +453,7 @@ this is; a future release of this crate does not pick them up.
   its entry point takes a pre-decoded `erly_etf::Term`, not raw
   bytes. There is no meaningful byte-level probe because the crate
   never sees raw bytes. The file-reading path for Dbgi data is
-  `erly-beam-format` (which does have `probe()`); consumers call
+  `erly-beam-format` (which does have `probe()`); callers call
   `erly-beam-format::probe` and `erly-beam-format::parse`, then
   pass the extracted abstract-code `Term` to this crate's
   `parse_forms`. Out of domain permanently.
@@ -465,7 +465,7 @@ deferred for a concrete engineering reason.
 
 - **Modifying / synthesising forms (builder API).** A
   `merl`-style builder for constructing abstract forms
-  programmatically is in-domain for code-gen consumers (IDEs,
+  programmatically is in-domain for code-gen callers (IDEs,
   refactoring tools, macro expanders). Engineering reason: the
   builder shape interacts with the owned-vs-borrowed AST
   decision (open question 1); designing both together is
@@ -639,7 +639,7 @@ or carry explicit engineering-bounded deferral:
   posture as `erly-beam-format`: v0.1 prioritises correctness
   (every form variant exercised by the curated source list,
   every error variant by hand-built unit tests) and
-  measurement comes when a consumer surfaces a workload the
+  measurement comes when a caller surfaces a workload the
   budget needs to be defended against. The Criterion target
   at `crates/erly-erl-ast/benches/parse.rs` lands then with
   three input sizes: a small synthetic module, the
@@ -709,7 +709,7 @@ or carry explicit engineering-bounded deferral:
 Sans-io. Pure data + parsers. `Send + Sync + 'static` AST
 values. Std-only at the public surface plus `erly-symbols` and
 `erly-etf`. No async, no salsa, no logging. The pretty-printer
-allocates a `String`; consumers that want streaming output can
+allocates a `String`; callers that want streaming output can
 add an `io::Write`-shaped target later if a workload surfaces
 (noted in Open questions).
 
@@ -725,32 +725,32 @@ done rather than removed silently.
    `Module<'a>` shape that points back into the input `Term`
    would save those allocations for short-lived walks.
    Engineering reason: cost-benefit is unclear without a
-   consumer profile showing AST-clone cost as significant; the
+   caller profile showing AST-clone cost as significant; the
    current owned shape is a correct default and the parsing
    cost dominates short-lived walks today. Triggers when a
-   consumer measures allocation pressure.
+   caller measures allocation pressure.
 2. **`TypePredefined` exhaustive enum.** v0.1 surfaces all
    built-in types (`any`, `none`, `pid`, ...) as `TypeCall`
    with a known-atom name. A `TypePredefined` enum that
-   exhaustively matches the OTP built-ins would let consumers
+   exhaustively matches the OTP built-ins would let callers
    `match` without atom-equality checks. Engineering reason:
    requires enumerating the OTP built-in type list and taking a
    version-stability stance on additions; that enumeration work
-   is not yet done. Triggers when a consumer (likely
+   is not yet done. Triggers when a caller (likely
    `erly-spec`) wants exhaustive coverage.
 3. **Streaming pretty-printer.** v0.1 allocates a `String`. An
    `io::Write`-shaped variant has clear shape. Engineering
    reason: that API surface should be designed alongside the
    printer's failure-handling model (write errors, partial
-   output); not yet done. Triggers when a consumer cares about
+   output); not yet done. Triggers when a caller cares about
    large modules or log streaming.
 4. **Position-info normalisation.** Dbgi-stored ANNOs are
    typically integer lines, but compile options or richer-anno
    features can produce `{Line, Col}` tuples or property-list
    shapes. v0.1 decodes all three. Engineering reason: whether
-   consumers benefit from a guaranteed normalised shape
-   post-parse requires consumer-side input on which canonical
-   anno shape is most useful; no consumer has expressed a
+   callers benefit from a guaranteed normalised shape
+   post-parse requires caller-side input on which canonical
+   anno shape is most useful; no caller has expressed a
    preference. Triggers when one does.
 5. **Performance benchmark suite.** The performance-budget
    bullets are workload-described, not measured. Engineering
@@ -758,7 +758,7 @@ done rather than removed silently.
    perf-budget number would be guessed without a real workload.
    Lands alongside a hand-committed ~200-form module fixture
    (compile-once, commit-the-bytes; no live compilation in the
-   bench harness). Triggers when a consumer surfaces a workload
+   bench harness). Triggers when a caller surfaces a workload
    the budget needs to be defended against.
 6. **Fuzz target.** Same posture as `erly-etf` and
    `erly-beam-format`. Engineering reason: fuzz harness and
@@ -778,7 +778,7 @@ done rather than removed silently.
    to an equivalent AST. Engineering reason for deferring more:
    this is not yet folded into the generated oracle corpus, so the
    curated `inputs.toml` cases do not all get pretty-printer
-   reparse coverage. Triggers when a consumer needs guaranteed
+   reparse coverage. Triggers when a caller needs guaranteed
    printer-output validity for every oracle source shape.
 9. **Oracle fingerprint depth.** The current fingerprint is
    `module:M|exports:N|functions:[name/arity,...]|forms:
@@ -795,7 +795,7 @@ done rather than removed silently.
     (the `erl_anno` property-list shape with `file`, `generated`,
     `record`, `text`) would validate that decode path against
     real compiler output. Engineering reason: no such committed
-    fixture exists yet. Triggers when a consumer needs that
+    fixture exists yet. Triggers when a caller needs that
     ANNO variant validated against real output.
 
 ## Notes on design choices
@@ -812,10 +812,10 @@ alternatives are tempting:
   (`expr_max`, `pattern`); a static analyser layer can refine
   if it needs to. v0.1 follows OTP.
 - **Records preserved, not desugared.** Dbgi stores `record`
-  forms verbatim. Consumers that want field-index resolution
+  forms verbatim. Callers that want field-index resolution
   apply their own pass, sourcing field offsets from the record
   declarations on the same `Module`. Forcing desugaring at
-  parse time would lose information consumers might care about
+  parse time would lose information callers might care about
   (which fields were referred to by name vs index, source-level
   comments adjacent to a field).
 - **No `serde`, no `Display` for `Expr`.** The pretty-printer
@@ -835,7 +835,7 @@ alternatives are tempting:
   the two-position `fun F/A` form, OTP emits bare atoms/integers
   (not wrapped expression nodes); the parser synthesises
   `Expr::Atom` / `Expr::Integer` to keep the variant shape
-  uniform. Consumers that only care about the common constant
+  uniform. Callers that only care about the common constant
   case pattern-match `Expr::Atom` / `Expr::Integer` on the
   inner `Box`.
 

@@ -148,7 +148,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     ///
     /// Constructor for sharing an existing adapter across
     /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`EprofTokioClient::connect`] when the consumer
+    /// bespoke). Bypasses [`EprofTokioClient::connect`] when the caller
     /// already holds an authenticated `(adapter, rpc, peer_info)`
     /// triple: chain several client constructors on a single
     /// connection without re-running EPMD lookup + dist handshake.
@@ -720,7 +720,7 @@ pub(crate) async fn bootstrap_gleader_on_rpc<A: AsyncAdapter>(
         Term::Pid(p) => rpc.set_default_gleader(Some(p)),
         // Atom `undefined` is the legitimate "user is not registered" reply on
         // stripped-down BEAMs. Leave the default unset; the self_pid fallback
-        // applies and the consumer accepts the documented hang risk.
+        // applies and the caller accepts the documented hang risk.
         Term::Atom(a) if a.as_str() == "undefined" => {}
         other => {
             return Err(EprofTokioClientError::UnexpectedReply {

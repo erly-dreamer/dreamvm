@@ -3,7 +3,7 @@
 //! The canonical `GenCallEnvelope` / `GenCallTag` live in
 //! `erly-node-substrate`; this module re-exports them and keeps the
 //! node-internal `alias_atom` helper plus the `decode_gen_call` convenience
-//! wrapper that existing consumers import.
+//! wrapper that existing callers import.
 
 use erly_etf::Term;
 use erly_symbols::Atom;

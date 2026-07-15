@@ -18,7 +18,7 @@ the per-crate scope docs are authoritative:
 The three-crate split (the first `-host-core` in the fleet) is justified in
 `erly-file-host-core.md` ("Why a `-core` crate"): file-host has no runtime-
 divergent dispatch (so duplicating the body across two runtime crates would
-be pure copy-paste), and the BYO-runtime consumer must depend on a
+be pure copy-paste), and the BYO-runtime caller must depend on a
 node-agnostic crate. ADR 0031 provides for `-host-core` "if the seam is
 load-bearing"; here it is.
 

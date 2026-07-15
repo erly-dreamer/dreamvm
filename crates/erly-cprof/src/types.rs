@@ -101,7 +101,7 @@ pub struct CprofFunction {
 
 /// MFA in arity form: `{Module, Function, Arity}`.
 ///
-/// Re-export of [`erly_symbols::Mfa`] so consumers do not need a direct
+/// Re-export of [`erly_symbols::Mfa`] so callers do not need a direct
 /// `erly-symbols` dependency. `Display` formats as `module:function/arity`
 /// with Erlang-convention atom quoting; use `mfa.to_string()` for the
 /// string form.

@@ -16,7 +16,7 @@ crash-dump viewers (`crashdump_viewer`, `observer`) and
 `erly-crashdump` itself can read it back.
 
 This crate is sans-io: it takes the structured data and emits a
-`String`. It does **not** gather VM state. The consumer (a real
+`String`. It does **not** gather VM state. The caller (a real
 BEAM-compatible VM such as a custom BEAM VM) constructs a `CrashDump` from its
 live process table, ETS tables, ports, and memory counters at crash
 time, then calls `encode` and writes the result to disk.
@@ -135,12 +135,12 @@ field) and ports as `#Port<0.id>`. This is deliberately **not** the
 - **Reading crash dumps.** That is `erly-crashdump`'s domain. This is
   the write direction only.
 - **The file-write edge.** Whole-file `std::fs::write` is a one-line
-  consumer concern. Per the same sans-io split the reader observes
+  caller concern. Per the same sans-io split the reader observes
   (ADR 0002), no `erly-crashdump-encode-blocking` / `-tokio` is
   warranted for a single non-streaming `write`; a `&CrashDump -> String`
   core is the deliverable. A thin write edge lands only if a streaming
   multi-GB emit (writer that never materialises the whole string)
-  surfaces a real consumer.
+  surfaces a real caller.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
 
 ### Deferred (with engineering reason)
@@ -152,16 +152,16 @@ field) and ports as `#Port<0.id>`. This is deliberately **not** the
   term-text encoding (the `l`/`t`/`Mf`/`Yh`/`E` heap grammar) is its
   own focused chunk: it needs a `TermValue` / `HeapEntry` encoder that
   round-trips against the reader's `parse_heap_entry` /
-  `parse_inline_term`, and a host consumer that actually serialises
+  `parse_inline_term`, and a host caller that actually serialises
   process heaps. `encode_binary_body` ships now as the `=binary`
   payload primitive that the eventual heap-emit will build on.
-  *Engineering reason:* no the consumer-side consumer emits process heaps yet
+  *Engineering reason:* no the caller-side caller emits process heaps yet
   (the crash path emits the summary sections first), and modelling the
-  full heap grammar without that consumer risks encoding the term-text
+  full heap grammar without that caller risks encoding the term-text
   shape against an untested assumption.
 - **Allocator / dirty-scheduler / timer / fun sections.** The reader
   projects these; the encoder defers them until a host emits them.
-  *Engineering reason:* same as above -- no consumer, and the
+  *Engineering reason:* same as above -- no caller, and the
   allocator section in particular is emulator-internal `(key, value)`
   text with no stable cross-VM shape to commit to.
 
@@ -186,7 +186,7 @@ field) and ports as `#Port<0.id>`. This is deliberately **not** the
 
 ## Trust model
 
-Inputs are a `CrashDump` the consumer constructs, not user-supplied
+Inputs are a `CrashDump` the caller constructs, not user-supplied
 bytes. The encoder is total and infallible: it renders whatever the
 snapshot carries. Field values that are themselves user-influenced
 (slogan text, registered names) are emitted verbatim; the encoder does
@@ -199,7 +199,7 @@ same content the emulator would have written.
   definition -- the VM is already crashing. "Don't be embarrassing" is
   the bar: linear in the snapshot size, single `String` grown in place.
 - No criterion bench earned at v0.1: the emit happens once, on the
-  crash path, and is dominated by the disk write the consumer does
+  crash path, and is dominated by the disk write the caller does
   afterward.
 
 ## Test strategy
@@ -248,7 +248,7 @@ round-trip; the encoder itself adds no serde-derived types.
 - **Round-trip against the reader as the fidelity oracle.** OTP ships
   no `erl_crash.dump` *writer* to differential-test against -- the
   emulator's emit path is the only producer, and it cannot be driven
-  on arbitrary synthetic state. The reader is the faithful consumer of
+  on arbitrary synthetic state. The reader is the faithful caller of
   the OTP grammar (it tracks `crashdump_viewer.erl` line-for-line), so
   round-trip through it proves the encoder speaks the same grammar.
   `crashdump_viewer`-parse of the output is the stronger gold standard
@@ -263,5 +263,5 @@ round-trip; the encoder itself adds no serde-derived types.
   crashing VM needs for a usable triage view, matching the reader's
   eagerly-parsed tier. The lazy term-decoded sections (process heaps,
   mailboxes, dictionaries, literals) are deferred to a follow-on with
-  a real heap-emit consumer, mirroring the reader's lazy split.
+  a real heap-emit caller, mirroring the reader's lazy split.
 ```

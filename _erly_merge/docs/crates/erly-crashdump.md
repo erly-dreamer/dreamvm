@@ -16,7 +16,7 @@ modules, process table, port table, ETS table, distribution,
 memory). The crate decides nothing about whether a dump
 indicates a *bug*, a *capacity problem*, or a *misconfiguration*;
 it surfaces the *shape* of the dump, normalised once so
-consumers do not redo the per-section sifting work.
+callers do not redo the per-section sifting work.
 
 This is the second crate of phase 7.5 (focused-toolbox
 follow-on) and the first format-reader crate added since phase 6.
@@ -51,7 +51,7 @@ out of domain).
 A single crate exposing a typed `CrashDump` value, an entry
 point `from_bytes` that accepts raw crash dump bytes, typed
 projections of the seven summary sections listed below, an
-index of all other sections (with raw bodies for consumer
+index of all other sections (with raw bodies for caller
 post-processing), and a typed `CrashDumpError` for malformed
 input.
 
@@ -97,7 +97,7 @@ surface as `CrashDumpError::InvalidUtf8 { offset }`; the
 emulator emits ASCII (with non-printable bytes encoded as hex
 or base64 in the `=binary:` section bodies). The `=binary:`
 section's payload is base64-decoded into `BinaryData::data` so
-consumers see the original bytes; the `=literals` section is
+callers see the original bytes; the `=literals` section is
 parsed into a `LiteralArea` of typed heap entries.
 
 The parser accepts crash dump format versions up to `0.5`, the
@@ -107,7 +107,7 @@ current OTP-emitted version and the maximum accepted by
 not silently accepted.
 
 The returned `CrashDump<'a>` borrows from `bytes` to keep the
-allocation profile flat; consumers wanting an owned value
+allocation profile flat; callers wanting an owned value
 clone individual fields. This matches the `erly_beam_format::
 ParsedBeam<'a>` shape.
 
@@ -257,7 +257,7 @@ pub struct LoadedModuleEntry {
 pub struct ProcessSummary<'a> {
     /// One entry per `=proc:Pid` section. Internal sections
     /// (`=proc_heap`, `=proc_stack`, etc.) for each process
-    /// remain in the section index for consumer post-processing.
+    /// remain in the section index for caller post-processing.
     pub processes: Vec<ProcessEntry<'a>>,
 }
 
@@ -268,7 +268,7 @@ pub struct ProcessSummary<'a> {
 /// `{from,...}` entries are the inverse direction and are not captured here.
 ///
 /// Defined once in `erly-symbols` per ADR 0004; re-exported here for
-/// consumers of this crate.
+/// callers of this crate.
 pub use erly_symbols::MonitorTarget;
 // variants: Pid(erly_symbols::Pid), Name(erly_symbols::Atom)
 
@@ -646,7 +646,7 @@ Surfaced via `CrashDump::parse_warnings()`. Crash dumps in the
 wild are unregenerable; rejecting the whole dump because one
 line's value will not parse is the wrong default. Each of the
 soft-failing per-section parsers pushes a `ParseWarning` and
-continues; consumers who care can inspect the slice.
+continues; callers who care can inspect the slice.
 
 ### Truncation handling
 
@@ -654,7 +654,7 @@ continues; consumers who care can inspect the slice.
 impl<'a> CrashDump<'a> {
     /// True when the dump lacks the canonical `=end` marker.
     /// Most real-world dumps from disk-full or out-of-memory
-    /// failures lack it; consumers should not treat truncation
+    /// failures lack it; callers should not treat truncation
     /// as a hard error unless they need a specific section that
     /// did not finish writing.
     pub fn is_truncated(&self) -> bool;
@@ -688,11 +688,11 @@ the header.
   it does not connect to live nodes. Runtime introspection
   is `erly-cluster`'s domain.
 - **Crashdump rendering.** No `Display` for `CrashDump` that
-  emits the original text format. Consumers wanting prose
+  emits the original text format. Callers wanting prose
   render their own.
 - **Crashdump diff.** A `diff_dumps(left, right)` analogue to
   `erly-beam-diff` is plausible but lives in a future separate
-  crate. Lands when a real diff-consumer surfaces the need.
+  crate. Lands when a real diff-caller surfaces the need.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
 
 ### Deferred (with engineering reason)
@@ -703,7 +703,7 @@ the header.
   projection is deferred. *Engineering reason:* the bucket-fill
   semantics are emulator-internal implementation details with
   no OTP-side accessor to differential-test against; modelling
-  the fields without a consumer to validate the shape risks
+  the fields without a caller to validate the shape risks
   encoding the emulator's private invariants incorrectly.
 - **Per-term differential oracle.** The differential oracle
   validates section counts (heap entries, message counts,
@@ -713,7 +713,7 @@ the header.
   fuller per-value differential against `crashdump_viewer.erl`'s
   `expand_proc_heap_dump` paths is engineering-bounded: it
   needs a probe that emits stable resolved-value digests, which
-  is its own focused chunk. Lands when a consumer surfaces a
+  is its own focused chunk. Lands when a caller surfaces a
   case the constructed-input tests miss.
 - **Older-than-OTP-26 dumps.** v0.1 targets OTP 26+ crash dump
   format. Older OTP versions emit subtly different fields;
@@ -847,7 +847,7 @@ via `is_truncated()`.
 
 Sans-io per ADR 0002. Pure data + pure parser. The borrowed
 `CrashDump<'a>` shape is intentional: zero-copy where the
-input is already in memory, with the consumer choosing whether
+input is already in memory, with the caller choosing whether
 to materialise owned data. Std-only plus `erly-symbols` and
 `base64` (used by the term decoder for heap-binary and
 distributed-external term payloads). `erly-etf` is not a direct
@@ -857,7 +857,7 @@ No `unsafe`, no panics on user input.
 Serde is opt-in via the `serde` feature per ADR 0014. The feature
 is off by default and pulls in the matching feature on
 `erly-symbols`. `SectionIndex::source` is skipped during
-serialization (the bytes are the input the consumer holds; including
+serialization (the bytes are the input the caller holds; including
 them would dominate the output). `CrashDumpError` is intentionally
 **not** serde-derived -- errors are produced during parsing and
 returned at the call site, not persisted.
@@ -875,7 +875,7 @@ returned at the call site, not persisted.
    distinguishable from live local-encoding identifiers
    (which carry creation=0 per OTP's
    `DFLAG_LOCAL_EXT`/`DFLAG_ETS_COMPRESSED` paths). The
-   distinction is internal to erly-crashdump consumers; the
+   distinction is internal to erly-crashdump callers; the
    API surface communicates the origin separately.
 2. **Atom-table cap.** A pathological dump could declare
    `atom_count: u32::MAX`; v0.1 rejects allocations above a
@@ -927,17 +927,17 @@ Five load-bearing decisions:
   ships typed projections for the seven highest-value summary
   sections (header, atoms, loaded modules, processes, ports,
   ETS tables, distribution, memory) and surfaces every other
-  section via the index for consumer post-processing.
+  section via the index for caller post-processing.
   Tool-builder test: the typed projections cover the questions
   a triage-dashboard, a CI-failure-grepper, or a node-postmortem
   tool asks first; the section index gives a programmatic
   escape hatch for the rest. Shipping typed projections for
   all 25 tags would multiply the v0.1 surface and oracle
-  burden without clear consumer benefit.
+  burden without clear caller benefit.
 - **Borrowed `CrashDump<'a>` for zero-copy reads.** Crash dumps
   can be multi-GB; copying every borrowed string into owned
   data would multiply memory usage. The borrow shape lets
-  consumers choose the materialisation cost. Owned forms (e.g.
+  callers choose the materialisation cost. Owned forms (e.g.
   `String` for `header.slogan`) are used where the raw bytes
   pass through utf8-validation that the borrow couldn't avoid.
 - **`crashdump_viewer.erl` as the load-bearing reference.** The
@@ -953,7 +953,7 @@ Five load-bearing decisions:
   distribution) but skips term-decoded sections (`=proc_heap`,
   `=proc_messages`, `=proc_dictionary`, `=persistent_terms`,
   `=literals`, `=binary`). The corresponding fields on
-  `CrashDump` start empty; consumers materialise on demand via
+  `CrashDump` start empty; callers materialise on demand via
   `parse_proc_heap` / `iter_proc_heaps` / friends, or populate
   every field at once with `load_all_terms`. The split keeps the
   upfront parse cost flat (sub-second on multi-GB dumps for the

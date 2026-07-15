@@ -46,7 +46,7 @@
 //! specific runtime. The `NodeSubstrate` trait supplies the primitives
 //! the host needs (send to mailbox, spawn process, apply VM function).
 //! The blocking and tokio crates provide concrete substrate
-//! implementations; a BYO-runtime consumer implements the trait once
+//! implementations; a BYO-runtime caller implements the trait once
 //! and gets the file host with no runtime porting effort.
 //!
 //! ## Main types

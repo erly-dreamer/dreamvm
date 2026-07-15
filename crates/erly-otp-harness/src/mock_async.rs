@@ -70,7 +70,7 @@ enum Mode {
     /// Replies mode for the first N successful reply events, then `poll`
     /// panics. Models a driver-task panic late in a call sequence -- used by
     /// async-client tests that need to verify panic propagation surfaces as
-    /// `DriverGone` to the consumer.
+    /// `DriverGone` to the caller.
     PanicAfterNReplies {
         pending_alias: Option<(Ref, Pid)>,
         replies: VecDeque<Term>,
@@ -117,7 +117,7 @@ pub struct MockAsyncAdapter {
     sent: Arc<Mutex<Vec<DistMessage>>>,
     /// Flags reported by [`AsyncAdapter::negotiated_flags`]. Defaults to
     /// [`DFlags::default`] (which includes `DFLAG_SPAWN`); override via
-    /// [`MockAsyncAdapter::with_negotiated_flags`] to exercise consumers that
+    /// [`MockAsyncAdapter::with_negotiated_flags`] to exercise callers that
     /// branch on the negotiated capability set (e.g. spawn-request gating).
     negotiated_flags: DFlags,
     mode: Mode,
@@ -203,7 +203,7 @@ impl MockAsyncAdapter {
     /// Build a `MockAsyncAdapter` that emits `injected` on the first `poll`
     /// (alongside the synthesised reply), then replies normally.
     ///
-    /// Used to drive a peer-initiated event into the consumer's drive loop in
+    /// Used to drive a peer-initiated event into the caller's drive loop in
     /// the same batch as the in-flight call's reply -- for example a
     /// `MONITOR_P` against the synthesised `self_pid`, which the `Rpc` state
     /// machine answers with a queued `MONITOR_P_EXIT` auto-reply. A correct
@@ -230,7 +230,7 @@ impl MockAsyncAdapter {
     /// reply events, then panics from the next `poll()` call.
     ///
     /// Used by async-client tests that verify panic propagation through the
-    /// driver task surfaces as `DriverGone` to consumers. `replies` must
+    /// driver task surfaces as `DriverGone` to callers. `replies` must
     /// contain at least `n` terms; the remainder (if any) is never consumed
     /// because the panic from `poll()` aborts the driver task.
     ///
@@ -256,7 +256,7 @@ impl MockAsyncAdapter {
 
     /// Override the flags reported by [`AsyncAdapter::negotiated_flags`].
     ///
-    /// Tests exercising consumers that gate on a negotiated capability (for
+    /// Tests exercising callers that gate on a negotiated capability (for
     /// example, the dist pool deciding whether erpc / `spawn_request` is
     /// available) clear or set the relevant [`DFlag`](erly_erldist::DFlag)
     /// here -- e.g. `flags.clear(DFlag::Spawn)` for a peer that did not
@@ -330,7 +330,7 @@ impl AsyncAdapter for MockAsyncAdapter {
         // The blocking MockAdapter never blocks (it returns immediately too),
         // but blocking adapters yield at the OS scheduler boundary via the
         // real DistConnection::poll syscall. Calling yield_now() here gives
-        // async consumers the same "at least one scheduler yield per poll"
+        // async callers the same "at least one scheduler yield per poll"
         // behaviour without introducing a real sleep.
         tokio::task::yield_now().await;
 

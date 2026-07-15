@@ -7,7 +7,7 @@
 //! `erly-genserver-core`. A foreign substrate writes its own loop over those
 //! two generic functions; only the waiting differs.
 //!
-//! [`handle_node_event`] is the symmetric helper for consumers writing their
+//! [`handle_node_event`] is the symmetric helper for callers writing their
 //! own drive loops: it maps `NodeEvent::PeerConnected` /
 //! `NodeEvent::PeerDisconnected` from `Node::poll`'s return value onto
 //! `SubstrateEvent::NodeUp` / `NodeDown`, then threads them through

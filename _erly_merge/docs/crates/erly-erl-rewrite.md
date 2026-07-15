@@ -24,19 +24,19 @@ that was a misattribution in earlier drafts of this doc.
 
 This crate is the AST-transformation leg of the toolbox. It sits
 downstream of `erly-erl-ast` (which produces the typed `Module`
-from a `Dbgi` `abstract_code` term) and upstream of consumers that
+from a `Dbgi` `abstract_code` term) and upstream of callers that
 either re-emit modified source for re-compilation or feed the
 rewritten `Module` back through OTP's `compile:forms/2`. The
 canonical use case is branch-coverage instrumentation on BEAM via
 the form-patch path: when JIT-level coverage is not enough, the
 caller desugars `andalso` / `orelse` into `case` and instruments
-each branch arm with a counter-bump call. Other consumers reach for the same
+each branch arm with a counter-bump call. Other callers reach for the same
 passes for selective tracing / profiling, mutation testing (small
 faults injected as AST edits), and Elixir line-coverage
 normalisation (Elixir's compiler emits forms that confuse OTP's
 native cover; pre-processing through this crate normalises them).
 Per ADR 0001 the crate sits at layer 3 alongside other AST
-consumers; per ADR 0009 same-layer DAGs are allowed; per ADR 0002
+callers; per ADR 0009 same-layer DAGs are allowed; per ADR 0002
 it is sans-io. Passes are pure functions over `Module` values --
 no mutation of the input, no I/O.
 
@@ -57,7 +57,7 @@ transformation.
   share state.
 - `pub trait Pass { fn name(&self) -> &'static str; fn run(&self,
   module: Module) -> Result<Module, RewriteError>; }` -- the
-  consumer-extensible pass surface. A consumer implementing a
+  caller-extensible pass surface. A caller implementing a
   custom pass (e.g., a mutation-testing fault injector) writes
   one of these without forking the crate.
 
@@ -99,7 +99,7 @@ impl Pass for DesugarBooleanOps { ... }
 ```
 
 Setting `error_on_non_boolean = false` produces the two-clause
-rewrite. It is a deliberate footgun for consumers that have
+rewrite. It is a deliberate footgun for callers that have
 already proven (via type analysis) the operands are boolean and
 want to elide the third arm; the default matches OTP semantics.
 
@@ -131,7 +131,7 @@ behaviour. See `sys_coverage.erl:122-187`.
 
 ### Branch vocabulary (`BranchKind`, `BranchLabel`)
 
-The shared types coverage / tracing consumers key on. They live
+The shared types coverage / tracing callers key on. They live
 in `branch.rs` and are re-exported at the crate root; `BranchLabel`
 is consumed by `erly-cover-blocking`.
 
@@ -160,7 +160,7 @@ heads. v0.1 only emits `BranchLabel::Clause`. The canonical
 pipeline runs `DesugarBooleanOps` first, so `andalso`/`orelse` arms
 reach the instrument pass as `case` clauses; per-guard-arm tracking
 and raw boolean-op short-circuit labels earn their place alongside
-the consumer use cases that drive them, rather than shipping as
+the caller use cases that drive them, rather than shipping as
 unexercised scaffolding.
 
 ### `Instrument` pass
@@ -270,7 +270,7 @@ marker-then-patch dance: we have no need to defer counter-mechanism
 choice to a separate pass, and direct emission keeps the
 `Module -> Module` pass shape clean.
 
-One subtlety from OTP's implementation that consumers should
+One subtlety from OTP's implementation that callers should
 be aware of: when multiple expressions sit on the same source
 line, naive per-line bumping can double-count.
 `sys_coverage.erl`'s `fix_last_expr` / `fix_expr` family
@@ -279,7 +279,7 @@ to bump the *outer* line *after* the inner expression evaluates,
 so the line attribution is correct. `EveryLine` addresses the
 double-count problem via per-body-sequence deduplication: each
 body sequence maintains its own seen-line set and emits at most
-one bump per source line per sequence.  Consumers needing the
+one bump per source line per sequence.  Callers needing the
 exact OTP `fix_last_expr` post-clause-last-expression attribution
 should drive `EveryLine` from their own analysis; `EveryLine`'s
 dedup-per-sequence rule is the right primitive for most line-
@@ -319,7 +319,7 @@ impl Pass for Uninstrument { ... }
 The pass is reversible against `Instrument` for any module that
 contained no calls to the configured `M:F` before instrumentation.
 If the original source called the configured `M:F` legitimately,
-those calls are removed too -- consumers choose a bump-call name
+those calls are removed too -- callers choose a bump-call name
 unlikely to collide. The shape is intentional: the pass has no
 state, no annotation, no marker; the discriminator is the callee
 atoms.
@@ -333,7 +333,7 @@ the original (the user wrote `Mod:fun(), Mod:fun()` expecting two
 calls; an `ok`-atom placeholder is not equivalent). The pass
 refuses with `RewriteError::BumpCallCollision { function: erly_
 symbols::FunctionRef, anno: Anno }` rather than synthesising a
-placeholder. The consumer's resolution is to pick a different
+placeholder. The caller's resolution is to pick a different
 bump `M:F` and retry.
 
 ### `RewriteError`
@@ -391,9 +391,9 @@ this is; a future release of this crate does not pick them up.
   not source text. `erly-erl-ast` is the parse-side crate;
   `erly-source` (phase 8) is the source-text-side crate.
 - **Pretty-printing / re-emitting source.** `erly-erl-ast` owns
-  the structural pretty-printer; consumers call
+  the structural pretty-printer; callers call
   `erly_erl_ast::print_module` on this crate's output.
-- **Compiling to `.beam`.** Operators / consumers feed our
+- **Compiling to `.beam`.** Operators / callers feed our
   output through OTP's `compile:forms/2`; this crate does not
   shell out, does not invoke a compiler, does not produce
   bytecode.
@@ -419,7 +419,7 @@ this is; a future release of this crate does not pick them up.
 - **Salsa, async, logging.** Sans-io per ADRs 0002 / 0003. A
   `erly-erl-rewrite-salsa` adapter crate has clear shape and
   purpose; it ships when its scope doc is nailed down, not on
-  consumer demand. This crate stays sans-io and
+  caller demand. This crate stays sans-io and
   `Send + Sync + 'static`.
 - **Receive-expression rewriting (timed receive transforms).**
   Rewriting `receive ... after T -> B end` into alternative
@@ -428,7 +428,7 @@ this is; a future release of this crate does not pick them up.
   receive semantics interact with the scheduler, the process
   message queue, and selective-receive optimisation in subtle
   ways that abstract-form rewriting cannot honestly preserve.
-  Consumers wanting receive-shape transformations belong in a
+  Callers wanting receive-shape transformations belong in a
   domain-specific crate that understands the runtime semantics.
 - **Function inlining.** Inlining a function's body at every
   callsite within a module. Out of domain because inlining is
@@ -456,7 +456,7 @@ deferred for a concrete engineering reason.
   threading spec information through `Instrument` to type the
   bump-call args. Engineering reason: requires `erly-spec`
   integration (phase 6) which is not yet in the workspace.
-  Lands when `erly-spec` is available and a consumer surfaces
+  Lands when `erly-spec` is available and a caller surfaces
   the need.
 - **Variable renaming / scope-aware transforms.** Alpha-renaming
   to avoid shadowing, hoisting case scrutinees into let-bindings,
@@ -476,21 +476,21 @@ deferred for a concrete engineering reason.
   cross-module index and a different `Pass` shape (`Module ->
   Module` becomes `&[Module] -> Result<Vec<Module>, _>`). The
   per-module shape is the right v0.1 default; the multi-module
-  surface lands when a consumer surfaces the need.
+  surface lands when a caller surfaces the need.
 - **Explicit "synthetic Anno" flag.** A erly-specific marker on
   every annotation (separate from the existing `Anno::generated`
-  for compiler-generated forms) so consumers walking the rewritten
+  for compiler-generated forms) so callers walking the rewritten
   AST can distinguish original nodes from nodes this crate inserted.
   Engineering reason: would widen `erly_erl_ast::Anno` for one
-  consumer's benefit; the `InstrumentContext` handed to a `Custom`
+  caller's benefit; the `InstrumentContext` handed to a `Custom`
   closure already carries the site identity at emission time, so a
-  consumer that needs the distinction captures it there rather than
-  re-deriving it from a later AST walk. Lands when a consumer needs
+  caller that needs the distinction captures it there rather than
+  re-deriving it from a later AST walk. Lands when a caller needs
   to walk-and-distinguish after the fact.
 - **Fluent builder API for `Instrument`.** A
   `Instrument::builder().every_clause().at_lines(...).build()`
   shape. Engineering reason: the explicit-struct API works
-  today; a builder earns its place when a consumer uses the
+  today; a builder earns its place when a caller uses the
   crate enough to surface ergonomic friction. Costume risk
   otherwise.
 - **List / bitstring / map comprehension desugar.**
@@ -502,18 +502,18 @@ deferred for a concrete engineering reason.
   enough thought (multiple generator kinds, zip generators,
   bitstring / map / list variants, `into` clauses) that
   shipping a half-baked version is worse than waiting.
-  Triggers when a consumer instrumenting comprehension bodies
+  Triggers when a caller instrumenting comprehension bodies
   surfaces a concrete shape it needs.
 - **`ConstantFold` pass.** Dead-arm elimination after desugar
   (`true andalso B` collapses to `B`). Engineering reason:
   blurs the desugar / fold pass boundary if done in
   `DesugarBooleanOps`; lands as a separate pass when a
-  consumer surfaces the need. See open question 6.
+  caller surfaces the need. See open question 6.
 - **Per-line bump deduplication pass.** Cover-compatible
   per-line attribution semantics (the
   `sys_coverage.erl::fix_last_expr` behaviour). Engineering
   reason: structural-site instrumentation is the right v0.1
-  primitive; line attribution is downstream-consumer concern.
+  primitive; line attribution is downstream-caller concern.
   See open question 7.
 - **`RenameModule` pass.** Rewriting a module's `-module(_)`
   attribute and updating any same-module callsites (`?MODULE`
@@ -525,7 +525,7 @@ deferred for a concrete engineering reason.
   selective hot-reload safety scenarios. Engineering reason:
   the surface needs to decide whether to rewrite literal
   `{module, OldName}` tuples buried in code (likely no -- a
-  consumer hand-crafting such tuples is using the literal
+  caller hand-crafting such tuples is using the literal
   intentionally) and the scope-tracking infrastructure needed
   to find every literal-atom callsite is the same gap that
   blocks scope-aware transforms above. Lands when the
@@ -541,7 +541,7 @@ deferred for a concrete engineering reason.
   after dead-arm elimination, threading spec information
   through `Instrument` to type the bump-call args). Already
   listed under type-aware transformations; restated because
-  spec rewriting is the most-likely first consumer pattern.
+  spec rewriting is the most-likely first caller pattern.
   Engineering reason: requires `erly-spec` integration
   (phase 6); lands when `erly-spec` is in the workspace.
 
@@ -633,7 +633,7 @@ deferred for a concrete engineering reason.
 - Benchmarks: deferred-with-trigger per ADR 0015. The bullet
   shapes above describe what the budget *will* assert against
   once `crates/erly-erl-rewrite/benches/rewrite.rs` lands. The
-  trigger is the first consumer surfacing a workload that the
+  trigger is the first caller surfacing a workload that the
   budget needs to be defended against.
 
 ## Test strategy
@@ -691,7 +691,7 @@ public surface plus `erly-symbols`, `erly-etf`, and
 `erly-erl-ast`. No async, no salsa, no logging. The
 `BumpArgsTemplate::Custom` closure is `Arc<dyn Fn(...) + Send +
 Sync>` so the `Instrument` struct stays `Send + Sync + Clone`;
-consumers that need exotic closure state pay the `Arc` cost
+callers that need exotic closure state pay the `Arc` cost
 once at construction.
 
 ## Open questions
@@ -712,21 +712,21 @@ done rather than removed silently.
    hoists the guard expression into a `case` so the bump call
    lands in expression position. Engineering reason for
    deferral: the design space interacts with the runtime
-   counter mechanism the consumer chooses (`counters` module,
+   counter mechanism the caller chooses (`counters` module,
    ETS, process dictionary); designing without that input is
-   premature. Triggers when a consumer requests per-guard
+   premature. Triggers when a caller requests per-guard
    tracking with a specific counter mechanism in mind.
 2. **Fluent builder API for `Instrument`.** A
    `Instrument::builder()...build()` shape. Engineering reason:
    the explicit-struct API is honest about every knob;
-   ergonomic friction has not yet been surfaced by a consumer.
+   ergonomic friction has not yet been surfaced by a caller.
    Triggers when one is.
 3. **Multi-module passes.** Cross-module transformations
    (renaming a callsite when its callee is renamed, cross-module
    inlining for instrumentation). Engineering reason: requires a
    different `Pass` shape (`&[Module] -> Result<Vec<Module>,
    _>`) and a cross-module index. The per-module shape is the
-   right v0.1 default. Triggers when a consumer surfaces the
+   right v0.1 default. Triggers when a caller surfaces the
    need.
 4. **Per-node "synthetic" flag distinct from `Anno::generated`.**
    `erly_erl_ast::Anno` already carries `generated: bool`
@@ -739,17 +739,17 @@ done rather than removed silently.
    `generated` flag already conflates "source" vs "synthetic"
    cleanly for the desugar case; a richer tri-state (source /
    compiler-generated / erly-synthetic) would widen the shared
-   `erly_erl_ast::Anno` for one consumer's benefit when the
+   `erly_erl_ast::Anno` for one caller's benefit when the
    `InstrumentContext` at emission time already carries the site
-   identity. Triggers when a consumer needs to walk-and-distinguish
+   identity. Triggers when a caller needs to walk-and-distinguish
    erly-synthetic from compiler-generated after the fact and that
    distinction is load-bearing for their analysis.
 5. **Performance benchmark suite.** The performance-budget
    bullets are workload-described, not measured. Engineering
    reason: the Criterion benches are not yet authored; the
-   perf-budget number would be guessed without a real consumer
+   perf-budget number would be guessed without a real caller
    workload. Lands alongside a representative-fixture
-   commitment when a consumer surfaces a workload the budget
+   commitment when a caller surfaces a workload the budget
    needs to be defended against. Deferred-with-trigger per
    ADR 0015.
 6. **`ConstantFold` pass.** When `DesugarBooleanOps` sees
@@ -758,7 +758,7 @@ done rather than removed silently.
    `B` (or `false` / `true`). Engineering reason:
    constant-folding is a separate concern from desugaring, and
    folding inside a desugar pass would blur the pass boundary.
-   Lands as a separate `ConstantFold` pass when a consumer
+   Lands as a separate `ConstantFold` pass when a caller
    surfaces the need; ordering would be "desugar then fold" so
    the fold pass sees uniform `case` shape. OTP's
    `sys_core_fold` is the precedent (operates on core Erlang,
@@ -780,27 +780,27 @@ alternatives are tempting:
 - **`Pass` trait, not a sealed enum.** A sealed enum
   (`Pass::Desugar(_)`, `Pass::Instrument(_)`, ...) would let the
   compiler check exhaustiveness when matching, but it forbids
-  consumer-defined passes. The point of the framework is that
-  a mutation-testing consumer or a profiling consumer can drop
+  caller-defined passes. The point of the framework is that
+  a mutation-testing caller or a profiling caller can drop
   in its own pass without forking the crate; the trait is the
-  consumer-extensibility seam.
+  caller-extensibility seam.
 - **Branch identity carried on `InstrumentContext`, not a
   separate map.** The `EveryBranch` site hands a `Custom` closure
   the full branch identity (`branch_kind`, `arm_total`,
   `branch_node_line`, per-arm `clause_index` / `line` / `generated`,
   and the global `index`) at the moment each counter site is
-  emitted. A consumer building a cover-style "this counter index
+  emitted. A caller building a cover-style "this counter index
   maps to this source branch" table captures it there, in emission
   order, without a separate AST walk or a side-output map. This
   replaces the retired `RenumberForBranches` / `BranchMap`
   pathway, which assigned synthetic per-branch line IDs and a
-  side map -- it had no live consumer (`erly-cover-blocking` never
+  side map -- it had no live caller (`erly-cover-blocking` never
   ran it) and synthetic-line renumbering had no OTP precedent
   (`sys_coverage` attaches `{executable_line, Anno, Index}`
   markers rather than renumbering forms).
 - **`DesugarBooleanOps` defaults to OTP semantics.** The
   three-clause rewrite (with the `erlang:error({badarg, X})`
-  arm) is the default. A consumer that wants the two-clause
+  arm) is the default. A caller that wants the two-clause
   rewrite must opt in via `error_on_non_boolean = false` and
   accept that the rewritten module diverges from Erlang
   semantics on non-boolean inputs. Defaulting to "preserve
@@ -822,7 +822,7 @@ trait, the branch vocabulary (`BranchKind` / `BranchLabel`),
 `BumpArgsTemplate`, and `RewriteError` enums are this crate's
 choices. The Elixir line-coverage workaround (preprocessing
 through this crate to normalise `:elixir_erl`-emitted forms that
-confuse OTP's native cover) is a known consumer shape but not a
+confuse OTP's native cover) is a known caller shape but not a
 v0.1 forcing function -- the desugar / instrument primitives are
-sufficient building blocks for that workaround when a consumer
+sufficient building blocks for that workaround when a caller
 earns it.

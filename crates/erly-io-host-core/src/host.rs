@@ -2,7 +2,7 @@
 //!
 //! Registers `group_leader` on a [`NodeSubstrate`], routes inbound
 //! [`SubstrateEvent`] messages for the `{io_request, From, MRef, Request}`
-//! plain-message protocol, dispatches recognised requests to the consumer-
+//! plain-message protocol, dispatches recognised requests to the caller-
 //! supplied [`IoSink`], and replies through the substrate. Generic over the
 //! mailbox type `M`. Never bound to a concrete `erly-node`; a custom
 //! runtime consumes this crate directly without pulling in
@@ -22,7 +22,7 @@ use crate::protocol::{IoEnvelope, IoRequest, try_decode_envelope};
 // IoSink
 // ---------------------------------------------------------------------------
 
-/// Consumer-supplied sink for decoded io_protocol requests.
+/// Caller-supplied sink for decoded io_protocol requests.
 ///
 /// The host calls [`IoSink::handle`] for each decoded io request before
 /// replying to the sender. Unsupported request shapes are still observable by
@@ -88,7 +88,7 @@ pub struct IoHost<M, S: IoSink> {
     pub(crate) self_pid: Pid,
     /// The mailbox owned by the host's self pid.
     pub(crate) mailbox: M,
-    /// The consumer's sink.
+    /// The caller's sink.
     sink: S,
 }
 
@@ -99,7 +99,7 @@ impl<M, S: IoSink> IoHost<M, S> {
     /// The name registration only lets a peer discover the host pid via
     /// `whereis`; it does not route any process's I/O here. OTP resolves I/O
     /// through the per-process `group_leader()` BIF, not a registered name,
-    /// so the consumer must point target processes' group leader at
+    /// so the caller must point target processes' group leader at
     /// [`pid`](Self::pid) on the OTP side (e.g. `erlang:group_leader/2`).
     ///
     /// Generic over any `Sub: NodeSubstrate` whose `Mailbox` is this host's

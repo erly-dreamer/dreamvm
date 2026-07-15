@@ -13,7 +13,7 @@ use crate::error::FleetError;
 /// - `skipped`: peers that were not in `Up` state at survey start; the
 ///   closure was never invoked for them. Each is paired with the
 ///   [`SkipReason`] the pool reported (`Connecting` / `Reconnecting` /
-///   `Failed` / `Removed`), so a consumer can tell a peer still dialing in
+///   `Failed` / `Removed`), so a caller can tell a peer still dialing in
 ///   from one that has exhausted its reconnect budget.
 ///
 /// Distinct outcomes for distinct causes.

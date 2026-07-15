@@ -81,7 +81,7 @@ pub enum MailboxEvent {
     ///   by registered name; the node is the node where the registered
     ///   name was looked up.
     ///
-    /// Pre-typed at the node layer so consumers can pattern-match the
+    /// Pre-typed at the node layer so callers can pattern-match the
     /// two shapes without re-decoding the wire tuple, and re-rendering to
     /// the `Term` for inclusion in the `'DOWN'` 5-tuple stays one
     /// `to_term()` call away.
@@ -154,7 +154,7 @@ impl std::error::Error for MailboxError {}
 /// Handle to a per-pid async message queue. Obtained via `Node::subscribe`.
 ///
 /// `recv().await` waits for the next event. `try_recv()` returns immediately.
-/// `AsyncMailbox` is `Send` but not `Sync`; only one consumer task should
+/// `AsyncMailbox` is `Send` but not `Sync`; only one caller task should
 /// drive a mailbox.
 pub struct AsyncMailbox {
     pub(crate) pid: Pid,
@@ -219,7 +219,7 @@ impl MailboxManager {
 
     /// Create a mailbox subscription for `pid`.
     ///
-    /// Returns the `AsyncMailbox` consumer handle. The corresponding
+    /// Returns the `AsyncMailbox` caller handle. The corresponding
     /// `MailboxSlot` sender is stored internally. The `options.policy` field
     /// is accepted but only `Unbounded` is implemented; bounded-drop
     /// semantics are not wired.
@@ -235,7 +235,7 @@ impl MailboxManager {
         AsyncMailbox { pid, rx }
     }
 
-    /// Remove the mailbox slot for `pid`. The consumer's `AsyncMailbox::recv`
+    /// Remove the mailbox slot for `pid`. The caller's `AsyncMailbox::recv`
     /// will return `Err(Closed)` after the slot is removed.
     ///
     /// Called from `NodeCore::terminate_local` as the final teardown step after

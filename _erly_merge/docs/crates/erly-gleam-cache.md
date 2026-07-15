@@ -26,7 +26,7 @@ Tool builders reach for this crate when they need any of:
   type-system shape without running the Gleam compiler.
 
 The output is a typed `ModuleInterface` value modelling the
-`Module` struct from `schema.capnp`. Consumers read fields
+`Module` struct from `schema.capnp`. Callers read fields
 directly; the crate does no further interpretation (in particular,
 no compile-time type unification, no link-edge resolution, no
 HM type-system inference).
@@ -48,7 +48,7 @@ is this field for" question). Treat the Gleam compiler as the
 authority; do not infer field semantics from the schema name alone.
 
 This crate is **not** a Gleam type-checker. It surfaces the cache's
-declared shape; downstream consumers (a future `erly-types`-shaped
+declared shape; downstream callers (a future `erly-types`-shaped
 crate, a HM unifier, a callgraph builder) interpret that shape.
 
 ## Scope
@@ -67,7 +67,7 @@ pub fn parse(bytes: &[u8]) -> Result<ModuleInterface, GleamCacheError>;
 ```
 
 `SCHEMA_FLOOR` is the vendored minimum Gleam schema version this crate
-understands (matching the pinned Gleam release in `mise.toml`). Consumers
+understands (matching the pinned Gleam release in `mise.toml`). Callers
 can inspect it to determine compatibility before calling `parse`; it is
 also the value the `UnsupportedVersion { crate_schema: SCHEMA_FLOOR, ... }`
 error variant carries when a cache's `required_version` exceeds the floor.
@@ -76,7 +76,7 @@ error variant carries when a cache's `required_version` exceeds the floor.
 Decodes the first Cap'n Proto packed group (the two-word message header)
 and checks: (1) segment count is 1 or 2 (the values observed in real
 caches); (2) segment 0 word count is nonzero and plausible given the
-file's packed size. Consumers run this probe after all other binary-format
+file's packed size. Callers run this probe after all other binary-format
 probes -- Cap'n Proto packed has no unique magic byte. Never panics; no
 allocation. Per ADR 0018.
 
@@ -94,7 +94,7 @@ value is owned and `Send + Sync + 'static`.
 ```text
 pub struct ModuleInterface {
     /// Module name, e.g. `"gleam/option"`. The cache stores the
-    /// Gleam-side path with `/` separators; consumers that need
+    /// Gleam-side path with `/` separators; callers that need
     /// the BEAM-side `gleam@option` form perform the canonical
     /// rewrite themselves.
     pub name: String,
@@ -443,7 +443,7 @@ pub enum GleamCacheError {
 
     /// A union variant in the schema is unset or carries an
     /// out-of-range tag. Surfaces the schema field so a debugging
-    /// consumer can correlate against `schema.capnp`.
+    /// caller can correlate against `schema.capnp`.
     InvalidUnion { schema_node: &'static str },
 }
 ```
@@ -489,7 +489,7 @@ fixtures regenerate against the new version.
   surfaces the cache's declared types; reasoning about them is
   the job of a typing crate (notional `erly-gleam-types` or
   `erly-types`).
-- **Cross-package or cross-language type linking.** A consumer
+- **Cross-package or cross-language type linking.** A caller
   that wants `gleam/result.Result(a, b)` resolved into a
   cross-package type identity does that resolution itself by
   cross-referencing `package`, `module`, and `name`.
@@ -511,24 +511,24 @@ fixtures regenerate against the new version.
   (`shortForm` selects between two valid Gleam syntaxes for the
   same bit-array option) belongs in a presentation layer above
   this crate; the crate carries the raw bool faithfully and
-  leaves the canonical-form decision to the consumer.
+  leaves the canonical-form decision to the caller.
 
 ### Deferred (with engineering reason)
 
 - **Constants graph.** `ValueVariant::ModuleConstant::literal`
   carries the full `Constant` AST including nested record /
   list / bit-array literals. v0.1 surfaces the value shape as
-  declared. A consumer that wants "all constants in the cache,
+  declared. A caller that wants "all constants in the cache,
   flattened" needs a visitor; v0.1 ships the recursive shape
-  and lets the consumer walk it. Engineering reason: visitor
-  patterns are cheap to add when the consumer profile sharpens.
+  and lets the caller walk it. Engineering reason: visitor
+  patterns are cheap to add when the caller profile sharpens.
 - **Variant `inferred_variant` cross-validation.** The
   `Type::App.inferred_variant` field carries an
   `InferredVariant::Inferred(u16)` index that is meaningful
   only when cross-referenced against the type's
   `TypesVariantConstructors`. v0.1 surfaces the index as
   declared; a `resolve_variant(&ModuleInterface, &Type) ->
-  Option<&TypeValueConstructor>` helper lands when a consumer
+  Option<&TypeValueConstructor>` helper lands when a caller
   needs the resolved variant. Engineering reason: the index
   alone is a complete v0.1 surface; the helper is sugar.
 
@@ -596,7 +596,7 @@ follow-on knob if a real fixture exposes a non-default need.
   packed-decode is the dominant cost; the field-walk into
   owned types is allocation-heavy but not algorithmic.
 - Benchmarks: not earned at v0.1. Same posture as the phase-7.5
-  view crates: measurement comes when a consumer surfaces a
+  view crates: measurement comes when a caller surfaces a
   workload the budget needs to be defended against.
 
 ## Test strategy
@@ -643,7 +643,7 @@ workspace deps: cache fields are Gleam-internal identifiers
 locations as byte offsets) that do not map onto `erly-symbols`'
 BEAM-side identity types. A future `ModuleRef::from_gleam_cache_name`
 smart constructor (Open question 2) is where erly-symbols enters
-this surface, when a consumer drives the need. No `unsafe`, no
+this surface, when a caller drives the need. No `unsafe`, no
 panics on user input.
 
 ## Open questions
@@ -661,7 +661,7 @@ panics on user input.
    transformations (e.g. `package` is separate, `name` may be
    `"a/b"` rather than `"a@b"`) that `ModuleRef`'s constructors
    would have to learn. A `ModuleRef::from_gleam_cache_name(&str)`
-   smart constructor lands when a consumer needs the canonical
+   smart constructor lands when a caller needs the canonical
    form.
 3. **`Constant::Var.constructor` recursion.** The schema's
    `Constant::Var` carries a nested `ValueConstructor`, which in

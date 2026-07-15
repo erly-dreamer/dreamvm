@@ -24,9 +24,9 @@ Two BIF methods:
 - `whereis_name(name)` -- `Ok(Some(pid))` when the name is registered,
   `Ok(None)` for `undefined`, typed error for unexpected shapes.
 
-Consumer profile: same as `erly-global` -- cluster topology tools,
+Caller profile: same as `erly-global` -- cluster topology tools,
 name-registry dashboards, distributed debugging aids. The tokio client
-serves the same consumer profile as `erly-global-blocking` but in an
+serves the same caller profile as `erly-global-blocking` but in an
 async runtime context; both clients are available per ADR 0029.
 
 This crate is the tokio client half of the `erly-global` capability
@@ -51,7 +51,7 @@ error type (`GlobalClientError`).
 ### Entry points
 
 - **`GlobalClient::connect(local, peer, cookie, options).await`** --
-  standalone Mode-A consumer per ADR 0022. Performs EPMD lookup + dist
+  standalone Mode-A caller per ADR 0022. Performs EPMD lookup + dist
   handshake via `erly-erldist-tokio`, fabricates the local caller
   identity from the `HandshakeIdentity`, spawns the inner `AsyncClient`
   driver task. Returns `GlobalClient<DistConnection>`.
@@ -64,7 +64,7 @@ error type (`GlobalClientError`).
 - **Node-bound construction** lives on the node crate per ADR 0025 (the
   layer rule prevents this crate at layer 5 from depending on
   `erly-node-tokio` at layer 7). Lands when the first Node-hosted tokio
-  consumer materialises.
+  caller materialises.
 
 ### Async BIF methods
 
@@ -141,7 +141,7 @@ codec's two.
   multi-call interleaving) that the mock cannot exercise faithfully.
 - **Node-bound construction.** Deferred per ADR 0025; lands when
   `erly-node-tokio` reaches the same readiness level as
-  `erly-node-blocking` and a Node-hosted tokio consumer materialises.
+  `erly-node-blocking` and a Node-hosted tokio caller materialises.
 
 ## Definition of done for v0.1
 
@@ -175,7 +175,7 @@ codec's two.
 
 Inherits from `erly-global` (format-crate tier) and from
 `erly-erldist-tokio` (authenticated-peer tier for the connection).
-The tokio client trusts the remote node is one the consumer chose to
+The tokio client trusts the remote node is one the caller chose to
 connect to. Decode errors surface as typed values; no panics on
 malformed replies.
 
@@ -234,7 +234,7 @@ reply is discarded on the driver side.
 1. **Connection re-use across multiple `XClient` families.** A tool
    builder driving cluster-style queries across multiple BIF families
    currently builds one `XClient` per family. A shared-connection
-   abstraction earns its place when a consumer surfaces multi-wrapper
+   abstraction earns its place when a caller surfaces multi-wrapper
    composition; not earned at v0.1.
 
 ## Notes on design choices

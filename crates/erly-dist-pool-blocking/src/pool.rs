@@ -831,7 +831,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// Collects results with `per_peer_timeout` as the per-peer budget.
     ///
     /// The closure receives `(&NodeName, &mut A, &mut Rpc)`. The node name is
-    /// included so consumers can look up per-peer state inside the closure
+    /// included so callers can look up per-peer state inside the closure
     /// without a separate capture map.
     ///
     /// Pool-level errors (timeout, peer gone mid-dispatch) land in
@@ -1105,7 +1105,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         let mut out = std::mem::take(&mut self.pending_events);
         if self.events_dropped_since_drain > 0 {
             let dropped = std::mem::take(&mut self.events_dropped_since_drain);
-            // Prepend the EventsDropped marker as the first event so consumers
+            // Prepend the EventsDropped marker as the first event so callers
             // see the gap before any subsequent events. O(1) with VecDeque.
             out.push_front(PoolEvent::EventsDropped {
                 dropped,

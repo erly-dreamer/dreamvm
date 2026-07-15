@@ -9,7 +9,7 @@ Layer: 8
 The runtime-neutral, substrate-generic core of the `erly-code-host`
 family: a local `code_server` host that responds to peer
 `code:get_object_code/1` queries and the internal `{code_call, Pid, Req}`
-protocol against a consumer-supplied module table, replying through any
+protocol against a caller-supplied module table, replying through any
 `NodeSubstrate`.
 
 **Layer:** 8 (host tier; ADR 0031). Generic over `NodeSubstrate` (layer 6,
@@ -52,7 +52,7 @@ load-bearing"; for code-host it is, for the same two reasons:
    discipline. Both bridges use the same `From<MailboxEvent>` lift to
    `SubstrateEvent`; the dispatch logic in the core is identical on either
    path.
-2. **a BYO-substrate runtime consumes `-core` directly.** The named near-term consumer is a
+2. **a BYO-substrate runtime consumes `-core` directly.** The named near-term caller is a
    BYO cooperative scheduler that implements `NodeSubstrate` on its own VM
    process table (ADR 0034). It must consume the host machinery *without*
    pulling in `erly-node-blocking` or `erly-node-tokio`. Only a node-agnostic
@@ -92,11 +92,11 @@ load-bearing"; for code-host it is, for the same two reasons:
 - `CodeHostEvent::Replied { caller: Pid }` -- surfaced when a `{code_call, ...}`
   message is dispatched and a reply is sent.
 - `CodeHostError<E>` (generic over substrate error): `Substrate(E)`.
-  Consumers wanting to distinguish "code_server already registered" pattern-
+  Callers wanting to distinguish "code_server already registered" pattern-
   match on the typed substrate error (for the shipped nodes,
   `NodeError::NameAlreadyRegistered { name, .. }` with `name ==
   code_server_atom()`); no distinguishable `CodeHostError` variant for it at
-  v0.1 (no consumer has needed the convenience wrapper yet).
+  v0.1 (no caller has needed the convenience wrapper yet).
 
 ## Out of scope
 
@@ -104,7 +104,7 @@ load-bearing"; for code-host it is, for the same two reasons:
 
 - **Dynamic loading / unloading**: OTP's code_server handles `load_module`,
   `purge`, `soft_purge`, `delete`, and the full module-state lifecycle. The
-  host exposes a read-only snapshot table. Trigger: a consumer needing
+  host exposes a read-only snapshot table. Trigger: a caller needing
   hot-load via a custom protocol.
 - **Sticky-directory enforcement**: the read-only table has no replacement
   story; sticky-directory machinery has nothing to gate. Trigger: dynamic
@@ -120,7 +120,7 @@ load-bearing"; for code-host it is, for the same two reasons:
 ### Out of domain
 
 - **Code path / search-path API**: `code:get_path/0`, `code:add_path/1`, etc.
-  operate on filesystem search paths. Filesystem layout is the consumer's
+  operate on filesystem search paths. Filesystem layout is the caller's
   concern; the host does not own a search path.
 - **`code:which/1` semantics**: returns the loaded path or `non_existing` /
   `preloaded` / `cover_compiled`; derivable from the table but not this
@@ -155,7 +155,7 @@ v0.1 ships:
 ## Runtime stance
 
 Sans-io. Substrate-generic via `NodeSubstrate` (ADR 0034). Performs no I/O
-itself; the drive thread is owned by the consumer or bridge. No tokio or
+itself; the drive thread is owned by the caller or bridge. No tokio or
 async-std dependency.
 
 ## Performance budget
@@ -218,7 +218,7 @@ passes the bare reply term to `substrate.reply_gen_call` for tag wrapping.
 `code_server:is_loaded/1` at `code_server.erl:75-79`, bypassing `gen_server`
 entirely. Therefore `{is_loaded, Mod}` has no `handle_call/3` clause and falls
 to the catch-all with no reply on both the code_call and gen_call paths. The
-host stays faithful. Consumers query loaded status via `CodeHost::is_loaded`.
+host stays faithful. Callers query loaded status via `CodeHost::is_loaded`.
 
 ### Charlist filename encoding
 
@@ -241,10 +241,10 @@ invariant).
 
 ## Trust model
 
-Host tier. The host serves a consumer-supplied module table; path and module
-validation is the consumer's concern at table construction time. The host does
+Host tier. The host serves a caller-supplied module table; path and module
+validation is the caller's concern at table construction time. The host does
 not perform filesystem access; it only encodes the pre-loaded bytes the
-consumer supplied.
+caller supplied.
 
 ## Open questions
 

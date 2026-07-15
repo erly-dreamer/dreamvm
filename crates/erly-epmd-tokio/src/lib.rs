@@ -93,7 +93,7 @@ mod error;
 pub use client::{EpmdClient, EpmdRegistration};
 pub use error::{CloseStage, EpmdTokioError, TimeoutStage};
 
-// Re-export wire types so consumers do not need a direct erly-epmd dep.
+// Re-export wire types so callers do not need a direct erly-epmd dep.
 pub use erly_epmd::{
     KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, OUR_DIST_HIGH,
     OUR_DIST_LOW, PortResponse, Protocol, RegisterRequest, RegisterResponse, best_version,

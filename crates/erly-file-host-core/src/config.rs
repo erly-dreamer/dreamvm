@@ -112,7 +112,7 @@ pub struct FileHostConfig {
     /// `delete`, `rename`, ...) all reply `{error, eacces}` without touching
     /// the filesystem.
     ///
-    /// `false` -- write-surface requests are served. The consumer must enable
+    /// `false` -- write-surface requests are served. The caller must enable
     /// this deliberately; a host that writes its own filesystem on peer request
     /// is a capability that should not be on by default.
     pub read_only: bool,

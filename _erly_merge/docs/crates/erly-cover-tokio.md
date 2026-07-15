@@ -209,7 +209,7 @@ coverage mode on the peer is sufficient).
 
 - **Coverage data persistence and reporting.** Presentation is downstream.
 - **Cluster-wide surveys.** In scope as v0.2 work (see *Deferred*).
-- **Code execution / test running.** Consumer's job.
+- **Code execution / test running.** Caller's job.
 - **Logging.** Foundation rule. Errors are typed values.
 - **Salsa.** ADR 0003.
 - **Blocking runtime.** Handled by `erly-cover-blocking`.
@@ -221,21 +221,21 @@ coverage mode on the peer is sufficient).
   cleanup. *Engineering reason:* `erly-anchor-tokio` now ships (v0.1,
   ready); the remaining work is wiring the form-patch rewriter, the
   hot-load sequence, and `AsyncAnchorClient` through the tokio session.
-  Trigger: a consumer needs form-patch coverage (branch coverage, Elixir
+  Trigger: a caller needs form-patch coverage (branch coverage, Elixir
   line coverage, or OTP < 27) over a tokio-based dist connection.
 
 - **`ClusterCoverSession` (multi-peer fan-out).** Fleet-wide async surveys
   via `erly-cluster-fanout`. *Engineering reason:* `erly-anchor-tokio`
   now ships (v0.1, ready), unblocking this work. Remaining: wiring
   `AsyncAnchorClient` into the per-peer cleanup protocol and integrating
-  with `erly-cluster-fanout`'s async fleet session. Trigger: a consumer
+  with `erly-cluster-fanout`'s async fleet session. Trigger: a caller
   needs async cluster-wide coverage surveys.
 
 - **Anchor integration on native path.** `AnchorPolicy::RequireAnchor`
   accepted but does not install an anchor. *Engineering reason:* native
   path cleanup is stateless (stopping coverage mode on the peer suffices;
   there are no counter arrays to purge). The blocking sibling uses anchors
-  primarily for form-patch cleanup. Trigger: a consumer needs
+  primarily for form-patch cleanup. Trigger: a caller needs
   disconnect-safe cleanup of coverage mode on peer crash (today the peer's
   own restart is the recovery path).
 
@@ -251,7 +251,7 @@ coverage mode on the peer is sufficient).
 - **Criterion benchmarks.** Deferred-with-trigger per ADR 0015.
   *Engineering reason:* latency overhead is the driver task + oneshot
   channel (microseconds per call). Measured budget earns its place when a
-  consumer surfaces a latency regression.
+  caller surfaces a latency regression.
 
 ## Definition of done for v0.1
 
@@ -292,7 +292,7 @@ coverage mode on the peer is sufficient).
 
 Same as `erly-cover-blocking`: peer is cookie-authenticated at the dist
 layer. Native-path coverage is tier-2 (mutate-with-risk: changes peer
-counter state but does not load arbitrary code). Consumer accepts that
+counter state but does not load arbitrary code). Caller accepts that
 risk by calling `begin`. Same-access caveat applies.
 
 ## Performance budget
@@ -302,7 +302,7 @@ risk by calling `begin`. Same-access caveat applies.
   per RPC call (microseconds). The async overhead vs blocking is negligible
   compared with the RPC round trip. "Don't be embarrassing" for v0.1.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015. Trigger: a workload
-  where async survey latency dominates a measurable consumer outcome.
+  where async survey latency dominates a measurable caller outcome.
 
 ## Runtime stance
 

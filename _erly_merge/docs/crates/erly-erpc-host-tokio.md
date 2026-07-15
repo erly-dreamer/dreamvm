@@ -9,7 +9,7 @@ Layer: 8
 Local `erpc` participant hosted by `erly-node-tokio`. Async sibling of
 `erly-erpc-host-blocking`. An `ErpcHost` intercepts inbound `SPAWN_REQUEST`
 messages whose MFA is `erpc:execute_call/4`, dispatches the call to a
-consumer-supplied async handler on a tokio task, allocates a local pid for
+caller-supplied async handler on a tokio task, allocates a local pid for
 the spawned process, replies with `SPAWN_REPLY` carrying that pid, and
 delivers the result via `substrate.exit(pid, result_term)`.
 
@@ -35,7 +35,7 @@ for the protocol contract.
 - `DEFAULT_REPLY_CHANNEL_CAPACITY: usize = 1024`
   -- the default capacity for the bounded results channel.
 - `handler_fn: Fn(ErpcCall) -> Fut + Send + Sync + 'static` with
-  `Fut: Future<Output = Term> + Send + 'static` -- the consumer's async call
+  `Fut: Future<Output = Term> + Send + 'static` -- the caller's async call
   handler. Panics inside the handler are caught and translated to the OTP
   `{Ref, error, erpc_panic, [{M, F, A, []}]}` exit shape (the single synthetic
   stack frame OTP's `trim_stack/4` guarantees; never an empty stack).
@@ -77,12 +77,12 @@ for the protocol contract.
 #### Out of domain
 
 - **Built-in handler-registry / dispatch table**: the host is intentionally a
-  single `Fn(ErpcCall) -> Fut` dispatch. Consumers that want to route by MFA
+  single `Fn(ErpcCall) -> Fut` dispatch. Callers that want to route by MFA
   build their own dispatch inside the handler; the host does not impose a
   registry shape.
 - **OTP `erpc_server`-style supervised lifecycle**: the host has no
-  supervision tree; the consumer owns the lifecycle.
-- **Task ownership of the drive loop**: consumers drive from their async loop,
+  supervision tree; the caller owns the lifecycle.
+- **Task ownership of the drive loop**: callers drive from their async loop,
   calling `handle_node_events` / `drain_results` from their own
   `tokio::select!` / `loop { node.substrate().await; ... }` structure.
 
@@ -108,8 +108,8 @@ The reply channel is bounded. A handler task awaits delivery of its result into
 the channel when it is full -- this is the back-pressure point. In normal
 operation `drain_results` empties the channel every loop iteration; back-pressure
 only engages when the drive loop is stalled. The bounded channel prevents
-unbounded result accumulation when the consumer is slow, which mirrors the
-blocking sibling's natural back-pressure via `crossbeam::bounded`. Consumers
+unbounded result accumulation when the caller is slow, which mirrors the
+blocking sibling's natural back-pressure via `crossbeam::bounded`. Callers
 that need a different bound pass a custom capacity to
 `build_with_reply_channel_capacity`.
 
@@ -186,9 +186,9 @@ is what lets one `ErpcHost` type serve any `NodeSubstrate` implementor.
 
 ### Drive loop uses `Node::substrate().await`
 
-The consumer awaits `node.substrate().await` once per iteration to acquire a
+The caller awaits `node.substrate().await` once per iteration to acquire a
 `NodeSubstrateGuard`, then calls `handle_node_events` and `drain_results` on
-the guard. The `await` is in the consumer's loop; `handle_event` is sync.
+the guard. The `await` is in the caller's loop; `handle_event` is sync.
 
 ### Generic over `NodeSubstrate`
 
@@ -209,7 +209,7 @@ host delegates task lifecycle to the tokio runtime.
 ### Async handler signature
 
 `F: Fn(ErpcCall) -> Fut + Send + Sync + 'static` with
-`Fut: Future<Output = Term> + Send + 'static`. This lets the consumer hold
+`Fut: Future<Output = Term> + Send + 'static`. This lets the caller hold
 async state (e.g., a tokio mutex on a shared dispatch table, an async database
 client) without bouncing off a dispatch thread.
 

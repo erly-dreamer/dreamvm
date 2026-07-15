@@ -107,7 +107,7 @@ pub use client::ProcessInfoClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::ProcessInfoClientError;
 
-// Re-export the sans-io sibling's typed shapes so live-client consumers
+// Re-export the sans-io sibling's typed shapes so live-client callers
 // do not need a second dep just to name `ProcessInfo`, `Item`, etc.
 // Per ADR 0017's API-stability commitment the surface matches the
 // pre-split `erly-process-info`.
@@ -118,6 +118,6 @@ pub use erly_process_info::{
     TermDescription,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;

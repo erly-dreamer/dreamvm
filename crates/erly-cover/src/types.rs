@@ -12,7 +12,7 @@ use erly_symbols::Atom;
 /// `FileDecl` items when a file is the concatenation of several
 /// exports or when a re-export of imported data round-trips through
 /// `cover_server`. The parser preserves whatever ordering the file
-/// carries; consumers that want a flat `{module -> bumps}` view
+/// carries; callers that want a flat `{module -> bumps}` view
 /// aggregate themselves.
 #[derive(Debug, Clone)]
 pub struct CoverData {
@@ -26,13 +26,13 @@ pub struct CoverData {
 impl CoverData {
     /// Construct a [`CoverData`] from a pre-built item list.
     ///
-    /// Used by consumer-side composition: merging several coverage
+    /// Used by caller-side composition: merging several coverage
     /// exports into one in-memory aggregate, building an enriched
     /// view for diff or analysis, and constructing fixtures in
     /// tests without round-tripping through the framing parser.
     ///
     /// The result carries no [`Path`]: it did not come from a file.
-    /// Consumers reading the path with [`CoverData::path`] must
+    /// Callers reading the path with [`CoverData::path`] must
     /// handle the `None` case.
     ///
     /// This is **not** a write path. The crate is read-only: there

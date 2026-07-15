@@ -119,7 +119,7 @@ impl Default for TlsAcceptOptions {
                 ),
                 // Default to TLS 1.2 only, matching OTP `inet_tls_dist`
                 // `dist_defaults/1` (OTP >= 26: `[tlsv1.2]` only) and the
-                // blocking sibling. Consumers wanting TLS 1.3 build their own
+                // blocking sibling. Callers wanting TLS 1.3 build their own
                 // `TlsServerConfig` and set `allowed_versions` explicitly.
                 allowed_versions: vec![&rustls::version::TLS12],
                 ocsp_response: None,
@@ -180,7 +180,7 @@ impl TlsDistListener {
     /// [`HandshakeIdentity`] (the TLS analogue of the plaintext
     /// `erly-erldist-tokio` behaviour), so every accepted connection advertises
     /// it and `TlsDistConnection::local_creation` reflects it. This accessor
-    /// exposes the same value for a consumer minting local pids/ports/refs.
+    /// exposes the same value for a caller minting local pids/ports/refs.
     /// Mirrors OTP's `net_kernel:set_node(Node, Creation)` ->
     /// `erlang:setnode(Node, Creation)` (`lib/kernel/src/net_kernel.erl`).
     pub fn creation(&self) -> u32 {

@@ -9,7 +9,7 @@
 //!
 //! ## Quick start
 //!
-//! Most consumers use a per-family wrapper, which embeds a
+//! Most callers use a per-family wrapper, which embeds a
 //! [`BlockingClient`] and adds typed query methods on top. Reach for this
 //! crate directly only when you are writing a new wrapper or driving an
 //! ad-hoc RPC by hand.
@@ -113,12 +113,12 @@
 //! Blocking. Each [`BlockingClient::run_rpc`] blocks the calling thread
 //! until the reply arrives, the per-call timeout expires (default
 //! [`DEFAULT_RPC_TIMEOUT`]), or the dist channel closes. I/O happens
-//! inside the consumer-supplied adapter; this crate only orchestrates
+//! inside the caller-supplied adapter; this crate only orchestrates
 //! the poll / drain / send sequence. Std-only; no tokio or async-std.
 //!
 //! Drives one call to completion per `run_rpc`. Multiplexing several
 //! in-flight calls, or interleaving ordinary message processing with
-//! RPC completion, is the consumer's job between calls.
+//! RPC completion, is the caller's job between calls.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

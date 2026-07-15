@@ -25,7 +25,7 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// The closure is `FnOnce() -> R` rather than `FnOnce(&mut A) -> R`.
     /// The session holds the adapter borrow for its lifetime; handing a
     /// second `&mut A` into the closure would require aliased mutable
-    /// borrows. Consumers that need adapter access during the measured
+    /// borrows. Callers that need adapter access during the measured
     /// window should use `begin` + `end` directly.
     pub fn between<F, R>(
         rpc: &'a mut erly_rpc::Rpc,

@@ -70,7 +70,7 @@ pub enum CoverError {
     /// breaking-change decision and surfaces this typed error
     /// rather than parsing the legacy shape.
     ///
-    /// Consumers needing OTP 26 coverage data must run them through
+    /// Callers needing OTP 26 coverage data must run them through
     /// `cover:export/2` on OTP 26 itself; erly-cover does not
     /// bridge the format.
     #[error(

@@ -162,7 +162,7 @@ pub fn classify(event: SubstrateEvent) -> Dispatch {
         }
 
         // A gen_server is not a spawn host; an inbound SPAWN_REQUEST is the erpc
-        // host's concern (the consumer routes it there, not here). A gen_server
+        // host's concern (the caller routes it there, not here). A gen_server
         // has no reply path for it, so ignore it rather than synthesising a bogus
         // handle_info message it could not answer.
         SubstrateEvent::SpawnRequest { .. } => Dispatch::Ignore,
@@ -196,7 +196,7 @@ pub fn outcome_from_call_reply<St>(reply: CallReply<St>, envelope: GenCallEnvelo
             state,
         },
         CallReply::Defer { envelope: _, state } => {
-            // Consumer holds the envelope; the driver does not reply.
+            // Caller holds the envelope; the driver does not reply.
             Outcome::Continue(state)
         }
         CallReply::DeferTimeout {
@@ -204,7 +204,7 @@ pub fn outcome_from_call_reply<St>(reply: CallReply<St>, envelope: GenCallEnvelo
             state,
             after_ms,
         } => {
-            // Consumer holds the envelope; the driver does not reply, but arms
+            // Caller holds the envelope; the driver does not reply, but arms
             // the requested receive-timeout.
             Outcome::ContinueTimeout { state, after_ms }
         }
@@ -395,7 +395,7 @@ pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueA
 ///    so init is kept synchronous.
 /// 3. Compute the init receive-timeout via [`GenServer::init_timeout`] (OTP's
 ///    `{ok, State, Timeout}`) and hand `(mailbox, state, pid, init_timeout)` to
-///    `thread_fn` for the consumer to drive. A convenience driver arms
+///    `thread_fn` for the caller to drive. A convenience driver arms
 ///    `init_timeout` before its first mailbox wait.
 ///
 /// **`init` return shape:** `Result<State, Term>` collapses OTP's five init

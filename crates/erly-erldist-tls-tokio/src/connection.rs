@@ -257,7 +257,7 @@ impl TlsDistState {
     }
 
     /// Drain `event_queue`, counting ticks and emitting `TickReceived`
-    /// lifecycle events for each. Returns the consumer-visible events.
+    /// lifecycle events for each. Returns the caller-visible events.
     ///
     /// Used by `poll` so that ticks arriving via the remainder path (pipelined
     /// bytes after the final handshake frame, pushed into `event_queue` by
@@ -271,7 +271,7 @@ impl TlsDistState {
                 DistEvent::Tick => {
                     self.ticks_received += 1;
                     self.push_lifecycle(DistConnectionEvent::TickReceived);
-                    // Ticks are not surfaced to the consumer.
+                    // Ticks are not surfaced to the caller.
                 }
                 other => {
                     if matches!(other, DistEvent::Closed { .. }) {
@@ -559,7 +559,7 @@ impl TlsDistConnection {
             Err(source) => {
                 let reason = if tick_was_idle {
                     // Thread the typed transport error into the variant so
-                    // consumers see the cause at event-emission time.
+                    // callers see the cause at event-emission time.
                     NodeDownReason::SendNetTickFailed {
                         source: std::sync::Arc::new(source),
                     }
@@ -610,7 +610,7 @@ impl TlsDistConnection {
 impl Drop for TlsDistConnection {
     fn drop(&mut self) {
         // Synchronous drop: just take the stream and let the OS close it.
-        // Consumers that want a clean close should call `.close().await`.
+        // Callers that want a clean close should call `.close().await`.
         self.tls_stream.take();
     }
 }
@@ -745,7 +745,7 @@ impl AsyncAdapter for TlsDistConnection {
                 // NetTickTimeout paths. OTP's dist_util.erl:con_loop surfaces
                 // all disconnection reasons as nodedown signals regardless of
                 // cause (connection_closed reason per NodeDownReason docs).
-                // Consumers matching Ok(events) for DistEvent::Closed missed
+                // Callers matching Ok(events) for DistEvent::Closed missed
                 // BadFrame-originated closures before this fix.
                 DistEvent::BadFrame { .. } => {
                     let events = self
@@ -756,7 +756,7 @@ impl AsyncAdapter for TlsDistConnection {
                 DistEvent::Tick => {
                     self.state.ticks_received += 1;
                     self.state.push_lifecycle(DistConnectionEvent::TickReceived);
-                    // Ticks are not surfaced to the consumer.
+                    // Ticks are not surfaced to the caller.
                 }
                 other => {
                     if matches!(other, DistEvent::Closed { .. }) {
@@ -1061,10 +1061,10 @@ mod tests {
 
         let out = state.drain_event_queue_counted();
 
-        // Ticks are consumed (not surfaced to the consumer).
+        // Ticks are consumed (not surfaced to the caller).
         assert!(
             out.is_empty(),
-            "Tick must not be surfaced to consumer; got: {out:?}"
+            "Tick must not be surfaced to caller; got: {out:?}"
         );
         assert_eq!(state.ticks_received, 1, "tick must be counted after drain");
 
@@ -1116,7 +1116,7 @@ mod tests {
         );
     }
 
-    /// F-0003: non-tick events in `event_queue` are surfaced to the consumer
+    /// F-0003: non-tick events in `event_queue` are surfaced to the caller
     /// and counted as `messages_received`.
     #[test]
     fn message_in_event_queue_is_surfaced_on_drain() {
@@ -1147,7 +1147,7 @@ mod tests {
         assert_eq!(state.messages_received, 0);
 
         let out = state.drain_event_queue_counted();
-        assert_eq!(out.len(), 1, "message must be surfaced to consumer");
+        assert_eq!(out.len(), 1, "message must be surfaced to caller");
         assert_eq!(state.messages_received, 1);
     }
 

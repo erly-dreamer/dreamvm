@@ -33,7 +33,7 @@
 //!
 //! Each tool lays out source directories and build artefacts differently.
 //! This crate reads the marker files and reports the conventional
-//! locations so a consumer does not need to know each tool's quirks.
+//! locations so a caller does not need to know each tool's quirks.
 //!
 //! # Entry points
 //!
@@ -63,7 +63,7 @@
 //! Detection is heuristic: build configuration files are read as text and
 //! scanned for known shapes. Config that computes values dynamically (a
 //! `mix.exs` that calls functions to build its `deps/0` list, a
-//! `rebar.config` that uses macros) is not evaluated. Consumers that need
+//! `rebar.config` that uses macros) is not evaluated. Callers that need
 //! exact resolution of such configs should use `erly-project-probe`.
 
 #![forbid(unsafe_code)]

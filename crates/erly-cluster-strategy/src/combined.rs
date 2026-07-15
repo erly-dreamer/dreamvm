@@ -14,7 +14,7 @@ use crate::{DiscoveryError, DiscoveryStrategy, DiscoveryUpdate, diff_sets};
 /// The common shape this serves is a static bootstrap list *plus* a dynamic
 /// source (DNS-discovered pods, EPMD names): the bootstrap nodes seed the
 /// cluster while the dynamic strategy adds peers as they come up, with one
-/// poll surface instead of the consumer merging diffs by hand.
+/// poll surface instead of the caller merging diffs by hand.
 ///
 /// # Membership and diffing
 ///
@@ -36,8 +36,8 @@ use crate::{DiscoveryError, DiscoveryStrategy, DiscoveryUpdate, diff_sets};
 /// reachable on the next interval. The trade-off is deliberate: a
 /// *persistently* failing inner keeps contributing its last-known peers
 /// until it recovers, favouring membership stability over promptly
-/// dropping nodes a source can no longer confirm (the consumer's pool
-/// liveness handles genuinely-dead peers). A consumer that wants
+/// dropping nodes a source can no longer confirm (the caller's pool
+/// liveness handles genuinely-dead peers). A caller that wants
 /// prompt-drop-on-failure composes the strategies itself instead.
 ///
 /// `steady` is reported only when every inner polled successfully *and*

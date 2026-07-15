@@ -2,7 +2,7 @@
 //!
 //! Install an [`AsyncAnchorClient`] on a connected BEAM peer with a list of
 //! typed [`CleanupAction`]s. When the distribution channel drops for any
-//! reason (consumer crash, network break, orderly shutdown), a companion
+//! reason (caller crash, network break, orderly shutdown), a companion
 //! process on the peer detects the loss via `erlang:monitor_node/2` and runs
 //! the registered actions.
 //!
@@ -107,21 +107,21 @@ mod error;
 pub use client::AsyncAnchorClient;
 pub use error::AnchorTokioClientError;
 
-// Re-export OrphanState so consumers see the full vocabulary from one crate.
+// Re-export OrphanState so callers see the full vocabulary from one crate.
 pub use erly_anchor::{
     ActionCountOverflow, ActionFailure, CleanupAction, CompanionError, MIN_COMPANION_VERSION,
     OrphanState, TermDescription, min_cleanup_timeout,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
-// Re-export `Status` so consumers can match on `NodeDown { status, .. }`
+// Re-export `Status` so callers can match on `NodeDown { status, .. }`
 // without adding `erly-rpc` as a direct dep.
 pub use erly_rpc::Status;

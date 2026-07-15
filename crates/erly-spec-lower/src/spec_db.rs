@@ -56,7 +56,7 @@ pub struct LoweredClause {
 /// bodies. The bodies are registered into the caller's [`TypeCtx`] as a
 /// side effect of [`lower_spec_db`] (the ctx body table owns them for
 /// resolution); they are *also* surfaced in [`LoweredSpecs::type_bodies`]
-/// for a consumer that re-emits the lowered types into a *different* ctx.
+/// for a caller that re-emits the lowered types into a *different* ctx.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoweredSpecs {
     /// Lowered `-spec` declarations, keyed by the function they specify.
@@ -65,9 +65,9 @@ pub struct LoweredSpecs {
     pub callbacks: BTreeMap<FunctionRef, LoweredSpec>,
     /// Lowered local `-type` / `-opaque` bodies, in declaration order.
     ///
-    /// A consumer that lowers and uses types in the same ctx can ignore
+    /// A caller that lowers and uses types in the same ctx can ignore
     /// this: the lattice resolves references through the ctx body table
-    /// that [`lower_spec_db`] populates. The vec is for a consumer that
+    /// that [`lower_spec_db`] populates. The vec is for a caller that
     /// lowers types in one ctx and re-emits them into another: re-emit
     /// each transparent body as a `define_body` registration, and skip
     /// opaque bodies (they stay nominal outside their defining module).
@@ -76,7 +76,7 @@ pub struct LoweredSpecs {
 
 /// A single lowered local type body: its [`TypeRef`], type-parameter
 /// arity, the lowered body [`Type`], and whether it was declared
-/// `-opaque` (a re-emitting consumer skips opaque bodies, since they
+/// `-opaque` (a re-emitting caller skips opaque bodies, since they
 /// stay nominal outside their defining module).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoweredTypeBody {
@@ -85,7 +85,7 @@ pub struct LoweredTypeBody {
     /// Type-parameter arity (the number of `Param`s the body is over).
     pub arity: usize,
     /// The original parameter names, in declaration order (`Param(i)` maps to
-    /// `param_names[i]`). Consumers re-emitting type bodies into a new
+    /// `param_names[i]`). Callers re-emitting type bodies into a new
     /// `TypeCtx` (e.g. the stdlib generator) need the original names to
     /// preserve human-readable parameter identifiers.
     pub param_names: Vec<Atom>,
@@ -885,7 +885,7 @@ mod tests {
             .expect("handle body present");
         assert!(handle.opaque, "-opaque is flagged opaque");
 
-        // The surfaced body is the lowered Type a re-emitting consumer
+        // The surfaced body is the lowered Type a re-emitting caller
         // reconstructs: both resolve to integer() here.
         assert!(is_subtype(&ctx, alias.body, ctx.integer()));
         assert!(is_subtype(&ctx, ctx.integer(), alias.body));

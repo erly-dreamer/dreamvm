@@ -7,7 +7,7 @@ Layer: 8
 `erly-genserver-core` is the runtime-neutral core of the `erly-genserver`
 family: the substrate-generic `gen_server`-style callback model for
 Rust-side BEAM processes. It is the crate a bring-your-own-runtime
-consumer  links directly; `erly-genserver-blocking` and
+caller  links directly; `erly-genserver-blocking` and
 `erly-genserver-tokio` are thin bridges that wire it onto the two shipped
 node runtimes.
 
@@ -29,7 +29,7 @@ It is **never bound to a concrete `Node`**.
 ## What this crate is
 
 The OTP `gen_server` callback model, expressed sans-io over the
-`NodeSubstrate` seam. A consumer implements the sync [`GenServer`] trait
+`NodeSubstrate` seam. A caller implements the sync [`GenServer`] trait
 (this crate) or the async `AsyncGenServer` trait (`erly-genserver-tokio`)
 and the core threads each inbound `SubstrateEvent` through the callbacks.
 
@@ -97,7 +97,7 @@ duplicates ~70 lines of semantic logic across the sync and async
 siblings -- and a sibling differential catches *drift* but the
 `cross_substrate` test only exercises the sync surface, so async-vs-sync
 mapping drift would go untested. Extracting them is not premature
-abstraction: there is a real second consumer (tokio), a third on the way
+abstraction: there is a real second caller (tokio), a third on the way
 , and a concrete drift hazard. The `Dispatch` sum type names the
 model ("which callback, with what").
 
@@ -200,7 +200,7 @@ pub use erly_node_substrate::SystemMessage;
   gen_server.erl:2328-2334, :2373-2388). What remains deferred is the rest of
   OTP's action type (`gen_server.erl:678-744`): the **named** timeout
   `{timeout, T, Msg}` (a custom message rather than the
-  atom `timeout`, plus the `{abs, Bool}` option). Trigger: a consumer needing
+  atom `timeout`, plus the `{abs, Bool}` option). Trigger: a caller needing
   a named/absolute timeout distinct from the plain receive-timeout.
 
 - **Extended `init` return shapes (stop vs error).** OTP's
@@ -212,7 +212,7 @@ pub use erly_node_substrate::SystemMessage;
   bare `Result<State, Term>`). What remains collapsed is the failure side:
   `Err(reason)` still folds `{stop, Reason}` and `{error, Reason}` into one
   branch, and the distinction matters for supervisor restart accounting.
-  Trigger: a consumer needing to distinguish init-time stop from init-time
+  Trigger: a caller needing to distinguish init-time stop from init-time
   error for correct supervisor restart semantics.
 
 ## ADR-0008 oracle posture
@@ -220,7 +220,7 @@ pub use erly_node_substrate::SystemMessage;
 **N/A** (no wire format or protocol at this tier).
 
 genserver-core is a pure callback-dispatch state machine: it routes
-inbound `SubstrateEvent`s to consumer callbacks, maps reply variants to
+inbound `SubstrateEvent`s to caller callbacks, maps reply variants to
 outcomes, and applies outcomes through the substrate seam. The
 `'$gen_call'` / `sys:` wire decoding lives in `erly-node-substrate`
 (which carries the ADR 0008 discipline at its tier). There is no remote

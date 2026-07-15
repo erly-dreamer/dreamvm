@@ -6,7 +6,7 @@
 //! [`StubSubstrate`](crate::StubSubstrate)) provides one, wiring its
 //! own mailbox read API into the normalized [`Observed`] vocabulary.
 //! Because the orphan rule forbids a foreign crate's test from
-//! implementing this trait for a foreign node type, consumers wrap
+//! implementing this trait for a foreign node type, callers wrap
 //! their node in a local newtype and implement it there (see each
 //! node crate's `tests/conformance.rs`).
 

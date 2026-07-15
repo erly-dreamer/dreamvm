@@ -68,7 +68,7 @@ pub enum LoadOutcome {
 /// `code:load_file/1` differs in that it returns `not_purged` when both slots
 /// are occupied, checked by slot occupancy alone (not holder count) per
 /// `finish_loading_1`'s guard `curr.code_hdr && old.code_hdr`
-/// (`beam_bif_load.c:446`). Consumers predicting `code:load_file/1` outcomes
+/// (`beam_bif_load.c:446`). Callers predicting `code:load_file/1` outcomes
 /// should gate on [`is_safe_to_load_file`](crate::is_safe_to_load_file), not
 /// [`is_safe_to_load`](crate::is_safe_to_load). The latter is holder-aware and
 /// appropriate for auto-purging load paths such as `code:load_binary/3`.
@@ -131,7 +131,7 @@ pub fn would_load(
                 // occupies the old slot would violate the CurrentEqualsOld
                 // invariant. Under the label-as-identity contract this is
                 // treated as AlreadyCurrent -- the version is present, just
-                // in the old slot. Consumers that need to distinguish same-
+                // in the old slot. Callers that need to distinguish same-
                 // label reloads should soft-purge the old slot first.
                 if v_old == &new_version {
                     return (snap.clone(), LoadOutcome::AlreadyCurrent);

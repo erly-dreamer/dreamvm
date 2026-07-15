@@ -36,7 +36,7 @@ pub struct TtbMetadata {
     /// record in the `.ti` file produces one entry. OTP's
     /// `ttb:prepare/1` (`ttb.erl:1645`) applies last-wins semantics
     /// ("The last definition for a Pid will overwrite any previous
-    /// definitions"); consumers that need to reproduce that behaviour
+    /// definitions"); callers that need to reproduce that behaviour
     /// should keep only the last entry per `Pid`.
     pub pid_info: Vec<(Pid, PidInfo)>,
 }

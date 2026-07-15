@@ -140,7 +140,7 @@ pub use types::{
 /// Semi-public internals for `erly-cover-tokio` to reuse native-path parse
 /// helpers without duplicating them.
 ///
-/// Production consumers should not depend on this module: shape and signatures
+/// Production callers should not depend on this module: shape and signatures
 /// may change without notice.
 #[doc(hidden)]
 pub mod _internals {

@@ -3,11 +3,11 @@
 //! A *branch node* is an AST construct whose arms are mutually-exclusive
 //! control-flow targets: `case`, `if`, `receive`, `try` (of / catch arms),
 //! and the two lambda forms (`fun` and named `fun`). Each arm is a
-//! [`Clause`](erly_erl_ast::Clause); coverage and tracing consumers key on
+//! [`Clause`](erly_erl_ast::Clause); coverage and tracing callers key on
 //! the arm's identity within its branch node.
 //!
 //! These types are the contract between the `Instrument` pass (which emits
-//! one counter site per arm of every branch node) and downstream consumers
+//! one counter site per arm of every branch node) and downstream callers
 //! such as `erly-cover-blocking`, which re-exports [`BranchLabel`].
 
 /// What kind of branch node an instrumented arm belongs to.
@@ -46,7 +46,7 @@ pub enum BranchKind {
     Maybe,
 }
 
-/// What kind of branch arm a coverage/tracing consumer is looking at.
+/// What kind of branch arm a coverage/tracing caller is looking at.
 ///
 /// Only `Clause` is emitted. The canonical coverage pipeline runs
 /// [`DesugarBooleanOps`](crate::DesugarBooleanOps) first, so

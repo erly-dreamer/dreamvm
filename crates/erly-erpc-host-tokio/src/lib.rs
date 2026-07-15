@@ -1,7 +1,7 @@
 //! Answer inbound `erpc:call` requests from a tokio-driven Rust node.
 //!
 //! [`ErpcHost`] reacts to inbound spawn-request events whose MFA is
-//! `erpc:execute_call/4`, runs the consumer's async future on the tokio
+//! `erpc:execute_call/4`, runs the caller's async future on the tokio
 //! runtime, and replies over the OTP erpc wire protocol: a local pid is
 //! allocated and reported as `Accepted`, then the call result is delivered as
 //! `exit(pid, {Ref, return, ReturnValue})` for the caller's `erpc:call` to

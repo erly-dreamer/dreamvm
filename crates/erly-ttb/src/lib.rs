@@ -82,7 +82,7 @@
 //! ## Related crates
 //!
 //! - [`erly_trace_events`]: decodes the per-node binary trace files
-//!   this crate reads. [`TraceEvent`] is re-exported so most consumers
+//!   this crate reads. [`TraceEvent`] is re-exported so most callers
 //!   do not need a direct dependency.
 //! - `erly-etf`: decodes the Erlang external terms inside `.ti`
 //!   frames.
@@ -115,6 +115,6 @@ pub use integrity::{
 pub use metadata::{PidInfo, TtbMetadata, parse_metadata};
 pub use session::{NodeEntry, NodeTraceEvent, TtbSession, open};
 
-// Re-export the core trace-event type so consumers do not need to
+// Re-export the core trace-event type so callers do not need to
 // pull in erly-trace-events directly.
 pub use erly_trace_events::TraceEvent;

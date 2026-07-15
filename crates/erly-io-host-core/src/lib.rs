@@ -52,7 +52,7 @@
 //! runtime. The [`erly_node_substrate::NodeSubstrate`] trait supplies the
 //! primitives the host needs (spawn a local pid, register a name, send a
 //! message). The blocking and tokio crates provide concrete substrates; a
-//! consumer with a custom runtime implements the trait once and gets the
+//! caller with a custom runtime implements the trait once and gets the
 //! host with no porting effort.
 //!
 //! ## Main types

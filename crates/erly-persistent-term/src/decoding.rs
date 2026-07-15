@@ -191,7 +191,7 @@ fn is_badarg_exit(term: &Term) -> bool {
 /// directly: `get/2` never raises `badarg`, so there is no EXIT envelope
 /// to distinguish. A user-stored value whose shape is exactly `{badrpc, _}`
 /// (a 2-tuple whose first element is the atom `badrpc`) would be
-/// misclassified as an RPC error. Consumers storing arbitrary user data
+/// misclassified as an RPC error. Callers storing arbitrary user data
 /// should be aware that the badrpc envelope is structurally
 /// indistinguishable from a stored value of the same shape.
 ///

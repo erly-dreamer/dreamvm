@@ -82,7 +82,7 @@
 //! ## Runtime stance and limitations
 //!
 //! Sans-io: no sockets, no runtime, no threads, no I/O. Random
-//! access over large files is served by the consumer mmap'ing the
+//! access over large files is served by the caller mmap'ing the
 //! file and passing a slice.
 //!
 //! Read-only. The crate never writes, locks, or modifies a DETS

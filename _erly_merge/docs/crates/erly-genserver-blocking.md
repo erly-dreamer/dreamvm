@@ -21,7 +21,7 @@ for `run_drive_loop` and `handle_node_event`), `erly-node-substrate`
 
 `erly-genserver-blocking` is a thin convenience layer. It adds two concrete
 pieces on top of the substrate-generic model and re-exports the full
-`erly-genserver-core` surface so consumers need only one dependency:
+`erly-genserver-core` surface so callers need only one dependency:
 
 - **`run_drive_loop`** -- the blocking convenience driver that owns the wait
   (`Mailbox::recv`) against `erly-node-blocking`'s `Node`. Each iteration calls
@@ -29,13 +29,13 @@ pieces on top of the substrate-generic model and re-exports the full
   events through the gen_server callbacks, then `Mailbox::recv(10ms)` for the
   next inbound message. Without the `poll` step, no I/O is driven and
   `SubstrateEvent::NodeUp` / `NodeDown` dispatch arms are unreachable.
-- **`handle_node_event`** -- the per-event BYO-loop helper for consumers that
+- **`handle_node_event`** -- the per-event BYO-loop helper for callers that
   drive the poll loop themselves.
 
 The substrate-generic gen_server model (the `GenServer` trait, reply enums,
 `dispatch_event`, `apply_outcome`, `spawn_genserver`, `classify` and the
 `outcome_from_*` mappers, `Outcome`, `ApplyResult`, `GenServerError`) lives in
-`erly-genserver-core`. A bring-your-own-runtime consumer  links
+`erly-genserver-core`. A bring-your-own-runtime caller  links
 `erly-genserver-core` directly; `erly-genserver-tokio` is the async sibling.
 
 ---
@@ -83,7 +83,7 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
   applied outcome's `ContinueTimeout` arms the next timer. **`Node` hosts no
   timer engine**, so any timeout return (init or callback) panics loud at the
   arm rather than being silently dropped -- the leg is usable only on a
-  timer-hosting substrate (the consumer's wheel), which drives its own loop over the
+  timer-hosting substrate (the caller's wheel), which drives its own loop over the
   same core primitives. Returns when a `Stop` reply fires or the mailbox is
   killed; on kill, `terminate` receives the killed mailbox's real exit reason
   (`shutdown`,
@@ -119,7 +119,7 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
     substrate-neutral `reason` term is dropped, matching `net_kernel`'s
     `monitor_nodes` default).
 - Default `handle_sys` returns `SysReply::Ignore` (the peer's `sys:` call
-  times out); consumers override to answer `sys:get_state`, `sys:get_status`,
+  times out); callers override to answer `sys:get_state`, `sys:get_status`,
   etc.
 - Default `terminate` is a no-op.
 - `GenServerError<E>`: `Substrate(E)` (the substrate's typed error from the
@@ -148,13 +148,13 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
   related machinery, not the per-process callback surface. A Rust-side
   gen_server does not reload its own Rust code while running.
 - **Thread ownership**: `spawn_genserver` does not own or spawn threads. The
-  consumer-supplied `thread_fn` decides where the drive loop runs (current
+  caller-supplied `thread_fn` decides where the drive loop runs (current
   thread, a dedicated worker, a thread pool). This preserves the project's
-  "the runtime is the consumer's" discipline (`erly-node-blocking` owns no
+  "the runtime is the caller's" discipline (`erly-node-blocking` owns no
   executor; gen_server inherits).
 - **Trap-exit policy ownership**: `spawn_genserver` is core-owned and uses
   `G::trap_exit()` when creating the local mailbox. The blocking bridge does
-  not add a second runtime-specific override; consumers choose by overriding
+  not add a second runtime-specific override; callers choose by overriding
   the callback default or by spawning a custom mailbox directly.
 
 #### Deferred (with engineering reason)
@@ -162,31 +162,31 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
 - **Non-`process` monitor type tags**: the 5-tuple `'DOWN'` always stamps
   `process` as the type. OTP also emits `port` and `time_offset` monitor
   downs; wiring those requires `MailboxEvent::MonitorDown` to carry the monitor
-  type from `erly-node-blocking`. Trigger: a consumer monitoring ports or the
+  type from `erly-node-blocking`. Trigger: a caller monitoring ports or the
   time offset.
 - **Panic-to-exit translation**: callbacks that panic currently unwind the
   worker thread; the pid's mailbox becomes dead-letter and peer-side links fire
   a DOWN/EXIT with reason `killed`. OTP gen_server traps the callback exception
   and exits with `{Reason, Stack}`. Adding `catch_unwind` around each callback
   dispatch is mechanical but requires deciding the exit-reason shape
-  (`{erlang_error, Reason}` vs `killed` vs other); deferred until a consumer
+  (`{erlang_error, Reason}` vs `killed` vs other); deferred until a caller
   needs structured callback panics for supervisor restart classification.
 - **`continue` callback**: OTP added `{noreply, State, {continue, Term}}` and a
   `handle_continue/2` callback for fire-and-forget post-init work in OTP 21.
-  Trigger: a consumer porting an Elixir / Erlang gen_server that uses
+  Trigger: a caller porting an Elixir / Erlang gen_server that uses
   `handle_continue`.
 - **`format_status/1`**: OTP gen_servers customise `sys:get_status` output via
   `format_status/1`. The current `handle_sys` surface delegates the entire reply
-  term to the consumer, so formatting can be done by hand inside `handle_sys`.
-  A dedicated callback earns its place once a consumer wants the OTP-standard
-  split. Trigger: a consumer that wants `sys:get_status` output to match OTP's
+  term to the caller, so formatting can be done by hand inside `handle_sys`.
+  A dedicated callback earns its place once a caller wants the OTP-standard
+  split. Trigger: a caller that wants `sys:get_status` output to match OTP's
   exact shape without writing the dispatch by hand.
 - **Automatic name unregistration on stop**: when the drive loop exits via a
   `Stop` reply, the pid's mailbox closes but the registered name stays bound to
-  the now-dead pid. Consumers that need auto-unregister should call
+  the now-dead pid. Callers that need auto-unregister should call
   `node.unregister_name(name)` from `terminate`. Threading the name into the
   drive loop is straightforward but requires a stable choice for what to do when
-  `terminate` panics; deferred until a consumer asks.
+  `terminate` panics; deferred until a caller asks.
 
 ---
 

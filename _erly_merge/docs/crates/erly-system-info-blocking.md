@@ -30,7 +30,7 @@ group-leader handling, test strategy).
 - `SystemInfoClient::with_adapter(adapter, rpc, peer_info)` --
   ADR-0024 constructor for sharing an existing adapter across
   multiple BIF families or wiring a non-default transport (TLS,
-  bespoke). Bypasses `connect` when the consumer already holds
+  bespoke). Bypasses `connect` when the caller already holds
   an authenticated adapter + Rpc; useful for multi-family
   wrappers that chain several client constructors on a single
   connection. Also the entry point tests use to drive the
@@ -43,7 +43,7 @@ group-leader handling, test strategy).
   `Node::start_system_info_blocking` borrows a real local pid from
   the Node's `ProcessRegistry`, wires this client to the
   Node-owned adapter, and returns `(SystemInfoClient, Pid)` so
-  the consumer can `recv` on the mailbox. See *Identity
+  the caller can `recv` on the mailbox. See *Identity
   sources* below.
 - Typed methods: `system_info`, `system_info_many`,
   `statistics`, `memory`, `memory_one`, `nodes`,
@@ -74,14 +74,14 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   peer, serves only as the originator-slot value the wire
   format demands, and inherits the `block_call` Gleader
   divergence (see `docs/by-design.md`). Mode-A initiator-only
-  consumers with no `erly-node-blocking` use this path. This is the
+  callers with no `erly-node-blocking` use this path. This is the
   only constructor shipping today.
 
 - **Node-bound** (`Node::start_system_info_blocking`, **shipped**;
-  hosted on `erly-node-blocking` per ADR 0025). When a consumer is
+  hosted on `erly-node-blocking` per ADR 0025). When a caller is
   running a `erly_node_blocking::Node`, the Node-bound constructor
   borrows a real local pid from the Node's `ProcessRegistry`,
-  binds this client to it, and returns the pid to the consumer
+  binds this client to it, and returns the pid to the caller
   so they can `recv` on the mailbox. Reply routing lands in a
   real mailbox;
   `group_leader: self_pid` becomes meaningful (IO arrives as

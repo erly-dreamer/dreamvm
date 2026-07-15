@@ -1,7 +1,7 @@
 //! Public data types for `erly-project`.
 //!
 //! All types are plain data (`Send + Sync + 'static`). No live handles,
-//! no async, no salsa. Consumers read these values and drive their own I/O.
+//! no async, no salsa. Callers read these values and drive their own I/O.
 
 use std::path::PathBuf;
 
@@ -54,7 +54,7 @@ pub struct Dep {
     ///
     /// This crate reports declared shape, not resolved shape, so `root` is
     /// always `None` on values returned by [`crate::detect`]. The field is
-    /// retained because consumers that resolve (driving a build, reading
+    /// retained because callers that resolve (driving a build, reading
     /// `deps/` or `_build/.../lib/`) populate it on the values they hand
     /// onward, and a uniform `Dep` shape across declared and resolved use
     /// avoids a parallel type.
@@ -117,7 +117,7 @@ pub struct SourceRoot {
 ///
 /// The crate constructs each `BeamDir` from the app name without
 /// verifying disk state, so the path is reported even when nothing has
-/// been built there yet. Consumers that watch for new build artefacts
+/// been built there yet. Callers that watch for new build artefacts
 /// need a target path before the first build runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeamDir {

@@ -34,7 +34,7 @@ use crate::types::{
 ///   in two cases: `simple_one_for_one` supervisors use it automatically
 ///   as a sentinel, and standard supervisors may use it when a child spec
 ///   sets `id := undefined`. From the wire alone these are indistinguishable;
-///   consumers needing to distinguish them should query the supervisor's
+///   callers needing to distinguish them should query the supervisor's
 ///   `restart_strategy` separately.
 /// - `Child` is decoded as [`ChildState`]: `pid()` -> `Pid(p)`,
 ///   `restarting` atom -> `Restarting`, `undefined` atom -> `Undefined`.

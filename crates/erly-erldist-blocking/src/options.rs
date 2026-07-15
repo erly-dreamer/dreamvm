@@ -291,7 +291,7 @@ pub enum AcceptDecision {
     /// a status byte on the wire so the initiator learns *why* it was
     /// rejected, whereas `already_pending` just disappears.
     ///
-    /// A consumer returns this when it wants OTP's silent-close semantics
+    /// A caller returns this when it wants OTP's silent-close semantics
     /// (e.g. it is already mid-handshake with the same peer on another
     /// socket and wants the duplicate to vanish exactly as OTP would).
     ///

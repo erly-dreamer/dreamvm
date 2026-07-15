@@ -46,7 +46,7 @@ pub enum Status {
     ///
     /// A failed remote call surfaces here as `{badrpc, _}` (OTP's
     /// `rpcify_exception` at `rpc.erl:540-563`). The discrimination
-    /// between success and failure belongs in the consumer's reply
+    /// between success and failure belongs in the caller's reply
     /// parser, not in the state machine.
     Ready(Term),
     /// The `PendingId` was either never issued or has already been
@@ -103,7 +103,7 @@ impl ErpcReply {
     ///
     /// Note: the `result_ref` embedded in the tuple is NOT validated here.
     /// Validation happens inside [`Rpc::on_event`] when the pending entry is
-    /// resolved; by the time the consumer calls `parse`, the ref has already
+    /// resolved; by the time the caller calls `parse`, the ref has already
     /// been verified.
     pub fn parse(reason: &Term) -> ErpcReply {
         let Term::Tuple(elems) = reason else {
@@ -232,7 +232,7 @@ enum PendingEntry {
         #[allow(dead_code)]
         worker: Pid,
     },
-    /// A reply arrived and is queued for the consumer to poll.
+    /// A reply arrived and is queued for the caller to poll.
     Ready {
         /// The reply term. For the legacy path this is the gen_server reply.
         /// For erpc this is the raw exit reason from the `MonitorPExit`.
@@ -259,7 +259,7 @@ static NEXT_RPC_INSTANCE: AtomicU64 = AtomicU64::new(0);
 /// or spawn-request-reference correlation.
 ///
 /// The state machine owns no sockets, no timers, and no runtime. The
-/// consumer drives the underlying [`erly_erldist::Connection`] (typically
+/// caller drives the underlying [`erly_erldist::Connection`] (typically
 /// via `erly-erldist-blocking` or `erly-erldist-tokio`) and feeds the
 /// resulting dist events to [`Rpc::on_event`].
 #[derive(Debug)]
@@ -348,7 +348,7 @@ pub struct Rpc {
     /// one via `_with_gleader`. When `None`, the slot falls back to
     /// `self_pid` (the historical default).
     ///
-    /// Consumers typically set this to the peer-side `user` group pid
+    /// Callers typically set this to the peer-side `user` group pid
     /// (obtained via `erlang:whereis(user)` once at session start) so
     /// that peer-side BIFs which capture or inherit `group_leader()`
     /// route their IO to a real, responsive process. Without this, a
@@ -363,14 +363,14 @@ pub struct Rpc {
 
     /// `Some(reason)` once the underlying transport has emitted a
     /// `DistEvent::Closed`. Set inside [`Rpc::on_event`] and never cleared
-    /// (the `Rpc` is single-use: the consumer drops it and reconnects).
+    /// (the `Rpc` is single-use: the caller drops it and reconnects).
     ///
     /// Driver loops check [`Rpc::close_reason`] before sending a fresh
     /// request so subsequent calls on a once-closed connection surface
     /// the same `NodeDown` shape as the call that first observed the close.
     /// Without this, the first post-close call would surface as an
     /// adapter-error `Closed` while the call that observed the close
-    /// surfaced as `NodeDown`, breaking any consumer matching on
+    /// surfaced as `NodeDown`, breaking any caller matching on
     /// `NodeDown` to drive reconnection logic.
     close_reason: Option<NodeDownReason>,
 }
@@ -579,7 +579,7 @@ impl Rpc {
     /// io server) or, when unset, falls back to `self_pid` (the
     /// synthesised originator). See [`Rpc::set_default_gleader`] for the
     /// full rationale and the failure modes the default protects against.
-    /// Consumers that need IO routed back to a local process can use
+    /// Callers that need IO routed back to a local process can use
     /// [`Rpc::block_call_with_gleader`] with a real local pid, mirroring
     /// the [`Rpc::call_with_gleader`] / [`Rpc::call`] split.
     ///
@@ -1156,7 +1156,7 @@ impl Rpc {
     /// `NodeDown`-shaped error carrying this reason rather than routing
     /// through an adapter-error path. That keeps the post-close error
     /// shape consistent across the call that first observed the close
-    /// and every call after it, so consumers matching on `NodeDown` to
+    /// and every call after it, so callers matching on `NodeDown` to
     /// trigger reconnection logic see every post-close call.
     pub fn close_reason(&self) -> Option<&NodeDownReason> {
         self.close_reason.as_ref()
@@ -1217,7 +1217,7 @@ impl Rpc {
 
     /// The synthesised local pid the state machine claims on the wire.
     ///
-    /// Exposed so consumers (and tests) can confirm the pid the state
+    /// Exposed so callers (and tests) can confirm the pid the state
     /// machine is using; not generally needed for normal call/cast/poll
     /// flow.
     pub fn self_pid(&self) -> &Pid {

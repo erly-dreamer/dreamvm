@@ -51,7 +51,7 @@ pub enum InstrumentClientError {
     },
 
     /// `{{ok, Term}}` reply could not be decoded by `erly-instrument`.
-    /// Wraps the upstream error so the consumer can match on the
+    /// Wraps the upstream error so the caller can match on the
     /// underlying decode failure.
     #[error("decode failed for {call}: {source}")]
     Decode {

@@ -17,7 +17,7 @@ carries. These are the typed output of a live coverage capture
 It exists so the model lives at a low tier, separate from the live client
 that produces it. A renderer or analyzer consumes the model without depending
 on `erly-cover-blocking` (tier 7) and dragging its dist / RPC / anchor
-stack into a consumer that only reads on-disk `.coverdata` or renders a
+stack into a caller that only reads on-disk `.coverdata` or renders a
 snapshot it was handed. This is the same "factor the shared shape so each
 piece stays focused" move as the `-sync` / `-salsa` adapter crates.
 
@@ -29,7 +29,7 @@ renderers / analyzers read.
 
 `erly-cover-blocking` **re-exports every type defined here** (`pub use
 erly_cover_types::{...}` in its `types` module), so its public surface is
-unchanged by the relocation and existing consumers that name
+unchanged by the relocation and existing callers that name
 `erly_cover_blocking::CoverageSnapshot` continue to compile.
 
 ### Public surface
@@ -59,9 +59,9 @@ and `BranchKind` are `Clone + Copy` in `erly-erl-rewrite`).
 - **The on-disk `.coverdata` shape** (`CoverData`, `Bump`). That is
   `erly-cover`'s domain: a different representation of coverage (file
   bumps, with source paths) that renderers normalise alongside the snapshot.
-- **Serialization.** No `serde` derive at v0.1; no consumer needs to
+- **Serialization.** No `serde` derive at v0.1; no caller needs to
   serialize the snapshot model yet (the renderers consume it in-process).
-  Add behind an optional feature per ADR 0014 when a consumer surfaces.
+  Add behind an optional feature per ADR 0014 when a caller surfaces.
 
 ## Definition of done for v0.1
 
@@ -69,7 +69,7 @@ and `BranchKind` are `Clone + Copy` in `erly-erl-rewrite`).
   moved verbatim from `erly-cover-blocking`.
 - `erly-cover-blocking` re-exports them; its tests pass unchanged.
 - The model is usable without the live client stack; renderer/analyzer crates
-  are deferred consumers and do not need to exist for v0.1 readiness.
+  are deferred callers and do not need to exist for v0.1 readiness.
 - Layer 4 registered in `crates/xtask/src/main.rs`; `just preflight` green.
 
 ## Trust model / performance / runtime stance
@@ -83,13 +83,13 @@ concerns.
 Smoke tests in `src/lib.rs` verify that new fields compile and are accessible
 via `Debug` formatting. The types are exercised substantively by
 `erly-cover-blocking` (which fills them). Renderer/analyzer crates are deferred
-consumers.
+callers.
 
 ## Notes on design choices
 
 - **Why a separate crate rather than folding into `erly-cover`.** The
   snapshot model needs `erly-erl-rewrite` (for `BranchLabel`), which would
-  push `erly-cover` (a tier-3 on-disk format parser with many consumers) up
+  push `erly-cover` (a tier-3 on-disk format parser with many callers) up
   a tier and add an AST-rewriter dependency to a format crate. A focused
   types crate keeps `erly-cover` lean and gives the model a home that both
   the live capturer and the renderers can reach without a tier inversion.

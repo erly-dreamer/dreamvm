@@ -343,7 +343,7 @@ fn metadata_to_file_info(
             // device files (file.hrl: "Only valid for character devices on
             // Unix"), which the boot path never touches. A faithful split for
             // device nodes would use st_rdev (`meta.rdev()`) -- deferred until a
-            // consumer serves them; verify the exact prim_file mapping against
+            // caller serves them; verify the exact prim_file mapping against
             // OTP source before relying on it.
             meta.dev(),
             0u64,

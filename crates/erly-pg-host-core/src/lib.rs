@@ -54,7 +54,7 @@
 //! specific runtime. The [`erly_node_substrate::NodeSubstrate`] trait
 //! supplies the primitives the host needs (spawn a local pid, send to a
 //! pid, monitor a pid, register a name). The blocking and tokio crates
-//! provide concrete substrate implementations; a BYO-runtime consumer
+//! provide concrete substrate implementations; a BYO-runtime caller
 //! implements the trait once and gets the `pg` host with no runtime
 //! porting effort.
 //!
@@ -93,7 +93,7 @@
 //! monitoring, and name registration. Both the OTP 29 `data_publisher`
 //! wire form (version 1) and the OTP 23-28 legacy form (version 0) are
 //! supported, negotiated per peer at `discover` time. The host owns no
-//! task; the consumer drives it by feeding substrate events into
+//! task; the caller drives it by feeding substrate events into
 //! [`PgHost::handle_event`] from their loop.
 
 #![forbid(unsafe_code)]

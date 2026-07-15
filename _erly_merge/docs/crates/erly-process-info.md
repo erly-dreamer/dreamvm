@@ -32,7 +32,7 @@ typed reply shapes (`ProcessInfo`, `Mfa`, `MfaLocation`,
 codec error type `ProcessInfoError`. Pure functions over
 `erly_etf::Term`; no I/O, no connection management.
 
-Two consumer profiles compose against this surface:
+Two caller profiles compose against this surface:
 
 - **Blocking**: `erly-process-info-blocking::ProcessInfoClient` owns a
   `erly-erldist-blocking` adapter, calls these encoders,
@@ -46,7 +46,7 @@ Two consumer profiles compose against this surface:
 
 ADR 0017 split this crate from a previously-conflated shape
 (codec + live client in one layer-5 crate) so the sans-io
-property of consumers like `erly-cluster` is preserved by
+property of callers like `erly-cluster` is preserved by
 construction at the dep-graph level.
 
 References:
@@ -316,7 +316,7 @@ hardening.
 ## Performance budget
 
 - **Workload.** Encoder + decoder calls are microseconds.
-  Live consumers may issue thousands of `process_info` calls
+  Live callers may issue thousands of `process_info` calls
   per session; per-call work scales with the requested item
   set.
 - **Budget.** "Don't be embarrassing." Per-item dispatch is a

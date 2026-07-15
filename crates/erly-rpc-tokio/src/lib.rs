@@ -8,7 +8,7 @@
 //!
 //! ## Quick start
 //!
-//! Most consumers use a per-family async wrapper (`erly-supervisor-tokio`,
+//! Most callers use a per-family async wrapper (`erly-supervisor-tokio`,
 //! `erly-net-kernel-tokio`, ...) which embeds an [`AsyncClient`] and adds
 //! typed query methods. Use this crate directly when writing a new wrapper
 //! or driving an ad-hoc RPC by hand.
@@ -97,7 +97,7 @@
 //!
 //! - `erly-rpc` - the sans-io codec this crate drives. Use it directly
 //!   with your own runtime if you are not on tokio.
-//! - `erly-rpc-blocking` - the blocking sibling, for std-only consumers.
+//! - `erly-rpc-blocking` - the blocking sibling, for std-only callers.
 //! - `erly-erldist-tokio` - the default [`AsyncAdapter`] (`DistConnection`)
 //!   this crate drives over.
 //! - Per-family async wrappers (`erly-supervisor-tokio`,
@@ -128,7 +128,7 @@ pub use driver::{
 };
 pub use error::{ClosedReason, DriveError};
 
-// Re-export the core types consumers need so they don't also have to depend on
+// Re-export the core types callers need so they don't also have to depend on
 // erly-rpc / erly-erldist directly for the driver tier.
 pub use erly_erldist::AsyncAdapter;
 pub use erly_rpc::{PendingId, Rpc, RpcEnvelope, Status};

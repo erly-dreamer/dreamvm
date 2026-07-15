@@ -78,7 +78,7 @@
 //! out. There is no async runtime, no logging, and no caching: outcomes are
 //! typed values the caller folds into their own event loop.
 //!
-//! [`FleetSession`] borrows the pool mutably and is `!Sync`; a consumer that
+//! [`FleetSession`] borrows the pool mutably and is `!Sync`; a caller that
 //! wants concurrent surveys wraps the pool in `Mutex<Pool<A>>` and rebuilds a
 //! [`FleetSession`] per access. The surface is read-only; fleet-wide mutation
 //! is out of scope.
@@ -98,7 +98,7 @@ pub use partition::PartitionView;
 pub use result::FleetResult;
 pub use session::FleetSession;
 
-// Re-exports of types that appear in the public surface, so consumers
+// Re-exports of types that appear in the public surface, so callers
 // pattern-matching `FleetResult::skipped` / `PartitionView` / `FleetError`
 // can name them without adding a direct dependency on the originating crate.
 pub use erly_dist_pool_blocking::SkipReason;

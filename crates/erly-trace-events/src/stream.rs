@@ -10,7 +10,7 @@
 //!   find the next plausible frame header. The caller should treat the
 //!   gap as a timing discontinuity (missing events, unknown duration).
 //!
-//! **`Error` vs `Corruption`**: the distinction matters to consumers:
+//! **`Error` vs `Corruption`**: the distinction matters to callers:
 //!
 //! - `Error` means the frame header was valid and the body was fully
 //!   present, but the bytes inside did not decode into a recognised
@@ -18,7 +18,7 @@
 //! - `Corruption` means the framing itself was broken (truncated
 //!   header, truncated body, or unknown op byte). An unknown number of
 //!   bytes between the error point and the next found header may
-//!   contain events we will never see. The consumer should reset any
+//!   contain events we will never see. The caller should reset any
 //!   per-process accumulated state.
 
 use crate::error::TraceError;

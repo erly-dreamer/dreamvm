@@ -237,7 +237,7 @@ foreign substrates interact with the outcome directly via
 - `count_children() -> ChildCounts` -- `specs`, `workers`, `supervisors`,
   `active`. Matches OTP `supervisor:count_children/1`.
 - `take_events() -> Vec<SupervisorEvent>` -- drain accumulated observability
-  events. Call after each drive step. The crate does not log; consumers
+  events. Call after each drive step. The crate does not log; callers
   observe lifecycle points via this event stream.
 - `self_pid() -> &Pid` -- the supervisor's own local pid.
 - `mailbox() -> &mut M` -- the supervisor's own mailbox, for the bridge's
@@ -260,7 +260,7 @@ bridges to synthesise the exit reason when a `MailboxEvent::Killed` is
 received: the supervisor's own process was killed (received an untrappable
 `kill` signal), so the exit reason is `kill` per OTP semantics. Lives in
 the core so both the blocking and tokio bridges can share it without
-depending on each other. Consumers outside the host family that need the
+depending on each other. Callers outside the host family that need the
 `kill` atom as a `Term` may use it, but the type is intentionally minimal;
 it is not a general OTP-atom utility.
 
@@ -283,7 +283,7 @@ canonical `erly-symbols` / `erly-etf` types.
 
 Events within a single `handle_event` or `drive_retries` call are in causal
 order. Terminal events are pushed before the corresponding `Err` is returned
-so the consumer sees them even if they match only on `Ok(())`.
+so the caller sees them even if they match only on `Ok(())`.
 
 #### `SupervisorHostError<E>`
 
@@ -305,9 +305,9 @@ stringified.
 | `SimpleOneForOneUnsupported { operation }` | `restart_child` or `delete_child` by id on `SimpleOneForOne`. |
 | `InvalidChildSpec { reason }` | Rejected `significant` / `auto_shutdown` combination (`supervisor.erl:2080-2083`, `2207-2210`). |
 | `TerminationInProgress` | Mutating op called while a termination sequence is in flight. |
-| `AutoShutdownTriggered` | `auto_shutdown` policy fired. Consumer tears the tree down. |
+| `AutoShutdownTriggered` | `auto_shutdown` policy fired. Caller tears the tree down. |
 | `SupervisorTerminated { reason }` | The supervisor's own mailbox died (the supervisor pid received a non-trapped exit signal). Surfaced by the bridges from `handle_mailbox_event` / `drive_pending` on `MailboxEvent::Killed` or a closed mailbox. The core itself never raises this -- it is a bridge-only outcome but the variant lives on the core's error enum so both bridges share it. |
-| `MissingStarter { child_id }` | Bridge invariant violation: core queued a restart for a child whose start closure is no longer in the bridge's starter map. Surfaced instead of panicking; signals a bridge bug (`drain_pending_starts` / `reconcile_starters` out of sync), not a consumer error. |
+| `MissingStarter { child_id }` | Bridge invariant violation: core queued a restart for a child whose start closure is no longer in the bridge's starter map. Surfaced instead of panicking; signals a bridge bug (`drain_pending_starts` / `reconcile_starters` out of sync), not a caller error. |
 
 #### Idle precondition on mutating ops
 
@@ -327,7 +327,7 @@ enforcement (`docs/stewardship/resilience.md`).
 
 #### Out of domain
 
-- **No thread or task ownership.** Consumers drive from their own poll loop
+- **No thread or task ownership.** Callers drive from their own poll loop
   or async task (the host-crate model is driver-supplied).
 - **No distributed supervisor.** `SupervisorHost` is local-node only.
 - **No `which_children` pid liveness verification.** The pid returned is
@@ -354,8 +354,8 @@ enforcement (`docs/stewardship/resilience.md`).
 #### Deferred (with engineering reason)
 
 - **No `sys:` message handling** at the supervisor level. Requires a
-  dedicated sys-message handler or the genserver path. No consumer need has
-  materialised; deferred until a consumer drives the design.
+  dedicated sys-message handler or the genserver path. No caller need has
+  materialised; deferred until a caller drives the design.
 
 ---
 

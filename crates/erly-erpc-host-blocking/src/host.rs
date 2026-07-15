@@ -1,5 +1,5 @@
 //! The [`ErpcHost`] handle: answers inbound `erpc:call` spawn requests by
-//! dispatching consumer closures on a crossbeam thread pool and replying
+//! dispatching caller closures on a crossbeam thread pool and replying
 //! through the [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam.
 
 use std::sync::{Arc, Mutex};
@@ -35,7 +35,7 @@ struct WorkItem {
 /// Answers inbound `erpc:call` requests, generic over the substrate.
 ///
 /// `ErpcHost` reacts to [`SubstrateEvent::SpawnRequest`] events whose MFA is
-/// `erpc:execute_call/4`, dispatches the consumer's closure on a crossbeam
+/// `erpc:execute_call/4`, dispatches the caller's closure on a crossbeam
 /// worker thread, and replies via the OTP erpc wire protocol:
 ///
 /// 1. `SpawnResponse::Accepted { pid }` -- a local pid allocated for the
@@ -51,7 +51,7 @@ struct WorkItem {
 /// Every inbound `SPAWN_REQUEST` surfaces to the host as a
 /// [`SubstrateEvent::SpawnRequest`]; there is no synchronous spawn-handler
 /// callback to install. The host decides accept or refuse inside the
-/// consumer's event loop and replies by request ref.
+/// caller's event loop and replies by request ref.
 ///
 /// # Drive loop
 ///
@@ -272,7 +272,7 @@ impl ErpcHost {
 // Public event type
 // ---------------------------------------------------------------------------
 
-/// An event surfaced to the consumer's drive loop by [`ErpcHost`].
+/// An event surfaced to the caller's drive loop by [`ErpcHost`].
 #[derive(Debug)]
 pub enum ErpcEvent {
     /// The thread pool shut down; the pending request could not be dispatched.

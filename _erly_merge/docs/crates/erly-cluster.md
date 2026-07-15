@@ -17,13 +17,13 @@ introspection APIs (`erlang:process_info/2`, `application:
 which_applications/0`, `ets:all/0` + `ets:info/2`, `erlang:
 statistics/1`, `erlang:memory/0`, ...) and decodes the replies
 into typed values rooted in `erly-symbols`. Sans-io: every
-operation is a `(DistMessage, ReplyParser)` pair; the consumer
+operation is a `(DistMessage, ReplyParser)` pair; the caller
 threads them through whichever `erly-erldist` adapter they
 prefer. No transport, no runtime, no state beyond what each
 `rpc:call` carries.
 
 This is the *toolkit* layer for cluster introspection tools.
-This scope doc declares the v0.1 surface that consumers
+This scope doc declares the v0.1 surface that callers
 exercise; ergonomics surface from real tool use.
 
 Reference: `erts/preloaded/src/erlang.erl` (process_info,
@@ -99,7 +99,7 @@ pub fn <verb>(
 ) -> Result<(PendingId, DistMessage, ReplyParser), ClusterError>;
 ```
 
-The consumer:
+The caller:
 1. Calls the cluster-side verb to get the triple.
 2. Sends the `DistMessage` over their connection.
 3. Polls until `Rpc::poll(pending_id)` is `Ready(reply)`.
@@ -107,8 +107,8 @@ The consumer:
    result.
 
 The triple-return shape keeps every operation sans-io and
-adapter-agnostic. A consumer using `erly-erldist-blocking`
-wires it into a 5-line helper; an async consumer wires it into
+adapter-agnostic. A caller using `erly-erldist-blocking`
+wires it into a 5-line helper; an async caller wires it into
 their event loop the same way. The `Session` ergonomics layer
 (below) collapses the four steps into one method for the
 synchronous case.
@@ -160,7 +160,7 @@ parameterized `DictionaryKey(Term)` is excluded). The default set:
 
 The full OTP-supported `Item` set (`erlang.erl:8348-8386`) is
 larger than the curated default. `ProcessInfoKeys::all()` covers
-every unit variant; consumers reach for it when they want a
+every unit variant; callers reach for it when they want a
 firehose view, but the per-key shapes for several variants are
 size-unsafe or require dedicated parsers. Items in the full set
 but not the default:
@@ -177,7 +177,7 @@ but not the default:
   `suspending`.
 
 The curated 23-key default covers a standard top-N process view.
-A consumer wanting `initial_call` or `parent` constructs its own
+A caller wanting `initial_call` or `parent` constructs its own
 `ProcessInfoKeys` set rather than waiting for the default to
 grow; the typed surface accepts every documented variant.
 
@@ -270,7 +270,7 @@ by-design, not an oversight.
 `Session::supervision_tree` issues one `which_children/1` call
 against the requested supervisor and returns the immediate
 children. Recursing into `ChildKind::Supervisor` children is a
-deferred follow-on (Open question 3); today consumers that want
+deferred follow-on (Open question 3); today callers that want
 the full tree drive the recursion themselves on the typed
 result. A batched single-round-trip walk via a
 companion-side helper is the natural follow-on once the walk
@@ -480,7 +480,7 @@ preloaded modules, or `Path(String)` for file-system modules).
 version), or `Removed` (the module's beam file no longer exists).
 
 `ModuleEntry`, `ModuleSource`, and `ModuleStatus` are re-exported from
-`erly-code` so consumers of `erly-cluster` do not need to add `erly-code`
+`erly-code` so callers of `erly-cluster` do not need to add `erly-code`
 as a direct dependency for the common introspection case.
 
 **Rationale for inline placement.** Two thin wrappers that delegate their
@@ -564,7 +564,7 @@ The `Adapter` trait lives in `erly-erldist` (sans-io tier) and
 is re-exported here. The canonical
 `impl Adapter for erly_erldist_blocking::DistConnection` lives
 in `erly-erldist-blocking` next to the type it impls;
-consumers wanting the blocking shape add that crate as their
+callers wanting the blocking shape add that crate as their
 own dep. Cluster stays runtime-agnostic at the trait level
 without pulling in `erly-erldist-blocking`'s I/O machinery.
 
@@ -690,7 +690,7 @@ decoded terms.
   `code:which/1` (per-module source-path lookup) is a
   tool-builder-facing in-domain query that would follow the
   same delegation pattern to `erly-code`; deferred until a
-  consumer surfaces it (the current `code` submodule is
+  caller surfaces it (the current `code` submodule is
   complete and production-ready without it).
 - **Mutation operations.** `erlang:exit/2`,
   `erlang:suspend_process/1`, `code:purge/1`,
@@ -728,7 +728,7 @@ decoded terms.
   This crate stays single-adapter and single-peer; see the
   scope docs for the composition shape.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002;
-  consumers pick their adapter. `erly-cluster-salsa` (an
+  callers pick their adapter. `erly-cluster-salsa` (an
   incremental-cache layer over cluster queries) is a focused
   adapter-style crate that ships when its scope doc is nailed
   down. This crate stays sans-io and `Send + Sync + 'static`.
@@ -926,7 +926,7 @@ trait and the `DistMessage` / `DistEvent` types), and the
 sans-io codec siblings `erly-app-runtime`, `erly-process-
 info`, `erly-system-info`, `erly-net-kernel`, and
 `erly-global`. The canonical `impl Adapter for
-DistConnection` lives in `erly-erldist-blocking`; consumers
+DistConnection` lives in `erly-erldist-blocking`; callers
 wanting that wiring add the crate as their own dep. Cluster
 itself stays runtime-agnostic at the trait level. Nothing in
 the dependency closure transitively pulls
@@ -950,7 +950,7 @@ One shape note worth surfacing explicitly: from OTP 28 onward
 maps (e.g. `max_heap_size`) rather than plain integers. The
 parser preserves these verbatim in the
 `Vec<(Atom, Term)>` payload, so the shape is forwarded to the
-caller as-is across the pinned OTP range; consumers that need
+caller as-is across the pinned OTP range; callers that need
 to introspect specific keys do so on the typed `Term`.
 
 ## Open questions
@@ -959,7 +959,7 @@ to introspect specific keys do so on the typed `Term`.
    scope via `erly_companion:ets_first_keys/2`. Same
    operator-deployment story as `erly-anchor`.*
 2. **Trace event streaming.** Deferred. See Out of scope.
-   Trigger: a consumer surfaces the need.
+   Trigger: a caller surfaces the need.
 3. **`Session::supervision_tree` walk strategy.** v0.1 walks
    the tree depth-first issuing one
    `supervisor:which_children/1` per node. A cluster with
@@ -979,7 +979,7 @@ to introspect specific keys do so on the typed `Term`.
 5. **Per-call timeout vs per-session timeout.**
    `Session::<verb>` takes `timeout: Duration` per call. A
    per-session default (with per-call override) is more
-   ergonomic for long-running tools. Lands when a consumer
+   ergonomic for long-running tools. Lands when a caller
    surfaces the need.
 6. ~~**`TermDescription` list / map / binary lengths optional.**~~
    *Resolved: codec siblings now carry counts; mapping fns
@@ -1014,16 +1014,16 @@ Three load-bearing decisions:
 
 - **Triple-return `(PendingId, DistMessage, ReplyParser)`,
   not a `Future`-shaped or callback-shaped API.** The triple
-  is the minimal sans-io shape; consumers pick how to drive
+  is the minimal sans-io shape; callers pick how to drive
   the round trip. The `Session` layer collapses it for the
   common synchronous case. A future-shaped API would force a
   runtime; a callback-shaped one would entangle ownership.
 - **Per-key typing for `process_info` (and friends), not a
   generic `HashMap<Atom, Term>`.** The keys are a documented,
-  bounded set; typing them lets consumers `match` on the
+  bounded set; typing them lets callers `match` on the
   `ProcessInfo` struct without atom-equality dance. The cost
   is one struct definition per OTP key family; the benefit is
-  every consumer skipping that work.
+  every caller skipping that work.
 - **`Session` separate from the bare submodule API, not a
   monolith.** Tools that need to multiplex trace events with
   RPC calls cannot use `Session` (it owns the adapter); they

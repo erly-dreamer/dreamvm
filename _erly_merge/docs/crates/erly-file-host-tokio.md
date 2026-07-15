@@ -16,7 +16,7 @@ Layer: 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 
 - A concrete **`FileHost` type alias** over
   `erly_file_host_core::FileHost<erly_node_tokio::AsyncMailbox>`, hiding the
-  mailbox type parameter from consumers.
+  mailbox type parameter from callers.
 - An async **`handle_mailbox_event`** helper that decodes inbound messages,
   acquires the node's `NodeSubstrateGuard`, and dispatches to
   [`FileHost::handle_event`].
@@ -71,7 +71,7 @@ covered by `erly-file-host-core`'s round-trip tests.
 
 Open question 2 from `erly-file-host-core.md`: the tokio bridge is the
 natural home for an optional `spawn_blocking` offload for `std::fs` calls
-(behind a `FileHostConfig` knob). Deferred-with-trigger: a consumer profile
+(behind a `FileHostConfig` knob). Deferred-with-trigger: a caller profile
 where drive-thread file I/O is measurable.
 
 ## Definition of done
@@ -137,7 +137,7 @@ Tokio-runtime bridge over `erly-file-host-core`. Currently inherits sync
 
 ### Deferred (with engineering reason)
 
-- **`spawn_blocking` file-I/O offload** -- deferred-with-trigger: a consumer
+- **`spawn_blocking` file-I/O offload** -- deferred-with-trigger: a caller
   profile where drive-thread file I/O is measurable. Lands here when triggered.
   See Open question 2 in `erly-file-host-core.md`.
 

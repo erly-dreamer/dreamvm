@@ -18,7 +18,7 @@ in `~/github/erlang/otp/lib/edoc/src/edoc_tags.erl`.
 The crate is a *scanner*, not a *renderer*. It deliberately
 does NOT:
 
-- Parse XHTML / Markdown bodies (consumer choice).
+- Parse XHTML / Markdown bodies (caller choice).
 - Expand `{@module}` / `{@link}` / `{@version}` macros (those
   are EDoc-specific rendering decisions).
 - Re-parse `@spec` / `@type` tag bodies into typed shapes
@@ -52,7 +52,7 @@ References:
   - `aliases/1` line 109-111 -- the alias table.
 - `~/github/erlang/otp/lib/edoc/src/edoc_extract.erl` --
   reference for how OTP correlates tag blocks with forms;
-  v0.1 leaves correlation to consumers.
+  v0.1 leaves correlation to callers.
 - `~/github/erlang/otp/lib/edoc/doc/guides/chapter.md` --
   the EDoc user guide; tag semantics described there.
 
@@ -75,7 +75,7 @@ pub fn probe(source: &str) -> bool;
 pub struct DocSections {
     /// Each contiguous comment block that contained at least
     /// one EDoc tag, in source order. Comment blocks with no
-    /// recognised tag are skipped (consumers wanting raw
+    /// recognised tag are skipped (callers wanting raw
     /// comments use `erly-source` directly).
     pub sections: Vec<DocSection>,
 }
@@ -138,7 +138,7 @@ pub enum TagName {
     Version,
     /// Unknown tag name preserved verbatim. EDoc itself
     /// emits warnings for these but does not fail; we
-    /// surface them so consumers can decide.
+    /// surface them so callers can decide.
     Unknown(String),
 }
 
@@ -194,9 +194,9 @@ is added in a future release (to match the format-crate pattern), an
    (`edoc_extract.erl::find_doc/_`).
 5. **Tag bodies preserve internal newlines.** A `@doc`
    spanning 5 lines surfaces as a 5-line body with `\n`
-   separators after the `%`-prefix strip; consumers wanting
+   separators after the `%`-prefix strip; callers wanting
    single-paragraph rendering join newlines themselves.
-6. **`Unknown` tag names preserved verbatim.** Consumer
+6. **`Unknown` tag names preserved verbatim.** Caller
    gets the raw name string; we do not normalise case
    or strip suffixes.
 
@@ -205,7 +205,7 @@ is added in a future release (to match the format-crate pattern), an
 ### Out of domain
 
 - **XHTML / Markdown rendering.** Tag bodies are raw
-  text. Consumers that want rendered HTML / Markdown
+  text. Callers that want rendered HTML / Markdown
   apply their own renderer; EDoc itself layers
   `edoc_layout` on top of the scanner for that.
 - **Macro expansion.** `{@module}`, `{@link M:F/A}`,
@@ -215,10 +215,10 @@ is added in a future release (to match the format-crate pattern), an
   spec mini-grammar (loosely based on the Erlang type
   syntax but not identical to the abstract format).
   v0.1 surfaces the body as raw text; typed parsing
-  earns its place when a consumer needs it.
+  earns its place when a caller needs it.
 - **Form correlation.** Matching `function`-level tag
   blocks with their adjacent function form is line-
-  number proximity work the consumer does via
+  number proximity work the caller does via
   `erly-erl-ast` annos + our `start_line` /
   `end_line` spans.
 - **`@docfile` / `@headerfile` resolution.** Following
@@ -238,17 +238,17 @@ is added in a future release (to match the format-crate pattern), an
   `edoc_parser.yrl`) but distinct from the abstract
   format. *Engineering reason:* a separate parser
   earns its scope doc; not v0.1 work. Surfaces as
-  body text today; consumer pattern-matches if needed.
+  body text today; caller pattern-matches if needed.
 - **`@param` / `@returns` body splitting.** EDoc's
   `@param Name body` convention has a name-then-body
   shape. v0.1 surfaces the whole body as `String`
   with the leading name word inline. *Engineering
   reason:* the split rule has edge cases (multi-word
   names, parens, etc.); the typed `(Name, Body)` shape
-  earns its place when a consumer wants it.
+  earns its place when a caller wants it.
 - **OTP 27+ `-moduledoc` / `-doc` attribute reader.**
   Sibling crate `erly-doc-attribute`. Earns its
-  place when a consumer wants both formats unified.
+  place when a caller wants both formats unified.
 
 ## Definition of done for v0.1
 
@@ -373,9 +373,9 @@ Std-only; no erly-* dependencies.
 2. **Form correlation helper.** A future
    `correlate_docs(module: &Module, sections:
    &DocSections) -> HashMap<FunRef, &DocSection>`
-   would do the line-proximity matching consumers
-   currently DIY. v0.1 leaves it to consumers; the
-   helper earns its place when two consumers
+   would do the line-proximity matching callers
+   currently DIY. v0.1 leaves it to callers; the
+   helper earns its place when two callers
    independently implement it.
 3. **EDoc spec / type grammar parser.** Bodies of
    `@spec` and `@type` tags carry typed shapes
@@ -390,11 +390,11 @@ Std-only; no erly-* dependencies.
   simplest API is `extract_docs(source) -> sections`.
   No file-path argument, no filesystem access.
 - **`TagName` as enum, not String.** The known set
-  is closed by `edoc_tags::tag_names/0`. Consumers
+  is closed by `edoc_tags::tag_names/0`. Callers
   pattern-matching against `TagName::Doc` get
   type-system support; `Unknown(String)` is the
   catch-all.
-- **Body as `String`, not parsed.** Consumers that
+- **Body as `String`, not parsed.** Callers that
   want XHTML / Markdown render layer their own.
   Surfacing the raw text is the honest scanner-
   level contract.
@@ -402,7 +402,7 @@ Std-only; no erly-* dependencies.
   this work in `edoc_extract.erl` via line-number
   proximity. Lifting it here would require taking a
   `Module` argument and coupling the scanner to the
-  abstract format reader; the consumer-side line-
+  abstract format reader; the caller-side line-
   number match is two lines of code and gives
-  consumers freedom to decide what counts as
+  callers freedom to decide what counts as
   "adjacent."

@@ -10,7 +10,7 @@ Layer: 3 (see xtask layer map; depends on `erly-symbols`,
 A typed parser and structural validator for OTP's two config-file
 formats: `sys.config` (Erlang term consult-style) and `vm.args`
 (line-oriented BEAM startup flags). Input is raw bytes; output is
-a typed `SysConfig` or `VmArgs` value that consumers (release
+a typed `SysConfig` or `VmArgs` value that callers (release
 managers, deployment tools, validators, hot-config-reload
 inspectors) work with directly.
 
@@ -20,7 +20,7 @@ release validator, an OTP-release diff tool, or a config-aware
 deployment system reaches for a typed, lossless parser as their
 first hour of work. The OTP-side path is `application_controller`
 calling `erl_prim_loader:read_file/1` followed by an Erlang
-parse; programmatic Rust consumers want a value, not a subprocess.
+parse; programmatic Rust callers want a value, not a subprocess.
 
 References:
 `~/github/erlang/otp/lib/kernel/src/application_controller.erl`
@@ -71,7 +71,7 @@ pub fn parse_sys_config(bytes: &[u8]) -> Result<SysConfig, SysConfigError>;
 pub struct SysConfig {
     /// Top-level entries in source order. The order matters: when
     /// the same `AppName` appears twice, last-wins per OTP's
-    /// `merge_env/2`; consumers that care about the merge result
+    /// `merge_env/2`; callers that care about the merge result
     /// call [`SysConfig::merged_env`].
     pub entries: Vec<SysConfigEntry>,
 }
@@ -118,7 +118,7 @@ impl SysConfig {
         F: FnMut(&str) -> Result<Vec<u8>, E>;
 
     /// Iterator over top-level `Include` entries. Convenience for
-    /// consumers inspecting include paths without resolving them.
+    /// callers inspecting include paths without resolving them.
     pub fn includes(&self) -> impl Iterator<Item = &str>;
 }
 
@@ -191,7 +191,7 @@ pub enum SysConfigError {
 /// primarily for round-trip property tests over canonical,
 /// parser-producible values supported by `erly-erl-term`'s printer.
 /// Whitespace and comments are NOT preserved; no formatting options
-/// are exposed. A consumer that wants a human-readable,
+/// are exposed. A caller that wants a human-readable,
 /// comment-preserving emitter should compose one at the application
 /// layer. This function is structural fidelity only.
 pub fn render_sys_config(config: &SysConfig) -> String;
@@ -328,7 +328,7 @@ convention):
   flag name. OTP's `erlexec.c` rejects these as malformed at
   launch time; the asymmetry is intentional. erly's role is
   introspection of user-authored config, not validation. A
-  consumer that wants stricter checking (e.g. as part of a
+  caller that wants stricter checking (e.g. as part of a
   pre-flight tool) filters `vm_args.flags()` for length-1 flag
   names themselves.
 - A flag may appear multiple times (e.g. multiple `-pa` paths);
@@ -347,15 +347,15 @@ convention):
 - **Schema validation per app.** Whether `kernel` accepts a key
   named `error_logger_format_depth` is an OTP-version-dependent
   schema question. v0.1 validates structure (atom keys, proplist
-  shape) only; per-app schema is consumer-defined.
+  shape) only; per-app schema is caller-defined.
 - **Flag-semantic validation.** "Is `-P 999999999` over the
   kernel limit?" is a runtime question OTP answers at boot. v0.1
-  does not interpret flag values; consumers parse the
+  does not interpret flag values; callers parse the
   `args: Vec<String>` field per-flag.
-- **vm.args writing.** No emitter. Consumers wanting to
+- **vm.args writing.** No emitter. Callers wanting to
   programmatically build a vm.args render their own bytes; the
   format is trivial enough that an emitter would be one
-  consumer-side helper, not a crate API.
+  caller-side helper, not a crate API.
 - **sys.config production-ready emitter.** `render_sys_config`
   is in the Public API but is a structural-fidelity utility only
   (whitespace and comments not preserved; no formatting options).
@@ -365,7 +365,7 @@ convention):
 - **Environment-variable substitution.** OTP processes
   `$ENV_VAR` references in vm.args via the shell that launches
   `erl`; not a property of the file format itself. v0.1
-  preserves the literal `$ENV_VAR` token; consumers expanding
+  preserves the literal `$ENV_VAR` token; callers expanding
   env vars do so post-parse.
 - **Salsa, async, logging.** ADRs 0002 / 0003.
 
@@ -373,10 +373,10 @@ convention):
 - **vm.args `-erl_args` boundary.** OTP's `erl` accepts
   `-extra <args>` and `-erl_args` boundary markers that change
   how subsequent tokens are dispatched. v0.1 surfaces these as
-  ordinary `VmFlag` entries; consumers needing
+  ordinary `VmFlag` entries; callers needing
   pre-/post-boundary partitioning split the `flags` vec at the
   marker themselves. *Engineering reason:* the partitioning
-  policy is consumer-facing (some tools want the pre-`-extra`
+  policy is caller-facing (some tools want the pre-`-extra`
   flags only; some want the post; some want both); v0.1's
   flat vec preserves the information without committing to a
   partitioning shape.
@@ -539,7 +539,7 @@ Sans-io per ADR 0002. Pure data + pure parser. No salsa
    atom in sys.config. We round-trip via `erly-symbols::Atom`
    which preserves the bytes; the open question is whether the
    `merged_env` BTreeMap key form is the BEAM atom or the
-   ModuleRef. v0.1 uses Atom; consumers wanting language-aware
+   ModuleRef. v0.1 uses Atom; callers wanting language-aware
    keys reach for `erly_symbols::ModuleRef::elixir`.
 4. **vm.args quoting in `-name foo@bar baz`.** Some tools
    write `-name "foo@bar with spaces"`. OTP's `erlexec.c`
@@ -564,13 +564,13 @@ Three load-bearing decisions:
 
 - **Two parsers, two error types.** sys.config and vm.args
   share no syntactic structure; collapsing them under one
-  `ConfigError` would push case analysis onto every consumer.
+  `ConfigError` would push case analysis onto every caller.
 - **Includes surfaced, not resolved.** Sans-io. The decision
   to expose `SysConfigEntry::Include` rather than an opaque
   resolver callback at v0.1 keeps the value lossless; the
   resolver pattern is the deferred follow-on.
 - **`merged_env` as a method, not a field.** Computing the
   merge eagerly at parse time loses the source-order
-  information consumers may want (e.g. "where did this key
+  information callers may want (e.g. "where did this key
   first appear"). v0.1 keeps `entries` source-ordered and
   computes the merge on demand.

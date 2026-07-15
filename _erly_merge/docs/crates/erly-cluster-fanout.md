@@ -145,7 +145,7 @@ pub struct PartitionView {
     pub consensus_set: BTreeSet<NodeName>,
     pub disagreement: Vec<(NodeName, NodeName)>,
     // Peers that were Up but failed to answer the nodes(connected)
-    // query; surfaced separately so a consumer can tell "did not
+    // query; surfaced separately so a caller can tell "did not
     // answer" from "answered with a divergent view". Empty when the
     // view is built via PartitionView::compute from constructed input.
     pub unreachable: Vec<(NodeName, FleetError)>,
@@ -193,7 +193,7 @@ impl PartitionView {
 3. **Skipped vs failed.** Peers not in `PeerState::Up` at the
    moment fan-out starts are reported as `skipped`, each paired
    with the `SkipReason` the pool reported (`Connecting` /
-   `Reconnecting` / `Failed` / `Removed`) so a consumer can tell
+   `Reconnecting` / `Failed` / `Removed`) so a caller can tell
    a peer still dialing in from one that has given up. Peers
    that fail mid-call (timeout, adapter error, decode failure,
    `SessionError::NodeDown` mid-survey) are reported as
@@ -210,7 +210,7 @@ impl PartitionView {
    after the snapshot are *not* included in the survey -- they
    land in neither `skipped` nor `failures`, which is the
    correct outcome for "the snapshot is the survey unit." A
-   consumer that wants to capture late-joiners runs a second
+   caller that wants to capture late-joiners runs a second
    `fan_out` once the first completes; the snapshot semantics
    keep each survey a clean unit of work.
 4. **Per-peer Rpc state owned by the worker thread.** Per-peer
@@ -249,7 +249,7 @@ preserved); `SessionError::Cluster` records as
 `FleetError::BadRpc` (carrying the `Reason` term verbatim);
 `Timeout` records as `FleetError::Timeout`; `NodeDown` records
 as `FleetError::NodeDown`. Every typed source is preserved so
-consumers can distinguish retryable failures (`Timeout`,
+callers can distinguish retryable failures (`Timeout`,
 `NodeDown`) from fatal ones (`BadRpc`, `BadReply`, `Cluster`)
 without string-matching.
 
@@ -293,14 +293,14 @@ named entries on the public surface:
   `global` module's territory is a different crate).
 - **`cluster_topology`** -- snapshots every node's
   `nodes(connected)` view. Useful as a building block for
-  partition diagnostics; consumers usually go straight to
+  partition diagnostics; callers usually go straight to
   `partition_view` instead.
 - **`health_fingerprints`** -- gathers `process_count + memory.total
   + run_queue` from every node in one pass. A building block
   for general cluster-health awareness: small enough to log
   per-tick during an event-loop driver, big enough to spot a
   sick peer at a glance. The default four axes (the three
-  counters plus the captured-at timestamp) give every consumer
+  counters plus the captured-at timestamp) give every caller
   a baseline "is the fleet OK" signal; production services
   compose this with their own health metrics, SLO budgets, or
   alerting thresholds rather than relying on the fingerprint
@@ -314,7 +314,7 @@ named entries on the public surface:
   process table, runaway memory, or a wedged scheduler each
   show up in one of the three numbers. Richer axes are
   available *today* via `FleetSession::fan_out` plus a custom
-  per-peer closure that calls the cluster verbs the consumer
+  per-peer closure that calls the cluster verbs the caller
   wants; the named verb is for the curated common case.
 - **`partition_view`** -- compares every node's
   `nodes(connected)` view to detect splits. Returns a
@@ -325,7 +325,7 @@ named entries on the public surface:
   `nodes(connected)` query are surfaced in
   `PartitionView::unreachable`, and peers not in `Up` state are
   surfaced in `PartitionView::skipped`. Neither is folded into
-  the consensus -- a consumer can tell "node did not answer"
+  the consensus -- a caller can tell "node did not answer"
   from "node sees a different cluster" instead of reading a
   falsely-confident consensus over a partial subset.
   `FleetError::NoPeers` is returned only when no peer was in
@@ -355,7 +355,7 @@ named entries on the public surface:
   **Hidden-node inclusion.** `partition_view` delegates to
   `nodes_connected_view`, which calls `erlang:nodes(connected)`
   on each peer. This includes hidden nodes (observer instances,
-  deployment tools, and other out-of-band consumers) in the
+  deployment tools, and other out-of-band callers) in the
   per-peer membership view. This is the correct posture for
   partition diagnostics: a split that isolates a hidden
   monitoring node is a real split worth surfacing. Callers
@@ -414,7 +414,7 @@ crate does.
   the cache-invalidation story across reconnects is not
   worked out. A `erly-cluster-fanout-salsa` adapter crate is
   a focused crate if one is ever earned.
-- **Logging.** Outcomes are typed values; the consumer decides
+- **Logging.** Outcomes are typed values; the caller decides
   whether to log them, count them, or surface them in a UI.
 
 ### Deferred (with engineering reason)
@@ -426,8 +426,8 @@ crate does.
   Engineering reason: streaming requires an iterator or
   `Stream`-shaped abstraction that does not fit the
   collect-all `FleetResult` shape; designing the
-  yield-on-completion shape without entangling the consumer's
-  threading or runtime is non-trivial. Lands when a consumer
+  yield-on-completion shape without entangling the caller's
+  threading or runtime is non-trivial. Lands when a caller
   surfaces a need to act on partial results.
 - **Per-query peer filter (`fan_out_to`).** Tool-builder test:
   a targeted debugging session wants to run a query against
@@ -437,7 +437,7 @@ crate does.
   with the surface "looks like a regular fan-out but skipped
   most peers." A first-class `fan_out_to(peers: &[NodeName],
   op, timeout)` helper that drops the closure boilerplate is
-  a thin convenience method earning its place when a consumer
+  a thin convenience method earning its place when a caller
   surfaces the pattern. The cluster verbs built on `fan_out`
   would all grow `_to` variants symmetrically; deferring the
   full set until one is asked for keeps the v0.1 surface
@@ -451,9 +451,9 @@ crate does.
   set requires picking which combinators land first (sum,
   max, min, fold, average?) and which numeric type they
   return. Lands when a recurring aggregation pattern surfaces
-  across two or more consumer tools (the "3rd use earns
+  across two or more caller tools (the "3rd use earns
   consideration" bar). The `FleetResult` value already
-  exposes `successes: Vec<(NodeName, T)>` so consumer code is
+  exposes `successes: Vec<(NodeName, T)>` so caller code is
   not blocked.
 - **TTL-cache on `FleetSession`.** Tool-builder test: a
   refresh-driven UI at 1Hz pulls health fingerprints from a
@@ -462,9 +462,9 @@ crate does.
   cache-invalidation story across reconnects, partition
   events, and per-peer state changes is non-trivial; getting
   it wrong means stale data outliving its peer. v0.1 leaves
-  caching to the consumer (a 10-line wrapper that holds the
+  caching to the caller (a 10-line wrapper that holds the
   last `FleetResult` plus an `Instant` is straightforward to
-  build externally). Lands when a consumer surfaces a clear
+  build externally). Lands when a caller surfaces a clear
   staleness contract.
 
 ## Definition of done for v0.1
@@ -484,7 +484,7 @@ crate does.
   `BadReply` wraps reply-parse failures; `BadRpc` carries the
   OTP `{badrpc, Reason}` term verbatim; `NoPeers` fires when
   the pool has zero `Up` peers at survey start. Each source is
-  typed so consumers can pattern-match retryable vs fatal
+  typed so callers can pattern-match retryable vs fatal
   without string-matching.
 - `FleetResult::is_complete`, `success_count`, `failure_count`
   agree on bookkeeping (`successes.len() + failures.len() +
@@ -544,7 +544,7 @@ Inherited from the layers below:
   peer is handled at the resilience layer (bucketed as a
   failure, not propagated as a panic).
 
-Same-access caveat applies: a consumer attacking themselves
+Same-access caveat applies: a caller attacking themselves
 (passing a hostile closure to the pool, registering hostile
 peers) is out of scope.
 
@@ -595,32 +595,32 @@ per call.
 Blocking, sans-runtime, generic over `Adapter`. No async, no
 `tokio` / `async-std` / `mio`. No salsa. No logging.
 `FleetSession: !Sync` because it borrows the pool mutably;
-concurrent access from two threads would race. A consumer that
+concurrent access from two threads would race. A caller that
 wants concurrent surveys wraps the pool itself with
 `Mutex<Pool<A>>` and rebuilds a `FleetSession` per access; the
 typical case (one tool, one event loop) needs neither.
 
 ## Open questions
 
-1. **Streaming results vs collected.** Trigger: a consumer
+1. **Streaming results vs collected.** Trigger: a caller
    surfaces a need to act on partial results before the
    survey completes (most likely candidate is an
    observability dashboard rendering incrementally).
 2. **Aggregation DSL** (sum across nodes, max, percentile).
-   Consumers iterate `FleetResult::successes` themselves at
+   Callers iterate `FleetResult::successes` themselves at
    v0.1. Trigger: a recurring aggregation pattern shows up
-   across multiple consumer tools.
+   across multiple caller tools.
 3. **`partition_view` peer scope.** v0.1 considers only the
    peers currently in `PeerState::Up`; nodes that are
    registered in the pool but not connected do not
    participate in the consensus-set or disagreement
-   computation. A consumer wanting a "missing nodes" axis
+   computation. A caller wanting a "missing nodes" axis
    (registered-but-unreachable as a third partition shape)
    surfaces the trigger to revisit.
 4. **Per-node caching with TTL.** Every call currently hits
    every peer. A cache-with-TTL helper on `FleetSession`
    would let a dashboard at 1Hz reuse results from a slower
-   underlying sweep at 10Hz. Trigger: a consumer surfaces
+   underlying sweep at 10Hz. Trigger: a caller surfaces
    the access pattern (most likely candidate is a
    refresh-driven UI). See the matching Deferred entry above
    for engineering reasoning.
@@ -631,8 +631,8 @@ typical case (one tool, one event loop) needs neither.
    scheduler `scheduler_wall_time` in the same one-pass
    sweep. A `HealthFingerprintConfig` selecting from a typed
    axis enum would address this without growing the default
-   surface. Trigger: a consumer asks for an axis the fixed
-   shape lacks. Until then the consumer reaches for
+   surface. Trigger: a caller asks for an axis the fixed
+   shape lacks. Until then the caller reaches for
    `FleetSession::fan_out` with a custom closure -- the
    richer axes are not blocked, just not memoised as a named
    verb.
@@ -640,7 +640,7 @@ typical case (one tool, one event loop) needs neither.
    targeted debugging ("run this only on these three nodes").
    Expressible today via a closure that skips peers outside
    the set; the helper surface is a convenience method.
-   Trigger: a consumer asks for it. See the matching
+   Trigger: a caller asks for it. See the matching
    Deferred entry above.
 7. **Realotp coverage of an actually-healthy multi-peer
    cluster.** The current `partition_view_detects_isolated_peers`
@@ -672,7 +672,7 @@ are tempting:
   explicit about distinct causes -- "the peer was not in `Up`
   state at survey start" is a different fact about the
   cluster than "the call ran and failed." A
-  two-bucket success-or-error shape would force consumers to
+  two-bucket success-or-error shape would force callers to
   infer the difference from error variants; three buckets
   surfaces it as data.
 - **Per-peer Rpc owned by the pool's worker thread.**
@@ -692,7 +692,7 @@ and returns `{ResL, BadNodes}`; `FleetSession::fan_out`
 generalises to any closure over `erly_cluster::Session` and
 returns the richer three-bucket `FleetResult`. The named
 verbs on `FleetSession` are the common cases that earn a
-dedicated method; consumers building their own multi-node
+dedicated method; callers building their own multi-node
 queries reach for `fan_out` directly.
 
 Reference: `lib/kernel/src/rpc.erl::multicall/4`,

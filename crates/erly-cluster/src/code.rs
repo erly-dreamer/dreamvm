@@ -24,7 +24,7 @@ use crate::{
 
 /// One entry from `code:all_loaded/0`.
 ///
-/// Re-exported from `erly-code` so consumers of `erly-cluster` need not
+/// Re-exported from `erly-code` so callers of `erly-cluster` need not
 /// depend on `erly-code` directly.
 pub use erly_code::ModuleEntry;
 

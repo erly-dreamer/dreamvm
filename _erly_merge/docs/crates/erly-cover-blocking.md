@@ -20,7 +20,7 @@ instrumentation install, counter survey, lifecycle, cleanup. This
 is the "last mile" application that motivated the foundation
 buildout: every primitive in layers 1-6 (identity, ETF, RPC,
 adapter, pool, fan-out, anchor, rewriter, cover codec) composes
-here into a single consumer-facing surface.
+here into a single caller-facing surface.
 
 Two paths sit underneath the same `CoverSession` handle.
 The **native path** wraps OTP 27+'s JIT-level coverage BIFs --
@@ -51,7 +51,7 @@ Same shape as `erly-trace-blocking`, `erly-msacc-blocking`, and
 Tool builders reach for this crate when they need:
 
 - A cluster-wide dead-code survey driven over a live dist
-  connection, with disconnect-safe cleanup if the consumer
+  connection, with disconnect-safe cleanup if the caller
   dies mid-survey.
 - A canary-promote gate that asks "did the new code path
   actually execute on the canary fleet?" before promoting.
@@ -149,10 +149,10 @@ pub enum AnchorPolicy {
     /// arrays, erase persistent_term entries). Safe default.
     RequireAnchor,
     /// Use an anchor if the companion library is present; skip
-    /// otherwise. Consumer accepts the risk of leaked
-    /// instrumentation when the consumer crashes mid-session.
+    /// otherwise. Caller accepts the risk of leaked
+    /// instrumentation when the caller crashes mid-session.
     OptionalAnchor,
-    /// Skip the anchor entirely. Consumer manages cleanup
+    /// Skip the anchor entirely. Caller manages cleanup
     /// explicitly via `end()` / `Drop`.
     NoAnchor,
 }
@@ -176,8 +176,8 @@ impl<'a, A: erly_erldist::Adapter> CoverSession<'a, A> {
     // Identity sources per ADR 0022 / ADR 0025: this crate borrows
     // the caller's `&mut erly_rpc::Rpc` rather than synthesising its
     // own identity, so the two-constructor split (standalone vs
-    // Node-bound) lives one level up. A Mode-A consumer passes an Rpc
-    // built via `Rpc::new`; a Mode-B/C consumer passes an Rpc built
+    // Node-bound) lives one level up. A Mode-A caller passes an Rpc
+    // built via `Rpc::new`; a Mode-B/C caller passes an Rpc built
     // via `Node::start_rpc` (per ADR 0025, the Node-bound constructor
     // lives on `erly-node-blocking`, not on `Rpc`). CoverSession itself does
     // not need a separate Node-bound constructor; the identity it
@@ -363,7 +363,7 @@ pub struct BranchCoverage {
 
 pub enum CoverClientError {
     /// Peer reported `coverage_support() = false` and the
-    /// consumer asked for `CoverPath::Native` explicitly.
+    /// caller asked for `CoverPath::Native` explicitly.
     CoverNotAvailable { reason: String },
     /// Requested mode is not supported on the resolved path
     /// (e.g. `Branch` on `Native`, `Line` on `Native` for a
@@ -378,7 +378,7 @@ pub enum CoverClientError {
     /// library is not on the peer's code path.
     AnchorRequired { reason: &'static str },
     /// Adapter-level transport failure. The typed source is boxed
-    /// and preserved so consumers can downcast or walk the chain.
+    /// and preserved so callers can downcast or walk the chain.
     Adapter { source: Box<dyn Error + Send + Sync + 'static> },
     /// Registered action count for an anchor `cleanup_anchor` RPC
     /// overflows `i32`, the wire width the companion expects.
@@ -400,7 +400,7 @@ pub enum CoverClientError {
         term: erly_etf::TermDescription,
     },
     /// Per-peer cluster-session error surfaced from the fan-out
-    /// layer. The typed source is boxed so consumers can downcast
+    /// layer. The typed source is boxed so callers can downcast
     /// or walk the source chain.
     Cluster { source: Box<dyn Error + Send + Sync + 'static> },
     /// Form-patch path: module already instrumented by another
@@ -453,7 +453,7 @@ Explicit `CoverPath::Native` skips fallback and surfaces
 `CoverPath::FormPatch` skips the native probe.
 
 The resolved path is observable via `CoverSession::path()` for
-consumer-side diagnostics.
+caller-side diagnostics.
 
 **Deferred: per-module `Auto` fallback (rules 2 and 4).** `resolve_path`
 is a pure pre-check on `(requested path, coverage_support, mode)`; it
@@ -472,7 +472,7 @@ that the current pre-check avoids:
 The supported path for these cases is **explicit
 `CoverPath::FormPatch`**, which works fully for Erlang and Elixir line
 coverage (the form-patch path reads each module's `Dbgi` anyway, so the
-backend is known there). When a consumer surfaces who wants `Auto` to do
+backend is known there). When a caller surfaces who wants `Auto` to do
 the per-module routing transparently, the begin-time `Dbgi` peek earns
 its place. Tracked in *Out of scope -> Deferred*.
 
@@ -532,8 +532,8 @@ links. The Elixir debug-info backend conversion and the
 1. **Anchor cleanup is the safety net, not the primary path.**
    `end()` is the documented graceful close; it runs cleanup
    synchronously and surfaces errors. The anchor exists to
-   handle the case where the consumer dies before `end()` --
-   `kill -9`, network drop, host crash. Consumers that care
+   handle the case where the caller dies before `end()` --
+   `kill -9`, network drop, host crash. Callers that care
    about cleanup errors call `end()` and read the result; the
    anchor's `{nodedown, _}` cleanup runs best-effort on the
    peer side.
@@ -542,7 +542,7 @@ links. The Elixir debug-info backend conversion and the
    `get_coverage/2` (native) or per-module `counters:get`
    (form-patch). Traffic during the survey can move counters
    on already-read modules; counts are accurate per-module but
-   the survey as a whole is not a single-instant view. Consumers
+   the survey as a whole is not a single-instant view. Callers
    that need cross-module atomicity stop traffic externally for
    the duration of the survey -- not this crate's job.
 3. **Multi-tenancy: detect existing cover state, fail clean.**
@@ -573,7 +573,7 @@ links. The Elixir debug-info backend conversion and the
    best-effort. Consequently `ModuleFilter::All` on the native
    path surveys every loaded user module but reports coverage
    only for the subset (re)loaded after `begin`; the rest are
-   silently skipped, not errors. A consumer that wants coverage
+   silently skipped, not errors. A caller that wants coverage
    for a specific already-loaded module reloads it (non-sticky
    user code) after `begin`, or selects the form-patch path
    (which recompiles in place and has no load-ordering
@@ -619,14 +619,14 @@ not cluster-wide.
    so the previous instrumentation is already gone). The
    `ClusterCoverSession` does **not** auto-reinstall cover
    instrumentation on the reconnected peer; the session's
-   per-peer state for that peer is gone and the consumer
+   per-peer state for that peer is gone and the caller
    must rebuild it. The supported pattern is:
    `cluster_session.end()`, observe the new pool state,
    start a fresh `ClusterCoverSession::begin_cluster` --
    which installs per-peer anchors and instrumentation on
    every currently-healthy peer including the reconnected
    one.
-5. **`AnchorPolicy::NoAnchor` in cluster mode.** A consumer
+5. **`AnchorPolicy::NoAnchor` in cluster mode.** A caller
    that opts out of anchors at the cluster level (the
    `AnchorPolicy` is set once on the `CoverConfig`; it is
    not a per-peer knob) accepts the trade-off that a mid-
@@ -635,7 +635,7 @@ not cluster-wide.
    modules carry counter-bump calls but no further harm --
    and the operator's recovery path is the OTP-faithful one
    (manual `cover:stop/0` or a peer restart). Documented as
-   a known consumer trade-off, mirroring the single-peer
+   a known caller trade-off, mirroring the single-peer
    `NoAnchor` posture in *Notes on design choices*.
 
 ### Recipe: production cluster surveys
@@ -676,39 +676,39 @@ crate does.
 
 - **Coverage data persistence and reporting.** Writing
   `CoverageSnapshot` to disk in lcov / cobertura / clover / html
-  / cobertura / coveralls JSON is the consumer's job. The
+  / cobertura / coveralls JSON is the caller's job. The
   snapshot is the typed primitive; presentation is a different
   crate's domain (or downstream operator tooling).
 - **Coverage analysis -- diffs, deltas, baseline comparisons.**
   Computing "what was newly hit since the previous snapshot,"
   per-PR coverage attribution, or trend analysis lives in a
   sibling `erly-cover-analyze` crate (notional) or in
-  consumer tooling. This crate emits snapshots; consumers
+  caller tooling. This crate emits snapshots; callers
   compare them.
 - **Code execution / test running.** Cover-blocking observes
   coverage on whatever runs on the peer; it does not invoke
-  tests, drive workloads, or schedule traffic. A consumer
+  tests, drive workloads, or schedule traffic. A caller
   building a test runner with cover-blocking integration owns
   the workload side.
 - **Mutation testing.** A different domain that composes with
   `erly-erl-rewrite` (small AST edits + re-run + observe
   result) but does not belong here. The rewriter framework is
-  intentionally consumer-extensible for exactly this kind of
+  intentionally caller-extensible for exactly this kind of
   reuse.
 - **Liveness-map aggregation -- (M,F,A,clause) -> bucketed
   status (Dead / Cold(N) / Warm / Hot).** Product + policy,
-  not primitive. The consumer joins long-window cover-blocking
+  not primitive. The caller joins long-window cover-blocking
   snapshots into whatever bucketing scheme their workflow
   needs. Cover-blocking exposes raw hits / counts.
 - **Adaptive-sampling controllers.** "Throttle this counter
-  after N hits, re-poke after T seconds" is consumer-policy
+  after N hits, re-poke after T seconds" is caller-policy
   on top of cover-blocking's primitives, not part of the primitive.
   The form-patch path's `Instrument::sites` filter is the
-  rewriter-side hook consumers compose with their own
+  rewriter-side hook callers compose with their own
   throttling helpers.
 - **Tokio runtime** -- handled by the sibling crate `erly-cover-tokio`
   per ADR 0028. This crate is blocking-only. An async sibling
-  crate lands when an async consumer surfaces.
+  crate lands when an async caller surfaces.
 - **Salsa.** ADR 0003. This crate is operational, not a query
   layer.
 - **Logging.** Foundation rule. Errors are typed values surfaced
@@ -723,7 +723,7 @@ crate does.
   `SpecificClauses`; a per-line filter needs a precise
   line-selection API (likely an `InstrumentSite::Lines` variant
   on `erly-erl-rewrite` plus a cover-blocking config knob to
-  thread it through). Lands when a consumer surfaces who
+  thread it through). Lands when a caller surfaces who
   needs to skip specific lines -- the canonical case is a
   long-running production survey where one or two hot lines
   inside cold-path modules dominate the counter overhead.
@@ -740,17 +740,17 @@ crate does.
   could implement per-pid counter dispatch (each instrumented
   site checks `self()` against a registered set) but the
   dispatch overhead changes the counter-bump cost model
-  significantly. Lands with a concrete consumer profile that
+  significantly. Lands with a concrete caller profile that
   needs scope narrowing (most likely candidate is a test
   runner attributing coverage to specific test processes).
 - **`function_counters` -> `function` reuse warning.** Native
   modes are mutually exclusive at the module level (already-
   loaded modules retain the mode they had at load time); a
-  consumer that swaps modes mid-survey gets a mix of old and
+  caller that swaps modes mid-survey gets a mix of old and
   new modes across the module set. *Engineering reason:* the
-  warning surface is one bit of consumer-facing diagnostics
+  warning surface is one bit of caller-facing diagnostics
   that does not need to ship at v0.1. Lands when the survey
-  results visibly mislead a consumer.
+  results visibly mislead a caller.
 - **Cross-OTP-version compatibility matrix surveys.** Running
   a single survey against peers on heterogeneous OTP versions
   (some pre-27 needing form-patch, some 27+ on native) and
@@ -759,8 +759,8 @@ crate does.
   resolves the path per-peer based on that peer's
   `coverage_support()`. What is deferred is a typed surface
   that exposes "this peer ran on path X, that one on path Y"
-  in the aggregate result; today the consumer reads
-  `CoverageSnapshot::path_used` per peer. Trigger: a consumer
+  in the aggregate result; today the caller reads
+  `CoverageSnapshot::path_used` per peer. Trigger: a caller
   asks for an aggregate "path mix" axis.
 - **Per-module `Auto` fallback (Dbgi-aware path selection).**
   `Auto` rerouting an individual module to `FormPatch` based on
@@ -772,7 +772,7 @@ crate does.
   decode per module), `O(modules)` extra I/O. The supported path
   for Elixir line coverage and Erlang-line-on-non-`[line_coverage]`
   modules is explicit `CoverPath::FormPatch`, which works fully.
-  Trigger: a consumer who wants `Auto` to do per-module routing
+  Trigger: a caller who wants `Auto` to do per-module routing
   transparently rather than selecting `FormPatch` explicitly.
 - **Criterion benchmarks.** Deferred-with-trigger per ADR
   0015. *Engineering reason:* both paths' overhead is
@@ -781,7 +781,7 @@ crate does.
   ~10-100ms per instrumented module for recompile + reload).
   The cover-blocking crate-side overhead (RPC encode / decode,
   fan-out bookkeeping) is microseconds per call. A measured
-  budget earns its place when a consumer surfaces a latency
+  budget earns its place when a caller surfaces a latency
   regression that points at this crate rather than the
   underlying BIFs or recompile cost.
 
@@ -881,20 +881,20 @@ The peer is cookie-authenticated at the dist layer; same
 posture as the rest of the live-node blocking family. Cover-
 instrumentation is a tier-2 operation per the
 capability-tier model (`~/erly-analysis/trust-model/`):
-mutate-with-risk -- the consumer is changing peer state but
+mutate-with-risk -- the caller is changing peer state but
 the change is bounded (counters and instrumentation, not
 arbitrary code execution). The form-patch path's
 `compile:forms/2` + `code:load_binary/3` chain is tier-3
-(arbitrary code load); the consumer accepts that risk by
+(arbitrary code load); the caller accepts that risk by
 selecting `CoverPath::FormPatch` explicitly or letting
 `Auto` fall back to it.
 
-Capability gating is the consumer's responsibility. This
+Capability gating is the caller's responsibility. This
 crate exposes the operations and surfaces typed errors;
 deciding which tools / users may invoke them is the
 deployment shape's concern.
 
-Same-access caveat applies: a consumer attacking themselves
+Same-access caveat applies: a caller attacking themselves
 (installing destructive `Apply` actions via the anchor,
 instrumenting modules they should not touch) is out of
 scope.
@@ -921,7 +921,7 @@ scope.
   composition cost is microseconds per call.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015.
   Trigger: a workload where survey latency dominates a
-  measurable consumer outcome (canary-promote gate timing,
+  measurable caller outcome (canary-promote gate timing,
   dashboard refresh cadence).
 
 ## Runtime stance
@@ -966,12 +966,12 @@ No tokio, no async-std, no salsa. No logging.
    same-node-name rapid-reconnect footgun in `docs/upstream-footguns.md`.
 1. **Cross-module snapshot atomicity.** The current shape
    reads counters module-by-module; traffic during the survey
-   moves counters on already-read modules. A consumer
+   moves counters on already-read modules. A caller
    building a "single-instant view of cluster coverage" has
    to stop traffic externally. Worth surfacing in the report
    shape ("window: ~Xs, max drift: Y ms across modules")
    rather than implying instantaneous semantics. Trigger:
-   a consumer for whom the drift is observable in their
+   a caller for whom the drift is observable in their
    downstream rendering.
 2. **HCR interaction.** What happens if an instrumented
    module is reloaded by something else (a relup,
@@ -981,23 +981,23 @@ No tokio, no async-std, no salsa. No logging.
    Detection and a typed `ModuleReplacedExternally` event
    need HCR-safety primitives not yet available.
 3. **`Auto` + `Branch` mode.** *Resolved as shipped:* `Auto` +
-   `Branch` resolves to `FormPatch` (the consumer asked for the
+   `Branch` resolves to `FormPatch` (the caller asked for the
    mode, not the path; native has no branch hook). The
    per-module-Dbgi `Auto` refinements that remain deferred are the
    line-mode ones (rules 2 and 4); see *Out of scope -> Deferred*.
 4. **Watcher cadence: fixed vs adaptive.** v0.1 ships a
    fixed-interval watcher. An adaptive variant (denser
    snapshots when coverage is changing, sparser when it is
-   not) is consumer-policy territory and likely lives in
-   downstream tooling. Trigger: a consumer surfaces a
+   not) is caller-policy territory and likely lives in
+   downstream tooling. Trigger: a caller surfaces a
    workload where the adaptive cadence is load-bearing.
 5. **`ModuleFilter::All` default helper.** Today the
-   consumer either picks an explicit module set or asks
+   caller either picks an explicit module set or asks
    for "all loaded user modules" (skip kernel / stdlib /
    the cover machinery). The skip set's contents (which
    apps count as "user") are not obvious. Lean: ship a
    curated default skip list plus a `ModuleFilter::All`
-   that uses it; a consumer who wants different semantics
+   that uses it; a caller who wants different semantics
    builds an explicit `Include` / `Exclude`.
 6. **Read-only attachment to another cover session's
    instrumentation.** v0.1 refuses to attach when another
@@ -1007,12 +1007,12 @@ No tokio, no async-std, no salsa. No logging.
    `~/erly-analysis/trust-model/`) is independently
    useful for tools that want to read existing coverage
    data without owning the lifecycle. Lands when a
-   consumer surfaces the workflow.
-7. **Snapshot diff at the crate edge.** A consumer
+   caller surfaces the workflow.
+7. **Snapshot diff at the crate edge.** A caller
    comparing two snapshots iterates `modules` themselves
    today. A `diff(prev, curr) -> CoverageDelta` helper
    could earn its place if the diff shape stabilises
-   across two or more consumer tools. The on-disk
+   across two or more caller tools. The on-disk
    `.coverdata` shape lives in `erly-cover`; the live
    snapshot shape is this crate's. Where the diff helper
    lives if both stabilise is itself a design question.
@@ -1025,35 +1025,35 @@ alternatives are tempting:
 - **Two paths under one `CoverSession`, not two crates.**
   The natural temptation is to ship `erly-cover-blocking-native`
   + `erly-cover-blocking-formpatch` as siblings. We
-  deliberately do not. The consumer surface is unified --
+  deliberately do not. The caller surface is unified --
   the path is a config knob, not a different API. The
   paths share lifecycle (begin / snapshot / end), share
   anchor integration, share the snapshot type, and share
   the cluster surface. Splitting them would force the
-  consumer to choose at compile time or to switch
+  caller to choose at compile time or to switch
   surfaces at runtime; the typed `CoverPath` enum keeps
   the choice as data.
 - **Anchor required by default.** `AnchorPolicy::RequireAnchor`
   is the v0.1 default because leaked instrumentation
-  persists across the cluster after a consumer dies --
+  persists across the cluster after a caller dies --
   cover-instrumented modules carry counter-bump calls
   forever unless cleaned up, and the operational cost
-  compounds across sessions. Consumers who know what they
+  compounds across sessions. Callers who know what they
   are doing opt out via `OptionalAnchor` / `NoAnchor`;
-  the default rewards the consumer who copies the
+  the default rewards the caller who copies the
   examples without reading them. Same posture as the
   `erly-anchor` scope-doc's framing of the second-
-  consumer relationship.
+  caller relationship.
 - **Default `AnchorPolicy::RequireAnchor` is defensive-by-
   design, not OTP-faithful.** OTP's `cover` leaves module
   instrumentation in place when the test runner dies; an
   operator must explicitly `cover:stop/0` or restart the
-  node to clean up. We auto-clean on consumer disconnect
+  node to clean up. We auto-clean on caller disconnect
   via the anchor pattern, which is conservative -- it
   prevents leaked instrumentation from compounding across
   sessions but breaks the OTP-equivalent expectation that
   "if I cover_compile a module, it stays covered until I
-  uncover it." Consumers building Rust-side coverage
+  uncover it." Callers building Rust-side coverage
   harnesses that want OTP-equivalent persistence opt in to
   `AnchorPolicy::NoAnchor` and manage cleanup explicitly.
 - **Cluster surveys via `FleetSession` composition.**
@@ -1067,8 +1067,8 @@ alternatives are tempting:
   the broader pattern (anchor, ETS-table helpers, etc.).
   The form-patch path needs `erly_companion`'s
   beam-loading helpers (`compile:forms/2` + `code:load_binary/3`
-  driven from the peer side, not from the consumer); the
-  consumer does not load arbitrary code on the peer
+  driven from the peer side, not from the caller); the
+  caller does not load arbitrary code on the peer
   directly. Companion absence surfaces as a typed
   `CompanionRequired` error rather than partial-success
   ambiguity, same shape as `erly-anchor`'s companion-

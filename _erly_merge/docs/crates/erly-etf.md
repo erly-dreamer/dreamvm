@@ -26,7 +26,7 @@ covering the OTP-29 tag set we need:
   `SMALL_BIG_EXT` (110), `LARGE_BIG_EXT` (111). Bigs use a
   `BigInt { sign, digits: Vec<u8> }` with little-endian digits in
   base 256, matching the wire format. No arithmetic in this crate;
-  consumers that need it convert at the boundary.
+  callers that need it convert at the boundary.
 - **Floats.** `NEW_FLOAT_EXT` (70). Legacy `FLOAT_EXT` (99,
   ASCII-string-encoded float) accepted on decode and widened to
   `f64`; emitted by the encoder only under `minor_version` 0 (see
@@ -140,7 +140,7 @@ big-integer sign byte, zlib decompression failure, compressed size
 exceeding the 32 MiB cap, and so on. No `panic!` on user input.
 
 Two cross-cutting helpers live alongside the codec because every
-consumer of `Term` needs them and duplicating each across N crates
+caller of `Term` needs them and duplicating each across N crates
 introduced silent divergence (some local copies mis-described
 `BigInt` as `Integer(0)` in error messages):
 
@@ -235,7 +235,7 @@ sites `.map_err` to their own error type. Helpers:
 - **Salsa and async.** Per ADRs 0002 and 0003, a `erly-etf-salsa`
   adapter crate has clear shape and purpose (sync/salsa wrapper
   around this sans-io foundation) and ships when its scope doc is
-  written, not on consumer demand. This crate stays sans-io and
+  written, not on caller demand. This crate stays sans-io and
   `Send + Sync + 'static`.
 - **Logging.** Foundation crates return data; they do not log.
 - **Big-integer arithmetic.** `BigInt` here is a wire-format value,
@@ -250,7 +250,7 @@ sites `.map_err` to their own error type. Helpers:
   level (and to validate that the encode-then-compress path beats
   the raw-encode path on realistic terms) has not been authored;
   shipping a level-selection API without measurement would commit
-  to a default that may not match real consumer terms.
+  to a default that may not match real caller terms.
 - **Fuzz target.** A `cargo-fuzz` (or `proptest`-backed) target
   seeded with the committed oracle bytes plus the real-fixture Dbgi
   blob is in-domain for any format crate. Deferred from v0.1 because
@@ -291,7 +291,7 @@ sites `.map_err` to their own error type. Helpers:
 
 ## Performance budget
 
-- Workload: hot in two consumers. (1) BEAM chunk reader: Dbgi
+- Workload: hot in two callers. (1) BEAM chunk reader: Dbgi
   blobs are ETF-encoded compiled forms, often a few KB to a few
   hundred KB. (2) Distribution layer: small terms (PID, atom,
   tuple) decoded at message rate, plus large terms in payloads.
@@ -365,7 +365,7 @@ Sans-io. Pure data + parsers. `Send + Sync + 'static` `Term`
 values. Std-only at the public surface plus `flate2` for the
 compressed-term wrapper. `flate2` is a default dependency (no
 feature flag) since real Dbgi blobs land compressed; a future
-`no-flate2` feature for size-constrained consumers can be added
+`no-flate2` feature for size-constrained callers can be added
 when one materialises.
 
 Serde is opt-in via the `serde` feature per ADR 0014. The feature
@@ -404,14 +404,14 @@ alternatives are tempting:
 
 - **One `Term` enum with everything.** Splitting `Term` into
   `WireTerm` and `LogicalTerm` (e.g. for atom-cache resolution)
-  would push complexity into every consumer. Instead, the cache-
+  would push complexity into every caller. Instead, the cache-
   resolution boundary is at the byte level: the dist crate hands
   resolved bytes to `erly-etf`, which sees only fully-formed
   terms.
 - **Wire-shape canonicalisation at decode.** Legacy tags
   (`PID_EXT`, `ATOM_EXT`, `NEW_REFERENCE_EXT`) are widened during
-  decode so consumers receive canonical OTP-26+ shapes. Encoder
-  always emits canonical shapes. Consumers never branch on
+  decode so callers receive canonical OTP-26+ shapes. Encoder
+  always emits canonical shapes. Callers never branch on
   encoding age; the format crate owns that complexity.
 - **`ATOM_CACHE_REF` as a hard error, not silent passthrough.**
   Tag 82 cannot be decoded without state. Returning a sentinel

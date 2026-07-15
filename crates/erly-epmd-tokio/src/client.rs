@@ -79,7 +79,7 @@ async fn read_exact_n_inner(stream: &mut TcpStream, n: usize) -> Result<Vec<u8>,
             }
             Ok(k) => total += k,
             // Peer reset surfaces as ConnectionReset on async reads; mirror
-            // the blocking sibling's mapping to Closed { stage } so consumers
+            // the blocking sibling's mapping to Closed { stage } so callers
             // see the same typed shape regardless of substrate.
             Err(source) if source.kind() == io::ErrorKind::ConnectionReset => {
                 return Err(EpmdTokioError::Closed {

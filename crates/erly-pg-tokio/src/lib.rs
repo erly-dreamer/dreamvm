@@ -95,12 +95,12 @@ pub mod error;
 pub use client::PgClient;
 pub use error::PgClientError;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
-// Re-export the sans-io sibling's public surface so tokio-client consumers
+// Re-export the sans-io sibling's public surface so tokio-client callers
 // do not need a second dep just to name `PgError`, `RpcEnvelope`, or
 // `default_scope`.
 pub use erly_pg::{
@@ -109,7 +109,7 @@ pub use erly_pg::{
     parse_which_groups_reply,
 };
 
-// Re-export dist / connection types consumers compose with, matching the
+// Re-export dist / connection types callers compose with, matching the
 // blocking sibling's pattern.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;

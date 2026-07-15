@@ -4,7 +4,7 @@
 //! async callback trait ([`AsyncGenServer`]) and a ready-made drive loop
 //! ([`spawn_genserver`]) on top of the substrate-generic
 //! `erly-genserver-core` model, and re-exports that crate's full public
-//! surface so consumers of `erly-genserver-tokio` do not need a second
+//! surface so callers of `erly-genserver-tokio` do not need a second
 //! dependency to name the callback and dispatch types.
 //!
 //! ## Quick start
@@ -84,7 +84,7 @@
 //! - [`CallReply`], [`CastReply`], [`InfoReply`], [`SysReply`],
 //!   [`Outcome`], [`ApplyResult`], [`classify`], [`apply_outcome`], and
 //!   [`GenServerError`] are re-exported from `erly-genserver-core` so
-//!   consumers name them without a second dependency.
+//!   callers name them without a second dependency.
 //!
 //! ## Related crates
 //!

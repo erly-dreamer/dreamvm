@@ -72,7 +72,7 @@ impl<A: Adapter> TraceClient<A> {
     ///
     /// Constructor for sharing an existing adapter across multiple
     /// BIF families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`TraceClient::connect`] when the consumer already
+    /// Bypasses [`TraceClient::connect`] when the caller already
     /// holds an authenticated `(adapter, rpc, peer_info)` triple,
     /// letting several client constructors share a single connection
     /// without re-running EPMD lookup + dist handshake. Also the
@@ -90,7 +90,7 @@ impl<A: Adapter> TraceClient<A> {
     /// Borrow the underlying adapter.
     ///
     /// Test-only access used to inspect the recording mock.
-    /// Production consumers should not depend on this.
+    /// Production callers should not depend on this.
     #[doc(hidden)]
     pub fn _adapter_for_test(&self) -> &A {
         &self.adapter
@@ -322,7 +322,7 @@ impl<A: Adapter> TraceClient<A> {
 /// A live trace session.
 ///
 /// Yields typed events from the remote tracer port until a limit is
-/// reached, the consumer calls [`TraceSession::stop`], or the remote
+/// reached, the caller calls [`TraceSession::stop`], or the remote
 /// closes. Dropping the session issues a best-effort
 /// `dbg:stop()` cleanup RPC.
 pub struct TraceSession<'a, A: Adapter = DistConnection> {
@@ -373,7 +373,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
         // to `Ok(None)` when expired, so the practical impact is
         // bounded to one extra `read_timeout` worth of waiting on a
         // quiet stream after `max_duration` elapses. Tracking this
-        // as an Open question to revisit when a consumer's workload
+        // as an Open question to revisit when a caller's workload
         // exposes the gap.
         let _ = read_timeout;
 
@@ -489,9 +489,9 @@ impl<'a, A: Adapter> Iterator for TraceSession<'a, A> {
         // true` before returning, so subsequent calls fall through
         // the short-circuit and return `Ok(None)` here. Adding the
         // guard at this layer too is defensive duplication of the
-        // consumer's safe arm -- see the "defensive belt-and-
+        // caller's safe arm -- see the "defensive belt-and-
         // suspenders state as load-bearing without checking the
-        // consumer's safety arm" pitfall in AGENTS.md.
+        // caller's safety arm" pitfall in AGENTS.md.
         match self.next_event() {
             Ok(Some(event)) => Some(Ok(event)),
             Ok(None) => None,
@@ -510,7 +510,7 @@ impl<'a, A: Adapter> Drop for TraceSession<'a, A> {
         }
         // Best-effort: send the cleanup envelope and swallow any
         // error. We deliberately do not wait for the reply -- a
-        // destructor cannot block the consumer's exit path on a
+        // destructor cannot block the caller's exit path on a
         // potentially-unhealthy peer. See scope doc *Behavioural
         // guarantee #1*.
         let _ = self.send_cleanup_rpc();
@@ -521,7 +521,7 @@ impl<'a, A: Adapter> Drop for TraceSession<'a, A> {
 /// Outcome of a [`TraceSession`].
 #[derive(Debug, Clone)]
 pub struct TraceSummary {
-    /// Total events delivered to the consumer (including events
+    /// Total events delivered to the caller (including events
     /// returned from the most recent `next_event` call).
     pub events_seen: u64,
     /// Why the session ended.

@@ -112,7 +112,7 @@ impl DistConnection {
 impl Drop for DistConnection { /* graceful shutdown */ }
 
 // Canonical impl of the sans-io `Adapter` trait (defined in
-// `erly-erldist`) over `std::net::TcpStream`. Consumers naming
+// `erly-erldist`) over `std::net::TcpStream`. Callers naming
 // the trait pull it from `erly-erldist` (or via this crate's
 // re-export); the impl ships here next to the type.
 impl erly_erldist::Adapter for DistConnection {
@@ -126,7 +126,7 @@ impl erly_erldist::Adapter for DistConnection {
 `Connection`, `DFlag`, `DFlags`, `DistError`, `DistEvent`,
 `DistMessage`, `HandshakeIdentity`, `HandshakeRole`,
 `MonitorTarget`, and `PeerInfo` are re-exported from
-`erly-erldist`. Consumers that hold `DistBlockingError`
+`erly-erldist`. Callers that hold `DistBlockingError`
 variants referencing these types (e.g. `AuthStage`,
 `CloseReason`, `DFlag`, `DistError`) do not need a direct
 `erly-erldist` dependency. The adapter adds no new wire
@@ -177,7 +177,7 @@ on plaintext for the shared surface.
 `DistConnection::close(self)` consumes the value, calls the
 driver's close path (flush + write-side shutdown), and returns
 any error to the caller. `Drop` runs the same close path
-best-effort and swallows errors; consumers wanting to observe
+best-effort and swallows errors; callers wanting to observe
 close failures must call `close()` explicitly and use `?` or
 inspect the returned `Result`. Discarding `close()` via
 `let _ = conn.close();` is equivalent to letting `Drop` run.
@@ -255,7 +255,7 @@ impl DistListener {
     pub fn accept_with_timeout(&mut self, timeout: Duration) -> Result<DistConnection, DistBlockingError>;
     pub fn local_addr(&self) -> SocketAddr;
     pub fn epmd_registered_port(&self) -> u16;
-    /// Optional consumer hook to accept / reject by peer
+    /// Optional caller hook to accept / reject by peer
     /// `NodeName` before the cookie challenge.
     pub fn set_accept_predicate(&mut self, predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>);
 }
@@ -328,11 +328,11 @@ with `ok_pending` (the local outbound wins; tell the inbound
 peer `ok_simultaneous`) or `nok_pending` (the peer's outbound
 wins; tell the inbound peer `nok` and shut down the local
 outbound). v0.1 surfaces `AcceptDecision::AllowSimultaneous`
-so a consumer running concurrent `connect` and `accept`
+so a caller running concurrent `connect` and `accept`
 against the same peer can wire the race resolution into the
 predicate; the predicate sees the inbound `NodeName` and
 returns `AllowSimultaneous` if it has its own outbound
-in-flight to that name. Consumers not running concurrent
+in-flight to that name. Callers not running concurrent
 connect/accept against the same peer can ignore the variant
 and always return `Accept`.
 
@@ -422,9 +422,9 @@ threshold }` is queued. When it falls back below
 `backpressure_recover_pct` (default 25%), a
 `DistConnectionEvent::BackpressureRecovered` is queued. The two
 thresholds use a hysteresis gap so a connection oscillating
-around one watermark does not produce an event storm. Consumers
+around one watermark does not produce an event storm. Callers
 that care to throttle their `send` rate read the lifecycle
-stream and watch `pending_write_bytes()`; consumers that prefer
+stream and watch `pending_write_bytes()`; callers that prefer
 the after-the-fact error continue to receive `WriteBufferFull`.
 
 ### Send semantics: blocking vs error-on-overflow
@@ -437,7 +437,7 @@ differ only in how they treat a full outbound buffer.
   flushes. When the internal write buffer would exceed
   `max_pending_writes_bytes`, returns
   `Err(WriteBufferFull { pending_bytes })`. Suitable for
-  event-loop-style consumers who want to observe backpressure
+  event-loop-style callers who want to observe backpressure
   as a typed error and decide their own policy (drop, retry,
   surface to caller). Pairs with the lifecycle stream's
   `BackpressureWarning` / `BackpressureRecovered` events for
@@ -448,7 +448,7 @@ differ only in how they treat a full outbound buffer.
   the supplied `deadline` expires. On expiry, returns
   `Err(Timeout { stage: Write })`. Other I/O failures surface
   through the same variants `send` uses. Suitable for service
-  consumers who want OTP-faithful "block until peer can
+  callers who want OTP-faithful "block until peer can
   receive" semantics -- the Rust analogue of `Pid ! Msg`
   suspending the sender process when the dist port is busy.
 
@@ -528,12 +528,12 @@ The tick deadline tracking owns two timestamps:
   separately for application-layer liveness. If
   `now - last_read_at > net_ticktime` (default 60 s), the
   peer is considered dead. The adapter surfaces this in two
-  shapes for either consumer style: it queues a
+  shapes for either caller style: it queues a
   `DistConnectionEvent::PeerNotResponding` on the lifecycle
   stream *and* returns
   `Err(DistBlockingError::PeerNotResponding)` from the current
   `poll` call. The error preserves the original break-out-of-
-  the-loop ergonomic; the lifecycle event lets consumers driving
+  the-loop ergonomic; the lifecycle event lets callers driving
   the connection from a multi-source event loop observe the
   transition without rewriting their error-handling path.
 
@@ -553,7 +553,7 @@ and ignores the result (best-effort).
 Surrenders the live `TcpStream` and `Connection` to the
 caller. After this call the `DistConnection` is gone; the
 caller is responsible for further reads / writes / ticks.
-Documented as a footgun in the rustdoc; useful for consumers
+Documented as a footgun in the rustdoc; useful for callers
 that want to weave the connection into an event loop.
 
 ### `ConnectOptions`
@@ -601,7 +601,7 @@ and is verified ergonomic against the test plan in
 
 `AddressFamily` is re-exported from `erly-epmd-blocking`.
 `address` is the peer's IP if pre-resolved (skips DNS).
-`epmd` is passed through to the EPMD lookup; consumers
+`epmd` is passed through to the EPMD lookup; callers
 typically use `erly_epmd_blocking::ConnectOptions::default()`
 or `from_env()`.
 
@@ -633,7 +633,7 @@ before. Lifecycle transitions -- handshake / tick / backpressure
 `DistConnection::lifecycle_events()`. Keeping the two streams
 distinct preserves the state-machine event surface
 (`erly-erldist` owns `DistEvent`; lifecycle is an adapter
-concern) and gives consumers a single place to look for "what
+concern) and gives callers a single place to look for "what
 happened to my connection" regardless of whether the cause was
 on the wire.
 
@@ -682,9 +682,9 @@ impl DistConnection {
 ```
 
 The probe uses an internal one-shot alias (`[alias|Mref]` tag);
-it does *not* require the consumer to construct a `erly-rpc::Rpc`
+it does *not* require the caller to construct a `erly-rpc::Rpc`
 instance, and it does *not* interfere with other in-flight RPCs
-the consumer is driving through `send` / `poll`. The reply is
+the caller is driving through `send` / `poll`. The reply is
 matched against that alias: an inbound message that is not the
 probe's own reply is ignored and the probe keeps waiting, so
 unrelated traffic does not read as success. A reply addressed to
@@ -704,13 +704,13 @@ a peer can clear. Choosing `RegSend` to `rex` keeps
 intentionally lightweight: `erlang:node/0` returns the peer's
 own node name and exercises no application code, so the
 round-trip measures wire latency plus rex-loop scheduling,
-not consumer-visible BIF cost. Consumers wanting deeper
+not caller-visible BIF cost. Callers wanting deeper
 liveness checks (specific application processes up,
 supervisor tree healthy) build them on top of `erly-rpc`.
 
 ### `DistConnection::stats`
 
-A snapshot of cumulative counters for long-running consumers
+A snapshot of cumulative counters for long-running callers
 that want to surface throughput, idle time, or queue depth in
 their own observability surface.
 
@@ -741,7 +741,7 @@ the corresponding lifecycle events. `messages_sent` /
 including framing overhead. `last_event_at` is the timestamp of
 the most recent inbound event (tick or message) read through
 the configured `ClockSource`. `current_pending_write_bytes`
-duplicates `pending_write_bytes()` so consumers grabbing a
+duplicates `pending_write_bytes()` so callers grabbing a
 single snapshot do not have to coordinate two reads.
 `negotiated_flags` mirrors `DistConnection::negotiated_flags()`
 so a single `stats()` snapshot carries the connection's
@@ -846,12 +846,12 @@ a typed `Err` return from `poll` (preserving the existing
 break-out-of-the-loop ergonomic) and as a
 `DistConnectionEvent::PeerNotResponding` on the lifecycle stream.
 The dual surface lets event-loop-driven and error-driven
-consumers each observe the transition through their preferred
+callers each observe the transition through their preferred
 shape.
 
 `TooManyPendingHandshakes`, `Bind`, `Accept`, `EpmdRegister`,
 and `AcceptRefused` are acceptor-side variants. `AcceptRefused`
-fires when the consumer's accept-predicate returns `Refuse`,
+fires when the caller's accept-predicate returns `Refuse`,
 `NotAllowed`, or `AlreadyPending` for an inbound peer; `peer` is
 populated only when the peer node name was parsed before refusal.
 For `Refuse` / `NotAllowed` the adapter drives the protocol-level
@@ -876,7 +876,7 @@ crate does not pick these up.
   are banned. A `erly-erldist-tokio` adapter crate is a
   focused crate with clear shape and purpose; per ADR 0003
   it ships when its scope doc is nailed down, not on
-  consumer demand. This crate stays std-only.
+  caller demand. This crate stays std-only.
 - **TLS.** OTP supports TLS dist via `inet_tls_dist` plus
   the `ssl` app. That is a different protocol family
   layered over TCP, not a variant of this one. The sibling
@@ -884,8 +884,8 @@ crate does not pick these up.
   carries its own scope doc; out of domain here so this
   crate stays focused on plaintext dist.
 - **Reconnection / retry policy.** A connection is a
-  `Result`; the consumer decides whether to reconnect.
-  Hardcoding policy here would force it on every consumer.
+  `Result`; the caller decides whether to reconnect.
+  Hardcoding policy here would force it on every caller.
   Pool-level reconnection lives in `erly-dist-pool-blocking` -- see
   its scope doc.
 - **Connection pooling.** Reusing a `DistConnection` across
@@ -926,7 +926,7 @@ deferred for concrete engineering reasons.
   reason: a scope doc and per-crate Definition of Done need
   to be written first per ADR 0005; the crate-add gate is
   "clear shape and purpose" (the shape mirrors this one,
-  the purpose is the consumer set that already runs a
+  the purpose is the caller set that already runs a
   tokio reactor) and the buildout slot has not been
   scheduled. Lands as its own crate, not as a feature flag.
 - **`DistConnectionEvent::PeerDegraded`** for connections
@@ -934,7 +934,7 @@ deferred for concrete engineering reasons.
   `BackpressureWarning` for queue depth and
   `PeerNotResponding` for missed ticks, but a peer that
   ticks fine yet has measured ms-level latency is invisible
-  to a consumer driving auto-failover. Engineering reason:
+  to a caller driving auto-failover. Engineering reason:
   surfacing this needs a rolling-RTT estimator (EWMA or
   similar) and a threshold the operator can tune; the right
   default depends on a deployment profile we have not
@@ -950,8 +950,8 @@ deferred for concrete engineering reasons.
   `Mutex` plus careful poll/send interleaving would make
   concurrent producers safe, but the right shape (one
   `Mutex` vs separate send/recv halves vs a small
-  command-channel) depends on the consumer profile we have
-  not gathered. Consumers needing concurrent send today
+  command-channel) depends on the caller profile we have
+  not gathered. Callers needing concurrent send today
   wrap with their own `Mutex<DistConnection>` in five
   lines.
 
@@ -1034,7 +1034,7 @@ deferred for concrete engineering reasons.
     `net_ticktime` the `poll` returns
     `PeerNotResponding`.
   - `WriteBufferFull` when the harness pauses reads
-    and the consumer keeps queueing.
+    and the caller keeps queueing.
   - `send_blocking` succeeds within a short deadline
     when the buffer is empty (harness drains promptly;
     the call returns `Ok(())` well before the deadline).
@@ -1057,7 +1057,7 @@ deferred for concrete engineering reasons.
     `DistConnection` carries the expected `peer()` and
     `negotiated_flags()`.
   - Accept predicate: harness initiates with a `NodeName`
-    the consumer's predicate refuses; the adapter sends
+    the caller's predicate refuses; the adapter sends
     `status = nok` and surfaces
     `AcceptRefused { peer: Some(peer), decision: Refuse }` without
     establishing the connection. Repeat for `NotAllowed`
@@ -1124,7 +1124,7 @@ deferred for concrete engineering reasons.
   shows it matters (`erly-erldist` Open Q4).
 - **Benchmarks.** Deferred for v0.1, matching the
   format-crate and protocol-crate pattern. Lands when a
-  consumer surfaces a measured workload.
+  caller surfaces a measured workload.
   Criterion target at
   `crates/erly-erldist-blocking/benches/throughput.rs`
   with three input sizes: a single small `RegSend`, a
@@ -1171,17 +1171,17 @@ deferred for concrete engineering reasons.
 `std::net` only. No async, no `tokio` /
 `async-std` / `mio` / `socket2`. No salsa, no logging.
 `Send + 'static` value types where useful;
-`DistConnection` is `Send + Sync`: the consumer can move it
+`DistConnection` is `Send + Sync`: the caller can move it
 between threads, and the type can live behind an
 `Arc<Mutex<DistConnection>>`. The driver methods still take
 `&mut self`, so concurrent calls to `send` and `poll` require
-consumer-owned synchronization around the value.
+caller-owned synchronization around the value.
 
 The adapter does **not** spawn threads internally. The
-consumer drives the connection via `poll` from whichever
-thread they prefer -- typically the consumer's main
+caller drives the connection via `poll` from whichever
+thread they prefer -- typically the caller's main
 event loop or a dedicated reader thread. This matches
-the "blocking adapter" expectation: the consumer owns
+the "blocking adapter" expectation: the caller owns
 the threading model.
 
 ## Open questions
@@ -1211,11 +1211,11 @@ removed rather than kept for history.
    variants serve discrimination at the call site. The
    `DistEvent::Closed` reason-payload half is done (ADR 0026);
    the variant-collapse on the error side was deliberately not
-   done. Trigger: a consumer surfaces real friction from the
+   done. Trigger: a caller surfaces real friction from the
    variant count (e.g. exhaustive matches that grew unwieldy).
    Note: the blocking `-live` client path still folds these to a
    bare `NodeDown`; the async path threads the real
-   `ClosedReason`. Revisit the blocking side if a consumer needs
+   `ClosedReason`. Revisit the blocking side if a caller needs
    to branch on the reason inside a blocking `-live` call.
 5. **Acceptor-side real-OTP integration test.** The
    `tests/realotp.rs` acceptor half (OTP node initiates
@@ -1241,34 +1241,34 @@ alternatives are tempting:
 - **Single-threaded `poll`-driven adapter, not a
   background-thread + channels shape.** A thread that
   reads + writes + ticks behind an `mpsc::Receiver` is
-  ergonomic for some consumers, but it forces a
-  threading model on every consumer (one thread per
+  ergonomic for some callers, but it forces a
+  threading model on every caller (one thread per
   connection minimum) and adds shutdown / panic-handling
   complexity that does not earn its keep at this layer.
   The `poll(timeout)` shape is what `quinn`, `h2`, and
-  `rustls`'s sync wrappers use; consumers that want a
+  `rustls`'s sync wrappers use; callers that want a
   thread wrap the loop themselves in 5 lines. Mirrors
   OTP's gen_server-per-connection loop philosophically
-  (the gen_server *is* a thread; the consumer wrapping
+  (the gen_server *is* a thread; the caller wrapping
   this adapter in a thread is the same shape).
 - **`connect` does the EPMD lookup automatically.** A
   variant `connect_to_addr(local, peer_addr, cookie,
-  options)` that skips EPMD is tempting (some consumers
+  options)` that skips EPMD is tempting (some callers
   know the port a priori). v0.1 omits it because the
   EPMD lookup is the standard path and a one-line wrap
   is straightforward when needed (`port_please` ->
   build `peer_addr` -> connect). Lands as an additive
-  variant if a consumer surfaces.
+  variant if a caller surfaces.
 - **`DistConnection: !Sync`.** Permitting concurrent
   `send` + `poll` from different threads would require
   a `Mutex` around the internal buffer plus a
   re-thinking of `poll`'s coalescing semantics. v0.1
-  declines; consumers wanting that shape wrap with a
+  declines; callers wanting that shape wrap with a
   `Mutex<DistConnection>` or build a thread-per-connection
   shim. The complexity savings here are real.
 - **Tick configuration via `TickConfig` struct, not
   individual builders.** Mirrors `ConnectOptions` style;
-  consumers set fields directly. The defaults match
+  callers set fields directly. The defaults match
   OTP's defaults so the typical caller writes
   `TickConfig::default()` and never touches the fields.
 - **Two send shapes (`send` and `send_blocking`), not a
@@ -1277,8 +1277,8 @@ alternatives are tempting:
   is tempting -- one entry point, one place to extend.
   v0.1 ships both as distinct methods because the two
   call shapes have different ergonomics: event-loop
-  consumers want the bare `send` shape that fits a
-  `match` arm; service consumers want a `send_blocking`
+  callers want the bare `send` shape that fits a
+  `match` arm; service callers want a `send_blocking`
   call site that reads as "send this and wait." A single
   method with a sentinel `BlockingPolicy::None` for the
   non-blocking case forces every event-loop caller to

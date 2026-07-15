@@ -59,8 +59,8 @@ generator owns the `Type -> Rust source` emitter; the corpus depends only
 on `erly-types` + `erly-symbols`). A serializable `TypeDescr` projection
 of a lattice type (the deferred item in `erly-types`'s scope doc) is
 *deliberately not* introduced here: emitting builder code needs no such
-projection, and `TypeDescr`'s only other prospective consumer (a
-primed-signature cache) is speculative. Add it when that consumer is real
+projection, and `TypeDescr`'s only other prospective caller (a
+primed-signature cache) is speculative. Add it when that caller is real
 (per `erly-types.md`'s deferral), not for the stdlib corpus.
 
 ### Type-reference emission (resolved)
@@ -70,7 +70,7 @@ reference a named `-type` (transparent alias) or `-opaque` declaration,
 which `erly-spec-lower` lowers to a *reference node* -- `ctx.user_type(r,
 args)` or `ctx.opaque(r, args)` over a `erly_symbols::TypeRef` -- with the
 body registered in the lowering `TypeCtx`'s body table for lazy
-resolution. The corpus consumer runs builders against *its own* ctx, which
+resolution. The corpus caller runs builders against *its own* ctx, which
 has no such bodies, so the emitter must reproduce both the reference and
 (for transparent aliases) the body. An empirical sweep of the candidate
 stdlib surface (~22 modules, ~800 spec clauses) settles the design:
@@ -87,7 +87,7 @@ stdlib surface (~22 modules, ~800 spec clauses) settles the design:
 
 - **Transparent references emit a `user_type` node plus a shared body
   registration.** `UserType(r, args)` emits `ctx.user_type(<TypeRef>,
-  vec![..])`. To keep the alias from dangling in the consumer's ctx, the
+  vec![..])`. To keep the alias from dangling in the caller's ctx, the
   corpus also ships a generated `register_stdlib_types(ctx)` that
   registers every transparent local `-type` body across the *whole*
   corpus via `ctx.define_body`. Because `TypeRef` is module-qualified and
@@ -95,7 +95,7 @@ stdlib surface (~22 modules, ~800 spec clauses) settles the design:
   same-module and cross-module-within-the-corpus transparent references
   resolve against the same registry; recursion terminates via the
   lattice's existing expand limits (the same mechanism `lower_spec_db`
-  relies on). The consumer calls `register_stdlib_types` once after
+  relies on). The caller calls `register_stdlib_types` once after
   creating its ctx; builders assume the registry is present (the hot path
   does not re-register per lookup).
 
@@ -103,7 +103,7 @@ stdlib surface (~22 modules, ~800 spec clauses) settles the design:
   transparent reference to a module the corpus does not cover (e.g.
   `qlc:query_handle/0`, `erl_parse:error_info/0`, `sys:system_event/0`)
   has no body to register, so it remains an unresolved `user_type` node --
-  nominal to the consumer.
+  nominal to the caller.
   This is the declared module-set boundary, not a costume: covering it
   means pulling those modules into the corpus, which is the fan-out lever
   itself. The bound shrinks as the corpus grows.
@@ -125,11 +125,11 @@ carries the *declared* polymorphism: `map/2` is `(fun((A) -> B), [A]) ->
 what Dialyzer propagates from the contract), not the lossy all-`any()`
 reading. It is **not** inference: preserving *declared* polymorphism is
 this layer's job; deriving *undeclared* success typings from a function's
-body is the inference layer's. **Consumer contract:** a signature may
-contain free `Param`s; the consumer instantiates them at the call site
+body is the inference layer's. **Caller contract:** a signature may
+contain free `Param`s; the caller instantiates them at the call site
 (`erly_types::substitute_params`). An uninstantiated `param(N)` is an
 opaque placeholder, not a wildcard (`integer()` is not a subtype of a bare
-`param(N)`), so a consumer that wants "accepts anything" must instantiate.
+`param(N)`), so a caller that wants "accepts anything" must instantiate.
 
 ### Performance helpers: `fresh_ctx` / `fresh_ctx_with_widening`
 
@@ -207,7 +207,7 @@ documented function; none is needed today.
   AGENTS.md, and Elixir compiles through it). Elixir and Gleam stdlib
   coverage follows as the multi-language analysis story is exercised.
   Asymmetric depth is by design, not a gap (per AGENTS.md). Trigger:
-  Elixir / Gleam analysis consumers in active work.
+  Elixir / Gleam analysis callers in active work.
 - **Multi-OTP-version corpora.** v0.1 generates against the single
   `mise.toml`-pinned OTP major. Version-tagged corpora ride the
   multi-OTP fixture infrastructure (`docs/stewardship/multi-otp-fixtures.md`)
@@ -315,7 +315,7 @@ they are reviewed against cited OTP source.
 Pure data + lookup; sans-io, no async, no salsa, no logging. Lookups are
 a map keyed on `Mfa`; signature construction is a handful of `TypeCtx`
 calls. Cold path relative to the inference inner loop (a signature is
-built once and cached by the consumer). "Don't be embarrassing" budget;
+built once and cached by the caller). "Don't be embarrassing" budget;
 no benchmark gate at v0.1.
 
 ## Test strategy
@@ -393,12 +393,12 @@ no benchmark gate at v0.1.
   multi-language story matures (Deferred, above).
 - **`register_stdlib_types` is silently lossy if not called (deferred
   ergonomics).** Transparent aliases (and `erlang`'s `term()` / `string()`)
-  resolve only after the consumer calls `register_stdlib_types(ctx)` once;
+  resolve only after the caller calls `register_stdlib_types(ctx)` once;
   forget it and they stay nominal `user_type` tokens -- no error, just
   imprecision. A handle-based API (`StdlibTypes::loaded(ctx) -> Handle`,
   with lookups on the handle) would make the precondition unforgeable.
   Deferred: pre-1.0 shape is cheap, and the right ergonomics want a real
-  consumer to anchor them. Revisit when the first analyser consumer wires up.
+  caller to anchor them. Revisit when the first analyser caller wires up.
 - **Union/intersection/map member emission is canonically sorted.**
   The emitter sorts union and intersection member strings, and required /
   optional map entry strings, before joining. This makes regeneration diffs

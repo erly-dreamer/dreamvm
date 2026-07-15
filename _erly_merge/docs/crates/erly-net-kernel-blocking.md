@@ -22,7 +22,7 @@ layer 4); this crate owns the connection-driving wrapper:
 - `NetKernelClient::with_adapter(adapter, rpc, peer_info)` --
   ADR-0024 constructor for sharing an existing adapter across
   multiple BIF families or wiring a non-default transport (TLS,
-  bespoke). Bypasses `connect` when the consumer already holds
+  bespoke). Bypasses `connect` when the caller already holds
   an authenticated adapter + Rpc; useful for multi-family
   wrappers that chain several client constructors on a single
   connection. Also the entry point tests use to drive the
@@ -34,7 +34,7 @@ layer 4); this crate owns the connection-driving wrapper:
   this crate is layer 5); `Node::start_net_kernel_blocking` borrows a
   real local pid from the Node's `ProcessRegistry`, wires this
   client to the Node-owned adapter, and returns
-  `(NetKernelClient, Pid)` so the consumer can `recv` on the
+  `(NetKernelClient, Pid)` so the caller can `recv` on the
   mailbox. See *Identity sources* below.
 - Four typed methods, one per BIF (`nodename`, `get_state`,
   `get_net_ticktime`, `allowed`), each of which encodes its arguments
@@ -74,15 +74,15 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   peer, serves only as the originator-slot value the wire
   format demands, and inherits the `block_call` Gleader
   divergence (see `docs/by-design.md`). Mode-A initiator-only
-  consumers with no `erly-node-blocking` use this path. This is the
+  callers with no `erly-node-blocking` use this path. This is the
   only constructor shipping today.
 
 - **Node-bound** (`Node::start_net_kernel_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025).
-  When a consumer is running a `erly_node_blocking::Node`, the
+  When a caller is running a `erly_node_blocking::Node`, the
   Node-bound constructor borrows a real local pid from the
   Node's `ProcessRegistry`, binds this client to it, and
-  returns the pid to the consumer so they can `recv` on the
+  returns the pid to the caller so they can `recv` on the
   mailbox. Reply routing lands in a real mailbox;
   `group_leader: self_pid` becomes meaningful (IO arrives as
   messages, not silent drops); peer-side
@@ -205,7 +205,7 @@ rest of the live-node live family.
 1. **Connection re-use across multiple `XLive` families.** A tool
    builder driving cluster-style queries across multiple BIF families
    currently builds one `XLive` per family. A shared-connection
-   abstraction earns its place when a consumer surfaces multi-wrapper
+   abstraction earns its place when a caller surfaces multi-wrapper
    composition; not earned at v0.1.
 2. **`nodes_info/0` blocking method.** If the codec crate adds
    `nodes_info` support (see the codec's Deferred section), a
@@ -248,11 +248,11 @@ Foundation primitives this live crate composes with:
   `DistConnection::stats` (`DistConnectionStats`) for observability
   around long-running monitoring sessions; `lifecycle_events()` returns
   a `DistConnectionEvent` stream for reacting to disconnect / reconnect
-  in supervisor-style consumers.
+  in supervisor-style callers.
 - **Backpressure.** `DistConnection::send_blocking` for OTP-faithful
   sender suspension when the dist port is busy. The non-blocking `send`
   returning `WriteBufferFull` is the right call for event-loop
-  consumers that prefer to surface backpressure to the application.
+  callers that prefer to surface backpressure to the application.
 
 This crate installs no peer-side state, so the `erly-anchor`
 cleanup-on-disconnect pattern is not relevant here.

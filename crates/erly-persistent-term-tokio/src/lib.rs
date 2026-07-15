@@ -83,7 +83,7 @@ pub mod error;
 pub use client::PersistentTermTokioClient;
 pub use error::PersistentTermTokioClientError;
 
-// Re-export the sans-io sibling's public surface so tokio-client consumers
+// Re-export the sans-io sibling's public surface so tokio-client callers
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
 pub use erly_persistent_term::{
@@ -92,11 +92,11 @@ pub use erly_persistent_term::{
     parse_get_reply, parse_info_reply,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{AsyncAdapter, DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};

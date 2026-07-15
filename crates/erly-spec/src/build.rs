@@ -55,7 +55,7 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
                     // linter, so duplicate entries are silently deduped via
                     // BTreeSet::insert (the type is exported once, which is
                     // the correct structural result). Warning surface is
-                    // deferred until a consumer needs to reproduce OTP's
+                    // deferred until a caller needs to reproduce OTP's
                     // diagnostic output.
                     decode_fa_list(value, "export_type", anno)?
                         .into_iter()
@@ -146,7 +146,7 @@ fn insert_type(
         // erly-spec is a model, not a linter; we accept the redefinition
         // silently (the second declaration wins, matching OTP's map:put
         // traversal order) and do not emit the warning -- warning surface
-        // is deferred until a consumer needs it.
+        // is deferred until a caller needs it.
         if is_builtin_type_name(name.as_str(), arity_u32) {
             types.insert(type_ref, decl);
             return Ok(());

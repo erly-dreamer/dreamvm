@@ -6,7 +6,7 @@ Layer: 4 (depends on `erly-trace-events` at layer 3)
 
 ## What this crate is
 
-A live streaming trace consumer for the IP transport variant of
+A live streaming trace caller for the IP transport variant of
 `dbg:trace_client/2,3`. Where `erly-trace-events` reads a
 captured trace file from a `&[u8]` slice, this crate reads the
 identical wire format from a `Read` source -- typically a
@@ -19,7 +19,7 @@ framing, defined in `dbg.erl:read_term/2`) and a typed event
 shape (`erly_trace_events::TraceEvent`). The split exists
 because file-mode reading is sans-io while TCP streaming is not;
 keeping the file reader sans-io preserves per-ADR 0002 the
-flexibility for consumers to choose their own I/O strategy
+flexibility for callers to choose their own I/O strategy
 (mmap, read-ahead, async via wrapping the slice reader in a
 streaming buffer, etc.) when reading captured files.
 
@@ -30,7 +30,7 @@ Tool builders reach for this crate when they need:
   the BEAM. Useful for CI test-failure trace inspectors, live
   monitoring tools, interactive post-mortem during incidents.
 - A typed event stream from the network with the same shape as
-  the file reader, so the consumer's downstream code is
+  the file reader, so the caller's downstream code is
   unchanged whether the source is a `.trc` file or a TCP
   socket.
 
@@ -122,7 +122,7 @@ event, and `None` on clean EOF. After the iterator yields
 ### Output shape
 
 The crate re-exports `TraceEvent`, `TraceEventKind`, and
-related types from `erly_trace_events`. Consumers do not need
+related types from `erly_trace_events`. Callers do not need
 to depend on `erly-trace-events` directly; the surface is
 self-contained.
 
@@ -152,12 +152,12 @@ pub enum TracerError {
 - **`active` / `passive` mode toggling.** OTP's gen_tcp has
   active mode for message-style consumption; we use passive
   (`{active, false}`) reads via a `read_full` loop on
-  `Read::read` that retries on `Interrupted`. Async consumers
+  `Read::read` that retries on `Interrupted`. Async callers
   wanting active-mode integration should write their own
   adapter on top.
 - **Local file mode.** `dbg:trace_client(file, ...)` reads
   from a captured file; that is `erly-trace-events`'s
-  domain, not this crate's. We do not duplicate it; consumers
+  domain, not this crate's. We do not duplicate it; callers
   that want either source choose the right crate.
 - **`follow_file` mode.** OTP supports a tail-follow mode for
   in-progress file captures. That is a file-shape adapter
@@ -165,10 +165,10 @@ pub enum TracerError {
   not the IP transport this crate covers.
 - **Driving the server side.** Setting up
   `dbg:trace_port(ip, Port)` on the remote BEAM is the
-  consumer's job (typically via `erly-rpc` or an Erlang
+  caller's job (typically via `erly-rpc` or an Erlang
   escript). This crate is read-only on the client side.
 - **TLS / authentication.** `dbg`'s IP transport is plain
-  TCP with no auth. If a consumer needs encrypted trace
+  TCP with no auth. If a caller needs encrypted trace
   delivery, they layer TLS in front of the Read source
   themselves. We do not bake TLS in.
 
@@ -176,12 +176,12 @@ pub enum TracerError {
 
 - **Reconnect / backoff.** If the remote side drops, the
   iterator yields `Err(Io)` and stops. Reconnection is the
-  consumer's concern. A future helper that wraps a
+  caller's concern. A future helper that wraps a
   `TracerClient` with exponential backoff lands when a
   monitoring tool needs it.
 - **Async / tokio adapter.** Per ADR 0002 the protocol
   layer stays sans-io; an async wrapper lives in a
-  consumer-side crate or a future `erly-tracer-client-async`
+  caller-side crate or a future `erly-tracer-client-async`
   if a CLI tool surfaces the need.
 - **Live integration test against a running BEAM node.** v0.1
   ships unit tests that drive a `TcpListener` in a thread
@@ -202,7 +202,7 @@ pub enum TracerError {
 - `connect(addr) -> Result<TracerClient<TcpStream>, TracerError>`.
 - `TracerError` with `Io`, `Trace`, `UnknownFrameOp`, `OversizedFrame` variants.
 - Re-exports of `TraceEvent`, `TraceEventKind`, and key
-  trace-events types so consumers do not need to depend on
+  trace-events types so callers do not need to depend on
   erly-trace-events directly.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`.
 - Unit tests:
@@ -301,7 +301,7 @@ panics on user input or socket bytes.
 3. **Async wrapper crate.** The `tokio` / `async-std`
    question across erly (open question 3 in plan.md) is
    not specific to this crate but will surface here when a
-   long-running server consumer arrives.
+   long-running server caller arrives.
 
 ## Notes on design choices
 
@@ -309,7 +309,7 @@ panics on user input or socket bytes.
   use `Cursor<Vec<u8>>`, sandboxed deployments may use
   alternative transports (TLS via `rustls::Stream`, Unix
   sockets, file-as-stream). Concrete `connect()` covers
-  the common case without forcing every consumer through
+  the common case without forcing every caller through
   TCP.
 - **Wire-format duplication, not re-export of erly-trace-events
   framing internals.** The `Frames` iterator in
@@ -323,12 +323,12 @@ panics on user input or socket bytes.
   one-directional.
 - **No re-export of `frames()` from this crate.** The
   slice-mode iterator belongs in erly-trace-events;
-  consumers that want it depend on that crate directly.
+  callers that want it depend on that crate directly.
   This crate exposes only the streaming surface.
 - **Single upstream (erly-trace-events).**
   `erly-trace-events::decode_event(body: &[u8])` is the
   mid-level helper this crate uses to turn a framed body
   into a typed event. The crate has no direct `erly-etf`
   dep; `EtfDecodeError` is re-exported transitively so
-  consumers matching on `TraceError::Etf(e)` can still
+  callers matching on `TraceError::Etf(e)` can still
   name the inner type without their own ETF dep.

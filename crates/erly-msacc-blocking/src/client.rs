@@ -46,7 +46,7 @@ impl<A: Adapter> MsaccClient<A> {
     ///
     /// Constructor for sharing an existing adapter across multiple BIF
     /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`MsaccClient::connect`] when the consumer already holds
+    /// Bypasses [`MsaccClient::connect`] when the caller already holds
     /// an authenticated `(adapter, rpc, peer_info)` triple: chain
     /// several client constructors on a single connection without
     /// re-running EPMD lookup + dist handshake. Also the entry point
@@ -161,7 +161,7 @@ impl<A: Adapter> MsaccClient<A> {
     /// (pure `msacc:stats/0`).
     ///
     /// Useful when accounting was already running on the remote and the
-    /// consumer just wants a snapshot. Returns [`MsaccData`] of kind
+    /// caller just wants a snapshot. Returns [`MsaccData`] of kind
     /// [`MsaccKind::Data`](crate::MsaccKind::Data).
     pub fn stats(&mut self) -> Result<MsaccData, MsaccClientError> {
         let reply = self.0.run_rpc(encode_stats_call())?;

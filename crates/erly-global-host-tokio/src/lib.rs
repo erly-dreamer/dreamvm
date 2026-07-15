@@ -93,7 +93,7 @@ pub use erly_global_host_core::GlobalHostError as CoreError;
 
 /// `GlobalHostError` specialised to the tokio node's substrate error.
 ///
-/// Consumers pattern-matching the registry variants (`AlreadyRegistered`,
+/// Callers pattern-matching the registry variants (`AlreadyRegistered`,
 /// `NotRegistered`, `PidAlreadyRegistered`) do not need to name
 /// `erly_node_tokio::NodeError` directly; it appears only as the source of the
 /// `Substrate` variant.

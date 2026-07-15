@@ -1,7 +1,7 @@
 use erly_etf::Term;
 use erly_symbols::NodeName;
 
-/// Consumer-supplied handler for `global` protocol phases.
+/// Caller-supplied handler for `global` protocol phases.
 pub trait GlobalHandler: Send + Sync {
     /// Decide how to respond to the given global protocol phase from `from`.
     fn handle(&self, phase: GlobalPhase, from: &NodeName) -> GlobalResponse;
@@ -15,7 +15,7 @@ pub enum GlobalStrategy {
     /// Refuse global protocol participation: do not respond to `init_connect`.
     /// Peers will time out and treat us as a non-participant.
     Refuse,
-    /// Consumer-supplied handler (advanced; rare).
+    /// Caller-supplied handler (advanced; rare).
     Custom(Box<dyn GlobalHandler>),
 }
 

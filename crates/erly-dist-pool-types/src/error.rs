@@ -12,7 +12,7 @@ use crate::types::PeerState;
 ///
 /// The pool calls `connector(&NodeName) -> Result<A, ConnectError>` each
 /// time it (re)connects a peer. The error carries the stringified
-/// underlying detail; consumers that need the typed adapter error keep
+/// underlying detail; callers that need the typed adapter error keep
 /// their own copy in the closure's environment.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectError {

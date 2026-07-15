@@ -111,12 +111,12 @@ machines to unit-test at the codec level. Test obligations:
 - **Compile-time coverage**: the crate compiles correctly as a
   dependency of both pool crates; any type-shape regression
   fails their test suites.
-- **Round-trip serde tests**: deferred until a consumer needs
+- **Round-trip serde tests**: deferred until a caller needs
   serde impls (no `serde` feature exists yet).
 - The public enums are intentionally exhaustive (no
   `#[non_exhaustive]`): both pool crates own the full event
   surface and non-exhaustive guards would force unnecessary
-  wildcard arms on consumers. If a variant is added the pool
+  wildcard arms on callers. If a variant is added the pool
   crates update their match sites at the same time.
 
 ## Performance budget
@@ -135,7 +135,7 @@ Sans-io. No runtime dep.
 
 ## Open questions
 
-1. **serde feature?**: defer until first consumer needing
+1. **serde feature?**: defer until first caller needing
    to serialize PoolEvent / PeerSnapshot for cross-process
    reporting.
 

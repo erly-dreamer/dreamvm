@@ -126,7 +126,7 @@ pub enum LogReply {
     ///
     /// Events are returned as opaque `Term` values. OTP defines a
     /// 12-variant `system_event()` union plus a `term()` escape hatch
-    /// (sys.erl lines 163-176); consumers pattern-match on the shapes they
+    /// (sys.erl lines 163-176); callers pattern-match on the shapes they
     /// care about.
     Events(Vec<Term>),
 }

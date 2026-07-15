@@ -123,7 +123,7 @@ pub struct LineTable {
 /// Backend selection is structural; this crate does not call into
 /// the named backend module. Encrypted debug info is surfaced as
 /// the [`DebugInfo::Encrypted`] variant; key handling and
-/// decryption are the consumer's responsibility.
+/// decryption are the caller's responsibility.
 #[derive(Debug, Clone)]
 pub enum DebugInfo {
     /// `Backend = erl_abstract_code`. `Data = {AbstractCode,
@@ -137,7 +137,7 @@ pub enum DebugInfo {
     /// `Backend = :elixir_erl`. `Data = {Version, Map, Specs}` where
     /// `Version` is typically `:elixir_v1` for current Elixir releases.
     ///
-    /// The version atom is stored explicitly so consumers can branch
+    /// The version atom is stored explicitly so callers can branch
     /// on future Elixir debug-info versions without needing a crate
     /// update. An unrecognised version atom falls through to
     /// [`DebugInfo::Other`] rather than erroring, preserving forward

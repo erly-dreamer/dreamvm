@@ -50,14 +50,14 @@
 //!   when source is unavailable.
 //! - `erly-project` - file I/O and project discovery; pairs this crate with a
 //!   file walker.
-//! - `erly-exdoc`, `erly-elixir-quoted` - downstream consumers that use
+//! - `erly-exdoc`, `erly-elixir-quoted` - downstream callers that use
 //!   [`Language`] and the span types.
 //!
 //! ## Runtime stance and limitations
 //!
 //! Sans-io: no file I/O, no runtime, no threads, no logging. The crate
 //! accepts `&str` and returns a value; reading files and managing edited
-//! buffers belong to the consumer.
+//! buffers belong to the caller.
 //!
 //! The crate parses source only. It does not type-check, lint, name-resolve,
 //! or interpret code. [`SyntaxKind`] is an opaque hash of the tree-sitter
@@ -80,7 +80,7 @@ pub use span::{ByteRange, LineColumn, LineMap};
 
 /// Type alias for the rowan `SyntaxNode` parameterised over [`RowanLanguage`].
 ///
-/// Consumers walk the CST using this type. The `SyntaxKind` values are opaque;
+/// Callers walk the CST using this type. The `SyntaxKind` values are opaque;
 /// use [`ParsedSource::kind_strings`] for grammar-level classification.
 pub type SyntaxNode = rowan::SyntaxNode<RowanLanguage>;
 

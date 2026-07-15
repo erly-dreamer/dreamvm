@@ -219,7 +219,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 
 /// A live async trace session.
 ///
-/// Yields typed events from the remote tracer port until the consumer calls
+/// Yields typed events from the remote tracer port until the caller calls
 /// [`TraceTokioSession::stop`] or the remote closes. The tracer TCP stream is
 /// driven via `tokio::task::spawn_blocking` so the async runtime is not
 /// blocked on the read.

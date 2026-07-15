@@ -24,7 +24,7 @@ design notes.
 
 - A concrete **`CodeHost` type alias** over
   `erly_code_host_core::CodeHost<erly_node_tokio::AsyncMailbox>`, hiding the
-  mailbox type parameter from consumers.
+  mailbox type parameter from callers.
 - An async **`handle_mailbox_event`** free function that lifts an inbound
   `MailboxEvent` to a `SubstrateEvent` via the `From<MailboxEvent>` impl
   (the tokio node pre-decodes `'$gen_call'` into `MailboxEvent::GenCall`
@@ -36,7 +36,7 @@ design notes.
 ## Runtime stance
 
 Tokio async. Wraps `erly-node-tokio`'s async drive loop via
-`NodeSubstrateGuard`. `handle_mailbox_event` is `async fn`; the consumer
+`NodeSubstrateGuard`. `handle_mailbox_event` is `async fn`; the caller
 awaits it from a tokio task.
 
 ## Symmetry with the blocking bridge

@@ -57,7 +57,7 @@ output. `erly-dialect` is where they converge.
 
   Wrapper types (`AtomDisplay`, `ModuleDisplay`, `FunctionDisplay`,
   `MfaDisplay`, `PidDisplay`, `PortDisplay`, `RefDisplay`, `TermDisplay`) are
-  public so consumers can store them in struct fields or `Vec`s without
+  public so callers can store them in struct fields or `Vec`s without
   re-calling the method.
 
 - **`local_node` is per-call** -- not stored on `Dialect`. Tools that format
@@ -73,7 +73,7 @@ output. `erly-dialect` is where they converge.
 
 ### Re-exports
 
-The crate re-exports the following types at the top level so consumers
+The crate re-exports the following types at the top level so callers
 do not need a separate dep to name the identity types they are formatting:
 
 ```text
@@ -187,7 +187,7 @@ Notes:
 
 - **Language-aware `Display` on foundation types directly.** Foundation types
   (`Pid`, `Port`, `Ref`, `FunctionRef`) stay neutral per ADR 0003's precedent.
-  A `Pid` is a `Pid`; its `Display` is the erly-debug format. Consumers
+  A `Pid` is a `Pid`; its `Display` is the erly-debug format. Callers
   wanting dialect-aware rendering depend on `erly-dialect`. This crate is not
   the place to annotate `Pid` with language opinions.
 - **A fourth dialect without an ADR.** The enum is closed. A new dialect
@@ -210,8 +210,8 @@ Notes:
 
 - **Gleam primitive rendering specialisation** (Pid, Port, Ref, atom, map,
   list, tuple). Gleam has no widely-established runtime shell convention for
-  these types at time of writing; no Gleam-focused consumer has surfaced a
-  requirement. Deferred until a Gleam-focused tool consumer surfaces; at that
+  these types at time of writing; no Gleam-focused caller has surfaced a
+  requirement. Deferred until a Gleam-focused tool caller surfaces; at that
   point the enum is amended and the rendering matrix updated. v0.1 ships
   Erlang-form fallbacks for Gleam primitives rather than returning `None` /
   an error, which would impose an unnecessary match on all callers.
@@ -259,7 +259,7 @@ Notes:
   `Display` target's own buffer is always externally supplied. "Don't be
   embarrassing" is the v0.1 bar per ADR 0015.
 - Benchmarks: deferred per ADR 0015; trigger is a hot-path profile from a
-  consumer workload. No benchmark authoring required before v0.1 ships.
+  caller workload. No benchmark authoring required before v0.1 ships.
 
 ## Test strategy
 

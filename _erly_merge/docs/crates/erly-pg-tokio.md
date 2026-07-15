@@ -22,8 +22,8 @@ term decoding. Three async methods cover the full query-only `pg` surface:
 - `get_members(scope, group)` -- all pids across the cluster in the group.
 - `get_local_members(scope, group)` -- pids on the peer node only.
 
-Consumer profile: same as `erly-pg` -- deployment tooling, cluster-topology
-dashboards, HCR safety checks. The tokio client serves the same consumer
+Caller profile: same as `erly-pg` -- deployment tooling, cluster-topology
+dashboards, HCR safety checks. The tokio client serves the same caller
 profile as the blocking sibling but in an async runtime context; both are
 available per ADR 0029.
 
@@ -49,7 +49,7 @@ peer accessor, one graceful shutdown method, and one error type
 ### Entry points
 
 - **`PgClient::connect(local, peer, cookie, options).await`** --
-  standalone Mode-A consumer per ADR 0022. Performs EPMD lookup + dist
+  standalone Mode-A caller per ADR 0022. Performs EPMD lookup + dist
   handshake via `erly-erldist-tokio`, fabricates the local caller identity
   from the `HandshakeIdentity`, spawns the inner `AsyncClient` driver task.
   Returns `PgClient<DistConnection>`.
@@ -62,7 +62,7 @@ peer accessor, one graceful shutdown method, and one error type
 - **Node-bound construction** lives on the node crate per ADR 0025. The
   layer rule prevents this crate at layer 5 from depending on
   `erly-node-tokio` at layer 7. Lands when the first node-hosted tokio
-  consumer materialises.
+  caller materialises.
 
 ### Async BIF methods
 
@@ -161,7 +161,7 @@ codec's three.
 - **Node-bound construction.** Per ADR 0025, the Node-bound entry point
   lives on `erly-node-tokio` rather than `PgClient`. Deferred until
   `erly-node-tokio` reaches the same readiness level as
-  `erly-node-blocking` and a Node-hosted tokio consumer materialises.
+  `erly-node-blocking` and a Node-hosted tokio caller materialises.
   The layer rule enforces the sequencing: this crate at layer 5 cannot
   depend on `erly-node-tokio` at layer 7.
 
@@ -191,7 +191,7 @@ codec's three.
 
 Inherits from `erly-pg` (format-crate tier) and from
 `erly-erldist-tokio` (authenticated-peer tier for the connection).
-The tokio client trusts the remote node is one the consumer chose to
+The tokio client trusts the remote node is one the caller chose to
 connect to. Decode errors surface as typed values; no panics on
 malformed replies. Same-access caveat: a user attacking their own
 toolchain is out of scope.
@@ -285,7 +285,7 @@ retry logic.
 
 **`PgClientError` re-uses the same variant names as `erly-pg-blocking`'s
 `PgClientError`.** Both live in different crates so there is no ambiguity.
-Consumers upgrading from blocking to tokio replace the import path;
+Callers upgrading from blocking to tokio replace the import path;
 match arms and error-handling code are unchanged. The codec-side variants
 (`BadRpc`, `UnexpectedReply`, `DecodeMember`) are re-listed directly rather
 than carried in a `Codec(PgError)` wrapper, matching the blocking sibling's

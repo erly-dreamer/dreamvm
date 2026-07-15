@@ -120,7 +120,7 @@ mod error;
 pub use client::CoverTokioClient;
 pub use error::CoverTokioClientError;
 
-// Re-export the shared types so this crate's consumers don't need a separate
+// Re-export the shared types so this crate's callers don't need a separate
 // dep on erly-cover-blocking or erly-cover-types.
 pub use erly_cover_blocking::{
     AnchorPolicy, BranchCoverage, BranchKind, BranchLabel, ClauseCoverage, CoverConfig, CoverPath,
@@ -128,12 +128,12 @@ pub use erly_cover_blocking::{
     TermDescription,
 };
 
-// Re-export `ShutdownResult` and `ClosedReason` so consumers of `close()` /
+// Re-export `ShutdownResult` and `ClosedReason` so callers of `close()` /
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 
-// Re-export dist / connection types consumers compose with, matching the
+// Re-export dist / connection types callers compose with, matching the
 // blocking sibling's pattern.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;

@@ -222,15 +222,15 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
   the `block_call` Gleader divergence (see `docs/by-design.md`).
-  Mode-A initiator-only consumers with no `erly-node-blocking` use this
+  Mode-A initiator-only callers with no `erly-node-blocking` use this
   path. This is the only constructor shipping today.
 
 - **Node-bound** (`Node::start_eprof_blocking`, **shipped**; hosted
   on `erly-node-blocking` per ADR 0025). When a
-  consumer is running a `erly_node_blocking::Node`, the Node-bound
+  caller is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
-  pid to the consumer so they can `recv` on the mailbox.
+  pid to the caller so they can `recv` on the mailbox.
   Reply routing lands in a real mailbox; `group_leader:
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
@@ -291,7 +291,7 @@ pub enum EprofClientError {
    eprof is a singleton gen_server; `already_started` means it is
    available for profiling.
 4. **`stop_profiling`'s `profiling_already_stopped` is treated as
-   success.** The server is not profiling; the consumer's intent
+   success.** The server is not profiling; the caller's intent
    is satisfied.
 5. **`analyze` passes the retrieved text verbatim to
    `erly_eprof::parse`.** No defensive coercion. `NothingToAnalyze`
@@ -305,7 +305,7 @@ pub enum EprofClientError {
    usable for subsequent calls. Errors at the dist layer (`Adapter`,
    `NodeDown`) do invalidate the connection.
 8. **No Drop cleanup RPC.** `eprof:stop/0` is only called explicitly
-   (by the consumer or by `sample`'s cleanup step). Drop closes the
+   (by the caller or by `sample`'s cleanup step). Drop closes the
    dist socket.
 9. **`eprof:stop/0` uses `DEFAULT_RPC_TIMEOUT` (5s); `stop_profiling` and
    `analyze` use `ANALYZE_RPC_TIMEOUT` (30s) as a safe default.**
@@ -351,9 +351,9 @@ pub enum EprofClientError {
 ### Deferred (with engineering reason)
 
 - **Configurable temp file path.** Fixed path simplifies the API;
-  a configurable path requires coordination between the consumer
-  and the remote node. Lands if a consumer needs concurrent sessions.
-- **Criterion benchmarks.** Per ADR 0015. Trigger: a consumer with
+  a configurable path requires coordination between the caller
+  and the remote node. Lands if a caller needs concurrent sessions.
+- **Criterion benchmarks.** Per ADR 0015. Trigger: a caller with
   a sustained high-frequency profiling workload.
 - **Tokio runtime -- handled by the sibling crate `erly-eprof-tokio` per
   ADR 0028. This crate is blocking-only.**
@@ -431,7 +431,7 @@ out-of-scope per the stewardship trust model.
   (nine vs four), so the budget is wider.
 - Memory: O(analysis file size). The text is retrieved as a single
   binary and parsed; v0.1 does not stream.
-- Benchmarks: deferred per ADR 0015. Trigger: a consumer with a
+- Benchmarks: deferred per ADR 0015. Trigger: a caller with a
   sustained high-frequency profiling workload.
 
 ## Test strategy
@@ -469,8 +469,8 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
 3. **Should `NothingToAnalyze` be `Ok(None)` instead of `Err`?**
    v0.1 treats it as an error because "no data" often means the
    scope was wrong or the window was too short. An `Ok(None)` shape
-   would let consumers distinguish "error" from "valid but empty".
-   Revisit if consumers surface the distinction as actionable.
+   would let callers distinguish "error" from "valid but empty".
+   Revisit if callers surface the distinction as actionable.
 4. ~~**Pattern restriction (blocks the realotp tests).**~~ *Partially
    resolved.* `EprofPattern` ships with `ANY` / `module` /
    `module_function` / `mfa` constructors and routes through
@@ -513,7 +513,7 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
 - **`sample(scope, duration)` calls `timer:sleep/1` remotely.**
   eprof has no built-in windowed start (unlike `msacc:start/1`).
   The cleanest way to hold the remote for a measurement window
-  without requiring the consumer to orchestrate a second connection
+  without requiring the caller to orchestrate a second connection
   is a single `timer:sleep/1` RPC between start_profiling and
   stop_profiling. This is the same pattern as cprof-blocking.
 - **`analyze()` uses total mode; `analyze_procs()` uses procs mode.**

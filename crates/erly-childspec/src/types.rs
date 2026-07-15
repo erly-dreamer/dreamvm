@@ -41,7 +41,7 @@ pub enum Completeness {
     ///
     /// When multiple branches or elements in the same `init/1` are partial,
     /// the most recently set reason wins: each call to `mark_partial` overwrites
-    /// the previous value. The presence of `Partial` is the signal a consumer
+    /// the previous value. The presence of `Partial` is the signal a caller
     /// should branch on; the reason string is diagnostic only.
     Partial(&'static str),
 }

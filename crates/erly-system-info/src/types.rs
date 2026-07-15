@@ -112,10 +112,10 @@ pub enum SystemInfoValue {
     /// `halt_flush_timeout` -- `non_neg_integer() | infinity`. `None` when `infinity`.
     HaltFlushTimeout(Option<u64>),
     /// Opaque pass-through for keys whose typed sub-shape is complex enough to
-    /// warrant a dedicated consumer-side decoder (e.g. `cpu_topology`,
+    /// warrant a dedicated caller-side decoder (e.g. `cpu_topology`,
     /// `allocator`, `check_io`, `dist_ctrl`).
     ///
-    /// The raw term is passed through untyped; consumers decode the
+    /// The raw term is passed through untyped; callers decode the
     /// sub-shape themselves with their preferred ETF walker.
     OpaqueTerm(Term),
 }
@@ -346,7 +346,7 @@ pub enum StatisticsValue {
     ///
     /// OTP returns `[#{type => atom(), id => integer(), counters => #{...}}]`
     /// or `undefined` when not enabled. The per-thread counter map shape is
-    /// rich; this variant wraps the raw term and consumers decode the inner
+    /// rich; this variant wraps the raw term and callers decode the inner
     /// structure with their preferred ETF map walker.
     MicrostateAccounting(Option<erly_etf::Term>),
 }

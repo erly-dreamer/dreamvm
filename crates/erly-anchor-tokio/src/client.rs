@@ -120,7 +120,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     ///
     /// Constructor for sharing an existing adapter across multiple BIF
     /// families or wiring a non-default transport (TLS, bespoke). Bypasses
-    /// [`AsyncAnchorClient::connect`] when the consumer already holds an
+    /// [`AsyncAnchorClient::connect`] when the caller already holds an
     /// authenticated `(adapter, rpc, peer_info)` triple: chain several
     /// client constructors on a single connection without re-running EPMD
     /// lookup + dist handshake. Also the entry point tests use to drive the
@@ -154,7 +154,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     }
 
     /// The peer-side anchor pid. `None` before [`install`](Self::install);
-    /// `Some` after. Introspection only; the consumer does not message it
+    /// `Some` after. Introspection only; the caller does not message it
     /// directly.
     pub fn anchor_pid(&self) -> Option<&Pid> {
         self.anchor_pid.as_ref()
@@ -424,7 +424,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
 
     /// Extract the anchor pid; panic if not installed.
     ///
-    /// The panic is a programming error (the consumer skipped `install`), not a
+    /// The panic is a programming error (the caller skipped `install`), not a
     /// runtime error. The caller docstring documents the precondition.
     fn require_anchor_pid(&mut self, call: &str) -> Pid {
         self.anchor_pid

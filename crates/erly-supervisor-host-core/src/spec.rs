@@ -70,7 +70,7 @@ pub enum Shutdown {
 /// OTP derives a default `[M]` from the start MFA's module when `modules` is
 /// omitted (`supervisor.erl:2182-2184`). `SupervisorHost` children start from
 /// an opaque `start_fn` closure with no MFA, so OTP's automatic `[M]`
-/// derivation cannot apply. The consumer must supply `modules` explicitly on
+/// derivation cannot apply. The caller must supply `modules` explicitly on
 /// every `ChildSpec`.
 ///
 /// **Choosing the right variant for closure children:**

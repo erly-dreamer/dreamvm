@@ -21,7 +21,7 @@ connections to it. A `Node` owns a TCP listener, an EPMD
 registration, an outbound connection pool, a per-peer inbound
 acceptor, a process registry, a mailbox manager, and the
 protocol responders that BEAM peers expect any node to provide.
-The consumer drives the whole thing via `poll(timeout)`,
+The caller drives the whole thing via `poll(timeout)`,
 matching the rest of the blocking foundation.
 
 Two participation modes share the crate; configuration picks
@@ -128,7 +128,7 @@ ecosystem follows their lead):
   bookkeeping is private to that peer. The Mode C
   `Participate` strategy answers our own outbound
   `nodeup` / `nodedown` deliveries to local subscribers
-  (consumers using `Mailbox`); it does not implement the
+  (callers using `Mailbox`); it does not implement the
   outbound emulator-side flag itself.
 - `global` cluster-protocol cast clauses
   (`~/github/erlang/otp/lib/kernel/src/global.erl`):
@@ -202,7 +202,7 @@ ecosystem follows their lead):
     layer down.
   erly-node-blocking does **not** emit `noproc`; `noproc` is the
   `gen_server:call`-against-a-dead-pid atom, not a
-  SPAWN_REPLY refuse atom. The consumer chooses the refuse
+  SPAWN_REPLY refuse atom. The caller chooses the refuse
   atom via `SpawnResponse::Refused { reason }` (passed to
   `Node::reply_spawn_request`); the
   recommended atoms are the three OTP-canonical ones above
@@ -219,7 +219,7 @@ ecosystem follows their lead):
   `PeerDisconnected { reason: Error(_) }` event.
   `SPAWN_REPLY` flags
   (`~/github/erlang/otp/erts/emulator/beam/dist.h:185-186`):
-  `LINK = 1 << 0`, `MONITOR = 1 << 1`. When the consumer
+  `LINK = 1 << 0`, `MONITOR = 1 << 1`. When the caller
   replies `SpawnResponse::Accepted`, the reply flags are derived
   from the request's `SpawnOpts { link, monitor }` -- the spawning
   peer asked for link / monitor in the opts list, and the
@@ -254,7 +254,7 @@ ecosystem follows their lead):
   Rust side). `DOP_ALIAS_SEND_TT` inherits the same
   asymmetry from erly-erldist: the codec carries the
   `trace_token: Option<Term>` field on `AliasSend` so a
-  consumer can emit `ALIAS_SEND_TT` outbound when a token
+  caller can emit `ALIAS_SEND_TT` outbound when a token
   is in flight; inbound `ALIAS_SEND_TT` is refused for the
   same reason as inbound `ALIAS_SEND` (no alias registry).
   `DOP_ALTACT_SIG_SEND` (op 37, OTP 28+) is handled for
@@ -292,7 +292,7 @@ ecosystem follows their lead):
     wrapping.
   erly-node-blocking trusts EPMD's assigned creation: the EPMD reply
   carries the value, and erly-node-blocking uses it verbatim. If the
-  consumer pre-supplies `creation` in `NodeConfig` (e.g.,
+  caller pre-supplies `creation` in `NodeConfig` (e.g.,
   for test fixtures), it overrides EPMD's value.
 - Pid / Reference construction is satisfied by the existing
   `erly_symbols::Pid::new(node, id, serial, creation)` and
@@ -308,7 +308,7 @@ ecosystem follows their lead):
   observe the EXIT signal with reason `killed`, not `kill`.
   erly-node-blocking's `KillSubscription` policy targets that
   observed reason: the OTP-aligned default for `reason` is
-  `atom("killed")`. Consumers can override with a custom
+  `atom("killed")`. Callers can override with a custom
   term; the default exists so the natural mapping is the
   zero-config one.
 - `process_info(Pid, Item | ItemList)` key set + return
@@ -360,7 +360,7 @@ typed `NodeMode` / `GlobalStrategy` / `NetKernelStrategy` set
 for behaviour selection, an event-driven inbound `SPAWN_REQUEST`
 sub-protocol (`NodeEvent::SpawnRequest` + `Node::reply_spawn_request`,
 ADR 0035) and pluggable `SystemMessageHandler` / `GlobalHandler`
-traits for consumer policy, a `Mailbox` for inbound-message
+traits for caller policy, a `Mailbox` for inbound-message
 delivery to local pids, a `NodeEvent` stream for poll-driven
 lifecycle reporting, and the typed errors. Everything the crate
 does is reachable through that surface.
@@ -400,7 +400,7 @@ pub struct NodeConfig {
     /// messages (`sys:get_state`, `sys:get_status`,
     /// `sys:suspend`, `sys:resume`, etc.). Default `None`:
     /// system messages are dropped silently and the peer's
-    /// `sys:` call times out. Consumers wanting their hosted
+    /// `sys:` call times out. Callers wanting their hosted
     /// processes to participate in the standard system-message
     /// protocol register a handler.
     pub system_message_handler: Option<Box<dyn SystemMessageHandler>>,
@@ -435,7 +435,7 @@ pub enum MailboxOverflowPolicy {
     /// Default: unbounded mailbox. Matches OTP semantics
     /// (`erl_message.c::queue_messages` does no bounds check;
     /// only an exiting receiver drops). Memory pressure is the
-    /// consumer's problem; the peer will eventually feel TCP
+    /// caller's problem; the peer will eventually feel TCP
     /// backpressure from us not reading fast enough (the
     /// `busy_dist_port` mechanism on the peer side handles
     /// propagation, gated by `erts_dist_buf_busy_limit` per
@@ -481,7 +481,7 @@ pub enum MailboxOverflowPolicy {
     /// reached; the `kill` -> `killed` transformation per
     /// `exit_signal/2` means linked peers observe reason
     /// `killed`). The OTP-aligned default for `reason` is
-    /// `atom("killed")`; consumers wanting an unambiguous
+    /// `atom("killed")`; callers wanting an unambiguous
     /// "erly-node-blocking killed this" reason supply a custom term.
     /// The `Mailbox` handle becomes dead-letter; future
     /// `try_recv` / `recv` calls return
@@ -503,7 +503,7 @@ pub enum GlobalStrategy {
     /// init_connect. Peers will time out and treat us as a
     /// non-participant. Closer to Mode B's spirit.
     Refuse,
-    /// Consumer-supplied handler (advanced; rare).
+    /// Caller-supplied handler (advanced; rare).
     Custom(Box<dyn GlobalHandler>),
 }
 
@@ -604,7 +604,7 @@ impl Node {
     /// notification. `Node::send` matches that posture --
     /// disconnected peers and dead local pids return `Ok(())`
     /// after a silent drop. See "Send semantics" below for the
-    /// full per-target behaviour and the patterns consumers use
+    /// full per-target behaviour and the patterns callers use
     /// when they need delivery confirmation.
     pub fn send(&mut self, target: SendTarget, message: Term) -> Result<(), NodeError>;
 
@@ -727,7 +727,7 @@ pub enum SendTarget {
     /// `DOP_ALIAS_SEND` (op 33) per `dist.h:140-183`.
     /// erly-node-blocking uses this internally to implement
     /// `reply_gen_call` for `[alias | Mref]`-tagged remote
-    /// calls; consumers may also use it directly when they
+    /// calls; callers may also use it directly when they
     /// hold an alias handed to them by a peer.
     AliasRef { peer_node: NodeName, alias_ref: Ref },
 }
@@ -813,7 +813,7 @@ pub enum NodeEvent {
     InboundHandshakeFailed { peer: Option<NodeName>, error: String },
     /// An inbound `SPAWN_REQUEST` arrived (e.g. an `erpc:call`).
     /// The node has already stashed a reply slot keyed by
-    /// `request.ref_`; the consumer MUST reply -- accept or refuse
+    /// `request.ref_`; the caller MUST reply -- accept or refuse
     /// -- via `Node::reply_spawn_request`, or the requesting peer's
     /// spawn monitor stays pending (its `spawn_request` / `erpc:call`
     /// hangs until its own timeout or the peer disconnects). There
@@ -835,7 +835,7 @@ pub enum NodeEvent {
     /// `pid` was terminated and the configured `reason` was
     /// delivered as EXIT / DOWN to linked / monitoring peers.
     SubscriptionKilled { pid: Pid, reason: Term },
-    /// A consumer-supplied handler callback panicked. The drive
+    /// A caller-supplied handler callback panicked. The drive
     /// loop caught the panic, treated the triggering message as
     /// if the handler returned the documented default refuse for
     /// its kind, and continued. See "Handler panic semantics"
@@ -848,7 +848,7 @@ pub enum NodeEvent {
     /// Inbound `DOP_GROUP_LEADER` arrived from a peer: a remote call to
     /// `erlang:group_leader/2` targeted a local pid. erly-node-blocking
     /// does not maintain per-process group_leader state internally;
-    /// surfaces here so the consumer can update its own process state.
+    /// surfaces here so the caller can update its own process state.
     IncomingGroupLeader {
         from: Pid, // new group leader pid
         to: Pid,   // process whose group leader is being updated
@@ -963,7 +963,7 @@ pub enum SpawnResponse {
     /// OTP-aligned convenience (`SpawnResponse::refused_system_limit()`)
     /// is `atom("system_limit")` -- "we hit a self-imposed
     /// limit." Other OTP-canonical atoms are `badopt` and
-    /// `argument_list_decode_failure`; consumers may also supply
+    /// `argument_list_decode_failure`; callers may also supply
     /// a custom atom such as `unsupported`. `noproc` is **not**
     /// an OTP SPAWN_REPLY refuse atom and erly-node-blocking never
     /// emits it on this path.
@@ -1025,7 +1025,7 @@ impl GenCallEnvelope {
 /// Wire shape per `sys.erl:748-758`: receivers see
 /// `{system, {FromPid, Tag}, Request}`. The `Request` payload
 /// is what this enum classifies; `Other` carries any shape we
-/// did not recognise so consumers can dispatch their own.
+/// did not recognise so callers can dispatch their own.
 pub enum SystemMessage {
     GetState,
     GetStatus,
@@ -1117,7 +1117,7 @@ wrappers that own initiator-side state machines) ships two
 constructors:
 
 - A **standalone** constructor that fabricates a `self_pid` --
-  used when the consumer has no `Node`. Lives on the client
+  used when the caller has no `Node`. Lives on the client
   crate as `Rpc::new` / `XLive::connect`.
 - A **Node-bound** constructor that borrows a real local pid
   from a hosting Node and binds the client state machine to it.
@@ -1127,7 +1127,7 @@ constructors:
   Each family gets a `Node::start_X` method that allocates a
   fresh local pid via the process registry, wires the client
   state machine to the Node-owned adapter, and returns
-  `(Client, Pid)` so the consumer can `recv` on the mailbox.
+  `(Client, Pid)` so the caller can `recv` on the mailbox.
 
 The Node-bound side calls `Node::allocate_client_pid` (or an
 equivalent registry primitive) to get a freshly-allocated pid
@@ -1145,7 +1145,7 @@ targets of the monitors the pid itself held, and clears the
 link / monitor registries. This mirrors OTP's process-exit
 signal fan-out (`erl_process.c:13551-13980`,
 `erts_proc_exit_*`). The registry treats client-allocated pids
-the same way it treats consumer-subscribed pids on the
+the same way it treats caller-subscribed pids on the
 lifecycle axis.
 
 The hosting design lets `block_call`'s default `Gleader: self_pid`
@@ -1154,7 +1154,7 @@ mailbox is real, IO arrives as messages. The standalone path
 keeps the no-op-fallback shape covered in
 `docs/by-design.md` -- the rpc Gleader points at a fabricated
 pid that nobody listens on. Both shapes are valid; the
-constructor chosen by the consumer determines which one
+constructor chosen by the caller determines which one
 applies.
 
 #### Canonical Node-bound construction surface
@@ -1174,10 +1174,10 @@ All are part of the current Public surface.
 
 **Forward-declared (ship per-family on demand):** the remaining
 `-live` families listed below. Per ADR 0025's sequencing they land
-one at a time when the first Node-hosted consumer asks for a given
+one at a time when the first Node-hosted caller asks for a given
 family -- each is a thin shim over the shared `start_client_parts`
 helper plus a downward dep on that family's crate. They are not
-built up front (no consumer hosts them yet, and ~17 speculative
+built up front (no caller hosts them yet, and ~17 speculative
 deps on `erly-node-blocking` would contradict the ADR's own sequencing).
 The per-family lines below are the forward declaration of the API
 shape, not the current surface.
@@ -1286,7 +1286,7 @@ single-commit buildout. The seven subsystems are:
    hosted on `erly-node-blocking` per ADR 0025.
 
 2. **Mailbox manager.** Per-pid `VecDeque<MailboxEvent>` plus a
-   wakeup signal. `Node::subscribe(pid)` hands the consumer a
+   wakeup signal. `Node::subscribe(pid)` hands the caller a
    `Mailbox` that drains its slot. Unbounded by default --
    matches OTP's mailbox semantics
    (`erts/emulator/beam/erl_message.c::queue_messages` performs
@@ -1295,7 +1295,7 @@ single-commit buildout. The seven subsystems are:
    backpressure -- once our kernel buffer saturates, the peer's
    dist port queue crosses `erts_dist_buf_busy_limit` per
    `dist.c:3650-3653` and reports `busy_dist_port`, which
-   suspends the peer-side sender. Consumer-configurable policy
+   suspends the peer-side sender. Caller-configurable policy
    via `MailboxOverflowPolicy`: `Unbounded` (default),
    `Backpressure` (TCP-level pause achieved by not reading from
    the socket; equivalent in effect to the peer entering
@@ -1350,7 +1350,7 @@ single-commit buildout. The seven subsystems are:
    we have nothing useful to say about them. The dropped
    clauses are not enumerated in `GlobalPhase` because
    surfacing every variant would expand the public API
-   without giving consumers anything actionable; if a use
+   without giving callers anything actionable; if a use
    case for observing them surfaces, the right move is to
    add a `GlobalPhase::Other(Term)` variant rather than
    enumerate the full set.
@@ -1367,7 +1367,7 @@ single-commit buildout. The seven subsystems are:
    - `Refuse` drops every phase. The peer's
      `global_name_server` keeps us in `{pending, OurNode}`
      until cancellation; some peer-side logging may surface.
-   - `Custom` delegates each phase to the consumer-supplied
+   - `Custom` delegates each phase to the caller-supplied
      `GlobalHandler::handle` and acts on the returned
      `GlobalResponse`.
 
@@ -1385,8 +1385,8 @@ single-commit buildout. The seven subsystems are:
    **auto-defers**: it stashes a `pub(crate) SpawnRequestHandle`
    reply slot keyed by `request.ref_` in `pending_spawn_requests`
    and surfaces `NodeEvent::SpawnRequest { request }` to the
-   consumer's drive loop (ADR 0035). There is no synchronous
-   `SpawnHandler` callback. The consumer decides accept / refuse /
+   caller's drive loop (ADR 0035). There is no synchronous
+   `SpawnHandler` callback. The caller decides accept / refuse /
    dispatch and replies with `Node::reply_spawn_request(&request.ref_,
    response)`, which dispatches the corresponding
    `SPAWN_REPLY` / `SPAWN_REPLY_TT` and consumes the stashed slot.
@@ -1401,13 +1401,13 @@ single-commit buildout. The seven subsystems are:
    (OTP sends `make_small(0)` at `dist.c:2974`).
 
    Because there is no installed handler, a Node with **no
-   spawn-handling consumer** no longer auto-refuses an inbound
+   spawn-handling caller** no longer auto-refuses an inbound
    request: it stashes the slot and surfaces the event, and if the
-   consumer never replies the requesting peer's `spawn_request` /
+   caller never replies the requesting peer's `spawn_request` /
    `erpc:call` hangs until its own timeout or the peer disconnects
    (at which point `on_peer_disconnect` prunes the stash entry).
    This is exactly OTP's behaviour for an unanswered `spawn_request`.
-   Consumers that want stale stash entries auto-refused can set
+   Callers that want stale stash entries auto-refused can set
    `NodeConfig::spawn_defer_timeout: Option<Duration>` (default
    `None`); see the `NodeConfig` block and the field doc.
 
@@ -1424,7 +1424,7 @@ single-commit buildout. The seven subsystems are:
 
 ### Handler panic semantics
 
-The two consumer-supplied handler traits --
+The two caller-supplied handler traits --
 `SystemMessageHandler` and `GlobalHandler` -- are user-facing
 input at the framework boundary, the same posture that
 `stewardship/resilience.md` describes for parser input: degrade
@@ -1467,13 +1467,13 @@ panics on *every* invocation will produce a steady stream of
 `HandlerPanicked` events plus the per-kind default fallbacks; the
 operator's job is to read the events, find the bug, and ship a
 fix. erly-node-blocking does not rate-limit or suppress repeated
-panics; that policy choice belongs to the consumer's
+panics; that policy choice belongs to the caller's
 observability surface.
 
 This posture follows `stewardship/resilience.md`: fail fast on
-framework-level invariant violations (which a consumer
+framework-level invariant violations (which a caller
 handler's bug is not), degrade gracefully on user-facing input
-(which a handler callback's panic is). A handler is consumer
+(which a handler callback's panic is). A handler is caller
 code crossing the framework boundary; the same forgiveness the
 foundation crates extend to malformed wire bytes applies here.
 
@@ -1508,30 +1508,30 @@ Per-target disconnected / dead behaviour:
 - **`SendTarget::LocalName(atom)` resolving to an
   unregistered atom.** Returns `Err(NodeError::NameNotRegistered)`.
   This is the one shape where `send` surfaces an error rather
-  than silently dropping: the consumer asked for a name that
+  than silently dropping: the caller asked for a name that
   is not in the registry, and that is a *local lookup
-  failure* (synchronous, fully observable to the consumer),
+  failure* (synchronous, fully observable to the caller),
   not a delivery failure. Matches OTP's `RegName ! Msg`,
   which raises a `badarg` when `RegName` is not currently
   registered on the local node.
 
-Consumers needing delivery or reply confirmation use the
+Callers needing delivery or reply confirmation use the
 existing patterns:
 
 - **Peer-down notification.** Call `Node::monitor` against the
   peer pid or peer node before sending. A peer-down condition
   fires `MailboxEvent::MonitorDown { reason: NodeDownCause
-  }`; the consumer observes the down event and decides
+  }`; the caller observes the down event and decides
   whether to retry, fail the request, or surface the failure
   upward.
 - **Synchronous reply confirmation.** Use the `erly-rpc`
   call / cancel pattern. `erly-rpc` wraps the
   send-and-await-reply shape and surfaces a typed error when
-  the reply does not arrive within the consumer's timeout.
+  the reply does not arrive within the caller's timeout.
 
 This is deliberately the OTP-faithful surface, not the
 "obviously safer" surface. Returning `Err(PeerNotConnected)`
-from `send` would force every consumer to handle a case OTP
+from `send` would force every caller to handle a case OTP
 itself does not surface, and would still not solve the
 delivery-confirmation problem (a peer that disconnects *after*
 `send` returns `Ok(())` still drops the message). The right
@@ -1561,9 +1561,9 @@ timeout elapses, whichever comes first, mirroring
 Establishes an outbound dist connection to the named peer
 through the internal `erly-dist-pool-blocking`. The pool's connector
 closure is wired internally by `Node::start` against the node's
-own cookie / handshake identity / TLS config; consumers do not
+own cookie / handshake identity / TLS config; callers do not
 build it. On success the call returns a mutable borrow of the
-`DistConnection`; consumers wire RPC envelopes through it the
+`DistConnection`; callers wire RPC envelopes through it the
 same way they would with `erly-erldist-blocking::connect`
 directly. The pool's reconnect logic continues to apply: if the
 returned connection later drops, the next `connect(peer)` call
@@ -1603,7 +1603,7 @@ Handled inbound + outbound:
 - `DOP_GROUP_LEADER` (7) -- peer asks us to set group
   leader for one of our pids. Surfaced as
   `NodeEvent::IncomingGroupLeader { from, to }` so the
-  consumer can update its own per-process state; erly-node-blocking
+  caller can update its own per-process state; erly-node-blocking
   does not maintain a group-leader slot internally.
 - `DOP_EXIT2` (8), `DOP_EXIT2_TT` (18), `DOP_PAYLOAD_EXIT2` (26),
   `DOP_PAYLOAD_EXIT2_TT` (27) -- `exit/2` BIF analogue
@@ -1621,10 +1621,10 @@ Handled inbound + outbound:
   `MailboxEvent::MonitorDown`.
 - `DOP_SPAWN_REQUEST` (29), `DOP_SPAWN_REQUEST_TT` (30) --
   peer asks us to spawn. Surfaced as `NodeEvent::SpawnRequest`;
-  the consumer replies via `Node::reply_spawn_request`.
+  the caller replies via `Node::reply_spawn_request`.
 - `DOP_SPAWN_REPLY` (31), `DOP_SPAWN_REPLY_TT` (32) --
   peer replies to a `SPAWN_REQUEST` we sent. Note: v0.1
-  does not expose an outbound `Node::spawn` (no consumer
+  does not expose an outbound `Node::spawn` (no caller
   has surfaced wanting to ask a peer to spawn for us);
   inbound is the load-bearing direction. Emitting the
   outbound side is deferred (see Deferred section).
@@ -1656,7 +1656,7 @@ surfaces as `PeerDisconnected { reason: Error(_) }`):
   bits defined in `dist.h:188-192`.
 
 For the outbound side, the `SendTarget::AliasRef` variant is
-the consumer-facing entry point: when erly-node-blocking holds an
+the caller-facing entry point: when erly-node-blocking holds an
 alias `Reference` handed to it by a peer (typically the
 `[alias | Mref]` tag inside a `'$gen_call'` envelope), it
 encodes the outbound message as `DOP_ALIAS_SEND` (op 33).
@@ -1686,9 +1686,9 @@ the canonical source of the typed shape and v0.1 carries
 the term opaquely.
 
 `SpawnRequest` is the one inbound surface that surfaces
-the token directly to a consumer: the `SpawnRequest`
+the token directly to a caller: the `SpawnRequest`
 struct (delivered by `NodeEvent::SpawnRequest`) carries
-`trace_token: Option<Term>` so a consumer implementing
+`trace_token: Option<Term>` so a caller implementing
 distributed tracing sees it.
 The other inbound paths flow through `MailboxEvent`
 (`Message`, `Exit`, `MonitorDown`) and `MailboxEvent`
@@ -1696,7 +1696,7 @@ does not carry a trace-token field in v0.1; the token is
 dropped on entry to the mailbox queue. Engineering reason:
 plumbing the token through every mailbox event widens the
 envelope shape for a payload that the typical subscriber
-ignores; the consumers who care (distributed-tracing
+ignores; the callers who care (distributed-tracing
 agents) want a different ingestion surface anyway (likely
 a `Node::subscribe_trace_events()` channel that surfaces
 the dist-level event with its token, decoupled from the
@@ -1712,7 +1712,7 @@ the trace-token field on the outgoing `DistMessage`
 defaults to `None` and the non-TT opcode is emitted. v0.1
 does not auto-propagate inbound tokens through synthesised
 replies; doing so would couple erly-node-blocking to a tracing
-model it does not own. A consumer that wants the inbound
+model it does not own. A caller that wants the inbound
 token echoed in a synthesised reply does it explicitly in
 the handler. Future work: a typed `TraceToken`
 newtype plus a `MailboxEvent` widening would land alongside
@@ -1925,7 +1925,7 @@ A peer asking for `process_info(OurPid, [registered_name,
 links, message_queue_len, heap_size])` therefore gets
 `[{registered_name, _}, {links, _}, {message_queue_len, _}]`
 with the `heap_size` slot silently absent. This is the
-OTP-documented shape; consumer code on the peer that
+OTP-documented shape; caller code on the peer that
 gracefully tolerates absent keys (the way `observer` and
 `recon` do) continues to work.
 
@@ -1950,18 +1950,18 @@ distinguish from a genuine `undef`. Fail-fast wins over hanging,
 but the reply lies about *why* it failed. This is an accepted
 imprecision for the minimal built-in, not a faithful answer.
 
-A richer design -- a **consumer-supplied rex / RPC handler
+A richer design -- a **caller-supplied rex / RPC handler
 hook** (analogous to the event-driven inbound `SPAWN_REQUEST`
 seam per ADR 0035) that lets a
-consumer answer additional MFAs while `process_info` stays the
-built-in -- is the natural next step if a consumer needs to
+caller answer additional MFAs while `process_info` stays the
+built-in -- is the natural next step if a caller needs to
 serve more than `process_info` over rex. Beyond serving extra
-MFAs, the hook should let the consumer return *truthful*
+MFAs, the hook should let the caller return *truthful*
 results and distinguish "unimplemented-by-erly" (the MFA exists
 on a real node; erly has no handler) from a genuine `undef`
 (the function does not exist anywhere), so the caller is not
 told a real function is undefined. Deferred until such a
-consumer surfaces: the API shape (sync reply vs deferred reply,
+caller surfaces: the API shape (sync reply vs deferred reply,
 per-MFA dispatch vs catch-all, and how the
 unimplemented-vs-undef distinction is signalled back) wants a
 real workload to anchor it, and the fail-fast `undef` reply
@@ -1985,14 +1985,14 @@ crate does not pick these up.
 - **Salsa.** ADR 0003. The node is operational, not a query
   cache.
 - **Logging.** Foundation rule. The node emits typed
-  `NodeEvent`s and typed errors; consumers decide whether to
+  `NodeEvent`s and typed errors; callers decide whether to
   log them.
 - **Real global name registration.** `GlobalStrategy::HonestStub`
   claims zero names and never serves any; full participation
   in the global consensus protocol (lock acquisition, name
   resolution, conflict resolution per `global.erl`'s 1.2k-line
   state machine) is a substantially different abstraction. If a
-  consumer surfaces who needs full global participation, a
+  caller surfaces who needs full global participation, a
   `erly-node-global-full` sibling crate covers it; it does not
   retrofit into this crate.
 - **Cluster orchestration.** Fanning queries across peers is
@@ -2002,12 +2002,12 @@ crate does not pick these up.
 - **Authoring application-level processes that look real.**
   This crate is a *node*, not an application framework. There
   is no `gen_server`-shaped helper, no `supervisor`-shaped
-  helper, no `application` lifecycle. The consumer wires their
+  helper, no `application` lifecycle. The caller wires their
   own logic against the `Mailbox`, the `NodeEvent::SpawnRequest`
   event, and the `SystemMessageHandler` / `GlobalHandler` hooks;
   whether that logic looks like a
   gen_server, an actor system, or a flat dispatcher is the
-  consumer's choice.
+  caller's choice.
 - **DoS hardening against malicious peers.** Inherits the
   protocol-tier trust model: cookie-authenticated peers are
   trusted to follow the protocol. We bound frame sizes via the
@@ -2017,7 +2017,7 @@ crate does not pick these up.
   `priority` (low / normal / high / max) honoured by the
   emulator's scheduler. erly-node-blocking's `Mailbox` is a flat
   FIFO with bounded depth; it has no scheduler, no
-  priority. A consumer that needs prioritised dispatch
+  priority. A caller that needs prioritised dispatch
   picks the order in which it drains different mailboxes
   itself. Out-of-domain because we are not the BEAM
   scheduler.
@@ -2027,7 +2027,7 @@ crate does not pick these up.
   A Mode C erly-node-blocking could in principle answer
   `application_controller`-flavoured probes; we do not.
   Out-of-domain because erly-node-blocking is a node substrate, not
-  an application framework -- the consumer wires their own
+  an application framework -- the caller wires their own
   surface for these queries if needed.
 - **Code-load instruction handling.** A peer can attempt
   `code:load_module/1` via RPC against our node. erly-node-blocking
@@ -2042,7 +2042,7 @@ crate does not pick these up.
   mailbox; we deliver them transparently. Acting as a
   *richer* tracer (with `trace_pattern`, match-spec
   evaluation, etc.) is out-of-domain because we are not
-  a BEAM trace consumer; `erly-trace-blocking` is the home
+  a BEAM trace caller; `erly-trace-blocking` is the home
   for trace-event consumption.
 
 ### Deferred (with engineering reason)
@@ -2062,13 +2062,13 @@ deferred for concrete engineering reasons.
   machine. `HonestStub` is the right primitive at this
   layer; full participation is a separate substantial
   undertaking that lands as a sibling crate when a
-  consumer's use case justifies the work.
+  caller's use case justifies the work.
 - **`pg` (process groups) participation.** *Tool-builder
   test:* a tool that wants to join a process group across
   the cluster. *Engineering reason:* `pg` is its own
   protocol with its own state machine, distinct from
   `global`. Lands as a sibling crate (`erly-node-pg`) when
-  a consumer surfaces.
+  a caller surfaces.
 - **Outbound `monitor_nodes` subscription.** *Tool-builder
   test:* a tool that wants to *receive* `nodeup` / `nodedown`
   notifications from peers about *their* cluster view.
@@ -2144,7 +2144,7 @@ deferred for concrete engineering reasons.
   maintaining a running total per mailbox. Message-count
   bounds are the simpler primitive that catches the
   same misbehaviour shape (peer floods one pid). Trigger:
-  a consumer surfaces a workload where a few large
+  a caller surfaces a workload where a few large
   messages should trip the limit ahead of many small ones.
 
 ## Definition of done for v0.1
@@ -2165,9 +2165,9 @@ deferred for concrete engineering reasons.
     dist controller cleanly (intra-peer; no wire envelope).
 - `NodeEvent::SpawnRequest` surfaces on inbound `SPAWN_REQUEST`
   and `SPAWN_REQUEST_TT`; the matching `SPAWN_REPLY` /
-  `SPAWN_REPLY_TT` is sent when the consumer calls
+  `SPAWN_REPLY_TT` is sent when the caller calls
   `Node::reply_spawn_request` with `Accepted` / `Refused`.
-  No consumer reply => the request stays stashed and the peer's
+  No caller reply => the request stays stashed and the peer's
   `spawn_request` / `erpc:call` hangs until its own timeout or
   the peer disconnects (matching OTP's unanswered-`spawn_request`
   behaviour); the stash entry is pruned on peer disconnect.
@@ -2270,18 +2270,18 @@ acceptor checks the cookie on every inbound handshake; bad
 cookies surface as `InboundHandshakeFailed` and close the
 inbound socket without a registry entry.
 
-Inbound spawn handling is consumer-driven. The consumer decides
+Inbound spawn handling is caller-driven. The caller decides
 what to do with foreign code requests -- accept and run the
 MFA, accept and synthesise a placeholder pid, refuse with any
 atom reason. This crate validates the wire shape, surfaces the
 parsed `SpawnRequest` as a `NodeEvent::SpawnRequest`, and
-dispatches whatever `SpawnResponse` the consumer hands back via
+dispatches whatever `SpawnResponse` the caller hands back via
 `reply_spawn_request`; what to do with it is policy, not
-mechanism. A consumer that replies `SpawnResponse::Accepted`
+mechanism. A caller that replies `SpawnResponse::Accepted`
 permissively on a node exposed on a hostile network is doing
 something the trust model does not vouch for; the same applies
-to peer-supplied messages and the consumer-supplied `Mailbox`
-consumer.
+to peer-supplied messages and the caller-supplied `Mailbox`
+caller.
 
 Same-access caveat: the user attacking themselves (registering
 hostile peers, accepting malicious spawn requests,
@@ -2305,7 +2305,7 @@ manufacturing a malformed `NodeConfig`) is out of scope.
 - **"Don't be embarrassing."** The node is not in any hot
   loop today.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015.
-  Trigger: a consumer workload where the
+  Trigger: a caller workload where the
   message-dispatch latency or peer-fan-in capacity becomes
   visible (a forensic agent monitoring many BEAM nodes; a
   cluster-controller multiplexing thousands of inbound
@@ -2319,7 +2319,7 @@ from two threads would race on the internal registry and
 mailbox state). Single-threaded drive via `poll`. Matches the
 rest of the blocking foundation.
 
-Consumers wanting threaded multi-mailbox dispatch wrap the
+Callers wanting threaded multi-mailbox dispatch wrap the
 `Node` behind their own threading model -- a typical shape is
 one thread owning the `Node` and driving `poll`, and per-pid
 worker threads holding `Mailbox` handles that the owner thread
@@ -2408,17 +2408,17 @@ trigger for revisiting.
    (`global.erl:1940`) adds substantial machinery -- a
    distributed name table, a distributed lock manager,
    conflict-resolver dispatch, and outbound connect to
-   nodes the consumer never named. The sibling crate
+   nodes the caller never named. The sibling crate
    `erly-node-global-full` would implement these behind a
    new `GlobalStrategy::FullParticipant` variant; erly-node-blocking
-   core stays unchanged. Trigger: a consumer surfaces who
+   core stays unchanged. Trigger: a caller surfaces who
    needs `global:register_name` resolution across a
    partition that includes our node.
 
 2. **Push subscription for `NodeEvent` stream.** Today
-   `NodeEvent`s drain through `poll`; a consumer that wants
+   `NodeEvent`s drain through `poll`; a caller that wants
    a callback-shaped or channel-shaped event source builds
-   it on top. Trigger: a consumer surfaces a use case where
+   it on top. Trigger: a caller surfaces a use case where
    the poll model is awkward (typical candidate: a
    long-running observability agent that wants events in a
    background thread).
@@ -2431,7 +2431,7 @@ trigger for revisiting.
    `this_node` per-connection (`dist_util.erl:318`); peers
    see two unrelated nodes that happen to share an IP and
    apply no host-level uniqueness check. Not in v0.1's
-   exercised shape; verify if a consumer surfaces (typical
+   exercised shape; verify if a caller surfaces (typical
    candidate: a fan-out forensic tool running one
    erly-node-blocking per analysed cluster from a single OS
    process).
@@ -2447,7 +2447,7 @@ trigger for revisiting.
    synthesised controller similarly has no peer-side
    analog; a `Node::dist_controller_handle(peer)` accessor
    would only be an our-side introspection aid. Trigger: a
-   consumer surfaces who needs to correlate connection-
+   caller surfaces who needs to correlate connection-
    lifecycle events against an internal handle (typical:
    a forensic probe logging per-connection state).
 
@@ -2478,7 +2478,7 @@ trigger for revisiting.
    materialises within a single `connect()` call from
    our side, but the wire decision is now correct
    whenever the listener sees an inbound for a pending
-   peer (e.g. from a multi-threaded consumer driving
+   peer (e.g. from a multi-threaded caller driving
    `connect` and `poll` concurrently, or via the
    `_test_mark_outbound_pending` doc-hidden seam used by
    the tiebreak unit tests).
@@ -2487,7 +2487,7 @@ trigger for revisiting.
    hook on a `NodeListener::Tls` variant is a no-op: the TLS
    accept path in `erly-erldist-tls-blocking` has no
    pre-handshake predicate surface, so the predicate is
-   silently dropped. The only erly-node-blocking consumer of
+   silently dropped. The only erly-node-blocking caller of
    `set_accept_predicate` is the simultaneous-connect tiebreak
    above, and it IS applied to TLS -- post-accept, in
    `accept_pending`: when an outbound handshake is in flight to
@@ -2504,7 +2504,7 @@ trigger for revisiting.
    before `dist_util:handshake_other_started` completes the
    exchange). Lifting the performance gap requires restructuring
    the TLS accept path to expose a pre-handshake predicate hook
-   analogous to the TCP path. Trigger: a consumer encounters
+   analogous to the TCP path. Trigger: a caller encounters
    measurable handshake overhead from rejected
    simultaneous-connect attempts over TLS.
 
@@ -2519,7 +2519,7 @@ trigger for revisiting.
    either side. Collision requires EPMD restart plus
    same-second registration plus a peer holding a stale
    ref -- pathological without operator intent. Trigger
-   for revisiting: a consumer surfaces who restarts a
+   for revisiting: a caller surfaces who restarts a
    erly-node-blocking frequently enough that the silent-drop shape
    becomes a measurable nuisance.
 
@@ -2535,7 +2535,7 @@ trigger for revisiting.
    where stable identity is the point. A NAME_ME variant
    would belong in the client-only path
    (`erly-erldist-blocking::connect`), not in erly-node-blocking.
-   Trigger: a consumer surfaces who wants client-only
+   Trigger: a caller surfaces who wants client-only
    NAME_ME *and* finds the existing
    `erly-erldist-blocking` surface insufficient -- in
    which case the work lands there, not here.
@@ -2549,7 +2549,7 @@ trigger for revisiting.
    `erlang:alias/0,1`. erly-node-blocking's process model does not
    yet mint outbound aliases (`gen.erl:252-265` is the
    canonical caller-side mint), so no such inbound carrier
-   arises in the exercised shape. Trigger: a consumer
+   arises in the exercised shape. Trigger: a caller
    surfaces who needs to mint outbound aliases from
    erly-node-blocking processes for use as reply-to targets.
 
@@ -2558,14 +2558,14 @@ trigger for revisiting.
    (`lib/kernel/src/net_kernel.erl:468-511`) is per-local-
    process via `process_flag(monitor_nodes, true)`; OTP has
    no primitive that publishes `nodes()` to a remote pid,
-   and every in-tree consumer
+   and every in-tree caller
    (`net_adm:world` at `lib/kernel/src/net_adm.erl:198-224`)
    composes locally. A Mode-B erly-node-blocking that wants
    peer-side nodes-view deploys a ~5-line companion
    process (`spawn` + `monitor_nodes(true)` + forward-to-
    erly-mailbox loop) via the `erly_companion` library.
-   v0.1 leaves this as a consumer composition; trigger to
-   absorb into erly-node-blocking is a consumer who would build
+   v0.1 leaves this as a caller composition; trigger to
+   absorb into erly-node-blocking is a caller who would build
    the same shape more than once or wants the companion
    lifecycle managed atomically with the erly-node-blocking
    lifecycle.
@@ -2581,7 +2581,7 @@ trigger for revisiting.
     linked-peer signal delivery on KillSubscription under
     a real OTP node). The stress paths shipped without
     that real-OTP validation; the mechanics being correct
-    is the v0.1 bar. Trigger: a consumer surfaces a
+    is the v0.1 bar. Trigger: a caller surfaces a
     production workload that exercises the overflow
     policies and would benefit from the validated
     behaviour against a real BEAM peer. Add a focused
@@ -2624,7 +2624,7 @@ trigger for revisiting.
     accepted-spawn path exercises; reusing it for an
     erpc-responder table requires threading the synthesised-pid
     lifecycle through `dispatch_spawn_request` rather than
-    through the consumer's `reply_spawn_request` path, which
+    through the caller's `reply_spawn_request` path, which
     is a non-trivial internal refactor. Additionally, a proper
     erpc-recogniser table (one entry per handleable BIF) needs
     a design pass so the recognition logic stays O(1) and the
@@ -2632,7 +2632,7 @@ trigger for revisiting.
     *Trigger:* the erpc responder work becomes justified when
     a realotp test confirms that modern `rpc:call` / `erpc:call`
     from an OTP peer cannot reach the `process_info` responder
-    at all, and a consumer's deployment requires those callers
+    at all, and a caller's deployment requires those callers
     to get real answers rather than the `rpc:block_call` fallback.
     The `gen_server:call` against rex path (and `rpc:block_call`,
     see *`process_info` responder semantics* above) remain the
@@ -2682,7 +2682,7 @@ are tempting:
   `GlobalStrategy` are the three knobs that differ between
   modes, and they are orthogonal to the rest of the surface.
   Splitting into `erly-node-hidden` and `erly-node-visible`
-  would create artificial seams and force consumers who want
+  would create artificial seams and force callers who want
   both modes (a fan-out tool that talks to some clusters as
   hidden and others as visible) to instantiate two different
   types. The configuration shape is the right cut here.
@@ -2699,9 +2699,9 @@ are tempting:
 - **Inbound `SPAWN_REQUEST` is an event, not an installed
   handler (ADR 0035).** Every inbound request auto-defers: the
   node stashes a reply slot keyed by `request.ref_` and surfaces
-  `NodeEvent::SpawnRequest`; the consumer decides accept / refuse
+  `NodeEvent::SpawnRequest`; the caller decides accept / refuse
   / dispatch and replies via `Node::reply_spawn_request`. Foreign
-  code execution is the consumer's policy decision, not ours. A
+  code execution is the caller's policy decision, not ours. A
   node that wants to be a real peer for a cooperating cluster
   replies `Accepted`; a node that wants to be visible but inert (a
   forensic probe, an observability agent that should not run
@@ -2710,24 +2710,24 @@ are tempting:
   OTP-canonical atom emitted on the same wire path at
   `dist.c:3003` when the runtime cannot spawn -- "we hit a
   self-imposed limit" is the closest honest framing for a
-  consumer-driven refusal). `noproc` is **not** an OTP
+  caller-driven refusal). `noproc` is **not** an OTP
   SPAWN_REPLY atom and is deliberately not used here. The event
   model replaced the former synchronous `SpawnHandler` install
-  (the only real consumer, `erly-erpc-host-blocking`, drives the
+  (the only real caller, `erly-erpc-host-blocking`, drives the
   event loop) so the inbound sub-protocol can cross the
   `NodeSubstrate` seam (ADR 0034) and serve a BYO-runtime
   substrate from one host implementation. Consequence: a Node
-  with no spawn-handling consumer no longer auto-refuses -- it
+  with no spawn-handling caller no longer auto-refuses -- it
   stashes and surfaces the event, and an unanswered request leaves
   the peer's `spawn_request` pending (OTP-faithful) until the peer
-  disconnects, when the stash entry is pruned. Consumers wanting
+  disconnects, when the stash entry is pruned. Callers wanting
   bounded waiting can set `NodeConfig::spawn_defer_timeout`.
 - **`GlobalStrategy::HonestStub` default.** Claims zero names,
   the peer's `global_name_server` does not log errors over
   the connection lifetime, but we do not pretend to
   participate fully. `Refuse` is offered for Mode B's spirit
   (no protocol response, peer times out and treats us as a
-  non-participant); `Custom` is offered for the rare consumer
+  non-participant); `Custom` is offered for the rare caller
   that wants to inject domain-specific behaviour. The default
   picks the option that *looks* most like a real-but-empty
   node from the peer's perspective.
@@ -2749,9 +2749,9 @@ are tempting:
   hypothetical.
 - **Poll-driven, no internal threads.** Matches the rest of
   the blocking foundation. A thread-per-peer shape inside the
-  node would force a threading choice on every consumer plus
+  node would force a threading choice on every caller plus
   shutdown / panic-handling complexity that does not earn its
-  keep at this layer. Consumers that want a thread wrap the
+  keep at this layer. Callers that want a thread wrap the
   poll loop themselves.
 - **`#[doc(hidden)] pub` test seams in v0.1.** Seven seams
   ride on the v0.1 surface: `Node::start_no_epmd` (binds
@@ -2844,8 +2844,8 @@ canonical reference. The lifecycle (bind, register, accept,
 handshake, dispatch, drop) mirrors `dist_util.erl`'s
 `do_setup` / `do_accept` plus the `con_loop` driver, lifted up
 from a per-connection scope to a per-node scope. The `Mailbox`
-shape is the consumer-side equivalent of an OTP process's
-mailbox; the `Node::send` shape is the consumer-side equivalent
+shape is the caller-side equivalent of an OTP process's
+mailbox; the `Node::send` shape is the caller-side equivalent
 of the `Pid ! Message` send.
 
 The `SystemMessageHandler` and `GlobalHandler` traits, and the
@@ -2861,9 +2861,9 @@ The existing acceptor flow lives in `erly-erldist-blocking`
 (per the foundation buildout amendment to that crate); this
 crate consumes it. The companion-library scope doc
 (`docs/crates/erly-companion-beams.md`) is the sibling artifact
-that some consumers will deploy onto the peers this node talks
+that some callers will deploy onto the peers this node talks
 to (for `erly-anchor`-style cleanup-on-disconnect work);
-`erly-node-blocking` itself does not require it. Consumers wanting
+`erly-node-blocking` itself does not require it. Callers wanting
 peer-side coordination beyond what dist signals can express
 (ETS introspection, peer-side `monitor_nodes` forwarding, the
 broader hook surface) can deploy the companion alongside the
@@ -2881,14 +2881,14 @@ job is to make the call observe the same wire contract any
 other BEAM node provides, so peer code does not have to
 special-case us. The end-to-end flow:
 
-1. Consumer allocates a local pid:
+1. Caller allocates a local pid:
    `let pid = node.local_pid();`
-2. Consumer subscribes to the pid's mailbox, choosing whether
+2. Caller subscribes to the pid's mailbox, choosing whether
    they want to trap exits:
    `let mut mailbox = node.subscribe_with_options(pid,
    MailboxOptions { policy: ..., trap_exit: true })
    .expect("local pid")`.
-3. Consumer registers a name for the pid so peer code can
+3. Caller registers a name for the pid so peer code can
    address us by atom:
    `node.register_name(atom("my_service"), pid)?;`
 4. Peer-side application code does
@@ -2898,13 +2898,13 @@ special-case us. The end-to-end flow:
    Request}`. The `Tag` shape is `[alias | Mref]` (remote
    path) per `gen.erl:231-281`.
 5. erly-node-blocking routes the message to `pid`'s mailbox; the
-   consumer's `mailbox.recv()` returns
+   caller's `mailbox.recv()` returns
    `MailboxEvent::Message(term)` where `term` is the
    `'$gen_call'` envelope.
-6. Consumer parses the envelope:
+6. Caller parses the envelope:
    `let envelope = GenCallEnvelope::try_from_term(&term)
    .expect("gen_call shape");`
-7. Consumer dispatches the request, produces a reply term,
+7. Caller dispatches the request, produces a reply term,
    and replies:
    `node.reply_gen_call(&envelope, reply_term)?;`
    For the remote path (`GenCallTag::Alias`), erly-node-blocking
@@ -2938,7 +2938,7 @@ call times out).
 ## Group leader handling
 
 `SpawnRequest.group_leader: Pid` is passed through to the
-consumer (on the `NodeEvent::SpawnRequest`) verbatim. The peer
+caller (on the `NodeEvent::SpawnRequest`) verbatim. The peer
 set it on the wire as a dedicated control-tuple field (per
 `dist.c:2884-3009`'s `gl` field validation, accepting both
 local-to-peer and external pids); the value identifies "the
@@ -2950,7 +2950,7 @@ against the spawned pid's metadata and surface it through
 the `process_info(_, group_leader)` responder, but we do not
 auto-route anything to it.
 
-Consumer patterns that benefit from the value:
+Caller patterns that benefit from the value:
 
 - A service that wraps a Rust function exposing logical
   "stdout" through BEAM tooling. Send formatted output to
@@ -3001,7 +3001,7 @@ connections?":
   gen-server-shaped surface, or participate in `nodes()`
   visibility uses `erly-node-blocking`. The crate composes with the
   rest of the stack: `connect` returns a
-  `DistConnection` that the consumer can drive through
+  `DistConnection` that the caller can drive through
   `erly-rpc` exactly as if it had come from the Mode A
   path.
 
@@ -3017,7 +3017,7 @@ peer is enough.
 The peer-side library at `docs/crates/erly-companion-beams.md`
 is intentionally not a dependency: a erly-node-blocking operating
 without the companion is a complete, supported deployment
-shape. The companion earns its place when the consumer wants
+shape. The companion earns its place when the caller wants
 something the dist wire cannot express -- chiefly
 cleanup-on-disconnect (the erly-anchor flow) and peer-local
 helpers (ETS iteration, future code-load coordination). Both

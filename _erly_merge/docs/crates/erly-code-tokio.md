@@ -33,9 +33,9 @@ Destructive:
 - `soft_purge(module)` -- conditionally remove old code. Returns a typed
   sum (`SoftPurgeResult`) not a boolean.
 
-Consumer profile: same as `erly-code` -- deployment orchestration tools,
+Caller profile: same as `erly-code` -- deployment orchestration tools,
 HCR safety auditors, module-state dashboards. The tokio client serves the
-same consumer profile as the blocking sibling but in an async runtime
+same caller profile as the blocking sibling but in an async runtime
 context; both clients are available per ADR 0029.
 
 This crate is the tokio client half of the `erly-code` capability triplet.
@@ -61,7 +61,7 @@ accessors, one peer accessor, one graceful shutdown method, one error type
 ### Entry points
 
 - **`CodeTokioClient::connect(local, peer, cookie, options).await`** --
-  standalone Mode-A consumer per ADR 0022. Performs EPMD lookup + dist
+  standalone Mode-A caller per ADR 0022. Performs EPMD lookup + dist
   handshake via `erly-erldist-tokio`, fabricates the local caller identity
   from the `HandshakeIdentity`, spawns the inner `AsyncClient` driver task.
   Returns `CodeTokioClient<DistConnection>`.
@@ -74,7 +74,7 @@ accessors, one peer accessor, one graceful shutdown method, one error type
 - **Node-bound construction** lives on the node crate per ADR 0025 (the
   layer rule prevents this crate at layer 5 from depending on
   `erly-node-tokio` at layer 7). Lands when the first node-hosted
-  tokio consumer materialises.
+  tokio caller materialises.
 
 ### Async BIF methods
 
@@ -108,7 +108,7 @@ for async-specific failure. Eight variants:
   failure from the underlying `AsyncAdapter`.
 - `BadRpc { call, reason: Box<Term> }` -- the remote node returned a
   `{badrpc, Reason}` envelope. Lifted top-level from
-  `CodeError::BadRpc` for consumer-uniform retry logic across the
+  `CodeError::BadRpc` for caller-uniform retry logic across the
   `-tokio` family (see `docs/stewardship/capability-family-shape.md`).
 - `Codec(CodeError)` -- transparent; codec-side decode failure for any
   non-BadRpc codec error.
@@ -163,7 +163,7 @@ here. The tokio client does not add new verbs beyond the codec's eight.
   the mock cannot exercise faithfully.
 - **Node-bound construction.** Deferred per ADR 0025; lands when
   `erly-node-tokio` reaches the same readiness level as `erly-node-blocking`
-  and a Node-hosted tokio consumer materialises.
+  and a Node-hosted tokio caller materialises.
 
 ## Definition of done for v0.1
 
@@ -195,7 +195,7 @@ here. The tokio client does not add new verbs beyond the codec's eight.
 
 Inherits from `erly-code` (format-crate tier) and from
 `erly-erldist-tokio` (authenticated-peer tier for the connection).
-The tokio client trusts the remote node is one the consumer chose to
+The tokio client trusts the remote node is one the caller chose to
 connect to. Decode errors surface as typed values; no panics on malformed
 replies.
 

@@ -63,7 +63,7 @@
 //! to the top type (`A :: term()`) is a genuine type variable, so it
 //! stays a `Param` rather than flattening to `any()`. `lists:map/2`
 //! lowers to `(fun((A) -> B), [A]) -> [B]` with `A`, `B` linking the
-//! positions. Consumers instantiate these `Param`s at the call site: an
+//! positions. Callers instantiate these `Param`s at the call site: an
 //! uninstantiated `param(N)` is an opaque placeholder, not a wildcard,
 //! so `integer()` is not a subtype of a bare `param(N)`. A param that
 //! appears in several positions (an element type linking two args) must
@@ -100,6 +100,6 @@ pub use scope::TypeParamScope;
 pub use spec_db::{LoweredClause, LoweredSpec, LoweredSpecs, LoweredTypeBody, lower_spec_db};
 
 // Re-export the lattice types that appear on this crate's public surface
-// so consumers naming a `Type` returned here do not need a separate
+// so callers naming a `Type` returned here do not need a separate
 // `erly-types` dependency just for the name.
 pub use erly_types::{Type, TypeCtx};

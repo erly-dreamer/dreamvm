@@ -51,7 +51,7 @@ Reference: `erts/preloaded/src/erlang.erl:5085-5087, 12248-12322` and
 
 ## Entry points
 
-Per ADR 0024, three constructors serve three distinct consumer profiles:
+Per ADR 0024, three constructors serve three distinct caller profiles:
 
 1. **`PortInfoClient::connect(local, peer, cookie, options)`** --
    standalone Mode-A. Opens its own `erly-erldist-blocking`
@@ -100,7 +100,7 @@ What this crate adds:
 - `close(self)` -- explicit drop for symmetry with `DistConnection`.
 - `PortInfoClientError` with the full variant set.
 - Re-exports of the sans-io sibling's public surface so blocking-client
-  consumers do not need a second dep.
+  callers do not need a second dep.
 
 **Cleanup story.** Port queries are read-only; no cleanup RPCs are
 issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
@@ -120,7 +120,7 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 - **Embedded TLS.** A `TlsDistConnection` passed to `with_adapter`
   provides TLS dist; TLS machinery does not live inside this crate.
 - **Cookie reading from disk.** The `cookie: &str` parameter of
-  `connect`; reading from disk is the consumer's job (or
+  `connect`; reading from disk is the caller's job (or
   `erly-cookie`).
 - **Reconnection / backoff.** Same posture as
   `erly-erldist-blocking`.
@@ -154,7 +154,7 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 
 ## Trust model
 
-Same-access caveat. The remote node is one the consumer chose to connect
+Same-access caveat. The remote node is one the caller chose to connect
 to; authentication is at the dist layer. RPC replies are typed-error-
 mapped without panics. No defence against a hostile peer.
 

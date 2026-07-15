@@ -112,9 +112,9 @@ pub(crate) struct NodeCore {
     /// Per-peer outbound senders, keyed by peer name. Drive tasks register here
     /// after a successful handshake and deregister on close.
     pub(crate) peer_senders: HashMap<NodeName, PeerSender>,
-    /// Consumer-facing events queued during routing (disconnects, etc.).
+    /// Caller-facing events queued during routing (disconnects, etc.).
     pub(crate) pending_events: VecDeque<crate::events::NodeEvent>,
-    /// Wakes any consumer awaiting [`crate::Node::pending_events_notified`]
+    /// Wakes any caller awaiting [`crate::Node::pending_events_notified`]
     /// when a `NodeEvent` is enqueued. `Arc`-shared so push sites inside
     /// `NodeCore` (called while the mutex is held) can call `notify_one()`
     /// without needing an extra reference to the outer `Node`.
@@ -153,10 +153,10 @@ pub(crate) struct NodeCore {
     /// Link registry: symmetrically tracks `(a, b)` links between local pids
     /// and between local and remote pids.
     links: LinkRegistry,
-    /// Outbound-capture queue. `None` until a consumer calls
+    /// Outbound-capture queue. `None` until a caller calls
     /// [`crate::Node::enable_outbound_capture`]; once `Some`, a remote send with
     /// no live peer sender is queued here as a [`CapturedSend`] instead of being
-    /// dropped, so a consumer running its own transport under a Mode-A node can
+    /// dropped, so a caller running its own transport under a Mode-A node can
     /// re-emit it. See `outbound_capture.rs`.
     outbound_capture: Option<VecDeque<CapturedSend>>,
 }
@@ -653,7 +653,7 @@ impl NodeCore {
                 .map_err(|_| NodeError::PeerNotConnected { node: peer.clone() })
         } else {
             // No peer sender. On a Mode-A node with outbound capture enabled,
-            // queue the send for the consumer's own transport instead of
+            // queue the send for the caller's own transport instead of
             // dropping it; otherwise it stays peer-not-connected as before.
             if self.capture_outbound(peer, &msg) {
                 Ok(())
@@ -757,8 +757,8 @@ impl NodeCore {
         };
 
         // Stash the reply context keyed by the request ref, then surface the
-        // request to the consumer's event loop. There is no synchronous spawn
-        // handler: the consumer decides accept / refuse / dispatch and replies
+        // request to the caller's event loop. There is no synchronous spawn
+        // handler: the caller decides accept / refuse / dispatch and replies
         // via `reply_spawn_request` (with `&mut NodeSubstrateGuard`, from the
         // drive loop). Until it replies, the requesting peer's spawn monitor
         // stays pending -- which is exactly OTP's behaviour for an unanswered

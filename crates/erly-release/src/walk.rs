@@ -374,7 +374,7 @@ impl TarWalker {
             // checks for `sys.config.src` FIRST (see `add_system_files/4`,
             // OTP's `lib/sasl/src/systools_make.erl`). Both names occupy the
             // same role in the release; treating them as the same slot matches
-            // what consumers expect (the runtime sees one or the other, never
+            // what callers expect (the runtime sees one or the other, never
             // both -- shipping both is a build misconfiguration that surfaces
             // here as DuplicatePath).
             [filename] if *filename == "sys.config" || *filename == "sys.config.src" => {

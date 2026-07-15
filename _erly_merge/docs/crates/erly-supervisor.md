@@ -29,7 +29,7 @@ This crate owns the wire encoders, the reply decoders, the typed reply
 shapes, and the codec error type. Pure functions over `erly_etf::Term`;
 no I/O, no connection management, no `Adapter`.
 
-Two consumer profiles compose against this surface:
+Two caller profiles compose against this surface:
 
 - **Blocking**: `erly-supervisor-blocking::SupervisorClient` owns a
   `erly-erldist-blocking` adapter, calls these encoders, drives the
@@ -198,7 +198,7 @@ OTP returns a list of `{Id, Child, Type, Modules}` 4-tuples.
 - **Id**: preserved verbatim as the raw `Term`. The `undefined`
   atom appears for `simple_one_for_one` supervisors (where all
   children share one spec) and is kept as `Term::Atom("undefined")`
-  rather than being mapped to `None`; consumers that need to
+  rather than being mapped to `None`; callers that need to
   distinguish the two senses of `undefined` (terminated child vs.
   `simple_one_for_one` spec sharing) query the supervisor's
   `restart_strategy` separately.
@@ -244,7 +244,7 @@ opaque at v0.1.
 mutating verbs. They land in this crate alongside the read-only
 queries per the canonical workspace decision; future tier-based
 crate feature flags can carve out a read-only-by-construction
-subset if a consumer surfaces who needs that property.
+subset if a caller surfaces who needs that property.
 
 **`restart_child(SupRef, Id)` returns
 `Result<RestartChildOk, SupervisorError>`.** OTP returns
@@ -342,7 +342,7 @@ cannot fail.
 2. **`undefined` id passes through verbatim.** The `simple_one_for_one`
    wire shape uses the atom `undefined` for child ids. The decoder
    preserves it as `Term::Atom("undefined")`; it does not map it to
-   `None` or treat it as an error. Consumers needing to distinguish
+   `None` or treat it as an error. Callers needing to distinguish
    it from a named id should inspect the `Term` directly.
 3. **Unknown count keys tolerated.** `count_children` decoders skip
    unknown keys; only missing required keys surface as errors.
@@ -366,11 +366,11 @@ cannot fail.
   lifecycle operations, not queries.
 - **`check_childspecs/1,2`.** Static validation of child spec shapes
   without a running supervisor. Out of domain for a live-query codec;
-  a future `erly-supervisor-validate` if a static-analysis consumer
+  a future `erly-supervisor-validate` if a static-analysis caller
   surfaces.
 - **Supervision tree walk.** Recursive `which_children` traversal across
   nested supervisor trees is live-tier composition out of scope for the
-  codec. Design only when a consumer profile surfaces.
+  codec. Design only when a caller profile surfaces.
 - **Salsa, async, logging.** ADRs 0002 / 0003 / foundation rule.
   Sans-io foundation tier; no runtime, no log calls.
 
@@ -395,9 +395,9 @@ cannot fail.
   same form `get_childspec/2` returns; `supervisor.erl` lines 2136-2154).
   The raw-Term encoder (`encode_start_child_call`) remains available for
   callers needing the legacy 6-tuple shape. *Engineering reason:* a typed
-  legacy-tuple builder is speculative ergonomics -- no known consumer
+  legacy-tuple builder is speculative ergonomics -- no known caller
   needs it, and the raw-Term path is already available. *Trigger:* a
-  consumer that explicitly needs the typed builder for the 6-tuple shape.
+  caller that explicitly needs the typed builder for the 6-tuple shape.
 - **`significant` flag on `ChildSpec`.** OTP's `child_spec()` map allows a
   `significant => boolean()` key (default `false`); when `true`, the child
   participates in automatic-shutdown semantics introduced in OTP-24. The v0.1
@@ -407,7 +407,7 @@ cannot fail.
   callers emit a wire-valid spec whose `significant => true` is ignored by
   a supervisor whose flags don't enable auto-shutdown. The complete shape
   pairs the child key with a supervisor-flags builder. The raw-Term path
-  remains available for callers needing it now. *Trigger:* a consumer
+  remains available for callers needing it now. *Trigger:* a caller
   needing the matching supervisor-flags surface (which the v0.1 codec does
   not yet model).
 ## Definition of done for v0.1
@@ -455,13 +455,13 @@ hardening, no adversarial-input expectations.
 ## Performance budget
 
 - **Workload.** Encoder + decoder calls are microseconds of work each;
-  live consumers serialise many calls per session but the BIF round-trip
+  live callers serialise many calls per session but the BIF round-trip
   dominates total cost. `which_children` on a busy supervisor with many
   children returns a list; decoding cost stays linear in the wire size.
 - **Budget.** "Don't be embarrassing." No bench earned.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a
   workload that issues hundreds of `which_children` calls per second
-  against a supervisor with hundreds of children, or a consumer that
+  against a supervisor with hundreds of children, or a caller that
   needs sub-microsecond decode latency.
 
 ## Test strategy
@@ -505,7 +505,7 @@ the `supervisor` codec.
 1. **Cluster delegation.** `erly-cluster` does not currently expose
    supervisor verbs; the codec ships ready for that delegation when
    cluster's surface widens. Trigger is a `Session::which_children()` /
-   `Session::count_children()` consumer profile.
+   `Session::count_children()` caller profile.
 2. **`which_child/2` `BadRpc` payload is not pinned.** Calling a BIF
    absent on the peer raises `undef` server-side; OTP's `rpc:call/4`
    wraps that into `{badrpc, {'EXIT', {undef, _}}}`. The codec catches
@@ -529,7 +529,7 @@ the `supervisor` codec.
 - **`get_childspec` reply is opaque at v0.1.** `get_childspec/2` has
   always returned map-form ChildSpecs since OTP-18.0. The reply `Term`
   passes through unchanged; deep parsing of the returned spec is out of
-  scope for the codec (a future `ChildSpec::decode` if a consumer profile
+  scope for the codec (a future `ChildSpec::decode` if a caller profile
   surfaces).
 - **`ChildSpec::encode` emits map-form only.** Map-form is canonical since
   OTP-18 and is the form `get_childspec/2` returns. The legacy 6-tuple

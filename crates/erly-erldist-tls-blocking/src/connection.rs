@@ -20,7 +20,7 @@ use erly_symbols::NodeName;
 
 use crate::error::TlsDistBlockingError;
 
-// Re-export Adapter so consumers can `use erly_erldist_tls_blocking::Adapter`
+// Re-export Adapter so callers can `use erly_erldist_tls_blocking::Adapter`
 // interchangeably with `use erly_erldist::Adapter`.
 pub use erly_erldist_blocking::Adapter;
 
@@ -215,10 +215,10 @@ impl BlockingTransport for TlsStream {
 /// post-handshake stream state.
 ///
 /// Created by [`crate::connect`] (initiator) or [`crate::TlsListener::accept`]
-/// (acceptor). The consumer cannot tell which role a `TlsDistConnection` was
+/// (acceptor). The caller cannot tell which role a `TlsDistConnection` was
 /// established in; the post-handshake surface is identical.
 ///
-/// Drive via `poll` / `send`. Implements [`Adapter`] so a consumer with a
+/// Drive via `poll` / `send`. Implements [`Adapter`] so a caller with a
 /// generic driver that takes `impl Adapter` can swap transports without
 /// code changes.
 ///

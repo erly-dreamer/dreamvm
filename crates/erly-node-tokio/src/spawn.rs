@@ -3,12 +3,12 @@
 //! The value types (`SpawnMfa`, `SpawnOpts`, `SpawnRequest`, `SpawnResponse`)
 //! live in `erly-node-substrate` so the seam can model the inbound
 //! `SPAWN_REQUEST` sub-protocol substrate-neutrally; they are re-exported here
-//! for existing consumer import paths.
+//! for existing caller import paths.
 //!
 //! The node surfaces every inbound `SPAWN_REQUEST` as a
 //! [`NodeEvent::SpawnRequest`](crate::NodeEvent::SpawnRequest) (bridged to
 //! `SubstrateEvent::SpawnRequest`), stashing a [`SpawnRequestHandle`] keyed by
-//! the request ref. The consumer replies (accept or refuse) via
+//! the request ref. The caller replies (accept or refuse) via
 //! [`crate::Node::reply_spawn_request`] from the drive loop. The node owns the
 //! stashed reply context; there is no synchronous `SpawnHandler` callback and
 //! no `Send + Sync` reply handle. A host has `&mut` via the substrate guard in

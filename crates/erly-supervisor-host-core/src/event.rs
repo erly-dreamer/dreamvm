@@ -3,7 +3,7 @@
 //! OTP's supervisor emits progress/error reports at a fixed set of call sites
 //! in `supervisor.erl` via `report_progress` / `?report_error`. Host crates
 //! do not log; they return events as data. Events are accumulated on
-//! [`SupervisorHost`][crate::SupervisorHost] and drained by the consumer via
+//! [`SupervisorHost`][crate::SupervisorHost] and drained by the caller via
 //! [`SupervisorHost::take_events`][crate::SupervisorHost::take_events].
 //!
 //! ## OTP call sites
@@ -26,7 +26,7 @@ use erly_symbols::{Atom, Pid};
 /// An observable event emitted by [`SupervisorHost`][crate::SupervisorHost].
 ///
 /// Events mirror the `report_progress` / `?report_error` call sites in OTP's
-/// `supervisor.erl`. The consumer calls
+/// `supervisor.erl`. The caller calls
 /// [`SupervisorHost::take_events`][crate::SupervisorHost::take_events] after
 /// each drive step to drain the accumulated events.
 ///
@@ -42,7 +42,7 @@ use erly_symbols::{Atom, Pid};
 ///
 /// ## No logging
 ///
-/// The host crate itself does not log. The consumer decides whether to log,
+/// The host crate itself does not log. The caller decides whether to log,
 /// meter, or discard each event.
 #[derive(Debug, Clone)]
 pub enum SupervisorEvent {
@@ -84,7 +84,7 @@ pub enum SupervisorEvent {
     /// restart path (`supervisor.erl:1531-1534` for `one_for_one`; analogous
     /// paths for group strategies).
     ///
-    /// This variant is distinct from `ChildStarted` so the consumer can identify
+    /// This variant is distinct from `ChildStarted` so the caller can identify
     /// restart events without tracking start/terminated pairs themselves.
     ChildRestarted {
         /// The child's spec id.
@@ -117,7 +117,7 @@ pub enum SupervisorEvent {
     /// event is pushed after `ChildStartError` when the failure does not
     /// immediately trip the intensity limit.
     ///
-    /// The consumer should call
+    /// The caller should call
     /// [`has_pending_retries`][crate::SupervisorHost::has_pending_retries] and
     /// [`drive_retries`][crate::SupervisorHost::drive_retries] on subsequent
     /// loop ticks to advance the retry.
@@ -152,7 +152,7 @@ pub enum SupervisorEvent {
     /// OTP does not emit a `report_error` for `auto_shutdown`; the supervisor
     /// simply returns `{shutdown, State}` from `gen_server`. This event is pushed
     /// immediately before the `Err(SupervisorHostError::AutoShutdownTriggered)`
-    /// is returned to the consumer so the consumer can observe it even if they
+    /// is returned to the caller so the caller can observe it even if they
     /// match only on `Ok(())`.
     AutoShutdownTriggered {
         /// The id of the significant child whose termination triggered the policy.
@@ -164,6 +164,6 @@ pub enum SupervisorEvent {
     /// Corresponds to OTP `?report_error(shutdown, reached_max_restart_intensity,
     /// Child, ...)` at `supervisor.erl:1488`. This event is pushed immediately
     /// before the `Err(SupervisorHostError::MaxRestartIntensityExceeded)` is
-    /// returned to the consumer.
+    /// returned to the caller.
     MaxRestartIntensityReached,
 }

@@ -1,6 +1,6 @@
 //! Error type for `erly-cover-blocking`.
 //!
-//! [`TermDescription`] is re-exported from `erly-etf` so consumers can name the
+//! [`TermDescription`] is re-exported from `erly-etf` so callers can name the
 //! type behind [`CoverClientError::UnexpectedReply`] without a direct
 //! `erly-etf` dependency.
 
@@ -16,7 +16,7 @@ use crate::types::{CoverPath, CoverageMode};
 #[allow(missing_docs)] // Struct fields within error variants are self-documenting.
 #[derive(Debug, thiserror::Error)]
 pub enum CoverClientError {
-    /// Peer reported `coverage_support() = false` and the consumer asked for
+    /// Peer reported `coverage_support() = false` and the caller asked for
     /// `CoverPath::Native` explicitly (or `Auto` resolved to no viable native
     /// path).
     #[error("native coverage not available on peer: {reason}")]
@@ -63,7 +63,7 @@ pub enum CoverClientError {
 
     /// Adapter-level transport failure.
     ///
-    /// The typed source is boxed and preserved so consumers can downcast or
+    /// The typed source is boxed and preserved so callers can downcast or
     /// walk the source chain.
     #[error("adapter error: {source}")]
     Adapter {
@@ -87,7 +87,7 @@ pub enum CoverClientError {
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3`). The full reason term is preserved so
-    /// consumers can retry or report against a uniform top-level shape. The
+    /// callers can retry or report against a uniform top-level shape. The
     /// cover-specific badrpc envelopes (`coverage_support/0` undef ->
     /// [`CoverClientError::CoverageSupportUndef`], `get_coverage/2` badarg ->
     /// [`CoverClientError::NotCovered`], `elixir_erl` undef ->
@@ -113,7 +113,7 @@ pub enum CoverClientError {
 
     /// Per-peer cluster-session error surfaced from the fan-out layer.
     ///
-    /// The typed source is boxed so consumers can downcast or walk the source
+    /// The typed source is boxed so callers can downcast or walk the source
     /// chain; the concrete per-peer error type is captured at the call site
     /// where it is known to satisfy `Error + Send + Sync`.
     #[error("cluster session error: {source}")]

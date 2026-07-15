@@ -86,7 +86,7 @@ impl MsaccTokioClient<erly_erldist_tokio::DistConnection> {
 
     /// Node-bound construction lives on the host crate per ADR 0025:
     /// see `Node::start_msacc_tokio` in `erly-node-tokio`. Deferred;
-    /// lands when the first Node-hosted consumer materialises.
+    /// lands when the first Node-hosted caller materialises.
 }
 
 impl<A: AsyncAdapter + Send + 'static> MsaccTokioClient<A> {
@@ -214,8 +214,8 @@ over unchanged:
   Same reasoning as the blocking sibling's out-of-domain
   section.
 - **`stats/2` analysis transformations.** Pure data
-  manipulations over an `MsaccData` value; consumer-side or
-  `erly-msacc` when a consumer surfaces the need.
+  manipulations over an `MsaccData` value; caller-side or
+  `erly-msacc` when a caller surfaces the need.
 - **`to_file` / `from_file` / `print*` helpers.** I/O and
   formatting; out-of-domain for a live RPC adapter. The
   group-leader hang hazard from the blocking sibling also
@@ -233,11 +233,11 @@ over unchanged:
   ADR 0025, the Node-bound constructor lives on `erly-node-tokio`
   at layer 7; this crate is layer 5 and cannot carry that dep.
   *Engineering reason:* `erly-node-tokio` release-readiness is
-  pending (Wave 6); lands when the first Node-hosted consumer
+  pending (Wave 6); lands when the first Node-hosted caller
   materialises.
 - **Standalone `start` / `stop` / `reset` with per-instance
   lifecycle ownership.** Same engineering reason as the blocking
-  sibling: per-instance RAII cannot solve the "two consumers,
+  sibling: per-instance RAII cannot solve the "two callers,
   one system flag" coordination problem alone.
 - **Differential reset.** Requires `reset()` exposure; lands
   with the standalone lifecycle work.
@@ -245,7 +245,7 @@ over unchanged:
   `erly-msacc` adds those transformations.
 - **Criterion benchmarks.** Per ADR 0015. The hot path is
   per-call ETF decode owned by `erly-etf` and `erly-msacc`.
-  Trigger: a consumer with a high-frequency snapshot workload
+  Trigger: a caller with a high-frequency snapshot workload
   that pressures wrapper overhead.
 
 ## Definition of done for v0.1
@@ -324,7 +324,7 @@ prior state via the BIF's own design.
 - Budget: per-call wrapper overhead under 100 microseconds at
   typical reply sizes (same bar as the blocking sibling).
 - Memory: O(reply size). No streaming at v0.1.
-- Benchmarks: deferred per ADR 0015. Trigger: a consumer with a
+- Benchmarks: deferred per ADR 0015. Trigger: a caller with a
   sustained snapshot workload that pressures wrapper overhead.
 
 ## Test strategy

@@ -7,7 +7,7 @@ Layer: 8
 ## What this crate is
 
 Thin blocking-runtime bridge for `erly-global-host-core`: re-exports
-`GlobalHost` / `GlobalHostError` for consumers pairing the
+`GlobalHost` / `GlobalHostError` for callers pairing the
 substrate-generic local global registry with `erly-node-blocking`.
 
 **Layer:** 8 (depends on `erly-global-host-core` at layer 8, same-layer DAG
@@ -23,7 +23,7 @@ The blocking node implements `NodeSubstrate` directly (ADR 0034), so every
 method on `erly_global_host_core::GlobalHost` -- which already accepts
 `&S: NodeSubstrate` or `&mut S` -- composes against an
 `erly_node_blocking::Node` with no wrapping. This crate exists as the
-discoverable name a consumer pairing the registry with the blocking node
+discoverable name a caller pairing the registry with the blocking node
 reaches for, and so that future bridge-side helpers (if any are ever needed)
 have a home. There is no per-call shim today.
 
@@ -32,7 +32,7 @@ have a home. There is no per-call shim today.
 `pub use erly_global_host_core::{GlobalHost, GlobalHostError};` -- the full
 substrate-generic surface (`new`, `new_allowing_multi_name`, `register_name`,
 `unregister_name`, `whereis_name`, `send`, `registered_names`,
-`registered_count`). For consumers, `S = erly_node_blocking::Node`, so
+`registered_count`). For callers, `S = erly_node_blocking::Node`, so
 `GlobalHostError<NodeError>` is what the error path surfaces.
 
 See `docs/crates/erly-global-host-core.md` for full scope (names,
@@ -46,7 +46,7 @@ All deferred and out-of-domain items live on `erly-global-host-core`:
 #### Deferred (with engineering reason)
 
 - Cluster-wide lock-set protocol (substantial engineering cost; trigger:
-  cluster-wide consumer).
+  cluster-wide caller).
 - `global:register_name/3` with resolve function (follows from cluster
   deferral).
 - `global:trans/3,4` (requires lock-set protocol).
@@ -57,7 +57,7 @@ All deferred and out-of-domain items live on `erly-global-host-core`:
 - `global:send/3` with resolver (function-dispatch indirection layer, not
   local-registry state).
 - Thread ownership (this bridge is a re-export; thread concerns are the
-  consumer's).
+  caller's).
 
 This bridge declares no additional scope beyond the core.
 
@@ -68,7 +68,7 @@ This bridge declares no additional scope beyond the core.
 The blocking node should be configured with
 `GlobalStrategy::HonestStub` (the default) so peer `global:sync` requests
 are replied to with "no names", which is truthful for a local-only
-registry. `GlobalStrategy::Refuse` is also valid if the consumer wants to
+registry. `GlobalStrategy::Refuse` is also valid if the caller wants to
 decline cluster participation entirely.
 
 ---
@@ -94,7 +94,7 @@ there.
 
 Inherits from `erly-global-host-core`: cold-path HashMap ops; no
 bridge-introduced overhead. Benchmarks deferred per ADR 0015; trigger: a
-consumer with a measured name-resolution latency concern.
+caller with a measured name-resolution latency concern.
 
 ---
 

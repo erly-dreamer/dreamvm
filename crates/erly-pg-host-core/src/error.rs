@@ -9,7 +9,7 @@ use erly_symbols::Pid;
 /// [`erly_node_substrate::NodeSubstrate::Error`]): the blocking driver
 /// gets `PgHostError<NodeError>`; a foreign substrate gets
 /// `PgHostError<its own error>`. The typed substrate error is preserved
-/// as the source rather than stringified, so consumers can downcast it.
+/// as the source rather than stringified, so callers can downcast it.
 #[derive(Debug, thiserror::Error)]
 pub enum PgHostError<E: std::error::Error + Send + Sync + 'static> {
     /// The underlying substrate operation failed (spawn / register / send /

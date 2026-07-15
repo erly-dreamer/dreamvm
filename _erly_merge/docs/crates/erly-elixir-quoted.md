@@ -18,7 +18,7 @@ The crate is a *structural scanner*, not a *typed AST decoder*.
 It deliberately does NOT:
 
 - Type the expression tree inside function bodies. Expressions
-  surface only via their `body_span` byte range; consumers that
+  surface only via their `body_span` byte range; callers that
   want deep-typed expressions walk the tree from `erly-source`
   directly or wait on a future `erly-elixir-expr` sibling crate.
 - Re-decode module-attribute calls (`@doc`, `@moduledoc`,
@@ -31,10 +31,10 @@ It deliberately does NOT:
   source contains the expanded shape literally. Post-expansion
   AST is `erly-elixir-dbgi`'s domain.
 - Correlate functions with their `@doc` / `@spec` siblings.
-  Consumers that need this combine an attribute scanner's output
+  Callers that need this combine an attribute scanner's output
   with this crate's `start_line`.
 - Process escape sequences inside string / charlist / sigil
-  literals. Spans point at source bytes; consumers extract
+  literals. Spans point at source bytes; callers extract
   what they need.
 
 This split keeps the scanner focused: tool builders writing
@@ -48,12 +48,12 @@ fidelity tiers and from different inputs. `erly-elixir-quoted`
 sees comments, formatting, sigils, syntactic sugar -- everything
 present in the source. `erly-elixir-dbgi` sees the compiler's
 post-macro-expansion view with resolved names and line metadata.
-A tool builder picks the tier they need; consumers wanting both
+A tool builder picks the tier they need; callers wanting both
 can compose.
 
-Consumer note (corrected post-build): an earlier draft of this
+Caller note (corrected post-build): an earlier draft of this
 doc named the Elixir *branch* reverse-mapping in
-`erly-cover-blocking` as the concrete consumer, on the assumption
+`erly-cover-blocking` as the concrete caller, on the assumption
 that mapping an instrumented branch back to an Elixir source
 position needed this source-text view joined with the compiled
 view. That turned out to be wrong: the reverse-mapping (tier-A:
@@ -63,13 +63,13 @@ debug info and they survive the
 `elixir_erl:debug_info(erlang_v1, ...)` conversion, so
 erly-cover-blocking's form-patch path already has the source lines it
 needs (verified via probe + realotp). This crate is justified on
-toolbox-completeness grounds, not a single named consumer:
+toolbox-completeness grounds, not a single named caller:
 structural anchors for formatters, refactoring tools, macro
 inspectors, LSP-style analyses, and doc-completeness linters. A
 *tier-B* semantic source-construct mapping (naming which
 `cond`/`with` an expanded branch came from) is the only thing
 that would consume this crate's spans, and that is deferred (no
-consumer; many-to-many under macro expansion).
+caller; many-to-many under macro expansion).
 
 References:
 
@@ -200,7 +200,7 @@ pub struct AliasCall {
     pub module: ModuleName,
     /// Optional `:as` rename, e.g. `alias Foo, as: F` ->
     /// `Some(["F"])`. The default name (last segment) is NOT
-    /// materialised; consumers default to `module.parts.last()`
+    /// materialised; callers default to `module.parts.last()`
     /// when `as` is None.
     pub as_alias: Option<ModuleName>,
     pub span: ByteRange,
@@ -217,7 +217,7 @@ pub struct RequireCall {
 pub enum TopLevelForm {
     /// Top-level expression (not a defmodule). Span anchors the
     /// expression; kind_string carries the tree-sitter node kind
-    /// for consumers that want to dispatch on it.
+    /// for callers that want to dispatch on it.
     Expression {
         span: ByteRange,
         start_line: u32,
@@ -236,7 +236,7 @@ Both are total: they return their values directly with no
 `Result` wrapper. If the source has parse errors (tree-sitter
 recovers via `ERROR` / `MISSING` nodes), the scanner returns
 whatever recognisable structural elements it could lift and
-silently skips the malformed regions. Consumers wanting parse-
+silently skips the malformed regions. Callers wanting parse-
 error diagnostics use `erly_source::parse(Language::Elixir,
 source).errors` directly.
 
@@ -256,7 +256,7 @@ No public error type at v0.1.
    `require` arguments.
 3. **Nesting preserved, not flattened.** Inner `defmodule X`
    inside `defmodule A` produces `A.nested = [X]` with
-   `X.name.parts = ["X"]`. Consumers that want fully-qualified
+   `X.name.parts = ["X"]`. Callers that want fully-qualified
    names (`A.X`) compose them by walking the tree. (The
    compiler-mangled `Elixir.A.X` atom shape is erly-elixir-
    dbgi's domain.)
@@ -280,7 +280,7 @@ No public error type at v0.1.
 
 - **Expression-tree typing.** v0.1 surfaces function bodies
   only as byte ranges. A future `erly-elixir-expr` (sibling
-  crate, layer 3) covers deep expression typing if a consumer
+  crate, layer 3) covers deep expression typing if a caller
   surfaces the need. Prior-art experience suggests this is
   substantial work earning its own crate.
 - **Macro expansion.** Pre-expansion is what this crate sees.
@@ -289,12 +289,12 @@ No public error type at v0.1.
 - **Type signatures.** `@spec` / `@type` / `@callback`
   bodies are not parsed; erly-exdoc surfaces them as raw
   source text, and a future Elixir-spec-grammar parser earns
-  its place when a consumer needs it.
+  its place when a caller needs it.
 - **Cross-module resolution.** `alias`, `import`, `use` are
   surfaced verbatim; resolving them to target modules is a
   separate analysis crate's job.
 - **Comment extraction.** Comments live in `erly-source`'s
-  syntax tree; consumers walk the rowan tree themselves.
+  syntax tree; callers walk the rowan tree themselves.
 - **OTP `-doc(...)` attribute equivalents** (Erlang OTP 27+
   `-doc` attributes): wrong language. erly-edoc + a future
   `erly-doc-attribute` cover Erlang.
@@ -306,7 +306,7 @@ No public error type at v0.1.
   dedicated `Expr` enum covering Elixir's full surface is
   substantial design + implementation work (~2.4k LOC in prior art).
   Earns its place in a sibling crate when a
-  concrete consumer surfaces the need.
+  concrete caller surfaces the need.
 - **Macro-call argument decoding.** `use Foo, opts` carries
   an arbitrary `opts` keyword list. v0.1 surfaces only the
   module path; `opts` byte range is in `span`. Typed-opts
@@ -314,10 +314,10 @@ No public error type at v0.1.
 - **Function-default-argument expansion.** `def f(a, b \\ 0)`
   syntactically reports `arity = 2`. The compiler emits an
   `f/1` and `f/2` pair. The pairing is structural; v0.1 leaves
-  it to consumers. Lands here as a helper or in erly-elixir-
+  it to callers. Lands here as a helper or in erly-elixir-
   dbgi (which sees the compiler's expanded view directly).
 - **`parse_bytes(&[u8])` entry point.** *Engineering reason:*
-  matches the format-crate pattern; adds value when a consumer
+  matches the format-crate pattern; adds value when a caller
   reads raw file bytes. None do yet.
 
 ## Definition of done for v0.1
@@ -413,28 +413,28 @@ walking primitives, and `ByteRange`.
 1. **Function-clause uniqueness.** A module can have multiple
    `def f(...)` clauses with the same name/arity (Elixir
    pattern matching). v0.1 surfaces each as a separate
-   `FunctionDef` (one per source clause). Consumers wanting
+   `FunctionDef` (one per source clause). Callers wanting
    the merged "function family" view group by `(name, arity)`
    themselves. The compiler-merged shape lives in
-   erly-elixir-dbgi. Revisit if consumers consistently
+   erly-elixir-dbgi. Revisit if callers consistently
    reach for the merged view.
 2. **`when` guards in function heads.** v0.1 surfaces the
    full `head_span` including the `when ...` clause; no
    separate `guard_span` field. A `head_span` + `guard_span`
-   split earns its place if a consumer wants guard analysis
+   split earns its place if a caller wants guard analysis
    without re-parsing.
 3. **`defstruct`, `defprotocol`, `defimpl`, `defexception`.**
    These are top-level forms with structural meaning. v0.1
    does NOT surface them as separate types (they appear in
    the module body as function-like calls with non-recognised
    names). A future revision could add typed variants;
-   earns its place when a consumer wants them.
+   earns its place when a caller wants them.
 
 ## Notes on design choices
 
 - **Structural scanner, not deep AST.** Mirrors erly-edoc
   and erly-exdoc's scope: surface the structural anchors,
-  let consumers walk deeper via erly-source's tree. The
+  let callers walk deeper via erly-source's tree. The
   erly-erl-ast pattern (deep typed AST) is appropriate for
   the post-compiler input where the shape is closed; for
   source-text Elixir the open-ended expression surface
@@ -443,14 +443,14 @@ walking primitives, and `ByteRange`.
   text `ModuleName { parts: Vec<String> }` and Dbgi's
   compiler-mangled `Elixir.A.B.C` atom shape are different
   enough that forcing a shared type creates conversion noise
-  more than it eliminates. Consumers that need both compose
+  more than it eliminates. Callers that need both compose
   the conversion themselves.
 - **`String` for `parts`, not `Atom`.** Source-text
   module names are not necessarily registered atoms (the
   source can use as-yet-undefined module names). `String`
   is honest about source-text fidelity.
 - **No `alias .{Bar, Baz}` collapsing.** Each expanded path
-  gets its own entry so consumers iterating aliases see one
+  gets its own entry so callers iterating aliases see one
   module per record.
 - **Nested-module nesting preserved.** Flattening to fully-
   qualified names is a derived view; keeping the source

@@ -105,7 +105,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     ///
     /// Constructor for sharing an existing adapter across multiple BIF
     /// families or wiring a non-default transport (TLS, bespoke). Bypasses
-    /// [`CoverTokioClient::connect`] when the consumer already holds an
+    /// [`CoverTokioClient::connect`] when the caller already holds an
     /// authenticated `(adapter, rpc, peer_info)` triple: chain several
     /// client constructors on a single connection without re-running EPMD
     /// lookup + dist handshake. Also the entry point tests use to drive
@@ -314,7 +314,7 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     ///
     /// This method does not panic itself, but if `f()` panics, the panic
     /// propagates and `end` is not run. The peer's coverage mode stays
-    /// active until the consumer recovers via a subsequent `begin`/`end`
+    /// active until the caller recovers via a subsequent `begin`/`end`
     /// cycle or a peer restart. Wrap `f` in `AssertUnwindSafe` plus a
     /// drop guard if you need panic-safe cleanup.
     pub async fn between<F, Fut, R>(

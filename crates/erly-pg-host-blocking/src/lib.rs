@@ -8,7 +8,7 @@
 //! alias (hiding the mailbox type parameter) and the driver helpers that feed
 //! the two event channels a blocking `pg` host consumes.
 //!
-//! Bring-your-own-substrate consumers link [`erly_pg_host_core`] directly.
+//! Bring-your-own-substrate callers link [`erly_pg_host_core`] directly.
 //!
 //! ## Quick start
 //!
@@ -58,7 +58,7 @@
 //! node-level event the blocking node surfaces in the [`NodeEvent`] stream
 //! returned by [`Node::poll`]; protocol terms and member monitor downs are
 //! per-process inbound delivered to the host's mailbox. The bridge gives
-//! each channel its own driver helper so the consumer drives both from one
+//! each channel its own driver helper so the caller drives both from one
 //! poll loop.
 //!
 //! ## Main types
@@ -99,7 +99,7 @@ pub use erly_pg_host_core::{
 /// A `pg` scope host bound to the blocking `Node`'s mailbox type.
 ///
 /// This is a concrete type alias over
-/// `erly_pg_host_core::PgHost<erly_node_blocking::Mailbox>`. Consumers
+/// `erly_pg_host_core::PgHost<erly_node_blocking::Mailbox>`. Callers
 /// use this alias rather than the generic form; the mailbox type parameter
 /// is hidden at the bridge tier.
 pub type PgHost = erly_pg_host_core::PgHost<erly_node_blocking::Mailbox>;

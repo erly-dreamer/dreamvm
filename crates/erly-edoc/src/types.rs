@@ -3,7 +3,7 @@
 /// A collection of EDoc doc sections extracted from one Erlang source file.
 ///
 /// Only comment blocks that contain at least one EDoc tag are included;
-/// blocks with no recognised tag are skipped. Consumers wanting raw comment
+/// blocks with no recognised tag are skipped. Callers wanting raw comment
 /// text walk the source themselves (e.g. via `erly-source`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocSections {
@@ -104,7 +104,7 @@ pub enum TagName {
     /// A tag whose name was not in the canonical set.
     ///
     /// The raw name string is preserved verbatim. EDoc itself emits a warning
-    /// for unknown tags but does not fail; we surface them so consumers can
+    /// for unknown tags but does not fail; we surface them so callers can
     /// decide what to do.
     Unknown(String),
 }

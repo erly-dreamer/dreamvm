@@ -53,7 +53,7 @@ legacy `gen_server:call({rex, Node}, ...)` envelope
 (`rpc.erl:535`). The OTP `rpc:call` *user surface* therefore
 exercises the erpc / SPAWN_REQUEST wire path on modern OTP, not
 the rex gen_server path. The legacy rex path is still reachable
-on the wire (any consumer driving `gen_server:call({rex, Node},
+on the wire (any caller driving `gen_server:call({rex, Node},
 {call, M, F, A, GL})` produces it, and `block_call` keeps it
 live), so `Rpc::call` keeps the legacy envelope as its primary
 shape and `Rpc::erpc_call` exposes the modern one. Tooling that
@@ -93,7 +93,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
 `ProcessRegistry` is the source of truth for the local pid).
 
 - **Standalone.** [`Rpc::new`] is the only constructor today;
-  it takes a `LocalCaller { node, creation }` the consumer
+  it takes a `LocalCaller { node, creation }` the caller
   fabricated and synthesises a `self_pid` against it. The pid
   is never registered with any peer, never receives mail, and
   serves only as the originator-slot value the wire format
@@ -102,17 +102,17 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   fabricated pid is silently discarded.
 
 - **Node-bound** (`Node::start_rpc`, **shipped**; hosted on
-  `erly-node-blocking` per ADR 0025). When a consumer is running a
+  `erly-node-blocking` per ADR 0025). When a caller is running a
   `erly_node_blocking::Node`, the Node-bound constructor allocates a real
   local pid from the Node's `ProcessRegistry`, binds erly-rpc to
   it via [`Rpc::with_self_pid`], and returns the pid + mailbox to
-  the consumer so they can `recv`. Reply routing lands in a real mailbox;
+  the caller so they can `recv`. Reply routing lands in a real mailbox;
   `group_leader: self_pid` is no longer a no-op (IO arrives as
-  messages the consumer can process); peer-side
+  messages the caller can process); peer-side
   `process_info(Pid, ...)` sees a real live pid. The constructor
   cannot live on `Rpc` itself without violating the layer rule
   (`erly-node-blocking` is layer 7, `erly-rpc` is layer 4); see ADR 0025.
-  Lands when the first Node-hosted consumer materialises
+  Lands when the first Node-hosted caller materialises
   (probably during Wave-4's `erly-node-blocking` buildout).
 
 The two constructors share the rest of the public surface
@@ -146,7 +146,7 @@ on which constructor was used.
   what we claim on the wire as the originator pid; both fields
   must match the values negotiated by the underlying
   `Handshake`. The state machine generates fresh pids and
-  references off this base; consumers do not pass pids in
+  references off this base; callers do not pass pids in
   themselves. `spawn_negotiated` must be `true` only when the
   underlying `Connection` negotiated `DFLAG_SPAWN` (check
   `connection.negotiated_flags().contains(DFlag::Spawn)`); the
@@ -184,11 +184,11 @@ on which constructor was used.
   `ProcessRegistry`, binds the `Rpc` to that pid via
   [`Rpc::with_self_pid`], and returns the `Rpc`, a `NodePeerHandle`
   (the `Adapter` to drive it -- a bare `Rpc` has no transport), the
-  `Pid`, and the `Mailbox` the consumer `recv`s on for reply
+  `Pid`, and the `Mailbox` the caller `recv`s on for reply
   traffic and IO arriving via the Gleader slot. The pid is
   unregistered when the `NodePeerHandle` is dropped. The entry point cannot live on
   `Rpc` itself without violating the layer rule (`erly-node-blocking`
-  is layer 7, this crate is layer 4); consumers that do not own
+  is layer 7, this crate is layer 4); callers that do not own
   a Node use [`Rpc::new`] instead. The returned `Pid` has a
   real `Mailbox`, so replies land in addressable storage and
   `group_leader: self_pid` becomes meaningful (IO arrives as
@@ -197,7 +197,7 @@ on which constructor was used.
   -- synthesises a fresh alias-reference, records pending state
   under it, and returns the `DistMessage::RegSend` ready to feed
   to `Connection::send`. The returned `PendingId` is what the
-  consumer polls. The wire shape is:
+  caller polls. The wire shape is:
   - `RegSend { from: SelfPid, to_name: atom("rex"),
     message: {'$gen_call', {SelfPid, [alias | Mref]},
                           {call, M, F, A, SelfPid}} }`
@@ -211,7 +211,7 @@ on which constructor was used.
   tag (`rpc.erl:201`). Instructs the remote rex server to run the
   function synchronously, blocking the gen_server loop for the
   duration. Useful for serialising work through rex when strict
-  sequencing is required; consumers should use `call` unless
+  sequencing is required; callers should use `call` unless
   the global-block semantics are explicitly needed. The wire
   shape is:
   - `RegSend { from: SelfPid, to_name: atom("rex"),
@@ -367,7 +367,7 @@ on which constructor was used.
   the sans-io principle the state machine cannot prevent the
   remote response from arriving; a later inbound reply whose
   alias matches a cancelled id is dropped silently. Cancellation
-  is a consumer-facing book-keeping affordance, not a wire-level
+  is a caller-facing book-keeping affordance, not a wire-level
   action (Erlang's `gen_server` protocol has no "abort this
   call" message; the alias is the only de-multiplexing key).
   Race posture: a reply that arrives *during* the `cancel` call
@@ -386,7 +386,7 @@ on which constructor was used.
   1. `DistEvent::Closed` -- the dist channel has closed. The
      handler calls `self.on_disconnect()` internally, draining
      all pending state. Returns `None` (no specific pending id
-     matched; all of them are now drained). Consumers driving
+     matched; all of them are now drained). Callers driving
      `Rpc` through generic `drive_pending`-style loops surface
      this as `Status::Unknown` on subsequent `poll(id)` calls
      -- the natural "peer went down" signal.
@@ -415,7 +415,7 @@ on which constructor was used.
      captured but the pending is NOT resolved yet); the actual
      reply lands later via the monitor path. `SpawnReply::Error
      { reason }` resolves the entry to `Ready(reason)` directly
-     and returns the `PendingId` (the consumer's `poll` will see
+     and returns the `PendingId` (the caller's `poll` will see
      the `{erpc, Reason}` shape erpc surfaces for spawn failures).
      The successful spawn is observed instead via the
      monitor-down arm below.
@@ -449,7 +449,7 @@ on which constructor was used.
      op 28 (`PAYLOAD_MONITOR_P_EXIT` with the reason in a
      separate payload term); both are handled identically here.
   Other event shapes are ignored (returns `None`); they belong
-  to the consumer.
+  to the caller.
 - `pub fn Rpc::poll(&mut self, id: PendingId) -> Status`
   -- returns the current status of a pending. `Pending` if the
   alias is unmatched; `Ready(Term)` if a matching reply was
@@ -464,7 +464,7 @@ on which constructor was used.
   remains pollable, mirroring OTP `gen:call`'s
   reply-wins-over-DOWN precedence (see `gen.erl:181-194`).
   Called by the adapter when the underlying connection closes
-  (nodedown). Consumers iterate the returned ids and clean up
+  (nodedown). Callers iterate the returned ids and clean up
   application-side state; polling a drained id returns
   `Status::Unknown`.
 - `pub fn Rpc::with_self_pid(local: LocalCaller, spawn_negotiated: bool, self_pid: Pid) -> Rpc`
@@ -509,7 +509,7 @@ on which constructor was used.
   `HandshakeEvent::HandshakeComplete::peer.creation`'s
   *acceptor-side* counterpart -- the local creation, surfaced
   via a future `Handshake::local_identity()` accessor or
-  stored by the consumer alongside the `Connection`). The
+  stored by the caller alongside the `Connection`). The
   `NonZeroU32` field enforces the non-zero contract at the
   type level; use `TryFrom<&HandshakeIdentity> for LocalCaller`
   to construct from a completed handshake.
@@ -643,16 +643,16 @@ we wrap it in an improper list at encode time.
   been observed yet.
 - `Ready(Term)` -- a reply was matched; the entry is removed
   on read so a second `poll` of the same id returns `Unknown`.
-  Consumers that need persistent results store the `Term`
+  Callers that need persistent results store the `Term`
   themselves. A failed remote call surfaces here too, as a
   `Term` matching `{badrpc, _}` (rex's `rpcify_exception` path
   at `rpc.erl:540-563` collapses every remote failure into
   this shape); we do not introduce a typed `Status::BadRpc`
-  variant because the discrimination belongs in the consumer's
+  variant because the discrimination belongs in the caller's
   reply parser, not the wire-protocol state machine.
 - `Unknown` -- the `PendingId` was either never issued or has
   already been polled-and-cleared. We do not distinguish the
-  two: the consumer's lifecycle should not produce stale ids.
+  two: the caller's lifecycle should not produce stale ids.
 
 No generic `RpcError` is introduced at this layer; the typed
 errors live one tier down (`erly_erldist::DistError` for wire
@@ -671,7 +671,7 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
 
 - `erly-cluster-fanout` is the canonical pattern for driving
   multiple `Rpc` instances over a connection pool (one `Rpc`
-  per peer). Consumers fanning a single logical call across N
+  per peer). Callers fanning a single logical call across N
   peers compose `Rpc::call` / `Rpc::erpc_call` from
   `erly-rpc` with the pool's per-peer routing in
   `erly-dist-pool-blocking`; erly-rpc itself stays per-connection.
@@ -695,7 +695,7 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   `do_srv_call` at `rpc.erl:565-585`, which uses
   `gen_server:call/3`'s built-in timeout. Our equivalent
   lives in the adapter: a deadline wheel that, when expired,
-  removes the pending entry and signals the consumer.
+  removes the pending entry and signals the caller.
   Documented here so the adapter scope doc cross-references
   it. A sans-io state machine with no clock cannot enforce
   timeouts; this is a principled sans-io cut, not a deferral.
@@ -707,7 +707,7 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
 
 ### Deferred (with engineering reason)
 
-- **Send-all-then-poll batching.** A consumer firing many
+- **Send-all-then-poll batching.** A caller firing many
   calls in quick succession could benefit from a
   `Rpc::call_batch(&[(M, F, A)])` returning
   `Vec<(PendingId, DistMessage)>` to reduce per-call
@@ -748,19 +748,19 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   `rpc:yield`).** These are thin wrappers over `erpc:send_request`
   / `erpc:receive_response`: the wire shape is identical to
   `erpc:call`'s SPAWN_REQUEST envelope, the only difference is
-  on the *consumer* side -- the caller drives the receive
+  on the *caller* side -- the caller drives the receive
   manually. The erly-rpc surface is *already* async by
   construction (`(PendingId, DistMessage)` / `Status::Pending`);
   exposing `async_call` as a distinct verb is just a naming
   alias. Engineering reason for deferral: zero new wire shape,
-  no consumer asking, would only earn its place if a downstream
+  no caller asking, would only earn its place if a downstream
   tool wants name-level parity with the OTP `rpc` module. Until
   then `erpc_call` plus `poll` covers the same workflow.
 - **`erpc:multicall` fan-out.** Multi-node parallel spawn-and-
   collect via erpc's batch entry. Reasonably classified as
   out-of-domain at this layer (multi-connection orchestration
   lives in `erly-cluster-fanout`), but worth noting that an
-  `erly-cluster-fanout` consumer wanting erpc semantics over
+  `erly-cluster-fanout` caller wanting erpc semantics over
   multiple connections composes `Rpc::erpc_call` per peer rather
   than reaching for a multicall verb on `Rpc` itself.
 - **Streaming / multi-message reply patterns (`gen_statem`
@@ -772,14 +772,14 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   the first matching reply and removes the entry, so subsequent
   matches return `Unknown`. Engineering reason for deferral: the
   multi-reply pattern is uncommon in OTP-standard libraries and
-  consumers building against it can reach for `gen_server_call`
+  callers building against it can reach for `gen_server_call`
   with the entry left registered manually. Lands if a real
-  consumer surfaces a multi-reply correspondent.
+  caller surfaces a multi-reply correspondent.
 - **Group-leader inheritance for nested erpc calls.** A nested
   `erpc:call` inside an `erpc:execute_call/4` worker inherits
   the worker's group leader, which the caller supplied via the
   `SpawnRequest.group_leader` field. The erly-rpc shape exposes
-  `ErpcOptions.group_leader` so a consumer can specify the
+  `ErpcOptions.group_leader` so a caller can specify the
   inherited GL explicitly; OTP itself does not track inherited
   GL chains beyond what `set_group_leader` configures per
   spawn. No additional state needed; the surface is already
@@ -1009,7 +1009,7 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   (in `erly-symbols`) plus one `HashMap` entry plus a
   `Vec<u8>` for the encoded `DistMessage` (allocated by
   `Connection::send`, not us). The pending map's capacity
-  grows with outstanding calls; consumers hold the
+  grows with outstanding calls; callers hold the
   high-water-mark.
 - **Benchmarks.** Deferred for v0.1 per the same posture as
   `erly-erldist`. Lands alongside the first explorer-driven
@@ -1136,7 +1136,7 @@ and the connection's lifecycle.
 
 ## Open questions
 
-1. **Send-all-then-poll batching.** A consumer that fires
+1. **Send-all-then-poll batching.** A caller that fires
    many calls in quick succession could benefit from
    `Rpc::call_batch(&[(M, F, A)])` returning a `Vec<(PendingId,
    DistMessage)>` to minimise `HashMap::insert` and
@@ -1168,24 +1168,24 @@ and the connection's lifecycle.
    reply term.** Today `Rpc::poll` returns the rex reply
    payload verbatim, so a remote crash arrives as
    `Status::Ready({badrpc, {'EXIT', Reason}})` and every
-   consumer of `Rpc::call` must pattern-match the `badrpc`
+   caller of `Rpc::call` must pattern-match the `badrpc`
    2-tuple itself to distinguish a remote failure from a
    real result. This is error-prone: `erly-cover-blocking`'s
    native path had to special-case `{badrpc, {'EXIT',
    {badarg, _}}}` -> `NotCovered` while deliberately leaving
    `{badrpc, nodedown}` as a surprise, and a less careful
-   consumer that blanket-maps all `badrpc` would silently
+   caller that blanket-maps all `badrpc` would silently
    swallow genuine transport failures. A typed
    `RpcError::BadRpc { reason: Term }` surfaced at the
    `poll` boundary (for the legacy `call` / `block_call`
    paths -- erpc already has typed error surfacing) would
-   centralise the detection so consumers cannot get the
-   narrowness wrong. **Trigger:** a second consumer hits the
+   centralise the detection so callers cannot get the
+   narrowness wrong. **Trigger:** a second caller hits the
    same `{badrpc, _}` detection need, or the
    `DistEvent::Closed`-reason consolidation (see plan.md
    *Open questions*) lands and the post-handshake error
    surface is reworked anyway. ADR-tier API change; touches
-   every `Rpc::call` consumer's match arms.
+   every `Rpc::call` caller's match arms.
 
 5. **Encode-direction byte-differential oracle: resolved.**
    `our_rpc_envelope_matches_otp_wire_bytes` (`tests/rpc_oracle.rs`)
@@ -1282,19 +1282,19 @@ Five load-bearing decisions:
   slot-based scheme that reuses cleared ids) would shrink
   memory under heavy churn but invites stale-id confusion.
   We prefer the simpler model and leave reuse for if a
-  consumer's high-throughput profile motivates it.
+  caller's high-throughput profile motivates it.
 - **`DistMessage` in / `DistEvent` in, not bytes.** The
   state machine's surface deals in `erly-erldist` types,
   not bytes. The encode path returns `DistMessage` for the
-  consumer to feed to `Connection::send`; the match path
+  caller to feed to `Connection::send`; the match path
   takes `&DistEvent` rather than re-parsing bytes. This
   lets `erly-erldist` own all wire concerns (framing,
   PASS_THROUGH headers, control-tuple shape) and lets
   `erly-rpc` focus on the application-protocol shape on
-  top. The cost is that consumers must wire up the
+  top. The cost is that callers must wire up the
   underlying `Connection` themselves; the benefit is no
   duplicated framing logic.
-- **Synthesised local pid, not consumer-supplied.** Every
+- **Synthesised local pid, not caller-supplied.** Every
   `rpc:call` over Erlang dist needs a "from" pid. Real
   callers have one because they are a real Erlang process;
   we are not. The state machine fabricates a `Pid` once at
@@ -1319,7 +1319,7 @@ Five load-bearing decisions:
   and cancellation. Cancellation is implicit: let the request
   reference expire and ignore late replies. Our `cancel` is
   more explicit -- mark the pending as cancelled, ignore
-  subsequent replies. The shapes are compatible; consumers
+  subsequent replies. The shapes are compatible; callers
   building production services that mirror erpc's lifecycle
   can wrap our primitives in their own typed request handles.
   The explicit shape matches the sans-io discipline (the

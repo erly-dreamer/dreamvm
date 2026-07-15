@@ -5,9 +5,9 @@ use crate::{Atom, Pid};
 /// The canonical target of a monitor operation: either a direct process
 /// identifier or a registered name.
 ///
-/// Used by both wire-protocol consumers (`erly-erldist`: `MONITOR_P`,
+/// Used by both wire-protocol callers (`erly-erldist`: `MONITOR_P`,
 /// `DEMONITOR_P`, `MONITOR_P_EXIT` control messages) and static-dump
-/// consumers (`erly-crashdump`: `Link list` field monitor entries).
+/// callers (`erly-crashdump`: `Link list` field monitor entries).
 ///
 /// `erly-cluster`'s `MonitorInfo` extends this shape with a node identity
 /// (`Name { name, node }`) for the live-introspection case where a registered

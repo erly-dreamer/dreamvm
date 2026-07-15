@@ -95,15 +95,15 @@ pub mod error;
 pub use client::{ClusterClient, DEFAULT_TIMEOUT};
 pub use error::ClusterClientError;
 
-// Re-export the Adapter trait (canonical from erly-erldist) so consumers
+// Re-export the Adapter trait (canonical from erly-erldist) so callers
 // parameterised on `ClusterClient<A>` can name the bound without an extra dep.
 pub use erly_erldist_blocking::Adapter;
 
-// Re-export the dist / connection types consumers compose with.
+// Re-export the dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
 
-// Re-export typed reply shapes from erly-cluster so consumers need only
+// Re-export typed reply shapes from erly-cluster so callers need only
 // one dep for the live client and its result types.
 pub use erly_cluster::app::{
     ApplicationEntry, ChildCounts, ChildKind, ChildModules, ChildSpec, ChildState, SupervisionTree,
@@ -129,7 +129,7 @@ pub use erly_cluster::{ClusterError, ReplyParseError, SessionError, TermDescript
 
 // Re-export the canonical identity types surfaced by the cluster API:
 // `NodeName` from `nodes()` / `nodes_filtered()`, `Term` from
-// `globally_registered_names()` / `whereis_globally()`, etc. Consumers
+// `globally_registered_names()` / `whereis_globally()`, etc. Callers
 // composing on these methods do not need a direct dep on `erly-symbols`
 // or `erly-etf`.
 pub use erly_etf::Term;

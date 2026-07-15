@@ -26,13 +26,13 @@ The crate decides nothing about whether the script is
 *executable* (whether the modules in `primLoad` instructions
 exist on disk, whether the kernelProcess MFAs are reachable,
 whether the start order is correct); it surfaces the *shape*
-of the script so consumers can layer their own validations.
+of the script so callers can layer their own validations.
 Stewardship matches the other phase-2 format crates
 (`erly-erl-ast`, `erly-beam-format`).
 
 Pairs naturally with the existing release-toolkit cluster
 (`erly-release`, `erly-relup`, `erly-appup` *generate* boot
-scripts; this *reads* them). Likely consumers: release
+scripts; this *reads* them). Likely callers: release
 validators, hot-swap orchestrators, boot-time analysis tools,
 custom bootloader builders, embedded-system release auditors.
 
@@ -211,7 +211,7 @@ as `erly-supervisor` and the rest of the live-node codecs.
    `BootScript` values.
 4. **ApplyMfa args opaque.** `ApplyMfa::args` is `Vec<Term>`. Apply
    semantics make the args arbitrary terms; the reader does
-   not project them. Consumers that want typed MFA payloads
+   not project them. Callers that want typed MFA payloads
    layer their own pass.
 5. **Strings as String.** `Name`, `Vsn`, and `path` payload
    entries are Erlang strings (lists of codepoints, or
@@ -231,7 +231,7 @@ as `erly-supervisor` and the rest of the live-node codecs.
 - **Validating that referenced modules / MFAs exist.** A
   `primLoad` entry naming a module without a corresponding
   `.beam` file is malformed-at-execution-time but not
-  malformed-at-parse-time. Consumers cross-reference against
+  malformed-at-parse-time. Callers cross-reference against
   actual artefacts.
 - **`preLoaded` cross-check against the ERTS build-time preload
   list.** The set of preloaded modules is fixed by ERTS at build
@@ -240,7 +240,7 @@ as `erly-supervisor` and the rest of the live-node codecs.
   class of cross-reference-against-external-data as module/MFA
   validation above: a reader surfaces the script's content;
   cross-referencing against runtime or build-time facts is the
-  consumer's job.
+  caller's job.
 - **Generating boot scripts from release specs.** That is
   `erly-release`'s domain (it analyses the release graph and
   emits the script; this crate would be the verifier of the
@@ -435,17 +435,17 @@ parsers. Std-only at the public surface plus `erly-symbols` and
 
 - **Two entry-point pairs.** `parse_bytes` / `encode_bytes`
   cover the typical case (`.boot` files are bytes); `from_term`
-  / `to_term` cover consumers who already have the term value
+  / `to_term` cover callers who already have the term value
   (e.g. extracted from a release tarball by `erly-release`).
   Sharing the typed-projection logic keeps the two paths
   consistent.
 - **Closed `Instruction` enum.** OTP's set is closed by
   `init.erl::eval_script`'s pattern match (anything else fires
   `'unexpected command in bootfile'`). We mirror that. The
-  honest signal to a consumer doing semantic analysis is
+  honest signal to a caller doing semantic analysis is
   "unknown tag", not "carry it through opaquely."
 - **`ApplyMfa::args` opaque.** Apply semantics make these arbitrary
-  terms; projecting them eagerly is wrong-shape work. Consumers
+  terms; projecting them eagerly is wrong-shape work. Callers
   that want typed walks for known calls layer them on top.
 - **No `Display`-based source rendering at v0.1.** The wire
   shape and the `.script` text shape are different concerns;

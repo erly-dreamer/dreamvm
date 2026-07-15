@@ -66,11 +66,11 @@ pub enum DriveError<E: std::error::Error + 'static> {
 The caller enqueues the call on the `Rpc` (`Rpc::call` etc.), sends the
 returned initial envelope, then hands the `pending_id` to `drive`.
 `drive` only drains *subsequent* outbound the `Rpc` queues in reaction
-to inbound events (alias cleanup, `MONITOR_P_EXIT`, ...). Consumers wrap
+to inbound events (alias cleanup, `MONITOR_P_EXIT`, ...). Callers wrap
 `drive` to attach a call label and map `DriveError` into their own error
 type, so each crate keeps its error identity while the loop lives here.
 The generic `DriveError<A::Error>` carries the typed adapter error as a
-chained `source` rather than stringifying it, so a consumer can box it,
+chained `source` rather than stringifying it, so a caller can box it,
 downcast it, or re-wrap it without losing the type.
 
 ### BlockingClient<A, E> + BlockingError -- the shared client base
@@ -151,7 +151,7 @@ here after connecting so profiler output is routed correctly.
   back to the caller; it does not inspect it.
 - **Multiplexed / concurrent driving.** `drive` drives one `pending_id`
   to completion. Driving several in-flight calls concurrently, or
-  interleaving message processing with RPC completion, is the consumer's
+  interleaving message processing with RPC completion, is the caller's
   job (they own the `Rpc` and adapter between calls). This crate is the
   one-call-to-completion primitive, not a scheduler.
 - **The orphan-aware install drive.** `erly-anchor`'s
@@ -247,7 +247,7 @@ against a live node is exercised end-to-end.
 ## Runtime stance
 
 Blocking (not sans-io for `BlockingClient`; sans-io orchestration for
-`drive`). The blocking happens inside the consumer-supplied
+`drive`). The blocking happens inside the caller-supplied
 `Adapter::poll` / `Adapter::send`. Std-only, no tokio / async-std.
 
 ## Open questions
@@ -257,4 +257,4 @@ Blocking (not sans-io for `BlockingClient`; sans-io orchestration for
   orphan variant's control flow (Closed-in-batch detection, error
   swallowing, `OrphanState`, `Pid` return) differs enough that factoring
   a shared inner step would obscure both. Revisit only if a third
-  orphan-aware consumer appears.
+  orphan-aware caller appears.

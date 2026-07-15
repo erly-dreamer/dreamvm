@@ -15,7 +15,7 @@ Layer: 8 (host tier; ADR 0031). Same-layer DAG (ADR 0009): depends on
 
 - A concrete **`IoHost<S>` type alias** over
   `erly_io_host_core::IoHost<erly_node_tokio::AsyncMailbox, S>`, hiding the
-  mailbox type parameter from consumers.
+  mailbox type parameter from callers.
 - An async **`handle_mailbox_event`** free function that maps
   `MailboxEvent::Message(t)` -> `SubstrateEvent::Message(t)` and dispatches
   via `node.substrate().await`.
@@ -142,7 +142,7 @@ logging scenario).
 
 ## Runtime stance
 
-Tokio-runtime bridge over `erly-io-host-core`. Drive-loop on the consumer's
+Tokio-runtime bridge over `erly-io-host-core`. Drive-loop on the caller's
 tokio task.
 
 ## Test strategy

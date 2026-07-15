@@ -15,18 +15,18 @@ use crate::value_types::{GenCallEnvelope, LinkTarget, SendTarget};
 /// mutation against an in-process structure (a `NodeCore`, an
 /// `Arc<Mutex<NodeCore>>`, or a foreign VM's process table). The trait
 /// carries no `recv`, no `poll(timeout)`, no `await`. *Waiting* is the
-/// driver's job. The consumer's outer loop produces
+/// driver's job. The caller's outer loop produces
 /// [`SubstrateEvent`](crate::SubstrateEvent)s by blocking, awaiting, or
 /// yielding on its own substrate, and feeds each one into the host.
 /// Because nothing here waits, one synchronous trait definition serves
 /// the blocking, tokio, and cooperative-scheduler drivers alike; an
 /// `async` variant would force a function-colour split and defeat the
-/// cooperative-scheduler consumer.
+/// cooperative-scheduler caller.
 ///
 /// Every op is called single-threaded on the substrate-owning thread
 /// (matching `erly-node-blocking`'s `!Send` `Rc<RefCell<...>>` model and
 /// a cooperative scheduler's single-scheduler-per-node model). Deferred
-/// replies are consumer-controlled: a worker thread does the work, then
+/// replies are caller-controlled: a worker thread does the work, then
 /// hands the reply back to the owning thread as the `Send`
 /// [`GenCallEnvelope`](crate::GenCallEnvelope) for a gen_call, or as a
 /// spawn-request ref, which replies via the `&mut self`
@@ -37,7 +37,7 @@ use crate::value_types::{GenCallEnvelope, LinkTarget, SendTarget};
 ///
 /// The trait is consumed by generic bound. The synchronous surface is
 /// part of the contract: adding an `async fn` or a `recv` that returns
-/// a future would break every consumer. The example below compiles only
+/// a future would break every caller. The example below compiles only
 /// while the trait stays synchronous.
 ///
 /// ```
@@ -52,7 +52,7 @@ use crate::value_types::{GenCallEnvelope, LinkTarget, SendTarget};
 /// ```
 pub trait NodeSubstrate {
     /// The inbound-event handle a spawned local pid owns. The host treats it
-    /// opaquely; the consumer's drive loop reads it to produce
+    /// opaquely; the caller's drive loop reads it to produce
     /// [`SubstrateEvent`](crate::SubstrateEvent)s.
     type Mailbox;
 
@@ -261,7 +261,7 @@ pub trait NodeSubstrate {
     /// that hosts a timer engine overrides this; every other substrate
     /// inherits the default, which reports
     /// [`TimerError::Unsupported`]. An existing impl compiles
-    /// unchanged; a consumer that needs timers detects the unsupported
+    /// unchanged; a caller that needs timers detects the unsupported
     /// case and falls back. See [`TimerError`].
     ///
     /// Arm-time rules carried over from the engine (restated as

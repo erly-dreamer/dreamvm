@@ -116,7 +116,7 @@ impl TypeCtx {
     /// `erly_types_stdlib::register_stdlib_types`, which costs ~2ms
     /// per call as 403 lattice constructions) across many short-lived
     /// per-SCC or per-module ctxs. Build the template once, fork per
-    /// consumer; each fork is a few cheap `RefCell` clones.
+    /// caller; each fork is a few cheap `RefCell` clones.
     ///
     /// `Type` indices minted in the template remain valid in the
     /// fork: both ctxs see the same arena layout. Indices minted in
@@ -414,7 +414,7 @@ impl TypeCtx {
     ///
     /// # When to use
     ///
-    /// Most consumers want [`Self::improper_list`],
+    /// Most callers want [`Self::improper_list`],
     /// [`Self::maybe_improper_list`], or
     /// [`Self::nonempty_maybe_improper_list`]; reach for
     /// `improper_list_tail` only when you need the raw atom (oracle
@@ -532,7 +532,7 @@ impl TypeCtx {
 
     /// Reference to an opaque user-defined type. Unlike `user_type`,
     /// opaque types preserve their `TypeRef` identity across subtype /
-    /// intersection checks; downstream consumers cannot peek inside the
+    /// intersection checks; downstream callers cannot peek inside the
     /// body.
     pub fn opaque(&self, r: TypeRef, args: Vec<Type>) -> Type {
         self.positive_atom(AtomKind::Opaque(r, args))
@@ -584,7 +584,7 @@ impl TypeCtx {
     }
 
     /// Reconstruct a [`Type`] from a [`TypeKind`] view. Structural,
-    /// not a round-trip inverse of [`kind`](Self::kind). A consumer that
+    /// not a round-trip inverse of [`kind`](Self::kind). A caller that
     /// does `ctx.from_kind(ctx.kind(t))` may get a `Type` index
     /// different from `t` because reconstruction goes through `union` /
     /// `intersection` / `negation` (which intern through the

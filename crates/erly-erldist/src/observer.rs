@@ -1,22 +1,22 @@
 //! Inflight traffic observation.
 //!
-//! [`TrafficObserver`] is a consumer-supplied hook that sees every
+//! [`TrafficObserver`] is a caller-supplied hook that sees every
 //! distribution frame a [`crate::Connection`] decodes or encodes, together
 //! with the raw wire bytes. It exists for diagnostic tooling -- agents that
 //! record or replay connection conversations, protocol tracers, forensic
 //! capture -- that want the frame-aligned byte stream the post-handshake
 //! parser already reconstructs (including the `'D'` distribution-header
-//! framing the consumer cannot trivially re-derive from a raw socket read).
+//! framing the caller cannot trivially re-derive from a raw socket read).
 //!
 //! The observer is a pure side-channel: it is handed borrowed views and
 //! returns nothing. It must not block the caller for long, and it owns its
-//! own buffering -- on a saturated connection the consumer decides whether to
+//! own buffering -- on a saturated connection the caller decides whether to
 //! drop, bound, or buffer without limit. The `Connection` never buffers on the
 //! observer's behalf.
 
 use crate::{DistEvent, DistMessage};
 
-/// A consumer hook that observes distribution traffic frame by frame.
+/// A caller hook that observes distribution traffic frame by frame.
 ///
 /// Register an observer on a [`crate::Connection`] via
 /// [`crate::Connection::set_traffic_observer`]. Both methods are called

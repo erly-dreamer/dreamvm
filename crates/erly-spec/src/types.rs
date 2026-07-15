@@ -9,7 +9,7 @@ use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
 /// types, and optional-callback markers.
 ///
 /// Built by [`crate::from_forms`]. `BTreeMap` / `BTreeSet` (not the
-/// hashed variants) so iteration order is deterministic; consumers
+/// hashed variants) so iteration order is deterministic; callers
 /// diffing two `SpecDb`s benefit from stable order, and the
 /// pretty-printer's output is reproducible run-to-run.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,7 +86,7 @@ pub struct TypeDecl {
 
 /// Whether a type alias declaration is `-type`, `-opaque`, or
 /// `-nominal`. Mirrors `erly_erl_ast::TypeKind`; declared here so
-/// consumers reading [`TypeDecl`] do not need a separate import.
+/// callers reading [`TypeDecl`] do not need a separate import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TypeDeclKind {
     /// `-type Name(...) :: Body.`

@@ -201,7 +201,7 @@ struct Inner<A: AsyncAdapter + Send + 'static> {
 /// `shutdown` notify armed by `remove_peer` / `shutdown` (or, secondarily,
 /// because its command channel was dropped). In that case the supervisor
 /// takes no state-transition action -- the originator has already removed
-/// the entry -- but still emits a `PeerDown { Disconnect }` for consumers
+/// the entry -- but still emits a `PeerDown { Disconnect }` for callers
 /// (subject to the epoch guard in [`run_supervisor`]).
 ///
 /// `reason: Some(_)` means the actor exited because of adapter close,
@@ -236,7 +236,7 @@ impl<A: AsyncAdapter + Send + 'static> Inner<A> {
     ///
     /// **mpsc channel** (`poll_events`): bounded; a full channel increments
     /// `events_dropped`. The next `poll_events` call prepends an
-    /// `EventsDropped` marker so consumers know they missed events.
+    /// `EventsDropped` marker so callers know they missed events.
     ///
     /// **broadcast channel** (`subscribe_events`): lagged subscribers observe
     /// `RecvError::Lagged(n)` on their next `recv` call, which `EventStream`
@@ -309,7 +309,7 @@ pub struct Pool<A: AsyncAdapter + Send + 'static> {
     /// other code path). `Pool::drop` checks `Arc::strong_count` to know
     /// whether it is the last `Pool` clone, which is the trigger to abort
     /// in-flight reconnect-timer tasks before they keep `Inner` alive
-    /// past consumer expectations.
+    /// past caller expectations.
     handle: Arc<()>,
 }
 
@@ -324,7 +324,7 @@ impl<A: AsyncAdapter + Send + 'static> Clone for Pool<A> {
 }
 
 impl<A: AsyncAdapter + Send + 'static> Drop for Pool<A> {
-    /// When the last `Pool` clone is dropped (i.e. no consumer holds a
+    /// When the last `Pool` clone is dropped (i.e. no caller holds a
     /// reference any longer), abort in-flight reconnect-timer tasks so
     /// they release the `Arc<Mutex<Inner<A>>>` clones they hold. Without
     /// this, the timers would keep `Inner` alive (and `Inner::drop`
@@ -337,7 +337,7 @@ impl<A: AsyncAdapter + Send + 'static> Drop for Pool<A> {
     ///
     /// `Pool::shutdown` makes the same calls explicitly in steps 1-2.
     /// On that path, this drop is a no-op (the timer vec is already
-    /// empty when the last clone vanishes after the consumer drops the
+    /// empty when the last clone vanishes after the caller drops the
     /// `Pool` returned by `shutdown`).
     fn drop(&mut self) {
         if Arc::strong_count(&self.handle) > 1 {
@@ -883,7 +883,7 @@ where
     /// initiated the teardown; the reason field distinguishes cause). OTP's
     /// whole-node `net_kernel_terminated` reason (the local `net_kernel`
     /// process itself going down) has no direct erly pool analog and is not
-    /// emitted here. Consumers maintaining a mirror of peer state see the
+    /// emitted here. Callers maintaining a mirror of peer state see the
     /// same lifecycle shape for every peer departure regardless of who
     /// initiated it.
     pub async fn shutdown(self) -> ShutdownResult {
@@ -1453,7 +1453,7 @@ async fn run_supervisor<A>(
             // `remove_peer` / `shutdown`, or its command channel closed). The
             // `remove_peer` / pool-shutdown path has already removed the
             // entry, so no state transition is needed -- but we still emit
-            // a `PoolEvent::PeerDown { reason: Disconnect }` so consumers
+            // a `PoolEvent::PeerDown { reason: Disconnect }` so callers
             // mirroring peer state see the same lifecycle shape for every
             // peer departure regardless of who initiated it. Matches OTP
             // `net_kernel:monitor_nodes`, which delivers `nodedown` with
@@ -1465,7 +1465,7 @@ async fn run_supervisor<A>(
             // can re-insert a fresh entry that has already reached `Up`
             // (under a new epoch) before this stale clean-shutdown notice is
             // processed. Emitting `Disconnect` then would be a spurious
-            // `PeerDown` for that freshly-healthy peer -- a consumer
+            // `PeerDown` for that freshly-healthy peer -- a caller
             // mirroring state would mark a live peer as down.
             //
             // Suppress only when the current entry is `Up` under a

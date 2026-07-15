@@ -165,7 +165,7 @@ mod tests {
     fn ord_across_module_variants_follows_enum_order() {
         // ModuleRef variants: Erlang < Elixir < Gleam (declaration order).
         // A cross-language SpecDb aggregate (none today; but a higher-layer
-        // spec-diff consumer could surface one) should iterate in that order.
+        // spec-diff caller could surface one) should iterate in that order.
         let erl = fr(erlang("foo"), "f", 0);
         let elx = fr(ModuleRef::elixir(&["Foo"]), "f", 0);
         let glm = fr(ModuleRef::gleam(&["foo"]), "f", 0);

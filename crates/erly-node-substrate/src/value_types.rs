@@ -1,7 +1,7 @@
 //! Owned value types the substrate operations take and return that are
 //! not already owned by `erly-symbols` / `erly-etf`.
 //!
-//! The Node crates re-export these so consumers can keep their existing
+//! The Node crates re-export these so callers can keep their existing
 //! import paths (`erly_node_blocking::SendTarget`, etc.).
 
 use erly_etf::Term;

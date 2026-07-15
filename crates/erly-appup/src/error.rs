@@ -37,7 +37,7 @@ pub enum AppupError {
     },
 
     /// The instruction list contained a tuple whose tag atom is not
-    /// recognised by this implementation. Consumers may choose to skip
+    /// recognised by this implementation. Callers may choose to skip
     /// and continue or fail hard.
     #[error("unknown instruction tag: {tag:?}")]
     UnknownInstructionTag {

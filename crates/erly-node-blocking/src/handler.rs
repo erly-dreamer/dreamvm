@@ -1,4 +1,4 @@
-//! `catch_unwind` infrastructure for consumer-supplied handler callbacks.
+//! `catch_unwind` infrastructure for caller-supplied handler callbacks.
 
 use std::panic::{UnwindSafe, catch_unwind};
 
@@ -8,7 +8,7 @@ use crate::events::{HandlerContext, HandlerKind};
 #[allow(dead_code)]
 pub(crate) type HandlerPanicPayload = String;
 
-/// Invoke a consumer-supplied handler closure, catching any panic.
+/// Invoke a caller-supplied handler closure, catching any panic.
 #[allow(dead_code)]
 ///
 /// Returns `(result, None)` on success. On panic, returns `(default, Some(payload))`

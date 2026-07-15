@@ -7,7 +7,7 @@ use crate::system::SystemMessageKind;
 
 pub use erly_node_substrate::{NodeDownCause, PeerDirection, node_down_reason_term};
 
-/// Which consumer-supplied handler callback panicked.
+/// Which caller-supplied handler callback panicked.
 pub enum HandlerKind {
     /// The `SystemMessageHandler`.
     SystemMessage,
@@ -78,7 +78,7 @@ pub enum NodeEvent {
     },
     /// An inbound `SPAWN_REQUEST` arrived from a peer (e.g. an `erpc:call`).
     ///
-    /// The node stashed a reply slot keyed by `request.ref_`; the consumer must
+    /// The node stashed a reply slot keyed by `request.ref_`; the caller must
     /// reply -- accept or refuse -- via
     /// [`Node::reply_spawn_request`](crate::Node::reply_spawn_request) (with
     /// `&mut Node`, from the drive loop), or the requesting peer's spawn monitor
@@ -124,7 +124,7 @@ pub enum NodeEvent {
         /// The configured exit reason.
         reason: erly_etf::Term,
     },
-    /// A consumer-supplied handler callback panicked. The drive loop caught
+    /// A caller-supplied handler callback panicked. The drive loop caught
     /// the panic and applied the documented default-refuse behaviour.
     HandlerPanicked {
         /// Which handler panicked.
@@ -138,7 +138,7 @@ pub enum NodeEvent {
     ///
     /// `erlang:group_leader/2` across node boundaries generates this op. erly-node-blocking
     /// does not maintain per-process group_leader state internally; this event
-    /// surfaces the request to the consumer so it can update its own process
+    /// surfaces the request to the caller so it can update its own process
     /// state as needed.
     ///
     /// OTP encode side: `dist.c:1831-1838` (`erts_dsig_send_group_leader`).

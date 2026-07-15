@@ -211,7 +211,7 @@ pub fn args_set_coverage_mode_none() -> Term {
 /// Parse the reply from `code:set_coverage_mode/1`.
 ///
 /// OTP returns `PreviousMode :: coverage_mode()` (an atom). We accept any
-/// atom; we do not validate the previous mode since consumers do not need it.
+/// atom; we do not validate the previous mode since callers do not need it.
 pub fn parse_set_coverage_mode(reply: Term) -> Result<(), CoverClientError> {
     match &reply {
         Term::Atom(_) => Ok(()),
@@ -430,7 +430,7 @@ fn decode_coverage_list(
                 // doubling the per-module RPC fan-out for marginal accuracy
                 // gain -- the convention `<module>.erl` covers the common
                 // case. A higher-layer cover-report renderer synthesises the
-                // `<module>.erl` path when `file` is `None`. A consumer that
+                // `<module>.erl` path when `file` is `None`. A caller that
                 // needs the actual loaded-BEAM path issues `code:which/1`
                 // themselves with the module list.
                 file: None,

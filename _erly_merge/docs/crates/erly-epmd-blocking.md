@@ -108,12 +108,12 @@ impl Drop for EpmdRegistration { /* shutdown(Both) */ }
 
 `poll_alive` performs a non-blocking read of zero bytes (or a
 peek) to detect daemon-side closure. This lets a long-running
-consumer notice that EPMD restarted and the registration is
+caller notice that EPMD restarted and the registration is
 gone, without spinning a separate keepalive thread. It does
-*not* reconnect; reconnect policy is the consumer's choice
+*not* reconnect; reconnect policy is the caller's choice
 (see Open questions).
 
-`into_inner` exists for the rare consumer that wants to take
+`into_inner` exists for the rare caller that wants to take
 ownership of the raw socket -- e.g. to integrate with a
 custom event loop. Calling it disables the `Drop`-based
 unregister, which is documented as a footgun in the method's
@@ -242,7 +242,7 @@ flag on a returned `EpmdRegistration` because there is no
 useful handle to return for a rejected registration -- the
 daemon closes the socket immediately. This flips the
 `accepted()` check the sans-io crate exposes into a typed
-error at the adapter boundary so consumers cannot forget to
+error at the adapter boundary so callers cannot forget to
 check it.
 
 `Encode` covers request-building failures (empty name, name
@@ -274,26 +274,26 @@ crate does not pick these up.
   are banned at this layer. A `erly-epmd-tokio` adapter
   crate is a focused crate with clear shape and purpose; per
   ADR 0003 it ships when its scope doc is nailed down, not
-  on consumer demand. This crate stays std-only.
+  on caller demand. This crate stays std-only.
 - **TLS.** EPMD has no TLS variant; the protocol is plaintext
   by spec. Network-level isolation (loopback + firewall) is
   the deployment-side concern, not a library feature.
 - **DNS caching.** Per-call resolution is the right primitive
-  for one-shot transactions. A consumer that needs caching
+  for one-shot transactions. A caller that needs caching
   resolves the host themselves and passes
   `ConnectOptions::address`. Caching at this layer would tie
-  every consumer to the cache invalidation strategy.
+  every caller to the cache invalidation strategy.
 - **Connection pooling for repeat lookups.** `port_please`
   and `names` are each a few-millisecond-on-LAN one-shot;
   pooling adds bookkeeping for negligible amortised gain.
-  Consumers issuing many lookups in a tight loop can keep a
+  Callers issuing many lookups in a tight loop can keep a
   resolved `IpAddr` and call repeatedly with the same
   `ConnectOptions::address` -- DNS is the slow part, not TCP
   open.
 - **Reconnection / retry policy on lookup transactions.** Each
-  one-shot is a `Result`; the consumer decides whether to
+  one-shot is a `Result`; the caller decides whether to
   retry. Hardcoding a retry loop here would force the policy
-  on every consumer.
+  on every caller.
 - **Daemon implementation.** A reimplementation of the EPMD
   daemon is a different project's responsibility. A
   `erly-epmd-server` crate is anticipated but not on the
@@ -334,18 +334,18 @@ crate does not pick these up.
   are stale and must be replaced) or add a generation counter
   to the `EpmdRegistration` handle so callers can detect the
   boundary. v0.1 exposes `EpmdRegistration::poll_alive` so
-  consumers can notice a closed socket and re-register
+  callers can notice a closed socket and re-register
   manually; the automatic loop lands when the creation-drift
   semantics are resolved.
 - **Custom DNS resolver injection.** Tool-builder test: a
-  consumer running inside a sandbox with custom name
+  caller running inside a sandbox with custom name
   resolution (e.g. a CI environment with a mocked DNS) might
   want to inject a resolver. Engineering reason: the
   `Resolver` trait shape interacts with timeout semantics
   (custom resolvers may not honour the connect timeout
   cleanly), and v0.1's `ConnectOptions::address` already
   serves the "I want to skip DNS" case. The trait lands when
-  a real consumer surfaces with a workflow that
+  a real caller surfaces with a workflow that
   `address` does not cover.
 
 ## Definition of done for v0.1
@@ -414,7 +414,7 @@ crate does not pick these up.
 ## Performance budget
 
 - Workload: cold path. Each EPMD transaction is one-shot:
-  registration happens once at consumer startup; a port
+  registration happens once at caller startup; a port
   lookup happens once per outbound distribution connection;
   names / kill are interactive operations. The adapter never
   runs in a hot loop.
@@ -429,7 +429,7 @@ crate does not pick these up.
     milliseconds.
   - Kill: two-byte read; trivial.
 - Benchmarks: not earned. The budget is workload-described,
-  not measured; revisit when a consumer surfaces one.
+  not measured; revisit when a caller surfaces one.
 
 ## Test strategy
 
@@ -493,22 +493,22 @@ trigger for revisiting. Resolved questions are removed
 rather than kept for history.
 
 1. **Auto-reconnect for `EpmdRegistration`.** Deferred. See
-   Out of scope / Deferred. Trigger: a long-running consumer
+   Out of scope / Deferred. Trigger: a long-running caller
    surfaces the need; the design has to settle the
    creation-drift semantics first.
 2. **Custom DNS resolver.** Deferred. See Out of scope /
-   Deferred. Trigger: a consumer with a workflow
+   Deferred. Trigger: a caller with a workflow
    `ConnectOptions::address` does not cover.
 3. **erly-symbols-typed inputs.** Deferred. The current
    surface accepts `&str` for node names and hosts. A future
    `register(node_name: &NodeName, ...)` overload (or trait)
-   would let consumers carrying `NodeName` skip the
-   `.name()` extraction. Trigger: an adapter consumer
+   would let callers carrying `NodeName` skip the
+   `.name()` extraction. Trigger: an adapter caller
    surfaces the friction; the additive shape lands then.
 4. **Streaming names reader.** Deferred. v0.1 reads the
    `NAMES_RESP` to EOF before parsing. A streaming
    `names_iter(host: &str) -> impl Iterator<Item = NamesEntry>`
-   would let huge-cluster consumers process entries as they
+   would let huge-cluster callers process entries as they
    arrive. Trigger: a deployment with thousands of nodes
    surfaces the latency cost of buffer-then-parse.
 5. **Bound the names buffer.** v0.1 reads to EOF without an
@@ -526,7 +526,7 @@ alternatives are tempting:
 - **`EpmdRegistration` as a Drop guard, not a method on a
   client struct.** A `Client` shape that exposed
   `register`, `port_please`, `names`, `kill` as methods
-  would tempt consumers to keep the `Client` alive longer
+  would tempt callers to keep the `Client` alive longer
   than the registration semantically lives. Splitting
   registration into its own typed handle (with `Drop`
   closing the socket) makes the "registration is alive iff

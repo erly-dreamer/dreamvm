@@ -21,7 +21,7 @@ The reference is OTP `beam_disasm` (`lib/compiler/src/beam_disasm.erl`).
 The opcode table is OTP `genop.tab` (`lib/compiler/src/genop.tab`). We
 follow them; we do not guess bit layouts.
 
-Consumer profile: anyone building a static analyser, a bytecode-level
+Caller profile: anyone building a static analyser, a bytecode-level
 linter, a coverage/instrumentation tool that reasons about emitted
 code, a "what BIFs does this module actually call" auditor, or a
 teaching/forensic tool that wants to show what the compiler produced.

@@ -55,7 +55,7 @@
 //! a one-byte Op (0 for a term, 1 for a dropped-message count)
 //! followed by a big-endian `u32` size and `Size` bytes of ETF. This
 //! crate lifts that stream into typed events; the per-tag tuple
-//! shapes are matched once here so consumers do not redo the sifting
+//! shapes are matched once here so callers do not redo the sifting
 //! work.
 //!
 //! If you are coming from Rust and have not worked with Erlang tracing
@@ -103,7 +103,7 @@
 //! Sans-io: no sockets, no runtime, no threads, no logging. The crate
 //! consumes `&[u8]` and the [`Frames`] / [`Events`] iterators borrow
 //! from the input slice. File I/O, mmap, and streaming-from-socket
-//! belong to the consumer.
+//! belong to the caller.
 //!
 //! Read-only. Writing trace files is the trace port driver's job; this
 //! crate parses what the emulator wrote. The reader targets the trace
@@ -133,7 +133,7 @@ pub use event::{
 pub use frame::{Frame, Frames};
 pub use stream::{EventStream, FrameStream, StreamItem};
 
-// Re-export the ETF decode error so consumers matching on
+// Re-export the ETF decode error so callers matching on
 // `TraceError::Etf(e)` can name the inner type without a direct dep on
 // `erly-etf`.
 pub use erly_etf::DecodeError as EtfDecodeError;
@@ -171,7 +171,7 @@ pub fn parse_event(term: erly_etf::Term) -> Result<TraceEvent, TraceError> {
 /// Decode a single Op==0 frame body (raw ETF bytes including the 131
 /// version prefix) directly into a typed `TraceEvent`.
 ///
-/// Convenience for streaming consumers that have already framed the
+/// Convenience for streaming callers that have already framed the
 /// body and would otherwise have to call
 /// [`erly_etf::decode_with_prefix`] themselves and re-wrap the error.
 pub fn decode_event(body: &[u8]) -> Result<TraceEvent, TraceError> {

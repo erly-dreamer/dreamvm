@@ -761,7 +761,7 @@ pub struct OtpNodeSpec {
     /// still confirmed; only the plaintext dist RPC call is omitted.
     ///
     /// Set this when the peer node cannot accept plaintext dist
-    /// connections (e.g. booted with `-proto_dist inet_tls`). Consumers
+    /// connections (e.g. booted with `-proto_dist inet_tls`). Callers
     /// that need application readiness confirmation on a TLS peer can
     /// call [`OtpFixture::wait_for_applications`] post-connect via a
     /// TLS-capable client.
@@ -1274,7 +1274,7 @@ impl OtpFixture {
         // hasn't finished promoting kernel/stdlib to running.
         //
         // Gating fixture creation on kernel + stdlib readiness here
-        // means every consumer benefits automatically. The wait runs
+        // means every caller benefits automatically. The wait runs
         // on a transient connection that we discard before returning,
         // so the test gets a fresh connection against an already-ready
         // peer.
@@ -1789,7 +1789,7 @@ impl OtpFixture {
 /// attribute. Tolerates leading whitespace and `% to end-of-line`
 /// comments. Quoted atoms (`'My-Module'`), conditional compilation,
 /// and macros are deliberately out of scope -- the helper supports
-/// the test-fixture source the consumer is writing.
+/// the test-fixture source the caller is writing.
 fn parse_module_attribute(source: &str) -> Option<Vec<u8>> {
     let bytes = source.as_bytes();
     let mut i = 0;
@@ -1952,7 +1952,7 @@ mod compile_and_load_tests {
     #[test]
     fn returns_none_for_quoted_atom_module() {
         // We deliberately do not support quoted atoms; the helper
-        // is for test-fixture source the consumer is writing.
+        // is for test-fixture source the caller is writing.
         let src = "-module('My-Module').\n";
         assert!(parse_module_attribute(src).is_none());
     }
@@ -2252,7 +2252,7 @@ pub fn poll_until<T>(
 /// Designed for the recurring "fresh dist connect + first RPC
 /// transiently fails because the peer's net_kernel is still cleaning
 /// up the previous connection" race that surfaces in realotp tests as
-/// the consumer's `Rpc(Unknown)` / `NodeDown` error variant. The
+/// the caller's `Rpc(Unknown)` / `NodeDown` error variant. The
 /// classifier returns `true` for transients we want to retry past;
 /// any other error short-circuits as `Err`.
 ///

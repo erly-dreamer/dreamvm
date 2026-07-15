@@ -13,12 +13,12 @@ pub use erly_erldist_blocking::{AuthStage, CloseReason, TimeoutStage};
 // VerifyError
 // ---------------------------------------------------------------------------
 
-/// Error returned by consumer-supplied cert verifier callbacks.
+/// Error returned by caller-supplied cert verifier callbacks.
 ///
 /// Carries a human-readable `reason` and an optional typed `source`. OTP's
 /// `verify_fun` returns `{fail, Reason}` with an arbitrary term
 /// (`inet_tls_dist`), preserving structure; the `source` field is
-/// the Rust analogue so a consumer's typed verification cause survives the
+/// the Rust analogue so a caller's typed verification cause survives the
 /// error chain instead of being flattened to a string. Construct via
 /// [`VerifyError::new`] (no cause) or [`VerifyError::with_source`] (typed
 /// cause).
@@ -51,7 +51,7 @@ impl VerifyError {
     /// Construct a `VerifyError` carrying a typed source cause.
     ///
     /// The source is preserved through [`std::error::Error::source`] so
-    /// consumers can downcast back to the original error type.
+    /// callers can downcast back to the original error type.
     pub fn with_source(
         reason: impl Into<String>,
         source: impl std::error::Error + Send + Sync + 'static,

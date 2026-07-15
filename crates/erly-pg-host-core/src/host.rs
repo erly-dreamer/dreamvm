@@ -109,7 +109,7 @@ pub type ScopeSnapshot = Vec<(Term, Vec<Pid>)>;
 ///
 /// # Drive loop integration
 ///
-/// `PgHost` owns no task. The consumer drives it by feeding
+/// `PgHost` owns no task. The caller drives it by feeding
 /// [`SubstrateEvent`]s into [`PgHost::handle_event`] from their loop:
 ///
 /// ```ignore

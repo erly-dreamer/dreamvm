@@ -100,19 +100,19 @@ pub use client::MsaccClient;
 pub use erly_erldist_blocking::Adapter;
 pub use error::MsaccClientError;
 
-// Re-export erly-msacc public types so consumers get the full typed
+// Re-export erly-msacc public types so callers get the full typed
 // output without needing a direct dep on erly-msacc.
 pub use erly_msacc::{
     MsaccCounter, MsaccData, MsaccKind, MsaccState, MsaccThread, MsaccThreadType,
 };
 
-// Re-export upstream dist / connection types consumers compose with.
+// Re-export upstream dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_blocking::ConnectOptions;
 
 /// Internal encoding helpers and probe seams, exposed for tests only.
 ///
-/// Production consumers should not depend on this module: shape and
+/// Production callers should not depend on this module: shape and
 /// signatures may change without notice.
 #[doc(hidden)]
 pub mod _internals {

@@ -312,12 +312,12 @@ major=0/minor=0 and parse as best-effort.
   snapshots fit comfortably in memory for typical
   forensic workloads (millions of small tuples = tens of
   MB). A `objects_iter() -> impl Iterator<...>` lands when
-  a consumer surfaces with multi-GB tables.
+  a caller surfaces with multi-GB tables.
 - **Verifying mid-dump consistency for `public` tables.**
   ets.erl line 3240-3251 checks `size == count(rows)` only
   when `extended_info=[]`; this is best-effort because
   `public` tables can be modified during the dump. v0.1
-  exposes both values via the API; consumers decide.
+  exposes both values via the API; callers decide.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
 
@@ -436,12 +436,12 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
    header contains a `reference()` (`id`) and `pid()`
    (`owner`) that are runtime-coupled and not meaningful
    on the reading side. v0.1 stores both verbatim in
-   `extras`; consumers ignore them. Exposing them as
+   `extras`; callers ignore them. Exposing them as
    typed fields would imply meaning they do not have.
 2. **Mid-dump `size` mismatch reporting.** A `public`
    table modified during dump may report `size != actual
    object count`. v0.1 surfaces both via the API and lets
-   consumers decide; we do not promote the mismatch to an
+   callers decide; we do not promote the mismatch to an
    error.
 
 ## Notes on design choices

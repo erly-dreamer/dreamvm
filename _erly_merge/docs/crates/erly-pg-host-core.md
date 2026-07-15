@@ -69,7 +69,7 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
    differences are how peer lifecycle events arrive and how the substrate is
    acquired transiently (see the tokio bridge doc for details); those are
    handled in the thin bridges, not here.
-2. **a BYO-substrate runtime consumes `-core` directly.** The named near-term consumer is a BYO
+2. **a BYO-substrate runtime consumes `-core` directly.** The named near-term caller is a BYO
    cooperative scheduler that implements `NodeSubstrate` on its own VM process
    table (ADR 0034). It must consume the host machinery *without* pulling in
    `erly-node-blocking` or `erly-node-tokio`. Only a node-agnostic crate
@@ -163,7 +163,7 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
   416-426. OTP treats it as an internal API. `which_groups` covers the public
   surface.
 - **pg2 (legacy) protocol**: removed in OTP 24.
-- **Task ownership**: consumers drive from their own task or thread. `PgHost`
+- **Task ownership**: callers drive from their own task or thread. `PgHost`
   owns no executor.
 
 ### Deferred (with engineering reason)
@@ -176,7 +176,7 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
   remove the peer; the host already routes the resulting `MonitorDown` through
   `handle_peer_disconnected`, so no host change is needed when that lands.
   Deferred at the node tier, not this crate.
-- **Live consumer<->OTP pg integration test**: the protocol wire form is pinned
+- **Live caller<->OTP pg integration test**: the protocol wire form is pinned
   against OTP source via the differential oracle (`tests/oracle.rs`, captured
   from a real two-node OTP run by `xtask/oracles/pg-host/probe.erl`) plus the
   `protocol` module's encode/decode round-trip unit tests. What is not yet
@@ -240,7 +240,7 @@ v0.1 ships:
 
 - **Benchmarks** (deferred per ADR 0015): trigger is profiling showing host
   dispatch on a measured-hot path. Not a v0.1 blocker.
-- **Live consumer<->OTP interop harness** (deferred): a real C-BEAM node
+- **Live caller<->OTP interop harness** (deferred): a real C-BEAM node
   connecting to a `PgHost`-driven node. Trigger is the OTP-as-client interop
   harness landing. The ADR 0008 oracle covers the wire shape in the interim --
   this is explicitly different from file-host and supervisor-host, which do not
@@ -304,7 +304,7 @@ both into a single state machine. The transitions (citing
   `handle_cast/2` (line 193); a bare reply falls through the receiver's
   `handle_info` catch-all (line 275) and is silently dropped. The v0 `{sync,...}`
   reply is also cast-wrapped. The inbound decoder peels the same envelope, so
-  the consumer<->consumer round-trip is symmetric.
+  the caller<->caller round-trip is symmetric.
 - **Inbound `{local_data, Peer, Version, LocalData}`** (line 218; the v0
   `{sync,...}` form normalises to this via `pg.erl::translate_message` line 622).
   Diff the new snapshot against the peer's last-known one
@@ -331,9 +331,9 @@ both into a single state machine. The transitions (citing
 
 The `erly-etf::Term` wire codec lives in this crate's `protocol` module
 (`PeerVersion`, `GroupDelta`, `PeerMessage`, `decode_peer_message`, `encode_*`),
-re-exported from the crate root. Were a second consumer to need the same
+re-exported from the crate root. Were a second caller to need the same
 discover/sync wire shapes sans-io, the obvious refactor is to lift `protocol`
-into a layer-4 `erly-pg`-sibling codec; no such consumer exists yet, so the
+into a layer-4 `erly-pg`-sibling codec; no such caller exists yet, so the
 single-user split stays in the host crate per the simplicity discipline.
 
 The peer index is keyed by peer scope pid (matching OTP's
@@ -411,7 +411,7 @@ does not match the substrate's `is_local_pid` check (matching OTP
 
 ### Drive loop integration
 
-`PgHost` owns no task. The consumer drives it by feeding `SubstrateEvent`s into
+`PgHost` owns no task. The caller drives it by feeding `SubstrateEvent`s into
 `handle_event` from their loop. Runtime bridges provide thin helpers
 (`handle_mailbox_event`, `handle_node_event`, `enable_peer_broadcast`) that map
 their concrete event types to `SubstrateEvent` and dispatch. See the bridge

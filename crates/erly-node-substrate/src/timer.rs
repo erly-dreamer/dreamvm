@@ -3,7 +3,7 @@
 //! The two timer ops ([`NodeSubstrate::start_timer`] /
 //! [`NodeSubstrate::cancel_timer`](crate::NodeSubstrate::cancel_timer)) are
 //! default-implemented to report [`TimerError::Unsupported`], so a substrate
-//! with no timer engine inherits them unchanged. A consumer that needs
+//! with no timer engine inherits them unchanged. A caller that needs
 //! timers detects the unsupported case and falls back rather than
 //! crashing. A substrate that *does* host a timer engine overrides the
 //! two ops and surfaces its own failures through [`TimerError::Substrate`].
@@ -53,7 +53,7 @@ impl<E: Error + 'static> Error for TimerError<E> {
 
 impl<E> TimerError<E> {
     /// Whether this is the [`Unsupported`](TimerError::Unsupported) arm:
-    /// the signal a consumer probes for before falling back to a
+    /// the signal a caller probes for before falling back to a
     /// timer-free path.
     pub fn is_unsupported(&self) -> bool {
         matches!(self, TimerError::Unsupported)

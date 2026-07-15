@@ -11,11 +11,11 @@ use crate::error::CoverClientError;
 use crate::types::{CoverPath, CoverageMode};
 
 /// Resolve an explicit or auto path given:
-/// - `requested`: what the consumer asked for.
+/// - `requested`: what the caller asked for.
 /// - `coverage_support`: whether `code:coverage_support()` returned `true`
 ///   on the peer (only relevant for `Auto`; callers should probe before
 ///   calling this for `Auto`, and may pass `false` if they skip the probe).
-/// - `mode`: the coverage mode the consumer requested.
+/// - `mode`: the coverage mode the caller requested.
 ///
 /// Resolution rules:
 ///

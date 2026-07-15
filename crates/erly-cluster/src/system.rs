@@ -220,7 +220,7 @@ pub fn nodes(
 ///
 /// `erlang:nodes/0` (no arg) returns visible (published) nodes only; a
 /// hidden peer connected via initiator-side dist without `DFLAG_PUBLISHED`
-/// is invisible to that call. Partition diagnostics and any consumer that
+/// is invisible to that call. Partition diagnostics and any caller that
 /// asks "who is this peer connected to?" wants the full connection set;
 /// `nodes(connected)` is the OTP spelling for that.
 ///

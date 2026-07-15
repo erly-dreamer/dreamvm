@@ -363,9 +363,9 @@ impl<A: Adapter> Drop for Anchor<'_, A> {
     /// Best-effort fire-and-forget. Does not issue an RPC: the peer-side
     /// anchor process owns the cleanup-on-disconnect contract. The Rust
     /// handle going out of scope does not by itself drop the dist channel;
-    /// the consumer's connection lifecycle owns that.
+    /// the caller's connection lifecycle owns that.
     ///
-    /// Consumers who care about cleanup errors call `cleanup_now()`.
+    /// Callers who care about cleanup errors call `cleanup_now()`.
     fn drop(&mut self) {
         // Nothing to do: the peer-side process monitors the dist channel
         // and runs actions on {nodedown, _}. Drop is documented as

@@ -1,6 +1,6 @@
 //! `From<MailboxEvent> for SubstrateEvent` for the tokio node.
 //!
-//! The driver-supplied bridge: a consumer's async drive loop drains concrete
+//! The driver-supplied bridge: a caller's async drive loop drains concrete
 //! [`MailboxEvent`]s from an [`AsyncMailbox`](crate::AsyncMailbox) and converts
 //! each into the substrate-neutral [`SubstrateEvent`] a generic host
 //! (`erly-genserver-tokio`, ...) consumes.

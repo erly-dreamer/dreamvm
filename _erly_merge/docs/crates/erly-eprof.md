@@ -23,7 +23,7 @@ tee'd from the same source.
 
 Sibling to `erly-fprof` (same role: third-party tool consumes
 profiler output; different format: eprof writes pre-aggregated
-text, fprof writes a binary trace stream the consumer aggregates).
+text, fprof writes a binary trace stream the caller aggregates).
 Tool builders reach for this crate when they need to read archived
 eprof outputs (production-profiling dashboards, regression-detection
 harnesses, post-mortem analysers) without re-running the profiler or
@@ -153,7 +153,7 @@ pub struct EprofRow {
 
 /// The `Total:` row at the bottom of each block. The pct slot
 /// is always the literal `100.00%` in eprof output, so this
-/// type omits it (consumers do not need to read it).
+/// type omits it (callers do not need to read it).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EprofTotalRow {
     pub calls: u64,
@@ -166,7 +166,7 @@ pub struct EprofTotalRow {
 /// carries `Display` formatting as `module:function/arity` with
 /// Erlang-convention atom quoting, matching eprof's `"~w:~tw/~w"` format.
 /// Use `mfa.to_string()` to obtain the rendered string; `to_mfa_string()`
-/// is no longer available. Consumers can migrate to `erly_symbols::Mfa`
+/// is no longer available. Callers can migrate to `erly_symbols::Mfa`
 /// directly.
 pub use erly_symbols::Mfa as EprofMfa;
 
@@ -472,7 +472,7 @@ returned at the call site, not persisted.
    accepting it.
 3. **Ordering preservation.** v0.1 preserves the row order
    from the file (which reflects eprof's sort option). A
-   consumer that wants a specific order should re-sort
+   caller that wants a specific order should re-sort
    themselves. We do not surface "what sort option produced
    this file" -- it is not in the file.
 
@@ -484,7 +484,7 @@ returned at the call site, not persisted.
 - **`EprofPid` distinct from `erly_symbols::Pid`.** The
   text loses the node atom; surfacing a synthetic
   `nonode@nohost` would be a fabrication. The triple is
-  honest about what the file contains, and consumers who
+  honest about what the file contains, and callers who
   know the node assemble a `Pid` themselves.
 - **Comparing on integer state, not text.** The differential
   oracle bypasses float-formatting / column-padding noise
@@ -492,7 +492,7 @@ returned at the call site, not persisted.
   on the formatted text would couple us to eprof's printer
   in ways neither of us cares about.
 - **No `EprofError::TruncatedMfa` at v0.1.** Premature; the
-  case is not in any real corpus. Lands when a consumer
+  case is not in any real corpus. Lands when a caller
   surfaces it.
 - **Single Vec instead of streaming.** Matches the rest of
   the toolbox; eprof analyses are bounded.

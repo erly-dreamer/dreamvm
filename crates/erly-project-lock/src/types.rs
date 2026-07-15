@@ -107,9 +107,9 @@ pub enum PackageSource {
     /// A source kind whose tag is recognised but not modelled in detail.
     ///
     /// Used as a forward-compat catch-all: new source kinds added by
-    /// either tool surface here rather than causing a parse error. Consumers
+    /// either tool surface here rather than causing a parse error. Callers
     /// needing typed access to a specific unrecognised kind should file a
-    /// request; a dedicated variant is added when there is a consumer.
+    /// request; a dedicated variant is added when there is a caller.
     Unrecognised {
         /// The source-tag atom preserved verbatim (e.g. `"path"`, `"hg"`).
         tag: String,
@@ -117,7 +117,7 @@ pub enum PackageSource {
         /// The remainder of the source tuple formatted as a human-readable
         /// string. For mix.lock entries this is the raw source text; for
         /// rebar.lock entries it is a Debug-formatted representation of the
-        /// parsed ETF terms. Lossy; consumers needing structured access
+        /// parsed ETF terms. Lossy; callers needing structured access
         /// prompt this crate to add a dedicated variant.
         payload: String,
     },

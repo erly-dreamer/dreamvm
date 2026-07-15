@@ -18,7 +18,7 @@ Tool builders reach for this crate when they need:
   source files, locate compiled BEAMs, or enumerate dependencies
   without re-implementing the (subtly different) conventions of
   Mix, rebar3, and Gleam.
-- A common surface across the three build tools so consumers can
+- A common surface across the three build tools so callers can
   treat "the user's project" uniformly.
 - A read-side discovery primitive: file watchers, LSP servers,
   static analyzers, deployment tools all need to know "where does
@@ -38,7 +38,7 @@ and (c) the heuristic discovery captures everything a tool builder
 typically needs without subprocess complexity.
 
 The crate is **not** a build system. It does not compile, fetch
-dependencies, or execute build steps. It surfaces shape; consumers
+dependencies, or execute build steps. It surfaces shape; callers
 do the work.
 
 References:
@@ -70,7 +70,7 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError>;
 `gleam.toml -> mix.exs -> rebar.config`. Gleam goes first because
 `gleam.toml` is the authoritative project marker for a Gleam
 project, and a Gleam package may sit inside a directory tree that
-also contains a `mix.exs` (e.g. for downstream Elixir consumers,
+also contains a `mix.exs` (e.g. for downstream Elixir callers,
 or as part of a larger workspace). Checking Gleam first ensures we
 detect such trees as Gleam rather than Mix.
 
@@ -102,7 +102,7 @@ pub struct Project {
     /// Directories containing source files.
     pub source_roots: Vec<SourceRoot>,
     /// Directories containing compiled BEAM artefacts. Reported
-    /// even when not yet built (consumers want a target to
+    /// even when not yet built (callers want a target to
     /// watch / probe).
     pub beam_dirs: Vec<BeamDir>,
     /// Gleam-specific cache artefact directories
@@ -130,7 +130,7 @@ pub struct Dep {
     /// Resolved location on disk if the dep has been fetched/
     /// built. Always `None` here -- this crate reports declared
     /// shape, not resolved shape. The field is retained so a
-    /// consumer that resolves can populate it on the same `Dep`
+    /// caller that resolves can populate it on the same `Dep`
     /// type rather than introducing a parallel one.
     pub root: Option<PathBuf>,
 }
@@ -205,7 +205,7 @@ pub enum ProjectError {
   Erlang and JavaScript targets; this crate enumerates Erlang-target
   artefacts under `build/<env>/erlang/<pkg>/` only. JavaScript-target
   build directories (`build/<env>/javascript/<pkg>/`) are out of domain
-  for a BEAM toolbox. A consumer needing JS-target discovery would
+  for a BEAM toolbox. A caller needing JS-target discovery would
   belong in a separate JS-ecosystem tool, not in the BEAM-focused
   erly surface.
 
@@ -225,11 +225,11 @@ pub enum ProjectError {
   a `erly-release`-level concern; this crate surfaces declared
   shape, not resolved shape.
 - **Watching the project for changes.** File-system watch is
-  consumer-side; we expose paths to watch, not the watcher.
+  caller-side; we expose paths to watch, not the watcher.
 - **TypeSpec / Elixir-Spec / Gleam-type-cache reading.** Those
   live in their respective format crates (`erly-spec`,
   `erly-gleam-cache`). This crate enumerates *where* such
-  artefacts live; consumers read them via the format crates.
+  artefacts live; callers read them via the format crates.
 
 ### Implemented: declared-dependency extraction
 
@@ -278,7 +278,7 @@ declaration shapes per ecosystem:
   inline-table (`foo = { git = "url", ref = "v1.0" }`).
   Dev-dependencies are included in the enumeration; the `Dep`
   shape does not currently carry a dev/runtime flag (a `dev: bool`
-  field is a candidate refinement if a consumer needs the split).
+  field is a candidate refinement if a caller needs the split).
 
 ### Deferred (with engineering reason)
 
@@ -293,7 +293,7 @@ declaration shapes per ecosystem:
   modelling that merge statically -- which app a merged dep
   belongs to, how a root/app version conflict resolves -- is its
   own design pass. The root deps are the common single-config
-  case; the per-app split lands when a consumer needs per-app dep
+  case; the per-app split lands when a caller needs per-app dep
   attribution.
 - **Dynamically-constructed deps lists and inline `project/0`
   deps.** The Mix scan parses the literal list returned by a
@@ -332,7 +332,7 @@ declaration shapes per ecosystem:
   add it then.
 - **Per-environment Mix/rebar3 build profile selection.** v0.1
   always reports the default profile (`dev` for Mix, `default`
-  for rebar3). Custom-profile selection lands when a consumer
+  for rebar3). Custom-profile selection lands when a caller
   surfaces the need. Engineering reason: the default covers the
   typical analysis case; custom profiles are deployment-shape
   concerns.
@@ -362,7 +362,7 @@ declaration shapes per ecosystem:
   trees) and walk the AST for the top-level keyword list returned by
   `project/0`. Engineering reason / not near-term: the heuristic
   handles the common auto-generated `mix.exs`; the residual cases are
-  hand-edited edge files. Unblock trigger: a consumer needs faithful
+  hand-edited edge files. Unblock trigger: a caller needs faithful
   `mix.exs` analysis AND a layer-rule check confirms `erly-project`
   may depend on `erly-elixir-quoted`. This supersedes the shell-out
   framing of "Full Mix `mix.exs` evaluation" above for the
@@ -383,7 +383,7 @@ declaration shapes per ecosystem:
   rebar3 key; see `rebar_dir:project_app_dirs/2`) or presence
   of `apps/`. The legacy `apps_dirs:` / `libs_dirs:` keys
   (rebar2-era) are not implemented; they are out of scope
-  unless a real consumer surfaces a rebar2-era config that
+  unless a real caller surfaces a rebar2-era config that
   needs them. Resolves app name from `src/*.app.src`
   `{application, name, ...}` scan, falling back to directory
   name. (`{app_name, _}` is not a recognised `rebar.config`
@@ -442,7 +442,7 @@ genuine I/O failure).
   project tree. Dominated by directory listing and file reads;
   the heuristic scans themselves are linear in file size.
 - Benchmarks: not earned at v0.1. Same posture as the phase-7.5
-  view crates: measurement comes when a consumer surfaces a
+  view crates: measurement comes when a caller surfaces a
   workload the budget needs to be defended against.
 
 ## Test strategy
@@ -513,7 +513,7 @@ input.
   builders that want explicit ordering have it; the convenience
   wrapper handles the typical case.
 - **`Project` carries paths to watch even for unbuilt
-  artefacts.** A consumer (LSP, file watcher) wants to know
+  artefacts.** A caller (LSP, file watcher) wants to know
   where compiled BEAMs *will* land, not just where they
-  currently exist. We report the canonical paths; the consumer
+  currently exist. We report the canonical paths; the caller
   filters by existence if they only want present artefacts.

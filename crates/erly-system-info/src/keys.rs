@@ -49,7 +49,7 @@ impl CpuTopologyVariant {
 /// Keys whose reply shape is rich (`allocator`, `cpu_topology`,
 /// `dist_ctrl`, `procs`, ...) are present in this enum but decode to
 /// [`SystemInfoValue::OpaqueTerm`]; the raw term is passed through for
-/// the consumer to interpret.
+/// the caller to interpret.
 ///
 /// [`SystemInfoValue::OpaqueTerm`]: crate::SystemInfoValue::OpaqueTerm
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,10 +158,10 @@ pub enum SystemInfoKey {
     /// is allocator-specific and complex.
     AllocatedAreas,
     /// `allocator` -- `{Allocator, Version, Features, Settings}`. Decoded as
-    /// `OpaqueTerm`; the nested proplist shape is consumer-specific.
+    /// `OpaqueTerm`; the nested proplist shape is caller-specific.
     Allocator,
     /// `{allocator, Alloc}` -- per-instance allocator info. Decoded as
-    /// `OpaqueTerm`; allocator sub-shape is consumer-specific.
+    /// `OpaqueTerm`; allocator sub-shape is caller-specific.
     ///
     /// Reference: `erlang.erl:10419`; C handler `erl_bif_info.c:2528-2537`.
     AllocatorInfo(erly_symbols::Atom),
@@ -261,7 +261,7 @@ pub enum SystemInfoKey {
 impl SystemInfoKey {
     /// Every `system_info` key this codec supports, in a stable order.
     ///
-    /// Consumers querying the full surface delegate here so a newly
+    /// Callers querying the full surface delegate here so a newly
     /// added variant flows through automatically.
     pub const ALL: &'static [SystemInfoKey] = &[
         Self::SystemVersion,
@@ -528,7 +528,7 @@ pub enum StatisticsKey {
     /// `microstate_accounting` -- `[#{type => atom(), id => integer(), counters => #{...}}] | undefined`.
     ///
     /// The per-thread counter map shape is rich; the `StatisticsValue::MicrostateAccounting`
-    /// variant wraps the raw term. Consumers decode the inner term with their
+    /// variant wraps the raw term. Callers decode the inner term with their
     /// preferred ETF map walker.
     MicrostateAccounting,
 }

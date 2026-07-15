@@ -10,7 +10,7 @@
 //! peer-not-connected path is correct for Mode A: there is nothing to send
 //! over).
 //!
-//! Some consumers run their *own* distribution transport underneath a Mode-A
+//! Some callers run their *own* distribution transport underneath a Mode-A
 //! node and want those self-initiated outbound protocol sends instead of
 //! dropping them. The canonical case is a `erly-pg-host-tokio` `PgHost` hosted
 //! on a Mode-A node by an external runtime (DREAM): the host's `discover` /
@@ -19,7 +19,7 @@
 //!
 //! When outbound capture is enabled (via [`crate::Node::enable_outbound_capture`])
 //! a remote send that would otherwise be dropped is instead queued as a
-//! [`CapturedSend`]. The consumer drains the queue with
+//! [`CapturedSend`]. The caller drains the queue with
 //! [`crate::Node::drain_captured_outbound`] and re-emits each entry over its own
 //! transport.
 //!
@@ -36,7 +36,7 @@ use erly_symbols::{Atom, Pid};
 /// `peer` is the destination node name the send was addressed to (the
 /// `SendTarget::RemotePid` pid's node, or the `SendTarget::RemoteName` node).
 /// `message` carries the payload and addressing as encoded on the wire, so the
-/// consumer can re-emit it over its own transport.
+/// caller can re-emit it over its own transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedSend {
     /// The destination node name the original `Node::send` targeted.
@@ -46,7 +46,7 @@ pub struct CapturedSend {
 }
 
 /// The captured payload, mirroring the two outbound `DistMessage` shapes a
-/// Mode-A consumer produces: a `DOP_SEND` to a remote pid and a `DOP_REG_SEND`
+/// Mode-A caller produces: a `DOP_SEND` to a remote pid and a `DOP_REG_SEND`
 /// to a registered name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapturedMessage {

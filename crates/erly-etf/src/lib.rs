@@ -49,7 +49,7 @@
 //!   on its variants to inspect a decoded value.
 //! - [`decode_with_prefix`] / [`encode_with_prefix`] - standalone
 //!   decode and encode with the leading `131` version byte. This is
-//!   what `term_to_binary/1` produces and what most consumers need.
+//!   what `term_to_binary/1` produces and what most callers need.
 //! - [`decode_term`] / [`encode_term`] - decode and encode without the
 //!   version byte, returning the unread tail on decode and appending to
 //!   a caller-owned buffer on encode. Used by the distribution layer

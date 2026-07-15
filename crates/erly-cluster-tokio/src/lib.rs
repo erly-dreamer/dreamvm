@@ -101,15 +101,15 @@ pub mod error;
 pub use client::{ClusterTokioClient, DEFAULT_TIMEOUT};
 pub use error::{ClusterTokioClientError, map_session_error};
 
-// Re-export the AsyncAdapter trait so consumers parameterised on
+// Re-export the AsyncAdapter trait so callers parameterised on
 // `ClusterTokioClient<A>` can name the bound without an extra dep.
 pub use erly_erldist::AsyncAdapter;
 
-// Re-export dist / connection types consumers compose with.
+// Re-export dist / connection types callers compose with.
 pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use erly_erldist_tokio::ConnectOptions;
 
-// Re-export typed reply shapes from erly-cluster so consumers need only
+// Re-export typed reply shapes from erly-cluster so callers need only
 // one dep for the live client and its result types.
 pub use erly_cluster::app::{
     ApplicationEntry, ChildCounts, ChildKind, ChildModules, ChildSpec, ChildState, SupervisionTree,
@@ -135,7 +135,7 @@ pub use erly_cluster::{ClusterError, ReplyParseError, SessionError, TermDescript
 
 // Re-export the canonical identity types surfaced by the cluster API:
 // `NodeName` from `nodes()` / `nodes_filtered()`, `Term` from
-// `globally_registered_names()` / `whereis_globally()`, etc. Consumers
+// `globally_registered_names()` / `whereis_globally()`, etc. Callers
 // composing on these methods do not need a direct dep on `erly-symbols`
 // or `erly-etf`.
 pub use erly_etf::Term;

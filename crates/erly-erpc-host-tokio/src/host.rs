@@ -1,5 +1,5 @@
 //! The [`ErpcHost`] handle: answers inbound `erpc:call` spawn requests by
-//! dispatching consumer futures on the tokio runtime and replying through the
+//! dispatching caller futures on the tokio runtime and replying through the
 //! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam.
 
 use std::future::Future;
@@ -34,7 +34,7 @@ pub const DEFAULT_REPLY_CHANNEL_CAPACITY: usize = 1024;
 /// Answers inbound `erpc:call` requests, generic over the substrate.
 ///
 /// `ErpcHost` reacts to [`SubstrateEvent::SpawnRequest`] events whose MFA is
-/// `erpc:execute_call/4`, dispatches the consumer's async future via
+/// `erpc:execute_call/4`, dispatches the caller's async future via
 /// `tokio::spawn`, and replies via the OTP erpc wire protocol:
 ///
 /// 1. `SpawnResponse::Accepted { pid }` -- a local pid allocated for the
@@ -51,7 +51,7 @@ pub const DEFAULT_REPLY_CHANNEL_CAPACITY: usize = 1024;
 /// Every inbound `SPAWN_REQUEST` surfaces to the host as a
 /// [`SubstrateEvent::SpawnRequest`]; there is no synchronous spawn-handler
 /// callback to install. The host decides accept or refuse inside the
-/// consumer's event loop and replies by request ref.
+/// caller's event loop and replies by request ref.
 ///
 /// # Drive loop
 ///
@@ -93,7 +93,7 @@ impl ErpcHost {
     /// [`drain_results`](Self::drain_results) call is not keeping pace with
     /// completed tasks. In practice, `drain_results` empties the channel on
     /// every loop iteration, so back-pressure only engages when the drive loop
-    /// is stalled. This prevents unbounded result queuing when the consumer is
+    /// is stalled. This prevents unbounded result queuing when the caller is
     /// slow. For deployments with unusually high call rates or stricter memory
     /// bounds, pass a custom capacity to
     /// [`build_with_reply_channel_capacity`](Self::build_with_reply_channel_capacity).

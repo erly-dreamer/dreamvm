@@ -60,7 +60,7 @@
 //!
 //! This crate scans and splits tag text. It does not:
 //!
-//! - Parse XHTML or Markdown tag bodies (consumer choice).
+//! - Parse XHTML or Markdown tag bodies (caller choice).
 //! - Expand `{@module}` / `{@link}` / `{@version}` macros.
 //! - Re-parse `@spec` or `@type` bodies into typed shapes.
 //! - Correlate tags with their adjacent function or module forms.
@@ -82,7 +82,7 @@ use scanner::is_tag_name_initial;
 /// splits each block on `@<tag>` markers. Returns a [`DocSections`] containing
 /// one [`DocSection`] per comment block that had at least one EDoc tag.
 ///
-/// Blocks with no recognised tag are skipped; consumers wanting raw comment
+/// Blocks with no recognised tag are skipped; callers wanting raw comment
 /// text should walk the source directly (e.g. via `erly-source`).
 ///
 /// # Tag-name recognition

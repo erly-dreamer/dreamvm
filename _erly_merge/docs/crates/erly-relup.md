@@ -21,7 +21,7 @@ shared with `erly-appup`. The crate decides nothing about
 whether the script is *executable* in a given runtime, *safe*
 under load, or *consistent* with the underlying releases; it
 surfaces the *shape* of the upgrade script, normalised once so
-consumers do not redo the per-instruction sifting work.
+callers do not redo the per-instruction sifting work.
 
 This is the fifth crate of phase 6 (HCR safety primitives).
 `erly-relup` answers "what did `systools:make_relup` produce?";
@@ -94,7 +94,7 @@ error.
 `descr` is opaque to this crate: any Erlang term. The release
 handler passes it through untouched on
 `release_handler:install_release/1,2` return.
-`erly_etf::Term` holds it; consumers analyse it themselves if
+`erly_etf::Term` holds it; callers analyse it themselves if
 they care.
 
 ### `LowLevelInstruction`
@@ -166,7 +166,7 @@ pub enum RelupError {
     /// appeared in a relup script. These are accepted at the
     /// `install_release/2` level but are not evaluated by
     /// `release_handler_1:eval/2`. Distinct from `UnknownInstructionTag`
-    /// so consumers can distinguish "wrong layer" from "unknown tag".
+    /// so callers can distinguish "wrong layer" from "unknown tag".
     UnsupportedInScript { tag: String, reason: &'static str },
     UnsupportedInstructionShape { tag: String, expected_arity: u8, actual_arity: u8 },
     BadInstructionField { tag: &'static str, field: &'static str, detail: String },
@@ -231,7 +231,7 @@ Errors carry no `Anno` -- relup terms have no source positions.
   This crate sees the relup in isolation.
 - **Safety analysis.** Whether the script is *correct*
   (e.g. `point_of_no_return` placement rules, no `purge`
-  before `remove`, etc.) is policy in a higher-tier consumer.
+  before `remove`, etc.) is policy in a higher-tier caller.
 - **Generating a relup from inputs.** That is `systools_relup`;
   not this crate. A `erly-relup-synth` (anticipated, not on
   the roadmap) is the right shape if erly ever ships a
@@ -321,7 +321,7 @@ caveat applies.
 - Budget: under 500 microseconds per relup on a warm cache.
   `from_term` walks the term once; `O(n)` in node count.
 - Benchmarks: not earned. Same reasoning as `erly-appup` --
-  not in any hot loop, consumers parse one relup per analysis
+  not in any hot loop, callers parse one relup per analysis
   pass.
 
 ## Test strategy
@@ -370,9 +370,9 @@ user input.
    `HighLevelInstruction` + `LowLevelInstruction` + a top-
    level `Instruction = Either<...>`. Worth doing once both
    crates are stable and we have signal from `erly-hcr-
-   safety` consumers; not earned at v0.1.
+   safety` callers; not earned at v0.1.
 2. **`Descr` term shape.** v0.1 carries it as opaque
-   `erly_etf::Term`. If a real-world consumer surfaces a
+   `erly_etf::Term`. If a real-world caller surfaces a
    typed-Descr need (e.g. `Descr` always being a
    `[{description, string()}]` proplist in their pipeline),
    add a typed view via a separate helper rather than
@@ -383,12 +383,12 @@ user input.
    the tarball; integration between the two is a follow-on
    concern if `erly-release` surfaces relup contents
    directly. Until
-   then, consumers feed our `from_term` from whatever source
+   then, callers feed our `from_term` from whatever source
    they have.
 4. **Fixture regeneration for systools-generated relups.**
    See Out of scope / Deferred. A `cargo xtask
    gen-systools-test-release` would scaffold the multi-app
-   release pair plumbing once a third consumer (erly-relup,
+   release pair plumbing once a third caller (erly-relup,
    erly-release, hypothetical erly-relup-synth) earns the
    investment.
 
@@ -403,7 +403,7 @@ Four load-bearing decisions:
   agree on the OTP-defined low-level instruction shape.
   Re-use is the right call.
 - **Strict-subset `LowLevelInstruction` enum, not a
-  type-aliased re-use.** A consumer parsing a relup must not
+  type-aliased re-use.** A caller parsing a relup must not
   be able to receive a `Instruction::Update(...)` from this
   crate by construction; the type system enforces the relup
   invariant ("low-level only") rather than relying on a
@@ -414,7 +414,7 @@ Four load-bearing decisions:
 - **`HighLevelInstructionInRelup` as a distinct error
   variant.** Surfacing it as `UnknownInstructionTag` would
   silently lose information that is genuinely useful to
-  consumers debugging build pipelines. The cost of a
+  callers debugging build pipelines. The cost of a
   separate variant is one match arm; the benefit is a clear
   diagnostic for a real failure mode (build pipeline
   bypassed `systools:make_relup`).
@@ -422,6 +422,6 @@ Four load-bearing decisions:
   `SourceParse(erly_erl_term::ParseError)`.** Same trade-off
   as `erly-appup`: the source-bytes path keeps `RelupError`
   decoupled from `erly-erl-term`'s internal error type.
-  Position information is in the message; consumers wanting
+  Position information is in the message; callers wanting
   structured access call `erly_erl_term::parse_term`
   directly and route the typed error themselves.

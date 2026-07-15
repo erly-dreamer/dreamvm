@@ -27,7 +27,7 @@ registry file that `release_handler` maintains -- the
 `file:consult/1`-readable list of `#release{}` records tracking
 which releases are `permanent` / `current` / `unpacked` / `old`.
 This is the host-side I/O `release_handler.beam` bottoms out in
-(named ERLY-OWNED chunk E1 in the consumer's
+(named ERLY-OWNED chunk E1 in the caller's
 `release-handling-and-dist-applications.md`): the registry
 reader/writer plus the master-node atomic backup/rename write.
 The sans-io core (parse / encode / pretty-print) is split from a
@@ -96,9 +96,9 @@ pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError>;
 
 /// Pre-decompress a gzip-wrapped byte slice without walking the tar
 /// archive. Returns a `Cow<[u8]>` -- borrowed for uncompressed input,
-/// owned (decompressed) for gzip input. Useful when a consumer wants
+/// owned (decompressed) for gzip input. Useful when a caller wants
 /// to decompress once and then inspect raw tar bytes or pass them
-/// to multiple downstream consumers independently.
+/// to multiple downstream callers independently.
 pub fn decompress_if_gzip(bytes: &[u8]) -> Result<Cow<[u8]>, ReleaseError>;
 ```
 
@@ -124,7 +124,7 @@ otherwise be a cryptic `ReleaseError::Tar` parse failure.
 
 `from_rel_term` is the term-only entry. It accepts a parsed
 `erly_etf::Term` (typically from a downstream `file:consult`
-of a `.rel` file the consumer extracted on its own) and
+of a `.rel` file the caller extracted on its own) and
 produces a typed `RelSpec` independently of any tarball.
 
 `from_rel_source_bytes` accepts raw `.rel` source bytes and
@@ -140,7 +140,7 @@ source text via `erly-erl-term` + `erly-boot-script::from_term`),
 `erly-app-resource`). Each returns `Option<Result<T, ReleaseError>>`
 -- `None` when the entry is absent, `Some(Ok(_))` on a successful
 parse, `Some(Err(_))` carrying the typed sibling error. The raw
-byte slices remain public for consumers that want to parse
+byte slices remain public for callers that want to parse
 differently or feed the bytes elsewhere.
 
 `sys.config` and `vm.args` parsing is **not in v0.1** -- those
@@ -289,7 +289,7 @@ pub struct RelApplication {
     pub vsn: String,
     /// Defaults to `Permanent` per OTP spec when not specified.
     pub start_type: ApplicationStartType,
-    /// Empty when the .rel did not specify; consumers wanting the
+    /// Empty when the .rel did not specify; callers wanting the
     /// `.app`-file-derived value resolve via the application's
     /// `app_file_bytes`.
     pub included_apps: Vec<Atom>,
@@ -310,12 +310,12 @@ pub use erly_relup::Relup;
 pub use erly_app_resource::App;
 ```
 
-`ParsedBeam` and `BeamError` are re-exported so consumers that want
+`ParsedBeam` and `BeamError` are re-exported so callers that want
 to parse the BEAM bytes in `ApplicationDir::beams` do not need a
 direct `erly-beam-format` dependency. `ParsedBeam` is the primary
 entry point for BEAM-chunk analysis; `BeamError` is its error type.
 
-`BootScript`, `Relup`, and `App` are re-exported so consumers
+`BootScript`, `Relup`, and `App` are re-exported so callers
 pattern-matching the values returned by the typed accessors
 (`Release::boot` / `Release::script`, `Release::relup`,
 `ApplicationDir::app`) can name the types without adding the sibling
@@ -415,7 +415,7 @@ across error wrapping; never collapsed to a `String`).
 `PathTraversal` is the one security-adjacent check the trust
 model justifies: even though we never write to disk, a
 malicious tarball might embed `../` paths to confuse a
-consumer that uses our path strings as filesystem paths.
+caller that uses our path strings as filesystem paths.
 Rejecting at the parser boundary is cheap insurance.
 
 `RelMissingCoreApp` enforces the OTP-mandated `kernel` and
@@ -433,7 +433,7 @@ but semantically invalid per OTP.
   module-name matching its filename, whether
   `included_apps` references real apps -- consistency
   analysis is policy and lives one level up in a
-  higher-tier consumer.
+  higher-tier caller.
 - **Boot-script semantics.** Whether the `.script` /
   `.boot` actually starts the system correctly is policy.
   v0.1 does not parse those at all (they are exposed as
@@ -444,7 +444,7 @@ but semantically invalid per OTP.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
   A `erly-release-salsa` adapter is a focused sibling
   crate that lands when its scope is nailed down.
-- **Writing tarballs.** Encoder is out of domain; consumers
+- **Writing tarballs.** Encoder is out of domain; callers
   generating a release reach for OTP's `systools` or
   `rebar3 release` directly.
 
@@ -463,7 +463,7 @@ done in-release. See the Output shape and Re-exports sections.
 ### Deferred (with engineering reason)
 
 - **Typed `sys.config` and `vm.args`.** Tool-builder test:
-  a consumer wants to know which Erlang nodes the release
+  a caller wants to know which Erlang nodes the release
   configures, which kernel parameters, etc. Engineering
   reason: `sys.config` is an Erlang term file
   (`[{App, [{Key, Val}, ...]}]` proplist of proplists);
@@ -472,7 +472,7 @@ done in-release. See the Output shape and Re-exports sections.
   lands in a focused sibling (separate from `erly-app-
   resource`, which models `.app` resource files); `vm.args`
   lands in a future `erly-vm-args` crate. Neither has
-  surfaced a consumer yet.
+  surfaced a caller yet.
 - **erts directory introspection.** Tool-builder test: a
   self-contained tarball ships `erts-<Vsn>/` with the
   runtime binaries. Engineering reason: ERTS contents are
@@ -485,7 +485,7 @@ done in-release. See the Output shape and Re-exports sections.
   RAM. Engineering reason: in-memory decompression is the
   simple and correct shape for tarballs of typical size
   (tens to hundreds of MB). A streaming variant lands as
-  a sibling adapter when a real consumer surfaces a need
+  a sibling adapter when a real caller surfaces a need
   (none has).
 - **Multi-OTP-version real-fixture corpus.** Same constraint
   as `erly-appup`, `erly-relup`, `erly-beam-diff`. v0.1
@@ -559,7 +559,7 @@ tuned to defeat attackers") applies, with one extension:
 rejected at the parser boundary for tarball paths. The tarball
 walker never writes to disk, so the canonical Zip-Slip /
 Tar-Slip vulnerabilities do not apply directly, but a downstream
-consumer that takes our exposed paths and uses them on the
+caller that takes our exposed paths and uses them on the
 filesystem must not be surprised by `..`. Rejecting up-front is
 cheap and prevents the foot-gun.
 
@@ -588,7 +588,7 @@ Same-access caveat: a user walking their own release.
   of which are O(n) in compressed bytes. The typed-Rel
   parsing and BTreeMap insertion are negligible.
 - Benchmarks: not earned at v0.1. The crate is not in any
-  hot loop; consumers walk a release once per analysis pass.
+  hot loop; callers walk a release once per analysis pass.
   If a future incremental analyzer surfaces a perf concern
   (rebuilding the index per recompile) reconsider.
 
@@ -629,7 +629,7 @@ Same-access caveat: a user walking their own release.
   `tar` and `flate2`'s parsers, both of which already have
   fuzz coverage upstream. A targeted fuzz over our `from_
   rel_term` term-walking layer is a follow-on concern if a
-  consumer surfaces a need; the term parser is small and
+  caller surfaces a need; the term parser is small and
   proptest covers it.
 
 ## Runtime stance
@@ -646,14 +646,14 @@ synchronous `std::fs` edge (`read_releases` / `write_releases` /
 core, the same split `erly-cookie` and `erly-ets-snapshot`
 already use -- the sans-io functions (`parse_releases` /
 `releases_to_term` / `print_releases`) stay I/O-free and are the
-ones a non-BYO-substrate consumer composing its own byte source reaches
+ones a non-BYO-substrate caller composing its own byte source reaches
 for. `Send + Sync + 'static` at the public surface (where the
 `'a` lifetime allows -- `Release<'a>` borrows from the
 input slice and is `Send` if `'a: 'static`). No `unsafe`,
 no panics on user input.
 
 Std-only plus `erly-symbols`, `erly-etf`, `erly-beam-
-format` (re-exported `ParsedBeam` for consumers wanting to
+format` (re-exported `ParsedBeam` for callers wanting to
 parse our `beams.values()` further), `erly-appup`
 (re-exported `ApplicationStartType`), `erly-erl-term`
 (for the `from_rel_source_bytes` entry composed with
@@ -662,11 +662,11 @@ parse our `beams.values()` further), `erly-appup`
 ## Open questions
 
 1. **`Release<'a>` lifetime ergonomics.** The borrowed
-   shape requires consumers to keep the decompressed bytes
+   shape requires callers to keep the decompressed bytes
    alive for the lifetime of the `Release`. An owned
    variant (`OwnedRelease`, holding the bytes via `Vec<u8>`
    and using indices instead of slices) lands later if
-   consumers surface ergonomics complaints. v0.1 ships
+   callers surface ergonomics complaints. v0.1 ships
    borrowed; the same trade-off `erly-beam-format` made.
 2. **Path-canonicalisation policy.** v0.1 stores tarball
    paths as the strings the tar headers carried, with
@@ -683,7 +683,7 @@ parse our `beams.values()` further), `erly-appup`
    `releases/COOKIE`, `releases/start_erl.data`, and a
    slightly different `.app` file shape. v0.1 surfaces
    Mix-specific files as `extras`; if a Mix-targeting
-   consumer surfaces, classify them as first-class fields.
+   caller surfaces, classify them as first-class fields.
 
 ## Notes on design choices
 
@@ -691,8 +691,8 @@ Four load-bearing decisions:
 
 - **Borrowed `Release<'a>` over owned.** Tarballs are tens
   to hundreds of MB; cloning every BEAM payload into an
-  owned `Vec<u8>` is wasteful when consumers typically want
-  to slice-and-go. The lifetime cost is moderate (consumers
+  owned `Vec<u8>` is wasteful when callers typically want
+  to slice-and-go. The lifetime cost is moderate (callers
   must keep the input bytes around) but matches the
   `erly-beam-format::ParsedBeam` precedent. An owned
   wrapper lands later if needed.
@@ -703,17 +703,17 @@ Four load-bearing decisions:
   format. Deferring keeps the crate focused: v0.1 walks
   the tarball and parses `.rel`; downstream parsers handle
   the rest. The forcing function for typed accessors is a
-  consumer that demands them; until then, `&[u8]` is
+  caller that demands them; until then, `&[u8]` is
   faithful and unambiguous.
 - **Path-traversal rejection at the parser.** Even though
-  this crate never writes to disk, downstream consumers
+  this crate never writes to disk, downstream callers
   reasonably treat our exposed paths as filesystem-safe.
   Rejecting `..` and absolute paths up-front eliminates a
-  category of consumer foot-guns at zero meaningful cost.
+  category of caller foot-guns at zero meaningful cost.
   This is the one resilience-axis check that lands at v0.1
   per the trust model -- not because we expect malicious
   input, but because the fail-clean contract for downstream
-  consumers is worth pennies.
+  callers is worth pennies.
 - **Typed `SourceParse { source: erly_erl_term::ParseError }`.**
   `from_rel_source_bytes` surfaces the typed `erly_erl_term::ParseError`
   directly, preserving source position (`line`, `col`) and failure kind

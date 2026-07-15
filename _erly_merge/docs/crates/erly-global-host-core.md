@@ -35,7 +35,7 @@ The `erly-global-host` family ships as **three** crates:
   registry state (a `HashMap<Term, Pid>` plus an `allow_multi_name` flag);
   the substrate is queried per operation that needs it.
 - **`erly-global-host-blocking`** -- thin re-export for `erly-node-blocking`
-  consumers (the blocking node implements `NodeSubstrate` directly, so the
+  callers (the blocking node implements `NodeSubstrate` directly, so the
   bridge needs no helpers).
 - **`erly-global-host-tokio`** -- thin async bridge for `erly-node-tokio`:
   per-call methods acquire a `NodeSubstrateGuard` via
@@ -116,7 +116,7 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
   quorum logic (`global.erl:1148-1200`), and (d) version negotiation across
   OTP 23-29 (the `global` protocol changed in OTP 23 with `Names_ext` and
   again in OTP 25 with `data_publisher`). Engineering cost is substantial.
-  Trigger: a consumer that needs cluster-wide name registration from a
+  Trigger: a caller that needs cluster-wide name registration from a
   Rust-side `global` participant.
 - **`global:register_name/3` with resolve function**: OTP allows a custom
   conflict-resolution function. Not available at v0.1 (local-only, no
@@ -208,7 +208,7 @@ there.
 Workload: local name registration / lookup / unregister on a
 `HashMap<Term, Pid>`. Budget: cold-path "don't be embarrassing" -- HashMap
 operations; no allocation on the hot read path beyond what the key comparison
-requires. Benchmarks deferred per ADR 0015; trigger: a consumer with a
+requires. Benchmarks deferred per ADR 0015; trigger: a caller with a
 measured name-resolution latency concern.
 
 ---

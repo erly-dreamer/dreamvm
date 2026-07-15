@@ -3,7 +3,7 @@
 //! Mirrors `erly-erldist-tls-blocking::verifier` exactly. The same shim
 //! types work for both the blocking and tokio adapters; they are duplicated
 //! (not shared) because each crate carries its own `VerifyError` and its own
-//! consumer verifier traits to keep the dep tree clean.
+//! caller verifier traits to keep the dep tree clean.
 
 use std::fmt;
 use std::panic::AssertUnwindSafe;
@@ -123,7 +123,7 @@ fn ring_supported_schemes() -> Vec<SignatureScheme> {
 // ---------------------------------------------------------------------------
 
 /// rustls `ServerCertVerifier` shim: chain validation first, then optional
-/// consumer hook under catch_unwind, then optional OCSP staple check.
+/// caller hook under catch_unwind, then optional OCSP staple check.
 pub(crate) struct CatchUnwindServerVerifier {
     pub(crate) inner: Arc<rustls::client::WebPkiServerVerifier>,
     pub(crate) extra: Option<Arc<dyn ConsumerServerVerifier>>,
@@ -164,7 +164,7 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
             ));
         }
 
-        // Step 3: consumer hook under catch_unwind (when provided).
+        // Step 3: caller hook under catch_unwind (when provided).
         if let Some(extra) = &self.extra {
             let cert_bytes = end_entity.to_vec();
             let intermediates_bytes: Vec<Vec<u8>> =
@@ -208,7 +208,7 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
 // CatchUnwindClientVerifier
 // ---------------------------------------------------------------------------
 
-/// rustls `ClientCertVerifier` shim: chain validation first, then consumer
+/// rustls `ClientCertVerifier` shim: chain validation first, then caller
 /// hook under catch_unwind.
 pub(crate) struct CatchUnwindClientVerifier {
     pub(crate) chain: Arc<dyn ClientCertVerifier>,

@@ -40,7 +40,7 @@ pub enum RelupError {
     },
 
     /// The instruction list contained a tuple whose tag atom is not
-    /// recognised as a low-level instruction. Consumers may choose to
+    /// recognised as a low-level instruction. Callers may choose to
     /// skip and continue or fail hard.
     #[error("unknown instruction tag: {tag:?}")]
     UnknownInstructionTag {
@@ -54,7 +54,7 @@ pub enum RelupError {
     /// second-arg level but are never evaluated by
     /// `release_handler_1:eval/2` -- they are not script instructions.
     ///
-    /// Distinct from [`RelupError::UnknownInstructionTag`] so consumers can tell
+    /// Distinct from [`RelupError::UnknownInstructionTag`] so callers can tell
     /// "completely unknown tag" (potential OTP-version drift or malformed
     /// input) from "recognised tag at the wrong layer" (likely a mis-shaped
     /// script or the wrong erly crate for the job).
@@ -99,7 +99,7 @@ pub enum RelupError {
     /// `systools:make_relup` before the relup is written; finding one
     /// here indicates the build pipeline bypassed `systools`.
     ///
-    /// Distinct from [`RelupError::UnknownInstructionTag`] to give consumers a clear
+    /// Distinct from [`RelupError::UnknownInstructionTag`] to give callers a clear
     /// diagnostic for this specific failure mode.
     #[error("high-level appup instruction in relup: {tag:?}")]
     HighLevelInstructionInRelup {

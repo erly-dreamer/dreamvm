@@ -31,11 +31,11 @@ they are separate crates with separate oracles -- bolting this
 onto `erly-erl-term` with a mode flag would be the bidirectional
 grammar-mismatch trap. See *Notes on design choices*.
 
-The consumer profile: any non-BYO-substrate Rust tool that talks to a
+The caller profile: any non-BYO-substrate Rust tool that talks to a
 BEAM node the way `erl_call` does -- splitting a `"Mod Fun Args"`
 string and parsing `Args` into a term to ship via `ei_rpc` --
 wants this primitive. It is a reusable BEAM-world leaf. The
-concrete near-term consumer is a thin the consumer-side `erl_call`-
+concrete near-term caller is a thin the caller-side `erl_call`-
 compatible CLI; the tool-builder test passes regardless (a
 third-party `ei`-style Rust client builder expects exactly this
 parser).
@@ -50,7 +50,7 @@ Reference (read directly; do not trust summaries):
 `lib/erl_interface/src/misc/ei_format.c` -- THE scanner
 (`eiformat`, `patom`, `pdigit`, `pstring`, `pquotedatom`,
 `plist`, `ptuple`, `pmap`); `lib/erl_interface/src/prog/
-erl_call.c` -- the consumer (`split_apply_string`, the apply
+erl_call.c` -- the caller (`split_apply_string`, the apply
 path calling `ei_x_format_wo_ver` once then printing one
 generic message on failure);
 `lib/erl_interface/src/encode/encode_longlong.c` -- the integer
@@ -88,7 +88,7 @@ together with how many bytes were consumed. Trailing bytes are
 **not** an error -- `eiformat` returns after one term and the
 `erl_call` caller never checks the rest was consumed, so
 `[1,2]garbage` parses `[1,2]` and reports `trailing = 7`. This
-is the load-bearing API-shape decision: the consumer needs
+is the load-bearing API-shape decision: the caller needs
 "first term, rest ignored," so the return type surfaces the
 trailing-byte count rather than hiding or rejecting it.
 
@@ -103,7 +103,7 @@ callers wanting strict single-term parsing inspect
 after skipping leading ASCII whitespace, the first byte is a
 legal `eiformat` term starter (`[`, `{`, `"`, `'`, `#`, a digit,
 a sign-then-digit, or an ASCII lowercase letter). It is a
-**weak probe** (per ADR 0018); consumers run it last. Never
+**weak probe** (per ADR 0018); callers run it last. Never
 panics, no allocation.
 
 ### Output shape
@@ -191,7 +191,7 @@ a missing pair separator). A malformed *element* inside a
 collection surfaces that element's own kind (e.g. `#{a => }` fails
 parsing the value `}` and surfaces `UnexpectedByte`, which is more
 precise than a blanket `BadMap`). Both still map to the single
-generic `erl_call` message at the consumer.
+generic `erl_call` message at the caller.
 
 `ei_format` collapses every failure to a single `-1`, and
 `erl_call` maps that to one generic message regardless of cause.
@@ -203,7 +203,7 @@ scope target: **port the scanner faithfully for everything it
 accepts (byte-exact by construction), and on rejection return
 one typed error** -- not a bug-for-bug reproduction of which
 exact `-1` path a pathological input would have taken. The
-consumer (a thin `erl_call` CLI) maps any `ParseError` to the
+caller (a thin `erl_call` CLI) maps any `ParseError` to the
 single generic "Failed to parse arguments" message; the typed
 variants exist for Rust callers wanting more than `erl_call`
 surfaces.
@@ -252,11 +252,11 @@ surfaces.
   (`ei_printterm.c`), a different direction (encode-to-text, not
   text-to-term), and a different oracle (drive `ei_print_term`
   over a `Term` corpus). It does not fall out of this pass. The
-  trigger is the the consumer-side `erl_call` CLI reaching its
+  trigger is the the caller-side `erl_call` CLI reaching its
   result-printing stage; at that point add `erly-ei-print` (or
   an `ei_print_term` module here if the surface stays small) as
   its own scope-doc'd unit. Naming the deferral here so the
-  consumer knows the output half is not yet built.
+  caller knows the output half is not yet built.
 - **`>=128`-character latin-1 atom tag selection.** `ei`'s
   `ei_encode_atom_len_as` picks `ATOM_UTF8_EXT` (118, 2-byte
   length) over `SMALL_ATOM_UTF8_EXT` (119, 1-byte length) when
@@ -278,7 +278,7 @@ surfaces.
   atoms are short identifiers) are realistically far under 128
   characters; the byte-for-byte oracle covers the realistic
   band, and the value-level correctness holds across the whole
-  range. Surfaces only if a consumer feeds a 128+-character
+  range. Surfaces only if a caller feeds a 128+-character
   atom literal and depends on the exact tag byte. Recorded in
   `docs/upstream-footguns.md`.
 - **32-bit `long` integer thresholds.** On a 32-bit `ei` build,
@@ -289,7 +289,7 @@ surfaces.
   SMALL_BIG). Engineering reason: the saturation boundary is
   platform-`long`-width-dependent; reproducing the 32-bit
   boundary needs a 32-bit oracle run we cannot produce on the
-  pinned host. Surfaces if a consumer targets a 32-bit `ei`.
+  pinned host. Surfaces if a caller targets a 32-bit `ei`.
 
 ## Definition of done for v0.1
 
@@ -412,7 +412,7 @@ Load-bearing decisions:
   deliverable is `erl_call` fidelity, `2147483647` produces
   `Term::BigInt` (matching `ei`'s SMALL_BIG) even though it fits
   `i32`. The `Term` variant is an artifact of `ei`'s
-  `ERL_MIN..ERL_MAX` threshold, deliberately. A consumer reading
+  `ERL_MIN..ERL_MAX` threshold, deliberately. A caller reading
   the `Term` sees the same value `erl_call` would have shipped.
 
 - **The improper-list whitespace quirk is reproduced, not
@@ -440,7 +440,7 @@ Load-bearing decisions:
    (deferred above), does it live as a module here or as a
    standalone `erly-ei-print`? Lean: standalone, because the
    direction, oracle, and surface differ. Decide when the
-   `erl_call` CLI consumer reaches its print stage.
+   `erl_call` CLI caller reaches its print stage.
 2. **Map key-order stability.** `erly-etf`'s map encoder
    preserves insertion order; `ei`'s `pmap` does too (it encodes
    keys in source order). The whole oracle is structural

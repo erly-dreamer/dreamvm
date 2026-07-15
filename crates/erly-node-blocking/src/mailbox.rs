@@ -62,7 +62,7 @@ impl MailboxSlot {
 
 /// Handle to a per-pid message queue. Obtained via `Node::subscribe`.
 ///
-/// `Mailbox` is `Send` but not `Sync`: only one consumer drives a mailbox.
+/// `Mailbox` is `Send` but not `Sync`: only one caller drives a mailbox.
 pub struct Mailbox {
     pub(crate) pid: Pid,
     pub(crate) slot: Arc<Mutex<MailboxSlot>>,
@@ -215,7 +215,7 @@ pub(crate) enum EnqueueOutcome {
 /// Manages all per-pid mailbox slots owned by this node.
 ///
 /// Each slot is an `Arc<Mutex<MailboxSlot>>` shared with the `Mailbox` handle
-/// given to the consumer. All operations are O(1) amortised.
+/// given to the caller. All operations are O(1) amortised.
 pub(crate) struct MailboxManager {
     slots: HashMap<Pid, Arc<Mutex<MailboxSlot>>>,
     /// Tracks which pids have `Backpressure` policy and are currently paused

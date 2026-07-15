@@ -204,7 +204,7 @@ pub fn encode_carriers_call(opts: &CarriersOptions) -> RpcEnvelope;
 `erly-instrument-tokio` imports them via `erly_instrument_blocking::_internals`
 so the two clients stay in sync without duplicating encoding logic. They are not
 part of the documented external API but are public by necessity of cross-crate
-sharing. External consumers that want lower-level access to RPC envelope
+sharing. External callers that want lower-level access to RPC envelope
 construction can use them; the `_internals` naming convention signals the
 interface is internal to the capability triplet.
 
@@ -221,15 +221,15 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
   the `block_call` Gleader divergence (see `docs/by-design.md`).
-  Mode-A initiator-only consumers with no `erly-node-blocking` use this
+  Mode-A initiator-only callers with no `erly-node-blocking` use this
   path. This is the only constructor shipping today.
 
 - **Node-bound** (`Node::start_instrument_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025).
-  When a consumer is running a `erly_node_blocking::Node`, the
+  When a caller is running a `erly_node_blocking::Node`, the
   Node-bound constructor borrows a real local pid from the
   Node's `ProcessRegistry`, binds this client to it, and
-  returns the pid to the consumer so they can `recv` on the
+  returns the pid to the caller so they can `recv` on the
   mailbox. Reply routing lands in a real mailbox;
   `group_leader: self_pid` becomes meaningful (IO arrives as
   messages, not silent drops); peer-side
@@ -257,7 +257,7 @@ pub enum InstrumentClientError {
     /// equivalent) and retries.
     NotEnabled { call: &'static str },
     /// `{ok, Term}` reply could not be decoded by `erly-instrument`.
-    /// Wraps the upstream error so the consumer can match on the
+    /// Wraps the upstream error so the caller can match on the
     /// underlying decode failure.
     Decode {
         call: &'static str,
@@ -282,7 +282,7 @@ pub enum InstrumentClientError {
 
 1. **Stateless on the remote.** Neither BIF mutates remote
    state. There is no cleanup RPC; dropping `InstrumentClient`
-   only closes the dist socket. A panicking consumer leaves
+   only closes the dist socket. A panicking caller leaves
    no residue.
 2. **Reentrant in sequence.** Multiple sequential
    `allocations()` / `carriers()` calls on the same
@@ -290,10 +290,10 @@ pub enum InstrumentClientError {
    one-call-per-instance compile-time constraint (unlike
    `erly-trace-blocking`), because there is no in-flight remote
    state to multiplex.
-3. **`NotEnabled` is operational, not fatal.** A consumer
+3. **`NotEnabled` is operational, not fatal.** A caller
    that retries after toggling `+M<S>atags` is the documented
    recovery path. We surface it as a typed variant rather
-   than `UnexpectedReply` so consumers can match on it
+   than `UnexpectedReply` so callers can match on it
    without inspecting the term.
 4. **`NotEnabled` semantics match upstream.** Both BIFs
    return `{error, not_enabled}` when zero allocator
@@ -308,7 +308,7 @@ pub enum InstrumentClientError {
    `erly-instrument` shape -- ends the call but leaves
    `InstrumentClient` usable. The next call starts cleanly.
    Errors at the dist layer (`Adapter`, `Connect`,
-   `NodeDown`) *do* invalidate the connection; the consumer
+   `NodeDown`) *do* invalidate the connection; the caller
    must reconnect.
 6. **No silent option fix-up.** `histogram_start` and
    `histogram_width` are forwarded verbatim. The BIF's own
@@ -324,7 +324,7 @@ pub enum InstrumentClientError {
 ### Out of domain
 
 - **In-place histogram reshaping.** Resampling a returned
-  histogram into different bucket boundaries is consumer
+  histogram into different bucket boundaries is caller
   logic; the typed shape from `erly-instrument` is the
   raw output.
 - **Aggregation across nodes.** "Snapshot allocations on
@@ -333,11 +333,11 @@ pub enum InstrumentClientError {
   stays single-node.
 - **Tagging configuration changes.** Toggling `+M<S>atags`
   requires a node restart -- not something a blocking wrapper
-  can do. A consumer that detects `NotEnabled` reports it;
+  can do. A caller that detects `NotEnabled` reports it;
   this crate does not.
 - **Salsa, async.** ADR 0002 / 0003. Layer 5 (I/O-allowed,
   sync). An async wrapper lands as a sibling adapter when a
-  consumer demands.
+  caller demands.
 - **Logging.** Foundation rule: return data, don't log.
   Diagnostic info is in `InstrumentClientError`.
 
@@ -363,7 +363,7 @@ pub enum InstrumentClientError {
   there is no OTP-faithful way to avoid it. Deferred
   pending a concrete large-allocation-type workload that
   makes the call-site partitioning pattern genuinely
-  unergonomic and whose consumer accepts the time-skew
+  unergonomic and whose caller accepts the time-skew
   explicitly.
 - **`erly-instrument-tokio`.** Async sibling. Planned Wave 4
   work per ADR 0028 / ADR 0029 (the capability triplet); not
@@ -371,13 +371,13 @@ pub enum InstrumentClientError {
 - **Criterion benchmarks.** Per ADR 0015. The hot path is
   per-call ETF decode owned by `erly-etf` and
   `erly-instrument`; the wrapper layer's overhead is one
-  RPC envelope per call. Trigger: a consumer with a
+  RPC envelope per call. Trigger: a caller with a
   high-frequency snapshot workload that pressures wrapper
   overhead.
 - **Per-call read-timeout knob.** v0.1 uses a fixed
   `DEFAULT_RPC_TIMEOUT` (5 seconds) matching erly-trace-blocking.
   *Engineering reason:* the same tuning case applies (slow
-  nodes, large allocator-type sets); lands when a consumer
+  nodes, large allocator-type sets); lands when a caller
   surfaces a workload that needs to deviate.
 - **Validating options before sending.** OTP's BIF guards
   reject out-of-range histogram parameters; we forward and
@@ -385,7 +385,7 @@ pub enum InstrumentClientError {
   the guards client-side risks drift across OTP versions;
   the BIF reply *is* the validation oracle. Lands as a
   cheap struct-method `validate(&self) -> Result<(), _>`
-  if a consumer benefits from the round-trip-free check.
+  if a caller benefits from the round-trip-free check.
 
 ## Definition of done for v0.1
 
@@ -401,7 +401,7 @@ pub enum InstrumentClientError {
   explicit edges to `erly-rpc` (4),
   `erly-erldist-blocking` (5, same-layer per ADR 0009),
   `erly-instrument` (3), `erly-symbols` (1), `erly-etf` (2).
-  No direct dep on `erly-cookie` -- consumers wire it
+  No direct dep on `erly-cookie` -- callers wire it
   themselves (matching erly-trace-blocking).
 - Unit tests:
   - Options -> `instrument:allocations(Opts)` /
@@ -467,7 +467,7 @@ on malformed remote responses).
 - "Don't be embarrassing": a 1-Hz snapshot loop on a
   modestly-sized BEAM (8 schedulers, 30 allocator types)
   delivers without the wrapper becoming the bottleneck.
-- Benchmarks: deferred per ADR 0015. Trigger: a consumer
+- Benchmarks: deferred per ADR 0015. Trigger: a caller
   with a sustained-snapshot workload that pressures
   wrapper overhead.
 
@@ -519,7 +519,7 @@ Std-only plus `erly-symbols`, `erly-etf`,
 `erly-instrument`, `erly-rpc`, `erly-erldist-blocking`,
 and `thiserror`. No tokio, no async-std, no salsa, no
 logging. `Send` (the underlying adapters are `Send`); not
-`Sync` (one consumer per connection, by design).
+`Sync` (one caller per connection, by design).
 
 ## Open questions
 
@@ -557,12 +557,12 @@ logging. `Send` (the underlying adapters are `Send`); not
   invariant exists here.
 - **Connection-owning, not borrowing.** An alternative API
   would be free functions that take `&mut DistConnection`,
-  letting consumers share one connection across multiple
+  letting callers share one connection across multiple
   wrapper crates. v0.1 keeps the connection-owning shape
   for symmetry with erly-trace-blocking (the recurring live-node
   pattern) and to keep the ergonomics simple. A
   shared-connection abstraction earns its place when a
-  consumer surfaces the multi-wrapper composition need
+  caller surfaces the multi-wrapper composition need
   (likely under `erly-cluster` or a similar multi-tool
   caller).
 - **Defaulting via `Option`, not via a `Default` BIF call.**
@@ -583,7 +583,7 @@ logging. `Send` (the underlying adapters are `Send`); not
   The static parser already has a typed-error vocabulary
   (`InvalidShape`, `InvalidCount`, `Etf`, `NotEnabled`,
   ...). Rather than re-type those locally, we propagate the
-  upstream variant in `Decode { source }` so consumers can
+  upstream variant in `Decode { source }` so callers can
   match on the same set of errors regardless of whether
   the source was a saved file or a live snapshot.
 - **Two-step envelope handling.** `erly-instrument`'s
@@ -595,7 +595,7 @@ logging. `Send` (the underlying adapters are `Send`); not
   on the reply:
   - `{error, not_enabled}` -> short-circuit to
     `InstrumentClientError::NotEnabled` (the operationally-
-    expected signal -- consumers want a typed variant
+    expected signal -- callers want a typed variant
     independent of the static parser's shape decisions).
   - Anything that is not a 2-tuple starting with `ok` or
     `error` -> `UnexpectedReply` (catches `{badrpc, _}`
