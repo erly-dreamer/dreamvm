@@ -39,8 +39,8 @@ fn lower_bytes(
     (Arc::new(dm), Arc::new(repr))
 }
 
-/// Loading an intercepted module records the collision for introspection and
-/// the loaded module's out-of-range `-vsn` is recognised as drift.
+/// Committing an intercepted module records the collision for introspection
+/// and the loaded module's out-of-range `-vsn` is recognised as drift.
 #[test]
 fn intercepted_module_load_records_collision_and_detects_drift() {
     let atom_table = AtomTable::default();
@@ -70,12 +70,30 @@ fn intercepted_module_load_records_collision_and_detects_drift() {
         entry.verified_against.provenance
     );
 
-    // Loading the module records the collision for the E3 introspection seam.
+    // Staging and aborting must not claim that native interception is active.
     assert!(
         cs.observed_nif_interceptions().is_empty(),
         "clean before load"
     );
-    cs.load_module(dm, repr);
+    let token = cs
+        .stage_module(Arc::clone(&dm), Arc::clone(&repr), None)
+        .expect("intercepted candidate stages");
+    assert!(
+        cs.observed_nif_interceptions().is_empty(),
+        "a non-callable candidate is not an observed interception"
+    );
+    cs.abort_staged_module(token)
+        .expect("intercepted candidate aborts");
+    assert!(
+        cs.observed_nif_interceptions().is_empty(),
+        "an aborted candidate is not an observed interception"
+    );
+
+    let token = cs
+        .stage_module(dm, repr, None)
+        .expect("intercepted candidate can be staged again");
+    cs.commit_staged_module(token)
+        .expect("intercepted candidate commits");
     assert!(
         cs.observed_nif_interceptions().contains("zstd"),
         "the interception must be recorded once the module commits"

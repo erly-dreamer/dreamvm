@@ -1,13 +1,11 @@
-//! `erts_code_purger` equivalent: soft/hard purge state management.
+//! Finalization helpers for purge and `on_load` operations.
 //!
 //! # What this module is
 //!
-//! The Rust equivalent of OTP's `erts_code_purger` system process
-//! (`erts/preloaded/src/erts_code_purger.erl`). In OTP, `erts_code_purger`
-//! is a dedicated gen_server-like system process that serializes all purge
-//! requests. DREAM implements the same protocol as a synchronous sub-module
-//! within `dreamvm-code-server` at v0.3 (no separate process; the scheduler
-//! calls purge operations directly).
+//! OTP's `erts_code_purger` system process serializes purge and `on_load`
+//! finalization requests. DREAM keeps the process-aware frame scan in
+//! `dreamvm-interp`, where process stacks are available, and keeps the
+//! decision-free registry transitions in this crate.
 //!
 //! # Protocol (OTP source: `erts_code_purger.erl:91-176`)
 //!
@@ -25,9 +23,9 @@
 //!    finalizes an on_load transaction; if `Keep = false`, purges the
 //!    on_load staging version.
 //!
-//! DREAM v0.3 implements all three protocol flows synchronously in
-//! `PurgerState`. The process-communication layer (gen_server messaging)
-//! is absent at v0.3 because the code server is single-threaded.
+//! `PurgerState` provides the `on_load` finalization seam. The interpreter's
+//! purge coordinator uses [`crate::registry::CodeServer::remove_old`] and
+//! [`crate::registry::kill_pids_in_old`] after completing its frame scan.
 //!
 //! # On_load finish semantics (OTP: `code_server.erl:1360`)
 //!
@@ -42,7 +40,7 @@
 
 use erly_symbols::Atom;
 
-use crate::registry::CodeServer;
+use crate::registry::{CodeServer, PendingModuleError, StagedModuleToken};
 
 // ---------------------------------------------------------------------------
 // PurgeOutcome
@@ -121,14 +119,12 @@ pub enum OnLoadResult {
 
 /// The `erts_code_purger` equivalent: serialized purge state.
 ///
-/// At v0.3 this is a zero-field unit struct because all purge state is
-/// managed by `CodeServer` directly. `PurgerState` exists as a named
-/// abstraction to match the OTP protocol shape and to house the
-/// `finish_after_on_load` operation. Future versions (v0.4+, when the
-/// purger may become a dedicated process) will add state here.
+/// This is currently a zero-field type because `CodeServer` owns the generation
+/// state. Keeping the named type makes the OTP protocol boundary explicit and
+/// gives hook coordinators one place to finalize staged loads.
 ///
 /// OTP source: `erts_code_purger.erl:36` -- `loop/1` entry point for the
-/// system process. DREAM v0.3 implements the same protocol synchronously.
+/// system process.
 #[derive(Debug, Default)]
 pub struct PurgerState;
 
@@ -141,58 +137,69 @@ impl PurgerState {
     // `purge` / `soft_purge` are NOT served here any more. The live-frame scan
     // that decides them needs each process's layer-7 frames (reachable only at
     // the interpreter layer), so the orchestration lives in `dreamvm-interp`'s
-    // `try_purge_orchestrate` (observability O4d): it fans a real
+    // `try_purge_orchestrate`: it fans a real
     // `check_process_code` scan out to every process, collects the verdicts,
     // and drives the registry's decision-free primitives
     // (`CodeServer::remove_old` / `kill_pids_in_old`). The old `PurgerState`
-    // arms here delegated to a `spawn_intent` proxy that was a FALSE NEGATIVE.
+    // arms here used a `spawn_intent` proxy that missed running processes.
     // `PurgerState` retains only the on_load-finish protocol below.
 
-    /// Finish an on_load transaction.
+    /// Finish a staged `on_load` transaction.
     ///
-    /// If `result == OnLoadResult::Ok`, the module stays as current (already
-    /// installed during load). If `result == OnLoadResult::Fail(_)`, the
-    /// rollback follows OTP semantics (code_server.erl:1360,
-    /// erts_code_purger.erl:166):
-    ///
-    /// - If an `old` generation exists, it was the previous `curr` before this
-    ///   load. Restore it: move `old` back to `curr`, clear `old`. The module
-    ///   remains callable from the previous version.
-    /// - If there is no `old` (first-ever load for this module), clear `curr`
-    ///   so the module is `undef`. A load that never succeeded leaves nothing
-    ///   callable.
+    /// A successful result commits the pending candidate. A failed result
+    /// aborts it, leaving the previous current generation untouched; a failed
+    /// first load therefore leaves the module unavailable.
     ///
     /// OTP source: `erts_code_purger.erl:166` -- `do_finish_after_on_load/3`:
     /// calls `erlang:finish_after_on_load(Mod, Keep)` and conditionally purges
-    /// the staging version. On the C side, the previous version stays current
-    /// while the on_load version is in the staging slot; on Keep=false, the
-    /// staging slot is discarded and the previous version remains active. DREAM
-    /// models the same invariant by tracking old explicitly and restoring it.
+    /// the staging version. The previous version stays current while the hook
+    /// runs; on Keep=false, only the staging slot is discarded.
     ///
-    /// Returns the `OnLoadResult` for the caller to propagate errors.
+    /// The token is consumed and checked against both the code-server instance
+    /// and candidate generation. A late result from an earlier hook therefore
+    /// cannot finalize a replacement candidate for the same module.
+    pub fn finish_staged_after_on_load(
+        &self,
+        token: StagedModuleToken,
+        result: OnLoadResult,
+        code_server: &mut CodeServer,
+    ) -> Result<OnLoadResult, PendingModuleError> {
+        match &result {
+            OnLoadResult::Ok => {
+                code_server.commit_staged_module(token)?;
+            }
+            OnLoadResult::Fail(_) => {
+                code_server.abort_staged_module(token)?;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Finalize an immediately committed legacy load.
+    ///
+    /// Existing scheduler and interpreter callers use `load_module` before the
+    /// hook runs. This compatibility operation preserves their rollback until
+    /// they migrate to [`Self::finish_staged_after_on_load`]. It never finalizes
+    /// a pending candidate by module name because that would let a late result
+    /// claim a newer candidate without its token.
     pub fn finish_after_on_load(
         &self,
         module_name: &Atom,
         result: OnLoadResult,
         code_server: &mut CodeServer,
     ) -> OnLoadResult {
+        if code_server.pending_module(module_name).is_some() {
+            tracing::error!(
+                module = module_name.as_str(),
+                "refusing to finalize a pending on_load candidate without its token"
+            );
+            return result;
+        }
         match &result {
-            OnLoadResult::Ok => {
-                // Module is kept; nothing to do here.
-                // Clear repr_old / source_path_old since the on_load succeeded
-                // and the old generation will be purged in normal course.
-                if let Some(entry) = code_server.entry_mut(module_name) {
-                    entry.repr_old = None;
-                    entry.source_path_old = None;
-                }
-            }
+            OnLoadResult::Ok => {}
             OnLoadResult::Fail(_) => {
                 // Rollback: discard the failed curr. If old exists, restore it
                 // to curr so the previous version stays callable.
-                //
-                // Post-mortem #2: also restore repr_old -> repr so that
-                // module_info(attributes) queries against the restored version
-                // return the correct data rather than None.
                 //
                 // OTP: `code_server.erl:1360` -- on Keep=false the old version
                 // stays current; `module_info/0` must reflect the old version.
@@ -223,7 +230,8 @@ impl PurgerState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{CodeServer, LoadResult};
+    use crate::registry::{CodeServer, LoadResult, LoadedFilename, PendingModuleError};
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
@@ -290,7 +298,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Registry purge primitives (the O4d decision-free legs)
+    // Registry purge primitives
     // -----------------------------------------------------------------------
     //
     // The purge DECISION (which processes hold a live frame in the old
@@ -353,11 +361,69 @@ mod tests {
         let purger = PurgerState::new();
         let mut cs = CodeServer::new();
         let (dm, repr) = make_module("m");
-        let load_result = cs.load_module(dm, repr);
-        assert_eq!(load_result, LoadResult::Loaded);
-        let r = purger.finish_after_on_load(&make_atom("m"), OnLoadResult::Ok, &mut cs);
+        let token = cs.stage_module(dm, repr, None).expect("candidate stages");
+        assert!(!cs.is_loaded(&make_atom("m")));
+        let r = purger
+            .finish_staged_after_on_load(token, OnLoadResult::Ok, &mut cs)
+            .expect("the owning token commits its candidate");
         assert_eq!(r, OnLoadResult::Ok);
         assert!(cs.is_loaded(&make_atom("m")));
+    }
+
+    #[test]
+    fn staged_upgrade_commits_code_repr_and_source_as_one_generation() {
+        let purger = PurgerState::new();
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
+        let new_path = LoadedFilename::Atom("cover_compiled".to_owned());
+
+        let (old, old_repr) = make_module("m");
+        let old_ptr = Arc::clone(&old);
+        let old_repr_ptr = Arc::clone(&old_repr);
+        cs.load_module(old, old_repr);
+        cs.set_loaded_filename(&name, old_path.clone());
+
+        let (candidate, candidate_repr) = make_module("m");
+        let candidate_ptr = Arc::clone(&candidate);
+        let candidate_repr_ptr = Arc::clone(&candidate_repr);
+        let token = cs
+            .stage_module(candidate, candidate_repr, Some(new_path.clone()))
+            .expect("upgrade candidate stages");
+        purger
+            .finish_staged_after_on_load(token, OnLoadResult::Ok, &mut cs)
+            .expect("successful hook commits candidate");
+
+        let entry = cs.entry(&name).expect("committed module is registered");
+        assert!(Arc::ptr_eq(entry.curr.as_ref().unwrap(), &candidate_ptr));
+        assert!(Arc::ptr_eq(
+            entry.repr.as_ref().unwrap(),
+            &candidate_repr_ptr
+        ));
+        assert_eq!(entry.source_path.as_ref(), Some(&new_path));
+        assert!(Arc::ptr_eq(entry.old.as_ref().unwrap(), &old_ptr));
+        assert!(Arc::ptr_eq(entry.repr_old.as_ref().unwrap(), &old_repr_ptr));
+        assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
+    }
+
+    #[test]
+    fn staged_finish_rejects_a_token_from_another_code_server() {
+        let purger = PurgerState::new();
+        let mut owner = CodeServer::new();
+        let mut other = CodeServer::new();
+        let (dm, repr) = make_module("m");
+        let token = owner
+            .stage_module(dm, repr, None)
+            .expect("candidate stages in its owning code server");
+
+        assert_eq!(
+            purger.finish_staged_after_on_load(token, OnLoadResult::Ok, &mut other),
+            Err(PendingModuleError::StaleCandidate {
+                module: make_atom("m")
+            })
+        );
+        assert!(owner.pending_module(&make_atom("m")).is_some());
+        assert!(!other.is_loaded(&make_atom("m")));
     }
 
     #[test]
@@ -365,14 +431,60 @@ mod tests {
         let purger = PurgerState::new();
         let mut cs = CodeServer::new();
         let (dm, repr) = make_module("m");
-        cs.load_module(dm, repr);
-        let r = purger.finish_after_on_load(
-            &make_atom("m"),
-            OnLoadResult::Fail("bad_return".to_string()),
-            &mut cs,
-        );
+        let token = cs.stage_module(dm, repr, None).expect("candidate stages");
+        let r = purger
+            .finish_staged_after_on_load(
+                token,
+                OnLoadResult::Fail("bad_return".to_string()),
+                &mut cs,
+            )
+            .expect("the owning token aborts its candidate");
         assert!(matches!(r, OnLoadResult::Fail(_)));
         assert!(!cs.is_loaded(&make_atom("m")));
+    }
+
+    #[test]
+    fn legacy_finish_rolls_back_an_immediately_committed_upgrade() {
+        let purger = PurgerState::new();
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
+
+        let (old, old_repr) = make_module("m");
+        let old_ptr = Arc::clone(&old);
+        let old_repr_ptr = Arc::clone(&old_repr);
+        cs.load_module(old, old_repr);
+        cs.set_loaded_filename(&name, old_path.clone());
+        let (rejected, rejected_repr) = make_module("m");
+        assert_eq!(
+            cs.load_module(rejected, rejected_repr),
+            LoadResult::Upgraded
+        );
+
+        let result =
+            purger.finish_after_on_load(&name, OnLoadResult::Fail("bad".to_owned()), &mut cs);
+        assert!(matches!(result, OnLoadResult::Fail(_)));
+        let entry = cs.entry(&name).expect("previous module remains registered");
+        assert!(Arc::ptr_eq(entry.curr.as_ref().unwrap(), &old_ptr));
+        assert!(Arc::ptr_eq(entry.repr.as_ref().unwrap(), &old_repr_ptr));
+        assert_eq!(entry.source_path.as_ref(), Some(&old_path));
+        assert!(entry.old.is_none());
+    }
+
+    #[test]
+    fn legacy_finish_never_finalizes_a_pending_candidate_by_name() {
+        let purger = PurgerState::new();
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let (dm, repr) = make_module("m");
+        let _token = cs.stage_module(dm, repr, None).expect("candidate stages");
+
+        assert_eq!(
+            purger.finish_after_on_load(&name, OnLoadResult::Ok, &mut cs),
+            OnLoadResult::Ok
+        );
+        assert!(cs.pending_module(&name).is_some());
+        assert!(!cs.is_loaded(&name));
     }
 
     // -----------------------------------------------------------------------
@@ -395,14 +507,22 @@ mod tests {
         let r1 = cs.load_module(dm1.clone(), repr1);
         assert_eq!(r1, LoadResult::Loaded);
 
-        // Load v2 (promotes v1 to old, v2 becomes curr).
+        // Stage v2. v1 remains current and there is no old generation yet.
         let (dm2, repr2) = make_module("m");
-        let r2 = cs.load_module(dm2, repr2);
-        assert_eq!(r2, LoadResult::Upgraded);
+        let token = cs
+            .stage_module(dm2, repr2, None)
+            .expect("upgrade candidate stages");
+        assert!(Arc::ptr_eq(
+            cs.lookup_current(&make_atom("m")).as_ref().unwrap(),
+            &dm1
+        ));
+        assert!(!cs.has_old_code(&make_atom("m")));
 
         // Simulate on_load Fail for v2.
         let fail = OnLoadResult::Fail("bad".to_string());
-        let r = purger.finish_after_on_load(&make_atom("m"), fail, &mut cs);
+        let r = purger
+            .finish_staged_after_on_load(token, fail, &mut cs)
+            .expect("failed hook aborts its candidate");
         assert!(matches!(r, OnLoadResult::Fail(_)));
 
         // v1 must be restored as curr; the module is still callable.
@@ -432,14 +552,17 @@ mod tests {
         let purger = PurgerState::new();
         let mut cs = CodeServer::new();
 
-        // Load v1 (first ever load).
+        // Stage v1 as a first load without making it current.
         let (dm, repr) = make_module("m");
-        let r = cs.load_module(dm, repr);
-        assert_eq!(r, LoadResult::Loaded);
+        let token = cs
+            .stage_module(dm, repr, None)
+            .expect("first-load candidate stages");
 
         // Simulate on_load Fail with no previous version.
         let fail = OnLoadResult::Fail("bad".to_string());
-        purger.finish_after_on_load(&make_atom("m"), fail, &mut cs);
+        purger
+            .finish_staged_after_on_load(token, fail, &mut cs)
+            .expect("failed hook aborts first-load candidate");
 
         // Module must be undef (no curr).
         assert!(
@@ -448,13 +571,8 @@ mod tests {
         );
     }
 
-    /// Post-mortem #2 regression: on_load rollback must restore `repr` to the
-    /// old version's representation so module_info queries return correct data.
-    ///
-    /// Before the fix, `finish_after_on_load` cleared `repr = None` but only
-    /// restored `curr` from `old`; the repr field was left as `None`, causing
-    /// `module_info(attributes)` to return wrong / empty results on the restored
-    /// version.
+    /// `on_load` rollback restores the representation alongside the executable
+    /// module so `module_info` queries describe the active generation.
     #[test]
     fn on_load_fail_restores_repr_alongside_curr() {
         let purger = PurgerState::new();
@@ -465,25 +583,17 @@ mod tests {
         let repr1_ptr = Arc::clone(&repr1);
         cs.load_module(dm1, repr1);
 
-        // Load v2 (promotes v1 to old, v2 becomes curr).
+        // Stage v2 while v1 remains current.
         let (dm2, repr2) = make_module("m");
-        cs.load_module(dm2, repr2);
-
-        // repr_old should now point to v1's repr.
-        {
-            let entry = cs.entry(&make_atom("m")).unwrap();
-            assert!(
-                entry.repr_old.is_some(),
-                "repr_old must be set after upgrade to preserve old generation repr"
-            );
-        }
+        let token = cs
+            .stage_module(dm2, repr2, None)
+            .expect("upgrade candidate stages");
+        assert!(cs.entry(&make_atom("m")).unwrap().repr_old.is_none());
 
         // Simulate on_load Fail for v2.
-        purger.finish_after_on_load(
-            &make_atom("m"),
-            OnLoadResult::Fail("bad".to_string()),
-            &mut cs,
-        );
+        purger
+            .finish_staged_after_on_load(token, OnLoadResult::Fail("bad".to_string()), &mut cs)
+            .expect("failed hook aborts candidate");
 
         // After rollback, curr repr must match v1's repr (same Arc pointer).
         let entry = cs.entry(&make_atom("m")).unwrap();

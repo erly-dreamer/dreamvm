@@ -1,5 +1,5 @@
-//! `dreamvm-code-server`: two-version module model, soft/hard purge,
-//! on_load hook, boot-script interpreter, erts_code_purger equivalent.
+//! `dreamvm-code-server`: module generations, code paths, embedded resources,
+//! and the code-management half of purge and `on_load`.
 //!
 //! # What this crate is
 //!
@@ -15,10 +15,13 @@
 //! - *current*: the active version, used for new calls.
 //! - *old*: the previous version, retained until no process is executing it.
 //!
-//! When a new module version is loaded, the previous current becomes old.
-//! If there was already an old version (and it had running processes), the
-//! load fails with `not_purged`. Loading always succeeds if old is absent
-//! or if old has no running processes.
+//! A replacement can first be staged as a non-callable pending candidate. The
+//! previous current stays active while its `on_load` function runs. Success
+//! commits the candidate and moves the previous current to old; failure drops
+//! the candidate. An opaque, non-cloneable token binds finalization to the
+//! exact candidate, so a late hook result cannot affect a newer load. The
+//! immediate [`registry::CodeServer::load_module`] API remains available for
+//! callers that do not need a hook transaction.
 //!
 //! OTP source: `code_server.erl::load_code` -- the "prepare_old" path.
 //!
@@ -38,13 +41,14 @@
 //!
 //! ## on_load hook
 //!
-//! This crate *detects* the `on_load` function in a loaded module
+//! This crate *detects* the `on_load` function in a candidate module
 //! ([`registry::CodeServer::on_load_function`]) and finalizes the
 //! commit-or-rollback decision after the hook runs
-//! ([`purger::PurgerState::finish_after_on_load`]). The hook is staged before
-//! the module becomes callable; if it returns `ok` the new generation is kept,
-//! otherwise the previous generation is restored (or the module is left
-//! `undef` on a fresh load). The side-effecting *execution* of the hook
+//! ([`purger::PurgerState::finish_staged_after_on_load`]). The hook is staged
+//! before the module becomes callable; if it returns `ok` the candidate is
+//! committed, otherwise it is discarded and the previous generation never
+//! moved (or the module stays `undef` on a fresh load). The side-effecting
+//! *execution* of the hook
 //! (spawning the process that calls the `on_load` function and awaiting its
 //! result) lives in the scheduler run loop (`dreamvm-sched`), which drives the
 //! detection + finalization seam this crate exposes.
@@ -109,7 +113,8 @@ pub use embedded::{
 pub use purger::{OnLoadResult, PurgerState};
 pub use registry::{
     CodeServer, CodeServerError, EnsureLoaded, LoadResult, LoadedFilename, ModuleEntry,
-    ModuleGeneration, ModuleSnapshot, RollbackResult, kill_pids_in_old,
+    ModuleGeneration, ModuleSnapshot, PendingModule, PendingModuleError, RollbackResult,
+    StageModuleError, StagedModuleToken, kill_pids_in_old,
 };
 pub use runtime_bundle::{
     RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,

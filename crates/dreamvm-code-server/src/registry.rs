@@ -1,34 +1,35 @@
-//! Two-version module registry: `curr` + `old` generations per module.
+//! Module registry with current, old, and non-callable pending generations.
 //!
 //! # Design
 //!
-//! Each registered module has at most two versions:
+//! Each registered module has at most two callable generations and one pending
+//! candidate:
 //! - `curr` (current): the version used for new calls.
 //! - `old`:  the previous version, retained while any process has frames in it.
+//! - `pending`: a replacement awaiting its `on_load` result.
 //!
-//! When a new version is loaded:
-//! 1. If there is no existing `curr`, install as `curr` directly.
-//! 2. If there is a `curr` and no `old`, promote `curr` -> `old`, install new as `curr`.
-//! 3. If there is both a `curr` and an `old`, the load fails with `not_purged`
-//!    (the old version must be purged first).
+//! Staging never changes the callable generations. A successful hook commits
+//! the complete candidate, moving `curr` to `old` when necessary. A failed hook
+//! drops only the candidate. If `old` or `pending` is occupied, staging is
+//! rejected without changing any generation. [`CodeServer::load_module`] keeps
+//! the older immediate stage-and-commit behavior for callers without a hook
+//! transaction.
 //!
 //! OTP source: `lib/kernel/src/code_server.erl` -- `load_code/4` and
 //! `prepare_old/2`. The "not_purged" failure is returned by `code:load_file/1`
 //! when the old generation is still occupied.
 //!
-//! # Process-stack scanning (real live-frame scan -- observability O4d)
+//! # Process-stack scanning
 //!
-//! Deciding which processes hold live frames in the OLD instance of a module
-//! is the load-bearing step of `soft_purge` / `purge`. It cannot be answered
+//! Deciding which processes hold live frames in the old instance of a module
+//! is the key step in `soft_purge` and `purge`. It cannot be answered
 //! from `ProcessTable` alone: a process's live frames (`call_stack`,
 //! `cur_module`) are part of its layer-7 `ProcessImpl`, reachable only when the
-//! interpreter runs that process's own slot. So the scan is **self-served at
-//! the interpreter layer**: the purge orchestrator in `dreamvm-interp`
-//! (`try_purge_orchestrate`) fans a `check_process_code` `is_CP` frame scan out
-//! to every process (the O4d introspection-substrate request -- a per-process
-//! BOOLEAN op), traps, and collects the verdicts. A frame is "in the old
-//! instance" iff its module `Arc<DreamModule>` is `Arc::ptr_eq` to the code
-//! server's `entry.old` generation -- the DREAM analogue of OTP's
+//! interpreter runs that process's slot. The purge orchestrator in
+//! `dreamvm-interp` therefore asks every process to perform a
+//! `check_process_code` frame scan, traps, and collects the results. A frame is
+//! in the old instance when its module `Arc<DreamModule>` is `Arc::ptr_eq` to
+//! the code server's `entry.old` generation—the DREAM analogue of OTP's
 //! `ErtsInArea(cp_val(*sp), mod_start, mod_size)` (`beam_bif_load.c:1175`).
 //!
 //! Once the orchestrator has the real set, it drives the registry's
@@ -36,19 +37,13 @@
 //! generation) and [`kill_pids_in_old`] (signal the holders for a hard purge).
 //! `soft_purge` refuses (`false`) iff any process holds a live old frame --
 //! OTP's contract (verified on OTP 29.0.1).
-//!
-//! This RESOLVES the prior FALSE NEGATIVE: the registry used to proxy the scan
-//! with each process's `spawn_intent` module atom, but the scheduler clears
-//! `spawn_intent` the moment a process starts running, so a long-running
-//! process executing old code was invisible -- `soft_purge` wrongly returned
-//! `true` and dropped the old generation while live old-code frames still
-//! existed (silently breaking Phoenix rolling reload). OTP source:
-//! `erts_code_purger.erl::check_proc_code/4` (`:186-245`) + the CPC system task
-//! (`erl_process.c` / `beam_bif_load.c::check_process_code`).
+//! OTP source: `erts_code_purger.erl::check_proc_code/4` and the CPC system task
+//! in `erl_process.c` / `beam_bif_load.c::check_process_code`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::ModuleRepr;
@@ -114,10 +109,76 @@ impl LoadedFilename {
 }
 
 // ---------------------------------------------------------------------------
+// PendingModule
+// ---------------------------------------------------------------------------
+
+/// A module generation staged for `on_load` validation but not yet callable.
+///
+/// The executable module, loader representation, and loaded filename stay in
+/// one value so committing cannot publish a generation with mismatched
+/// metadata. A pending module is visible only through
+/// [`CodeServer::pending_module`]; current-module lookup and loaded-state
+/// reporting deliberately ignore it.
+#[derive(Debug, Clone)]
+pub struct PendingModule {
+    module: Arc<DreamModule>,
+    repr: Arc<ModuleRepr>,
+    source_path: Option<LoadedFilename>,
+    generation: u64,
+}
+
+impl PendingModule {
+    /// The executable candidate. Clone the `Arc` when a hook runner needs to
+    /// execute it without making the candidate current.
+    pub fn module(&self) -> &Arc<DreamModule> {
+        &self.module
+    }
+
+    /// The candidate's raw loader representation.
+    pub fn repr(&self) -> &Arc<ModuleRepr> {
+        &self.repr
+    }
+
+    /// The candidate's loaded-from filename, preserving path-versus-atom type.
+    pub fn source_path(&self) -> Option<&LoadedFilename> {
+        self.source_path.as_ref()
+    }
+}
+
+/// Exclusive authority to finalize one staged candidate.
+///
+/// Tokens are intentionally non-`Clone`: the load coordinator transfers the
+/// one finalization capability to the `on_load` transaction. A token is scoped
+/// to its originating code server and candidate generation, so a late result
+/// from an aborted candidate cannot commit or abort a newer candidate for the
+/// same module.
+#[must_use = "a staged candidate remains pending until its token is committed or aborted"]
+pub struct StagedModuleToken {
+    module: Atom,
+    code_server_id: u64,
+    generation: u64,
+}
+
+impl StagedModuleToken {
+    /// Module whose candidate this token owns.
+    pub fn module(&self) -> &Atom {
+        &self.module
+    }
+}
+
+impl std::fmt::Debug for StagedModuleToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedModuleToken")
+            .field("module", &self.module)
+            .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ModuleEntry
 // ---------------------------------------------------------------------------
 
-/// A single registered module entry: both generations.
+/// A registered module's callable generations and pending candidate.
 ///
 /// At most one `curr` and one `old` may exist simultaneously.
 /// The `Arc<DreamModule>` allows the code server and the interpreter
@@ -140,9 +201,6 @@ pub struct ModuleEntry {
     /// `old` is purged. Restored to `repr` on `on_load` rollback so that
     /// `module_info` queries against the restored version remain correct.
     ///
-    /// Post-mortem #2: `repr` was a single slot that was always overwritten on
-    /// load. When `on_load` fails and the old version is restored, `repr` now
-    /// correctly reflects the old version's representation.
     pub repr_old: Option<Arc<ModuleRepr>>,
     /// The loaded-from filename for the current generation.
     ///
@@ -165,6 +223,11 @@ pub struct ModuleEntry {
     /// while running the older code -- the active generation and the reported
     /// filename diverge.
     pub source_path_old: Option<LoadedFilename>,
+    /// Candidate generation awaiting an `on_load` decision.
+    ///
+    /// Kept private so callers cannot publish or discard a candidate without
+    /// using the code server's stage/commit/abort transaction.
+    pending: Option<PendingModule>,
 }
 
 impl ModuleEntry {
@@ -177,6 +240,7 @@ impl ModuleEntry {
             repr_old: None,
             source_path: None,
             source_path_old: None,
+            pending: None,
         }
     }
 }
@@ -195,26 +259,60 @@ pub enum LoadResult {
     /// The caller should consider running `soft_purge` on the old version
     /// when the old generation is no longer needed.
     Upgraded,
-    /// Load rejected: an `old` generation already exists and must be purged
-    /// before another load is accepted.
+    /// Immediate load rejected because an `old` generation or pending
+    /// candidate already occupies its slot.
     ///
-    /// OTP: `code_server.erl` returns `{error, not_purged}` in this case.
+    /// OTP's occupied-old case is `{error, not_purged}`. The compatibility API
+    /// uses the same result while a staged transaction is in progress.
     NotPurged,
+}
+
+/// Why [`CodeServer::stage_module`] rejected a candidate.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum StageModuleError {
+    /// The old generation is still resident and must be purged first.
+    #[error("old generation for module {module} has not been purged")]
+    NotPurged {
+        /// Module whose old slot is occupied.
+        module: Atom,
+    },
+    /// Another candidate is already awaiting an `on_load` decision.
+    #[error("module {module} already has a pending candidate")]
+    PendingCandidate {
+        /// Module whose pending slot is occupied.
+        module: Atom,
+    },
+}
+
+/// A staged-module token could not finalize its candidate.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum PendingModuleError {
+    /// The module no longer has any staged candidate.
+    #[error("module {module} has no pending candidate")]
+    NoCandidate {
+        /// Module with no staged candidate.
+        module: Atom,
+    },
+    /// The token belongs to another code server or an earlier candidate.
+    #[error("staged-candidate token for module {module} is stale")]
+    StaleCandidate {
+        /// Module whose current candidate the token does not own.
+        module: Atom,
+    },
 }
 
 // ---------------------------------------------------------------------------
 // RollbackResult
 // ---------------------------------------------------------------------------
 
-/// Outcome of [`CodeServer::rollback_to_old`] -- re-promoting the prior
-/// generation after a hot reload must be undone (the D3 reverse 2PC).
+/// Outcome of [`CodeServer::rollback_to_old`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RollbackResult {
     /// An `old` generation existed and was re-promoted to `curr`. The current
     /// (rolled-back) version was discarded.
     RolledBack,
     /// No `old` generation existed to roll back to (fresh first load, or the
-    /// old generation was already purged). Nothing was changed; the caller MUST
+    /// old generation was already purged). Nothing was changed; the caller must
     /// treat this as a failed rollback rather than silently proceeding.
     NoPriorGeneration,
 }
@@ -341,7 +439,9 @@ pub struct ModuleSnapshot {
 // CodeServer
 // ---------------------------------------------------------------------------
 
-/// The DREAM code server: runtime module registry with two-version model.
+static NEXT_CODE_SERVER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The DREAM code server: current/old module registry with pending candidates.
 ///
 /// # Concurrency
 ///
@@ -369,10 +469,17 @@ pub struct ModuleSnapshot {
 /// reference, so the module stays alive until the last live frame drops its
 /// `Arc` -- no use-after-free of code a thread is still running.
 pub struct CodeServer {
-    /// Map from module name atom to entry (curr + old).
+    /// Map from module name atom to entry (current + old + pending).
     ///
     /// O(1) lookup per the performance budget in the scope doc.
     modules: HashMap<Atom, ModuleEntry>,
+
+    /// Identity that prevents a token minted by another VM's code server from
+    /// finalizing this server's candidate.
+    code_server_id: u64,
+
+    /// Monotonic candidate generation within this code server.
+    next_pending_generation: u64,
 
     /// The set of modules flagged sticky.
     ///
@@ -402,13 +509,12 @@ pub struct CodeServer {
     /// OTP 29.
     preloaded_set: HashSet<Atom>,
 
-    /// The Tier-0 NIF-package interceptions observed at load, keyed by package
+    /// The native NIF-package interceptions observed at load, keyed by package
     /// (`crate::nif_interception::NifInterception::package`).
     ///
-    /// Populated by [`CodeServer::load_module`] when an intercepted module's
-    /// `.beam` commits: the interception is announced once and recorded here
-    /// for introspection (the E3 `dreamvm:native_info` read seam,
-    /// [`CodeServer::observed_nif_interceptions`]).
+    /// Populated when an intercepted module's `.beam` commits: the
+    /// interception is announced once and recorded here for introspection via
+    /// [`CodeServer::observed_nif_interceptions`].
     observed_nif_interceptions: HashSet<&'static str>,
 }
 
@@ -418,6 +524,8 @@ impl CodeServer {
         crate::nif_interception::validate().expect("invalid link-time NIF interception registry");
         Self {
             modules: HashMap::new(),
+            code_server_id: NEXT_CODE_SERVER_ID.fetch_add(1, Ordering::Relaxed),
+            next_pending_generation: 1,
             sticky_modules: HashSet::new(),
             preloaded_set: HashSet::new(),
             observed_nif_interceptions: HashSet::new(),
@@ -428,63 +536,182 @@ impl CodeServer {
     // Module loading
     // -----------------------------------------------------------------------
 
-    /// Load a `DreamModule` + `ModuleRepr` pair into the code server.
+    /// Stage a candidate generation without changing the callable module.
     ///
-    /// Implements the OTP two-version protocol:
+    /// A module may have one pending candidate. Staging is accepted only when
+    /// both the old and pending slots are free; rejection leaves the current
+    /// generation and any existing candidate untouched. `source_path` travels
+    /// with the candidate so commit publishes executable code, loader metadata,
+    /// and filename as one generation.
+    pub fn stage_module(
+        &mut self,
+        module: Arc<DreamModule>,
+        repr: Arc<ModuleRepr>,
+        source_path: Option<LoadedFilename>,
+    ) -> Result<StagedModuleToken, StageModuleError> {
+        let name = repr.name.clone();
+        if let Some(entry) = self.modules.get(&name) {
+            if entry.pending.is_some() {
+                return Err(StageModuleError::PendingCandidate { module: name });
+            }
+            if entry.old.is_some() {
+                return Err(StageModuleError::NotPurged { module: name });
+            }
+        }
+        let generation = self.next_pending_generation;
+        self.next_pending_generation = self
+            .next_pending_generation
+            .checked_add(1)
+            .expect("staged-module generation space exhausted");
+        let entry = self
+            .modules
+            .entry(name.clone())
+            .or_insert_with(|| ModuleEntry::new(name.clone()));
+        entry.pending = Some(PendingModule {
+            module,
+            repr,
+            source_path,
+            generation,
+        });
+        Ok(StagedModuleToken {
+            module: name,
+            code_server_id: self.code_server_id,
+            generation,
+        })
+    }
+
+    /// Return the candidate awaiting an `on_load` decision for `name`.
+    ///
+    /// This lookup is intentionally separate from [`Self::lookup_current`]: a
+    /// pending candidate is not callable and does not make `is_loaded` true.
+    pub fn pending_module(&self, name: &Atom) -> Option<&PendingModule> {
+        self.modules.get(name)?.pending.as_ref()
+    }
+
+    /// Commit the token's staged candidate as one atomic generation transition.
+    ///
+    /// With no current generation this is a first load. Otherwise the complete
+    /// current generation moves to old before the complete candidate becomes
+    /// current. NIF interception is recorded here, never at stage time.
+    pub fn commit_staged_module(
+        &mut self,
+        token: StagedModuleToken,
+    ) -> Result<LoadResult, PendingModuleError> {
+        let name = token.module;
+        if token.code_server_id != self.code_server_id {
+            return Err(PendingModuleError::StaleCandidate { module: name });
+        }
+        let (result, interception_module, attributes) = {
+            let entry =
+                self.modules
+                    .get_mut(&name)
+                    .ok_or_else(|| PendingModuleError::NoCandidate {
+                        module: name.clone(),
+                    })?;
+            let pending =
+                entry
+                    .pending
+                    .as_ref()
+                    .ok_or_else(|| PendingModuleError::NoCandidate {
+                        module: name.clone(),
+                    })?;
+            if pending.generation != token.generation {
+                return Err(PendingModuleError::StaleCandidate {
+                    module: name.clone(),
+                });
+            }
+            let candidate = entry.pending.take().expect("candidate was just observed");
+
+            let result = if entry.curr.is_some() {
+                debug_assert!(entry.old.is_none(), "stage rejects an occupied old slot");
+                entry.old = entry.curr.take();
+                entry.repr_old = entry.repr.take();
+                entry.source_path_old = entry.source_path.take();
+                LoadResult::Upgraded
+            } else {
+                LoadResult::Loaded
+            };
+            let interception_module = candidate.repr.name.as_str().to_owned();
+            let attributes = candidate.module.metadata.attributes.clone();
+            entry.curr = Some(candidate.module);
+            entry.repr = Some(candidate.repr);
+            entry.source_path = candidate.source_path;
+            (result, interception_module, attributes)
+        };
+
+        self.note_nif_interception(
+            &interception_module,
+            attributes.as_ref().map(|attributes| attributes.as_term()),
+        );
+        Ok(result)
+    }
+
+    /// Discard the token's staged candidate without changing current or old code.
+    ///
+    /// Aborting a first load removes the otherwise-empty registry entry, so it
+    /// remains absent from current lookup and registry enumeration.
+    pub fn abort_staged_module(
+        &mut self,
+        token: StagedModuleToken,
+    ) -> Result<(), PendingModuleError> {
+        let name = token.module;
+        if token.code_server_id != self.code_server_id {
+            return Err(PendingModuleError::StaleCandidate { module: name });
+        }
+        let remove_entry = {
+            let entry =
+                self.modules
+                    .get_mut(&name)
+                    .ok_or_else(|| PendingModuleError::NoCandidate {
+                        module: name.clone(),
+                    })?;
+            let pending =
+                entry
+                    .pending
+                    .as_ref()
+                    .ok_or_else(|| PendingModuleError::NoCandidate {
+                        module: name.clone(),
+                    })?;
+            if pending.generation != token.generation {
+                return Err(PendingModuleError::StaleCandidate {
+                    module: name.clone(),
+                });
+            }
+            entry.pending.take().expect("candidate was just observed");
+            entry.curr.is_none() && entry.old.is_none()
+        };
+        if remove_entry {
+            self.modules.remove(&name);
+        }
+        Ok(())
+    }
+
+    /// Load a `DreamModule` + `ModuleRepr` pair immediately.
+    ///
+    /// This compatibility operation stages and commits in one call for callers
+    /// that do not yet run an `on_load` transaction. New hook-aware callers use
+    /// [`Self::stage_module`] and finalize explicitly.
+    ///
+    /// Implements the existing two-version result contract:
     /// - No existing entry:   install as `curr`. Returns `Loaded`.
     /// - `curr` exists, no `old`: promote `curr` -> `old`, install new `curr`.
     ///   Returns `Upgraded`.
-    /// - Both `curr` and `old` exist: old must be purged first.
-    ///   Returns `NotPurged`.
+    /// - `old` or `pending` is occupied: finalize or purge it first. Returns
+    ///   `NotPurged`.
     ///
     /// OTP source: `code_server.erl::load_code/4` -- the prepare-old path
     /// and the `not_purged` return when the old slot is occupied.
     pub fn load_module(&mut self, module: Arc<DreamModule>, repr: Arc<ModuleRepr>) -> LoadResult {
         let name = repr.name.clone();
-        // Tier-0 interception announcement: if a NIF-backed package DREAM
-        // substitutes native kernels for is committing here, say so loudly
-        // (once) and check the loaded version against verified_against.
-        self.note_nif_interception(
-            name.as_str(),
-            module
-                .metadata
-                .attributes
-                .as_ref()
-                .map(|attributes| attributes.as_term()),
-        );
-        let entry = self
-            .modules
-            .entry(name.clone())
-            .or_insert_with(|| ModuleEntry::new(name));
-
-        match (&entry.curr, &entry.old) {
-            (None, _) => {
-                // No current version -- install directly.
-                entry.curr = Some(module);
-                entry.repr = Some(repr);
-                LoadResult::Loaded
-            }
-            (Some(_), None) => {
-                // curr exists, old slot is free -- promote curr -> old.
-                // Mirror repr into repr_old so module_info queries against
-                // the old generation work after rollback (post-mortem #2), and
-                // mirror source_path into source_path_old so is_loaded reports
-                // the right path after a rollback (no path/generation skew).
-                entry.old = entry.curr.take();
-                entry.repr_old = entry.repr.clone();
-                entry.source_path_old = entry.source_path.take();
-                entry.curr = Some(module);
-                entry.repr = Some(repr);
-                LoadResult::Upgraded
-            }
-            (Some(_), Some(_)) => {
-                // Both slots occupied -- old must be purged first.
-                LoadResult::NotPurged
-            }
-        }
+        let Ok(token) = self.stage_module(module, repr, None) else {
+            return LoadResult::NotPurged;
+        };
+        debug_assert_eq!(token.module(), &name);
+        self.commit_staged_module(token)
+            .expect("a candidate staged by this operation remains pending")
     }
 
-    /// Announce and record a Tier-0 NIF-package interception when its module
+    /// Announce and record a native NIF-package interception when its module
     /// loads. Loud-once on the collision; warn-not-fail on version drift.
     ///
     /// No-op for any module not in [`crate::nif_interception`] -- the common
@@ -500,7 +727,7 @@ impl CodeServer {
                 module,
                 native_impl = entry.native_impl,
                 verified_against = entry.verified_against.provenance,
-                "Tier-0 NIF interception: DREAM serves this package's NIF surface \
+                "Native NIF interception: DREAM serves this package's NIF surface \
                  with native kernels; the .so is not loaded"
             );
         }
@@ -515,31 +742,29 @@ impl CodeServer {
                 module,
                 loaded_vsn = vsn.as_str(),
                 verified_against = entry.verified_against.provenance,
-                "Tier-0 NIF interception: loaded module version is outside the \
+                "Native NIF interception: loaded module version is outside the \
                  verified-against range; native kernels may not match this \
                  package version (warn-not-fail)"
             );
         }
     }
 
-    /// The Tier-0 NIF-package interceptions this code server has observed at
+    /// The native NIF-package interceptions this code server has observed at
     /// load, keyed by package name.
     ///
-    /// The E3 `dreamvm:native_info` read seam; experimental stability until that
-    /// consumer lands.
+    /// This is the read seam used by `dreamvm:native_info`.
     pub fn observed_nif_interceptions(&self) -> &HashSet<&'static str> {
         &self.observed_nif_interceptions
     }
 
     /// Whether a [`CodeServer::load_module`] of `name` would succeed without a
-    /// preceding purge -- i.e. the `old` slot is free.
+    /// preceding purge or pending-candidate finalization.
     ///
     /// This is the purge-state probe the cluster-reload coordinator needs at
-    /// *prepare* time so that a `prepared` vote actually implies the per-node
-    /// commit can install (closing the D2 commit-time `NotPurged` partial-commit
-    /// hole). A module that is unregistered or holds only a `curr` (no `old`) can
-    /// load; a module holding BOTH `curr` and `old` would return
-    /// [`LoadResult::NotPurged`] at commit, so it cannot.
+    /// *prepare* time so that a `prepared` vote implies the per-node commit can
+    /// install. A module that is unregistered or holds only a `curr` can load.
+    /// An occupied `old` or `pending` slot makes the immediate compatibility
+    /// load return [`LoadResult::NotPurged`].
     ///
     /// OTP analogue: `code_server.erl::load_code/4`'s prepare-old path returns
     /// `{error, not_purged}` only when the old slot is occupied; this is the
@@ -547,15 +772,15 @@ impl CodeServer {
     pub fn can_load(&self, name: &Atom) -> bool {
         match self.modules.get(name) {
             None => true,
-            Some(entry) => entry.old.is_none(),
+            Some(entry) => entry.old.is_none() && entry.pending.is_none(),
         }
     }
 
     /// Reverse the most recent [`LoadResult::Upgraded`] swap: re-promote `old`
     /// back to `curr`, discarding the current generation.
     ///
-    /// This is the registry leg of a cluster-reload *rollback* (the D3 reverse
-    /// 2PC). After a hot reload installs v2 as `curr` (v1 demoted to `old`), an
+    /// This is the registry leg of a cluster-reload rollback. After a hot reload
+    /// installs v2 as `curr` (v1 demoted to `old`), an
     /// operator- or failure-driven rollback re-promotes v1: `curr` is dropped and
     /// `old` becomes `curr` again. The two-version model already retains the prior
     /// generation until it is purged, so rollback is a swap, not a reload.
@@ -708,18 +933,18 @@ impl CodeServer {
 
     /// Look up the current (active) module by name.
     ///
-    /// Returns `None` if the module is not loaded (either not registered or
-    /// only the old generation remains).
+    /// Returns `None` if the module is not loaded (not registered, pending
+    /// first load, or only the old generation remains).
     pub fn lookup_current(&self, name: &Atom) -> Option<Arc<DreamModule>> {
         self.modules.get(name)?.curr.clone()
     }
 
-    /// Look up the module entry (both generations) by name.
+    /// Look up the module entry by name.
     pub fn entry(&self, name: &Atom) -> Option<&ModuleEntry> {
         self.modules.get(name)
     }
 
-    /// Whether a module name is registered (any generation).
+    /// Whether a module name has any current, old, or pending generation.
     pub fn is_registered(&self, name: &Atom) -> bool {
         self.modules.contains_key(name)
     }
@@ -909,7 +1134,7 @@ impl CodeServer {
 
     /// Mutable access to a module entry by name.
     ///
-    /// Used by `PurgerState::finish_after_on_load` to clear a rejected module.
+    /// Used by the legacy immediate-load `on_load` rollback path.
     pub fn entry_mut(&mut self, name: &Atom) -> Option<&mut ModuleEntry> {
         self.modules.get_mut(name)
     }
@@ -919,22 +1144,23 @@ impl CodeServer {
         self.modules.iter()
     }
 
-    /// Number of registered modules (any generation).
+    /// Number of module names with any current, old, or pending generation.
     pub fn len(&self) -> usize {
         self.modules.len()
     }
 
-    /// True if no modules are registered.
+    /// True if no module has a current, old, or pending generation.
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty()
     }
 
     /// Snapshot the loaded module table for crashdump capture.
     ///
-    /// Returns one [`ModuleSnapshot`] per registered module. Both `curr` and
-    /// `old` generations are included when present (as separate entries so the
-    /// dump mirrors OTP's "Current size" / "Old size" distinction in its
-    /// `=mod:<name>` section).
+    /// Returns one [`ModuleSnapshot`] per module with a callable generation.
+    /// Pending first loads are excluded because their code is not loaded yet.
+    /// Both `curr` and `old` sizes are included when present so the dump mirrors
+    /// OTP's "Current size" / "Old size" distinction in its `=mod:<name>`
+    /// section.
     ///
     /// The instruction count is used to approximate the code size in bytes:
     /// each IR instruction is 1 word (8 bytes on 64-bit). This is a rough
@@ -948,6 +1174,9 @@ impl CodeServer {
     pub fn module_snapshot(&self) -> Vec<ModuleSnapshot> {
         let mut out = Vec::with_capacity(self.modules.len());
         for entry in self.modules.values() {
+            if entry.curr.is_none() && entry.old.is_none() {
+                continue;
+            }
             let name = entry.name.as_str().to_owned();
             // Approximate current code size in bytes: each IR instruction is
             // one machine word (8 bytes on the target 64-bit host).
@@ -969,18 +1198,16 @@ impl CodeServer {
     }
 
     // -----------------------------------------------------------------------
-    // Purge operations (real live-frame scan driven by O4d)
+    // Purge operations
     // -----------------------------------------------------------------------
 
     /// Remove the old generation of `name` (and its retained repr / path).
     ///
     /// This is the registry leg of a purge once the *decision* has been made --
     /// `soft_purge` cleared (no live old frames) or `purge` killed the holders.
-    /// The live-frame scan that drives that decision is the O4d
-    /// `check_process_code` per-process op, run at the interpreter layer where
-    /// each process's frames are reachable (`dreamvm-interp`'s purge
-    /// orchestrator); the registry no longer scans the process table itself (the
-    /// old `spawn_intent` proxy was a FALSE NEGATIVE -- see the module note).
+    /// The interpreter-layer purge orchestrator runs the per-process
+    /// `check_process_code` scan because that is where each process's frames are
+    /// reachable. The registry only performs the already-decided transition.
     ///
     /// Idempotent: a `name` with no old generation (or not registered) is a
     /// no-op. OTP source: the old-generation slot clear in
@@ -1029,22 +1256,15 @@ impl Default for CodeServer {
 }
 
 // ---------------------------------------------------------------------------
-// Hard-purge kill primitive (real-set; driven by the O4d live-frame scan)
+// Hard-purge kill primitive
 // ---------------------------------------------------------------------------
 
-/// Send a `kill` exit signal to each pid in `pids_in_old` -- the processes the
-/// O4d live-frame scan found holding a live frame in the OLD instance of the
-/// module being hard-purged.
+/// Send a `kill` exit signal to each pid holding a live frame in the old module
+/// generation.
 ///
-/// This replaces the old `spawn_intent`-proxy `kill_processes_in_old`, which
-/// was a FALSE NEGATIVE: `spawn_intent` is cleared once a process starts
-/// running, so a process executing old code past its spawn frame was invisible
-/// and silently survived a `purge`. The real set is now computed by the
-/// interpreter-layer purge orchestrator
-/// (`dreamvm-interp`'s `try_purge_orchestrate`), which fans a
-/// `check_process_code` `is_CP` frame scan out to every process and collects
-/// the verdicts (observability O4d). This function takes that already-decided
-/// set and only delivers the signals.
+/// The interpreter-layer purge orchestrator computes `pids_in_old` with a
+/// per-process `check_process_code` frame scan. This function accepts that
+/// already-decided set and only delivers the signals.
 ///
 /// Each kill is `Signal::Exit { reason: ExitReason::Kill, link_exit: false }`,
 /// pushed via `Process::push_signal`; the interpreter converts `kill` to reason
@@ -1111,8 +1331,7 @@ mod tests {
             vec![],
             dreamvm_ir::LabelOffsets::new(),
         ));
-        // Build a minimal ModuleRepr. We only need `name`; other fields are
-        // unused by the registry at v0.3.
+        // Build a minimal ModuleRepr. These tests only need `name`.
         let repr = Arc::new(ModuleRepr {
             name: atom,
             atoms: vec![],
@@ -1168,6 +1387,218 @@ mod tests {
         assert_eq!(result, LoadResult::NotPurged);
     }
 
+    #[test]
+    fn staged_first_load_is_explicit_and_not_current_until_commit() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let path = LoadedFilename::Path(PathBuf::from("/candidate/m.beam"));
+        let (module, repr) = make_module("m");
+        let module_ptr = Arc::clone(&module);
+        let repr_ptr = Arc::clone(&repr);
+
+        let token = cs
+            .stage_module(module, repr, Some(path.clone()))
+            .expect("empty module slot accepts a candidate");
+
+        assert!(cs.lookup_current(&name).is_none());
+        assert!(!cs.is_loaded(&name));
+        assert!(cs.source_path(&name).is_none());
+        assert_eq!(
+            cs.iter().filter(|(_, entry)| entry.curr.is_some()).count(),
+            0,
+            "all_loaded's current-entry enumeration excludes the candidate"
+        );
+        assert!(
+            cs.module_snapshot().is_empty(),
+            "a pending first load is not reported as loaded in a crashdump"
+        );
+        let pending = cs.pending_module(&name).expect("candidate is explicit");
+        assert!(Arc::ptr_eq(pending.module(), &module_ptr));
+        assert!(Arc::ptr_eq(pending.repr(), &repr_ptr));
+        assert_eq!(pending.source_path(), Some(&path));
+
+        assert_eq!(cs.commit_staged_module(token), Ok(LoadResult::Loaded));
+        assert!(cs.pending_module(&name).is_none());
+        assert!(Arc::ptr_eq(
+            &cs.lookup_current(&name).expect("candidate becomes current"),
+            &module_ptr
+        ));
+        assert_eq!(cs.source_path(&name), Some(&path));
+        assert_eq!(cs.module_snapshot().len(), 1);
+    }
+
+    #[test]
+    fn staged_upgrade_preserves_current_then_commits_complete_generations() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
+        let new_path = LoadedFilename::Atom("cover_compiled".to_owned());
+        let (old_module, old_repr) = make_module("m");
+        let old_module_ptr = Arc::clone(&old_module);
+        let old_repr_ptr = Arc::clone(&old_repr);
+        cs.load_module(old_module, old_repr);
+        cs.set_loaded_filename(&name, old_path.clone());
+
+        let (candidate, candidate_repr) = make_module("m");
+        let candidate_ptr = Arc::clone(&candidate);
+        let candidate_repr_ptr = Arc::clone(&candidate_repr);
+        let token = cs
+            .stage_module(candidate, candidate_repr, Some(new_path.clone()))
+            .expect("free old and pending slots accept an upgrade candidate");
+
+        assert!(Arc::ptr_eq(
+            &cs.lookup_current(&name)
+                .expect("old current stays callable"),
+            &old_module_ptr
+        ));
+        assert!(!cs.has_old_code(&name));
+        assert_eq!(cs.source_path(&name), Some(&old_path));
+
+        assert_eq!(cs.commit_staged_module(token), Ok(LoadResult::Upgraded));
+        let entry = cs.entry(&name).expect("committed entry remains registered");
+        assert!(Arc::ptr_eq(entry.curr.as_ref().unwrap(), &candidate_ptr));
+        assert!(Arc::ptr_eq(
+            entry.repr.as_ref().unwrap(),
+            &candidate_repr_ptr
+        ));
+        assert!(Arc::ptr_eq(entry.old.as_ref().unwrap(), &old_module_ptr));
+        assert!(Arc::ptr_eq(entry.repr_old.as_ref().unwrap(), &old_repr_ptr));
+        assert_eq!(entry.source_path.as_ref(), Some(&new_path));
+        assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
+    }
+
+    #[test]
+    fn stage_rejections_do_not_mutate_current_or_existing_candidate() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let (current, current_repr) = make_module("m");
+        let current_ptr = Arc::clone(&current);
+        cs.load_module(current, current_repr);
+
+        let (first, first_repr) = make_module("m");
+        let first_ptr = Arc::clone(&first);
+        let _token = cs
+            .stage_module(first, first_repr, None)
+            .expect("first candidate stages");
+        let (second, second_repr) = make_module("m");
+        assert_eq!(
+            cs.stage_module(second, second_repr, None)
+                .expect_err("a second pending candidate is rejected"),
+            StageModuleError::PendingCandidate {
+                module: name.clone()
+            }
+        );
+        assert!(Arc::ptr_eq(
+            &cs.lookup_current(&name).unwrap(),
+            &current_ptr
+        ));
+        assert!(Arc::ptr_eq(
+            cs.pending_module(&name).unwrap().module(),
+            &first_ptr
+        ));
+        assert!(!cs.can_load(&name));
+
+        let (immediate, immediate_repr) = make_module("m");
+        assert_eq!(
+            cs.load_module(immediate, immediate_repr),
+            LoadResult::NotPurged,
+            "the immediate compatibility path must not displace a candidate"
+        );
+        assert!(Arc::ptr_eq(
+            cs.pending_module(&name).unwrap().module(),
+            &first_ptr
+        ));
+    }
+
+    #[test]
+    fn occupied_old_slot_rejects_staging_without_mutating_current() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let (v1, repr1) = make_module("m");
+        cs.load_module(v1, repr1);
+        let (v2, repr2) = make_module("m");
+        let v2_ptr = Arc::clone(&v2);
+        cs.load_module(v2, repr2);
+
+        let (v3, repr3) = make_module("m");
+        assert_eq!(
+            cs.stage_module(v3, repr3, None)
+                .expect_err("an occupied old generation rejects staging"),
+            StageModuleError::NotPurged {
+                module: name.clone()
+            }
+        );
+        assert!(Arc::ptr_eq(&cs.lookup_current(&name).unwrap(), &v2_ptr));
+        assert!(cs.pending_module(&name).is_none());
+    }
+
+    #[test]
+    fn abort_preserves_current_and_removes_an_empty_first_load_entry() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let (candidate, candidate_repr) = make_module("m");
+        let token = cs
+            .stage_module(candidate, candidate_repr, None)
+            .expect("first-load candidate stages");
+        cs.abort_staged_module(token)
+            .expect("first-load candidate aborts");
+        assert!(!cs.is_registered(&name));
+        assert!(cs.lookup_current(&name).is_none());
+
+        let (current, current_repr) = make_module("m");
+        let current_ptr = Arc::clone(&current);
+        cs.load_module(current, current_repr);
+        let (replacement, replacement_repr) = make_module("m");
+        let token = cs
+            .stage_module(replacement, replacement_repr, None)
+            .expect("upgrade candidate stages");
+        cs.abort_staged_module(token)
+            .expect("upgrade candidate aborts");
+        assert!(Arc::ptr_eq(
+            &cs.lookup_current(&name).unwrap(),
+            &current_ptr
+        ));
+        assert!(!cs.has_old_code(&name));
+        assert!(cs.pending_module(&name).is_none());
+    }
+
+    #[test]
+    fn stale_candidate_token_cannot_finalize_a_replacement() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let (candidate_a, repr_a) = make_module("m");
+        let token_a = cs
+            .stage_module(candidate_a, repr_a, None)
+            .expect("candidate A stages");
+        // Tests inside the registry can model a delayed duplicate capability;
+        // public callers cannot clone or construct this opaque token.
+        let late_a = StagedModuleToken {
+            module: token_a.module.clone(),
+            code_server_id: token_a.code_server_id,
+            generation: token_a.generation,
+        };
+        cs.abort_staged_module(token_a)
+            .expect("coordinator aborts candidate A");
+
+        let (candidate_b, repr_b) = make_module("m");
+        let candidate_b_ptr = Arc::clone(&candidate_b);
+        let token_b = cs
+            .stage_module(candidate_b, repr_b, None)
+            .expect("candidate B stages after A aborts");
+        assert_eq!(
+            cs.commit_staged_module(late_a),
+            Err(PendingModuleError::StaleCandidate {
+                module: name.clone()
+            })
+        );
+        assert!(cs.lookup_current(&name).is_none());
+        assert!(Arc::ptr_eq(
+            cs.pending_module(&name).unwrap().module(),
+            &candidate_b_ptr
+        ));
+        assert_eq!(cs.commit_staged_module(token_b), Ok(LoadResult::Loaded));
+    }
+
     // -----------------------------------------------------------------------
     // Sticky-module tracking (code:is_sticky/1, stick_dir/1, unstick_dir/1)
     // -----------------------------------------------------------------------
@@ -1214,7 +1645,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // can_load: the prepare-time purge-state probe (D3 closes D2's NotPurged hole)
+    // can_load: the prepare-time purge-state probe
     // -----------------------------------------------------------------------
 
     #[test]
@@ -1248,7 +1679,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // rollback_to_old: the registry leg of the D3 reverse 2PC
+    // rollback_to_old: the registry leg of cluster rollback
     // -----------------------------------------------------------------------
 
     #[test]
@@ -1387,12 +1818,10 @@ mod tests {
     // -----------------------------------------------------------------------
 
     // The DECISION (which processes hold a live frame in the old instance) is
-    // made by the interpreter-layer orchestrator over a real `is_CP` frame scan
-    // (observability O4d) and proven end-to-end by the `purge_live_frame`
-    // differential oracle. These unit tests cover only the registry's
-    // decision-free legs: `remove_old` and `kill_pids_in_old`. The prior
-    // `spawn_intent`-proxy `soft_purge` / `hard_purge` (a FALSE NEGATIVE) are
-    // gone.
+    // made by the interpreter-layer orchestrator over a real frame scan and
+    // proven end-to-end by the `purge_live_frame` differential oracle. These
+    // unit tests cover only the registry's decision-free legs: `remove_old`
+    // and `kill_pids_in_old`.
 
     #[test]
     fn remove_old_on_absent_module_is_a_noop() {

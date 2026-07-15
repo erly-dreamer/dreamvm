@@ -38,20 +38,34 @@ it does not look up every call through the code-server mutex.
 
 ## Module generations
 
-`CodeServer` maintains at most two generations per module:
+`CodeServer` maintains a current generation, an old generation awaiting purge,
+and at most one non-callable pending candidate per module. Hook-aware loaders
+use an explicit transaction:
 
-- The first load installs `curr` and returns `LoadResult::Loaded`.
-- A load with `curr` present and no `old` demotes `curr` to `old`, installs the
-  replacement, and returns `LoadResult::Upgraded`.
-- A load with both slots occupied returns `LoadResult::NotPurged`. The caller
-  must purge the old generation before trying again.
+- `stage_module` installs a pending candidate without changing `curr` or
+  `old`. An occupied old or pending slot rejects the stage without mutation.
+- `pending_module` lets the hook runner inspect the candidate without making it
+  current.
+- `commit_staged_module` moves the complete current generation to `old`, when
+  present, then publishes the complete candidate as `curr`.
+- `abort_staged_module` drops only the candidate. A first-load abort leaves no
+  registered or callable module; an upgrade abort leaves the previous current
+  untouched.
+
+Staging returns an opaque, non-cloneable `StagedModuleToken`. The token is bound
+to both the `CodeServer` instance and a monotonically increasing candidate
+generation. Commit and abort consume and verify it, which prevents a delayed
+result for candidate A from finalizing candidate B after A was aborted.
+`load_module` remains the immediate compatibility path: it stages and commits
+in one call and preserves the existing `Loaded`, `Upgraded`, and `NotPurged`
+result contract.
 
 The module representation, executable module, and loaded filename move between
 generations together. `LoadedFilename` preserves OTP's term distinction between
 a filesystem path and atoms such as `preloaded` or `cover_compiled`.
-`rollback_to_old` reverses an upgrade while the prior generation is still
-available. `can_load` exposes the side-effect-free old-slot check used by
-higher-level reload coordination.
+`rollback_to_old` reverses a committed upgrade while the prior generation is
+still available. `can_load` is the side-effect-free old-and-pending-slot check
+used by higher-level reload coordination.
 
 `ensure_loaded` is the eager loading path. It short-circuits when a current
 generation exists; otherwise it resolves `<module>.beam`, reads and parses the
@@ -82,11 +96,14 @@ This separation is important: registry membership is not evidence that a
 process is executing old code.
 
 `CodeServer::on_load_function` detects the loader's `on_load` instruction in a
-decoded function body. `PurgerState::finish_after_on_load` commits a successful
-hook or restores the previous generation after failure; a failed first load
-leaves the module unavailable. The scheduler owns spawning the hook process,
-waiting for its result, updating dispatch snapshots, and invoking this
-finalization seam.
+decoded function body. `PurgerState::finish_staged_after_on_load` consumes the
+candidate token and commits on success or aborts on failure. The previous
+generation stays current for the entire hook; a failed first load leaves the
+module unavailable. `finish_after_on_load` temporarily preserves rollback for
+callers that still use the immediate `load_module` path, but deliberately
+refuses to finalize a pending candidate by module name. The scheduler owns
+spawning the hook process, waiting for its result, updating dispatch snapshots,
+and invoking this finalization seam.
 
 ## Code path and content sources
 
@@ -182,17 +199,19 @@ functions. Duplicate package, module, or basename registrations fail during
 `CodeServer` construction. Linked application entries must list exactly the
 `#[bif]` functions their crate supplies for those wrapper modules; ownership,
 module, missing-function, and extra-function mismatches fail at the same point
-with the offending MFA. Loading a matching wrapper records and logs the
-interception; a comparable version outside the verified range warns but does
-not reject the module.
+with the offending MFA. Committing a matching wrapper records and logs the
+interception; staging or aborting one does not. A comparable version outside
+the verified range warns but does not reject the module.
 
 This registry is metadata and diagnostics. The interpreter owns the actual
 `load_nif/2` interception and native dispatch.
 
 ## Failure contracts
 
-- A third module generation is rejected as `NotPurged`; an existing old
-  generation is never discarded implicitly.
+- Staging with an occupied old or pending slot is rejected without mutation;
+  an existing generation is never discarded implicitly.
+- A stale staged-module token cannot commit or abort another candidate, even
+  for the same module name.
 - Module lookup, file I/O, BEAM parsing, and IR lowering failures remain
   distinct `CodeServerError` cases.
 - A failed `on_load` never leaves the candidate generation callable.
@@ -245,10 +264,13 @@ truth.
 
 Focused coverage lives in the crate's unit tests and these integration tests:
 
-- `tests/module_replace.rs` covers the two-generation load contract;
+- registry unit tests cover staged commit, abort, rejection, generation-token
+  safety, and complete code/repr/source transitions;
+- `tests/module_replace.rs` covers the immediate two-generation load contract;
 - `tests/purge_module_two_version.rs` covers prepare, complete, and abort;
 - `tests/on_disk_loading.rs` covers filesystem and path-precedence loading;
-- `tests/nif_interception_collision.rs` covers inventory collision failures;
+- `tests/nif_interception_collision.rs` covers commit-only interception
+  observation and version drift;
 - `tests/oracle.rs` runs the code-server differential cases.
 
 Scheduler integration tests cover live-frame purge, lazy dispatch loading,
