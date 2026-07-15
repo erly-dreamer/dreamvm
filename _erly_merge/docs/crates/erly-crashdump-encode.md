@@ -138,9 +138,10 @@ field) and ports as `#Port<0.id>`. This is deliberately **not** the
   caller concern. Per the same sans-io split the reader observes
   (ADR 0002), no `erly-crashdump-encode-blocking` / `-tokio` is
   warranted for a single non-streaming `write`; a `&CrashDump -> String`
-  core is the deliverable. A thin write edge lands only if a streaming
-  multi-GB emit (writer that never materialises the whole string)
-  surfaces a real caller.
+  core is the deliverable. A streaming variant (writer that never
+  materialises the whole string) is speculative ergonomics: no
+  caller has a multi-GB crash dump that would pressure the single-
+  string allocation.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
 
 ### Deferred (with engineering reason)
@@ -152,18 +153,23 @@ field) and ports as `#Port<0.id>`. This is deliberately **not** the
   term-text encoding (the `l`/`t`/`Mf`/`Yh`/`E` heap grammar) is its
   own focused chunk: it needs a `TermValue` / `HeapEntry` encoder that
   round-trips against the reader's `parse_heap_entry` /
-  `parse_inline_term`, and a host caller that actually serialises
-  process heaps. `encode_binary_body` ships now as the `=binary`
+  `parse_inline_term`, and the heap grammar itself is a multi-branch
+  term-text format that warrants its own review pass.
+  `encode_binary_body` ships now as the `=binary`
   payload primitive that the eventual heap-emit will build on.
-  *Engineering reason:* no the caller-side caller emits process heaps yet
-  (the crash path emits the summary sections first), and modelling the
-  full heap grammar without that caller risks encoding the term-text
-  shape against an untested assumption.
+  *Engineering reason:* the heap grammar is a substantial multi-
+  section port (distinct from the summary sections, each with its
+  own line shapes and escape rules); bundling it into v0.1 would
+  muddy the summary-surface ready bar the same way a half-working
+  text parser would. The round-trip discipline catches shape errors
+  once the encoder exists; the cost is the focused work unit itself.
 - **Allocator / dirty-scheduler / timer / fun sections.** The reader
-  projects these; the encoder defers them until a host emits them.
-  *Engineering reason:* same as above -- no caller, and the
-  allocator section in particular is emulator-internal `(key, value)`
-  text with no stable cross-VM shape to commit to.
+  projects these; the encoder defers them.
+  *Engineering reason:* the allocator section in particular is
+  emulator-internal `(key, value)` text with no stable cross-VM
+  shape to commit to; encoding it against one VM's allocator layout
+  risks shipping a decoder that does not generalize (same shape as
+  the `erly-net-kernel::nodes_info/0` opaque-field deferral).
 
 ## Definition of done for v0.1
 
@@ -262,6 +268,5 @@ round-trip; the encoder itself adds no serde-derived types.
 - **Summary sections first.** v0.1 emits exactly the sections a
   crashing VM needs for a usable triage view, matching the reader's
   eagerly-parsed tier. The lazy term-decoded sections (process heaps,
-  mailboxes, dictionaries, literals) are deferred to a follow-on with
-  a real heap-emit caller, mirroring the reader's lazy split.
-```
+  mailboxes, dictionaries, literals) are deferred (see *Deferred*
+  above), mirroring the reader's lazy split.
