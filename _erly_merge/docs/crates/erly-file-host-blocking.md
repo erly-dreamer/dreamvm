@@ -101,17 +101,16 @@ caller's drive thread.
 
 ## Out of scope
 
-### Deferred (with engineering reason)
-
-- The `spawn_blocking` file-I/O offload (deferred-with-trigger) lands in
-  `erly-file-host-tokio`, not here. See Open question 2 in
-  `erly-file-host-core.md`.
-
 ### Out of domain
 
-Everything in `erly-file-host-core`'s Out of domain section applies here:
-`file:consult/1` term scan, VM-side BIF wiring, Windows-specific surface,
-Salsa.
+- **`spawn_blocking` file-I/O offload.** A tokio-runtime concept (offloading
+  synchronous `std::fs` to a blocking thread pool so the async executor is
+  not stalled); meaningless under a blocking runtime, which has no executor
+  to stall. Belongs in `erly-file-host-tokio`, where it is deferred-with-
+  trigger per Open question 2 in `erly-file-host-core.md`.
+- Everything in `erly-file-host-core`'s Out of domain section applies here:
+  `file:consult/1` term scan, VM-side BIF wiring, Windows-specific surface,
+  Salsa.
 
 ## Open questions
 
