@@ -2196,6 +2196,7 @@ pub fn apply_events_to_table(
                 node,
                 cause,
                 is_hidden,
+                notify_node_observers,
                 link_pairs,
                 local_monitors,
             } => {
@@ -2203,6 +2204,7 @@ pub fn apply_events_to_table(
                     node.as_str(),
                     cause,
                     is_hidden,
+                    notify_node_observers,
                     link_pairs,
                     local_monitors,
                     table,
@@ -2495,10 +2497,15 @@ fn deliver_nodeup(
 ///
 /// OTP citation: `erts/emulator/beam/dist.c::erts_do_net_exits`;
 /// `lib/kernel/src/net_kernel.erl` nodedown subscriber fan-out.
+// Mirrors every NodeDown event field at the direct ProcessTable compatibility
+// seam; grouping unrelated booleans only to shorten the signature obscures the
+// event contract.
+#[allow(clippy::too_many_arguments)]
 fn deliver_nodedown(
     node: &str,
     cause: DistInboxNodeDownCause,
     is_hidden: bool,
+    notify_node_observers: bool,
     link_pairs: Vec<(DreamPid, DreamPid)>,
     local_monitors: Vec<(DistMonitorRecipient, DreamRef, DistMonitorObject)>,
     table: &mut ProcessTable,
@@ -2597,7 +2604,9 @@ fn deliver_nodedown(
     }
 
     // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}
-    deliver_nodedown_subscribers(node, cause, is_hidden, table, atom_table);
+    if notify_node_observers {
+        deliver_nodedown_subscribers(node, cause, is_hidden, table, atom_table);
+    }
 }
 
 /// Deliver `{nodedown, Node}` / `{nodedown, Node, Info}` to every

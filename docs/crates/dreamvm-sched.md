@@ -354,7 +354,9 @@ establishes `DOP_MONITOR_P` before sending the request. Remote `DOWN`, node
 loss, reply, and cancellation converge on the one-shot alias, including the
 window before the driver has established the monitor. Channel-wide node-down
 completions stay on scheduler shard 0; process-owned cleanup still fans out to
-every resident scheduler.
+every resident scheduler. The event contract distinguishes physical-connection
+replacement cleanup from an observable node departure, so replacement retires
+old links and monitors without publishing a spurious `nodedown`.
 
 Terms queued beyond a process slot must not retain pointers into that
 process's movable heap. Distribution payloads and other cross-boundary terms

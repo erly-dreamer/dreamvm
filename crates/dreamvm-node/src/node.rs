@@ -133,11 +133,11 @@ impl ReconnectBackoff {
 
 /// Stale link/monitor cleanup payload for a peer-restart reconnect.
 ///
-/// Collected by [`DreamNode::fold_peer`] when a reconnecting peer's creation
-/// counter differs from the last-seen value (the peer restarted).  The OLD
-/// connection's link and monitor data is extracted before the pool entry is
-/// replaced, then enqueued here so [`DreamNode::poll_all`] can push the
-/// `DistEvent::NodeDown` with the inbox available.
+/// Collected by [`DreamNode::fold_peer`] when replacing a physical connection.
+/// The old connection's link and monitor data is extracted before the pool
+/// entry is replaced, then enqueued here so [`DreamNode::poll_all`] can push the
+/// `DistEvent::NodeDown` with the inbox available. A creation change additionally
+/// makes the lifecycle transition visible to node observers.
 ///
 /// # OTP citation
 ///
@@ -153,6 +153,13 @@ struct PendingRestartFanout {
     link_pairs: Vec<(ErlPid, ErlPid)>,
     /// Exact local-origin monitors from the old physical connection.
     local_monitors: Vec<DistLocalMonitorEntry>,
+    /// Visibility negotiated by the replaced connection.
+    old_is_hidden: bool,
+    /// Whether the replacement peer has a new creation (a new node incarnation).
+    ///
+    /// Physical replacement alone retires connection-owned links and monitors,
+    /// but only a new incarnation is observable as nodedown followed by nodeup.
+    incarnation_changed: bool,
 }
 
 fn local_monitor_events(
@@ -1863,17 +1870,66 @@ impl DreamNode {
         if let Some(old_peer) = self.pool.get(node) {
             let link_pairs = old_peer.conn.dist_links.links_on_nodedown();
             let local_monitors = old_peer.conn.local_monitors.entries_on_nodedown();
-            if !link_pairs.is_empty() || !local_monitors.is_empty() {
+            let old_is_hidden = !old_peer
+                .conn
+                .negotiated_flags
+                .contains(erly_erldist_tokio::DFlag::Published);
+            let incarnation_changed = self
+                .peer_creations
+                .get(node)
+                .is_some_and(|old_creation| *old_creation != new_creation);
+            if incarnation_changed || !link_pairs.is_empty() || !local_monitors.is_empty() {
                 self.pending_restart_fanouts
                     .push_back(PendingRestartFanout {
                         node: node.to_owned(),
                         link_pairs,
                         local_monitors,
+                        old_is_hidden,
+                        incarnation_changed,
                     });
             }
         }
         // Record (or update) the last-seen creation for this peer.
         self.peer_creations.insert(node.to_owned(), new_creation);
+    }
+
+    /// Publish cleanup for replaced physical connections in scheduler order.
+    fn drain_pending_restart_fanouts(&mut self, inbox: &DistInboxSender) {
+        while let Some(fanout) = self.pending_restart_fanouts.pop_front() {
+            let node = fanout.node;
+            // NodeDown carries the old connection's visibility captured at
+            // replacement time. NodeUp reads the replacement's metadata here;
+            // its default applies only if that connection also disappeared.
+            let replacement = self.pool.get(&node);
+            let replacement_is_hidden = replacement
+                .map(|peer| {
+                    !peer
+                        .conn
+                        .negotiated_flags
+                        .contains(erly_erldist_tokio::DFlag::Published)
+                })
+                .unwrap_or(false);
+            let connection_id = replacement.map(|peer| peer.connection_id);
+            inbox.push(DistEvent::NodeDown {
+                node: node.clone(),
+                cause: DistInboxNodeDownCause::ConnectionClosed,
+                is_hidden: fanout.old_is_hidden,
+                notify_node_observers: fanout.incarnation_changed,
+                link_pairs: fanout
+                    .link_pairs
+                    .into_iter()
+                    .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
+                    .collect(),
+                local_monitors: local_monitor_events(fanout.local_monitors),
+            });
+            if fanout.incarnation_changed {
+                inbox.push(DistEvent::NodeUp {
+                    node,
+                    connection_id,
+                    is_hidden: replacement_is_hidden,
+                });
+            }
+        }
     }
 
     /// The simultaneous-connect tiebreak: should the `incoming` connection (of a
@@ -3366,45 +3422,20 @@ impl DreamNode {
             });
         }
 
-        // Drain peer-restart cleanup payloads: when a peer reconnected with a
-        // different creation (the remote node restarted), `fold_peer` extracted
-        // the stale link/monitor data from the OLD connection and queued it here.
+        // Drain replacement cleanup payloads. `fold_peer` extracted stale
+        // link/monitor data from the OLD physical connection and queued it here.
         // Push one `DistEvent::NodeDown` per restarted peer so the scheduler
         // synthesises EXIT (links) and DOWN (local-origin monitors) signals with
         // reason `noconnection` for every local process that held a reference to
-        // the old incarnation.  No `{nodedown, Node}` subscriber message is
-        // delivered because the pool never went through an "absent" state;
-        // a creation change on a direct reconnect is peer-restart cleanup, not
-        // a genuine nodedown.
+        // the old connection. A same-incarnation socket replacement is silent
+        // to node observers. A changed creation is a real old-incarnation
+        // nodedown followed by a nodeup for the new incarnation, even though the
+        // pool entry was replaced without an intermediate absent state.
         //
         // OTP reference: `erts/emulator/beam/dist.c::erts_do_net_exits` walks the
         // dying connection's link and origin-monitor sets, delivering
         // `noconnection` EXIT / DOWN to each affected local process.
-        while let Some(fanout) = self.pending_restart_fanouts.pop_front() {
-            // Peer-restart cleanup: the node reconnected, so it is back in the
-            // pool. Read the reconnected incarnation's visibility (a restart
-            // rarely flips visible<->hidden); default visible if it already left.
-            let is_hidden = self
-                .pool
-                .get(&fanout.node)
-                .map(|p| {
-                    !p.conn
-                        .negotiated_flags
-                        .contains(erly_erldist_tokio::DFlag::Published)
-                })
-                .unwrap_or(false);
-            inbox.push(DistEvent::NodeDown {
-                node: fanout.node,
-                cause: DistInboxNodeDownCause::ConnectionClosed,
-                is_hidden,
-                link_pairs: fanout
-                    .link_pairs
-                    .into_iter()
-                    .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
-                    .collect(),
-                local_monitors: local_monitor_events(fanout.local_monitors),
-            });
-        }
+        self.drain_pending_restart_fanouts(inbox);
 
         // --- Phase 1: gather wire events from every peer CONCURRENTLY. ---
         // Each future borrows one peer's connection mutably and only touches the
@@ -3690,6 +3721,7 @@ impl DreamNode {
             node: node.to_owned(),
             cause: inbox_cause,
             is_hidden,
+            notify_node_observers: true,
             link_pairs: link_pairs
                 .into_iter()
                 .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
@@ -3788,14 +3820,14 @@ mod tests {
     use dreamvm_process::{
         ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
     };
-    use dreamvm_term::{Pid as DreamPid, ReprView};
+    use dreamvm_term::ReprView;
     use erly_symbols::{Atom, Pid as ErlPid};
 
     use dreamvm_distribution::NodeDownCause;
 
     use super::{
         DreamNode, PeerDirection, PendingRestartFanout, RECONNECT_BACKOFF_BASE,
-        RECONNECT_BACKOFF_CAP, ReconnectBackoff, local_monitor_events,
+        RECONNECT_BACKOFF_CAP, ReconnectBackoff,
     };
     use crate::error::NodeCoordError;
 
@@ -4956,15 +4988,8 @@ mod tests {
         );
     }
 
-    /// Reconnect with a different creation when the old pool entry has link /
-    /// monitor data: `pending_restart_fanouts` gains one entry whose node name
-    /// matches the restarted peer.  The fanout is then drained by `poll_all`
-    /// which pushes a `DistEvent::NodeDown` for the scheduler to synthesise the
-    /// noconnection EXIT/DOWN signals.
-    ///
-    /// This test verifies the full path from creation-mismatch detection through
-    /// inbox delivery, exercising both `check_peer_restart` (queuing) and
-    /// `poll_all`'s Phase-0 drain (inbox push).
+    /// A same-incarnation physical replacement still retires connection-owned
+    /// links and monitors, but does not publish a node lifecycle transition.
     ///
     /// OTP: `lib/kernel/src/net_kernel.erl::handle_nodedown` + `dist.c::
     /// erts_do_net_exits`: on connection loss ERTS walks the dying connection's
@@ -4972,7 +4997,7 @@ mod tests {
     /// reason `noconnection`) for every local process holding a reference to
     /// the old incarnation.
     #[test]
-    fn check_peer_restart_different_creation_with_stale_data_queues_fanout() {
+    fn same_incarnation_replacement_cleans_state_without_node_events() {
         use dreamvm_distribution::DistLinkTable;
         use dreamvm_distribution::DistLocalMonitorTable;
 
@@ -4983,7 +5008,7 @@ mod tests {
         node.peer_creations.insert("peer@host".to_owned(), 1);
 
         // Inject stale link/monitor data directly into pending_restart_fanouts
-        // as if an old pool entry had carried it.  We can't construct a live
+        // as if an old pool entry had carried it. We can't construct a live
         // PooledPeer (requires a socket), so we test `check_peer_restart` with
         // a manually-built DistLinkTable in the same way existing tests verify
         // link/monitor table behaviour.
@@ -5003,13 +5028,14 @@ mod tests {
         let mut monitor_table = DistLocalMonitorTable::new();
         monitor_table.insert(ref_.clone(), local.clone(), remote_target.clone());
 
-        // Inject what check_peer_restart would have extracted from the old pool
-        // entry if one existed.
+        // Inject what check_peer_restart would extract from the old pool entry.
         node.pending_restart_fanouts
             .push_back(PendingRestartFanout {
                 node: "peer@host".to_owned(),
                 link_pairs: link_table.links_on_nodedown(),
                 local_monitors: monitor_table.entries_on_nodedown(),
+                old_is_hidden: false,
+                incarnation_changed: false,
             });
 
         // poll_all Phase-0 drains pending_restart_fanouts and pushes NodeDown.
@@ -5024,20 +5050,7 @@ mod tests {
 
             let (tx, rx) = DistInbox::new();
 
-            // Drain pending_restart_fanouts directly (the Phase-0 logic).
-            while let Some(fanout) = node.pending_restart_fanouts.pop_front() {
-                tx.push(dreamvm_resources::DistEvent::NodeDown {
-                    is_hidden: false,
-                    node: fanout.node,
-                    cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
-                    link_pairs: fanout
-                        .link_pairs
-                        .into_iter()
-                        .map(|(l, r)| (DreamPid::new(l), DreamPid::new(r)))
-                        .collect(),
-                    local_monitors: local_monitor_events(fanout.local_monitors),
-                });
-            }
+            node.drain_pending_restart_fanouts(&tx);
 
             assert!(
                 node.pending_restart_fanouts.is_empty(),
@@ -5056,11 +5069,16 @@ mod tests {
                 dreamvm_resources::DistEvent::NodeDown {
                     is_hidden: false,
                     node,
+                    notify_node_observers,
                     link_pairs,
                     local_monitors,
                     ..
                 } => {
                     assert_eq!(node, "peer@host", "NodeDown must name the restarted peer");
+                    assert!(
+                        !notify_node_observers,
+                        "replacement cleanup must not publish a nodedown"
+                    );
                     assert_eq!(link_pairs.len(), 1, "one stale link pair");
                     assert_eq!(local_monitors.len(), 1, "one stale local monitor");
                 }
@@ -5071,6 +5089,46 @@ mod tests {
             let _ = apply_events_to_table(events, &mut pt, &at);
             let _ = watcher; // suppress unused warning (watcher not a recipient here)
         }
+    }
+
+    /// A changed creation is an observable incarnation transition even when
+    /// `fold_peer` replaced the pool entry without an intermediate absent state.
+    /// Cleanup for the old incarnation must precede nodeup for the replacement.
+    #[test]
+    fn changed_incarnation_publishes_nodedown_before_nodeup() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        node.pending_restart_fanouts
+            .push_back(PendingRestartFanout {
+                node: "peer@host".to_owned(),
+                link_pairs: Vec::new(),
+                local_monitors: Vec::new(),
+                old_is_hidden: true,
+                incarnation_changed: true,
+            });
+        let (tx, rx) = DistInbox::new();
+
+        node.drain_pending_restart_fanouts(&tx);
+
+        let events = rx.drain();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                DistEvent::NodeDown {
+                    node,
+                    is_hidden: true,
+                    notify_node_observers: true,
+                    ..
+                },
+                DistEvent::NodeUp {
+                    node: up_node,
+                    connection_id: None,
+                    is_hidden: false,
+                }
+            ] if node == "peer@host" && up_node == node
+        ));
     }
 
     /// check_peer_restart with no prior entry followed by same_creation:

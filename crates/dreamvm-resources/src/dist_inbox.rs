@@ -687,6 +687,11 @@ pub enum DistEvent {
         /// `node_type` filter + reported `node_type` Info on nodedown, mirroring
         /// the `NodeUp` field. OTP source: `dist.c::send_nodes_mon_msgs`.
         is_hidden: bool,
+        /// Whether node observers should receive an externally visible
+        /// nodedown notification. Physical connection replacement uses
+        /// `false`: it still retires connection-owned links and monitors, but
+        /// the peer never left the node pool.
+        notify_node_observers: bool,
         /// `(local_pid, remote_pid)` pairs with a live link.
         link_pairs: Vec<(ErlPid, ErlPid)>,
         /// `(recipient, ref, remote_watched_object)` triples.
@@ -864,6 +869,7 @@ impl DistInboxRouter {
             node,
             cause,
             is_hidden,
+            notify_node_observers,
             link_pairs,
             local_monitors,
         } = &event
@@ -872,6 +878,7 @@ impl DistInboxRouter {
                 node: node.clone(),
                 cause: *cause,
                 is_hidden: *is_hidden,
+                notify_node_observers: *notify_node_observers,
                 link_pairs: link_pairs.clone(),
                 local_monitors: local_monitors
                     .iter()
@@ -1002,6 +1009,7 @@ mod tests {
             node: "other@host".to_string(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
+            notify_node_observers: true,
             link_pairs: vec![],
             local_monitors: vec![],
         });
@@ -1020,6 +1028,7 @@ mod tests {
             node: "other@host".to_string(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
+            notify_node_observers: true,
             link_pairs: vec![],
             local_monitors: vec![
                 (

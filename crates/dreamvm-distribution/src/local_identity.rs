@@ -106,15 +106,7 @@ impl LocalNodeIdentity {
                 EtfTerm::Port(ErlPort::new(self.node.clone(), p.id(), self.creation))
             }
             EtfTerm::Reference(r) if self.needs_creation_stamp(r.node(), r.creation()) => {
-                // `Ref::new` only errors on an out-of-range id-word count; the
-                // input `r` already satisfies it, so reusing its `ids()`
-                // preserves the exact word count (load-bearing for OTP
-                // alias-pid-refs) and cannot fail. Fall back to the original on
-                // the impossible error rather than panicking on the send path.
-                match ErlRef::new(self.node.clone(), self.creation, r.ids()) {
-                    Ok(new_ref) => EtfTerm::Reference(new_ref),
-                    Err(_) => EtfTerm::Reference(r),
-                }
+                EtfTerm::Reference(self.resolve_ref(r))
             }
             EtfTerm::Tuple(elems) => {
                 EtfTerm::Tuple(elems.into_iter().map(|e| self.resolve(e)).collect())
@@ -175,6 +167,20 @@ impl LocalNodeIdentity {
         } else {
             pid
         }
+    }
+
+    /// Resolve a bare locally minted reference to its live wire identity.
+    ///
+    /// Connection tables continue to key the canonical creation-zero value;
+    /// this method is only for control tuples and payloads crossing the wire.
+    pub fn resolve_ref(&self, ref_: ErlRef) -> ErlRef {
+        if !self.needs_creation_stamp(ref_.node(), ref_.creation()) {
+            return ref_;
+        }
+        // Reusing an already-valid ref's id words preserves its exact word
+        // count (load-bearing for alias-pid-refs) and cannot fail. Keep the
+        // canonical value on the impossible constructor error.
+        ErlRef::new(self.node.clone(), self.creation, ref_.ids()).unwrap_or(ref_)
     }
 
     /// True iff `node` / `creation` shape says "this term was minted locally
@@ -245,6 +251,16 @@ mod tests {
         // id/serial are preserved.
         assert_eq!(resolved.id(), 7);
         assert_eq!(resolved.serial(), 0);
+    }
+
+    #[test]
+    fn resolves_local_ref_without_changing_its_canonical_ids() {
+        let canonical = ErlRef::new("nonode@nohost".parse().unwrap(), 0, &[7, 8, 9]).unwrap();
+        let resolved = identity().resolve_ref(canonical.clone());
+        assert_eq!(resolved.node().as_str(), "dream@host");
+        assert_eq!(resolved.creation(), 42);
+        assert_eq!(resolved.ids(), canonical.ids());
+        assert_eq!(canonical.creation(), 0, "the table key stays canonical");
     }
 
     #[test]

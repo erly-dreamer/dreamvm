@@ -1270,6 +1270,7 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
         is_hidden: false,
         node: NODE_NAMES[1].to_owned(),
         cause: DistInboxNodeDownCause::ConnectionClosed,
+        notify_node_observers: true,
         link_pairs: vec![],
         local_monitors: vec![],
     });

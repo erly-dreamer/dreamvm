@@ -394,6 +394,11 @@ impl DistLocalMonitorTable {
         self.monitors.iter().find(|entry| &entry.ref_ == ref_)
     }
 
+    /// Iterate the canonical references owned by this connection.
+    pub(crate) fn refs(&self) -> impl Iterator<Item = &ErlRef> {
+        self.monitors.iter().map(|entry| &entry.ref_)
+    }
+
     /// Retire a channel-owned monitor, leaving process monitors untouched.
     pub fn remove_channel_entry(&mut self, ref_: &ErlRef) -> Option<DistLocalMonitorEntry> {
         let index = self.monitors.iter().position(|entry| {

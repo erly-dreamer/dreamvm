@@ -197,6 +197,21 @@ async fn flush_pending_off_vm_remote_calls(node: &mut DreamNode, scheduler: &mut
             continue;
         }
 
+        // Keep this boundary robust if the driver is later pumped while the
+        // transport flushes (or another scheduler owner is introduced). The
+        // current single-owner driver cannot consume the alias during this
+        // await, but rechecking makes that ownership assumption non-load-bearing.
+        if !scheduler.process_table().has_channel_alias(&call.ref_) {
+            let rollback = node
+                .rollback_channel_monitor_p(&target_node, &call.ref_)
+                .await;
+            if rollback.is_err() {
+                let inbox = scheduler.dist_inbox_sender();
+                node.fail_uncertain_connection(&target_node, &inbox);
+            }
+            continue;
+        }
+
         scheduler
             .process_table_mut()
             .establish_off_vm_remote_call(&call);
@@ -226,7 +241,10 @@ async fn flush_pending_off_vm_remote_calls(node: &mut DreamNode, scheduler: &mut
                 &call.ref_,
                 Term::atom(erly_symbols::Atom::known("noconnection")),
             );
-        if !matches!(rollback, Ok(true)) {
+        // `Ok(false)` is benign: a same-batch monitor exit or physical
+        // connection replacement may already have retired the old entry.
+        // Only a write error leaves the peer's monitor state uncertain.
+        if rollback.is_err() {
             let inbox = scheduler.dist_inbox_sender();
             node.fail_uncertain_connection(&target_node, &inbox);
         }
@@ -240,11 +258,13 @@ async fn flush_pending_off_vm_remote_demonitors(node: &mut DreamNode, scheduler:
         .process_table_mut()
         .take_pending_off_vm_remote_demonitors();
     for entry in pending {
-        if !matches!(
-            node.rollback_channel_monitor_p(&entry.target_node, &entry.ref_)
-                .await,
-            Ok(true)
-        ) {
+        // Absence is benign for the same reasons as request-send rollback: the
+        // monitor can have been retired earlier in the ordered event batch.
+        if node
+            .rollback_channel_monitor_p(&entry.target_node, &entry.ref_)
+            .await
+            .is_err()
+        {
             let inbox = scheduler.dist_inbox_sender();
             node.fail_uncertain_connection(&entry.target_node, &inbox);
         }

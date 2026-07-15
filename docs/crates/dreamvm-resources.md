@@ -148,7 +148,9 @@ the owning connection. `Process(Pid)` follows the ordinary `DOWN` path;
 `ChannelAlias` completes an off-VM operation keyed by the same monitor
 reference. Both direct monitor-exit events and node-down batches retain this
 classification. The inbox never treats a channel's synthetic wire pid as a
-local process.
+local process. Node-down batches also state whether node observers should be
+notified, allowing a replaced physical connection to release its owned state
+without pretending the peer left the node pool.
 
 These modules own queues and state machines, not I/O. Tokio tasks, distribution
 drivers, socket readers, and scheduler wake policy live above this crate.

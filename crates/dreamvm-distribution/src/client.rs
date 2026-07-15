@@ -124,6 +124,15 @@ fn resolve_local_pid(pid: ErlPid, local_id: Option<&LocalNodeIdentity>) -> ErlPi
     }
 }
 
+/// Resolve a bare local monitor/alias reference for a control tuple while the
+/// connection table retains its canonical creation-zero key.
+fn resolve_local_ref(ref_: ErlRef, local_id: Option<&LocalNodeIdentity>) -> ErlRef {
+    match local_id {
+        Some(id) => id.resolve_ref(ref_),
+        None => ref_,
+    }
+}
+
 /// Resolve the local `from` pid carried by a reverse `DOP_EXIT` /
 /// `DOP_MONITOR_P_EXIT` to the registered node + creation. Only the `from` is
 /// local-origin; `to` (the remote peer/watcher) and `reason` are left untouched.
@@ -508,7 +517,7 @@ impl PeerConnection {
             | DistMessage::PayloadMonitorPExit { to, ref_, .. } => (to, ref_),
             _ => return None,
         };
-        let ref_ = normalize_inbound_ref(ref_.clone(), self.local_creation);
+        let ref_ = self.canonical_local_monitor_ref(ref_)?;
         let recipient = match &self.local_monitors.entry(&ref_)?.recipient {
             DistLocalMonitorRecipient::Process(expected) => {
                 let expected = normalize_inbound_pid(expected.clone(), self.local_creation)?;
@@ -528,6 +537,28 @@ impl PeerConnection {
             }
         };
         Some((ref_, recipient))
+    }
+
+    /// Map a peer-echoed wire ref back to the connection table's canonical key.
+    ///
+    /// Most local refs already carry the live node atom and only need their
+    /// creation stripped. Dynamic/unnamed startup can instead mint the table key
+    /// under `nonode@nohost`; encoding rewrites both its node and creation. In
+    /// that case compare the wire ref against each canonical key after applying
+    /// this connection's live identity.
+    fn canonical_local_monitor_ref(&self, wire_ref: &ErlRef) -> Option<ErlRef> {
+        let normalized = normalize_inbound_ref(wire_ref.clone(), self.local_creation);
+        if self.local_monitors.contains(&normalized) {
+            return Some(normalized);
+        }
+        let local_identity = self
+            .local_node
+            .as_ref()
+            .and_then(|node| LocalNodeIdentity::new(node.as_str(), self.local_creation))?;
+        self.local_monitors
+            .refs()
+            .find(|canonical| local_identity.resolve_ref((*canonical).clone()) == *wire_ref)
+            .cloned()
     }
 
     /// Route a batch of gathered events (the `ProcessTable` phase).
@@ -1147,6 +1178,7 @@ impl PeerConnection {
         channel: bool,
     ) -> Result<(), DistError> {
         let wire_watcher = resolve_local_pid(watcher.clone(), local_id);
+        let wire_ref = resolve_local_ref(ref_.clone(), local_id);
         let to = match watched_name {
             Some(name) => MonitorTarget::Name(name.clone()),
             None => MonitorTarget::Pid(target.clone()),
@@ -1155,7 +1187,7 @@ impl PeerConnection {
             .send(DistMessage::MonitorP {
                 from: wire_watcher.clone(),
                 to,
-                ref_: ref_.clone(),
+                ref_: wire_ref,
             })
             .await?;
         // Record after successful send so a send failure leaves no stale entry.
@@ -1227,6 +1259,7 @@ impl PeerConnection {
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
         let wire_watcher = resolve_local_pid(watcher.clone(), local_id);
+        let wire_ref = resolve_local_ref(ref_.clone(), local_id);
         let wire_target = match watched_name {
             Some(name) => MonitorTarget::Name(name.clone()),
             None => MonitorTarget::Pid(target.clone()),
@@ -1235,7 +1268,7 @@ impl PeerConnection {
             .send(DistMessage::DemonitorP {
                 from: wire_watcher,
                 to: wire_target,
-                ref_: ref_.clone(),
+                ref_: wire_ref,
             })
             .await?;
         // Remove the connection-level record after a successful send.
@@ -1259,13 +1292,18 @@ impl PeerConnection {
         let DistLocalMonitorRecipient::ChannelAlias { wire_watcher } = entry.recipient else {
             return Ok(false);
         };
+        let local_id = self
+            .local_node
+            .as_ref()
+            .and_then(|node| LocalNodeIdentity::new(node.as_str(), self.local_creation));
+        let wire_ref = resolve_local_ref(entry.ref_.clone(), local_id.as_ref());
 
         let result = self
             .conn
             .send(DistMessage::DemonitorP {
                 from: wire_watcher,
                 to: entry.wire_target,
-                ref_: entry.ref_,
+                ref_: wire_ref,
             })
             .await;
         let removed = self.local_monitors.remove_channel_entry(ref_);
@@ -2655,6 +2693,149 @@ mod tests {
             !peer.local_monitors.contains(&ref_),
             "the matching later completion retires the channel monitor exactly once"
         );
+    }
+
+    #[tokio::test]
+    async fn monitor_exit_maps_dynamic_sentinel_ref_back_to_canonical_key() {
+        let (mut peer, _server_connection) = connected_test_peer().await;
+        let atom_table = Arc::new(AtomTable::default());
+        let identity = LocalNodeIdentity::new("client@127.0.0.1", 1).unwrap();
+        let sentinel: Atom = "nonode@nohost".parse().unwrap();
+        let live_node: Atom = "client@127.0.0.1".parse().unwrap();
+        let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
+        let canonical_ref = ErlRef::new(sentinel, 0, &[101, 102]).unwrap();
+        let wire_ref = identity.resolve_ref(canonical_ref.clone());
+        let wire_watcher = ErlPid::new(live_node, 41, 0, 1);
+        let remote_target = ErlPid::new(remote_node, 7, 0, 2);
+        peer.record_local_channel_monitor(
+            canonical_ref.clone(),
+            wire_watcher.clone(),
+            remote_target.clone(),
+        );
+
+        let (tx, rx) = DistInbox::new();
+        peer.route_events_to_inbox(
+            vec![DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+                from: MonitorTarget::Pid(remote_target),
+                to: wire_watcher,
+                ref_: wire_ref,
+                reason: EtfTerm::Atom("normal".parse().unwrap()),
+            }))],
+            &tx,
+            &atom_table,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            rx.drain().as_slice(),
+            [DreamDistEvent::MonitorPExit {
+                recipient: DistMonitorRecipient::ChannelAlias,
+                ..
+            }]
+        ));
+        assert!(
+            !peer.local_monitors.contains(&canonical_ref),
+            "the live wire ref must retire its sentinel-keyed monitor"
+        );
+    }
+
+    #[tokio::test]
+    async fn monitor_request_and_rollback_share_the_live_wire_ref() {
+        use std::time::Duration;
+
+        use dreamvm_term::Ref as DreamRef;
+
+        let (mut peer, mut server_connection) = connected_test_peer().await;
+        let atoms = Arc::new(AtomTable::default());
+        let local_identity = LocalNodeIdentity::new("client@127.0.0.1", 1).expect("local identity");
+        let canonical_node: Atom = "client@127.0.0.1".parse().unwrap();
+        let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
+        let canonical_ref = ErlRef::new(canonical_node.clone(), 0, &[71, 72, 73]).unwrap();
+        let watcher = ErlPid::new(canonical_node, 5, 0, 0);
+        let target = ErlPid::new(remote_node, 9, 0, 2);
+
+        peer.send_channel_monitor_p(
+            &watcher,
+            &target,
+            canonical_ref.clone(),
+            Some(&local_identity),
+        )
+        .await
+        .expect("send monitor");
+        peer.send_term(
+            &target,
+            &OffHeapTerm::detach(&Term::reference(DreamRef::new(canonical_ref.clone()))),
+            None,
+            Some(&local_identity),
+            &atoms,
+            None,
+        )
+        .await
+        .expect("send request alias");
+
+        let mut monitor_ref = None;
+        let mut request_ref = None;
+        for _ in 0..4 {
+            for event in server_connection
+                .poll_with_timeout(Duration::from_millis(250))
+                .await
+                .expect("poll server")
+            {
+                let DistEvent::Message(message) = event else {
+                    continue;
+                };
+                match *message {
+                    DistMessage::MonitorP { ref_, .. } => monitor_ref = Some(ref_),
+                    DistMessage::Send {
+                        message: EtfTerm::Reference(ref_),
+                        ..
+                    }
+                    | DistMessage::SendSender {
+                        message: EtfTerm::Reference(ref_),
+                        ..
+                    } => request_ref = Some(ref_),
+                    _ => {}
+                }
+            }
+            if monitor_ref.is_some() && request_ref.is_some() {
+                break;
+            }
+        }
+        let monitor_ref = monitor_ref.expect("monitor control reached peer");
+        let request_ref = request_ref.expect("request alias reached peer");
+        assert_eq!(monitor_ref, request_ref);
+        assert_eq!(monitor_ref.creation(), 1);
+        assert!(
+            peer.local_monitors.contains(&canonical_ref),
+            "the local table remains keyed by the canonical ref"
+        );
+        assert!(!peer.local_monitors.contains(&monitor_ref));
+
+        assert!(
+            peer.rollback_channel_monitor_p(&canonical_ref)
+                .await
+                .expect("rollback")
+        );
+        assert!(!peer.local_monitors.contains(&canonical_ref));
+        let mut demonitor_ref = None;
+        for _ in 0..4 {
+            for event in server_connection
+                .poll_with_timeout(Duration::from_millis(250))
+                .await
+                .expect("poll rollback")
+            {
+                if let DistEvent::Message(message) = event
+                    && let DistMessage::DemonitorP { ref_, .. } = *message
+                {
+                    demonitor_ref = Some(ref_);
+                }
+            }
+            if demonitor_ref.is_some() {
+                break;
+            }
+        }
+        assert_eq!(demonitor_ref, Some(monitor_ref));
     }
 
     /// The advertised handshake flags must include every bit OTP 26+ marks

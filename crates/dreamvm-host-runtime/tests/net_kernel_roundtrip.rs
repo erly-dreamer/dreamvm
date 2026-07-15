@@ -274,6 +274,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
         is_hidden: false,
         node: PEER.to_string(),
         cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+        notify_node_observers: true,
         link_pairs: Vec::new(),
         local_monitors: Vec::new(),
     }]);

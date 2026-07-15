@@ -5245,6 +5245,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn alias_send_completes_established_remote_call_once_and_queues_cleanup() {
+        use std::sync::{Arc, Mutex};
+
+        use dreamvm_process::{
+            CompletionSender, OffVmRemoteCallTarget, PendingOffVmRemoteCall,
+            PendingOffVmRemoteDemonitor,
+        };
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let alias = make_erl_ref_sched(83);
+        let local = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("atom");
+        let peer = "remote@host"
+            .parse::<erly_symbols::Atom>()
+            .expect("atom");
+        let target = ErlPid::new(peer, 8, 0, 0);
+        let call = PendingOffVmRemoteCall {
+            ref_: alias.clone(),
+            wire_watcher: ErlPid::new(local, 0, 83, 0),
+            target: OffVmRemoteCallTarget::Pid(target.clone()),
+            envelope: off(Term::from(1i64)),
+        };
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let outcomes_w = Arc::clone(&outcomes);
+        sched.process_table_mut().insert_channel_alias(
+            alias.clone(),
+            CompletionSender::new_monitored(move |outcome| {
+                outcomes_w.lock().expect("outcome lock").push(outcome)
+            }),
+        );
+        sched
+            .process_table_mut()
+            .establish_off_vm_remote_call(&call);
+        let reply = Term::from(42i64);
+        let late = Term::from(99i64);
+
+        // A reply and the target's monitor exit may arrive in one peer poll.
+        // The reply wins by wire order; the later exit finds a spent alias.
+        sched.apply_dist_events(vec![
+            DistEvent::AliasSend {
+                alias: DreamRef::new(alias.clone()),
+                msg: off(reply.clone()),
+                priority: true,
+            },
+            DistEvent::MonitorPExit {
+                recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
+                ref_: DreamRef::new(alias.clone()),
+                from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(target)),
+                reason: off(Term::atom(erly_symbols::Atom::known("normal"))),
+            },
+            DistEvent::AliasSend {
+                alias: DreamRef::new(alias.clone()),
+                msg: off(late),
+                priority: true,
+            },
+        ]);
+
+        assert_eq!(
+            *outcomes.lock().expect("outcome lock"),
+            vec![Ok(off(reply))],
+            "the first reply must complete the caller and later events must drop"
+        );
+        assert_eq!(
+            sched
+                .process_table_mut()
+                .take_pending_off_vm_remote_demonitors(),
+            vec![PendingOffVmRemoteDemonitor {
+                target_node: "remote@host".to_string(),
+                ref_: alias,
+            }],
+            "reply consumption queues exactly one connection cleanup"
+        );
+    }
+
     /// `DemonitorPName` targets the process selected at monitor time even when
     /// the registered name has since moved.
     ///
@@ -5533,6 +5611,7 @@ mod tests {
             node: "remote@host".to_string(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
+            notify_node_observers: true,
             link_pairs: vec![],
             local_monitors: vec![],
         }]);
@@ -6262,6 +6341,7 @@ mod tests {
             is_hidden: true,
             node: "hidden@host".to_string(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+            notify_node_observers: true,
             link_pairs: vec![],
             local_monitors: vec![],
         }]);
@@ -6363,6 +6443,7 @@ mod tests {
                 is_hidden: false,
                 node: "forced@host".to_string(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::Disconnect,
+                notify_node_observers: true,
                 link_pairs: vec![],
                 local_monitors: vec![],
             },
@@ -6370,6 +6451,7 @@ mod tests {
                 is_hidden: false,
                 node: "dropped@host".to_string(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+                notify_node_observers: true,
                 link_pairs: vec![],
                 local_monitors: vec![],
             },
@@ -6579,6 +6661,7 @@ mod tests {
             is_hidden: false,
             node: "gone@host".to_string(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
+            notify_node_observers: true,
             link_pairs: vec![(DreamPid::new(linker.clone()), DreamPid::new(remote.clone()))],
             local_monitors: vec![(
                 dreamvm_resources::DistMonitorRecipient::Process(DreamPid::new(watcher.clone())),
@@ -6654,6 +6737,107 @@ mod tests {
             }
             other => panic!("expected {{nodedown, Node}} 2-tuple; got {other:?}"),
         }
+    }
+
+    #[test]
+    fn replacement_cleanup_retires_monitors_without_notifying_node_observers() {
+        use std::sync::{Arc, Mutex};
+
+        use dreamvm_process::{
+            CompletionSender, MonitorNodesOpts, OffVmRemoteCallTarget, PendingOffVmRemoteCall,
+            SpawnOpts, signal_queue::Signal,
+        };
+        use dreamvm_resources::{DistInboxNodeDownCause, DistMonitorRecipient};
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, ReprView};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let watcher = sched.process_table_mut().spawn(SpawnOpts::default());
+        let subscriber = sched.process_table_mut().spawn(SpawnOpts::default());
+        sched
+            .process_table_mut()
+            .get_mut(&subscriber)
+            .expect("subscriber")
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts::BARE);
+
+        let remote = make_erl_pid_remote("peer@host");
+        let process_ref = make_erl_ref_sched(203);
+        let channel_ref = make_erl_ref_sched(204);
+        let local = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("atom");
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let outcomes_w = Arc::clone(&outcomes);
+        sched.process_table_mut().insert_channel_alias(
+            channel_ref.clone(),
+            CompletionSender::new_monitored(move |outcome| {
+                outcomes_w.lock().expect("outcome lock").push(outcome)
+            }),
+        );
+        sched
+            .process_table_mut()
+            .establish_off_vm_remote_call(&PendingOffVmRemoteCall {
+                ref_: channel_ref.clone(),
+                wire_watcher: ErlPid::new(local, 0, 204, 0),
+                target: OffVmRemoteCallTarget::Pid(remote.clone()),
+                envelope: off(Term::from(1i64)),
+            });
+
+        sched.apply_dist_events(vec![DistEvent::NodeDown {
+            node: "peer@host".to_string(),
+            cause: DistInboxNodeDownCause::ConnectionClosed,
+            is_hidden: false,
+            notify_node_observers: false,
+            link_pairs: vec![],
+            local_monitors: vec![
+                (
+                    DistMonitorRecipient::Process(DreamPid::new(watcher.clone())),
+                    DreamRef::new(process_ref),
+                    dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(remote.clone())),
+                ),
+                (
+                    DistMonitorRecipient::ChannelAlias,
+                    DreamRef::new(channel_ref),
+                    dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(remote)),
+                ),
+            ],
+        }]);
+
+        assert!(matches!(
+            sched
+                .process_table_mut()
+                .get_mut(&watcher)
+                .expect("watcher")
+                .next_signal(),
+            Some(Signal::Down { .. })
+        ));
+        let outcomes = outcomes.lock().expect("outcome lock");
+        let [Err(reason)] = outcomes.as_slice() else {
+            panic!("channel monitor must complete with one server-down outcome")
+        };
+        assert!(matches!(
+            reason.as_term().view(),
+            ReprView::Atom(index) if index.atom().as_str() == "noconnection"
+        ));
+        assert_eq!(
+            sched
+                .process_table()
+                .get(&subscriber)
+                .expect("subscriber")
+                .inbox
+                .message_len(),
+            0,
+            "connection replacement must not look like an observable nodedown"
+        );
+        assert!(
+            sched
+                .process_table_mut()
+                .take_pending_off_vm_remote_demonitors()
+                .is_empty(),
+            "terminal cleanup does not emit a demonitor"
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -693,10 +693,15 @@ pub(super) fn apply_nodeup_to_subscribers(
 ///
 /// OTP citation: `erts/emulator/beam/dist.c::erts_do_net_exits`;
 /// `lib/kernel/src/net_kernel.erl` nodedown subscriber fan-out.
+// This is the scheduler-side application of every NodeDown event field.
+// Keeping the observer-notification axis explicit is clearer than hiding it in
+// a tuple merely to shorten this internal compatibility signature.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_nodedown_to_table(
     node: &str,
     cause: dreamvm_resources::DistInboxNodeDownCause,
     is_hidden: bool,
+    notify_node_observers: bool,
     link_pairs: Vec<(dreamvm_term::Pid, dreamvm_term::Pid)>,
     local_monitors: Vec<(DistMonitorRecipient, dreamvm_term::Ref, DistMonitorObject)>,
     table: &mut ProcessTable,
@@ -827,8 +832,12 @@ pub(super) fn apply_nodedown_to_table(
         table.complete_channel_alias_server_down(&call.ref_, reason_atom.clone());
     }
 
-    // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}
-    apply_nodedown_subscriber_messages(node, cause, is_hidden, table, atom_table);
+    // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}. A physical
+    // connection replacement retires old connection state without making the
+    // node observably absent.
+    if notify_node_observers {
+        apply_nodedown_subscriber_messages(node, cause, is_hidden, table, atom_table);
+    }
 }
 
 /// Deliver `{nodedown, Node}` / `{nodedown, Node, Info}` to every

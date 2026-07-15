@@ -249,7 +249,9 @@ connection ownership rather than creation alone. Replacing a pooled connection
 retires its links and monitors even when the new handshake reports the same
 creation; otherwise an off-VM call could remain attached to a socket that no
 longer exists. A changed creation additionally identifies a new node
-incarnation.
+incarnation. Replacement cleanup is explicitly non-observable to node
+subscribers because the peer never left the pool; ordinary disconnect events
+still notify `monitor_nodes` and the `net_kernel` host.
 
 ## Identity and wire compatibility
 

@@ -972,6 +972,7 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
         is_hidden: false,
         node: peer.to_string(),
         cause: DistInboxNodeDownCause::ConnectionClosed,
+        notify_node_observers: true,
         link_pairs: Vec::new(),
         local_monitors: Vec::new(),
     }]);

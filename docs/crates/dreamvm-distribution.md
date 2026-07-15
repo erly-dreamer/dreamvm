@@ -76,6 +76,13 @@ fan-out available. Channel rollback is keyed by the monitor reference, rebuilds
 `DEMONITOR_P` from the stored wire identity, and always retires the local entry
 even when the write fails. It cannot remove a process-owned monitor.
 
+Monitor references follow the same local-identity rule as pids and message
+payloads. Connection tables retain the canonical creation-zero reference,
+while outbound `MONITOR_P` and `DEMONITOR_P` controls stamp the registered node
+name and live creation. The request's alias reference is resolved by the
+ordinary payload walk, so monitor control and reply tag carry identical wire
+identity.
+
 ### Local node identity
 
 DREAM may mint a local pid, port, or reference before EPMD assigns the running

@@ -4328,7 +4328,8 @@ impl Scheduler {
                     }
                 }
 
-                // AliasSend -- deliver a message via a process alias.
+                // AliasSend -- deliver a message via a process or off-VM
+                // channel alias.
                 //
                 // Resolve `alias` in `ProcessTable::alias_table`; deliver to the
                 // owning pid.  Silent drop when the alias is absent (deregistered
@@ -4346,11 +4347,15 @@ impl Scheduler {
                     // resolved alias is an active priority alias (OTP's
                     // `prio & ERTS_ML_FLG_PRIO_ALIAS` receiver-side gate).
                     let is_prio = priority && self.kernel.table.is_priority_alias(&alias_inner);
+                    let msg = msg.into_term();
                     if let Some(owner) = self.kernel.table.resolve_alias(&alias_inner) {
                         self.kernel.table
-                            .deliver_external_prio(&owner, msg.into_term(), is_prio);
+                            .deliver_external_prio(&owner, msg, is_prio);
+                    } else if let Some(sender) = self.kernel.table.take_channel_alias(&alias_inner) {
+                        sender.send(msg);
                     }
-                    // Alias absent or owner dead: silent drop.
+                    // Alias absent or owner dead: silent drop. A channel alias
+                    // is one-shot, so a late second reply follows that path.
                 }
 
                 // NodeUp -- deliver {nodeup, Node} / {nodeup, Node, Info} to
@@ -4403,6 +4408,7 @@ impl Scheduler {
                     node,
                     cause,
                     is_hidden,
+                    notify_node_observers,
                     link_pairs,
                     local_monitors,
                 } => {
@@ -4410,6 +4416,7 @@ impl Scheduler {
                         &node,
                         cause,
                         is_hidden,
+                        notify_node_observers,
                         link_pairs,
                         local_monitors,
                         &mut self.kernel.table,
@@ -4418,14 +4425,16 @@ impl Scheduler {
                     // ADR 0015 C11: forward the nodedown into the net_kernel
                     // host's mailbox carrying the wire-level cause atom (the same
                     // `nodedown_reason` the emulator subscriber fan-out uses).
-                    let reason = cause.nodedown_reason_atom();
-                    forward_node_event_to_net_kernel(
-                        &node,
-                        false,
-                        reason,
-                        &mut self.kernel.table,
-                        &self.env.atom_table,
-                    );
+                    if notify_node_observers {
+                        let reason = cause.nodedown_reason_atom();
+                        forward_node_event_to_net_kernel(
+                            &node,
+                            false,
+                            reason,
+                            &mut self.kernel.table,
+                            &self.env.atom_table,
+                        );
+                    }
                 }
 
                 // SpawnRequest -- a remote node asked us to spawn a local process.
