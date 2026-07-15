@@ -95,8 +95,11 @@ has no BEAM engine.
 returns, raises, or reaches its deadline. Raised exceptions retain their class,
 reason, and stacktrace. Timeout or fiber exit kills the runner, so abandoned
 work does not survive its owner. `eval_terms` accepts heterogeneous
-`OwnedTerm` arguments and returns an owned term. A native-only runtime returns
-`FiberEvalError::Unavailable`. `eval_mfa` and `eval_terms_mfa` accept an
+`OwnedTerm` arguments and returns an owned term. A runtime without a BEAM
+engine returns `FiberEvalError::Unavailable`. The methods remain on `Fiber` in
+native-only builds so a reusable process body can choose a fallback from that
+typed capability result; loading a minimal runtime can produce the same result
+even in a BEAM-capable build. `eval_mfa` and `eval_terms_mfa` accept an
 `erly_symbols::Mfa`, reuse its canonical atoms, and reject an argument-count
 mismatch before parking the fiber.
 

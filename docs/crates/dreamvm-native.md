@@ -50,6 +50,14 @@ particular VM loads. `VmConfig::new()` starts with an empty application
 bundle and no filesystem code path. Add a `RuntimeBundle`, library directories,
 or both when that VM should load BEAM modules.
 
+`Fiber::eval*` is the deliberate exception to compile-time removal in a
+native-only build. A fiber records an evaluation request without depending on
+the interpreter crates, and receives `FiberEvalError::Unavailable` when its VM
+has no BEAM engine. Keeping that typed result lets one process body select a
+fallback across native-only and BEAM-backed runtime profiles. APIs whose
+implementation would pull the BEAM dependency graph into the native-only build,
+including `Node::eval*`, remain feature-gated.
+
 The native-only normal dependency graph must not contain the VM, interpreter,
 IR, loader, code server, ETS, distribution, ports, or BIF implementation
 crates. `cargo xtask check-sdk-consumer` enforces that boundary and also builds
