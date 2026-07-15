@@ -22,11 +22,10 @@ impl Allocations {
     /// 128 in OTP for `allocations/0`. Bucket 0 covers sizes in
     /// `[0, histogram_start)`. Bucket `i` (for `i >= 1`) covers
     /// `[histogram_start * 2^(i-1), histogram_start * 2^i)`,
-    /// except the last bucket has no upper bound: OTP's
-    /// `MIN(get_hist_slot(size / histogram_start), histogram_width - 1)`
-    /// clamp folds the tail in.
+    /// except the last bucket has no upper bound (OTP clamps to
+    /// `histogram_width - 1`).
     ///
-    /// Worked example matching `instrument.erl`'s
+    /// Worked example with histogram
     /// `{0, 40, 78, 2, 2, ...}` (default `histogram_start = 128`):
     /// bucket 1 covers `[128, 256)`, bucket 2 covers `[256, 512)`,
     /// bucket 3 covers `[512, 1024)`, and so on.
@@ -71,8 +70,7 @@ pub struct TypeHistogram {
     /// holds blocks with size in `[0, histogram_start)`; bucket
     /// `i` (for `i >= 1`) holds blocks with size in
     /// `[histogram_start * 2^(i-1), histogram_start * 2^i)`,
-    /// except the last bucket has no upper bound (OTP clamps
-    /// `get_hist_slot(size / histogram_start)` to
+    /// except the last bucket has no upper bound (OTP clamps to
     /// `histogram_width - 1`).
     pub buckets: Vec<u64>,
 }
