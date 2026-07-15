@@ -27,11 +27,9 @@ pub use erly_rpc::RpcEnvelope;
 
 /// Encode a `net_kernel:nodename/0` envelope.
 ///
-/// Returns the peer's own node name (from the caller's perspective on this
-/// `Rpc` connection) via `gen_server:call`. Internally reads
-/// `State#state.node` on the remote peer. This is an undocumented internal
-/// function (`-doc false`) but is stable and present across all supported
-/// OTP versions. The reply is a bare atom.
+/// Returns the peer's own node name as a bare atom, read from
+/// `State#state.node` on the remote `net_kernel` gen_server. The
+/// function is undocumented in OTP (`-doc false`).
 ///
 /// Reference: `lib/kernel/src/net_kernel.erl::nodename/0` line 282;
 /// `handle_call(nodename, ...)` lines 1242-1243.
