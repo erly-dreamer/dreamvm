@@ -26,7 +26,7 @@ standard set (`gen_server`, `gen_statem`, `gen_event`,
 `supervisor`, `application`). Tool builders pass in the
 behaviour module's `Module` value (parsed via `erly-erl-ast`
 from a Dbgi blob); this crate extracts the canonical surface
-from there. No hardcoded OTP-version-specific tables -- the
+from there. No hardcoded OTP-version-specific tables; the
 behaviour module's own `-callback` attributes are the
 authoritative reference, version-accurate by construction.
 
@@ -36,9 +36,9 @@ References:
   - `-callback` attributes lines 315-660 (the canonical
     callback surface for `gen_server`)
   - `-optional_callbacks([...])` line 662-664
-- `~/github/erlang/otp/erts/doc/guides/absform.md` --
+- `~/github/erlang/otp/erts/doc/guides/absform.md`:
   `-behaviour` and `-callback` shapes
-- `~/github/erlang/otp/lib/compiler/src/compile.erl` --
+- `~/github/erlang/otp/lib/compiler/src/compile.erl`:
   the compiler emits warnings for missing required
   callbacks; we surface the same information as a typed
   result rather than as a warning string
@@ -53,7 +53,7 @@ LSP completion providers for behaviour-implementing modules.
 ### Crate-wide shape
 
 ```text
-// Discovery -- what behaviours does the impl claim?
+// Discovery: what behaviours does the impl claim?
 pub fn discover_behaviours(module: &Module) -> Vec<DeclaredBehaviour>;
 
 pub struct DeclaredBehaviour {
@@ -65,7 +65,7 @@ pub struct DeclaredBehaviour {
     pub attribute_atom: Atom,
 }
 
-// Surface extraction -- what callbacks does the behaviour declare?
+// Surface extraction: what callbacks does the behaviour declare?
 pub fn extract_callback_surface(
     behaviour_module: &Module,
 ) -> CallbackSurface;
@@ -91,7 +91,7 @@ pub struct CallbackDecl {
     pub clauses: Vec<FunctionType>,
 }
 
-// Validation -- check an impl against a surface.
+// Validation: check an impl against a surface.
 pub fn validate(
     impl_module: &Module,
     surface: &CallbackSurface,
@@ -132,7 +132,7 @@ multiple `-behaviour` attributes should surface them in
 declaration order).
 
 Modules without any `-behaviour` attribute return an empty
-`Vec`. No error variant -- the absence of a behaviour
+`Vec`. No error variant: the absence of a behaviour
 declaration is not an error condition.
 
 ### Surface extraction
@@ -145,7 +145,7 @@ enum). `extract_callback_surface` walks for those.
 
 `-optional_callbacks([Name/Arity, ...])` is *not* a
 recognised top-level attribute in `erly-erl-ast`'s `Form`
-enum -- it surfaces as `Form::WildAttribute { name:
+enum; it surfaces as `Form::WildAttribute { name:
 Atom("optional_callbacks"), value: Term, .. }` where `value`
 is a `Term::List` of `{Atom, Integer}` 2-tuples in the
 canonical fun-reference shape. The extractor recognises this
@@ -156,7 +156,7 @@ The behaviour module's own name is taken from
 `Module` shape).
 
 If the behaviour module has no `-callback` attributes at
-all, `callbacks` is empty (not an error -- some "behaviour"
+all, `callbacks` is empty (not an error: some "behaviour"
 modules are minimal).
 
 ### Validation
@@ -200,12 +200,13 @@ compile time and never reaches Dbgi. Trust the form list.
    `CallbackDecl` carries its full `Vec<FunctionType>` so
    consumers needing argument-type or return-type
    information have it without a second pass through the
-   forms. Note: the surface_extraction tests currently
-   assert `clauses.len()`; per-clause content fidelity
-   (args / result / constraints) is exercised indirectly
-   through `erly-erl-ast`'s own typed tests and the
-   real-fixture round-trip. A dedicated content assertion
-   in this crate's tests is a follow-up polish.
+   forms. Per-clause content fidelity (args / result /
+   constraints / anno) is asserted directly by the
+   `single_callback_clause_content_preserved` and
+   `multi_clause_callback_clause_contents_preserved` tests
+   in `tests/surface_extraction.rs`, alongside the
+   indirect coverage through `erly-erl-ast`'s typed tests
+   and the real-fixture round-trip.
 
 ## Out of scope
 
@@ -214,57 +215,59 @@ compile time and never reaches Dbgi. Trust the form list.
 - **Behaviour module discovery from disk.** The crate takes
   parsed `Module` values; loading `.beam` files and lifting
   them through `erly-beam-format` + `erly-erl-ast` is the
-  consumer's responsibility (or a future composition crate
-  earns the role).
-- **Callback-body validation.** Whether a callback's
-  implementation matches its declared `-callback` type
-  signature (Dialyzer-style success-typing) is type-system
-  work that lives downstream in `erly-types` (phase 10).
+  consumer's responsibility, or a future composition crate
+  that owns the load-and-extract pipeline.
+- **Callback type validation.** Checking whether a
+  callback's implementation conforms to its declared
+  `-callback` type signature (Dialyzer-style success-typing
+  of the body, or structural equivalence of the impl's
+  `-spec` clauses against the `-callback` clauses) is
+  type-system work. It lives in `erly-types`, the
+  workspace's type home; this crate's validator checks
+  `(name, arity)` membership only.
 - **Inferring behaviours from callback patterns.** Some
   tools guess behaviour membership from "this module exports
   init/1 and handle_call/3, so it's probably a gen_server."
   That's a heuristic; this crate sticks to declared
   `-behaviour` attributes.
 - **Reporting unused exports.** A function exported but not
-  in any behaviour's surface is fine -- modules export
+  in any behaviour's surface is fine: modules export
   their public API alongside callbacks. Filtering those
   out is a separate consumer concern.
 - **Salsa, async, logging.** Sans-io per ADR 0002. No
   incremental adapter at v0.1.
 
-### Deferred (with engineering reason)
+### Speculative ergonomics (wait for a consumer)
+
+These are convenience layered on an already-complete
+functional surface (extraction + validation), not in-domain
+gaps. Per `scope-and-completeness.md`, speculative
+ergonomics may wait for a consumer to justify their shape;
+the functional surface itself is not missing anything.
 
 - **Catalogue helper for the OTP standard set.** A
   convenience `otp_standard_surfaces() -> HashMap<Atom,
-  CallbackSurface>` would let tool builders skip the load-
-  the-behaviour-module step for the five standard
-  behaviours. *Engineering reason:* requires committing
-  per-OTP-version snapshots of the surfaces (callback
-  names, arities, optional-set), which has the maintenance
-  cost we deliberately avoided in the core design. Earns
-  its place when a consumer demonstrates that the runtime-
-  extraction step is friction in their workflow (and we'd
-  rather provide the per-OTP fixtures via the
-  `multi-otp-fixtures` infrastructure than hardcode).
+  CallbackSurface>` would let tool builders skip the
+  load-the-behaviour-module step for the five standard
+  behaviours. The functional capability is already
+  complete: `extract_callback_surface` on the real
+  `gen_server.beam` (which tool builders already have,
+  since the same OTP install compiled the impl module
+  under validation) yields the surface. A pre-baked
+  catalogue is sugar over that one call, and building it
+  would require per-OTP-version snapshots, the maintenance
+  cost the core design deliberately avoids. If a consumer
+  shows the single-call path is friction, the surfaces
+  would come from the `multi-otp-fixtures` infrastructure,
+  not a hardcoded table.
 - **Callback-arity drift detection across OTP versions.**
   A diff helper comparing two `CallbackSurface` values
   (e.g. the gen_server surface from OTP 27 vs OTP 28).
-  *Speculative ergonomics, not an in-domain gap:*
   `CallbackSurface`'s fields (`behaviour`, `callbacks`,
   `optional`) are all public and complete, so a
   release-validation consumer diffs two extracted surfaces
   directly in a few lines. A built-in diff is convenience
-  sugar over an already-complete surface, which the
-  scope-and-completeness discipline allows to wait for a
-  consumer -- the surface itself is not missing anything.
-- **Per-callback-clause expectation matching.** The current
-  validator checks (name, arity) only; it does not check
-  that the impl's clauses match the declared
-  `FunctionType`. A typed-clause match would let
-  consumers detect "callback present but with the wrong
-  argument-type structure," but type-equivalence checking
-  here overlaps with `erly-types` work and is premature
-  at v0.1.
+  sugar over an already-complete surface.
 
 ## Definition of done for v0.1
 
@@ -295,7 +298,7 @@ compile time and never reaches Dbgi. Trust the form list.
   behaviour modules. The exact callback counts and names
   below are properties of the `mise.toml`-pinned OTP
   release's `gen_server.beam` / `supervisor.beam`, not
-  crate-level constraints -- the crate is version-accurate
+  crate-level constraints; the crate is version-accurate
   by construction (callbacks come from the behaviour
   module's own forms).
   - Extract the gen_server callback surface from the real
@@ -304,7 +307,7 @@ compile time and never reaches Dbgi. Trust the form list.
     `handle_call/3`, `handle_cast/2` required and
     `handle_info/2`, `handle_continue/2`, `terminate/2`,
     `code_change/3`, `format_status/1,2` optional.
-  - Same shape for `supervisor.beam` (real OTP module --
+  - Same shape for `supervisor.beam` (real OTP module,
     no parse blocker): assert `init/1` is the sole
     callback (and required).
   - Validate a hand-rolled minimal `gen_server` impl
@@ -386,29 +389,28 @@ no logging.
 
 ## Open questions
 
-1. **OTP standard catalogue helper.** v0.1 ships without
-   `otp_standard_surfaces()`. A future helper could
-   provide hardcoded snapshots of the five standard
-   behaviours' surfaces, indexed by OTP version, sourced
-   from the `multi-otp-fixtures` infrastructure rather
-   than maintained inline. Earns its place when a
-   consumer surfaces friction with the runtime-extraction
-   step.
-2. **Behaviour-supplied default callbacks.** OTP 27+
-   `gen_server` provides default implementations for
-   `terminate/2` etc. when the impl module does not
-   define them (via the `-callback` attribute's optional
-   marker plus an inline default). The validator's
-   `present_optional` field surfaces presence; whether
-   to also surface "absent optional, but a runtime
-   default exists" is a richer model that earns its
-   place when a consumer wants it. *Status:* the realfixture
-   now parses real `gen_server.beam` end-to-end (the prior
-   variable-module fun blocker in `erly-erl-ast` was
-   resolved), so the inline-default information is
-   accessible to anyone implementing this; the gating
-   constraint dropped without a code change here.
-3. **Cross-behaviour conflict detection.** A module
+1. **Behaviour-supplied default callbacks.** OTP 27+
+   `gen_server` documents default implementations for
+   several optional callbacks (`handle_info/2`,
+   `format_status/1`, etc.; see `gen_server.erl:404-408`
+   and `:648-650`), provided by the behaviour module's
+   runtime body when the impl does not export them. The
+   validator's `present_optional` / `absent_optional`
+   fields surface presence; whether to also model "absent
+   optional, but a runtime default exists" is open. The
+   blocker is not the data path: the realfixture parses
+   real `gen_server.beam` end-to-end (the prior
+   variable-module fun gap in `erly-erl-ast` that once
+   blocked fixture parsing is resolved). The blocker is
+   that runtime defaults are behaviour-specific semantics.
+   Which optional callbacks carry a default is a property
+   of the behaviour module's runtime code and its `-doc`
+   prose, not of its `-callback` / `-optional_callbacks`
+   declarations, so a crate that is generic over any
+   behaviour cannot extract it from the forms alone. A
+   consumer wanting this composes the `absent_optional`
+   field with behaviour-specific knowledge.
+2. **Cross-behaviour conflict detection.** A module
    declaring multiple behaviours where two behaviours
    define a callback with the same name but different
    arities (or different required-ness) is currently
@@ -416,7 +418,8 @@ no logging.
    A consolidated `Validation` shape that classifies
    conflicts ("ambiguous: required by A, optional by B")
    would help linters; v0.1 leaves the join to the
-   consumer.
+   consumer, since per-behaviour validation is already
+   complete and the join is a few lines over two results.
 
 ## Notes on design choices
 
@@ -426,7 +429,7 @@ no logging.
   drift as the failure mode. Runtime extraction from the
   behaviour module's own forms is the only design that
   cannot drift, by construction. The cost is "tool builders
-  must have OTP available" -- they already do, since the
+  must have OTP available"; they already do, since the
   same OTP install is what compiled the impl module they're
   validating.
 - **`Validation` carries both presence and absence
