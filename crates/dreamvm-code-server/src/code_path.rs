@@ -62,8 +62,9 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use dreamvm_resources::process_exit::{ProcessExitCleanup, register};
 use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
 
@@ -85,6 +86,7 @@ pub const OBJFILE_EXTENSION: &str = ".beam";
 #[derive(Debug, Default)]
 struct EmbeddedMaterializationStore {
     state: Mutex<Option<EmbeddedMaterializationState>>,
+    hard_exit_registered: OnceLock<()>,
 }
 
 #[derive(Debug)]
@@ -101,19 +103,24 @@ struct MaterializedFile {
 }
 
 impl EmbeddedMaterializationStore {
-    fn materialize(&self, virtual_path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    fn materialize(self: &Arc<Self>, virtual_path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let state = match state.as_mut() {
-            Some(state) => state,
-            None => state.insert(EmbeddedMaterializationState {
+        if state.is_none() {
+            // Register before creating OS state so a concurrent hard exit
+            // cannot observe the directory without also seeing its cleanup.
+            if self.hard_exit_registered.set(()).is_ok() {
+                register(self);
+            }
+            *state = Some(EmbeddedMaterializationState {
                 root: tempfile::Builder::new()
-                    .prefix("dream-embedded-otp-")
+                    .prefix("dreamvm-embedded-files-")
                     .tempdir()?,
                 files: HashMap::new(),
                 next_file_id: 0,
-            }),
-        };
+            });
+        }
+        let state = state.as_mut().expect("materialization state initialized");
 
         if let Some(existing) = state.files.get(virtual_path)
             && existing.digest == digest
@@ -138,6 +145,23 @@ impl EmbeddedMaterializationStore {
             },
         );
         Ok(path)
+    }
+
+    fn cleanup(&self) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(state) = state {
+            let _ = state.root.close();
+        }
+    }
+}
+
+impl ProcessExitCleanup for EmbeddedMaterializationStore {
+    fn cleanup_before_process_exit(&self) {
+        self.cleanup();
     }
 }
 
@@ -1371,6 +1395,29 @@ mod tests {
         assert_ne!(old_file, new_file);
         assert_eq!(fs::read(old_file).unwrap(), b"old");
         assert_eq!(fs::read(new_file).unwrap(), b"new");
+    }
+
+    #[test]
+    fn hard_exit_cleanup_releases_a_live_materialization_root() {
+        let (code_path, virtual_path) =
+            code_path_with_embedded_file("/__dream_materialization_exit_test__", b"contents");
+        let file = code_path
+            .materialize_embedded_file(&virtual_path)
+            .unwrap()
+            .unwrap();
+        let root = file.parent().unwrap().to_path_buf();
+        assert!(root.is_dir());
+        assert!(
+            code_path
+                .materializations
+                .hard_exit_registered
+                .get()
+                .is_some()
+        );
+
+        code_path.materializations.cleanup_before_process_exit();
+
+        assert!(!root.exists());
     }
 
     #[test]

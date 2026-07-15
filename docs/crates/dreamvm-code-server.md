@@ -29,6 +29,9 @@ code path lazily materializes it beneath a private temporary root. Cloned
 code-path handles share that root; independently constructed code paths do not.
 The root and its files are removed when the final handle is dropped. Dropping
 one independent resolver therefore does not disturb or retain another's files.
+The store also registers a weak, idempotent cleanup callback for DREAM's hard
+exit path, where Rust destructors do not run; the registry never extends the
+store's lifetime.
 The registry lock is held only for a code-management operation, not for an
 entire scheduler slot. Ordinary dispatch uses immutable module-table snapshots;
 it does not look up every call through the code-server mutex.
@@ -214,6 +217,7 @@ This registry is metadata and diagnostics. The interpreter owns the actual
 The crate depends directly on:
 
 - DREAM's term, error, loader, IR, process, and persistent-term crates;
+- `dreamvm-resources` for weak cleanup immediately before a hard process exit;
 - erly's ETF, symbols, boot-script, config, and application-resource crates;
 - `tokio` for the async file-loader seam;
 - `zip` and `sha2` for embedded content;

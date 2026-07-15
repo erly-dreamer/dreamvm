@@ -1403,6 +1403,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-persistent-term",
  "dreamvm-process",
+ "dreamvm-resources",
  "dreamvm-term",
  "erly-app-resource",
  "erly-boot-script",
