@@ -157,6 +157,14 @@ wired, not the wiring mechanism.
   follows OTP's recursive yield behavior. The real-BEAM preemption and
   callback-park coverage lives in `crates/dreamvm/tests/ho_bif_preempt.rs`;
   the differential corpus lives in `ho_bif_oracle.rs`.
+- **Old-code live-frame scans** -- `check_process_code` charges the process
+  that performs the scan: one reduction for the module lookup, one for each
+  instruction-pointer probe it reaches, and one per 32 logical stack words when
+  it proceeds to the continuation stack. Self queries charge the caller;
+  cross-process queries and purge fan-out charge the target at its system-task
+  serve point. This
+  follows `beam_bif_load.c::erts_check_process_code` / `check_process_code` and
+  `erl_process.c::execute_sys_tasks`; no registry descriptor is consulted.
 
 ### 2.2 Gap A (RESOLVED -- Chunk 1 below): GC charges zero reductions
 
@@ -891,6 +899,7 @@ sibling run.
 | Exact GC `gc_cost` integer | match at unit level (formula cited + stable), tolerance at differential level | cheap to match exactly; no reason to deviate |
 | Per-instruction baseline | already faithful | matches OTP modulo cited lowering differences |
 | HO-BIF user-fun reduction counting | already faithful (just landed) | recursion-is-the-yield-point, more faithful than the old sync loop |
+| Old-code live-frame scans | faithful | `check_process_code` and purge work is charged to the process that walks its frames, including OTP's stack-size term when the continuation stack is reached |
 
 The discipline: a divergence that changes *which process runs next* or
 *whether a process yields at all* is a BEAM-compat bug (must-fix). A

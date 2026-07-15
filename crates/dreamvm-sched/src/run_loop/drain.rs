@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use dreamvm_error::{Class as ExceptionClass, Exception, MailboxAwait};
 use dreamvm_fiber::{Desire, Resume};
-use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_live_frame_in_old};
+use dreamvm_interp::{
+    LatencyPolicy, ProcessImpl, SchedulingPolicy, process_code_lookup_reductions,
+    scan_process_code,
+};
 use dreamvm_ir::DreamModule;
 use dreamvm_node_substrate::{
     HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError, ProcessEffectOutcome,
@@ -757,14 +760,30 @@ impl Scheduler {
             };
 
             for req in parked {
-                let result = match &req.items {
+                let (result, reductions) = match &req.items {
                     IntrospectItems::CheckProcessCode(module) => {
                         self.check_process_code_from_task(&pid, module)
                     }
                     // Off-slot snapshot / list form: build the reply from the
                     // saved task state without running the target.
-                    items => self.serve_introspect_from_task(&pid, items),
+                    items => (self.serve_introspect_from_task(&pid, items), 0),
                 };
+                if reductions != 0 {
+                    // This serve point runs before a target slot (and also serves
+                    // hibernated/suspended targets that have no slot to debit),
+                    // so fold the system-task work directly into the target's
+                    // cumulative count. Active-slot serves use `fcalls` in the
+                    // interpreter instead. Both paths charge the process that
+                    // owns the scanned frames, as OTP does.
+                    let reductions = u64::from(reductions);
+                    self.env
+                        .vm_registries
+                        .runtime_metrics
+                        .add_reductions(reductions);
+                    if let Some(process) = self.kernel.table.get_mut(&pid) {
+                        process.reductions = process.reductions.saturating_add(reductions);
+                    }
+                }
                 // K-A 5f: deliver to the requester's local poll-cell (self-owned /
                 // N=1) OR route the reply back to a sibling-owned requester's home
                 // so its trapped BIF resumes. (The off-slot serve term is built
@@ -843,7 +862,7 @@ impl Scheduler {
         }
     }
 
-    fn check_process_code_from_task(&self, pid: &ErlPid, module: &Term) -> Term {
+    fn check_process_code_from_task(&self, pid: &ErlPid, module: &Term) -> (Term, u32) {
         let false_atom = || {
             Term::atom(
                 erly_symbols::Atom::from_utf8(b"false").expect("false is a valid ASCII atom"),
@@ -854,17 +873,17 @@ impl Scheduler {
         };
 
         let ReprView::Atom(name_idx) = module.view() else {
-            return false_atom();
+            return (false_atom(), 0);
         };
         let old = {
             let guard = self.env.code_server.lock().expect("code_server lock");
             guard.entry(name_idx.atom()).and_then(|e| e.old.clone())
         };
         let Some(old) = old else {
-            return false_atom();
+            return (false_atom(), process_code_lookup_reductions());
         };
         let Some(task) = self.pool.get_task(pid) else {
-            return false_atom();
+            return (false_atom(), 0);
         };
         let cur_module = task
             .interp
@@ -872,10 +891,11 @@ impl Scheduler {
             .as_ref()
             .or(task.interp.module.as_ref())
             .unwrap_or(&task.module);
-        if process_has_live_frame_in_old(&task.interp, cur_module, &old) {
-            true_atom()
+        let scan = scan_process_code(&task.interp, cur_module, &old);
+        if scan.has_live_frame {
+            (true_atom(), scan.reductions)
         } else {
-            false_atom()
+            (false_atom(), scan.reductions)
         }
     }
 

@@ -316,7 +316,7 @@ purge," the old generation was dropped, the process later returned into
 freed code -> crash. This broke Phoenix rolling reload (the headline
 workload), where supervisors and gen_servers hold live frames across the
 hot-swap. **O4d replaced the proxy** with a real per-process stack scan
-(`process_has_live_frame_in_old`: the `is_CP` continuation-pointer
+(`scan_process_code`: the counted `is_CP` continuation-pointer
 analogue over `cur_module` / `dispatch_module` / `call_stack` by
 `Arc::ptr_eq` against `entry.old`), self-served exactly like OTP's CPC,
 fanned out and collected by the interpreter-layer purge orchestrator.
@@ -575,7 +575,7 @@ substrate (O4a) lands first and the keys hang off it.
   Added `IntrospectItems::CheckProcessCode(Term)` +
   `CrossSchedSignal::CheckProcessCode` (the first request/reply variant
   whose per-process op is a BOOLEAN, not a key-term build) in
-  `dreamvm-resources`; the per-process op is `process_has_live_frame_in_old`
+  `dreamvm-resources`; the per-process op is `scan_process_code`
   in `dreamvm-interp` -- the DREAM analogue of `beam_bif_load.c:1175`'s
   `is_CP` continuation-pointer loop -- which scans the target's
   `cur_module` (OTP's `rp->i` current PC), `dispatch_module`, and every

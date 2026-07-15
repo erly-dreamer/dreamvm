@@ -36,7 +36,7 @@ pub(crate) fn dispatch_code_loading_bif(
         // erlang:check_process_code/{2,3} is NOT handled here. It is intercepted
         // BEFORE this dispatcher by `try_intercept_check_process_code` (R1),
         // which runs the real per-process live old-frame scan
-        // (`process_has_live_frame_in_old`) -- self served in-hand, a non-self
+        // (`scan_process_code`) -- self served in-hand, a non-self
         // live local pid trapped until it self-reports. The old arm here
         // returned `false` unconditionally (a stale pre-O4d stub from when there
         // was no old-code tracking); with the two-version model in place that

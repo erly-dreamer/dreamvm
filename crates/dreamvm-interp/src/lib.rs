@@ -16096,9 +16096,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // Does the CALLING process itself hold a live old frame? (OTP includes
         // the caller; its frames are in hand here.)
-        let self_in_old = old_arc
-            .as_ref()
-            .is_some_and(|old| process_has_live_frame_in_old(self.process, &self.cur_module, old));
+        let self_in_old = if let Some(old) = old_arc.as_ref() {
+            let scan = scan_process_code(self.process, &self.cur_module, old);
+            self.process.charge_raw_reductions(scan.reductions);
+            scan.has_live_frame
+        } else {
+            self.process
+                .charge_raw_reductions(process_code_lookup_reductions());
+            false
+        };
 
         // Aggregate the candidate verdicts.
         let true_atom_str = "true";
@@ -18836,6 +18842,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             gc_info: Some(&gc_info),
             live_reductions,
         };
+        let mut scan_reductions = 0u32;
         for req in parked {
             // O4d: the `check_process_code` live-frame scan is a BOOLEAN op, not
             // a `process_info` key-term build, and needs the OLD-instance Arc
@@ -18844,12 +18851,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // `serve_introspect_items` builder.
             let result = match &req.items {
                 dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(module) => {
-                    Self::serve_check_process_code(
+                    let (result, reductions) = Self::serve_check_process_code(
                         process,
                         cur_module,
                         module,
                         code_server.as_ref(),
-                    )
+                    );
+                    scan_reductions = scan_reductions.saturating_add(reductions);
+                    result
                 }
                 // DT-CT-3 + hibernate: serve the snapshot / LIST form via the
                 // shared hibernate-aware builder. DREAM parks `erlang:hibernate/3`
@@ -18899,13 +18908,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 &req.reply,
             );
         }
+        // OTP executes a cross-process CPC request as a system task on the
+        // target and deducts `cpc_reds` from that target's live budget
+        // (`erl_process.c::execute_sys_tasks`). Do the same after the immutable
+        // snapshots above have gone out of scope.
+        process.charge_raw_reductions(scan_reductions);
     }
 
     /// Serve a `check_process_code` live-frame request against THIS process's
     /// own frames (observability O4d). Resolves the OLD-instance
     /// `Arc<DreamModule>` for `module` from the code server, scans this
     /// process's continuation-pointer surface via
-    /// [`process_has_live_frame_in_old`], and returns `true` / `false` as a
+    /// [`scan_process_code`], and returns `true` / `false` as a
     /// boolean atom `Term` for the orchestrator to collect.
     ///
     /// Returns `false` when there is no old generation for `module` (nothing to
@@ -18922,17 +18936,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         cur_module: &Arc<DreamModule>,
         module: &Term,
         code_server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
-    ) -> Term {
+    ) -> (Term, u32) {
         let false_atom =
             || Term::atom(erly_symbols::Atom::from_utf8(b"false").expect("false is a valid atom"));
         let true_atom =
             || Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("true is a valid atom"));
 
         let ReprView::Atom(name_idx) = module.view() else {
-            return false_atom();
+            return (false_atom(), 0);
         };
         let Some(server) = code_server else {
-            return false_atom();
+            return (false_atom(), process_code_lookup_reductions());
         };
         // Resolve the OLD-instance Arc under a short lock. A clone (refcount
         // bump) releases the lock before the scan walks this process's frames.
@@ -18942,12 +18956,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let Some(old) = old else {
             // No old generation -> no old frames possible.
-            return false_atom();
+            return (false_atom(), process_code_lookup_reductions());
         };
-        if process_has_live_frame_in_old(process, cur_module, &old) {
-            true_atom()
+        let scan = scan_process_code(process, cur_module, &old);
+        if scan.has_live_frame {
+            (true_atom(), scan.reductions)
         } else {
-            false_atom()
+            (false_atom(), scan.reductions)
         }
     }
 
@@ -19262,7 +19277,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP: `erlang:check_process_code(Pid, Module[, OptionList])` answers
     /// "does process `Pid` hold a live reference to the OLD instance of
     /// `Module`?" -- the exact `is_CP` frame scan
-    /// `process_has_live_frame_in_old` performs and the O4d
+    /// `scan_process_code` performs and the O4d
     /// `code:soft_purge` / `code:purge` orchestrator already drives. The
     /// hard-coded `false` that previously answered here was a stale stub from
     /// the pre-O4d era (no old-code tracking); with the two-version model and
@@ -19340,6 +19355,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let ctx = self.proc_ctx.as_deref_mut()?;
         let Some(server_arc) = ctx.code_server.clone() else {
             // No code server wired -> no old generation observable -> false.
+            self.process
+                .charge_raw_reductions(process_code_lookup_reductions());
             return Some(self.finish_intercept_value(false_atom(), is_tail));
         };
 
@@ -19349,13 +19366,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             guard.entry(&module_atom).and_then(|e| e.old.clone())
         };
         let Some(old) = old else {
+            self.process
+                .charge_raw_reductions(process_code_lookup_reductions());
             return Some(self.finish_intercept_value(false_atom(), is_tail));
         };
 
         // Self: the caller's frames are in hand -- serve synchronously.
         let self_erl = self.process.pid.inner().clone();
         if target_erl == self_erl {
-            let verdict = if process_has_live_frame_in_old(self.process, &self.cur_module, &old) {
+            let scan = scan_process_code(self.process, &self.cur_module, &old);
+            self.process.charge_raw_reductions(scan.reductions);
+            let verdict = if scan.has_live_frame {
                 true_atom()
             } else {
                 false_atom()
@@ -29186,26 +29207,68 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
 /// DREAM's caught stacktrace is a materialised BEAM term (`caught_stacktrace`),
 /// not raw code pointers, so it holds no CP into the old instance to clear.
 ///
-/// Returns `true` the moment a live old-instance frame is found.
-pub fn process_has_live_frame_in_old<P: SchedulingPolicy>(
+/// Result of one old-code live-frame scan.
+///
+/// `reductions` is the extra BIF work charge, before the active scheduling
+/// policy's multiplier. OTP's `erts_check_process_code` charges one reduction
+/// for the module lookup, one for the current instruction pointer, one for the
+/// native-function surface, and one per 32 stack words before walking the
+/// continuation pointers (`beam_bif_load.c::erts_check_process_code` and
+/// `check_process_code`). DREAM has no native-function stack, so
+/// `dispatch_module` occupies that fixed second probe. Its split Y/return
+/// stacks contribute their logical word counts to the proportional term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessCodeScan {
+    /// Whether the process holds a live frame in the old module generation.
+    pub has_live_frame: bool,
+    /// Extra reductions charged for the scan itself.
+    pub reductions: u32,
+}
+
+/// Scan a process for old-code frames and report the work charged by OTP.
+pub fn scan_process_code<P: SchedulingPolicy>(
     process: &ProcessImpl<P>,
     cur_module: &Arc<DreamModule>,
     old: &Arc<DreamModule>,
-) -> bool {
+) -> ProcessCodeScan {
+    // OTP starts at one for the module-table lookup, then adds one before the
+    // current-PC probe. Callers use `process_code_lookup_reductions()` when no
+    // old generation exists and this deeper scan is therefore unnecessary.
     if Arc::ptr_eq(cur_module, old) {
-        return true;
+        return ProcessCodeScan {
+            has_live_frame: true,
+            reductions: 2,
+        };
     }
+    // OTP's native-function-area probe is a fixed additional reduction. DREAM
+    // has no NFunc stack; the redirected dispatch target is the corresponding
+    // second live instruction-pointer surface.
     if let Some(dm) = process.dispatch_module.as_ref()
         && Arc::ptr_eq(dm, old)
     {
-        return true;
+        return ProcessCodeScan {
+            has_live_frame: true,
+            reductions: 3,
+        };
     }
-    process.call_stack.iter().any(|frame| {
+    let logical_stack_words = process.y_top.saturating_add(process.call_stack.len());
+    let stack_reductions = u32::try_from(logical_stack_words / 32).unwrap_or(u32::MAX);
+    let has_live_frame = process.call_stack.iter().any(|frame| {
         frame
             .return_module
             .as_ref()
             .is_some_and(|m| Arc::ptr_eq(m, old))
-    })
+    });
+    ProcessCodeScan {
+        has_live_frame,
+        reductions: 3u32.saturating_add(stack_reductions),
+    }
+}
+
+/// Extra cost of a `check_process_code` lookup that finds no old generation.
+#[inline]
+pub const fn process_code_lookup_reductions() -> u32 {
+    1
 }
 
 /// Serve one [`IntrospectItems`] request against the *target's own* live
@@ -41713,6 +41776,117 @@ mod tests {
     // -----------------------------------------------------------------------
     // K3: per-BIF reduction cost charging
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn process_code_scan_charges_otp_fixed_and_stack_work() {
+        fn module(atoms: &AtomTable, name: &str) -> Arc<DreamModule> {
+            Arc::new(DreamModule::with_defaults(
+                atoms.intern(name).expect("test atom"),
+                vec![],
+                vec![],
+                dreamvm_ir::LabelOffsets::new(),
+            ))
+        }
+
+        let atoms = make_atom_table();
+        let old = module(&atoms, "old_generation");
+        let current = module(&atoms, "current_generation");
+        let mut process = make_process();
+        process.y_stack.push(Term::nil());
+        process.y_top = 1;
+        process.call_stack = (0..63)
+            .map(|_| ReturnFrame {
+                return_ip: 0,
+                return_module: None,
+                caller_y_top: 0,
+                return_trace: None,
+            })
+            .collect();
+
+        let no_match = scan_process_code(&process, &current, &old);
+        assert_eq!(
+            no_match,
+            ProcessCodeScan {
+                has_live_frame: false,
+                reductions: 5,
+            },
+            "three fixed probes plus 64 logical stack words / 32"
+        );
+
+        process.call_stack[31].return_module = Some(Arc::clone(&old));
+        let stack_match = scan_process_code(&process, &current, &old);
+        assert_eq!(stack_match.reductions, 5);
+        assert!(stack_match.has_live_frame);
+
+        let current_match = scan_process_code(&process, &old, &old);
+        assert_eq!(current_match.reductions, 2);
+        assert!(current_match.has_live_frame);
+
+        process.call_stack[31].return_module = None;
+        process.dispatch_module = Some(Arc::clone(&old));
+        let dispatch_match = scan_process_code(&process, &current, &old);
+        assert_eq!(dispatch_match.reductions, 3);
+        assert!(dispatch_match.has_live_frame);
+    }
+
+    #[test]
+    fn check_process_code_intercept_charges_module_lookup() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_code_server::CodeServer;
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut process_table = ProcessTable::new(Arc::clone(&atoms));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let module_name = atoms.intern("cpc_cost_driver").expect("test atom");
+        let function_name = atoms.intern("run").expect("test atom");
+        let erlang = atoms.intern("erlang").expect("test atom");
+        let check_process_code = atoms.intern("check_process_code").expect("test atom");
+        let queried_module = atoms.intern("not_loaded").expect("test atom");
+        let mut labels = dreamvm_ir::LabelOffsets::new();
+        labels.insert(Label(1), 0);
+        let module = DreamModule::with_defaults(
+            module_name,
+            vec![FunctionIr {
+                name: function_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::CallExt {
+                    arity: 2,
+                    dest: ExtFunc {
+                        module: erlang,
+                        function: check_process_code,
+                        arity: 2,
+                        bif_slot: None,
+                    },
+                },
+                Instruction::Return,
+            ],
+            labels,
+        );
+
+        let process_bifs = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller.clone()));
+        process.x_regs[0] = Term::pid(Pid::new(caller));
+        process.x_regs[1] = Term::atom_indexed(queried_module);
+        let budget = process.fcalls;
+        let bifs = BifTable::new();
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bifs, &atoms);
+        ctx.code_server = Some(Arc::new(Mutex::new(CodeServer::new())));
+
+        let result = run(&mut process, &module, &bifs, Some(&mut ctx))
+            .expect("check_process_code must return");
+        assert!(matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
+        assert_eq!(
+            budget - process.fcalls,
+            4,
+            "Label + CallExt + OTP's module lookup + Return"
+        );
+    }
 
     /// A BIF body returning a constant; used to register a known-cost ext BIF.
     fn bif_returns_ok(_args: &[Term]) -> NativeOutcome {

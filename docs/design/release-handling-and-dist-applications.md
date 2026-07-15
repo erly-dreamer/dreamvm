@@ -497,7 +497,7 @@ hand-authored term literals.
   - *`code:soft_purge/1` + `code:purge/1`:* already correct via the O4d
     interpreter-layer orchestrator (`try_purge_orchestrate`), which fans a
     real per-process `is_CP` live-frame scan
-    (`process_has_live_frame_in_old`) out to every process, collects the
+    (`scan_process_code`) out to every process, collects the
     verdicts, then acts: `soft_purge` refuses (`false`) iff any process
     holds a live old frame, else drops the old generation (`true`);
     `purge` kills the holders and drops the old generation, returning

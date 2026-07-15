@@ -1508,7 +1508,7 @@ pub fn bif_erts_internal_prepare_loading(module: Term, code: Term) -> Result<Ter
 /// The scheduler-aware answer (does `Pid` hold a live frame in the old instance of
 /// `Module`?) is computed by the interpreter-layer intercept
 /// `try_intercept_check_process_code` over the two-version code model and
-/// `process_has_live_frame_in_old`, because the scan needs the target's
+/// `scan_process_code`, because the scan needs the target's
 /// layer-7 `call_stack` -- unreachable from a pure `#[bif]` body, which has no
 /// process handle. The intercept fires for `erlang:check_process_code/{2,3}`
 /// (the surface `release_handler` and user code call) before this BIF is
@@ -1540,7 +1540,7 @@ pub fn bif_erts_internal_check_process_code(
 ///
 /// Fallback only (no process handle here). The real self-scan runs in the
 /// `try_intercept_check_process_code` interpreter intercept, which serves
-/// the `Pid == self()` case in-hand via `process_has_live_frame_in_old`. This
+/// the `Pid == self()` case in-hand via `scan_process_code`. This
 /// body returns `false` (the no-reference answer) for a direct call that
 /// bypasses the intercept.
 ///

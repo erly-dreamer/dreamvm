@@ -132,6 +132,15 @@ more. Errors and `noconnect` returns do not pay the success-only charge. The
 specialised operator, registered process BIFs, and port intercept all use that
 same contract.
 
+Old-code frame scans also carry their own work charge. A
+`check_process_code` request pays for OTP's module lookup and each
+instruction-pointer probe it reaches, then one reduction per 32 logical stack
+words when it proceeds to the continuation stack. A self-query charges the
+caller; a cross-process query or purge scan charges the target process that
+walks its frames. Code metadata and loading operations remain baseline-only
+unless their OTP implementation reports additional reductions; a registry stub
+is not a cost source for these scheduler-owned operations.
+
 `erlang:apply/2,3` are specialised call instructions rather than ordinary
 BIFs. Their call transition costs one reduction through the normal CallExt
 baseline; the target BIF, when there is one, adds its own registered cost.

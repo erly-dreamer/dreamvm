@@ -197,7 +197,16 @@ Current quality-of-life candidates:
   while errors and no-connect returns keep only the baseline. `apply/2,3` are
   also complete: they keep the one-reduction call transition used by OTP's
   specialised apply instructions, then charge a resolved BIF's own cost when
-  applicable.
+  applicable. The old-code live-frame scan is complete: self queries charge the
+  caller, while cross-process and purge requests charge the target that performs
+  the scan; both charge OTP's probes as they are reached, plus one reduction per
+  32 logical stack words before the continuation scan. The remaining audit is
+  the broader runtime-state family (atom
+  conversion, `system_info`, `memory`, `statistics`, match-spec and native
+  metadata), the code metadata/loading and high-level `code:*` adapters outside
+  the live-frame scan, and the port open/command/control/info family. For each,
+  distinguish a baseline-only OTP operation from an operation that reports
+  work or yields; do not substitute the cost of a registered fallback stub.
 - **GC boxed-word accounting residual.** `GcStats`, reduction charging, and
   `statistics(garbage_collection)` now use machine words in both collectors;
   arena cons cells count as two words and major forwarding marks retain exact

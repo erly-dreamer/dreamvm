@@ -424,6 +424,11 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
 fn check_process_code_detects_a_process_holding_a_live_old_frame() {
     let (mut sched, module_v1, mod_name, worker) = stage_two_version_with_parked_old_worker();
     let mod_atom = Term::atom_indexed(mod_name.clone());
+    let before_scan = sched
+        .process_table()
+        .get(&worker)
+        .expect("parked worker remains live")
+        .reductions;
 
     // THE PROOF: the parked worker holds a v1 (= entry.old) frame -> true.
     let verdict_old =
@@ -433,6 +438,16 @@ fn check_process_code_detects_a_process_holding_a_live_old_frame() {
         Some("true"),
         "check_process_code MUST return true while the target holds a live frame \
          in the OLD instance (OTP 29.0.1; the relup pre-flight contract)"
+    );
+    let after_scan = sched
+        .process_table()
+        .get(&worker)
+        .expect("scan does not wake or terminate the parked worker")
+        .reductions;
+    assert!(
+        after_scan > before_scan,
+        "the target that walks its old-code frames must pay the CPC reductions: \
+         before={before_scan}, after={after_scan}"
     );
 
     // Release the worker so it returns out of the old frames and exits.
