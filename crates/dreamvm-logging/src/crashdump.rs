@@ -1,35 +1,10 @@
-//! The DREAM CBOR crashdump: a self-describing, versioned snapshot of VM state
-//! captured on a fatal fault, plus its writer and reader.
+//! DREAM's structured crashdump model, encoders, and reader.
 //!
-//! ## Why CBOR (not OTP's text `erl_crash.dump`)
-//!
-//! OTP writes a human-readable text crash dump (`erts/emulator/beam/break.c`
-//! / `erl_crash_dump.c`). DREAM instead serialises a structured [`CrashDump`]
-//! to CBOR (RFC 8949) and ships a `dreamvm crashdump <file>` reader that renders
-//! it back to pretty JSON for operators. CBOR keeps the on-disk dump compact
-//! and machine-readable while the JSON view stays operator-friendly; the schema
-//! is versioned so the reader can detect and reject incompatible formats.
-//!
-//! The *content* deliberately mirrors what OTP captures so the dump is familiar
-//! to anyone who has read an `erl_crash.dump`. Each mirrored field cites the
-//! OTP source (the crash-dump guide `erts/doc/guides/crash_dump.md` and the
-//! writer `erts/emulator/beam/erl_crash_dump.c`).
-//!
-//! ## What is captured today vs deferred
-//!
-//! The crashdump *model* is complete: it expresses the full OTP-equivalent
-//! field set. What a live capture path can *populate* today is bounded by the
-//! VM-state introspection surface reachable from this crate (layer 7), which
-//! may not depend upward on the scheduler / process-table / ETS / distribution
-//! crates. The single piece reachable from here without new plumbing is the
-//! selected VM's log ring
-//! ([`Backend::recent_events`](crate::Backend::recent_events)). Every other
-//! section is
-//! modelled as optional and is populated by whichever crate owns the relevant
-//! state once it grows a snapshot accessor (see the field docs and the scope
-//! doc `docs/crates/dreamvm-logging.md` for the per-field engineering reason).
-//! Fields are never fabricated: an unpopulated section serialises as absent or
-//! empty, and the reader renders it as `null` / `[]` so the gap is explicit.
+//! [`CrashDump`] can be serialized to versioned CBOR for `dreamvm crashdump`,
+//! or mapped to OTP-shaped text through `erly-crashdump-encode`. Composition
+//! roots populate the model from live snapshots owned by the scheduler,
+//! process table, code server, ETS, ports, distribution, memory counters, and
+//! logging backend. Unavailable data stays absent or empty.
 //!
 //! ## Schema versioning
 //!
@@ -130,75 +105,62 @@ pub struct CrashDump {
     /// OTP "The system version of the node" (`crash_dump.md` General
     /// Information).
     pub system_version: String,
-    /// The number of atoms interned at dump time, if reachable.
+    /// The number of atoms interned at dump time, when captured.
     ///
     /// OTP `Atoms: <number>` (`crash_dump.md` "Number of Atoms"). Optional: the
-    /// global atom-table count lives in `dreamvm-atom-table` (layer 4) and is
-    /// surfaced through the running `Vm`; the capture site that holds the `Vm`
-    /// populates it. Absent (serialised as null) when not captured.
+    /// Absent (serialized as null) when the capture site cannot obtain it.
     pub atom_count: Option<u64>,
     /// Node / distribution info, if the node was alive.
     ///
     /// OTP "Distribution Information" (`crash_dump.md`). `None` mirrors OTP's
-    /// `no_distribution` when the node was not distributed; the live-connection
-    /// detail needs a `dreamvm-node` snapshot accessor (see [`NodeInfo`]).
+    /// `no_distribution` when the node was not distributed.
     pub node: Option<NodeInfo>,
     /// Per-scheduler snapshot.
     ///
     /// OTP "Scheduler Information" `=scheduler:id` (`crash_dump.md`). Empty
-    /// until `dreamvm-sched` grows a snapshot accessor; modelled, not
-    /// fabricated.
+    /// when scheduler state was not captured.
     #[serde(default)]
     pub schedulers: Vec<SchedulerInfo>,
     /// Per-process snapshot.
     ///
-    /// OTP "Process Information" `=proc:<pid>` (`crash_dump.md`). Empty until
-    /// the process table (in `dreamvm-process` / the scheduler) grows a
-    /// snapshot accessor reachable from the capture site.
+    /// OTP "Process Information" `=proc:<pid>` (`crash_dump.md`). Empty when
+    /// process state was not captured.
     #[serde(default)]
     pub processes: Vec<ProcessInfo>,
     /// Loaded-module summary.
     ///
     /// OTP "Loaded Module Information" `=mod:<module_name>` (`crash_dump.md`).
-    /// Empty until the code server / VM module index grows a snapshot
-    /// accessor.
+    /// Empty when module state was not captured.
     #[serde(default)]
     pub modules: Vec<ModuleInfo>,
     /// ETS table summary.
     ///
-    /// OTP "ETS Tables" `=ets:<owner>` (`crash_dump.md`). Empty until the ETS
-    /// registry grows a snapshot accessor reachable from the capture site.
+    /// OTP "ETS Tables" `=ets:<owner>` (`crash_dump.md`). Empty when ETS state
+    /// was not captured.
     #[serde(default)]
     pub ets_tables: Vec<EtsTableInfo>,
     /// Per-port snapshot.
     ///
     /// OTP `=port:<Id>` blocks (`erts/emulator/beam/io.c::dump_port`). Empty
-    /// until the scheduler (sole owner of the `PortTable`) grows a snapshot
-    /// accessor reachable from the capture site.
+    /// when port state was not captured.
     #[serde(default)]
     pub ports: Vec<PortInfo>,
     /// VM memory totals.
     ///
-    /// OTP `=memory` section (`erts/emulator/beam/erl_alloc.c`). `None` until
-    /// the capture site fills the totals DREAM can report; a populated value
-    /// carries only the keys DREAM tracks faithfully (see [`MemoryStats`]).
+    /// OTP `=memory` section (`erts/emulator/beam/erl_alloc.c`). A populated
+    /// value carries only the keys DREAM tracks faithfully (see
+    /// [`MemoryStats`]).
     pub memory: Option<MemoryStats>,
     /// The tail of the in-memory log ring buffer.
     ///
-    /// This is the one section reachable from `dreamvm-logging` today, via an
-    /// explicit [`crate::Backend`]. Not an OTP crash-dump section (OTP's
-    /// equivalent is the SASL log on disk), but the most operationally useful
-    /// content DREAM can capture without cross-crate plumbing -- the recent
-    /// log lines leading up to the fault.
+    /// Captured from an explicit [`crate::Backend`]. This is a DREAM-specific
+    /// section; OTP's text crashdump has no direct equivalent.
     #[serde(default)]
     pub recent_log: Vec<LogEntry>,
-    /// The native build manifest (E3 crash forensics).
+    /// The native build manifest.
     ///
-    /// A DREAM-native section: the `dreamvm:build_info/0` manifest folded into
-    /// the dump so "which native crate versions was this node running" is never
-    /// a forensic question. `None` until the capture site (which can reach the
-    /// layer-5 build-info registry) fills it; every native crash dump carries it
-    /// from E3 on.
+    /// A DREAM-native section containing the same application and native-crate
+    /// provenance exposed by `dreamvm:build_info/0`.
     #[serde(default)]
     pub build_info: Option<BuildInfoSection>,
 }
@@ -207,9 +169,9 @@ impl CrashDump {
     /// Construct a crashdump with the current magic + version and the supplied
     /// general-information fields, all sections empty.
     ///
-    /// Sections are populated by the capture site as their owning crates expose
-    /// snapshot accessors; this constructor stamps the self-describing header so
-    /// callers never forget the magic/version.
+    /// Capture sites populate the sections they can observe. This constructor
+    /// stamps the self-describing header so callers cannot forget the
+    /// magic/version.
     pub fn new(
         slogan: impl Into<String>,
         created: impl Into<String>,
@@ -303,8 +265,8 @@ pub struct SchedulerInfo {
 
 /// Per-process snapshot.
 ///
-/// OTP "Process Information" (`crash_dump.md` `=proc:<pid>`): the load-bearing
-/// fields an operator reads first -- pid, registered name, state, the entry
+/// OTP "Process Information" (`crash_dump.md` `=proc:<pid>`): the fields an
+/// operator reads first -- pid, registered name, state, the entry
 /// point, current function, reductions, stack+heap size, message-queue length.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessInfo {
@@ -344,10 +306,7 @@ pub struct ModuleInfo {
 
 /// A single native crate compiled into the binary (name + source version).
 ///
-/// Mirrors `dreamvm_resources::NativeCrate`; a plain data twin so
-/// `dreamvm-logging` carries no dependency on `dreamvm-resources` (the manifest
-/// lives at layer 5 and is copied in at the capture site, like every other
-/// crashdump section).
+/// Serializable form of `dreamvm_resources::NativeCrate` stored in a dump.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeCrateEntry {
     /// The crate name (e.g. `ex_tokenize_native`).
@@ -1393,10 +1352,8 @@ mod tests {
     /// - `Atoms: N` -- atom table size; must be a valid u32.
     /// - `Calling Thread:` -- the scheduler/thread that triggered the dump.
     ///
-    /// DREAM previously omitted `Calling Thread:` (the comment stated
-    /// crashdump_viewer did not require it -- true for the OTP viewer, but
-    /// not for erly-crashdump). DREAM also conditionally omitted `Atoms:` when
-    /// `atom_count` was `None`. Both gaps are fixed in `emit_text`.
+    /// `emit_text` always supplies both fields, including an `Atoms: 0`
+    /// fallback when the live atom count is unavailable.
     #[cfg(test)]
     mod erly_roundtrip {
         use super::*;
@@ -1601,7 +1558,7 @@ mod tests {
             assert_eq!(cd.header.triggering_thread, "scheduler:1");
             assert!(!cd.is_truncated());
 
-            // Processes: count + the load-bearing fields DREAM populated.
+            // Processes: count and populated diagnostic fields.
             assert_eq!(cd.processes.processes.len(), dump.processes.len());
             let p0 = &cd.processes.processes[0];
             let src0 = &dump.processes[0];
@@ -1661,7 +1618,7 @@ mod tests {
                 "visible peer must round-trip"
             );
 
-            // Ports: both `=port:<Id>` blocks parse, and the load-bearing
+            // Ports: both `=port:<Id>` blocks parse, and the
             // fields DREAM populated (connected pid, driver name, slot, I/O
             // counters, binary flag) survive the round-trip.
             assert_eq!(
@@ -1705,7 +1662,7 @@ mod tests {
                 "a non-binary port must not carry BINARY_IO"
             );
 
-            // #143: the driver line must carry a tag the real OTP
+            // The driver line must carry a tag OTP's
             // crashdump_viewer:get_portinfo/2 recognizes ("external process"
             // / "linked-in driver" / "forker process" / ...), else the viewer
             // logs it `unexpected` and drops the driver name. erly's reader

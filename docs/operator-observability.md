@@ -91,9 +91,9 @@ memory, distribution, recent-log, and build-information data. Render it as
 JSON:
 
 ```console
-$ dreamvm crashdump erl_crash.dump.cbor | jq '{reason, created}'
+$ dreamvm crashdump erl_crash.dump.cbor | jq '{slogan, created}'
 $ dreamvm crashdump erl_crash.dump.cbor \
-    | jq '.processes[] | select(.message_queue_len > 0) | {pid, name, message_queue_len}'
+    | jq '.processes[] | select(.message_queue_len > 0) | {pid, registered_name, message_queue_len}'
 $ dreamvm crashdump erl_crash.dump.cbor \
     | jq '[.processes[]] | sort_by(.reductions) | reverse | first'
 ```

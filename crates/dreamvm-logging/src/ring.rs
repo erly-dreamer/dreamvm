@@ -1,9 +1,8 @@
 //! Bounded in-memory ring buffer of recent log events.
 //!
-//! The crashdump path (v0.5 chunk Z2) reads recent events from this buffer on
-//! a fatal fault, and `dreamvm-cli` can dump it for inspection. It is a simple
-//! capacity-bounded `VecDeque`: pushing past capacity drops the oldest event,
-//! so the buffer always holds the most recent `capacity` events.
+//! Crashdump capture reads recent events from this buffer. Pushing past its
+//! capacity drops the oldest event, so the buffer always holds the newest
+//! `capacity` events.
 //!
 //! This is a DREAM-internal mechanism, not a BEAM-observable one, so it is
 //! exercised by pure-Rust tests rather than a `.beam` fixture.
@@ -12,12 +11,7 @@ use std::collections::VecDeque;
 
 use crate::event::LogEvent;
 
-/// Default ring-buffer capacity when no `VmConfig` value is supplied.
-///
-/// `VmConfig`-driven capacity is the B2 integration point (see the crate-level
-/// docs); until `dreamvm-config` lands its `VmConfig`, the backend is
-/// constructed with this default and can be reconfigured via
-/// [`crate::Backend::configure`].
+/// Default ring-buffer capacity when configuration does not override it.
 pub const DEFAULT_CAPACITY: usize = 1024;
 
 /// A bounded FIFO of recent [`LogEvent`]s.

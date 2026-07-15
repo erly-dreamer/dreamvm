@@ -14,8 +14,8 @@
 //! default stderr (the file target also disables ANSI escapes). The file is
 //! opened append-or-create -- the same stance as OTP's `logger_std_h` file
 //! handler (default modes `[raw,append,delayed_write]`, see OTP
-//! `lib/kernel/src/logger_std_h.erl`) -- so a VM restart never destroys the
-//! previous run's log. An unwritable path degrades gracefully: warn on stderr
+//! `lib/kernel/src/logger_std_h.erl`) -- so a restart does not destroy the
+//! existing log. An unwritable path degrades gracefully: warn on stderr
 //! and fall back to stderr, because a bad operator-supplied path must not
 //! crash or mute the VM. Unset (or empty), output goes to STDERR -- never the
 //! program's stdout, which is its output contract (an `escript`/`-eval` result,
@@ -59,7 +59,7 @@ pub struct Rotation {
 ///
 /// Built by `dreamvm-cli` from the resolved `VmConfig` (the env >
 /// `dream.toml` > default fold lives in `dreamvm-config`). `rotation = None`
-/// is an unbounded single append file (the historical behaviour);
+/// is an unbounded single append file;
 /// `Some(_)` arms size-based rolling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTarget {
@@ -132,7 +132,7 @@ pub fn init_with_target(format: Format, default_directive: &str, file: Option<Fi
 /// Open the resolved [`FileTarget`] into a boxed `MakeWriter`.
 ///
 /// With a rotation policy, a [`RollingFile`] size-rolls the target; without
-/// one, a plain append `Arc<File>` (the historical unbounded behaviour). An
+/// one, a plain append `Arc<File>`. An
 /// unwritable path degrades to stderr with a warning -- a bad operator path
 /// must not crash or mute the VM.
 fn open_writer(target: &FileTarget) -> BoxMakeWriter {

@@ -1,4 +1,4 @@
-//! #80 logger_olp overload-protection smoke test.
+//! `logger_olp` overload-protection smoke test.
 //!
 //! ## What is verified
 //!
@@ -25,7 +25,7 @@
 //!      `off_heap` to let messages be off-heap allocated; `flush_load/2` sets
 //!      `priority` to `high` temporarily to drain the mailbox quickly.
 //!
-//! ## What is NOT tested here (and why)
+//! ## What is not tested here
 //!
 //! This file is a harness-level (`dreamvm-test-harness`) probe: it loads
 //! fixtures and calls functions, but it does NOT boot a full
@@ -36,8 +36,8 @@
 //! IR-loadability check (item 1) -- the building blocks `logger_olp` /
 //! `logger_std_h` rely on. The full default-handler lifecycle (boot kernel,
 //! `logger:add_handlers(kernel)` installs the native `logger_std_h`, emit an
-//! event, observe it render) DOES run now that Chain A landed; that lifecycle
-//! is asserted differentially against OTP 29.0.1 by the CLI-level test
+//! event, observe it render) is asserted differentially against OTP 29.0.1 by
+//! the CLI-level test
 //! `crates/dreamvm-cli/tests/dream_default_logger_handler_diff.rs`, which boots
 //! the real `dreamvm daemon --start kernel` and compares
 //! `logger:get_handler_ids/0` + `logger:get_handler_config(default)` to a

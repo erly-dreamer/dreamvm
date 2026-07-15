@@ -1,25 +1,8 @@
-//! BIF registry for `dreamvm-logging`, aggregated into the merged dispatch
-//! table by `dreamvm` (the same pattern as `dreamvm-bif-lists` /
-//! `dreamvm-bif-maps`).
+//! BIF registry aggregated into DREAM's merged dispatch table.
 //!
-//! ## What lives here (option-a)
-//!
-//! - `dreamvm_internal:emit_log_event/1` -- the chain-side bridge BIF called by
-//!   `dreamvm_log_handler:log/2`.
-//! - `error_logger:get_format_depth/0`, `error_logger:limit_term/1` -- pure
-//!   accessors called by `proc_lib:crash_report` to depth-limit report terms
-//!   before formatting. Native is faster and produces identical output.
-//!
-//! All chain-bypassing BIFs are removed:
-//!
-//! - `logger:*` (log/2,3,4; macro_log/3,4,5; the 8 level entry points; handler
-//!   / config management).
-//! - `error_logger:*` legacy SASL shims (`*_report/{1,2}`, `*_msg/{1,2}`,
-//!   `format/2`, `add_report_handler/{1,2}`).
-//!
-//! `error_logger.beam`'s user-module body forwards all of these to
-//! `logger:log/3`, so the full handler chain fires for user-installed
-//! handlers (Phoenix `LoggerJSON`, Elixir `:logger_std_h`, etc.).
+//! It contains DREAM's internal event bridge and the small `error_logger`
+//! native surface that needs VM-owned scalar settings. Public logger calls run
+//! through OTP's module bodies and handler chain.
 
 use dreamvm_term::Term;
 
@@ -121,9 +104,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: 1,
         func: shim_el_warning_map_0,
     },
-    // --- error_logger: chain-bypassing SASL shims DROPPED (option (a)
-    // extension; see bifs.rs for the rationale). error_logger.beam's
-    // user-module body forwards everything to logger:log/3.
 ];
 
 #[cfg(test)]

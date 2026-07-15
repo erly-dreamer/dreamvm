@@ -1,23 +1,4 @@
-//! The `dreamvm_internal` native BIF surface for the logging backend.
-//!
-//! ## DREAM is a handler, not the BIF backend
-//!
-//! Option (a) from `docs/process/backlog.md` (*Known bugs -- latent*): the
-//! native `logger:*` BIF intercepts that previously short-circuited OTP's
-//! handler chain are removed. `logger.beam` now runs its full body, walking
-//! every registered handler's `log/2` callback.
-//!
-//! DREAM installs itself as a handler (`dream_ring_buffer`, module
-//! `dreamvm_log_handler`) at daemon startup. The handler's `log/2` callback
-//! calls `dreamvm_internal:emit_log_event/1` (this module), which bridges the
-//! event into DREAM's ring buffer + `tracing` bridge via `backend::emit`.
-//!
-//! This ensures:
-//! - User-installed handlers (Phoenix `LoggerJSON.Formatters.Basic`,
-//!   Elixir `:logger_std_h`, etc.) fire normally through the OTP chain.
-//! - DREAM's ring buffer + crashdump path still receive every event.
-//!
-//! ## What stays here
+//! Native BIFs used by DREAM's logger integration.
 //!
 //! - `dreamvm_internal:emit_log_event/1`: the only chain-side BIF; called by
 //!   `dreamvm_log_handler:log/2` to bridge events into `backend::emit`.
@@ -26,12 +7,10 @@
 //! - `error_logger:limit_term/1`: depth-limits a report term to the configured
 //!   `error_logger_format_depth`; called by `proc_lib` alongside
 //!   `get_format_depth/0`.
-//! - `error_logger:*_report/{1,2}`, `*_msg/{1,2}`, `format/2`,
-//!   `add_report_handler/{1,2}`: legacy SASL shims; called by OTP behaviours
-//!   that have not yet been updated to use `logger:log` directly.
+//! - `error_logger:warning_map/0`: exposes the VM's parsed `+W` policy.
 //!
-//! All `logger:*` chain-bypassing BIFs (log/2,3,4; macro_log/3,4,5; the 8 level
-//! entry points) are removed. OTP's `logger.beam` handles those surfaces.
+//! OTP's `logger.beam` handles the public logger API and dispatches every
+//! registered handler normally. This module does not intercept that API.
 //! `Vm::run_scheduled` calls `Scheduler::init_otp_logger_ets` so the logger ETS
 //! table exists when `logger.beam`'s `log_allowed` runs even without a live
 //! `logger_server` gen_server (e.g., the gen_server / supervisor unit tests).
@@ -68,9 +47,6 @@ fn as_atom_str(t: &Term) -> Option<&str> {
 //
 // Called by `dreamvm_log_handler:log/2` (the DREAM OTP logger handler) with
 // the OTP log-event map: `#{level => Level, msg => Msg, meta => Meta}`.
-//
-// This is the primary chain-side BIF. Everything that was a chain-bypassing
-// BIF before option (a) is now handled by OTP's `logger.beam`.
 //
 // OTP log-event shape (`logger.erl:log_allowed/4`):
 //   LogEvent = #{level := Level,
@@ -150,10 +126,8 @@ pub fn bif_dreamvm_internal_emit_log_event_1(log_event: Term) -> Result<Term, Ex
 /// `error_logger:get_format_depth/0` -> `unlimited | pos_integer()`.
 ///
 /// Reads the `error_logger_format_depth` kernel-env value from the
-/// current VM settings (seeded at boot by the CLI after consuming
-/// `sys.config`).  Applies OTP's exact clamp: when the env value is an
-/// integer, return `max(10, Depth)`; when absent or non-integer, return the
-/// atom `unlimited`.
+/// current VM settings. An integer is clamped with `max(10, Depth)` and an
+/// absent setting returns `unlimited`.
 ///
 /// OTP source: `lib/kernel/src/error_logger.erl:get_format_depth/0`:
 /// ```erlang
@@ -168,8 +142,9 @@ pub fn bif_dreamvm_internal_emit_log_event_1(log_event: Term) -> Result<Term, Ex
 /// directly because the `BifFn` calling convention carries no ETS / process
 /// handle. The boot path seeds the target scheduler's settings immediately
 /// after consuming `sys.config`, so the BIF sees the live
-/// value for any user configuration and `unlimited` before the env is set
-/// (the OTP default).
+/// configured integer or the `unlimited` default. The current settings type
+/// cannot preserve an invalid non-integer value; OTP raises `case_clause` for
+/// that input, and the compatibility fix is tracked in the project backlog.
 #[dreamvm_bif_macro::bif(
     module = "error_logger",
     name = "get_format_depth",
@@ -188,7 +163,8 @@ pub fn bif_error_logger_get_format_depth_0() -> Result<Term, Exception> {
 /// The configured format depth after OTP's `max(10, Depth)` clamp, or `None`
 /// for `unlimited`.
 ///
-/// Mirrors `error_logger.erl:get_format_depth/0` exactly:
+/// Implements the integer and absent-setting branches of
+/// `error_logger.erl:get_format_depth/0`:
 ///
 /// ```erlang
 /// get_format_depth() ->
@@ -204,7 +180,7 @@ pub fn bif_error_logger_get_format_depth_0() -> Result<Term, Exception> {
 /// carries no ETS / process handle; the live env lives in the `ac_tab` ETS
 /// table reached only from the interp/process layer).
 fn effective_format_depth() -> Option<i64> {
-    // OTP clamp: max(10, Depth). Absent / non-integer env -> unlimited (`None`).
+    // OTP clamp: max(10, Depth). An absent setting is `unlimited` (`None`).
     crate::backend::format_depth().map(|d| d.max(10))
 }
 
@@ -551,28 +527,17 @@ pub fn bif_error_logger_warning_map_0() -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// error_logger:* legacy SASL surface -- DROPPED (option (a) extension).
+// error_logger legacy report and message functions
 // ---------------------------------------------------------------------------
 //
-// `error_logger.beam`'s body in OTP forwards every legacy entry point to
+// `error_logger.beam` forwards every legacy entry point to
 // `logger:log/3` with a `#{label => {?MODULE, _}}` metadata frame
-// (`lib/kernel/src/error_logger.erl::error_report` etc.). The native
-// chain-bypassing shims that used to live here emitted directly to
-// `backend::emit` and silently never invoked any user-installed handler.
-//
-// With the logger:* intercepts already dropped (option (a)), and
-// `error_logger.beam` autoloading cleanly in DREAM (proven by the
-// phase3_otp_module_loadability test + the `error_logger` OTP fixture
-// preloaded by `build_gen_server_vm`), letting the user-module body run is
-// the BEAM-faithful path: error_logger calls -> logger:log/3 -> handler
-// chain -> `dreamvm_log_handler` + any user handler. Phoenix's `LoggerJSON`,
-// Elixir's `:logger_std_h`, custom backends now see `gen_server` /
-// `supervisor` crash + progress reports correctly.
+// (`lib/kernel/src/error_logger.erl::error_report` and related functions).
+// DREAM lets that module body run so every OTP handler receives the events.
 //
 // The pure accessors `get_format_depth/0` and `limit_term/1` stay above:
 // they are not chain-bypassing -- they're called by `proc_lib:crash_report`
-// to depth-limit reported terms before formatting. Native is faster and
-// produces identical output.
+// to depth-limit reported terms before formatting.
 
 #[cfg(test)]
 mod tests {
@@ -625,25 +590,6 @@ mod tests {
         match got2.view() {
             ReprView::Int(n) => assert_eq!(n, 10, "expected 10 (OTP floor)"),
             other => panic!("expected integer 10, got {other:?}"),
-        }
-    }
-
-    /// `error_logger:get_format_depth/0` returns `unlimited` when the boot path
-    /// passes `None` (signalling a non-integer env value).
-    ///
-    /// OTP: the pattern match covers only `is_integer(Depth)` and the atom
-    /// `unlimited` -- any other value from the env falls through to `unlimited`.
-    /// The boot path normalises non-integer values to `None` before calling
-    /// `set_format_depth`, so the BIF sees the correct OTP default.
-    #[test]
-    fn get_format_depth_returns_unlimited_for_non_integer_env() {
-        let _g = DEPTH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        // Boot path: non-integer env value -> None -> unlimited.
-        crate::backend::set_format_depth(None);
-        let got = bif_error_logger_get_format_depth_0_inner().expect("infallible accessor");
-        match got.view() {
-            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "unlimited"),
-            other => panic!("expected atom `unlimited`, got {other:?}"),
         }
     }
 

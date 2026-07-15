@@ -13,7 +13,10 @@
 //! `tracing` bridge and the ring buffer both want text), preserving the
 //! original OTP `level` atom name and a flattened view of the metadata map.
 
+use dreamvm_etf::dream_to_etf_for_format;
 use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
+use erly_io_lib::{PrintableRange, format_with_printable_range};
 
 use crate::level::Level;
 
@@ -46,12 +49,9 @@ impl LogEvent {
 
 /// Render an OTP `msg()` term to display text.
 ///
-/// Handles the three OTP message shapes. For `{Format, Args}` DREAM does not
-/// reimplement `io_lib:format` here (that lives in `dreamvm-bif-erlang`'s
-/// `io_format` module and is not reachable from this layer); instead it renders
-/// a faithful, debuggable approximation: the format string with the argument
-/// list appended. This keeps the message human-readable in the ring buffer and
-/// in `tracing` output without coupling the logging backend to the formatter.
+/// Handles the three OTP message shapes. `{Format, Args}` uses the same
+/// `erly-io-lib` formatter as DREAM's `io:format` BIFs. Invalid format input is
+/// kept readable instead of making the logging path fail.
 ///
 /// OTP source: `logger.erl` `t:msg/0`.
 pub fn render_msg(msg: &Term) -> String {
@@ -65,14 +65,10 @@ pub fn render_msg(msg: &Term) -> String {
                     _ => {}
                 }
             }
-            // {Format, Args}: render format string + args.
+            // {Format, Args}
             let fmt = render_chardata(&elems[0]);
             let args = &elems[1];
-            if matches!(args.view(), ReprView::Nil) {
-                fmt
-            } else {
-                format!("{fmt} {args}")
-            }
+            render_format(&elems[0], args).unwrap_or_else(|| fallback_format(fmt, args))
         }
         // A bare report map (some call sites pass the report directly).
         ReprView::Map(_) | ReprView::HamtMap(_) => render_report(msg),
@@ -81,16 +77,63 @@ pub fn render_msg(msg: &Term) -> String {
     }
 }
 
+fn render_format(format: &Term, args: &Term) -> Option<String> {
+    let format = format_string(format)?;
+    let args = collect_format_args(args)?;
+    let range = match dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
+        settings.printable_range()
+    }) {
+        dreamvm_resources::vm_settings::PrintableRange::Latin1 => PrintableRange::Latin1,
+        dreamvm_resources::vm_settings::PrintableRange::Unicode => PrintableRange::Unicode,
+    };
+    format_with_printable_range(&format, &args, range).ok()
+}
+
+fn format_string(format: &Term) -> Option<String> {
+    match format.view() {
+        ReprView::Binary(bytes) => Some(match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_owned(),
+            Err(_) => bytes.iter().map(|byte| *byte as char).collect(),
+        }),
+        ReprView::Nil => Some(String::new()),
+        ReprView::Cons(_, _) => char_code_list(format),
+        _ => None,
+    }
+}
+
+fn collect_format_args(args: &Term) -> Option<Vec<EtfTerm>> {
+    let mut rendered = Vec::new();
+    let mut current = args;
+    loop {
+        match current.view() {
+            ReprView::Nil => return Some(rendered),
+            ReprView::Cons(head, tail) => {
+                rendered.push(dream_to_etf_for_format(head));
+                current = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn fallback_format(format: String, args: &Term) -> String {
+    if matches!(args.view(), ReprView::Nil) {
+        format
+    } else {
+        format!("{format} {args}")
+    }
+}
+
 /// Render an OTP `report()` (map or `[{Key, Val}]` proplist) to text.
 ///
-/// Mirrors the shape of `logger:format_report/1`
+/// Follows the shape of `logger:format_report/1`
 /// (`logger.erl:671` `format_report/1`): a proplist of `{Tag, Data}` pairs
 /// renders one `Tag: Data` per line; a bare list of terms renders one term per
 /// line; a map renders its pairs. The exact column alignment OTP's
 /// `format_term_list/3` produces (`    ~tp: ~tp`) is not reproduced verbatim;
 /// the goal here is a readable, stable rendering for the ring buffer and the
-/// `tracing` event, not byte-for-byte OTP `=ERROR REPORT=` framing (that lives
-/// in the SASL formatter, `report.rs`).
+/// `tracing` event. OTP's configured handler remains responsible for its own
+/// final report framing.
 pub fn render_report(report: &Term) -> String {
     match report.view() {
         ReprView::Map(sm) => sm
@@ -141,15 +184,22 @@ fn render_chardata(t: &Term) -> String {
 /// a non-codepoint element (in which case the caller renders the term raw).
 fn char_code_list(t: &Term) -> Option<String> {
     let mut s = String::new();
-    for item in iter_list(t) {
-        match item.view() {
-            ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
-                s.push(char::from_u32(n as u32)?);
+    let mut current = t;
+    loop {
+        match current.view() {
+            ReprView::Nil => return Some(s),
+            ReprView::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
+                        s.push(char::from_u32(n as u32)?);
+                    }
+                    _ => return None,
+                }
+                current = tail;
             }
             _ => return None,
         }
     }
-    Some(s)
 }
 
 /// Iterate the elements of a (possibly improper) Erlang list. Stops at the
@@ -231,15 +281,8 @@ mod tests {
     #[test]
     fn render_format_with_args() {
         // {<<"value=~p">>, [an_atom]}
-        // An atom arg renders unambiguously via Display (a small-int list
-        // would render as its printable-codepoint string per OTP `~p`, which
-        // is correct but not what this test is checking).
         let msg = Term::tuple(vec![binary("value=~p"), list(vec![atom("an_atom")])]);
-        // The format string and the arg list are both present; the format
-        // directives are not expanded at this layer.
-        let s = render_msg(&msg);
-        assert!(s.starts_with("value=~p"), "got {s:?}");
-        assert!(s.contains("an_atom"), "got {s:?}");
+        assert_eq!(render_msg(&msg), "value=an_atom");
     }
 
     #[test]
@@ -247,6 +290,21 @@ mod tests {
         // {<<"plain">>, []}
         let msg = Term::tuple(vec![binary("plain"), Term::nil()]);
         assert_eq!(render_msg(&msg), "plain");
+    }
+
+    #[test]
+    fn invalid_format_stays_readable() {
+        let msg = Term::tuple(vec![binary("value=~p"), list(Vec::new())]);
+        assert_eq!(render_msg(&msg), "value=~p");
+    }
+
+    #[test]
+    fn improper_chardata_is_not_silently_truncated() {
+        let improper = Term::cons(Term::int(104), atom("tail"));
+        let msg = Term::tuple(vec![atom("string"), improper]);
+        let rendered = render_msg(&msg);
+        assert_ne!(rendered, "h");
+        assert!(rendered.contains("tail"), "got {rendered:?}");
     }
 
     #[test]

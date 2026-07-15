@@ -1,30 +1,9 @@
-//! The additional-handler registry: the `gen_event`-style fan-out for
-//! handlers added beyond the default `tracing` bridge.
+//! Rust extension handlers attached to a VM backend.
 //!
-//! ## What this is and is not
-//!
-//! OTP's `logger` keeps a set of handlers; each log event that passes the
-//! primary filter is offered to every handler. The legacy `error_logger` event
-//! manager (`gen_event`) is one such consumer: code that calls
-//! `error_logger:add_report_handler/1` registers a `gen_event` handler that
-//! receives the legacy `{error_report, GL, {Pid, Type, Report}}` tuples
-//! (`error_logger.erl:321-327` `notify/5` -> `gen_event:notify/2`).
-//!
-//! DREAM's *default* handler is the direct `tracing` bridge in
-//! `crate::backend` -- the low-latency hot path. This module provides the
-//! **additional-handler** surface: a registry of [`LogHandler`] trait objects
-//! that `emit` fans out to after the default bridge. It is the integration
-//! point for `logger:add_handler/3` and `error_logger:add_report_handler/1`:
-//! a handler registered here observes the same events the gen_event backplane
-//! would, with the same fan-out semantics (every handler sees every passing
-//! event), without DREAM having to schedule a separate handler process on the
-//! hot log path.
-//!
-//! This is the additive-extension half of the scope-doc open question (default
-//! = direct callback; user-added handlers = registry fan-out). A future chunk
-//! can back a [`LogHandler`] with a real DREAM `gen_event` process when a
-//! consumer needs the process-isolation guarantee; the trait boundary is the
-//! seam for that.
+//! A backend offers each allowed event to every registered [`LogHandler`].
+//! Handlers run inline and should return quickly. This registry is a DREAM Rust
+//! extension; OTP's `logger:add_handler/3` registry remains inside
+//! `logger.beam` and has its own contract.
 
 use crate::event::LogEvent;
 
@@ -36,25 +15,21 @@ use crate::event::LogEvent;
 /// logging caller -- the same back-pressure shape OTP's synchronous handlers
 /// have.
 pub trait LogHandler: Send + Sync + 'static {
-    /// A stable identifier for this handler (the `logger:add_handler/3`
-    /// `HandlerId`). Used to remove the handler later.
+    /// A stable identifier used to replace or remove the handler.
     fn id(&self) -> &str;
 
     /// Handle one log event.
     fn handle(&self, event: &LogEvent);
 }
 
-/// Register an additional handler (`logger:add_handler/3` /
-/// `error_logger:add_report_handler/1`).
+/// Register an additional Rust handler.
 ///
-/// A handler with an id already present replaces the existing one, matching
-/// OTP's `add_handler` semantics (re-adding the same id updates the config).
+/// A handler with an id already present replaces the existing one.
 pub fn add_handler(handler: Box<dyn LogHandler>) {
     crate::backend::with_backend(|backend| backend.add_handler(handler));
 }
 
-/// Remove a handler by id (`logger:remove_handler/1`). Returns `true` if a
-/// handler was removed.
+/// Remove a Rust handler by id. Returns `true` if a handler was removed.
 pub fn remove_handler(id: &str) -> bool {
     crate::backend::with_backend(|backend| backend.remove_handler(id))
 }

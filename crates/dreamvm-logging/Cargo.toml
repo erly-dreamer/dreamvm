@@ -10,24 +10,20 @@ description = "Erlang logger, error_logger, and SASL integration for Rust tracin
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
+dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-etf = { workspace = true }
+erly-io-lib = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 log = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-# CBOR crashdump (Z2): serde model + ciborium writer/reader + JSON render for
-# the operator-facing `dream crashdump` reader.
 ciborium = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# OTP `erl_crash.dump` text format: `emit_text` maps DREAM's owned crashdump
-# model into `erly_crashdump::CrashDump` via its producer builder and renders
-# it with `erly_crashdump_encode::encode`, so the text format is the encoder's
-# (single source of truth) rather than a hand-rolled duplicate.
 erly-crashdump = { workspace = true }
 erly-crashdump-encode = { workspace = true }
 

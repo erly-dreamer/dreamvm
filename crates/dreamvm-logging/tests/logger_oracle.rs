@@ -1,14 +1,14 @@
-//! Differential oracle test for `dreamvm-logging` (v0.5 B3 / Z3).
+//! Differential oracle for `dreamvm-logging` severity behavior.
 //!
 //! Loads the committed oracle TOML (`tests/oracles/logger_oracle.toml`,
 //! captured against the mise-pinned OTP 29.0.1 via `logger:compare_levels/2`)
-//! and drives DREAM's REAL `dreamvm_logging::level` severity ordering and
-//! `Threshold::allows` gate -- no mock -- asserting they match the OTP shapes.
+//! and drives DREAM's `dreamvm_logging::level` severity ordering and
+//! `Threshold::allows` gate, asserting they match the OTP shapes.
 //!
 //! # Why the level API, not (only) a .beam fixture
 //!
 //! The level severity ordering and the `allow/2` gate decide which `:logger`
-//! events render -- the load-bearing, BEAM-observable behaviour. OTP exposes
+//! events render. OTP exposes
 //! the ordering publicly as `logger:compare_levels/2`, which is the canonical
 //! reference. tests/logger_dispatch.rs already covers the end-to-end `.beam`
 //! path (a fixture calling logger:info/2 / logger:error/2 with the gate
@@ -44,9 +44,9 @@ fn threshold(name: &str) -> Threshold {
     Threshold::from_atom_name(name).unwrap_or_else(|| panic!("unknown threshold {name:?}"))
 }
 
-/// DREAM's equivalent of OTP `logger:compare_levels(A, B)`: `gt` when A is MORE
+/// DREAM's equivalent of OTP `logger:compare_levels(A, B)`: `gt` when A is more
 /// severe than B (lower severity int), `lt` when less severe, `eq` when equal.
-/// Built from the SAME `severity_int` the `allow/2` gate uses, so this asserts
+/// Built from the same `severity_int` the `allow/2` gate uses, so this asserts
 /// the ordering the gate relies on matches OTP.
 fn compare_levels(a: Level, b: Level) -> &'static str {
     use std::cmp::Ordering;

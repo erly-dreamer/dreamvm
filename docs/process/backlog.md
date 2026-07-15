@@ -173,6 +173,29 @@ Current quality-of-life candidates:
   ordinary OTP wrapper over a duplicate intercept; if the intercept must
   remain, it needs an equivalent trap-and-reply contract. Pin both a parked
   BEAM target and a task-less target against OTP before removing this entry.
+- **FIX-NOW: make the native Rust logging promise true.** `DreamLogBridge` is
+  public and tested, but no production composition root installs it or supplies
+  the current VM/process context. Decide which DREAM-owned binaries install the
+  global `log` adapter, route scoped native work to the owning `Backend`, and
+  document the embedder-owned-global case. Until then, `log::info!` records do
+  not automatically enter a VM ring.
+- **FIX-NOW: give logging levels one understandable contract.** Resolved
+  `[logging] level` currently configures the Rust subscriber and DREAM backend,
+  while OTP's primary logger keeps its separately booted default. Define and
+  test whether this setting also seeds `logger:set_primary_config(level, ...)`
+  or is renamed as a host-only setting. Cover BEAM events, `tracing` events,
+  Rust `log` records, dynamic OTP reconfiguration, and multi-VM ownership.
+- **FIX-NOW: preserve invalid `error_logger_format_depth` values.** OTP 29.0.1
+  raises a `case_clause` from `error_logger:get_format_depth/0` when the kernel
+  environment contains a non-integer. DREAM's config and interpreter paths
+  currently collapse every non-integer to `None`, which reports `unlimited`.
+  Carry the original value (or an explicit invalid state) through `VmSettings`
+  and pin unset, integer, and invalid cases against OTP.
+- **FIX-NOW: identify the real triggering scheduler in text crashdumps.** The
+  OTP text mapper currently writes `scheduler:1` regardless of where capture
+  was requested. Thread the capture context into the model and differential the
+  header for a crash on a non-default scheduler; never present synthetic
+  scheduler identity as observed state.
 - **Language-launcher parity.** The namespaced and multi-call help surfaces
   track the pinned OTP and Elixir option inventories without requiring host
   language binaries. Known high-level launcher gaps fail explicitly instead

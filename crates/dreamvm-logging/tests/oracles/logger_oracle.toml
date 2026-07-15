@@ -1,17 +1,17 @@
-# Differential oracle for dreamvm-logging (v0.5 B3 :logger level dispatch).
+# Differential oracle for dreamvm-logging severity dispatch.
 #
 # Curated against the mise-pinned OTP 29.0.1 via `logger:compare_levels/2` (the
 # public, BEAM-observable severity comparison the `allow/2` gate is built on)
 # and the derived allow-set at a given primary threshold. The consuming test
 # (tests/logger_oracle.rs) drives DREAM's real `dreamvm_logging::level`
-# severity ordering + `Threshold::allows` gate -- no mock -- and asserts it
+# severity ordering + `Threshold::allows` gate and asserts it
 # matches the OTP-captured shapes.
 #
-# IMPORTANT (ADR 0008): the values here are OTP's, never DREAM's. If DREAM
+# Per ADR 0008, the values here are OTP's, never DREAM's. If DREAM
 # diverges, fix DREAM. The end-to-end `.beam` path (a fixture calling
 # logger:info/2 / logger:error/2 and the events reaching the ring buffer with
 # the gate applied) is covered by tests/logger_dispatch.rs; this oracle pins
-# the LEVEL ORDERING + GATE semantics -- the load-bearing behaviour that
+# the level ordering + gate semantics that
 # decides which events render -- against the canonical OTP comparison.
 #
 # Two entry kinds:

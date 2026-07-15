@@ -1,7 +1,7 @@
 //! OTP log levels, their severity ordering, and the 8 -> 5 map onto `tracing`.
 //!
 //! OTP defines eight syslog severities plus the two sentinels `none` and
-//! `all`. The integer ordering is load-bearing: the `allow/2` hot-gate
+//! `all`. The `allow/2` gate
 //! compares a log event's severity int against the configured threshold int,
 //! and a numerically-higher (less severe) event is dropped before any
 //! formatting happens.

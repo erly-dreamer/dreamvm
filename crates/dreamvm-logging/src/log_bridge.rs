@@ -1,12 +1,9 @@
-//! Rust `log` crate -> OTP logger events (v0.8 C6).
+//! Rust `log` facade adapter for DREAM logging.
 //!
-//! Native code that logs through the `log` facade -- `log::info!` in a native
-//! process body, and any Rust dependency that logs via `log` -- has its records
-//! forwarded into DREAM's OTP logger event path: the SAME [`crate::backend::emit`]
-//! pipeline `dreamvm_log_handler` feeds BEAM `logger:log` events into. So a native
-//! process's logs land in the ring buffer, the `tracing` bridge, and every
-//! registered handler exactly like a BEAM process's do, carrying `module` and
-//! process-identity metadata.
+//! Records from `log::info!` and dependencies that use the `log` facade can be
+//! forwarded into a VM's [`crate::Backend`]. The bridge must be installed
+//! explicitly because the Rust process can have only one global `log` logger.
+//! An embedding application may prefer to own that global itself.
 //!
 //! ## Process identity without an upward dependency
 //!
@@ -41,8 +38,7 @@ pub struct VmLogContext {
 /// not inserted into any VM ring or handler registry.
 pub type ContextFn = dyn Fn() -> Option<VmLogContext> + Send + Sync;
 
-/// The `log::Log` implementation forwarding Rust `log` records into the OTP
-/// logger event path.
+/// A `log::Log` implementation that routes Rust records into DREAM.
 #[derive(Default)]
 pub struct DreamLogBridge {
     context: Option<Box<ContextFn>>,
@@ -112,13 +108,12 @@ impl Log for DreamLogBridge {
 
     fn log(&self, record: &Record) {
         let level = map_level(record.level());
-        let module = record.module_path().unwrap_or_else(|| record.target());
         let context = self.context.as_ref().and_then(|context| context());
         match context {
             Some(context) => {
-                // The owning VM's per-module threshold is the gate. Async and
-                // native work must carry this explicit backend context.
-                if context.backend.allow(level, Some(module)) {
+                // `Metadata::target` is what `enabled` sees, so it must remain
+                // the threshold key when the full record arrives too.
+                if context.backend.allow(level, Some(record.target())) {
                     context.backend.emit(event_for(record, Some(&context.meta)));
                 }
             }
@@ -162,6 +157,20 @@ mod tests {
             .module_path(Some(module))
             .file(Some("planner.rs"))
             .line(Some(12))
+            .args(*args)
+            .build()
+    }
+
+    fn record_with_target<'a>(
+        level: LogLevel,
+        module: &'a str,
+        target: &'a str,
+        args: &'a std::fmt::Arguments<'a>,
+    ) -> Record<'a> {
+        Record::builder()
+            .level(level)
+            .target(target)
+            .module_path(Some(module))
             .args(*args)
             .build()
     }
@@ -232,6 +241,38 @@ mod tests {
                 .any(|(k, v)| k == "module" && v == "skutter::worker")
         );
         assert!(found.meta.iter().any(|(k, v)| k == "pid" && v == "<0.7.0>"));
+    }
+
+    #[test]
+    fn explicit_log_target_selects_the_module_threshold() {
+        let vm_backend = Arc::new(backend::Backend::default());
+        vm_backend.set_primary_level(Threshold::Level(Level::Error));
+        vm_backend.set_module_level("native::verbose", Threshold::Level(Level::Debug));
+        let bridge_backend = Arc::clone(&vm_backend);
+        let bridge = DreamLogBridge::with_context(Box::new(move || {
+            Some(VmLogContext {
+                backend: Arc::clone(&bridge_backend),
+                meta: Vec::new(),
+            })
+        }));
+        let args = format_args!("targeted record");
+        let record = record_with_target(
+            LogLevel::Info,
+            "application::worker",
+            "native::verbose",
+            &args,
+        );
+
+        assert!(bridge.enabled(record.metadata()));
+        bridge.log(&record);
+
+        assert!(
+            vm_backend
+                .recent_events()
+                .iter()
+                .any(|event| event.message == "targeted record"),
+            "the same explicit target must control both enabled() and log()"
+        );
     }
 
     #[test]

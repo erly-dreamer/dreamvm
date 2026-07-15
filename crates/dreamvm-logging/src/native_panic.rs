@@ -1,4 +1,4 @@
-//! P5 -- crash-path-only backtrace capture.
+//! Crash-path-only backtrace capture.
 //!
 //! The daemon panic hook wants a backtrace in the crash dump for a *genuine* VM
 //! crash. It does NOT want one for a panic that is about to be caught + isolated
@@ -8,7 +8,7 @@
 //!
 //! This helper keeps the *policy* (whether to capture) in the caller and the
 //! *mechanism* here. The daemon hook passes
-//! `!dreamvm_resources::in_caught_dispatch()` (P6): `false` on the isolated
+//! `!dreamvm_resources::in_caught_dispatch()`: `false` on the isolated
 //! path, `true` on the real crash path.
 
 use std::backtrace::Backtrace;
@@ -20,7 +20,7 @@ use std::backtrace::Backtrace;
 /// `RUST_BACKTRACE` environment variable -- a crash dump is the one place the
 /// operator always wants it. On the isolated-dispatch path (`on_crash_path ==
 /// false`) this is a no-op returning `None`, so a caught + recovered panic pays
-/// nothing and leaves no misleading trace (P5).
+/// nothing and leaves no misleading trace.
 pub fn capture_crash_backtrace(on_crash_path: bool) -> Option<Backtrace> {
     on_crash_path.then(Backtrace::force_capture)
 }
@@ -36,7 +36,7 @@ mod tests {
     fn no_backtrace_off_the_crash_path() {
         assert!(
             capture_crash_backtrace(false).is_none(),
-            "a caught + isolated panic must not capture a backtrace (P5)"
+            "a caught + isolated panic must not capture a backtrace"
         );
     }
 

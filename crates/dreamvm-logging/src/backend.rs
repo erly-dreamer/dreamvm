@@ -1,16 +1,9 @@
-//! Per-VM logger backend: level config, handlers, the rendered-event ring, the
-//! `allow/2` hot-gate, and the process-global `tracing` broker bridge.
+//! VM-owned logging state and the bridge to the host's `tracing` subscriber.
 //!
-//! ## Handler model (resolves the scope-doc open question)
-//!
-//! The scope doc left open whether the default handler runs as a DREAM process
-//! (OTP's handler-process model) or as a direct callback. B3 lands the **direct
-//! callback**: [`Backend::emit`] applies the filter, renders, pushes to the
-//! ring buffer, and emits a `tracing` event inline on the emitting scheduler
-//! thread. This is the lower-latency path with no extra process scheduling on
-//! the hot log line, and it is what OTP's own default handler effectively does
-//! for the synchronous case. The `gen_event`-process path for *user-added*
-//! handlers is the additive extension; see `crate::handler`.
+//! [`Backend::emit`] runs synchronously on the caller's thread: it stores the
+//! event, invokes Rust extension handlers, and emits a `tracing` event. OTP's
+//! logger and its handlers remain responsible for BEAM-side filtering and
+//! dispatch before an event reaches this backend.
 
 use std::sync::{Mutex, RwLock};
 
@@ -28,10 +21,8 @@ pub struct Backend {
     primary: RwLock<Threshold>,
     /// Per-module level overrides (`logger:set_module_level/2`).
     module_levels: RwLock<Vec<(String, Threshold)>>,
-    /// Registered handler config (`logger:add_handler/3`): the handler id and
-    /// the level threshold it was registered at. This backs `get_handler_config/1`
-    /// and `remove_handler/1` so the boot path's add/get/remove dance is faithful
-    /// without storing the full (non-`Send`-friendly) config `Term` globally.
+    /// Compatibility-only handler configuration used by VM isolation tests.
+    /// OTP's real handler configuration lives in `logger.beam`.
     handler_configs: RwLock<Vec<(String, Threshold)>>,
     /// The bounded ring buffer of recent rendered events.
     ring: Mutex<RingBuffer>,
@@ -231,13 +222,9 @@ pub(crate) fn with_backend<R>(f: impl FnOnce(&Backend) -> R) -> R {
 
 /// (Re)configure the active VM backend's ring-buffer capacity and level.
 ///
-/// The B2 integration point: `dreamvm-config` will call this at VM start with
-/// the `VmConfig`-derived capacity and default level. Calling it after events
-/// have been buffered replaces the ring buffer (the prior contents are
-/// dropped), so it is intended for startup, not steady-state retuning.
-///
 /// Reconfiguration replaces this VM's ring when the capacity changes, dropping
-/// its previously buffered events.
+/// its buffered events. Composition roots should therefore call it before the
+/// VM starts producing logs.
 pub fn configure(capacity: usize, primary: Threshold) {
     with_backend(|backend| backend.configure(capacity, primary));
 }
@@ -260,27 +247,20 @@ pub fn set_module_level(module: &str, level: Threshold) {
     with_backend(|backend| backend.set_module_level(module, level));
 }
 
-/// Register (or replace) a handler config (`logger:add_handler/3`).
+/// Register or replace compatibility-only handler state.
 ///
-/// DREAM's default emit path is the direct `tracing` bridge; a handler
-/// registered here is recorded so the `add_handler` / `get_handler_config` /
-/// `remove_handler` boot dance round-trips faithfully (the level the handler
-/// was configured at is queryable). The handler module's own callback is not
-/// invoked -- the default bridge already emits every passing event. A re-add
-/// for the same id replaces the level, matching OTP's `add_handler` semantics.
-///
-/// OTP source: `logger.erl:849` `add_handler/3`.
+/// This is not `logger:add_handler/3`; BEAM handler registration is owned by
+/// OTP. New code should not build a second handler model on this API.
 pub fn register_handler_config(id: &str, level: Threshold) {
     with_backend(|backend| backend.register_handler_config(id, level));
 }
 
-/// Look up a registered handler's configured level (`logger:get_handler_config/1`).
+/// Look up compatibility-only handler state.
 pub fn handler_config(id: &str) -> Option<Threshold> {
     with_backend(|backend| backend.handler_config(id))
 }
 
-/// Remove a registered handler config (`logger:remove_handler/1`). Returns
-/// `true` if a handler with that id was present.
+/// Remove compatibility-only handler state.
 pub fn unregister_handler_config(id: &str) -> bool {
     with_backend(|backend| backend.unregister_handler_config(id))
 }
@@ -289,8 +269,9 @@ pub fn unregister_handler_config(id: &str) -> bool {
 ///
 /// Compatibility setter for callers already executing in a current-VM slot.
 /// The CLI boot path writes its explicit target scheduler's settings directly.
-/// Pass `Some(d)` when the env key is present and is an integer; pass `None`
-/// when it is absent or non-integer (the OTP default `unlimited` case).
+/// Pass `Some(d)` for an integer setting and `None` when the key is absent.
+/// The current settings type cannot preserve an invalid non-integer value;
+/// that known compatibility bug is tracked in the project backlog.
 ///
 /// OTP source: `lib/kernel/src/error_logger.erl:get_format_depth/0` -- reads
 /// `application:get_env(kernel, error_logger_format_depth, unlimited)`.
@@ -302,9 +283,8 @@ pub fn set_format_depth(depth: Option<i64>) {
 
 /// The current `error_logger_format_depth` setting.
 ///
-/// Returns `None` when the kernel env key is absent or non-integer (`unlimited`
-/// in OTP terms).  A `Some(d)` value has already been clamped by the boot path
-/// to `max(10, d)` per OTP's `error_logger.erl:get_format_depth/0`.
+/// Returns `None` when the kernel env key is absent. A `Some(d)` value has
+/// already been clamped by the boot path to `max(10, d)`.
 pub(crate) fn format_depth() -> Option<i64> {
     dreamvm_resources::vm_settings::with_current_or_fallback(|settings| settings.format_depth())
 }
@@ -335,8 +315,7 @@ pub fn emit(event: LogEvent) {
 
 /// A snapshot of the recent log events (oldest-first).
 ///
-/// The crashdump path (Z2) and `dreamvm-cli` read this. Returns owned clones so
-/// the caller does not hold the ring lock.
+/// Returns owned clones so the caller does not hold the ring lock.
 pub fn recent_events() -> Vec<LogEvent> {
     with_backend(Backend::recent_events)
 }
