@@ -6,41 +6,27 @@ publish.workspace = true
 license.workspace = true
 description = "VM-owned native resources and lifecycle coordination for DREAM"
 
-# dreamvm-term is a dependency since P1 (v0.4): ErasedResource + ResourceRef
-# were moved there so Repr::Resource(ResourceRef) can live at layer 4 without
-# inverting the dependency graph. dreamvm-resources re-exports both types for
-# backwards-compat and implements ErasedResource on ResourceInner<T> here.
+# `ErasedResource` and `ResourceRef` live in dreamvm-term so
+# `Repr::Resource(ResourceRef)` does not invert the layer graph. This crate
+# implements the erased contract for `ResourceInner<T>` and re-exports the
+# handle as part of its public resource API.
 [features]
 default = []
-# Test-only race-window fault injection (`src/fault_inject.rs`). OFF by default so
-# the shipped hot path carries ZERO fault-injection code -- the module and every
-# consumer-crate call site are `#[cfg]`'d out entirely (not even a relaxed atomic
-# load). Enabled only by the real-thread stress rig
-# (`dreamvm-sched/tests/serving_realthread_stress.rs`, run with
-# `--features dreamvm-sched/fault-inject`). See
-# `docs/perf/experiments/serving-multisched-stall.md` HOP 8.
+# Test-only race-window fault injection. Off by default so the module and its
+# call sites are absent from production builds. Used by the real-thread
+# scheduler stress tests.
 fault-inject = []
-# Real-daemon per-ref alias-reply timeline capture (`src/alias_trace.rs`, the
-# HOP 11-15 serving-stall instrument). OFF by default so the shipped hot path
-# carries ZERO instrument code: with the feature off, `alias_trace::enabled()`
-# is a compile-time `false`, so every `if alias_trace::enabled() { ... }` call
-# site across the interp / process / bif-erlang crates is dead-code-eliminated
-# at -O and the record hooks are stripped at link (nm-verified hook-free). Turn
-# it on to reproduce/inspect the serving steal-on alias timeline:
-# `--features dreamvm-resources/alias-trace` + `DREAM_ALIAS_TRACE=<sink>`. See
-# `docs/perf/experiments/serving-multisched-stall.md` HOP 15.
+# Per-reference alias-reply timeline capture. Off by default; `enabled()` is a
+# compile-time false and optimized builds remove the hooks. Enable with
+# `dreamvm-resources/alias-trace` and select a sink through `DREAM_ALIAS_TRACE`.
 alias-trace = []
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
-# erly-symbols supplies the canonical `Atom` the async-BIF trap registry (K1)
-# uses to build the `{error, closed}` resume term without an atom interner
-# (content-addressed atoms). Identity types live once in erly-symbols (ADR 0004).
+# Canonical identity types live once in erly-symbols (ADR 0004).
 erly-symbols = { workspace = true }
-# inventory (NIF-3): the `#[resource]` macro and hand-written NIF resource impls
-# submit `ResourceTypeInfo` registrations collected at startup so
-# `dream:resource_info/0` can enumerate every resource type. Same link-time
-# collection mechanism the BIF registries use.
+# `#[resource]` and hand-written implementations submit `ResourceTypeInfo`
+# registrations for `dreamvm:resource_info`.
 inventory = { workspace = true }
 num-bigint = { workspace = true }
 
@@ -52,8 +38,7 @@ num-bigint = { workspace = true }
 loom = { workspace = true }
 
 [dev-dependencies]
-# B6 resource-contention measurement rig (NIF-3). Diagnostic -> guidance, not a
-# pass/fail gate: answers whether the owner-registry lock is a contention point.
+# Diagnostic resource-contention benchmark; not a pass/fail gate.
 criterion = { workspace = true }
 
 [[bench]]
