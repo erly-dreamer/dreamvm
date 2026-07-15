@@ -11337,19 +11337,16 @@ pub trait LeafJitHook {
     /// not loop leaves it unchanged. The caller charges `budget_before - *fcalls`.
     ///
     /// `bif_table` is the running process's shared table, not only a borrowed
-    /// dispatch view. A compiled leaf can fall back into a fresh interpreter
-    /// process; retaining the `Arc` lets that process share the VM's table instead
-    /// of rebuilding its maps on every fallback.
+    /// dispatch view. It is retained across defensive recursion fallback without
+    /// rebuilding the registry maps.
     #[allow(clippy::too_many_arguments)]
     ///
-    /// `owned_module` is the caller's SHARED `Arc<DreamModule>` for `module`,
-    /// when the caller holds one (the live seam always does -- it is
-    /// `self.cur_module`). A same-module leaf that deopts re-runs itself via a
-    /// context-free `call_function`; given the shared `Arc` that re-run bumps a
-    /// refcount instead of deep-cloning the whole module per call (the
-    /// `Dispatcher::new` fresh-entry clone). `None` (the standalone / bench
-    /// entry, which has only a borrow) keeps the deep-clone re-run -- cold, and
-    /// off the recursion bounce.
+    /// `owned_module` identifies a live dispatcher call and provides its shared
+    /// `Arc<DreamModule>`. On deopt, the hook restores the original arguments and
+    /// returns [`LeafJitOutcome::NotCompiled`], so that dispatcher interprets the
+    /// call in the existing process. This preserves process ownership and avoids
+    /// a fresh-process argument copy. `None` is the standalone / bench entry,
+    /// which has no dispatcher to resume and keeps the context-free fallback.
     ///
     /// `fast_resume_ctx` is the running process's `ProcessBifCtx`, when the
     /// caller is a scheduled process (`None` for bench / standalone entries). A
@@ -26675,13 +26672,9 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
 ///
 /// Identical behaviour to [`call_function`], but takes ownership of a shared
 /// `Arc<DreamModule>` instead of a borrow, so the run bumps a refcount rather
-/// than deep-cloning the whole module. This is the hot re-entry the JIT's
-/// same-module leaf deopt takes per recursion level: `execute_jit` re-runs a
-/// deopting leaf here, and the recursion bounce would otherwise pay a full
-/// `DreamModule::clone` at every level (the `Dispatcher::new` fresh-entry
-/// clone). The caller already holds the module alive (it is the running
-/// process's `cur_module`), so sharing it pins nothing longer than it is pinned
-/// today. `LatencyPolicy`, mirroring [`call_function`].
+/// than deep-cloning the whole module. The caller already holds the module
+/// alive, so sharing it pins nothing longer than it is pinned today.
+/// `LatencyPolicy`, mirroring [`call_function`].
 pub fn call_function_shared(
     module: Arc<DreamModule>,
     function: AtomIndex,
@@ -26693,9 +26686,10 @@ pub fn call_function_shared(
 
 /// Run a shared module and retain the VM's shared BIF table for re-entry.
 ///
-/// This is the scheduled JIT fallback: both owners come from the running
-/// process, and the fresh interpreter process retains them. Its dispatcher can
-/// therefore reuse the table instead of deep-cloning the registry maps.
+/// This is used by defensive recursion fallback: both owners come from the
+/// running process, and the temporary interpreter process retains them. Its
+/// dispatcher can therefore reuse the table instead of deep-cloning the
+/// registry maps.
 #[cfg(feature = "unsafe-jit")]
 pub fn call_function_shared_with_bif_table(
     module: Arc<DreamModule>,
@@ -26716,8 +26710,8 @@ pub fn call_function_shared_with_bif_table(
 
 /// Run a shared module while retaining an existing VM execution epoch.
 ///
-/// The JIT uses this for interpreter re-entry so nested execution stays in the
-/// same invalidation domain as the generated code that requested the fallback.
+/// Defensive JIT fallback uses this so nested execution stays in the same
+/// invalidation domain as the generated code that requested the fallback.
 #[cfg(feature = "unsafe-jit")]
 pub fn call_function_shared_with_epoch(
     module: Arc<DreamModule>,
@@ -26739,9 +26733,9 @@ pub fn call_function_shared_with_epoch(
 
 /// Run a shared module while retaining both VM execution owners.
 ///
-/// The scheduled JIT uses this variant when an epoch-aware fallback creates a
-/// fresh interpreter process. The module, BIF table, and epoch remain in the
-/// same VM ownership domain as the compiled call that requested the fallback.
+/// Defensive JIT fallback uses this variant when an epoch-aware fallback creates
+/// a temporary interpreter process. The module, BIF table, and epoch remain in
+/// the same VM ownership domain as the compiled call that requested the fallback.
 #[cfg(feature = "unsafe-jit")]
 pub fn call_function_shared_with_epoch_and_bif_table(
     module: Arc<DreamModule>,

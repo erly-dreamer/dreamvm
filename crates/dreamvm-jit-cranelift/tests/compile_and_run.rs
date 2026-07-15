@@ -2674,6 +2674,99 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
     );
 }
 
+/// A live dispatcher owns the process state needed to interpret a deopting
+/// leaf. The hook must therefore restore the original arguments and return
+/// `NotCompiled`, rather than creating a context-free temporary process. This
+/// pins both halves of that hand-off: the caller's X registers survive a
+/// partially executed native region, and the caller's reduction budget is left
+/// for the interpreter re-run to consume.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn live_leaf_deopt_returns_to_the_running_interpreter() {
+    use dreamvm_interp::LeafJitOutcome;
+
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("arith");
+    let module = Arc::new(load_module(bytes, &atom_table, bif_table.as_ref()));
+    let add = atom_table.intern("add").expect("intern add");
+    let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+    let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+    let mut x_regs = vec![Term::nil(); 1024];
+
+    // Warm and compile add/2 with the fixnum specialization. `owned_module`
+    // marks this as the live-dispatcher protocol used by op_call.
+    let mut compiled = false;
+    for _ in 0..64 {
+        x_regs[0] = Term::int(1);
+        x_regs[1] = Term::int(2);
+        let mut fcalls = 4000;
+        match hook.try_call(
+            module.as_ref(),
+            &add,
+            2,
+            &mut x_regs,
+            &bif_table,
+            &mut fcalls,
+            false,
+            Some(&module),
+            &epoch,
+            None,
+        ) {
+            LeafJitOutcome::Ran(Ok(value)) if value == Term::int(3) => {
+                compiled = true;
+                break;
+            }
+            LeafJitOutcome::NotCompiled => {}
+            LeafJitOutcome::Ran(Err(error)) => {
+                panic!("add/2 warm-up failed: {error}")
+            }
+            LeafJitOutcome::Ran(Ok(value)) => {
+                panic!("add/2 warm-up returned the wrong value: {value:?}")
+            }
+            LeafJitOutcome::InterpreterOnly => {
+                panic!("add/2 unexpectedly became interpreter-only")
+            }
+            LeafJitOutcome::Yielded
+            | LeafJitOutcome::Unwound { .. }
+            | LeafJitOutcome::NativeRecursionYield { .. }
+            | LeafJitOutcome::ProcessExit { .. } => {
+                panic!("a non-recursive pure leaf returned a recursive/process outcome")
+            }
+        }
+    }
+    assert!(compiled, "add/2 must compile before exercising its deopt");
+
+    let left = Term::float(1.5);
+    let right = Term::float(2.5);
+    x_regs[0] = left.clone();
+    x_regs[1] = right.clone();
+    let mut fcalls = 137;
+    let outcome = hook.try_call(
+        module.as_ref(),
+        &add,
+        2,
+        &mut x_regs,
+        &bif_table,
+        &mut fcalls,
+        false,
+        Some(&module),
+        &epoch,
+        None,
+    );
+
+    assert!(
+        matches!(outcome, LeafJitOutcome::NotCompiled),
+        "a live specialization miss must return to op_call for same-process interpretation"
+    );
+    assert_eq!(x_regs[0], left, "deopt must restore the first argument");
+    assert_eq!(x_regs[1], right, "deopt must restore the second argument");
+    assert_eq!(
+        fcalls, 137,
+        "the native miss must not charge reductions that the interpreter re-run will charge"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Tier-2 cross-op unboxed lattice (carry raw i64 accumulators across the S3b
 // self-tail-loop backedge)

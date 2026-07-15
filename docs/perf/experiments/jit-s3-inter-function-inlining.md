@@ -224,9 +224,10 @@ across a forced slot-boundary collection).
 
 ### 6. Deopt reconstruction with side effects -- re-run-from-args for S3a, resume-at-IP for S3c
 
-Tier-1 deopt re-runs the whole leaf in the interpreter from the ORIGINAL args
-(`JITFRAME_DEOPT => call_function(module, name, &saved_args, ...)`,
-`compiler.rs:2492`), sound because a leaf is side-effect-free.
+Tier-1 deopt re-runs the whole leaf in the interpreter from the ORIGINAL args.
+Live calls restore the process X registers and return `NotCompiled` to the
+current dispatcher; the standalone runner uses `call_function`. This is sound
+because a leaf is side-effect-free.
 
 - **S3a keeps re-run-from-args UNCHANGED** by restricting the region head C to be
   **itself pure** (its only impure ops are allocations -- which just make

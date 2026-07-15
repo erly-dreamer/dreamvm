@@ -251,12 +251,12 @@ pub struct CompiledFunction {
     pub scc_group: Vec<(AtomIndex, u32)>,
     /// True when THIS function natively lowered one or more cross-module
     /// `CallExt`/`CallExtOnly` sites (the P1/P2 cross-module caller path). A
-    /// caller of `execute_jit` sets `reinterpret_on_deopt` from this: a deopt
-    /// (the epoch guard fired, a Tier-2 spec-miss, or a propagated callee status)
-    /// must RE-RUN in the interpreter with the process's live `module_table` so
-    /// the `CallExt` re-resolves the current callee -- the context-free
-    /// `call_function` re-run cannot resolve a cross-module target. `false` for a
-    /// pure leaf / same-module region (the shipped deopt-re-run model applies).
+    /// A cross-module caller must always hand a deopt back to the live
+    /// interpreter so `CallExt` re-resolves against the process's current module
+    /// table. The live hook now does the same for same-module leaves: it restores
+    /// the original X arguments and lets the caller's dispatcher re-run the call
+    /// in the existing process. Standalone execution still uses the context-free
+    /// `call_function` fallback because it has no dispatcher to return to.
     pub has_ext_calls: bool,
     /// True when this function is a safe target for a native cross-module
     /// `CallExt` from ANOTHER module's compiled body (P2). Requires: NOT recursive
@@ -12634,7 +12634,14 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 bif_table.as_ref(),
                 Some(bif_table),
                 fcalls,
-                has_ext_calls,
+                // Every LIVE call can re-run through the caller's dispatcher.
+                // This preserves the process's stack, arena, exception state,
+                // epoch, and reduction budget, and avoids constructing a fresh
+                // interpreter process + deep-copying its arguments. Standalone
+                // entries pass `owned_module = None` and retain the context-free
+                // fallback below. `has_ext_calls` remains an explicit reason to
+                // reinterpret even for callers that do not carry an owned module.
+                has_ext_calls || owned_module.is_some(),
                 false,
                 None,
                 None,
@@ -13069,16 +13076,13 @@ pub fn execute_jit(
     arity: u32,
     module: &DreamModule,
     // The caller's SHARED module `Arc` when it holds one (the live seam does;
-    // the standalone/bench entry passes `None`). A same-module leaf deopt
-    // re-runs itself via `call_function`; with the shared `Arc` that re-run
-    // bumps a refcount instead of deep-cloning the whole module per recursion
-    // level. `module` and `*owned_module` are the SAME module when both are
-    // present.
+    // the standalone/bench entry passes `None`). `module` and `*owned_module`
+    // are the SAME module when both are present.
     owned_module: Option<&Arc<DreamModule>>,
     x_regs: &mut [Term],
     bif_table: &BifTable,
     fcalls: &mut i32,
-    reinterpret_on_deopt: bool,
+    return_deopt_to_caller: bool,
     native_yield_allowed: bool,
     native_resume: Option<&NativeRecursionYieldState>,
     process_ctx: Option<&mut dreamvm_interp::ProcessBifCtx<'_>>,
@@ -13093,7 +13097,7 @@ pub fn execute_jit(
         bif_table,
         None,
         fcalls,
-        reinterpret_on_deopt,
+        return_deopt_to_caller,
         native_yield_allowed,
         native_resume,
         process_ctx,
@@ -13117,7 +13121,7 @@ fn execute_jit_in_epoch(
     bif_table: &BifTable,
     shared_bif_table: Option<&Arc<BifTable>>,
     fcalls: &mut i32,
-    reinterpret_on_deopt: bool,
+    return_deopt_to_caller: bool,
     native_yield_allowed: bool,
     native_resume: Option<&NativeRecursionYieldState>,
     process_ctx: Option<&mut dreamvm_interp::ProcessBifCtx<'_>>,
@@ -13368,19 +13372,17 @@ fn execute_jit_in_epoch(
                     x_regs[i] = a.clone();
                 }
                 LeafJitOutcome::NotCompiled
-            } else if reinterpret_on_deopt {
-                // CROSS-MODULE CALLER (P1/P2): the context-free `call_function`
-                // re-run seeds NO `module_table`, so a `CallExt` in the re-run
-                // would raise `undef`. Instead, RESTORE the original args into
-                // `x_regs[0..arity]` (the native run clobbered them) and return
-                // `NotCompiled`, so the interpreter's own `op_call`/`op_call_ext`
-                // fallback re-runs this function IN CONTEXT (with the live
-                // `module_table`) and the `CallExt` re-resolves the current callee
-                // -- OTP late-binding. Sound because the region is pure: the
-                // partial native run had no observable effect (the epoch guard
-                // deopts BEFORE the cross-module call; a Tier-2 spec-miss / raise
-                // deopts before its own effect). Do NOT charge `*fcalls`: the
-                // interpreter re-run charges its own reductions.
+            } else if return_deopt_to_caller {
+                // LIVE CALLER: restore the original args and return `NotCompiled`
+                // so the caller's `op_call` / `op_call_ext` interprets the callee
+                // in the existing process. Besides preserving cross-module
+                // late-binding, this keeps the process's arena, stack, exception
+                // state, epoch, and reduction budget authoritative. Sound because
+                // the region is pure: the partial native run had no observable
+                // effect (the epoch guard deopts before a cross-module call; a
+                // Tier-2 specialization miss / raise deopts before its own
+                // effect). Do NOT charge `*fcalls`: the interpreter re-run charges
+                // its own reductions.
                 for (i, a) in saved_args.iter().enumerate() {
                     x_regs[i] = a.clone();
                 }

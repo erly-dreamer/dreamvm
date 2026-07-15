@@ -590,8 +590,10 @@ documented microbench floor, report-only, never a gate.
   ALLOCATING `PutList`/`PutTuple` need stack maps -- that is S1b). And the cold
   shape-mismatch path needs NO in-shim exception machinery: the shim returns 1 to
   DEOPT, and the runtime re-runs the whole leaf function in the interpreter from
-  the ORIGINAL args (`JITFRAME_DEOPT => call_function`), which raises the faithful
-  badmatch/badarg -- sound because Tier-1 leaf functions are side-effect-free.
+  the ORIGINAL args. A live call restores the process X registers and returns to
+  `op_call`; the standalone runner uses `call_function`. Either path raises the
+  faithful badmatch/badarg -- sound because Tier-1 leaf functions are
+  side-effect-free.
   Each shim mirrors `dispatch::data::*` exactly; Y src/dst deopted by the
   pre-scan; `GetList` packs `(hd<<32)|tl` into one ABI slot. 5 equivalence tests
   (incl. both `get_list` writes) pass the JIT-vs-interp differential (29/29 suite
@@ -778,8 +780,9 @@ frame push); for tail `op_call_only` it is `x_regs[0] = result;` then the normal
 
 **ARCHITECTURAL BLOCKER (found at implementation, corrects the naive design):**
 the interp CANNOT call `run_or_interpret` directly -- `dreamvm-jit-cranelift`
-already depends on `dreamvm-interp` (uses `call_function` as its deopt fallback),
-so an interp->jit dependency is a Cargo CYCLE. Resolution = inversion of control:
+already depends on `dreamvm-interp` (the standalone executor uses
+`call_function` as its deopt fallback), so an interp->jit dependency is a Cargo
+CYCLE. Resolution = inversion of control:
 - `dreamvm-interp` defines a `pub trait LeafJitHook { fn try_call(&self, module,
   func, arity, args) -> Option<Result<Term, InterpError>> }` (None => "not JIT'd,
   interp runs it"), a thread-local `Option<Box<dyn LeafJitHook>>`, and a global
