@@ -1,108 +1,34 @@
-//! Process BIFs: spawn/3, send/2, self/0 (migrated from v0.2 hand-rolls) and
-//! the full v0.3 process BIF surface.
+//! Process-aware Erlang BIFs.
 //!
-//! All BIFs in this module are decorated with `#[bif(wants_process = true)]`
-//! (ADR 0003). The macro generates:
-//!   - `<name>_inner(caller, arg0..argN, table) -> Result<Term, Exception>`
-//!   - `<name>_cost(...) -> u32`
-//!   - `<name>_bif<P, Proc>(process, caller, table, args) -> Term`
+//! This module contains operations that need the calling pid, the VM's process
+//! table, or both. That includes spawning and registration, messages and
+//! timers, links and monitors, aliases, process flags and introspection, node
+//! monitoring, and scheduler-owned system tasks.
 //!
-//! The `ProcessBifTable` (a thin shim over the `_inner` fns) is preserved for
-//! backward compat with `dreamvm-interp`'s dispatch loop, which holds a
-//! `&ProcessBifTable` reference that it cannot easily shed mid-v0.3.
+//! Most entries use `#[bif(wants_process = true)]`. The macro registers the
+//! typed body, its reduction-cost function, and the scheduler wrapper in the
+//! process-BIF inventory. [`ProcessBifTable`] collects that inventory for one
+//! VM; the interpreter resolves calls through it before an OTP module's stub
+//! body can run.
 //!
-//! ## BEAM-compat citations
+//! ## Runtime boundary
 //!
-//! - `erlang:self/0`:    OTP `bif.c` `self_0` -- returns `BIF_P->common.id`.
-//! - `erlang:send/2`:    OTP `erl_message.c` `erl_send` -- dead PID silently
-//!   drops; returns the message arg.
-//! - `erlang:send/3`:    OTP `bif.c:2687` `send_3`. Options list parsed for
-//!   `noconnect`; at v0.3 with no distribution, `noconnect` is a no-op but
-//!   parsed correctly. `nosuspend` is accepted and silently treated as a no-op.
-//! - `erlang:spawn/3`:   OTP `bif.c` `spawn_3` -- calls `erl_create_process`.
-//!   Returns the child PID.
-//! - `erlang:spawn_link/3`: OTP `bif.c` `spawn_link_3` -- spawn + bidirectional
-//!   link established atomically (`ProcessTable::spawn_link`). Pushes
-//!   `Signal::Link` into the child's signal queue for drain on its first
-//!   receive, closing the spawn-link race.
-//! - `erlang:link/1`:    OTP `bif.c` `link_1`. Pushes `Signal::Link` into
-//!   target's signal queue. Self-link is a no-op.
-//!   OTP `erts/emulator/beam/bif.c:424` `link_1`.
-//! - `erlang:unlink/1`:  OTP `bif.c` `unlink_1`. Pushes `Signal::Unlink`.
-//!   `erl_proc_sig_queue.h:182` -- `ERTS_SIG_Q_OP_UNLINK`.
-//! - `erlang:exit/2`:    OTP `bif.c` `exit_2` -- delivers exit signal to
-//!   another process. Pushes `Signal::Exit` into target's signal queue and adds
-//!   the target to `signal_wakeups` so the scheduler wakes it if Waiting.
-//!   `erl_proc_sig_queue.h:176` -- `ERTS_SIG_Q_OP_EXIT`.
-//! - `erlang:monitor/2`: OTP `erl_bif_info.c` / `bif.c`. Returns a `Ref`.
-//!   Pushes `Signal::Monitor` into target's signal queue.
-//!   `erl_proc_sig_queue.h:179` -- `ERTS_SIG_Q_OP_MONITOR`.
-//! - `erlang:monitor/3`: 3-arg form per OTP 25+ -- `monitor(Type, Target, Opts)`.
-//!   The `{alias, Mode}` option registers the returned ref in `alias_table` and
-//!   retains `Mode`. On the monitor's DOWN, a `demonitor` / `reply_demonitor`
-//!   alias is DEACTIVATED (matching OTP `erl_proc_sig_queue.c:6458-6484`, the
-//!   ALIAS_DEMONITOR / ALIAS_ONCE arm), while an `explicit_unalias` alias survives
-//!   until `unalias/1`. The `reply_demonitor` RECEIVE-side once-deactivation
-//!   (deactivate on the first message received via the alias) is still deferred
-//!   (see Deferrals) -- that path is orthogonal to the DOWN-side wired here.
-//! - `erlang:alias/0,1`: create a standalone alias ref (OTP 24+). Backed by
-//!   `ProcessTable::alias_table`. The `reply` auto-deactivation on receive is
-//!   deferred (see Deferrals).
-//! - `erlang:unalias/1`: deactivate an alias. Returns `true` if the ref was an
-//!   active alias owned by the caller; `false` otherwise.
-//! - `erlang:demonitor/1`: OTP `bif.c` `demonitor_1` -- cancels a monitor.
-//!   `erl_proc_sig_queue.h:180` -- `ERTS_SIG_Q_OP_DEMONITOR`.
-//! - `erlang:demonitor/2`: OTP `bif.c` `demonitor_2` -- with options
-//!   `[flush]` and/or `[info]`.
-//! - `erlang:process_flag/2`: OTP `bif.c` `process_flag_2`. Every valid flag
-//!   stores its value and returns the previous value; `badarg` only for an
-//!   invalid flag/value. See the `bif_process_flag` doc for the per-flag list.
-//!   `erl_process.h:1643` -- `F_TRAP_EXIT (1 << 22)`.
-//! - `erlang:process_info/2`: OTP `erl_bif_info.c` `process_info_2`. Keys
-//!   `messages`, `links`, `monitors`, `priority`, `trap_exit` implemented.
-//! - `erlang:function_exported/3`: OTP `bif.c` `function_exported_3`.
-//!   At v0.3 with single-module and no code server, always returns `false`
-//!   (deferred with engineering reason).
-//! - `erlang:cancel_timer/2`: OTP `erl_hl_timer.c:2649` `cancel_timer_2`.
-//!   No timer wheel at v0.3; returns `false` (no active timer found), which is
-//!   valid BEAM semantics when no timer has been set.
+//! [`ProcessTable`] owns process identity, mailboxes, signals, names, aliases,
+//! timers, and cross-scheduler routing. BIF bodies change that state through
+//! explicit arguments rather than a process-global runtime. Operations that
+//! need the running interpreter's call stack or dictionary are completed by a
+//! narrow interpreter intercept over the same underlying process data.
 //!
-//! ## Deferrals (with engineering reasons)
+//! A synchronous body returns a [`Term`] or [`Exception`]. Work that must wait
+//! returns a [`NativeOutcome`] so the scheduler can park and resume the caller
+//! without blocking its OS thread. Successful sends and other proportional
+//! operations record any post-body reduction charge through the shared
+//! accounting channel.
 //!
-//! - `cancel_timer/2` -- no timer wheel at v0.3. Returns `false` (timer not
-//!   found), which is BEAM-faithful when no timer has been registered.
-//!   Engineering reason: the timer wheel lands at v0.4+; landing a real
-//!   implementation now would require a full timer-wheel design that is out
-//!   of F1 scope.
-//!
-//! - `alias/1` `reply` auto-deactivation on receive -- when `alias([reply])` is
-//!   used, the alias should be automatically deactivated when a message arrives
-//!   via the alias and the owner receives it. This requires intercepting the
-//!   receive-match path (OTP hooks `erts_proc_sig_handle_alt_signal_queue` for
-//!   this). For v0.6, the alias is created and message delivery works; the
-//!   auto-deactivation on receive is not yet wired. The alias behaves like
-//!   `explicit_unalias` until `unalias/1` is called.
-//!   Engineering reason: the receive-match intercept requires changes to the
-//!   interpreter's receive opcode handling, which is a larger refactor slotted
-//!   for a dedicated receive-path improvement chunk.
-//!
-//! - `function_exported/3` -- v0.3: always returned `false` (no code server).
-//!   v0.5+: returns `true` for BIFs (BIF_REGISTRY / PROCESS_BIF_REGISTRY) AND
-//!   for functions in user modules loaded by the per-Scheduler `ExportRegistry`
-//!   (populated by `Scheduler::register_module` / `Scheduler::ensure_module_loaded`
-//!   and installed on `ProcessTable` via `set_export_lookup`).
-//!
-//! - `process_flag/2` RUNTIME EFFECTS (not the BIF contract -- all flags below
-//!   store + return the prior value already): `priority` IS honored -- it drives
-//!   the four-level priority run queue (`dreamvm-sched::queue::PriorityQueue`)
-//!   via `Task.priority`, synced from `flags.priority` at each re-enqueue, so a
-//!   `high` process is picked before a `normal` one under contention.
-//!   `message_queue_data => off_heap` is also honored: read-back reports the
-//!   mode, off-heap mailbox storage is excluded from `max_heap_size`, and the
-//!   moving collector does not scan entries marked as detached fragments.
-//!   The residency marker belongs to each message, so changing the process
-//!   flag cannot reclassify messages that are already queued. `sensitive` and
-//!   `async_dist` are stored for read-back but have no functional effect yet.
+//! Compatibility details and OTP source references live beside the operation
+//! they describe. Cross-process and distributed behavior is covered with real
+//! scheduler tests and pinned-OTP differentials; unresolved product gaps belong
+//! in the crate scope document rather than a historical ledger here.
 
 #![allow(clippy::too_many_arguments)]
 
@@ -5170,28 +5096,16 @@ fn priority_to_term(p: ProcessPriority) -> Term {
 
 /// `erlang:process_info/2` -- retrieve a specific info item about a process.
 ///
-/// Supported keys at v0.3: `messages`, `links`, `monitors`, `priority`,
-/// `trap_exit`.
+/// Returns `{Key, Value}` for a live process and `undefined` after it exits.
+/// The list form returns one wrapped entry per requested key, preserving input
+/// order. Process-table state is built here; live execution keys such as
+/// `current_function`, `current_stacktrace`, and the running process dictionary
+/// are supplied by the interpreter, which owns that state. Cross-process reads
+/// use the scheduler's introspection request path when the target cannot be
+/// inspected safely in the caller's slot.
 ///
-/// Returns `{Key, Value}` on success, or `undefined` if the process does not
-/// exist.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_info.c` `process_info_2`.
-/// The result is a two-tuple `{Key, Value}` for each key
-/// (`erl_bif_info.c` `pi_arg_to_info`).
-///
-/// Keys deferred (with engineering reason):
-/// - `memory`, `heap_size`, `stack_size` -- require GC heap accounting API
-///   not yet exposed by `dreamvm-gc` at v0.3.
-/// - `current_function`, `current_location`, `current_stacktrace` for a
-///   *cross-process* target -- require the target's saved interpreter
-///   execution state (`ProcessImpl`, layer 7), which is not accessible from
-///   `dreamvm-bif-erlang` (layer 6). The common `self()` case is served by the
-///   interpreter intercept (`process_info_self_exec_state` in `dreamvm-interp`)
-///   where the running call stack is in hand; only the cross-process case
-///   falls through to the stubs below. A.9.
-/// - `registered_name` -- requires process registry (v0.4+ `dreamvm-process`
-///   or a name-server crate).
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_2` and
+/// `process_info_bif`.
 #[bif(
     module = "erlang",
     name = "process_info",
