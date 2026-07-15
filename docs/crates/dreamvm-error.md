@@ -63,14 +63,22 @@ perform that unwind.
 - `Return` continues with a term;
 - `Except` raises an exception;
 - `Trap` parks on asynchronous work;
+- `Yielding` retains bounded CPU work for the next runnable scheduler turn;
 - `AwaitMailbox` parks on a runtime-managed selective receive; and
 - `ApplyFunCall` resumes a higher-order BIF after its callback runs.
 
 The type is public only because it crosses crate boundaries and is hidden from
 the application facade. It is not `Clone`: trap futures and mailbox
 continuations are single-owner computations. `into_sync_result` is a test and
-harness convenience for BIFs known to be synchronous; using it on a parking
-outcome is a caller invariant violation and panics.
+harness convenience for BIFs known to be synchronous; using it on a parking or
+yielding outcome is a caller invariant violation and panics.
+
+`YieldingBifContinuation` is the process-owned protocol for bounded CPU work.
+Each `resume` reports reductions for the completed slice and either yields or
+returns a term or exception. It also enumerates every retained term through
+`term_roots_mut`, allowing the scheduler's collector to trace and rewrite the
+state between turns. These continuations remain runnable; they are not async
+trap futures and do not enter `TrapWaiting`.
 
 `MailboxAwait` matches refs only at the fixed positions used by OTP reply,
 monitor, and timer messages. It never runs a user predicate while scanning a
@@ -137,6 +145,6 @@ cargo test -p dreamvm-error --features unsafe-arena
 cargo test -p dreamvm-error --doc
 ```
 
-End-to-end unwind, mailbox-await, and higher-order continuation behavior is
-covered by the interpreter and scheduler suites. Run `just gate` before
-committing.
+End-to-end unwind, mailbox-await, CPU-yielding, and higher-order continuation
+behavior is covered by the interpreter and scheduler suites. Run `just gate`
+before committing.

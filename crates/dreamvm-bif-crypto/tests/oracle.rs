@@ -87,6 +87,7 @@ fn unwrap_bif_return(
         NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        NativeOutcome::Yielding(_) => unreachable!("crypto BIFs do not yield CPU continuations"),
         NativeOutcome::AwaitMailbox(_) => {
             unreachable!("AwaitMailbox unexpected in this test helper")
         }
@@ -1624,6 +1625,9 @@ fn check_result(
         Ok(NativeOutcome::Trap(_)) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        Ok(NativeOutcome::Yielding(_)) => {
+            unreachable!("crypto BIFs do not yield CPU continuations")
+        }
         Ok(NativeOutcome::ApplyFunCall { .. }) => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }

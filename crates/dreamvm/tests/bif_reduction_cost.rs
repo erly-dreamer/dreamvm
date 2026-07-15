@@ -127,6 +127,94 @@ fn proportional_bif_loop_yields_to_sibling() {
     );
 }
 
+/// A single jiffy activation must yield while its result is still being built.
+/// Charging the completed encode after it returns cannot make the sibling run
+/// soon enough to place a marker in the mailbox before the stop handshake.
+#[test]
+fn jiffy_encode_slices_interleave_before_the_bif_returns() {
+    let vm = build_vm();
+    // Build the argument outside the scheduled process. If the fixture built
+    // it itself, that work could exhaust a slot and let the sibling run before
+    // encode starts, allowing post-return charging to pass this oracle.
+    let item = dreamvm_term::Term::binary(b"x".to_vec());
+    let mut document = dreamvm_term::Term::nil();
+    for _ in 0..50_000 {
+        document = dreamvm_term::Term::cons(item.clone(), document);
+    }
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "jiffy_encode_interleave", &[document])
+        .unwrap_or_else(|e| panic!("bif_reduction_cost:jiffy_encode_interleave/1 failed: {e:?}"));
+    let e = tuple(&result);
+    assert_eq!(
+        int(&e[0]),
+        200_001,
+        "the sliced encoder preserves its value"
+    );
+    assert!(
+        int(&e[1]) > 0,
+        "the sibling must run before one large jiffy:encode/2 returns; post-return \
+         charging alone leaves this at zero"
+    );
+}
+
+fn repeated_binary_list(count: usize, tail: dreamvm_term::Term) -> dreamvm_term::Term {
+    let item = dreamvm_term::Term::binary(b"x".to_vec());
+    (0..count).fold(tail, |tail, _| dreamvm_term::Term::cons(item.clone(), tail))
+}
+
+#[test]
+fn yielding_jiffy_encode_preserves_top_level_tail_return() {
+    let vm = build_vm();
+    let document = repeated_binary_list(50_000, dreamvm_term::Term::nil());
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "jiffy_encode_tail", &[document])
+        .expect("top-level tail encode completes");
+    match result.view() {
+        ReprView::Binary(bytes) => assert_eq!(bytes.len(), 200_001),
+        other => panic!("expected encoded binary, got {other:?}"),
+    }
+}
+
+#[test]
+fn late_yielding_jiffy_exception_reenters_try_catch() {
+    let vm = build_vm();
+    let invalid =
+        dreamvm_term::Term::tuple(vec![dreamvm_term::Term::int(1), dreamvm_term::Term::int(2)]);
+    let document = repeated_binary_list(
+        50_000,
+        dreamvm_term::Term::cons(invalid, dreamvm_term::Term::nil()),
+    );
+    let result = vm
+        .run_scheduled("bif_reduction_cost", "jiffy_encode_catch", &[document])
+        .expect("late encode exception is caught");
+    match result.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+        other => panic!("expected caught atom, got {other:?}"),
+    }
+}
+
+#[test]
+fn spawned_yielding_jiffy_bif_runs_to_its_late_exception() {
+    let vm = build_vm();
+    let invalid =
+        dreamvm_term::Term::tuple(vec![dreamvm_term::Term::int(1), dreamvm_term::Term::int(2)]);
+    let document = repeated_binary_list(
+        50_000,
+        dreamvm_term::Term::cons(invalid, dreamvm_term::Term::nil()),
+    );
+    let result = vm
+        .run_scheduled(
+            "bif_reduction_cost",
+            "jiffy_encode_spawn_catch",
+            &[document],
+        )
+        .expect("spawned yielding BIF reports its late exception");
+    match result.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+        other => panic!("expected caught atom, got {other:?}"),
+    }
+}
+
 /// The same SLOPE contract for the second tranche of classically-trapping
 /// BIFs the yield/reduction sweep converted: `lists:reverse/1`,
 /// `lists:member/2`, `--`/`lists:subtract/2`, `maps:from_list/1`,

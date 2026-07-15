@@ -899,6 +899,9 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
+        dreamvm_error::NativeOutcome::Yielding(_) => {
+            unreachable!("erlang:monitor/2 does not yield CPU continuations")
+        }
         dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("erlang:monitor/2 is not an HO BIF; ApplyFunCall is impossible here")
         }

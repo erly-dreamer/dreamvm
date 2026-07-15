@@ -415,6 +415,9 @@ fn fun_info(fun: &Term, key: &str) -> Term {
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
+        dreamvm_error::NativeOutcome::Yielding(_) => {
+            unreachable!("fun_info does not yield CPU continuations")
+        }
         dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
             unreachable!("AwaitMailbox unexpected in this test helper")
         }

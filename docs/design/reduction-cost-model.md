@@ -189,16 +189,17 @@ require it to yield and resume to the interpreter-equivalent result.
 
 A proportional charge made after a synchronous BIF returns creates reduction
 debt and forces later yielding, but it does not interrupt that individual Rust
-call. OTP operations with trap continuations can therefore have a tighter
-single-turn latency bound than their current DREAM equivalents. This is a real
-runtime limitation for very large inputs even when cumulative accounting and
-sibling progress are correct. New unbounded operations should prefer an
-explicit continuation that charges each completed slice.
+call. DREAM now has a process-owned CPU continuation for operations that need a
+tighter single-turn bound. `jiffy:encode/1,2` uses it to charge completed output
+slices and yield between them according to `bytes_per_red`; a deterministic
+real-BEAM test observes sibling progress before the encode returns. New
+unbounded operations should use this protocol when their state can be made
+explicit and fully rooted.
 
 Do not add a guessed flat or proportional cost when the real missing behavior
 is an asynchronous gather or continuation. The backlog retains the runtime
 operations that still need that ownership model, including allocator-backed
-`memory/*` and asynchronous statistics gatherers.
+`memory/*`, asynchronous statistics gatherers, and incremental jiffy decode.
 
 ## Verification
 

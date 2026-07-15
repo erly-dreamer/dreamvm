@@ -4839,6 +4839,9 @@ mod tests {
                 "test got NativeOutcome::Trap on off-slot path -- \
                  owning_pid_attribution() must be None for off-slot tests"
             ),
+            NativeOutcome::Yielding(_) => {
+                panic!("test got NativeOutcome::Yielding -- inet BIFs do not yield CPU work")
+            }
             NativeOutcome::ApplyFunCall { .. } => {
                 panic!("test got NativeOutcome::ApplyFunCall -- inet BIFs are not HO BIFs")
             }
@@ -8012,6 +8015,9 @@ mod tests {
 
         match result.expect("accept must not raise") {
             NativeOutcome::Trap(_) => {} // correct
+            NativeOutcome::Yielding(_) => {
+                panic!("expected NativeOutcome::Trap in-slot, got NativeOutcome::Yielding")
+            }
             NativeOutcome::Return(t) => {
                 panic!("expected NativeOutcome::Trap in-slot, got NativeOutcome::Return({t:?})")
             }
@@ -8057,6 +8063,9 @@ mod tests {
             }
             NativeOutcome::Trap(_) => {
                 panic!("expected NativeOutcome::Return off-slot, got NativeOutcome::Trap")
+            }
+            NativeOutcome::Yielding(_) => {
+                panic!("expected NativeOutcome::Return off-slot, got NativeOutcome::Yielding")
             }
             NativeOutcome::ApplyFunCall { .. } => {
                 panic!("expected NativeOutcome::Return off-slot, got NativeOutcome::ApplyFunCall")

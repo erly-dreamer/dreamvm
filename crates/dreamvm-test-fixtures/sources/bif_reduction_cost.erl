@@ -37,7 +37,9 @@
 %%
 %% OTP version: 29.0.1.
 -module(bif_reduction_cost).
--export([slope/0, interleave/0, slope_trapping/0, slope_deep/0]).
+-export([slope/0, interleave/0, slope_trapping/0, slope_deep/0,
+         jiffy_encode_interleave/1, jiffy_encode_tail/1,
+         jiffy_encode_catch/1, jiffy_encode_spawn_catch/1]).
 
 %% Sizes chosen large enough that the proportional charge dominates the loop's
 %% own per-iteration baseline reductions, so the slope is unambiguous, but small
@@ -139,6 +141,47 @@ drain_markers(N) ->
         tick -> drain_markers(N + 1)
     after 0 ->
         N
+    end.
+
+%% A single native encode must itself surrender the scheduler. Post-return
+%% reduction debt is not enough: the sibling can only send `tick` before the
+%% encode returns when jiffy's encoder keeps real resumable state between
+%% scheduler turns. The one-byte strings make progress track the encoder's
+%% outer work stack rather than one indivisible large-string copy.
+jiffy_encode_interleave(Document) ->
+    Parent = self(),
+    Sib = spawn(fun() -> sib_loop(Parent) end),
+    Encoded = jiffy:encode(Document, [{bytes_per_red, 1}]),
+    Sib ! {stop, self()},
+    receive
+        stopped -> ok
+    end,
+    {byte_size(Encoded), drain_markers(0)}.
+
+%% Top-level call_ext_only: the yielding continuation must eventually return
+%% through the process-exit continuation rather than re-entering the call site.
+jiffy_encode_tail(Document) ->
+    jiffy:encode(Document, [{bytes_per_red, 1}]).
+
+%% The invalid value is deliberately late in Document, after several slices.
+%% Its exception must re-enter the ordinary try/catch unwind path.
+jiffy_encode_catch(Document) ->
+    try jiffy:encode(Document, [{bytes_per_red, 1}]) of
+        _ -> unexpected_success
+    catch
+        error:_ -> caught
+    end.
+
+%% spawn(M, F, A) has a scheduler-side native-BIF entry shortcut because the
+%% module's BEAM body is only a nif_error stub. A yielding result must become a
+%% real child task, not be mistaken for a completed normal exit.
+jiffy_encode_spawn_catch(Document) ->
+    {Pid, Ref} = spawn_monitor(jiffy, encode,
+                               [Document, [{bytes_per_red, 1}]]),
+    receive
+        {'DOWN', Ref, process, Pid, {{invalid_ejson, _}, _}} -> caught;
+        {'DOWN', Ref, process, Pid, normal} -> premature_normal;
+        {'DOWN', Ref, process, Pid, Reason} -> {unexpected, Reason}
     end.
 
 %% slope_trapping/0 -- the second tranche of classically-trapping BIFs the

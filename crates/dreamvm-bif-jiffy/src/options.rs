@@ -13,11 +13,11 @@
 //! - encode: `uescape`, `pretty`, `force_utf8`, `use_nil`,
 //!   `escape_forward_slashes`, `{bytes_per_red, N}`, `{bytes_per_iter, N}`.
 //!
-//! `copy_strings` (decode) and the `bytes_per_*` yielding controls have no
-//! observable effect on the returned term for DREAM -- DREAM always allocates
-//! fresh binaries and does not chunk the work into reductions the way the C NIF
-//! does -- so they are accepted and otherwise ignored. `{bytes_per_*, N}` still
-//! validates that `N` is a non-negative integer (jiffy requires `N >= 0`).
+//! `copy_strings` has no observable effect because DREAM always allocates fresh
+//! binaries. The encode scheduling controls select the same effective
+//! bytes-per-reduction value as jiffy: `bytes_per_red` is direct, while
+//! `bytes_per_iter` is divided by jiffy's 4,000-reduction slice size. Zero is
+//! clamped to one and later options win.
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprOwned, ReprView, Term};
@@ -52,7 +52,7 @@ impl Default for DecodeOptions {
 }
 
 /// Parsed `encode/2` options.
-#[derive(Default)]
+#[derive(Clone)]
 pub struct EncodeOptions {
     /// `uescape`: escape every non-ASCII scalar as `\uXXXX` (uppercase hex;
     /// surrogate pairs for astral codepoints) to produce 7-bit-clean output.
@@ -67,6 +67,21 @@ pub struct EncodeOptions {
     pub use_nil: bool,
     /// `escape_forward_slashes`: emit `/` as `\/`.
     pub escape_forward_slashes: bool,
+    /// Approximate output bytes completed per reduction. Jiffy defaults to 10.
+    pub bytes_per_red: u32,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        Self {
+            uescape: false,
+            pretty: false,
+            force_utf8: false,
+            use_nil: false,
+            escape_forward_slashes: false,
+            bytes_per_red: 10,
+        }
+    }
 }
 
 /// Parse the `decode/2` option list. Raises `error(badarg)` on any
@@ -111,9 +126,8 @@ pub fn parse_encode_options(opts: Term) -> Result<EncodeOptions, Exception> {
                 _ => return Err(jiffy_error::badarg()),
             },
             ReprOwned::Tuple(items) if items.len() == 2 => match atom_name(&items[0]).as_deref() {
-                Some("bytes_per_red") | Some("bytes_per_iter") => {
-                    require_non_neg_int(&items[1])?;
-                }
+                Some("bytes_per_red") => o.bytes_per_red = scheduling_value(&items[1], false)?,
+                Some("bytes_per_iter") => o.bytes_per_red = scheduling_value(&items[1], true)?,
                 _ => return Err(jiffy_error::badarg()),
             },
             _ => return Err(jiffy_error::badarg()),
@@ -164,4 +178,17 @@ fn require_non_neg_int(t: &Term) -> Result<(), Exception> {
         ReprView::BigInt(b) if b.sign() != num_bigint::Sign::Minus => Ok(()),
         _ => Err(jiffy_error::badarg()),
     }
+}
+
+fn scheduling_value(t: &Term, per_iter: bool) -> Result<u32, Exception> {
+    use num_traits::ToPrimitive as _;
+
+    require_non_neg_int(t)?;
+    let value = match t.view() {
+        ReprView::Int(n) => n as u64,
+        ReprView::BigInt(n) => n.to_u64().unwrap_or(u64::MAX),
+        _ => unreachable!("validated as a non-negative integer"),
+    };
+    let value = if per_iter { value / 4_000 } else { value };
+    Ok(value.clamp(1, u32::MAX as u64) as u32)
 }

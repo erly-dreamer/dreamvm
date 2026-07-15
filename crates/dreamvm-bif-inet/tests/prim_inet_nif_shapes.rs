@@ -46,6 +46,7 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
         NativeOutcome::Return(t) => t,
         NativeOutcome::Except(_) => unreachable!("Except is surfaced via the outer Err, not Ok"),
         NativeOutcome::Trap(_) => unreachable!("prim_inet open stubs do not trap"),
+        NativeOutcome::Yielding(_) => unreachable!("prim_inet open stubs do not yield CPU work"),
         NativeOutcome::ApplyFunCall { .. } => unreachable!("unexpected ApplyFunCall"),
         NativeOutcome::AwaitMailbox(_) => unreachable!("prim_inet open stubs do not await"),
     })

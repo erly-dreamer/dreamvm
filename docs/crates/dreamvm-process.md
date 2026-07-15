@@ -10,7 +10,7 @@ registered names, aliases, timers, suspension, hibernation, and migration
 between schedulers.
 
 The crate does not execute BEAM instructions and does not own run queues.
-`dreamvm-interp` owns registers, instruction pointers, call stacks, and
+`dreamvm-interp` owns registers, instruction pointers, call stacks, and CPU
 continuations. `dreamvm-sched` composes that execution state with the lifecycle
 record from this crate and decides when a process runs.
 
@@ -35,7 +35,8 @@ A `Process` owns:
 - lazily allocated state for links, monitors, suspension, tracing, process
   dictionary operations, and other uncommon features.
 
-The interpreter's `ProcessImpl` owns execution registers and control flow.
+The interpreter's `ProcessImpl` owns execution registers, control flow, and
+bounded CPU BIF continuations that resume while the process stays runnable.
 There must never be a second lifecycle record hidden in interpreter or
 scheduler state.
 

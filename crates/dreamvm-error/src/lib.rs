@@ -536,6 +536,11 @@ pub enum NativeOutcome {
             >,
         >,
     ),
+    /// Internal CPU-work continuation. Unlike [`Self::Trap`], this does not
+    /// park on an executor or represent I/O: the process stays runnable and
+    /// the scheduler resumes one bounded slice on a later turn.
+    #[doc(hidden)]
+    Yielding(Box<dyn YieldingBifContinuation>),
     /// Internal: a higher-order BIF set up
     /// closure entry on the process and wants the dispatcher to run the closure
     /// body through the normal preemptible dispatch loop, resuming the HO BIF
@@ -563,6 +568,46 @@ pub enum NativeOutcome {
     /// sketch cannot be literal for a mailbox scan. See
     /// `docs/design/native-boundary-substrate.md` and ADR 0031.
     AwaitMailbox(MailboxAwait),
+}
+
+/// One completed slice of a process-owned yielding BIF.
+///
+/// `reductions` describes work that has already happened in this slice. The
+/// interpreter charges it before either yielding again or exposing the final
+/// value/exception, so unfinished work is never billed speculatively.
+#[doc(hidden)]
+pub enum YieldingBifStep {
+    /// More CPU work remains; keep the continuation on the process and put the
+    /// process back on its run queue.
+    Yielded { reductions: u32 },
+    /// The native call finished in this slice.
+    Complete {
+        result: Result<dreamvm_term::Term, Exception>,
+        reductions: u32,
+    },
+}
+
+/// Typed state machine for native CPU work that must cooperate with BEAM
+/// scheduling.
+///
+/// Implementations own every value needed by a later slice. Any `Term` they
+/// retain must be exposed through [`Self::term_roots_mut`] so a process GC
+/// can rewrite arena-backed terms while the continuation is between turns.
+/// This protocol is deliberately separate from async traps: resuming it never
+/// waits for external readiness and must perform a bounded amount of CPU work.
+/// It is deliberately not `Send`, because retained terms may point into the
+/// process arena; the scheduler pins a task while a continuation is installed.
+#[doc(hidden)]
+pub trait YieldingBifContinuation: 'static {
+    /// Run one bounded slice.
+    fn resume(&mut self) -> YieldingBifStep;
+
+    /// Visit every retained term slot that remains live across slices.
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_>;
+
+    /// Number of slots reported by [`Self::term_roots_mut`]. Used to size the
+    /// scheduler rootset before mutable task and process borrows are opened.
+    fn term_root_count(&self) -> usize;
 }
 
 /// The native selective-receive request payload ([`NativeOutcome::AwaitMailbox`]).
@@ -758,6 +803,7 @@ impl std::fmt::Debug for NativeOutcome {
             NativeOutcome::Return(t) => f.debug_tuple("Return").field(t).finish(),
             NativeOutcome::Except(e) => f.debug_tuple("Except").field(e).finish(),
             NativeOutcome::Trap(_) => f.write_str("Trap(<future>)"),
+            NativeOutcome::Yielding(_) => f.write_str("Yielding(<continuation>)"),
             NativeOutcome::ApplyFunCall { cont } => {
                 f.debug_struct("ApplyFunCall").field("cont", cont).finish()
             }
@@ -785,10 +831,10 @@ impl PartialEq for NativeOutcome {
     }
 }
 
-// `NativeOutcome` is deliberately NOT `Clone`. A `Trap` future is a live,
-// single-owner in-flight computation; the old `BifReturn` carried a `Clone`
-// impl whose `Trap` arm panicked at runtime. That landmine is removed by
-// construction -- the type simply does not implement `Clone`.
+// `NativeOutcome` is deliberately NOT `Clone`. Trap futures and yielding
+// continuations are live, single-owner computations; the old `BifReturn`
+// carried a `Clone` impl whose `Trap` arm panicked at runtime. That landmine is
+// removed by construction -- the type simply does not implement `Clone`.
 
 impl NativeOutcome {
     /// Collapse a *synchronous* outcome back to `Result<Term, Exception>` --
@@ -796,15 +842,18 @@ impl NativeOutcome {
     ///
     /// Convenience for callers (chiefly tests and the differential oracle
     /// harness) that dispatch a known-synchronous BIF and want the classic
-    /// value-or-raise shape. Panics on `Trap` / `ApplyFunCall`: those are async
-    /// / higher-order outcomes with no synchronous value, so reaching them here
-    /// is a test/harness bug (the BIF under test is not synchronous).
+    /// value-or-raise shape. Panics on yielding, parking, or higher-order
+    /// outcomes: those have no synchronous value, so reaching one here is a
+    /// test/harness bug (the BIF under test is not synchronous).
     pub fn into_sync_result(self) -> Result<dreamvm_term::Term, Exception> {
         match self {
             NativeOutcome::Return(t) => Ok(t),
             NativeOutcome::Except(e) => Err(e),
             NativeOutcome::Trap(_) => {
                 panic!("NativeOutcome::into_sync_result called on a Trap (async) outcome")
+            }
+            NativeOutcome::Yielding(_) => {
+                panic!("NativeOutcome::into_sync_result called on a Yielding (CPU) outcome")
             }
             NativeOutcome::ApplyFunCall { .. } => {
                 panic!("NativeOutcome::into_sync_result called on an ApplyFunCall (HO) outcome")

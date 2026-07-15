@@ -23,6 +23,8 @@ dispatcher, and handles its terminal outcome:
 - `Yielded` returns an exhausted reduction slot to the run queue;
 - mailbox and timeout waits park the process until the matching wakeup;
 - `Trapped` lets an asynchronous BIF finish without blocking the scheduler;
+- a CPU-yielding BIF retains its continuation and returns an ordinary
+  `Yielded` handoff after each bounded slice;
 - `ModuleNotLoaded` asks the scheduler to load code and retry the instruction;
 - hibernation discards transient process state and waits for a message;
 - debugger and introspection requests park at explicit safe points.
@@ -39,7 +41,7 @@ thread while waiting for I/O, another process, or module loading.
 - floating-point registers;
 - the current module and instruction offset;
 - return, catch, trace, and exception state;
-- the mailbox cursor and pending higher-order-BIF continuations;
+- the mailbox cursor and pending CPU and higher-order-BIF continuations;
 - the previous CPU sample used by that process's `cpu_sup:util/0,1` calls;
 - reductions, receive timers, hibernation state, and scheduler handoff data.
 
@@ -195,6 +197,15 @@ Long native higher-order BIFs use explicit continuations so callbacks can yield
 and resume without losing the fold, map, or sort state. The remaining nested
 `apply_fun` path is protected by a depth limit; removing that native-stack bound
 requires a full trampoline rather than raising the limit.
+
+Bulk native CPU work uses `NativeOutcome::Yielding`. The interpreter owns the
+continuation in `ProcessImpl`, resumes one slice at slot entry, and charges only
+the reductions that slice reports as completed. An unfinished slice returns the
+ordinary runnable `Yielded` handoff. A final value resumes the original call;
+a final exception enters normal catch and unwind handling. Retained terms are
+part of the scheduler's GC root set. The scheduler temporarily pins a task while
+this non-`Send` state is installed. Tail calls and top-level spawned BIFs use the
+same continuation path rather than an asynchronous trap.
 
 ## Exceptions and stack traces
 

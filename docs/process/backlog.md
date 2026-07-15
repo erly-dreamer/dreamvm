@@ -225,19 +225,21 @@ Current quality-of-life candidates:
   the aggregates once and account that one walk. For each remaining family,
   distinguish a baseline-only OTP operation from one that reports work or
   yields; do not substitute the cost of a registered fallback stub.
-- **Trap continuations for bulk BIFs.** Several OTP-trapping operations now
-  charge proportional reductions in DREAM, but the Rust body still completes
-  in one scheduler turn before that reduction debt takes effect. This keeps
-  cumulative accounting and later sibling progress useful while leaving a
-  larger single-turn latency bound than OTP for very large inputs. Introduce
-  resumable slices for the operations whose pinned OTP implementation traps,
-  starting with a differential latency/interleaving case that distinguishes a
-  continuation from post-return charging. Keep each continuation's owned state
-  explicit and charge only the work completed in that slice.
-  `jiffy:encode/{1,2}` and `decode/{1,2}` are a concrete compatibility case:
-  they accept `{bytes_per_red, N}` and `{bytes_per_iter, N}` today but still run
-  to completion under one fixed ten-reduction charge. Preserve their existing
-  value and error differentials while making those scheduling controls real.
+- **Bulk-BIF continuation residuals.** The process-owned CPU continuation seam
+  and `jiffy:encode/{1,2}` are complete: each slice charges completed work,
+  retained terms are GC roots, and a real-BEAM interleaving test distinguishes
+  yielding from post-return debt. `jiffy:decode/{1,2}` still validates
+  `{bytes_per_red, N}` and `{bytes_per_iter, N}` without making parsing
+  incremental. Preserve its exact value and error-position differentials while
+  making the parser and error locator resumable. Audit other operations whose
+  pinned OTP implementation traps and migrate only those needing a tighter
+  single-turn bound.
+- **Async BIFs as `spawn(M, F, A)` targets.** The spawn-target shortcut now
+  carries CPU-yielding BIFs through the normal continuation path. It still
+  treats an async `Trap`, mailbox await, or higher-order outcome as a normal
+  child exit. No known registered spawn target currently exercises those
+  shapes, but adding one requires a real process task rather than silently
+  discarding the continuation.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`. Process-home lifecycle, node monitoring,
   timers, calls, replies, and fiber eval now stay behind scheduler-owned

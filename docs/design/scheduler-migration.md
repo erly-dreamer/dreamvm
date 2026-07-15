@@ -98,7 +98,8 @@ A process may migrate only when both lifecycle and scheduler checks pass.
 Current lifecycle checks reject system processes, trap-waiting processes,
 processes with pending introspection, and processes explicitly marked
 `migration_pinned`. The scheduler also pins a process that owns a port, because
-port callbacks belong to that scheduler.
+port callbacks belong to that scheduler. A runnable task holding a non-`Send`
+CPU BIF continuation is pinned until that continuation completes.
 
 Socket operations use the shared Tokio runtime and are not generally pinned by
 mid-flight stealing. Trap-waiting still pins the process while an operation is

@@ -242,14 +242,15 @@ The ordering rules are:
 - Reconcile every stolen queue token if migration is refused, so the victim
   does not lose runnable work.
 
-Only `Process::is_migratable()` may admit a process to either pull or push
+`Process::is_migratable()` is the lifecycle gate for both pull and push
 migration. System processes, explicitly pinned processes, trap-waiting
 processes, and introspection participants are pinned by that predicate. The
-scheduler adds a port-owner check because a `PortTable` belongs to one
-scheduler. Fibers are pinned both by state and by an explicit flag because
-migration would violate their thread-safety contract. Socket delivery uses the
-per-VM registry and follows actual process residency; do not reintroduce a
-blanket socket-owner pin without evidence.
+scheduler adds task and resource checks: port owners stay with their
+`PortTable`, and a task with a non-`Send` CPU BIF continuation stays put until
+that continuation completes. Fibers are pinned both by state and by an explicit
+flag because migration would violate their thread-safety contract. Socket
+delivery uses the per-VM registry and follows actual process residency; do not
+reintroduce a blanket socket-owner pin without evidence.
 
 Balancing has bounded pull and push paths:
 

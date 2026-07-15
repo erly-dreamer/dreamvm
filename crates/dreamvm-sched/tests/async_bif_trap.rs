@@ -40,6 +40,9 @@ fn expect_term(br: NativeOutcome) -> Term {
         NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        NativeOutcome::Yielding(_) => {
+            unreachable!("test helper BIF does not yield CPU continuations")
+        }
         NativeOutcome::AwaitMailbox(_) => {
             unreachable!("AwaitMailbox unexpected in this test helper")
         }

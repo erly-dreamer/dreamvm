@@ -99,6 +99,9 @@ fn unwrap_bif_return(r: NativeOutcome) -> Term {
         NativeOutcome::Trap(_) => {
             unreachable!("zlib BIFs are synchronous; Trap is impossible here")
         }
+        NativeOutcome::Yielding(_) => {
+            unreachable!("zlib BIFs do not yield CPU continuations")
+        }
         NativeOutcome::AwaitMailbox(_) => {
             unreachable!("AwaitMailbox unexpected in this test helper")
         }

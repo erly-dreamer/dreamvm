@@ -70,11 +70,11 @@ Unknown, malformed, or improper option lists raise `badarg`. The byte-count
 options validate a non-negative integer. `copy_strings` has no observable
 effect because DREAM already creates owned binaries.
 
-The byte-count options are currently scheduling compatibility only: DREAM
-accepts them but does not split encode or decode into resumable chunks. Both
-operations charge a fixed ten-reduction BIF cost. Large documents can therefore
-occupy one scheduler turn longer than they do under jiffy. This belongs to the
-workspace's bulk-BIF continuation work, not to option parsing.
+Encode uses the byte-count options to set its resumable slice size. The default
+is ten bytes per reduction; `bytes_per_iter` is converted using jiffy's
+4,000-reduction iteration size. Zero clamps to one, and when an option appears
+more than once the last value wins. Decode validates the same options but does
+not yet split parsing into resumable slices.
 
 ## Errors
 
@@ -101,10 +101,11 @@ reclassified by `decode_scan`, which follows jiffy's decoder state machine.
 
 ## Implementation
 
-The encoder borrows the input term and writes directly into its output buffer.
-It does not create an intermediate JSON value tree. Small and HAMT maps share
-the same observable object behavior; HAMT entries are sorted before encoding
-to keep deterministic key order.
+The encoder uses an explicit task stack and writes directly into its output
+buffer. The stack owns the terms needed after a scheduler yield and exposes
+them as collector roots. It does not create an intermediate JSON value tree.
+Small and HAMT maps share the same observable object behavior; HAMT entries are
+sorted before encoding to keep deterministic key order.
 
 Default decoding builds DREAM terms directly from serde parse events. Options
 that change object or null handling use an order- and duplicate-preserving
@@ -124,6 +125,9 @@ application-facing Rust SDK.
 
 - Unit tests cover the mapping, options, structured errors, iodata, Unicode,
   duplicate keys, trailers, and both map representations.
+- A real-BEAM scheduler test proves that a sibling process runs during a large
+  encode with `{bytes_per_red, 1}`. Tail-call, catch, and spawned-target cases
+  cover the continuation's control-flow edges.
 - `tests/decode_error_atoms.rs` pins malformed-input atoms and positions against
   the jiffy 2.0.1 NIF.
 - `tests/oracles/jiffy_oracle.toml` covers deterministic values and errors.

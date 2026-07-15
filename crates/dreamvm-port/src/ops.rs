@@ -933,6 +933,9 @@ pub fn port_command(
             _ => Ok(bif_return),
         },
         NativeOutcome::Trap(_) => Ok(bif_return),
+        NativeOutcome::Yielding(_) => {
+            unreachable!("port write BIF returned Yielding -- port BIFs do not run bulk CPU work")
+        }
         // `PortTable::write` never raises through the outcome, but the protocol
         // now carries `Except`; pass it straight through (the shim folds it).
         NativeOutcome::Except(_) => Ok(bif_return),
@@ -2663,6 +2666,9 @@ mod tests {
             dreamvm_error::NativeOutcome::Trap(_) => {
                 panic!("expected NativeOutcome::Return off-slot, got Trap")
             }
+            dreamvm_error::NativeOutcome::Yielding(_) => {
+                panic!("port BIFs do not yield CPU continuations")
+            }
             dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("port BIFs are not HO BIFs")
             }
@@ -3380,6 +3386,9 @@ mod tests {
                 unreachable!("AwaitMailbox unexpected in this test helper")
             }
             dreamvm_error::NativeOutcome::Trap(_) => {} // correct
+            dreamvm_error::NativeOutcome::Yielding(_) => {
+                panic!("expected NativeOutcome::Trap in-slot, got Yielding")
+            }
             dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
             dreamvm_error::NativeOutcome::Return(t) => {
                 panic!("expected NativeOutcome::Trap in-slot, got NativeOutcome::Return({t:?})")
@@ -3412,6 +3421,9 @@ mod tests {
             }
             dreamvm_error::NativeOutcome::Trap(_) => {
                 panic!("expected NativeOutcome::Return off-slot, got NativeOutcome::Trap")
+            }
+            dreamvm_error::NativeOutcome::Yielding(_) => {
+                panic!("expected NativeOutcome::Return off-slot, got Yielding")
             }
             dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("port BIFs are not HO BIFs")

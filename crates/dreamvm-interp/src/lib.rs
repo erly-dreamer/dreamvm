@@ -2699,6 +2699,13 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// cleared only on resolution.
     pub mailbox_await_parked: bool,
 
+    /// Process-owned state for a native CPU operation that yielded between
+    /// bounded slices. It stays on the runnable process (rather than in an
+    /// async trap cell). The scheduler pins the task while this non-`Send`
+    /// continuation is present; process teardown drops it with the interpreter
+    /// task.
+    pub yielding_bif: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
+
     /// One-shot: on the next slot entry perform the
     /// [`APPLY_FUN_RETURN_SENTINEL`] return path with `x_regs[0]` as the closure
     /// result (B-CT-TRAP).
@@ -4432,6 +4439,9 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
         let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
         match process.dispatch_bif(bif_table, bif_ref, args) {
             NativeOutcome::Return(term) => Some(collapse_file_result(term)),
+            NativeOutcome::Yielding(_) => {
+                unreachable!("prim_file BIF returned Yielding -- prim_file BIFs are synchronous")
+            }
             NativeOutcome::Trap(_) => {
                 // prim_file BIFs are synchronous-only; Trap is unreachable.
                 unreachable!("prim_file BIF returned Trap -- prim_file BIFs do not trap")
@@ -4462,6 +4472,9 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
             .lookup("prim_file", fn_name, args.len() as u32)?;
         match dispatch_process_bif_with_args(idx, process, ctx, args) {
             NativeOutcome::Return(term) => Some(collapse_file_result(term)),
+            NativeOutcome::Yielding(_) => {
+                unreachable!("prim_file process BIFs do not yield CPU continuations")
+            }
             NativeOutcome::Except(_) => Some(Term::atom(
                 erly_symbols::Atom::from_utf8(b"error").expect("static atom"),
             )),
@@ -4766,6 +4779,9 @@ where
         let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
         Some(match dispatch(bif_ref, args) {
             NativeOutcome::Return(t) => Ok(t),
+            NativeOutcome::Yielding(_) => {
+                unreachable!("prim_file BIF returned a CPU continuation")
+            }
             NativeOutcome::Trap(_) => {
                 unreachable!("prim_file BIF returned Trap -- prim_file BIFs are synchronous-only")
             }
@@ -8251,6 +8267,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             failed_autoload: None,
             terminate_on_resume: false,
             mailbox_await_parked: false,
+            yielding_bif: None,
             resume_via_sentinel_return: false,
             hibernating: false,
             pending_apply_fun: Vec::new(),
@@ -9677,6 +9694,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 self.charge_raw_reductions(result.reductions);
                 return match result.outcome {
                     NativeOutcome::Return(v) => Ok(v),
+                    NativeOutcome::Yielding(_) => {
+                        unreachable!("persistent_term BIFs do not yield CPU continuations")
+                    }
                     NativeOutcome::Trap(_) => {
                         unreachable!("persistent_term BIFs do not trap")
                     }
@@ -9729,6 +9749,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return match self.dispatch_bif(bif_table.as_ref(), bif_ref, args) {
                     NativeOutcome::Return(t) => Ok(t),
                     NativeOutcome::Except(e) => Err(e),
+                    NativeOutcome::Yielding(_) => unreachable!(
+                        "a yielding BIF cannot run through synchronous apply_fun_inner"
+                    ),
                     NativeOutcome::Trap(_) => {
                         // apply_fun_inner returns Result<Term, Exception>;
                         // a trapping BIF here cannot route its future out.
@@ -9794,6 +9817,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         c.signal_wakeups.extend(c.table.take_pending_wakeups());
                         Ok(t)
                     }
+                    NativeOutcome::Yielding(_) => unreachable!(
+                        "process BIFs do not yield CPU continuations through apply_fun_inner"
+                    ),
                     NativeOutcome::Trap(_) => unreachable!(
                         "process BIF returned Trap inside apply_fun_inner -- \
                          process BIFs do not trap (see the op_call_ext ProcessBif arm)"
@@ -12093,6 +12119,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
+        // Resume one bounded slice of process-owned native CPU work before
+        // bytecode continues. This is intentionally not an async trap: the
+        // process remained Runnable and was re-enqueued at the back of its
+        // priority queue. The continuation owns and exposes its live terms to
+        // the scheduler GC while it is between turns.
+        if let Some(mut continuation) = self.process.yielding_bif.take() {
+            match continuation.resume() {
+                dreamvm_error::YieldingBifStep::Yielded { reductions } => {
+                    self.process.charge_raw_reductions(reductions);
+                    self.process.yielding_bif = Some(continuation);
+                    self.save_dispatch_module();
+                    return Err(InterpError::Yielded {
+                        resume_ip: self.process.ip,
+                    });
+                }
+                dreamvm_error::YieldingBifStep::Complete { result, reductions } => {
+                    self.process.charge_raw_reductions(reductions);
+                    match result {
+                        Ok(value) => self.process.x_regs[0] = value,
+                        Err(exception) => self.process.exception = Some(exception),
+                    }
+                }
+            }
+        }
+
         // Drain any exception that was stashed on the process before this slot
         // started (e.g. by `resume_completed_traps` when a trap future resolved
         // with Err). Route it through `raise_exception` so catch/try frames are
@@ -14261,6 +14312,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     None => self.trap_terminating_top_level(future),
                 }
             }
+            NativeOutcome::Yielding(continuation) => self.bif_yielding_step(continuation, true),
             NativeOutcome::AwaitMailbox(spec) => {
                 // A `-nifs`-declared BIF reached via a LOCAL call that awaits a
                 // mailbox message: same tail-return shape as the Trap arm above,
@@ -15013,6 +15065,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             NativeOutcome::Trap(_) => {
                 unreachable!("HO BIF resume hooks do not emit Trap")
+            }
+            NativeOutcome::Yielding(_) => {
+                unreachable!("HO BIF resume hooks do not emit CPU continuations")
             }
             NativeOutcome::AwaitMailbox(_) => {
                 unreachable!("HO BIF resume hooks do not emit AwaitMailbox")
@@ -16818,6 +16873,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(match self.dispatch_bif(bif_ref, &args) {
                 NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
+                NativeOutcome::Yielding(_) => {
+                    unreachable!("password-NIF BIFs do not yield CPU continuations")
+                }
                 NativeOutcome::Trap(_) => {
                     unreachable!("password-NIF BIFs are pure compute, never trap")
                 }
@@ -16975,6 +17033,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         Some(match self.dispatch_bif(bif_ref, &args) {
             NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
+            NativeOutcome::Yielding(_) => {
+                unreachable!("os_mon BIFs do not yield CPU continuations")
+            }
             NativeOutcome::Trap(_) => {
                 unreachable!("os_mon /proc-reader BIFs are synchronous, never trap")
             }
@@ -17099,6 +17160,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(match self.dispatch_bif(bif_ref, &args) {
                 NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
+                NativeOutcome::Yielding(continuation) => {
+                    self.bif_yielding_step(continuation, is_tail)
+                }
                 NativeOutcome::Trap(future) => {
                     let resume_ip = if is_tail {
                         // Tail call: pop the caller's frame; resume there.
@@ -17190,6 +17254,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let outcome = dispatch_process_bif_with_args(idx, self.process, ctx, &args);
             return Some(match outcome {
                 NativeOutcome::Return(value) => self.finish_intercept_value(value, is_tail),
+                NativeOutcome::Yielding(_) => {
+                    unreachable!("prim_file:list_dir/1 does not yield CPU continuations")
+                }
                 NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
                 NativeOutcome::Trap(_) => {
                     unreachable!("prim_file:list_dir/1 does not trap")
@@ -17782,6 +17849,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args = [socket_term.clone(), new_owner_term.clone()];
         let ret = match self.dispatch_bif(bif_ref, &args) {
             NativeOutcome::Return(v) => v,
+            NativeOutcome::Yielding(_) => {
+                unreachable!("gen_(tcp|udp):controlling_process/2 does not yield CPU continuations")
+            }
             NativeOutcome::Trap(_) => {
                 unreachable!("gen_(tcp|udp):controlling_process/2 is synchronous, never traps")
             }
@@ -18321,6 +18391,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         Some(match result {
             Ok(dreamvm_error::NativeOutcome::Return(v)) => self.finish_intercept_value(v, is_tail),
+            Ok(dreamvm_error::NativeOutcome::Yielding(_)) => {
+                unreachable!("port BIFs do not yield CPU continuations")
+            }
             Ok(dreamvm_error::NativeOutcome::Trap(future)) => {
                 // port_command traps on async write; park the process.
                 //
@@ -18409,6 +18482,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         Some(match result.outcome {
             dreamvm_error::NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
+            dreamvm_error::NativeOutcome::Yielding(_) => {
+                unreachable!("persistent_term BIFs do not yield CPU continuations")
+            }
             dreamvm_error::NativeOutcome::Trap(_) => {
                 unreachable!("persistent_term BIFs do not trap")
             }
@@ -18808,6 +18884,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             self.process.ip += 1;
                             Some(Ok(DispatchStep::Continue))
                         }
+                    }
+                    NativeOutcome::Yielding(continuation) => {
+                        Some(self.bif_yielding_step(continuation, is_tail))
                     }
                     NativeOutcome::Except(exc) => Some(Err(InterpError::Exception(exc))),
                     NativeOutcome::Trap(future) => {
@@ -20937,6 +21016,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         discard_pending_pdict_writes(self.process, ctx);
                         self.bif_trap_step(future, is_tail)
                     }
+                    NativeOutcome::Yielding(continuation) => {
+                        let ctx = self.proc_ctx.as_mut().expect("checked above");
+                        discard_pending_pdict_writes(self.process, ctx);
+                        self.bif_yielding_step(continuation, is_tail)
+                    }
                     NativeOutcome::AwaitMailbox(spec) => {
                         let ctx = self.proc_ctx.as_mut().expect("checked above");
                         discard_pending_pdict_writes(self.process, ctx);
@@ -21327,6 +21411,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.advance_after_intercept(is_tail)
             }
             NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
+            NativeOutcome::Yielding(continuation) => self.bif_yielding_step(continuation, is_tail),
             NativeOutcome::AwaitMailbox(spec) => self.bif_await_mailbox_step(spec, is_tail),
             NativeOutcome::ApplyFunCall { cont } => self.bif_apply_fun_call_step(cont, is_tail),
             NativeOutcome::Except(exc) => Err(InterpError::Exception(
@@ -21462,6 +21547,47 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             None => self.trap_terminating_top_level(future),
         }
+    }
+
+    /// A native CPU operation completed one bounded slice and has more work.
+    /// Install its owned continuation on this process, move the call site to
+    /// the same eventual return position as a trapping BIF, then yield without
+    /// parking. The scheduler therefore re-enqueues it as ordinary runnable
+    /// work and another process can use the next turn.
+    fn bif_yielding_step(
+        &mut self,
+        continuation: Box<dyn dreamvm_error::YieldingBifContinuation>,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        debug_assert!(self.process.yielding_bif.is_none());
+        self.process.yielding_bif = Some(continuation);
+
+        if !is_tail {
+            self.process.ip += 1;
+        } else {
+            match self.process.call_stack.pop() {
+                Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
+                    self.process.call_stack.push(frame);
+                    self.process.resume_via_sentinel_return = true;
+                }
+                Some(frame) => {
+                    self.process.y_top = frame.caller_y_top;
+                    self.process.ip = frame.return_ip;
+                    if let Some(cm) = frame.return_module {
+                        self.cur_module = cm;
+                    }
+                }
+                None if self.process.pending_apply_fun.is_empty() => {
+                    self.process.terminate_on_resume = true;
+                }
+                None => self.process.resume_via_sentinel_return = true,
+            }
+        }
+
+        self.save_dispatch_module();
+        Err(InterpError::Yielded {
+            resume_ip: self.process.ip,
+        })
     }
 
     /// A BIF / process-BIF returned `ApplyFunCall { cont }`: non-tail emits the
@@ -21641,6 +21767,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             }
             Ok(NativeOutcome::Trap(_)) => unreachable!("lists/maps/ETS HO BIFs do not trap"),
+            Ok(NativeOutcome::Yielding(_)) => {
+                unreachable!("lists/maps/ETS HO BIFs do not yield CPU continuations")
+            }
             Ok(NativeOutcome::AwaitMailbox(_)) => {
                 unreachable!("lists/maps/ETS HO BIFs do not await")
             }
@@ -22633,6 +22762,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            NativeOutcome::Yielding(_) => {
+                unreachable!("yielding native calls use call_ext, not a gc_bif opcode destination")
+            }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
                 // gc_bif2 dispatches pure BIFs; no HO BIF emits ApplyFunCall
@@ -22714,6 +22846,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            NativeOutcome::Yielding(_) => {
+                unreachable!("yielding native calls use call_ext, not a gc_bif opcode destination")
+            }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
@@ -22777,6 +22912,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     resume_ip: self.process.ip + 1,
                     future: DebugFuture(future),
                 });
+            }
+            NativeOutcome::Yielding(_) => {
+                unreachable!("yielding native calls use call_ext, not a gc_bif opcode destination")
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
@@ -22885,6 +23023,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            NativeOutcome::Yielding(_) => {
+                unreachable!("yielding native calls use call_ext, not a bif opcode destination")
+            }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
@@ -22954,6 +23095,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
+            NativeOutcome::Yielding(_) => {
+                unreachable!("yielding native calls use call_ext, not a bif opcode destination")
+            }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
@@ -23005,6 +23149,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     resume_ip: self.process.ip + 1,
                     future: DebugFuture(future),
                 });
+            }
+            NativeOutcome::Yielding(_) => {
+                unreachable!("yielding native calls use call_ext, not a bif opcode destination")
             }
             NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
             NativeOutcome::ApplyFunCall { cont } => {
@@ -23350,6 +23497,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         future: DebugFuture(future),
                     });
                 }
+                NativeOutcome::Yielding(_) => {
+                    unreachable!("zero-arity bif opcodes cannot target bulk yielding native calls")
+                }
                 NativeOutcome::AwaitMailbox(spec) => return Err(self.await_mailbox_nontail(spec)),
                 NativeOutcome::ApplyFunCall { cont } => {
                     return Err(InterpError::ApplyFunRequested {
@@ -23385,6 +23535,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             resume_ip: self.process.ip + 1,
                             future: DebugFuture(future),
                         });
+                    }
+                    NativeOutcome::Yielding(_) => {
+                        unreachable!("process-aware Bif0 bodies do not yield CPU continuations")
                     }
                     NativeOutcome::AwaitMailbox(spec) => {
                         discard_pending_pdict_writes(self.process, ctx);

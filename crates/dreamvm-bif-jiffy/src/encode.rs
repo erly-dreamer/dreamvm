@@ -1,8 +1,9 @@
 //! `jiffy:encode/1,2` -- Erlang term (EJSON) to JSON iodata.
 //!
-//! Borrows the term through `ReprView` and writes JSON bytes into a buffer,
-//! honouring the active [`EncodeOptions`]. A bespoke writer (rather than routing
-//! through `serde_json::Value`) is required to reproduce jiffy faithfully:
+//! Writes EJSON terms directly into a byte buffer under the active
+//! [`EncodeOptions`]. A small explicit task stack keeps container traversal
+//! resumable without first building a `serde_json::Value` tree. This is needed
+//! both for scheduler fairness and for jiffy-compatible behavior:
 //!
 //! - the EJSON object form `{[{K, V}, ...]}` (order-preserving, duplicate keys);
 //! - lenient key stringification (integer / float keys -> `"123"` / `"1.5"`);
@@ -12,26 +13,27 @@
 //!
 //! All option behaviours below are verified against the pinned jiffy 2.0.1 NIF.
 //!
-//! ## Why borrow, not consume
+//! ## Continuation ownership
 //!
-//! Serialising a term is a read-only walk, so the encoder inspects each node
-//! through [`Term::view`] and never takes ownership. Consuming the term
-//! (`into_repr_owned`) deep-clones every boxed subterm when the input is shared
-//! (the caller keeps the document alive across iterations, so its refcount is
-//! `>= 2`) -- that clone churn was the dominant encode cost. Containers are
-//! streamed straight to the output buffer instead of being materialised as an
-//! intermediate `Vec<Term>` / `Vec<(Term, Term)>` first.
+//! The continuation owns every term it needs after a yield and exposes those
+//! terms to the collector as roots. Each resume writes at most one configured
+//! byte slice, reports reductions for work already completed, and either yields
+//! or returns the final binary or exception. Scalar strings and `{json, IoData}`
+//! splices remain indivisible writes, matching jiffy's outer-loop accounting.
 //!
 //! ## Residual: float formatting
 //!
 //! Floats are formatted via `serde_json` (ryu). jiffy uses its own ryu variant
 //! and differs on some values (`1.0e10` vs `10000000000.0`, `-0.0` vs `0.0`).
 //! Both are valid JSON for the same number; matching jiffy byte-for-byte would
-//! require porting jiffy's float formatter and is out of scope here.
+//! require porting jiffy's float formatter and remains a compatibility residual.
 
 use std::io::Write as _;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{
+    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
+    extra_reductions::charge_extra_reductions,
+};
 use dreamvm_term::{ReprView, Term};
 
 use crate::jiffy_error;
@@ -51,26 +53,346 @@ pub fn encode_default(term: Term) -> Result<Term, Exception> {
 
 /// Encode under the given options (`jiffy:encode/2`).
 pub fn encode_with(term: Term, opts: &EncodeOptions) -> Result<Term, Exception> {
-    let mut enc = Encoder {
-        // A modest starting capacity skips the first handful of tiny doubling
-        // reallocations; larger documents still grow, but from a warmer base.
-        out: Vec::with_capacity(128),
-        opts,
-    };
-    enc.write_value(&term, 0)?;
-    Ok(Term::binary(enc.out))
+    let mut continuation = EncodeContinuation::new(term, opts.clone());
+    loop {
+        match continuation.resume() {
+            YieldingBifStep::Yielded { .. } => {}
+            YieldingBifStep::Complete { result, .. } => return result,
+        }
+    }
+}
+
+/// Start a scheduler-cooperative encode and run its first slice immediately.
+/// Completed work is reported through the existing post-body accounting cell;
+/// an unfinished encoder is handed to the interpreter as owned process state.
+pub fn start(term: Term, opts: EncodeOptions) -> NativeOutcome {
+    let mut continuation = Box::new(EncodeContinuation::new(term, opts));
+    match continuation.resume() {
+        YieldingBifStep::Yielded { reductions } => {
+            charge_extra_reductions(reductions);
+            NativeOutcome::Yielding(continuation)
+        }
+        YieldingBifStep::Complete { result, reductions } => {
+            charge_extra_reductions(reductions);
+            match result {
+                Ok(value) => NativeOutcome::Return(value),
+                Err(exception) => NativeOutcome::Except(exception),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Encoder
 // ---------------------------------------------------------------------------
 
-struct Encoder<'a> {
-    out: Vec<u8>,
-    opts: &'a EncodeOptions,
+enum EncodeTask {
+    Value {
+        term: Term,
+        indent: usize,
+    },
+    ArrayTail {
+        tail: Term,
+        indent: usize,
+    },
+    CloseArray {
+        indent: usize,
+    },
+    EjsonObjectTail {
+        list: Term,
+        indent: usize,
+        first: bool,
+    },
+    ObjectPairs {
+        pairs: Vec<(Term, Term)>,
+        next: usize,
+        indent: usize,
+    },
+    CloseObject {
+        indent: usize,
+    },
 }
 
-impl Encoder<'_> {
+impl EncodeTask {
+    fn root_count(&self) -> usize {
+        match self {
+            Self::Value { .. } | Self::ArrayTail { .. } | Self::EjsonObjectTail { .. } => 1,
+            Self::ObjectPairs { pairs, .. } => pairs.len() * 2,
+            Self::CloseArray { .. } | Self::CloseObject { .. } => 0,
+        }
+    }
+
+    fn roots_mut<'a>(&'a mut self, roots: &mut Vec<&'a mut Term>) {
+        match self {
+            Self::Value { term, .. } => roots.push(term),
+            Self::ArrayTail { tail, .. } => roots.push(tail),
+            Self::EjsonObjectTail { list, .. } => roots.push(list),
+            Self::ObjectPairs { pairs, .. } => {
+                for (key, value) in pairs {
+                    roots.push(key);
+                    roots.push(value);
+                }
+            }
+            Self::CloseArray { .. } | Self::CloseObject { .. } => {}
+        }
+    }
+}
+
+struct EncodeContinuation {
+    encoder: Encoder,
+    tasks: Vec<EncodeTask>,
+}
+
+impl EncodeContinuation {
+    fn new(term: Term, opts: EncodeOptions) -> Self {
+        Self {
+            encoder: Encoder {
+                out: Vec::with_capacity(128),
+                opts,
+            },
+            tasks: vec![EncodeTask::Value { term, indent: 0 }],
+        }
+    }
+
+    fn reductions_for(&self, bytes: usize) -> u32 {
+        let per_red = self.encoder.opts.bytes_per_red.max(1) as usize;
+        bytes
+            .div_ceil(per_red)
+            .clamp(1, 4_000)
+            .try_into()
+            .expect("bounded to one scheduler slice")
+    }
+
+    fn run_task(&mut self, task: EncodeTask) -> Result<(), Exception> {
+        match task {
+            EncodeTask::Value { term, indent } => match term.view() {
+                ReprView::Cons(head, tail) => {
+                    let head = head.clone();
+                    let tail = tail.clone();
+                    self.encoder.out.push(b'[');
+                    if self.encoder.opts.pretty {
+                        self.encoder.out.push(b'\n');
+                        self.encoder.write_indent(indent + 1);
+                    }
+                    self.tasks.push(EncodeTask::CloseArray { indent });
+                    self.tasks.push(EncodeTask::ArrayTail { tail, indent });
+                    self.tasks.push(EncodeTask::Value {
+                        term: head,
+                        indent: indent + 1,
+                    });
+                    Ok(())
+                }
+                ReprView::Tuple(items) if items.len() == 1 => {
+                    let list = items[0].clone();
+                    if matches!(list.view(), ReprView::Nil) {
+                        self.encoder.write_empty_object(indent);
+                    } else {
+                        self.encoder.out.push(b'{');
+                        self.tasks.push(EncodeTask::CloseObject { indent });
+                        self.tasks.push(EncodeTask::EjsonObjectTail {
+                            list,
+                            indent,
+                            first: true,
+                        });
+                    }
+                    Ok(())
+                }
+                ReprView::Map(map) => {
+                    let pairs = map.as_slice().to_vec();
+                    self.start_object_pairs(pairs, indent)
+                }
+                ReprView::HamtMap(map) => {
+                    let mut pairs: Vec<(Term, Term)> = map
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect();
+                    pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+                    self.start_object_pairs(pairs, indent)
+                }
+                // Scalar values, empty lists, and `{json, IoData}` use the
+                // established byte writer. Container cases above never enter
+                // its recursive branches.
+                _ => self.encoder.write_value(&term, indent),
+            },
+            EncodeTask::ArrayTail { tail, indent } => match tail.view() {
+                ReprView::Nil => Ok(()),
+                ReprView::Cons(head, next) => {
+                    let head = head.clone();
+                    let next = next.clone();
+                    self.encoder.out.push(b',');
+                    if self.encoder.opts.pretty {
+                        self.encoder.out.push(b'\n');
+                        self.encoder.write_indent(indent + 1);
+                    }
+                    self.tasks
+                        .push(EncodeTask::ArrayTail { tail: next, indent });
+                    self.tasks.push(EncodeTask::Value {
+                        term: head,
+                        indent: indent + 1,
+                    });
+                    Ok(())
+                }
+                _ => Ok(()),
+            },
+            EncodeTask::CloseArray { indent } => {
+                if self.encoder.opts.pretty {
+                    self.encoder.out.push(b'\n');
+                    self.encoder.write_indent(indent);
+                }
+                self.encoder.out.push(b']');
+                Ok(())
+            }
+            EncodeTask::EjsonObjectTail {
+                list,
+                indent,
+                first,
+            } => match list.view() {
+                ReprView::Nil => Ok(()),
+                ReprView::Cons(member, next) => {
+                    let next = next.clone();
+                    let (key, value) = match member.view() {
+                        ReprView::Tuple(items) if items.len() == 2 => {
+                            (items[0].clone(), items[1].clone())
+                        }
+                        ReprView::Tuple(items) => {
+                            return Err(jiffy_error::invalid_object_member_arity(Term::tuple(
+                                items.to_vec(),
+                            )));
+                        }
+                        _ => return Err(jiffy_error::invalid_object_member(member.clone())),
+                    };
+                    self.write_member_prefix_and_key(&key, indent, !first)?;
+                    self.tasks.push(EncodeTask::EjsonObjectTail {
+                        list: next,
+                        indent,
+                        first: false,
+                    });
+                    self.tasks.push(EncodeTask::Value {
+                        term: value,
+                        indent: indent + 1,
+                    });
+                    Ok(())
+                }
+                _ => Err(jiffy_error::invalid_ejson(list.clone())),
+            },
+            EncodeTask::ObjectPairs {
+                pairs,
+                next,
+                indent,
+            } => {
+                if next >= pairs.len() {
+                    return Ok(());
+                }
+                let key = pairs[next].0.clone();
+                let value = pairs[next].1.clone();
+                self.write_member_prefix_and_key(&key, indent, next != 0)?;
+                self.tasks.push(EncodeTask::ObjectPairs {
+                    pairs,
+                    next: next + 1,
+                    indent,
+                });
+                self.tasks.push(EncodeTask::Value {
+                    term: value,
+                    indent: indent + 1,
+                });
+                Ok(())
+            }
+            EncodeTask::CloseObject { indent } => {
+                self.encoder.write_object_close(indent);
+                Ok(())
+            }
+        }
+    }
+
+    fn start_object_pairs(
+        &mut self,
+        pairs: Vec<(Term, Term)>,
+        indent: usize,
+    ) -> Result<(), Exception> {
+        if pairs.is_empty() {
+            self.encoder.write_empty_object(indent);
+        } else {
+            self.encoder.out.push(b'{');
+            self.tasks.push(EncodeTask::CloseObject { indent });
+            self.tasks.push(EncodeTask::ObjectPairs {
+                pairs,
+                next: 0,
+                indent,
+            });
+        }
+        Ok(())
+    }
+
+    fn write_member_prefix_and_key(
+        &mut self,
+        key: &Term,
+        indent: usize,
+        comma: bool,
+    ) -> Result<(), Exception> {
+        if comma {
+            self.encoder.out.push(b',');
+        }
+        if self.encoder.opts.pretty {
+            self.encoder.out.push(b'\n');
+            self.encoder.write_indent(indent + 1);
+        }
+        self.encoder.write_object_key(key)?;
+        if self.encoder.opts.pretty {
+            self.encoder.out.extend_from_slice(b" : ");
+        } else {
+            self.encoder.out.push(b':');
+        }
+        Ok(())
+    }
+}
+
+impl YieldingBifContinuation for EncodeContinuation {
+    fn resume(&mut self) -> YieldingBifStep {
+        let start = self.encoder.out.len();
+        let slice_bytes = (self.encoder.opts.bytes_per_red as usize).saturating_mul(4_000);
+
+        while let Some(task) = self.tasks.pop() {
+            if let Err(exception) = self.run_task(task) {
+                let reductions = self.reductions_for(self.encoder.out.len() - start);
+                self.tasks.clear();
+                return YieldingBifStep::Complete {
+                    result: Err(exception),
+                    reductions,
+                };
+            }
+            if self.encoder.out.len() - start >= slice_bytes && !self.tasks.is_empty() {
+                return YieldingBifStep::Yielded {
+                    reductions: self.reductions_for(self.encoder.out.len() - start),
+                };
+            }
+        }
+
+        let reductions = self.reductions_for(self.encoder.out.len() - start);
+        YieldingBifStep::Complete {
+            result: Ok(Term::binary(std::mem::take(&mut self.encoder.out))),
+            reductions,
+        }
+    }
+
+    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        let mut roots = Vec::with_capacity(self.term_root_count());
+        for task in &mut self.tasks {
+            task.roots_mut(&mut roots);
+        }
+        Box::new(roots.into_iter())
+    }
+
+    fn term_root_count(&self) -> usize {
+        self.tasks.iter().map(EncodeTask::root_count).sum()
+    }
+}
+
+struct Encoder {
+    out: Vec<u8>,
+    opts: EncodeOptions,
+}
+
+impl Encoder {
     /// Write any EJSON value at the given indent level (level is only used in
     /// `pretty` mode).
     fn write_value(&mut self, term: &Term, indent: usize) -> Result<(), Exception> {

@@ -47,9 +47,9 @@
 //! - **Float formatting.** Floats go through serde_json (ryu); jiffy's own ryu
 //!   differs on some values (`1.0e10` vs `10000000000.0`). Both are valid JSON
 //!   for the same number.
-//! - **Scheduling controls.** `{bytes_per_red, N}` and `{bytes_per_iter, N}`
-//!   are validated but do not split work into resumable chunks. Encode and
-//!   decode currently charge a fixed ten-reduction cost.
+//! - **Decode scheduling.** Decode validates `{bytes_per_red, N}` and
+//!   `{bytes_per_iter, N}`, but does not yet split parsing into resumable
+//!   slices. Encode does: it yields between bounded output-producing slices.
 //!
 //! ## Layer
 //!
@@ -97,9 +97,16 @@ pub use encode::ENCODE_COST;
 ///
 /// ## Options
 ///
-/// The option-bearing variant is `jiffy:encode/2` (see [`bif_encode2`]).
+/// The option-bearing variant is `jiffy:encode/2` (see
+/// [`bif_encode2_dispatch`]).
 #[dreamvm_bif_macro::bif(module = "jiffy", name = "encode", arity = 1, cost = 10)]
-pub fn bif_encode(term: Term) -> Result<Term, Exception> {
+pub fn bif_encode_dispatch(term: Term) -> Result<dreamvm_error::NativeOutcome, Exception> {
+    Ok(encode::start(term, options::EncodeOptions::default()))
+}
+
+/// Synchronous encode helper used by direct Rust callers and the differential
+/// oracle. Scheduled BEAM calls use `bif_encode_dispatch` so they can yield.
+pub fn bif_encode_inner(term: Term) -> Result<Term, Exception> {
     encode::encode_default(term)
 }
 
@@ -112,11 +119,20 @@ pub fn bif_encode(term: Term) -> Result<Term, Exception> {
 /// ## Options (jiffy 2.0.1)
 ///
 /// `uescape`, `pretty`, `force_utf8`, `use_nil`, `escape_forward_slashes`, and
-/// the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls (accepted
-/// and ignored -- DREAM does not chunk the work into reductions). An
-/// unrecognised option raises `error:badarg`. See `crate::options`.
+/// the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls. Encode
+/// yields between slices using the same 4,000-reduction iteration size as
+/// jiffy. An unrecognised option raises `error:badarg`. See `crate::options`.
 #[dreamvm_bif_macro::bif(module = "jiffy", name = "encode", arity = 2, cost = 10)]
-pub fn bif_encode2(term: Term, opts: Term) -> Result<Term, Exception> {
+pub fn bif_encode2_dispatch(
+    term: Term,
+    opts: Term,
+) -> Result<dreamvm_error::NativeOutcome, Exception> {
+    let opts = options::parse_encode_options(opts)?;
+    Ok(encode::start(term, opts))
+}
+
+/// Synchronous option-bearing encode helper for direct Rust callers.
+pub fn bif_encode2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
     let opts = options::parse_encode_options(opts)?;
     encode::encode_with(term, &opts)
 }
@@ -164,7 +180,9 @@ pub fn bif_decode(term: Term) -> Result<Term, Exception> {
 /// `return_maps`, `use_nil`, `{null_term, Term}`, `return_trailer`,
 /// `dedupe_keys`, `copy_strings` (accepted; no observable effect for DREAM),
 /// and the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls. An
-/// unrecognised option raises `error:badarg`. See `crate::options`.
+/// unrecognised option raises `error:badarg`. The scheduling controls are
+/// validated, but decode does not yet yield between parser slices. See
+/// `crate::options`.
 #[dreamvm_bif_macro::bif(module = "jiffy", name = "decode", arity = 2, cost = 10)]
 pub fn bif_decode2(term: Term, opts: Term) -> Result<Term, Exception> {
     let opts = options::parse_decode_options(opts)?;
@@ -207,14 +225,14 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         function: "encode",
         arity: 1,
         cost: ENCODE_COST,
-        func: bif_encode_shim,
+        func: bif_encode_dispatch_shim,
     },
     BifEntry {
         module: "jiffy",
         function: "encode",
         arity: 2,
         cost: ENCODE_COST,
-        func: bif_encode2_shim,
+        func: bif_encode2_dispatch_shim,
     },
     BifEntry {
         module: "jiffy",
@@ -234,10 +252,13 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_error::Exception;
+    use dreamvm_error::{Exception, NativeOutcome};
     use dreamvm_term::{ReprOwned, ReprView, Term};
 
-    use super::{bif_decode_inner, bif_decode2_inner, bif_encode_inner, bif_encode2_inner};
+    use super::{
+        bif_decode_inner, bif_decode2_inner, bif_encode_inner, bif_encode2_dispatch_inner,
+        bif_encode2_inner,
+    };
 
     // -----------------------------------------------------------------------
     // Helpers
@@ -290,6 +311,12 @@ mod tests {
     /// `jiffy:encode/2`.
     fn encode2(term: Term, options: Term) -> Result<Term, Exception> {
         bif_encode2_inner(term, options)
+    }
+
+    fn encode2_outcome(term: Term, options: Term) -> NativeOutcome {
+        let outcome = bif_encode2_dispatch_inner(term, options).expect("valid encode options");
+        let _ = dreamvm_error::extra_reductions::take_extra_reductions();
+        outcome
     }
 
     fn expect_binary(t: Term) -> Vec<u8> {
@@ -1349,6 +1376,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(json_str(got), "[1,2]");
+    }
+
+    #[test]
+    fn encode_scheduling_options_control_real_slice_boundaries() {
+        let document = list((0..5_000).map(|_| binary(b"x")).collect());
+
+        assert!(matches!(
+            encode2_outcome(
+                document.clone(),
+                opts(vec![opt_tuple("bytes_per_red", Term::from(1i64))]),
+            ),
+            NativeOutcome::Yielding(_)
+        ));
+        assert!(matches!(
+            encode2_outcome(
+                document.clone(),
+                opts(vec![opt_tuple("bytes_per_iter", Term::from(4_000i64))]),
+            ),
+            NativeOutcome::Yielding(_)
+        ));
+        assert!(matches!(
+            encode2_outcome(
+                document,
+                opts(vec![opt_tuple("bytes_per_red", Term::from(100i64))]),
+            ),
+            NativeOutcome::Return(_)
+        ));
+    }
+
+    #[test]
+    fn last_encode_scheduling_option_wins() {
+        let document = list((0..5_000).map(|_| binary(b"x")).collect());
+        let outcome = encode2_outcome(
+            document.clone(),
+            opts(vec![
+                opt_tuple("bytes_per_red", Term::from(1i64)),
+                opt_tuple("bytes_per_red", Term::from(100i64)),
+            ]),
+        );
+        assert!(matches!(outcome, NativeOutcome::Return(_)));
+
+        let outcome = encode2_outcome(
+            document,
+            opts(vec![
+                opt_tuple("bytes_per_red", Term::from(100i64)),
+                opt_tuple("bytes_per_red", Term::from(0i64)),
+            ]),
+        );
+        assert!(matches!(outcome, NativeOutcome::Yielding(_)));
     }
 
     // -- decode/2 round-trip through EJSON encode ---------------------------

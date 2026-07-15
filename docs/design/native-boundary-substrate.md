@@ -44,6 +44,8 @@ it is not an application-facing result type.
     |
     +-- async trap ----> Process.pending_trap --> resume bytecode
     |
+    +-- CPU yield -----> ProcessImpl continuation -> runnable next turn
+    |
     +-- mailbox await -> Process.mailbox_await -> resume specialist
 
 native process body
@@ -89,11 +91,12 @@ process home.
 
 ## The internal outcome protocol
 
-`NativeOutcome` lives in `dreamvm-error` and has five runtime cases:
+`NativeOutcome` lives in `dreamvm-error` and has six runtime cases:
 
 - `Return(Term)` completes normally.
 - `Except(Exception)` raises in the caller.
 - `Trap(Future)` parks the process until asynchronous work completes.
+- `Yielding(Continuation)` keeps bounded CPU work runnable across turns.
 - `AwaitMailbox(MailboxAwait)` installs a reference-shaped selective receive.
 - `ApplyFunCall` transfers a higher-order BIF continuation back to the normal
   dispatch loop.
@@ -103,9 +106,30 @@ state. Its manual `Debug` and equality implementations avoid inventing an
 identity for that future.
 
 Ordinary BIF authors return the type accepted by `#[bif]`; the generated shim
-folds values and exceptions into this protocol. Trap helpers and the
-in-scheduler specialist construct the asynchronous cases. Application code
-does not exhaustively match `NativeOutcome`.
+folds values and exceptions into this protocol. Runtime BIF implementations
+construct the resumable cases when needed. Application code does not
+exhaustively match `NativeOutcome`.
+
+## CPU-yielding BIFs
+
+An unbounded native loop cannot become fair by charging reductions only after
+it returns. `YieldingBifContinuation` gives such a BIF explicit owned state and
+a bounded `resume` operation. Each step reports the reductions for work it has
+already completed and either yields again or finishes with a term or exception.
+
+The interpreter retains this state on `ProcessImpl` and resumes one step at
+slot entry. An unfinished step uses the ordinary runnable yield path, so sibling
+processes can run; it does not park in `TrapWaiting`. The scheduler includes
+every term returned by `term_roots_mut` in the process's collector roots. Call,
+tail-call, exception, and spawned-BIF control flow all converge on the same
+resume path. A task with an installed continuation is temporarily pinned to its
+scheduler because the owned state may contain process-arena terms and is not
+`Send`; normal migration resumes when the operation completes.
+
+`jiffy:encode/1,2` is the first producer. Its explicit encoder stack slices by
+output bytes according to jiffy's `bytes_per_red` contract. Decode remains a
+known residual because its parser and precise error locator still run as one
+synchronous operation.
 
 ## Asynchronous BIF traps
 
@@ -293,6 +317,8 @@ Changes to this boundary must preserve the following properties:
 - Selective receive runs fixed reference matching, not user code, in the
   scheduler path.
 - Values retained across a park are detached or registered as GC roots.
+- CPU continuations charge completed slices, stay runnable, and enumerate all
+  retained terms as GC roots.
 - Native panics become process failures when unwinding is possible.
 - Every application-facing API is exported through `dreamvm-native`; runtime
   protocol types remain internal even when Rust visibility must be broader.

@@ -130,6 +130,7 @@ fn dispatch_add_returns_correct_result() {
         NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        NativeOutcome::Yielding(_) => unreachable!("arithmetic BIFs do not yield CPU work"),
         NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
@@ -152,6 +153,7 @@ fn dispatch_sub_returns_correct_result() {
         NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
+        NativeOutcome::Yielding(_) => unreachable!("arithmetic BIFs do not yield CPU work"),
         NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }

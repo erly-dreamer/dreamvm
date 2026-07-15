@@ -1053,6 +1053,18 @@ mod shims_impl {
                 }
                 1
             }
+            NativeOutcome::Yielding(continuation) => {
+                // CPU continuations are process-owned and cannot cross this C
+                // ABI. Real yielding BIF calls are call_ext and deopt before a
+                // shim is entered; keep this defense-in-depth path symmetric
+                // with Trap for a future lowering mistake.
+                drop(continuation);
+                // SAFETY: frame is valid.
+                unsafe {
+                    (*frame).status = JITFRAME_DEOPT;
+                }
+                1
+            }
             NativeOutcome::AwaitMailbox(spec) => {
                 // Like Trap (above): a JIT'd shim cannot carry the mailbox-await
                 // state across the C ABI, so DEOPT to the interpreter, whose
@@ -1130,6 +1142,14 @@ mod shims_impl {
                 // `bif_may_trap`; this is defense-in-depth converting a would-be
                 // panic into a safe degrade.
                 drop(future);
+                // SAFETY: frame is valid.
+                unsafe {
+                    (*frame).status = JITFRAME_DEOPT;
+                }
+                1
+            }
+            NativeOutcome::Yielding(continuation) => {
+                drop(continuation);
                 // SAFETY: frame is valid.
                 unsafe {
                     (*frame).status = JITFRAME_DEOPT;

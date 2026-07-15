@@ -453,6 +453,8 @@ impl BifTable {
                 | ("erlang", "suspend_process", 1)
                 | ("erlang", "resume_process", 1)
                 | ("erts_internal", "suspend_process", 2)
+                | ("jiffy", "encode", 1)
+                | ("jiffy", "encode", 2)
         )
     }
 

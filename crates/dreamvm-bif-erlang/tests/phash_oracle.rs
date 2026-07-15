@@ -99,6 +99,9 @@ fn phash(t: &Term, range: i64) -> i64 {
         dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!("phash/2 is non-trapping")
         }
+        dreamvm_error::NativeOutcome::Yielding(_) => {
+            unreachable!("phash/2 does not yield CPU continuations")
+        }
         dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("phash/2 is not an HO BIF")
         }

@@ -35,6 +35,11 @@ use super::helpers::{
 };
 use crate::{NoprocReply, Priority, Scheduler, Task};
 
+enum SpawnTargetBifDispatch {
+    Complete(ExitReason),
+    Yielding(Box<dyn dreamvm_error::YieldingBifContinuation>),
+}
+
 impl Scheduler {
     /// Enforce queue backstops for fiber process homes before their poller can
     /// consume a delivery. Fibers do not pass through the ordinary bytecode
@@ -2030,6 +2035,19 @@ impl Scheduler {
     /// either the old home and forwards on miss or the new home directly.
     fn pack_and_route_migration(&mut self, pid: DreamPid, dest_home: usize) {
         let key = pid.inner().clone();
+        // CPU continuations may retain process-arena terms through the internal
+        // non-Send continuation trait. Keep that task on its current scheduler
+        // until the continuation completes; it remains runnable and can be
+        // stolen normally afterward. This check must happen before either the
+        // lifecycle record or task is removed.
+        if self
+            .pool
+            .get_task(&key)
+            .is_some_and(|task| task.interp.yielding_bif.is_some())
+        {
+            self.requeue_declined_steal(&key);
+            return;
+        }
         // Pack the lifecycle record (eligibility-checked inside pack_for_migration).
         // None here means the pid is absent (already gone -- nothing to restore) or
         // ineligible (`is_migratable` false: system / trap / mid-introspect). For an
@@ -6858,21 +6876,30 @@ impl Scheduler {
                     // `nif_error` stub (exiting `{undefined, ...}`), because the
                     // BIF intercept normally fires at the `call_ext` *call site*
                     // and the spawn-intent path jumps *into* the body. So
-                    // intercept a synchronous registered BIF here, mirroring the
+                    // intercept a registered BIF here, mirroring the
                     // `op_call_ext` precedence (native BIF wins over the autoloaded
-                    // stub). Only the synchronous `Term`/`Exception` result is
-                    // handled; a `Trap`/HO return (none of the spawn-as-BIF cases)
-                    // falls through to the bytecode path. The module/function are
+                    // stub). Immediate results terminate the child; a CPU-yielding
+                    // result becomes ordinary task state and resumes across slots.
+                    // Async and higher-order spawn targets remain a documented
+                    // residual. The module/function are
                     // gated on the BIF tables, so a user `M:F/A` that shares a
                     // BIF's name is never mis-dispatched (it is not registered).
-                    if let Some(reason) = self.dispatch_spawn_target_bif(
+                    let mut yielding_spawn_bif = None;
+                    if let Some(outcome) = self.dispatch_spawn_target_bif(
                         &pid,
                         &intent_module,
                         &intent_function,
                         &intent_args,
                     ) {
-                        self.terminate_process_immediately(&pid, reason);
-                        continue;
+                        match outcome {
+                            SpawnTargetBifDispatch::Complete(reason) => {
+                                self.terminate_process_immediately(&pid, reason);
+                                continue;
+                            }
+                            SpawnTargetBifDispatch::Yielding(continuation) => {
+                                yielding_spawn_bif = Some(continuation);
+                            }
+                        }
                     }
 
                     // Autoload the target module from the code path if it is not
@@ -6916,11 +6943,20 @@ impl Scheduler {
                     };
 
                     // Resolve the entry IP by function name + arity.
-                    let entry_ip = module
-                        .functions
-                        .iter()
-                        .find(|f| f.name == intent_function && f.arity == arity)
-                        .and_then(|f| module.label_offsets.get(&f.entry).copied());
+                    let entry_ip = if yielding_spawn_bif.is_some() {
+                        // A CPU continuation resumes in the slot-entry prelude
+                        // and either yields again or terminates the child. It
+                        // never enters the native module's nif_error stub; zero
+                        // is only a valid bookkeeping anchor for trace/module
+                        // ownership while the continuation is in flight.
+                        Some(0)
+                    } else {
+                        module
+                            .functions
+                            .iter()
+                            .find(|f| f.name == intent_function && f.arity == arity)
+                            .and_then(|f| module.label_offsets.get(&f.entry).copied())
+                    };
 
                     let entry_ip = match entry_ip {
                         Some(ip) => ip,
@@ -6970,6 +7006,13 @@ impl Scheduler {
                     let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term.clone());
                     interp.set_args(&intent_args);
                     interp.ip = entry_ip;
+                    if let Some(continuation) = yielding_spawn_bif {
+                        interp.yielding_bif = Some(continuation);
+                        // spawn(M,F,A) discards the BIF value and exits normal
+                        // once the final slice completes. An exception clears
+                        // this one-shot in the ordinary slot-entry unwind path.
+                        interp.terminate_on_resume = true;
+                    }
 
                     // Clone the MFA atoms for initial_call BEFORE moving into Task.
                     let initial_call_mfa = (intent_module.clone(), intent_function.clone(), arity);
@@ -7266,16 +7309,16 @@ impl Scheduler {
         (undef, stacktrace)
     }
 
-    /// Dispatch a spawn-target MFA that is a registered synchronous native BIF,
-    /// returning the child's `ExitReason` -- or `None` if `M:F/arity` is not a
-    /// BIF (so the caller resolves the bytecode entry as usual).
+    /// Dispatch a spawn-target MFA that is a registered native BIF, returning
+    /// its immediate exit reason or CPU continuation. Returns `None` when
+    /// `M:F/arity` is not a BIF so the caller resolves bytecode as usual.
     ///
     /// Mirrors OTP's `spawn_init({M,F,A}) -> apply(M, F, A)`: a process whose
     /// initial call is a BIF runs the BIF and exits (the return value is
     /// discarded). On success -> `Normal`; on a raised exception -> the
-    /// OTP-faithful crash reason for the class. Only synchronous (`Term` /
-    /// `Exception`) BIF results are handled; a `Trap`/HO return falls through to
-    /// the bytecode path (none of the spawn-as-BIF call sites trap).
+    /// OTP-faithful crash reason for the class. A CPU-yielding result is retained
+    /// on the child's interpreter task and driven through the ordinary runnable
+    /// continuation path.
     ///
     /// The process-BIF table (`wants_process` BIFs like `erlang:node/0`,
     /// `erlang:self/0`) is checked first because those are the common spawn-as-BIF
@@ -7288,7 +7331,7 @@ impl Scheduler {
         module: &AtomIndex,
         function: &AtomIndex,
         args: &[Term],
-    ) -> Option<ExitReason> {
+    ) -> Option<SpawnTargetBifDispatch> {
         let mod_name = module.atom().as_str();
         let fun_name = function.atom().as_str();
         let arity = args.len() as u32;
@@ -7317,7 +7360,14 @@ impl Scheduler {
                 pid,
                 dreamvm_error::extra_reductions::take_extra_reductions(),
             );
-            return Some(self.spawn_target_bif_exit_reason(result));
+            return Some(match result {
+                dreamvm_error::NativeOutcome::Yielding(continuation) => {
+                    SpawnTargetBifDispatch::Yielding(continuation)
+                }
+                result => SpawnTargetBifDispatch::Complete(
+                    self.spawn_target_bif_exit_reason(result),
+                ),
+            });
         }
 
         // Context-free BIF (no ProcessTable). Process-context BIFs reach the
@@ -7336,7 +7386,14 @@ impl Scheduler {
                 pid,
                 dreamvm_error::extra_reductions::take_extra_reductions(),
             );
-            return Some(self.spawn_target_bif_exit_reason(result));
+            return Some(match result {
+                dreamvm_error::NativeOutcome::Yielding(continuation) => {
+                    SpawnTargetBifDispatch::Yielding(continuation)
+                }
+                result => SpawnTargetBifDispatch::Complete(
+                    self.spawn_target_bif_exit_reason(result),
+                ),
+            });
         }
 
         None
@@ -7366,10 +7423,13 @@ impl Scheduler {
     fn spawn_target_bif_exit_reason(&self, result: dreamvm_error::NativeOutcome) -> ExitReason {
         use dreamvm_error::NativeOutcome;
         match result {
-            // Any non-raising outcome (value / trap / HO resume) -> Normal; the
-            // return value is discarded (OTP-faithful for a spawn target).
+            // Immediate values return normally. Async, mailbox, and
+            // higher-order outcomes are not yet represented by this shortcut;
+            // the backlog records that residual. Yielding is intercepted before
+            // this helper and remains here only for exhaustive matching.
             NativeOutcome::Return(_)
             | NativeOutcome::Trap(_)
+            | NativeOutcome::Yielding(_)
             | NativeOutcome::AwaitMailbox(_)
             | NativeOutcome::ApplyFunCall { .. } => ExitReason::Normal,
             NativeOutcome::Except(exc) => {

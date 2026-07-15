@@ -674,6 +674,7 @@ mod tests {
             NativeOutcome::Return(t) => t,
             NativeOutcome::Except(exc) => panic!("unexpected Except in off-slot test: {exc:?}"),
             NativeOutcome::Trap(_) => panic!("unexpected Trap in off-slot test"),
+            NativeOutcome::Yielding(_) => panic!("unexpected Yielding in off-slot test"),
             NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
             NativeOutcome::AwaitMailbox(_) => panic!("unexpected AwaitMailbox"),
         }

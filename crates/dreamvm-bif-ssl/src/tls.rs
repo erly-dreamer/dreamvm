@@ -7810,6 +7810,9 @@ mod tests {
                 "test got NativeOutcome::Trap on off-slot path -- \
                  owning_pid_attribution() must be None for off-slot tests"
             ),
+            NativeOutcome::Yielding(_) => {
+                unreachable!("SSL BIFs do not yield CPU continuations")
+            }
             NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("SSL BIFs are not HO BIFs; ApplyFunCall is impossible here")
             }
@@ -11343,6 +11346,9 @@ mod tests {
 
         match result.expect("transport_accept must not raise") {
             NativeOutcome::Trap(_) => {} // correct: returned a live future
+            NativeOutcome::Yielding(_) => {
+                panic!("expected NativeOutcome::Trap in-slot, got Yielding")
+            }
             NativeOutcome::Except(exc) => {
                 panic!("expected NativeOutcome::Trap in-slot, got Except({exc:?})")
             }
@@ -11384,6 +11390,9 @@ mod tests {
 
         match result.expect("transport_accept/2 must not raise") {
             NativeOutcome::Trap(_) => {} // correct: returned a live future
+            NativeOutcome::Yielding(_) => {
+                panic!("expected NativeOutcome::Trap in-slot, got Yielding")
+            }
             NativeOutcome::Except(exc) => {
                 panic!("expected NativeOutcome::Trap in-slot, got Except({exc:?})")
             }

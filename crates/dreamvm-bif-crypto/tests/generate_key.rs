@@ -62,6 +62,7 @@ fn unwrap_result(
             unreachable!("Except is surfaced via the outer Err, not this arm")
         }
         NativeOutcome::Trap(_) => unreachable!("no Trap from generate_key"),
+        NativeOutcome::Yielding(_) => unreachable!("crypto BIFs do not yield CPU continuations"),
         NativeOutcome::AwaitMailbox(_) => {
             unreachable!("AwaitMailbox unexpected in this test helper")
         }

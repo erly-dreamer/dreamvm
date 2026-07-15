@@ -103,6 +103,9 @@ fn phash2_1(t: &Term) -> i64 {
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
+        dreamvm_error::NativeOutcome::Yielding(_) => {
+            unreachable!("phash2 does not yield CPU continuations")
+        }
         dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
             unreachable!("AwaitMailbox unexpected in this test helper")
         }
@@ -126,6 +129,9 @@ fn phash2_2(t: &Term, range: i64) -> i64 {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
+        }
+        dreamvm_error::NativeOutcome::Yielding(_) => {
+            unreachable!("phash2 does not yield CPU continuations")
         }
         dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
             unreachable!("AwaitMailbox unexpected in this test helper")
@@ -605,6 +611,9 @@ fn term_to_binary_bytes(t: &Term) -> Vec<u8> {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
+        }
+        dreamvm_error::NativeOutcome::Yielding(_) => {
+            unreachable!("term_to_binary does not yield CPU continuations")
         }
         dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
             unreachable!("AwaitMailbox unexpected in this test helper")

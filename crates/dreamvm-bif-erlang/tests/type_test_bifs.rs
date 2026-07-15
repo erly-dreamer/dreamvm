@@ -49,6 +49,9 @@ fn call(function: &str, args: &[Term]) -> Term {
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
+        dreamvm_error::NativeOutcome::Yielding(_) => {
+            unreachable!("type-test BIFs do not yield CPU continuations")
+        }
         dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
@@ -63,6 +66,7 @@ fn call3(function: &str, args: &[Term]) -> Term {
         dreamvm_error::NativeOutcome::Return(t) => t,
         dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
         dreamvm_error::NativeOutcome::Trap(_) => unreachable!("unexpected Trap"),
+        dreamvm_error::NativeOutcome::Yielding(_) => unreachable!("unexpected Yielding"),
         dreamvm_error::NativeOutcome::ApplyFunCall { .. } => unreachable!("not an HO BIF"),
         dreamvm_error::NativeOutcome::AwaitMailbox(_) => unreachable!("not an awaiting BIF"),
     }

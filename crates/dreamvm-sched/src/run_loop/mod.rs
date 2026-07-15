@@ -2355,6 +2355,11 @@ impl Scheduler {
                         let interp_roots_len = x_root_extent
                             + y_gc_extent
                             + task.interp.pdict.len() * 2
+                            + task
+                                .interp
+                                .yielding_bif
+                                .as_ref()
+                                .map_or(0, |continuation| continuation.term_root_count())
                             // caught_stacktrace (ftrace analogue): one slot.
                             + 1;
                         (x_root_extent, y_gc_extent, interp_roots_len)
@@ -2610,6 +2615,9 @@ impl Scheduler {
                         for paf in task.interp.pending_apply_fun.iter_mut() {
                             roots.extend(paf.term_roots_mut());
                         }
+                        if let Some(continuation) = task.interp.yielding_bif.as_mut() {
+                            roots.extend(continuation.term_roots_mut());
+                        }
                         // The scheduler-side mirror of the parked HO-BIF
                         // continuation holds an independently-cloned cons spine
                         // (installed alongside the interp-side copy at the park
@@ -2819,6 +2827,11 @@ impl Scheduler {
                         for (n, paf) in task.interp.pending_apply_fun.iter_mut().enumerate() {
                             for (m, t) in paf.term_roots_mut().enumerate() {
                                 report(&format!("interp.pending_apply_fun[{n}].root[{m}]"), t);
+                            }
+                        }
+                        if let Some(continuation) = task.interp.yielding_bif.as_mut() {
+                            for (n, term) in continuation.term_roots_mut().enumerate() {
+                                report(&format!("interp.yielding_bif.root[{n}]"), term);
                             }
                         }
                         for (n, paf) in proc.pending_apply_fun.iter_mut().enumerate() {

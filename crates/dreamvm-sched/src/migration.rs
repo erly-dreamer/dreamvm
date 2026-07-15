@@ -86,6 +86,9 @@ pub(crate) struct MigratableProcess {
 // channel can publish them, and the thief installs the moved records before
 // making the process runnable. No process-local term is accessed concurrently;
 // its arena and every raw term that points into it move as one exclusive owner.
+// `pack_and_route_migration` rejects tasks with a non-Send yielding-BIF
+// continuation before packing either record, and `MigratableProcess::new`
+// asserts that invariant again at this unsafe boundary.
 // Shared module data is lowered into process-independent storage before it is
 // installed in an `Arc`. The payload cannot be cloned in production (see
 // `clone_box`), so this certification applies only to the single ownership
@@ -106,6 +109,10 @@ impl MigratableProcess {
         task: Task<crate::LatencyPolicy>,
         runnable: bool,
     ) -> Self {
+        assert!(
+            task.interp.yielding_bif.is_none(),
+            "a task with a non-Send yielding BIF continuation must remain scheduler-pinned"
+        );
         MigratableProcess {
             pid,
             process: Box::new(process),
