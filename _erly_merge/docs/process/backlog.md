@@ -36,6 +36,10 @@ removed entirely; git log carries the history.
   decided mutation belongs in the codec. These four are the
   precedent. The seven that got it wrong:
 
+  Note: `erly-sys` partially got it right (ships suspend/resume)
+  but still defers six other mutation BIFs with the same codec
+  shape. Counted among the affected crates above.
+
   | Crate | Missing BIFs | Ghost routing target |
   |---|---|---|
   | erly-app-runtime | load, start, stop, ensure_all_started, ensure_started, takeover, permit, set_env, unset_env | erly-app-control (exists as a planned Wave 8 *local host*, not a remote-RPC codec; does not cover this use case) |
@@ -45,6 +49,7 @@ removed entirely; git log carries the history.
   | erly-persistent-term | put, erase | erly-persistent-term-control (does not exist) |
   | erly-process-info | process_flag | erly-process-control (does not exist) |
   | erly-net-kernel | start, stop, connect_node, disconnect, setopts, set_net_ticktime, allow | erly-net-kernel-control (does not exist) |
+  | erly-sys | replace_state, install, remove, no_debug, change_code, terminate | claimed "no consumer profile" despite shipping suspend/resume in the same codec |
 
   Each missing BIF has the same codec shape as the shipped query
   BIFs: encode args, send RPC, parse typed reply. No engineering

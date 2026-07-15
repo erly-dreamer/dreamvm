@@ -107,10 +107,12 @@ What this crate adds on top of the codec:
 - **Sans-io codec.** Encoders, decoders, typed shapes, and the codec error
   type all live in `erly-persistent-term`. Adding any of those here would
   re-introduce the conflation ADR 0017 split apart.
-- **Mutating operations.** `put/2` and `erase/1` are out of domain for a
-  read-only query crate. A future `erly-persistent-term-control` earns its
-  place when a consumer profile surfaces.
-- **`put_new/2`.** OTP-28.4+ only; mutating. Out of domain on both axes.
+- **Mutation BIFs.** `put/2`, `erase/1` are not yet implemented
+  in the codec (`erly-persistent-term`). See that crate's Known
+  gaps section. This wrapper will inherit them when the codec
+  adds them.
+- **`put_new/2`.** OTP-28.4+ only; the peer-OTP floor is 26+.
+  Same OTP-version blocker as `erly-supervisor`'s `which_child/2`.
 - **Wire-format hardening / DoS resistance.** This crate trusts its peer is
   cookie-authenticated. Adversarial-input handling is not a goal.
 - **Blocking runtime.** Handled by the sibling crate

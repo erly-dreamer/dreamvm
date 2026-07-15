@@ -349,28 +349,31 @@ path cannot fail.
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+Tracked in `docs/process/backlog.md` under "BIF codec mutation
+gap." The `Status: ready` claim is in tension with these gaps.
+
+- **Additional mutation BIFs.** `sys:replace_state/2,3`,
+  `sys:install/2,3`, `sys:remove/2,3`, `sys:no_debug/1,2`,
+  `sys:change_code/4,5`, `sys:terminate/2,3`. Same module, same
+  RPC codec shape as the shipped `suspend` / `resume` BIFs. A
+  tool builder doing process control on a remote peer would
+  expect to call `terminate` to stop a process or `change_code`
+  for hot-code swapping via the same client. No engineering
+  blocker.
+
 ### Out of domain
 
 - **Blocking drive loop.** `SysClient`, `connect`, `peer`, `close`, and
   the four blocking-only error variants live in `erly-sys-blocking`.
   ADR 0017 split that surface out so the sans-io property is
   preserved by construction.
-- **Other mutating sys operations.** `sys:replace_state/2,3`,
-  `sys:install/2,3`, `sys:remove/2,3`, `sys:no_debug/1,2`,
-  `sys:change_code/4,5`, `sys:terminate/2,3`. The
-  `erly-node` operator tool's wishlist surfaced
-  `sys:suspend/1` and `sys:resume/1` as the verbs a
-  process-control tool actually reaches for; those two are
-  in-scope under *Destructive verbs* below. The remaining
-  mutating verbs do not yet have a consumer profile asking
-  for them; future tier-based feature flags can carve a
-  read-only-by-construction subset if a consumer surfaces who
-  needs that property.
 - **`sys:suspend/2` and `sys:resume/2` timeout overloads.**
-  See the same engineering reason as the other `/2` timeout
-  overloads -- `erly-rpc` enforces its own per-call timeout
+  The `erly-rpc` layer enforces its own per-call timeout
   (`DEFAULT_RPC_TIMEOUT`); a per-BIF timeout overload would be
-  a second timeout knob with no consumer profile asking for it.
+  a second timeout knob. Speculative ergonomics; the RPC-tier
+  timeout is sufficient.
 - **`sys:trace/2,3` and `sys:log_to_file/2,3`.** Both are
   side-effecting (printing to standard_io / writing to a file on
   the *callee* node). Out of domain for the query + lifecycle
@@ -427,25 +430,22 @@ path cannot fail.
   replies; supporting the setup-then-read pattern for `sys`
   requires per-oracle fixture orchestration that is not yet
   present in the framework.
-  *Trigger:* when a consumer surfaces a wire-shape divergence
-  the hand-built unit tests could not catch, or when the xtask
-  oracle-generator framework supports write-BIF fixture setup.
+  *Trigger:* a wire-shape divergence the hand-built unit tests
+  could not catch, or the xtask oracle-generator framework
+  supporting write-BIF fixture setup.
 - **Typed `system_event()` decoding for `LogReply::Events`.** OTP
   defines a 12-variant union plus `term()` escape hatch; events
   carry `Msg`, `State`, `From`, etc. as embedded opaque terms.
-  *Engineering reason:* the union is wide enough that a typed
-  decoder would carry significant maintenance surface, and the
-  v0.1 consumer profile pretty-prints events rather than
-  pattern-matching them. Earns its place when an alerting or
-  log-shipping consumer surfaces that classifies events.
+  *Engineering reason:* the union is wide and carries opaque
+  embedded terms; a typed decoder would carry significant
+  maintenance surface for a shape that varies across callback
+  modules.
 - **`sys:get_status/2` and `sys:get_state/2` (timeout
   overloads).** OTP exposes `/2` versions taking an explicit
   `Timeout`. *Engineering reason:* the erly-rpc layer enforces
   its own per-call timeout (`DEFAULT_RPC_TIMEOUT`); a per-BIF
-  timeout overload would be a second timeout knob with no
-  consumer profile asking for it. Earns its place when a tool
-  builder needs a per-call BIF timeout distinct from the
-  RPC-tier timeout.
+  timeout overload would be a second timeout knob. Speculative
+  ergonomics.
 - **`sys:log/3` and `sys:statistics/3` (timeout overloads).**
   Same engineering reason as the get_status / get_state /2
   overloads.
@@ -544,20 +544,12 @@ foundation-tier for the `sys` codec.
    default `format_status/2` (when the callback module overrides
    it the OTP-recommended way) returns a list of section pairs.
    A small helper that recognises this convention and surfaces
-   `Vec<(Atom, Term)>` would let consumers walk the formatted
-   sections without re-implementing the pattern. Earns its
-   place when a debugging-tool consumer wants the formatted view.
+   `Vec<(Atom, Term)>` would let callers walk the formatted
+   sections without re-implementing the pattern. Speculative
+   ergonomics; the raw `Term` is available now.
 2. **Cluster delegation.** `erly-cluster` does not currently
    expose sys verbs; the codec ships ready for that delegation
-   when cluster's surface widens. Trigger is a
-   `Session::get_status()` / `Session::get_state()` consumer
-   profile.
-3. **Mutating `sys-control` companion crate.** HCR-safety
-   verification (suspend, change_code, resume) is the obvious
-   consumer profile for a future `erly-sys-control`; not yet
-   wired. The split would mirror this read-only crate's design
-   so the queries and the mutations stay in different binaries
-   for tool-builder safety.
+   when cluster's surface widens.
 
 ## Notes on design choices
 
