@@ -39,6 +39,10 @@
 //!
 //! ## Skipped when OTP 29.0.1 is not installed.
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -91,18 +95,8 @@ fn run_dream_escript(otp_root: &Path, script: &Path) -> Run {
     }
 }
 
-fn tempdir() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-appcrash-test-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir() -> TempDir {
+    support::tempdir("appcrash-test")
 }
 
 fn compile_erl(otp_root: &Path, dir: &Path, name: &str, src: &str) {

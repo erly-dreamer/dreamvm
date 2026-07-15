@@ -98,6 +98,10 @@
 //! (`session_channel/2`, `exec/4`), `lib/ssh/src/ssh_connection_handler.erl`
 //! (the `gen_statem` handshake + state timeouts).
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
@@ -120,14 +124,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn tempdir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let p = std::env::temp_dir().join(format!("dream-ssh-{tag}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("ssh-{tag}"))
 }
 
 /// The OTP daemon launcher escript. Generates an RSA host key, starts an
@@ -201,6 +199,7 @@ struct OtpDaemon {
     child: Child,
     port: u16,
     user_dir: PathBuf,
+    _work: TempDir,
 }
 
 impl OtpDaemon {
@@ -247,6 +246,7 @@ impl OtpDaemon {
             child,
             port,
             user_dir,
+            _work: work,
         }
     }
 }
@@ -291,11 +291,11 @@ fn run_dream_client(otp_root: &Path, script: &Path, port: u16, user_dir: &Path) 
 }
 
 /// Write the shared client probe into a tempdir and return its path.
-fn write_client_probe() -> PathBuf {
+fn write_client_probe() -> (TempDir, PathBuf) {
     let dir = tempdir("client");
     let script = dir.join("ssh_client_probe.escript");
     std::fs::write(&script, CLIENT_ESCRIPT).expect("write client escript");
-    script
+    (dir, script)
 }
 
 /// Baseline: OTP ssh CLIENT <-> OTP ssh DAEMON over the same hermetic loopback
@@ -312,7 +312,7 @@ fn baseline_otp_client_matches() {
     };
 
     let daemon = OtpDaemon::start(&otp_root);
-    let probe = write_client_probe();
+    let (_probe_dir, probe) = write_client_probe();
 
     let (stdout, code) = run_otp_client(&otp_root, &probe, daemon.port, &daemon.user_dir);
     assert_eq!(code, 0, "OTP ssh client must exit 0; stdout={stdout:?}");
@@ -440,7 +440,7 @@ fn dream_ssh_client_handshakes_against_otp_daemon() {
     };
 
     let daemon = OtpDaemon::start(&otp_root);
-    let probe = write_client_probe();
+    let (_probe_dir, probe) = write_client_probe();
 
     // Baseline first: the exact bytes DREAM must match.
     let (otp_stdout, otp_code) = run_otp_client(&otp_root, &probe, daemon.port, &daemon.user_dir);

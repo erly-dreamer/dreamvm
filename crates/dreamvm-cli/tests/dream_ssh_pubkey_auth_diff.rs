@@ -51,6 +51,10 @@
 //! `lib/ssh/src/ssh_file.erl` (the `authorized_keys` / private-key callbacks),
 //! `lib/public_key/asn1/PKIXAlgs-2009.asn1` (`ECDSA-Sig-Value`).
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -73,14 +77,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn tempdir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let p = std::env::temp_dir().join(format!("dream-ssh-pk-{tag}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("ssh-pk-{tag}"))
 }
 
 /// Find a usable `ssh-keygen` (PATH or the common system locations). `None`
@@ -148,7 +146,7 @@ main([SysDir, UserDir]) ->
 /// Lay out a fresh hermetic key dir for one key type and return
 /// `(work, sys_dir, user_dir)`. Host key is RSA; the user key is `ktype`; the
 /// user's public key is the daemon's `authorized_keys`.
-fn setup_keys(keygen_tool: &Path, ktype: &str) -> (PathBuf, PathBuf, PathBuf) {
+fn setup_keys(keygen_tool: &Path, ktype: &str) -> (TempDir, PathBuf, PathBuf) {
     let work = tempdir(ktype);
     let sys = work.join("sys");
     let user = work.join("user");
@@ -173,11 +171,11 @@ fn setup_keys(keygen_tool: &Path, ktype: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 /// Write the shared probe into a tempdir and return its path.
-fn write_probe() -> PathBuf {
+fn write_probe() -> (TempDir, PathBuf) {
     let dir = tempdir("probe");
     let script = dir.join("ssh_pk_probe.escript");
     std::fs::write(&script, PROBE).expect("write ssh pk probe escript");
-    script
+    (dir, script)
 }
 
 /// Run the probe and return its single `publickey_auth=...` result line (ssh /
@@ -217,7 +215,7 @@ fn assert_pubkey_auth_matches(ktype: &str) {
         return;
     };
 
-    let probe = write_probe();
+    let (_probe_dir, probe) = write_probe();
 
     // Independent key dirs so the OTP oracle and DREAM never share a daemon
     // state directory.

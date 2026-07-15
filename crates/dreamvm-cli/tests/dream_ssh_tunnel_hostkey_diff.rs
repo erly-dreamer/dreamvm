@@ -77,6 +77,10 @@
 //! `lib/public_key/src/public_key.erl` (`der_encode/der_decode('PrivateKeyInfo',
 //! _)`, the Edwards `CurvePrivateKey` / `OneAsymmetricKey` clauses).
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -99,14 +103,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn tempdir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let p = std::env::temp_dir().join(format!("dream-sshtun-{tag}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("sshtun-{tag}"))
 }
 
 /// The shared forwarding + host-key probe -- the SAME module on both VMs. Starts
@@ -241,11 +239,11 @@ pr(Tag, Val) -> io:format("~s=~0p~n", [Tag, Val]).
 "##;
 
 /// Write the shared probe into a tempdir and return its path.
-fn write_probe() -> PathBuf {
+fn write_probe() -> (TempDir, PathBuf) {
     let dir = tempdir("probe");
     let script = dir.join("tunnel_probe.escript");
     std::fs::write(&script, TUNNEL_PROBE).expect("write tunnel probe escript");
-    script
+    (dir, script)
 }
 
 /// Run the probe and return its normalized, sorted `tag=...` result lines (the
@@ -295,7 +293,7 @@ fn dream_ssh_tunnel_and_hostkey_match_otp() {
         return;
     };
 
-    let probe = write_probe();
+    let (_probe_dir, probe) = write_probe();
 
     // OTP oracle: the exact result lines DREAM must reproduce. OTP never hits the
     // cliff, so an empty result here is a genuine failure -- unwrap it.

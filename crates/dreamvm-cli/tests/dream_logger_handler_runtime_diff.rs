@@ -65,6 +65,10 @@
 //!
 //! Skips cleanly when the mise-pinned OTP 29.0.1 is absent.
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -450,16 +454,6 @@ fn dream_logger_handler_runtime_matches_otp() {
 }
 
 /// A unique scratch directory under the system temp dir, created fresh.
-fn tempdir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "dream-logger-hrt-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&p).expect("create scratch dir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("logger-hrt-{tag}"))
 }

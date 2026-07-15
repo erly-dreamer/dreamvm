@@ -30,6 +30,10 @@
 //! load-bearing `Error in process ... with exit value` line, the reason shape,
 //! and the absence of a report for the `exit`-class cases).
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -78,18 +82,8 @@ fn run_dream_escript(otp_root: &Path, script: &Path) -> String {
     )
 }
 
-fn tempdir() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-crashreport-test-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir() -> TempDir {
+    support::tempdir("crashreport-test")
 }
 
 /// Whether the output carries an emulator crash report ("Error in process ...

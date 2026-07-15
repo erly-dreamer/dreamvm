@@ -70,7 +70,7 @@
 
 mod support;
 
-use support::{otp_root, python3, tool_bin, toolchain_path};
+use support::{TempDir, otp_root, python3, tool_bin, toolchain_path};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -88,18 +88,8 @@ fn have_ptmx() -> bool {
     Path::new("/dev/ptmx").exists()
 }
 
-fn tempdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-erl-jobctl-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("erl-jobctl-{tag}"))
 }
 
 /// Whether the pinned OTP + python3 + a PTY are all present. Returns the

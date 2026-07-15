@@ -58,6 +58,10 @@
 //! (`subsystem_spec/1`, the server request handlers), `lib/ssh/src/ssh_xfer.erl`
 //! (the `SSH_FXP_*` packet encode/decode).
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -80,14 +84,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn tempdir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let p = std::env::temp_dir().join(format!("dream-sftp-{tag}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("sftp-{tag}"))
 }
 
 /// The SFTP probe escript -- the SAME module on both VMs. Starts an in-process
@@ -249,11 +247,11 @@ mask_fi(FI) ->
 "##;
 
 /// Write the shared SFTP probe into a tempdir and return its path.
-fn write_probe() -> PathBuf {
+fn write_probe() -> (TempDir, PathBuf) {
     let dir = tempdir("probe");
     let script = dir.join("sftp_probe.escript");
     std::fs::write(&script, SFTP_PROBE).expect("write sftp probe escript");
-    script
+    (dir, script)
 }
 
 /// Run the probe and return its normalized, sorted result lines (the `tag=...`
@@ -303,7 +301,7 @@ fn dream_sftp_matches_otp_end_to_end() {
         return;
     };
 
-    let probe = write_probe();
+    let (_probe_dir, probe) = write_probe();
 
     // OTP oracle: the exact result lines DREAM must reproduce. OTP never hits the
     // cliff, so an empty result here is a genuine failure -- unwrap it.

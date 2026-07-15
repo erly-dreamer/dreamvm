@@ -148,6 +148,7 @@ pub fn dream_bin() -> PathBuf {
 }
 
 /// A temporary test directory removed when its owner leaves scope.
+#[derive(Debug)]
 pub struct TempDir(tempfile::TempDir);
 
 impl std::ops::Deref for TempDir {

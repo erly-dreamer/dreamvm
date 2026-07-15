@@ -31,6 +31,10 @@
 //! `RUST_LOG=off` + the launcher's quiet-mode keep DREAM's stdout free of any
 //! `dreamvm daemon:` progress lines (the CB-2 stdout-contract fix).
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -105,15 +109,8 @@ fn assert_escript_matches(otp_root: &Path, label: &str, script: &Path, args: &[&
     );
 }
 
-fn tempdir() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("dream-escript-test-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir() -> TempDir {
+    support::tempdir("escript-test")
 }
 
 /// Build a precompiled-`.beam` escript and an archive escript from a compiled

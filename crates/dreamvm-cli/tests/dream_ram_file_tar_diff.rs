@@ -22,6 +22,10 @@
 //! same script, tracking OTP behaviour if it shifts. OTP source for the wire
 //! protocol: `erts/emulator/beam/drivers/common/ram_file_drv.c`.
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -40,15 +44,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn tempdir() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("dream-ramfile-test-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir() -> TempDir {
+    support::tempdir("ramfile-test")
 }
 
 /// Run a command with a wall-clock timeout. Returns `(stdout, code)`; a

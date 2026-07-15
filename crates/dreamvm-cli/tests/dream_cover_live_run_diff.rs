@@ -53,6 +53,10 @@
 //! - `lib/kernel/src/code_server.erl` -- `loaded_filename()` (the
 //!   `cover_compiled` atom the prior lane preserved).
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -77,15 +81,8 @@ fn dream_bin() -> PathBuf {
 /// A unique scratch dir; the `.erl` source + the escript + any cover output all
 /// live here, and the escript is run with this as the cwd so `cover:compile_
 /// module(M)` finds `M.erl` and `cover:analyse_to_file` writes here.
-fn tempdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("dream-cover-{tag}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("cover-{tag}"))
 }
 
 /// Run `script` (an escript file) on a VM (`bin`), with `subcommand` true for

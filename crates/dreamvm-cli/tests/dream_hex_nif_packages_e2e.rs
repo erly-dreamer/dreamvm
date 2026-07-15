@@ -40,11 +40,11 @@
 //! cargo test -p dreamvm-cli --test dream_hex_nif_packages_e2e -- --ignored --nocapture
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 mod support;
-use support::{dream_bin, elixir_root, otp_root, result_lines};
+use support::{TempDir, dream_bin, elixir_root, otp_root, result_lines};
 
 /// The mix project source: a `mix.exs` pinning the four packages plus the
 /// `drive.exs` that exercises their public APIs and emits `tag|value` lines.
@@ -103,15 +103,8 @@ esk = JOSE.JWK.generate_key({:ec, "P-256"})
 emit.("jose_es256_verify", eok)
 "##;
 
-fn tempdir(label: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("dream-{label}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(label: &str) -> TempDir {
+    support::tempdir(label)
 }
 
 /// Run a command with the selected OTP + Elixir toolchain on PATH, in `cwd`, with a

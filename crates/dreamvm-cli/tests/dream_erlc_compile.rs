@@ -31,7 +31,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{TempDir, otp_root};
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -145,13 +145,6 @@ fn run_under_otp_erl(otp_root: &std::path::Path, code_dir: &std::path::Path, exp
 
 /// A unique temp dir under the system tempdir; cleaned up best-effort on drop
 /// is unnecessary for a one-shot test, so we leak it (the OS reaps /tmp).
-fn tempdir() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("dream-erlc-test-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir() -> TempDir {
+    support::tempdir("erlc-test")
 }

@@ -52,6 +52,10 @@
 //! `lib/public_key/src/public_key.erl` (pkix_*, pem_entry_encode, der_*),
 //! `lib/public_key/asn1/PKCS-10.asn1` (CertificationRequest schema).
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -71,17 +75,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn tempdir(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let p = std::env::temp_dir().join(format!(
-        "dream-pubkey-ssh-csr-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("pubkey-ssh-csr-{tag}"))
 }
 
 fn ssh_keys_fixture_dir() -> PathBuf {

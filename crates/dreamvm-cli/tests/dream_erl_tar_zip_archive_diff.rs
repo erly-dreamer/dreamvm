@@ -36,7 +36,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{TempDir, otp_root};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,15 +48,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn tempdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("dream-tarzip-{tag}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("tarzip-{tag}"))
 }
 
 /// Run a command with a wall-clock timeout. Returns `(stdout, code)`; a

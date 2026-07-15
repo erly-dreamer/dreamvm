@@ -42,6 +42,10 @@
 //! - `lib/dialyzer/src/dialyzer.erl` -- `format_warning/2`, the indent path.
 
 use std::path::{Path, PathBuf};
+mod support;
+
+use support::TempDir;
+
 use std::process::Command;
 
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
@@ -62,20 +66,9 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// A fresh temp dir under the system tmp, unique per process + nanosecond, the
-/// way the live-analysis battery does it (tempfile would also work; this keeps
-/// the dir name greppable while a run is in flight).
-fn fresh_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "dream-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir temp");
-    dir
+/// A labelled scratch directory removed when its test leaves scope.
+fn fresh_dir(tag: &str) -> TempDir {
+    support::tempdir(tag)
 }
 
 /// Compile `name.erl` with the pinned OTP `erlc` (`+debug_info`, which both

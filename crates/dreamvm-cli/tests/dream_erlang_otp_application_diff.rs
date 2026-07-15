@@ -47,7 +47,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{TempDir, otp_root};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -69,15 +69,8 @@ fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gizmo")
 }
 
-fn tempdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("dream-gizmo-{tag}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("gizmo-{tag}"))
 }
 
 /// Compile the committed gizmo `src/*.erl` with OTP's `erlc` into `<dir>/ebin`,

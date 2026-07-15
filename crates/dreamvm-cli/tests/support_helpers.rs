@@ -7,7 +7,9 @@ mod support;
 
 use std::path::Path;
 
-use support::{assert_result_lines_match, normalize_escript_module_names, toolchains_path};
+use support::{
+    assert_result_lines_match, normalize_escript_module_names, tempdir, toolchains_path,
+};
 
 fn lines(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| value.to_string()).collect()
@@ -61,4 +63,15 @@ fn toolchain_path_preserves_root_order() {
     let parts = std::env::split_paths(&path).collect::<Vec<_>>();
     assert_eq!(parts[0], Path::new("/selected/otp/bin"));
     assert_eq!(parts[1], Path::new("/selected/elixir/bin"));
+}
+
+#[test]
+fn temporary_directories_are_removed_on_drop() {
+    let path = {
+        let directory = tempdir("support-drop");
+        std::fs::write(directory.join("marker"), b"temporary").expect("write marker");
+        directory.to_path_buf()
+    };
+
+    assert!(!path.exists(), "temporary directory survived owner drop");
 }

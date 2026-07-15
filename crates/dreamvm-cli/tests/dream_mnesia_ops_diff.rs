@@ -31,6 +31,10 @@
 //! values (pids, version strings, table memory word counts) are normalised inside
 //! the probe before printing so the output is deterministic and portable.
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -232,18 +236,8 @@ subscribe_events() ->
 
 "#;
 
-fn make_tmpdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-mnesia-ops-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&p).expect("mkdir driver dir");
-    p
+fn make_tmpdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("mnesia-ops-{tag}"))
 }
 
 /// Compile `mnesia_ops_driver.erl` with the pinned OTP `erlc` (the qlc parse

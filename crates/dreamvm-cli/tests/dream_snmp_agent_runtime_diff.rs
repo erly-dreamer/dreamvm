@@ -45,6 +45,10 @@
 //!
 //! Skips clean when the pinned OTP toolchain (or the snmp app) is absent.
 
+mod support;
+
+use support::TempDir;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -78,18 +82,8 @@ fn snmp_app_dir(otp_root: &Path) -> Option<PathBuf> {
         })
 }
 
-fn tempdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-snmp-agent-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&p).expect("create tempdir");
-    p
+fn tempdir(tag: &str) -> TempDir {
+    support::tempdir(&format!("snmp-agent-{tag}"))
 }
 
 /// The escript driver. Args: `AgentPort` `MgrPort` `BaseDir`.
