@@ -1,90 +1,46 @@
-//! `dreamvm-jit-cranelift`: Cranelift-backed Tier 1 (non-specialized) JIT.
+//! Cranelift-backed native execution for supported DREAM IR regions.
 //!
-//! ## What this crate is
+//! This crate implements the interpreter's optional JIT hook. It compiles hot
+//! `dreamvm_ir::DreamModule` regions, while the interpreter remains the
+//! canonical semantic path and the fallback for unsupported instructions,
+//! guard misses, and recoverable compiler failures.
 //!
-//! Compiles `dreamvm-ir::DreamModule` functions to native code via Cranelift.
-//! Tier 1 is non-specialized: every operation remains dynamically typed. No
-//! type guards or specialized code paths are emitted.
+//! Generated code uses an internal `JitFrame` to borrow the process's
+//! registers, call state, and reduction budget. Thin Rust shims reuse
+//! the runtime's term and BIF implementations rather than defining a second set
+//! of BEAM semantics. The compiler combines a general dynamically typed path
+//! with selective fixnum and type-lattice fast paths.
 //!
-//! The v0.4 success criterion: JIT compiles a hot function and the compiled
-//! code runs faster than the interpreter for the same input.
+//! Compilation is a whole-region decision. Eligible local call trees may be
+//! inlined or use native calls, recursive groups use bounded native bursts, and
+//! warmed cross-module callees may be entered through code-epoch-guarded call
+//! sites. Unsupported regions are cached as interpreter-only.
 //!
-//! ## Reduction counter (Tier 1 -- field reserved, not threaded)
+//! ## Reductions and deoptimization
 //!
-//! The `JitFrame::fcalls` field is initialized to 4000 and reserved for
-//! scheduler preemption. At Tier 1, leaf functions return fast enough that
-//! preemption during a single JIT'd call is not a correctness concern.
-//! Decrementing `fcalls` in every shim call and checking it would add overhead
-//! without a measurable benefit. The field is wired up and decremented at Tier 2
-//! (v0.5) when call depth and latency make preemption meaningful.
+//! Native execution shares the interpreter's reduction budget. Acyclic regions
+//! and self-tail loops charge the standard cost along the path actually taken;
+//! BIF shims also apply their registered and body-reported costs. Recursive
+//! groups use a conservative bounded-burst estimate and remain preemptible.
 //!
-//! ## Stack-map granularity decision (C1)
+//! A pure region may restore its saved arguments and replay in the interpreter
+//! after a guard miss. Process-aware regions instead return an exact resume
+//! record so an already-observable effect is never repeated. Speculative native
+//! charging is discarded before interpreter replay.
 //!
-//! **Per-basic-block.** Safe points are emitted at basic-block boundaries (every
-//! label target). This is simpler to implement and coarser than per-call-site;
-//! the trade-off (GC latency up by single-digit microseconds, code size down)
-//! is acceptable at Tier 1. Per-call-site stack maps defer to Tier 2 with
-//! benchmark evidence.
+//! ## Safety
 //!
-//! ## JIT design: shim-based dispatch
+//! Without the `unsafe-jit` feature this crate forbids unsafe code and
+//! [`run_or_interpret`] remains an interpreter path. The feature enables the
+//! raw register shims and transfer of control to generated machine code.
+//! Generated code trusts validated IR and runtime-owned frame invariants; it is
+//! not a hostile-code sandbox.
 //!
-//! At Tier 1 the JIT cannot inline Term operations because `Term` is a fat
-//! heap-allocated enum (contains `Box`, `Vec`, `Arc`). Instead, the JIT
-//! emits direct calls to thin Rust shim functions that perform each operation.
-//! This eliminates the interpreter's `match instr` dispatch overhead -- the
-//! main bottleneck for tight recursive loops -- without requiring Term unboxing
-//! in Cranelift IR.
+//! ## Further reading
 //!
-//! Each compiled function has the signature:
-//! ```text
-//! fn jit_fn(frame: *mut JitFrame, ctx: *const ShimCtx) -> u64
-//! ```
-//! where `JitFrame` holds pointers to the register file slabs and the
-//! reduction counter.
-//!
-//! ## Safety and `unsafe` (ADR 0009 section 4)
-//!
-//! The default build (`no unsafe-jit`) enforces `#![forbid(unsafe_code)]`.
-//! JIT compilation (Cranelift IR generation and symbol registration) is fully
-//! safe. The shim bodies that perform raw-pointer register access live in
-//! `shims::shims_impl`, which is only compiled when `unsafe-jit` is enabled.
-//! Safe stubs with the same signatures are compiled in the default build for
-//! symbol registration; they will never be invoked because `execute_jit` is
-//! also gated on `unsafe-jit`.
-//!
-//! ## Opcodes JIT'd vs deopt-to-interpreter
-//!
-//! JIT'd (inline or via shim):
-//! - `FuncInfo` (skip / function-clause raise)
-//! - `Label`, `Line` (no-ops)
-//! - `Move` (shim: reg-to-reg copy)
-//! - `Allocate`, `Deallocate` (shim: y-stack push/pop)
-//! - `Return` (call-stack pop / top-level return)
-//! - `GcBif2`, `GcBif1`, `Bif2`, `Bif1` (BIF dispatch via shim, X-reg operands only)
-//! - `IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom` (comparison shims or
-//!   Tier-2 integer branches, X-reg and literal operands only; Y-reg operands
-//!   trigger deopt)
-//! - `IsPid`, `IsList`, `IsNil`, `IsNonemptyList`, `IsTuple`, `IsMap`, `IsFloat`,
-//!   `IsNumber`, `IsBinary` (single-operand type-test predicate shims + branch;
-//!   each mirrors the interpreter's `dispatch::guards::is_*` semantics exactly;
-//!   X-reg and literal src only, Y-reg src triggers deopt)
-//! - `SelectVal` (linear scan shim, with a Tier-2 small integer branch chain,
-//!   X-reg and literal src only)
-//! - `Swap` (X-reg pairs only; Y-reg pairs trigger deopt)
-//!
-//! Deopt-to-interpreter (whole-function fallback when any unsupported opcode or
-//! Y-register operand in a comparison/BIF position is encountered during
-//! compilation):
-//! - Everything else (PutList, PutTuple, Send, receive loop, fun-call, apply,
-//!   binary ops, map ops, exception handling, etc.)
-//! - Any supported opcode where a Y-register appears as a source for a
-//!   comparison, BIF argument, or Swap operand (Y-reg support deferred to
-//!   Tier 2).
-//!
-//! ## Layer
-//!
-//! Layer 8. Depends on `dreamvm-ir` (layer 6), `dreamvm-term` (layer 4),
-//! `dreamvm-bif-erlang` (layer 6), `dreamvm-interp` (layer 7).
+//! The maintained ownership, execution, fallback, and verification contracts
+//! live in `docs/crates/dreamvm-jit-cranelift.md`. Reduction semantics live in
+//! `docs/design/reduction-cost-model.md`.
 
 // Per ADR 0009 section 4: forbid unsafe_code in the default build.
 // The `unsafe-jit` feature enables the unsafe shim implementations in
