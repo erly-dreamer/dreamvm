@@ -46,7 +46,7 @@ Two consumer profiles compose against this surface:
   delegation when cluster's surface widens.
 
 ADR 0017 is the sans-io / -blocking split this crate follows: each
-phase-9.5 BIF-query wrapper ships as a codec at layer 4 + a
+live-node BIF-query wrapper ships as a codec at layer 4 + a
 blocking client at layer 5.
 
 References:
@@ -225,7 +225,7 @@ gap.
   `{Ref, join|leave, Group, Pids}` messages to the calling
   process. The wire shape is point-query plus an asynchronous
   message stream; supporting it requires a different I/O model
-  than the BIF-call envelopes the rest of phase 9.5 follows.
+  than the BIF-call envelopes the rest of live-node follows.
   Out of domain for this codec; would belong in a dedicated
   subscription-monitor crate if built.
 - **`which_local_groups/0,1`.** Marked `-doc false` /

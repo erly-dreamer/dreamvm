@@ -257,7 +257,7 @@ change. Surfacing it as `WrongFieldType` forces the caller to notice.
 OTP's `file_name/1` coercion (used internally by all three BIFs) accepts
 both charlists and binaries for named paths, but charlists are the
 canonical dist-safe form and are used consistently by all existing
-phase-9.5 codec crates in this codebase. Binaries would also work for
+live-node codec crates in this codebase. Binaries would also work for
 ASCII paths, but mixing encoding strategies across crates adds reader
 cost without benefit.
 

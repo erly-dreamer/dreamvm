@@ -160,7 +160,7 @@ definition.
 
 Inherits from `erly-erldist-blocking`'s peer model: the peer
 has presented a valid cookie at handshake time. Same posture
-as the rest of the phase-9.5 blocking family.
+as the rest of the live-node blocking family.
 
 ## Performance budget
 
@@ -203,7 +203,7 @@ trigger per ADR 0015).
 mutability). All BIF methods take `&mut self`, so shared access
 across threads requires wrapping in `Arc<Mutex<GlobalClient>>` -- but
 moving a `GlobalClient` to another thread is safe. Matches the rest
-of the phase-9.5 blocking family.
+of the live-node blocking family.
 
 ## Open questions
 
@@ -217,7 +217,7 @@ of the phase-9.5 blocking family.
 ## Notes on design choices
 
 - **Connection-owning, not borrowing.** Same call as the rest
-  of the phase-9.5 blocking family. v0.1 keeps the connection-
+  of the live-node blocking family. v0.1 keeps the connection-
   owning shape for symmetry.
 - **Error wrapping over flattening.** `GlobalClientError` mirrors
   the codec's `GlobalError` variants (`BadRpc`, `UnexpectedReply`)

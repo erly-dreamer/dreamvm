@@ -252,7 +252,7 @@ reply is discarded on the driver side.
   completes -- e.g. the tokio runtime is dropped while a call is in
   flight.
 - **Connection-owning, not borrowing.** Same call as the blocking
-  sibling and the rest of the phase-9.5 family. v0.1 keeps the
+  sibling and the rest of the live-node family. v0.1 keeps the
   connection-owning shape for symmetry.
 - **Error wrapping over flattening.** `GlobalClientError` mirrors the
   codec's `GlobalError` variants (`BadRpc`, `UnexpectedReply`) directly

@@ -1127,7 +1127,7 @@ impl AnalysisState {
             // Mirror it so `self.stacks` carries the pid even on an unseen
             // gc_end. Observationally identical (into_analysis filters
             // empty stacks out), but the pid-set parity matters for
-            // OTP-fidelity (CLAUDE.md "Model OTP faithfully; no hand-waved
+            // OTP-fidelity (AGENTS.md "Model OTP faithfully; no hand-waved
             // shortcuts"). OTP's `[]` clause is a true no-op.
             if !self.stacks.contains_key(pid) {
                 self.stacks.insert(pid.clone(), Vec::new());

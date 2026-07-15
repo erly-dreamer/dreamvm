@@ -23,7 +23,7 @@ every consumer's tests were duplicating:
 
 2. **Mock-adapter scaffolding (`mock` feature).** The
    `RecordingAdapter` / `extract_alias` /
-   `build_live_with_replies` pattern that the phase-9.5
+   `build_live_with_replies` pattern that the live-node
    live-wrapper crates each duplicated across two-to-three
    unit-test files (~270 LOC per crate). Lifted as
    [`mock::MockAdapter`] (implementing
@@ -36,7 +36,7 @@ every consumer's tests were duplicating:
    fixtures use them too), so the feature no longer gates
    them out of a consumer's dep graph.
 
-Consumers are the `tests/` directories of the phase-9.5
+Consumers are the `tests/` directories of the live-node
 adapter and live-wrapper crates that drive `erly-erldist-
 blocking` against a real BEAM node:
 
@@ -1002,7 +1002,7 @@ each, with `cite` pointing at the implementation.
     `erly-msacc-blocking`, `erly-process-info`,
     `erly-system-info`, `erly-app-runtime`) depend on this
     crate as a `[dev-dependencies]` entry.
-  - The phase-9.5 wrapper crates that unit-tested with a
+  - The live-node wrapper crates that unit-tested with a
     recording mock (`erly-process-info`, `erly-system-info`,
     `erly-app-runtime`, `erly-trace-blocking`,
     `erly-instrument-blocking`, `erly-msacc-blocking`) depend with

@@ -2678,7 +2678,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-fprof-tokio", 5),
         ("erly-instrument-tokio", 5),
         ("erly-trace-tokio", 5),
-        // ADR 0017: phase-9.5 BIF-query wrappers ship as sans-io codec
+        // ADR 0017: live-node BIF-query wrappers ship as sans-io codec
         // (layer 4) + -live client (layer 5). erly-app-runtime has
         // been split; erly-process-info / erly-system-info splits
         // follow in subsequent commits.
@@ -2812,7 +2812,7 @@ fn cmd_check_layers() -> Result<(), String> {
     // Build-time crates and test-only crates are exempt from layer
     // enforcement. `xtask` is the build-time runner; `erly-otp-harness`
     // is a test-only support crate consumed exclusively as a
-    // `[dev-dependencies]` entry of phase-9.5 realotp suites;
+    // `[dev-dependencies]` entry of live-node realotp suites;
     // `erly-node-substrate-conformance` is likewise a test-only support
     // crate (the StubSubstrate conformance test-double) consumed only as
     // a `[dev-dependencies]` entry of the host-crate test suites.
@@ -3656,7 +3656,7 @@ fn cmd_check_badrpc_discipline() -> Result<(), String> {
         Err(format!(
             "{} badrpc-discipline violation(s) -- every reply decoder / inline RPC matcher must \
              call is_badrpc() / check_badrpc() before pattern-matching the success shape; see \
-             AGENTS.md \"Skipping `is_badrpc` detection in a new phase-9.5 BIF codec crate\"",
+             AGENTS.md \"Skipping `is_badrpc` detection in a new live-node BIF codec crate\"",
             violations.len()
         ))
     }

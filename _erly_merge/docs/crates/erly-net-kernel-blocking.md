@@ -158,7 +158,7 @@ What this crate adds on top of the codec:
 
 Inherits from `erly-erldist-blocking`'s peer model: the peer has
 presented a valid cookie at handshake time. Same posture as the rest of
-the phase-9.5 live family.
+the live-node live family.
 
 ## Performance budget
 
@@ -198,7 +198,7 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
 mutability). All BIF methods take `&mut self`, so shared access
 across threads requires wrapping in `Arc<Mutex<NetKernelClient>>` --
 but moving a `NetKernelClient` to another thread is safe. Matches the
-rest of the phase-9.5 live family.
+rest of the live-node live family.
 
 ## Open questions
 
@@ -215,7 +215,7 @@ rest of the phase-9.5 live family.
 ## Notes on design choices
 
 - **Connection-owning, not borrowing.** Same call as the rest of the
-  phase-9.5 live family. v0.1 keeps the connection-owning shape for
+  live-node live family. v0.1 keeps the connection-owning shape for
   symmetry.
 - **Error wrapping over flattening.** `NetKernelClientError` has its own
   variants (`UnexpectedReply`, `MissingStateKey`, `DecodeState`) that

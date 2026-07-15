@@ -196,7 +196,7 @@ impl<A: Adapter> SupervisorClient<A> {
 
 Inherits from `erly-erldist-blocking`'s peer model: the peer has
 presented a valid cookie at handshake time. Same posture as the rest
-of the phase-9.5 blocking family.
+of the live-node blocking family.
 
 ## Performance budget
 
@@ -235,7 +235,7 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
 mutability). All BIF methods take `&mut self`, so shared access
 across threads requires wrapping in `Arc<Mutex<SupervisorClient>>` --
 but moving a `SupervisorClient` to another thread is safe. Matches
-the rest of the phase-9.5 blocking family.
+the rest of the live-node blocking family.
 
 ## Open questions
 
@@ -256,7 +256,7 @@ the rest of the phase-9.5 blocking family.
 ## Notes on design choices
 
 - **Connection-owning, not borrowing.** Same call as the rest of the
-  phase-9.5 blocking family. v0.1 keeps the connection-owning shape for
+  live-node blocking family. v0.1 keeps the connection-owning shape for
   symmetry.
 - **Error wrapping over flattening.** `SupervisorClientError` has its own
   variants (`BadRpc`, `UnexpectedReply`, `DecodeChild`, `MissingCountKey`,

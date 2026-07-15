@@ -35,7 +35,7 @@ sugar that drives the full start-sleep-analyse-stop sequence with
 window-aware timeouts, reply-shape unwrapping, and a connection type
 that carries the dist control plane.
 
-This is a lifecycle-flavoured phase-9.5 wrapper per ADR 0017's
+This is a lifecycle-flavoured live-node wrapper per ADR 0017's
 lifecycle carve-out: the value-add is lifecycle ownership
 (start/analyse/stop/restart orchestration), not a protocol codec
 split. The crate stays single-crate; there is no separate sans-io

@@ -237,7 +237,7 @@ impl<T> ReplyParser<T> {
 ```
 
 `is_badrpc` detection runs before the success-shape
-pattern-match inside every `parse` call (per the CLAUDE.md
+pattern-match inside every `parse` call (per the AGENTS.md
 pitfall). Consumers building their own (build, send, poll)
 loop feed the polled `Term` here; `MutateSession` calls
 `parse` internally after polling.
@@ -638,7 +638,7 @@ pub enum ReplyParseError {
     BadRpc { call: &'static str, reason: Box<Term> },
     /// Typed source from the delegated `erly-code` codec (purge,
     /// soft_purge); preserves the codec's diagnostic context per
-    /// ADR 0017 / CLAUDE.md "stringifying a typed error" pitfall.
+    /// ADR 0017 / AGENTS.md "stringifying a typed error" pitfall.
     CodeCodec(erly_code::CodeError),
     /// Typed source from the delegated `erly-supervisor` codec;
     /// preserves the codec's diagnostic context.
@@ -654,7 +654,7 @@ typed sources from `erly-code` and `erly-supervisor` which are
 errors do so on a per-variant projection.
 
 `TermDescription` is `pub use erly_etf::TermDescription` (the
-canonical type per the CLAUDE.md pitfall; no local copy).
+canonical type per the AGENTS.md pitfall; no local copy).
 
 `NodeDownReason` mirrors the ADR-0026 payload (`ConnectionClosed
 | NetTickTimeout | SendNetTickFailed`); re-exported from
@@ -772,7 +772,7 @@ canonical type per the CLAUDE.md pitfall; no local copy).
   variants chaining via `source()` so the codec's diagnostic
   context is preserved.
 - `is_badrpc` detection runs on every `parse_*_reply` before
-  pattern-matching on the success shape (per the CLAUDE.md
+  pattern-matching on the success shape (per the AGENTS.md
   pitfall; canonical idiom from `erly-supervisor`).
 - No `panic!` on user input; no `unwrap` outside tests.
 - `Send + Sync + 'static` on all public types.
@@ -819,7 +819,7 @@ is out of scope.
 - **Session-layer tests** (`tests/session.rs`). Exercises
   `MutateSession` against `MockAdapter` (from
   `erly_otp_harness::mock`, the canonical shared mock per the
-  CLAUDE.md pitfall). Coverage: smoke-path for each submodule;
+  AGENTS.md pitfall). Coverage: smoke-path for each submodule;
   one test per `SessionError` variant.
 - **Real-OTP integration test** (`tests/realotp.rs`). Self-skips
   via `OtpFixture::start` returning `None` when `epmd`/`erl` are

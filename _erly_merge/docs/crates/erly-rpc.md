@@ -124,7 +124,7 @@ on which constructor was used.
 ### Shared types
 
 - `pub struct RpcEnvelope { module: Atom, function: Atom, args: Term, label: &'static str }`
-  -- a fully-encoded RPC call descriptor shared across all phase-9.5
+  -- a fully-encoded RPC call descriptor shared across all live-node
   codec siblings (`erly-net-kernel`, `erly-global`, `erly-supervisor`,
   etc.). Each sibling exposes encoder functions that return this type;
   the caller feeds it directly to `Rpc::call(env.module, env.function,
@@ -133,10 +133,10 @@ on which constructor was used.
 - `pub fn is_badrpc(term: &Term) -> Option<&Term>`
   -- the canonical `{badrpc, Reason}` detector. Returns `Some(reason)`
   when `term` is a 2-tuple whose first element is the atom `badrpc`;
-  `None` otherwise. Every `parse_*_reply` in a phase-9.5 BIF-codec
+  `None` otherwise. Every `parse_*_reply` in a live-node BIF-codec
   crate MUST call this before success-path pattern matching (per the
-  `is_badrpc` pitfall in CLAUDE.md). Lifted from `erly-cluster` so all
-  phase-9.5 codecs share the same check rather than each duplicating it.
+  `is_badrpc` pitfall in AGENTS.md). Lifted from `erly-cluster` so all
+  live-node codecs share the same check rather than each duplicating it.
 
 ### Entry points
 

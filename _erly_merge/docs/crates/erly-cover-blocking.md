@@ -39,8 +39,8 @@ branch coverage, selective per-line instrumentation, and
 Elixir line-level coverage (the Elixir compiler skips
 `sys_coverage`, leaving native line modes nothing to count).
 
-The crate is **single-crate lifecycle-oriented** per CLAUDE.md's
-"phase-9.5 crates whose value-add is *lifecycle* stay
+The crate is **single-crate lifecycle-oriented** per AGENTS.md's
+"live-node crates whose value-add is *lifecycle* stay
 single-crate" guidance. ADR 0017's sans-io / `-live` split does
 not apply -- the codec lives in `erly-cover` (sans-io); the
 value-add here is composition + lifecycle (instrumentation
@@ -878,7 +878,7 @@ crate does.
 ## Trust model
 
 The peer is cookie-authenticated at the dist layer; same
-posture as the rest of the phase-9.5 blocking family. Cover-
+posture as the rest of the live-node blocking family. Cover-
 instrumentation is a tier-2 operation per the
 capability-tier model (`~/erly-analysis/trust-model/`):
 mutate-with-risk -- the consumer is changing peer state but

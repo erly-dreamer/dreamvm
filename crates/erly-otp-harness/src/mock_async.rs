@@ -586,7 +586,7 @@ mod tests {
     async fn with_negotiated_flags_overrides_default() {
         use erly_erldist::{DFlag, DFlags};
         // Default DFlags do NOT include `Published` (the hidden-by-default
-        // pitfall recorded in CLAUDE.md). Force it on and verify the
+        // pitfall recorded in AGENTS.md). Force it on and verify the
         // override propagates through `negotiated_flags()`.
         let custom = DFlags::default().set(DFlag::Published);
         let (adapter, _sent) = MockAsyncAdapter::new(vec![]);

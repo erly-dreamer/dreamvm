@@ -31,7 +31,7 @@ window, the choice between `sample` (windowed) and `stats`
 (instantaneous), reply-shape unwrapping, and a connection
 type that carries the dist control plane.
 
-A phase-9.5 trigger-and-collect adapter: `Adapter` trait abstraction,
+A live-node trigger-and-collect adapter: `Adapter` trait abstraction,
 `connect()` / `peer()` / `close()` surface, `Decode` error wrapping the
 upstream `MsaccError`. No separate oracle file (ADR 0016 carve-out --
 the format-decode oracle lives in `erly-msacc`). `msacc:start/1`'s
@@ -531,7 +531,7 @@ tokio, no async-std, no salsa, no logging. `Send`; not
   read-only, and `sample` self-cleans on the BEAM side.
   Drop just closes the dist socket.
 - **Connection-owning, not borrowing.** Same as
-  instrument-blocking -- consistent phase-9.5 shape; a
+  instrument-blocking -- consistent live-node shape; a
   shared-connection abstraction earns its place when a
   consumer surfaces multi-wrapper composition.
 - **Window-timeout arithmetic baked into `sample`.** The

@@ -162,7 +162,7 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
 
 Inherits from `erly-erldist-blocking`'s peer model: the peer
 has presented a valid cookie at handshake time. Same posture
-as the rest of the phase-9.5 blocking family.
+as the rest of the live-node blocking family.
 
 ## Performance budget
 
@@ -221,7 +221,7 @@ access across threads requires wrapping in `Arc<Mutex<PgClient>>`
 ## Notes on design choices
 
 - **Connection-owning, not borrowing.** Same call as the rest
-  of the phase-9.5 blocking family. v0.1 keeps the connection-
+  of the live-node blocking family. v0.1 keeps the connection-
   owning shape for symmetry; a borrowed-connection abstraction
   earns its place when a consumer surfaces.
   `erly-cluster::Session<'a, A>` is the borrowed-adapter
@@ -233,4 +233,4 @@ access across threads requires wrapping in `Arc<Mutex<PgClient>>`
   `Codec(PgError)` wrapper. `From<PgError>` flattens at the
   boundary so call sites use `?` naturally. Per ADR 0017's
   API-stability commitment, the shape matches the rest of
-  the phase-9.5 blocking family.
+  the live-node blocking family.

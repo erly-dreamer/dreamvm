@@ -83,7 +83,7 @@ routing several submodules through sans-io codec sibling crates
 A single crate with four submodules (`process`, `app`, `ets`,
 `system`) plus a small `Session` ergonomics layer. Trace
 streaming (`erlang:trace/3` event subscription) lives in
-`erly-trace-blocking` (phase 9.5), not here -- the asynchronous
+`erly-trace-blocking` (live-node), not here -- the asynchronous
 multi-event tracer-pid shape does not fit the
 `(DistMessage, ReplyParser)` triple this crate is built around.
 See Out of scope.
@@ -763,7 +763,7 @@ decoded terms.
   shape; surface it when OTP stabilises the contract. (See the
   `ets` submodule note.)
 - **Trace event streaming.** Lives in `erly-trace-blocking`
-  (phase 9.5), not here. Tool-builder test: an observability
+  (live-node), not here. Tool-builder test: an observability
   tool that wants `dbg`-style trace data over the cluster
   needs `erlang:trace/3` + a tracer-pid receiver. Engineering
   reason: the trace surface is asynchronous and multi-event
@@ -910,7 +910,7 @@ decoded terms.
   drive_loop_routing`) cover the
   `Status::Unknown -> SessionError::NodeDown` path via
   `erly_otp_harness::mock::MockAdapter::dropping_after_send`,
-  the same harness mock the eight phase-9.5 live wrappers
+  the same harness mock the eight live-node live wrappers
   use.
 - **No fuzz target.** The reply-shape surface is fully
   enumerated by OTP's documented per-key shapes; fuzzing
@@ -975,7 +975,7 @@ to introspect specific keys do so on the typed `Term`.
    `Pin<&mut Self>` or a different shape entirely. The trait
    may need to grow when the second adapter
    (`erly-erldist-tokio`) lands; affects every crate that
-   re-exports it (cluster, the 8 phase-9.5 live wrappers).
+   re-exports it (cluster, the 8 live-node live wrappers).
 5. **Per-call timeout vs per-session timeout.**
    `Session::<verb>` takes `timeout: Duration` per call. A
    per-session default (with per-call override) is more
@@ -985,7 +985,7 @@ to introspect specific keys do so on the typed `Term`.
    *Resolved: codec siblings now carry counts; mapping fns
    preserve them.*
 7. ~~**Default-feature footprint of live-wrapper delegation.**~~
-   *Resolved by ADR 0017 (phase-9.5 sans-io / -live split).*
+   *Resolved by ADR 0017 (live-node sans-io / -live split).*
    The three live-wrapper crates (`erly-app-runtime`,
    `erly-process-info`, `erly-system-info`) each split into a
    sans-io codec at layer 4 + a `-live` companion at layer 5.
@@ -997,7 +997,7 @@ to introspect specific keys do so on the typed `Term`.
    sans-io codec siblings per ADR 0017. `cluster::ets` still
    carries its own `EtsInfoKey` / `EtsTableId` / `EtsInfo` types
    and decoders because no `erly-ets` codec crate exists yet.
-   **Trigger to act:** when `erly-ets` lands as a phase-9.5 pair
+   **Trigger to act:** when `erly-ets` lands as a live-node pair
    (sans-io codec + `-live`), `cluster::ets` joins the same
    delegation pattern and consolidates the type duplication.
    Until then, the local types stand.

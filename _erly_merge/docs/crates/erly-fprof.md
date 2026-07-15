@@ -490,7 +490,7 @@ Decoded via `erly_trace_events::Timestamp::NowStyle`.
 - **Trace recording / control.** `fprof:trace/2`,
   `fprof:profile/1` start tracing on a live node; this crate
   reads what they write. The control surface belongs to a
-  sibling `erly-fprof-blocking` crate at layer 5 (phase 9.5 of
+  sibling `erly-fprof-blocking` crate at layer 5 (live-node of
   the roadmap, status: ready). The blocking crate composes
   `erly-rpc` for the wire layer and feeds captured trace
   files back through this parser.

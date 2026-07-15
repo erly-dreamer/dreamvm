@@ -36,7 +36,7 @@ encoded RPC envelope, the reply-shape unwrapping
 and a connection type that owns the dist control plane
 across many sequential snapshots.
 
-This is the simplest of the phase-9.5 trigger-and-collect
+This is the simplest of the live-node trigger-and-collect
 adapters and serves as the template the others follow:
 profiler-output static parsers (`erly-{c,e,f}prof`,
 `erly-msacc`) all get blocking counterparts that look like this
@@ -73,7 +73,7 @@ References:
 - `+M<S>atags` documentation (`erts/emulator/beman/erts_alloc.md`):
   per-allocator tagging configuration that controls which
   block types report histograms.
-- `erly-trace-blocking` is the prior phase-9.5 lifecycle crate; we adopt
+- `erly-trace-blocking` is the prior live-node lifecycle crate; we adopt
   its `Adapter` trait pattern for testability and the same
   `connect()` / `peer()` / `close()` surface for the
   connection type.
@@ -559,7 +559,7 @@ logging. `Send` (the underlying adapters are `Send`); not
   would be free functions that take `&mut DistConnection`,
   letting consumers share one connection across multiple
   wrapper crates. v0.1 keeps the connection-owning shape
-  for symmetry with erly-trace-blocking (the recurring phase-9.5
+  for symmetry with erly-trace-blocking (the recurring live-node
   pattern) and to keep the ergonomics simple. A
   shared-connection abstraction earns its place when a
   consumer surfaces the multi-wrapper composition need
@@ -608,7 +608,7 @@ logging. `Send` (the underlying adapters are `Send`); not
     because the `{error, not_enabled}` shape is intercepted
     upstream.
   This shape recurs when adapting this crate's pattern to
-  another phase-9.5 blocking crate whose static parser also
+  another live-node blocking crate whose static parser also
   unwraps `{ok, _}` (the rule of thumb: pre-check for
   operationally-typed error shapes, otherwise pass through
   to the static parser unchanged).

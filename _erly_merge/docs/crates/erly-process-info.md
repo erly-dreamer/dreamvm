@@ -191,7 +191,7 @@ pub enum ProcessInfoError {
     },
 }
 
-// Re-exported from erly-etf (canonical type per CLAUDE.md pitfalls).
+// Re-exported from erly-etf (canonical type per AGENTS.md pitfalls).
 pub use erly_etf::TermDescription;
 ```
 

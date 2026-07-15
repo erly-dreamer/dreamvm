@@ -218,7 +218,7 @@ multiple threads require wrapping in `Arc<tokio::sync::Mutex<...>>`).
 ## Open questions
 
 1. **Connection re-use across `-tokio` families.** Same pattern as the
-   rest of the phase-9.5 async family: not earned at v0.1.
+   rest of the live-node async family: not earned at v0.1.
 
 ## Notes on design choices
 

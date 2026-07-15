@@ -276,7 +276,7 @@ pub enum DistError {
     /// `am_Empty` -- the empty atom `''`.  We surface non-`am_Empty` values as
     /// a typed error to catch protocol drift early: silently accepting an
     /// unexpected shape here would be the fabrication antipattern named in
-    /// the CLAUDE.md pitfalls.
+    /// the AGENTS.md pitfalls.
     ///
     /// Note: REG_SEND (ops 6/16) is explicitly excluded from this validation;
     /// `dist.c:2472` documents that the cookie position is intentionally not

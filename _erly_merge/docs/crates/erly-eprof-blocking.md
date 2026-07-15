@@ -48,7 +48,7 @@ typed output, this crate redirects output to a known temp file
 parses locally with `erly_eprof::parse`. The temp file is deleted
 after a successful parse (best-effort).
 
-This is a lifecycle-flavoured phase-9.5 wrapper per ADR 0017's
+This is a lifecycle-flavoured live-node wrapper per ADR 0017's
 lifecycle carve-out: the value-add is lifecycle ownership
 (gen_server start / profiling start / stop / analyze / gen_server stop
 orchestration), not a protocol codec split. The crate stays single-crate;

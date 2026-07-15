@@ -229,7 +229,7 @@ pub fn stop(
 // ---------------------------------------------------------------------------
 
 fn parse_start_reply(t: Term, call: &'static str) -> Result<AppStartResult, ReplyParseError> {
-    // badrpc check MUST come first (per discipline in CLAUDE.md).
+    // badrpc check MUST come first (per discipline in AGENTS.md).
     if let Some(reason) = is_badrpc(&t) {
         return Err(ReplyParseError::BadRpc {
             call,

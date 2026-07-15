@@ -67,7 +67,7 @@ impl From<Atom> for SupervisorRef {
 // ---------------------------------------------------------------------------
 
 fn map_sup_error(e: erly_supervisor::SupervisorError) -> ReplyParseError {
-    // Preserve the typed source per ADR 0017 / CLAUDE.md "stringifying a
+    // Preserve the typed source per ADR 0017 / AGENTS.md "stringifying a
     // typed error" pitfall. Consumers can downcast through `source()` or
     // pattern-match on `ReplyParseError::SupervisorCodec(inner)` to recover
     // the codec-side variant payload (`DecodeChild`, `MissingCountKey`, etc.).

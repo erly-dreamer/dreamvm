@@ -190,7 +190,7 @@ pub enum BootScriptError {
 ```
 
 `TermDescription` is re-exported from `erly-etf`; same idiom
-as `erly-supervisor` and the rest of the phase-9.5 codecs.
+as `erly-supervisor` and the rest of the live-node codecs.
 
 ### Behavioural guarantees
 

@@ -180,7 +180,7 @@ norm; callers needing multi-threaded access must serialise externally.
 ## Open questions
 
 1. **Connection re-use across blocking client families.** Same as the
-   rest of the phase-9.5 blocking family.
+   rest of the live-node blocking family.
 
 ## Cross-references
 

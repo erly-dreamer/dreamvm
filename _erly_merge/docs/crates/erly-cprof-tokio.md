@@ -183,8 +183,8 @@ itself exits unexpectedly mid-call.
    fine-grained BIF methods and the start/analyse/stop legs of `sample`.
 5. **`is_badrpc` is checked before any term-level match.** `extract_count`
    and `decode_analyse_reply` both call `is_badrpc(&reply)` before
-   pattern-matching the success shape, per the phase-9.5 codec discipline
-   (CLAUDE.md pitfall).
+   pattern-matching the success shape, per the live-node codec discipline
+   (AGENTS.md pitfall).
 6. **Decode errors do not invalidate the connection.** A `Decode` or
    `UnexpectedReply` error ends the call but leaves `CprofTokioClient`
    usable for subsequent calls. Errors at the dist layer (`Adapter`,

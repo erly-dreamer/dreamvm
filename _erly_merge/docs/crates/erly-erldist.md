@@ -1002,7 +1002,7 @@ error do not need a second poll. Variant-level `PartialEq` / `Eq`
 
 The contract every transport implementation honours. Lives
 here (sans-io tier) so consumers like `erly-cluster` and the
-8 phase-9.5 live wrappers can name it without coupling to any
+8 live-node live wrappers can name it without coupling to any
 specific I/O runtime. `erly-erldist-blocking` provides the
 canonical `impl Adapter for DistConnection` over
 `std::net::TcpStream`; `erly-erldist-tokio` implements

@@ -151,7 +151,7 @@ What this crate adds on top of the codec:
 ## Trust model
 
 Inherits from `erly-erldist-tokio`'s peer model: the peer has presented a
-valid cookie at handshake time. Same posture as the rest of the phase-9.5
+valid cookie at handshake time. Same posture as the rest of the live-node
 tokio client family.
 
 ## Performance budget
@@ -202,7 +202,7 @@ access across tasks does not require `Mutex`.
   the dist channel went down) and `Adapter` (which signals a mid-call I/O
   error). The variant carries the call label for diagnostics.
 - **Connection-owning, not borrowing.** Same call as the rest of the
-  phase-9.5 tokio client family. v0.1 keeps the connection-owning shape for
+  live-node tokio client family. v0.1 keeps the connection-owning shape for
   symmetry with the blocking sibling.
 - **Error wrapping over flattening.** `PersistentTermTokioClientError` mirrors
   the codec's `PersistentTermError` variants verbatim (`BadRpc`,

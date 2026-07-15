@@ -320,7 +320,7 @@ retrying.
 - **`instrument` runtime control.** `instrument:allocations/1`
   and `carriers/1` are run in-process by a live BEAM; this
   crate is read-only post-mortem. Triggering and collection
-  belong to `erly-instrument-blocking` (phase 9.5, ready;
+  belong to `erly-instrument-blocking` (live-node, ready;
   pairs with this crate).
 - **Pretty-printing.** OTP's example `instrument(3)` output
   is presentation work; consumers render their own tables /

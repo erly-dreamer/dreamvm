@@ -190,7 +190,7 @@ mod tests {
     }
 
     // Variant-shape tests: verify error wrapping preserves the typed source
-    // chain (CLAUDE.md pitfall "Stringifying a typed error...").  These
+    // chain (AGENTS.md pitfall "Stringifying a typed error...").  These
     // exercise the From impl and BlockingError::from_* constructors for
     // variants that are hard to trigger through the mock network path.
 

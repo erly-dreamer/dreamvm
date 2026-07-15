@@ -181,7 +181,7 @@ across threads by wrapping in a `Mutex`).
 ## Open questions
 
 1. **Connection re-use across `-blocking` families.** Same pattern
-   as the rest of the phase-9.5 blocking family: not earned at
+   as the rest of the live-node blocking family: not earned at
    v0.1.
 
 ## Cross-references

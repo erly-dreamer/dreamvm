@@ -236,7 +236,7 @@ source at the format boundary).
 
 Format-crate-tier resilience: malformed metadata surfaces typed
 errors (`DbgiError`), not panics. Per the resilience discipline
-in CLAUDE.md: never fabricate typed values from untyped ones;
+in AGENTS.md: never fabricate typed values from untyped ones;
 unknown shapes get a `TermDescription` for diagnostic. The
 silent-Nil-substitution pattern (from prior-art analysers) for
 unrecognised forms is explicitly REJECTED here -- the erly

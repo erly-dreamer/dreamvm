@@ -43,7 +43,7 @@ Two consumer profiles compose against this surface:
   widens to include `net_kernel` queries.
 
 ADR 0017 is the sans-io / -live split this crate follows: each
-phase-9.5 BIF-query wrapper ships as a codec at layer 4 + a live
+live-node BIF-query wrapper ships as a codec at layer 4 + a live
 client at layer 5.
 
 References:

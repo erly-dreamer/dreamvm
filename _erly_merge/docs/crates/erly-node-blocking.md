@@ -51,7 +51,7 @@ only needs to *call out* to a real BEAM node uses
 for this crate. The line is "do you need to accept inbound dist
 connections" -- if no, Mode A is the simpler answer.
 
-This is a lifecycle-oriented crate per CLAUDE.md's "phase-9.5
+This is a lifecycle-oriented crate per AGENTS.md's "live-node
 crates whose value-add is *lifecycle* stay single-crate"
 guidance. ADR 0017's sans-io / -live split does not apply -- the
 value-add here is the lifecycle contract with the network and
@@ -1112,7 +1112,7 @@ awaiting its io_reply).
 ### Hosting client-state machines
 
 Per ADR 0022, every client-style crate that synthesises caller
-identity (today `erly-rpc`; tomorrow phase-9.5 `-live`
+identity (today `erly-rpc`; tomorrow live-node `-live`
 wrappers that own initiator-side state machines) ships two
 constructors:
 
@@ -2687,7 +2687,7 @@ are tempting:
   hidden and others as visible) to instantiate two different
   types. The configuration shape is the right cut here.
 - **Single-crate lifecycle pattern (no codec / blocking split).**
-  Per ADR 0017, the split applies to phase-9.5 BIF-query
+  Per ADR 0017, the split applies to live-node BIF-query
   wrappers where the codec is the value-add. This crate's
   value-add is the lifecycle contract -- the listener, the
   acceptor, the peer registry, the dispatch loop. Splitting
@@ -2991,7 +2991,7 @@ connections?":
   client work, `erly-dist-pool-blocking` for managed outbound peer
   pools, `erly-anchor` for cleanup-on-disconnect coordination,
   `erly-rpc` for typed RPC envelopes, `erly-cluster` and
-  the phase-9.5 BIF wrappers (`erly-process-info-blocking`,
+  the live-node BIF wrappers (`erly-process-info-blocking`,
   `erly-supervisor-blocking`, etc.) for blocking queries against the
   cluster. None of these reach for `erly-node-blocking`.
 - **Mode B / Mode C.** A Rust service that needs to *receive*

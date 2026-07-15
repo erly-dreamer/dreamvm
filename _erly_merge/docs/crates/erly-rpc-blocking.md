@@ -10,7 +10,7 @@ Layer: 5 (see xtask layer map; depends on `erly-rpc`,
 The blocking glue that drives a sans-io `erly-rpc` `Rpc` to completion
 over a blocking `erly-erldist` `Adapter`, plus the shared
 `BlockingClient<A, E>` base and `BlockingError` trait used by the
-phase-9.5 `-blocking` wrapper crates.
+live-node `-blocking` wrapper crates.
 
 `drive` is the `erly-rpc` analogue of the `erly-erldist` ->
 `erly-erldist-blocking` split: a sans-io state machine on one layer,

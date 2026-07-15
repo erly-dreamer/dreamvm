@@ -40,7 +40,7 @@ Two consumer profiles compose against this surface:
   ships ready for that delegation when cluster's surface widens.
 
 ADR 0017 is the sans-io / -blocking split this crate follows: each
-phase-9.5 BIF-query wrapper ships as a codec at layer 4 + a blocking
+live-node BIF-query wrapper ships as a codec at layer 4 + a blocking
 client at layer 5.
 
 References:

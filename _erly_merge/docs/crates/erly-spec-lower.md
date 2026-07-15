@@ -31,7 +31,7 @@ build-time generator would force an extraction later when the inference
 layer needs the same lowering. It earns its own crate now.
 
 The algorithm is borrowed from the sister analyzer's Erlang spec lifter
-(per CLAUDE.md) but adapted to consume erly's already-parsed
+(per AGENTS.md) but adapted to consume erly's already-parsed
 `erly-erl-ast::TypeExpr` rather than raw ETF terms, and to build
 `erly-types` arena types.
 
@@ -192,7 +192,7 @@ as a fresh `Param`, so the linkage survives just like a
   covers Elixir specs structurally (shared grammar). Elixir struct types,
   protocol types, and Gleam HM-imported types may need dedicated handling.
   Trigger: an Elixir/Gleam analysis consumer in active work. Erlang is the
-  canonical reference (CLAUDE.md); asymmetric depth is by design.
+  canonical reference (AGENTS.md); asymmetric depth is by design.
 - **Precise tagged-tuple record lowering.** `record/1` lowers to
   `tuple()` (any-arity tuple) rather than the concrete tagged tuple
   `{RecordName, Field1, ..., FieldN}`. The engineering blocker: a

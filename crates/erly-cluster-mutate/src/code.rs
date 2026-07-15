@@ -38,7 +38,7 @@ pub use erly_code::SoftPurgeResult;
 // ---------------------------------------------------------------------------
 
 fn map_code_error(e: erly_code::CodeError) -> ReplyParseError {
-    // Preserve the typed source per ADR 0017 / CLAUDE.md "stringifying a
+    // Preserve the typed source per ADR 0017 / AGENTS.md "stringifying a
     // typed error" pitfall. Consumers can downcast through `source()` or
     // pattern-match on `ReplyParseError::CodeCodec(inner)` to recover the
     // full codec-side diagnostic (`call`, `got`, etc.).

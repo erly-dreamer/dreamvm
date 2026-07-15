@@ -175,7 +175,7 @@ introduced silent divergence (some local copies mis-described
   -- atom-keyed map lookup that distinguishes the three relevant
   cases: `Ok(None)` for key absent, `Ok(Some(atom))` for key
   present with an atom value, and `Err(describe_term(v))` for
-  key present with a non-atom value. Used by phase-9.5 BIF
+  key present with a non-atom value. Used by live-node BIF
   decoders that need to surface `Field is wrong type` as a
   typed `DecodeX` error rather than collapsing it to
   `MissingKey`. Plain "key absent or wrong type both return
@@ -184,7 +184,7 @@ introduced silent divergence (some local copies mis-described
   distinction is load-bearing.
 
 Seven shape-asserting decode helpers consolidate the pattern that was
-previously duplicated across every phase-9.5 BIF-codec crate. Each
+previously duplicated across every live-node BIF-codec crate. Each
 returns `Result<T, TermDescription>` -- error-type-agnostic so call
 sites `.map_err` to their own error type. Helpers:
 

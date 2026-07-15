@@ -92,7 +92,7 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 
 Inherits from `erly-erldist-tokio`'s peer model: the peer has presented
 a valid cookie at handshake time. Same posture as the rest of the
-phase-9.5 live family.
+live-node live family.
 
 ## Performance budget
 

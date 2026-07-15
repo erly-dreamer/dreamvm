@@ -204,9 +204,9 @@ documented function; none is needed today.
 
 - **Full Elixir / Gleam stdlib parity with the Erlang surface.** The
   Erlang/OTP surface lands first (it is the canonical reference per
-  CLAUDE.md, and Elixir compiles through it). Elixir and Gleam stdlib
+  AGENTS.md, and Elixir compiles through it). Elixir and Gleam stdlib
   coverage follows as the multi-language analysis story is exercised.
-  Asymmetric depth is by design, not a gap (per CLAUDE.md). Trigger:
+  Asymmetric depth is by design, not a gap (per AGENTS.md). Trigger:
   Elixir / Gleam analysis consumers in active work.
 - **Multi-OTP-version corpora.** v0.1 generates against the single
   `mise.toml`-pinned OTP major. Version-tagged corpora ride the

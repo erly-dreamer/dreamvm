@@ -160,7 +160,7 @@ What this crate adds on top of the codec:
 ## Trust model
 
 Inherits from `erly-erldist-blocking`'s peer model: the peer has presented a
-valid cookie at handshake time. Same posture as the rest of the phase-9.5 live
+valid cookie at handshake time. Same posture as the rest of the live-node live
 family.
 
 ## Performance budget
@@ -195,7 +195,7 @@ loop (this crate) -- is microseconds. Benchmarks not earned
 mutability). All BIF methods take `&mut self`, so shared access
 across threads requires wrapping in `Arc<Mutex<PersistentTermClient>>`
 -- but moving a `PersistentTermClient` to another thread is safe.
-Matches the rest of the phase-9.5 live family.
+Matches the rest of the live-node live family.
 
 ## Open questions
 
@@ -207,7 +207,7 @@ Matches the rest of the phase-9.5 live family.
 ## Notes on design choices
 
 - **Connection-owning, not borrowing.** Same call as the rest of the
-  phase-9.5 live family. v0.1 keeps the connection-owning shape for symmetry.
+  live-node live family. v0.1 keeps the connection-owning shape for symmetry.
 - **Error wrapping over flattening.** `PersistentTermClientError` has its own
   variants (`UnexpectedReply`, `MissingInfoKey`, `ZeroCreation`) that mirror the
   codec's `PersistentTermError` rather than carrying a
