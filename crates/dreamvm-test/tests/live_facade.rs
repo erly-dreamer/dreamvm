@@ -96,15 +96,23 @@ fn kill_removes_a_process_so_messages_no_longer_reach_it() {
     rt.block_on(node.send(vm.sink(), &1_i64)).expect("send");
     assert_eq!(vm.assert_received::<i64>(), 1);
 
-    // Kill the sink process. Its registered name is freed on exit, so a
-    // subsequent send by name resolves to nothing and drops.
+    // Kill the sink process. Its registered name is freed on exit and its
+    // native endpoint closes, so the facade reports a stopped sink rather than
+    // confusing process death with an empty live mailbox.
     vm.kill(vm.sink_pid()).expect("request sink termination");
     vm.drain();
+    assert!(matches!(
+        vm.try_receive::<i64>(),
+        Err(TestVmError::SinkStopped)
+    ));
+
+    // A subsequent fire-and-forget send to the now-unregistered name is still
+    // accepted at ingress, but it cannot revive or deliver to the dead sink.
     rt.block_on(node.send(vm.sink(), &2_i64))
         .expect("send to dead");
     vm.drain();
     assert!(
-        matches!(vm.try_receive::<i64>(), Ok(None)),
-        "a message to a killed process must not be delivered"
+        matches!(vm.try_receive::<i64>(), Err(TestVmError::SinkStopped)),
+        "a send to a killed process must not revive its native endpoint"
     );
 }
