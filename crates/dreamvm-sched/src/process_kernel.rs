@@ -912,7 +912,7 @@ impl ProcessKernel {
                     Err(ProcessEffectError::ProcessGone)
                 } else {
                     match target {
-                        HostMonitorTarget::Pid(pid) if pid.node() == self.table.local_node() => {
+                        HostMonitorTarget::Pid(pid) if self.table.is_local_node(pid.node()) => {
                             if self.table.monitor(&from, &pid, ref_.clone()).is_none() {
                                 self.table.deliver_immediate_pid_down(&from, &ref_, &pid);
                             }
@@ -956,7 +956,7 @@ impl ProcessKernel {
             HostOp::Link { from, to, ack } => {
                 let outcome = if !self.table.is_alive(&from) {
                     Err(ProcessEffectError::ProcessGone)
-                } else if to.node() != self.table.local_node() {
+                } else if !self.table.is_local_node(to.node()) {
                     Err(ProcessEffectError::RemoteUnsupported)
                 } else if self.table.link(&from, &to) {
                     Ok(ProcessEffectOutcome::Done)
@@ -970,7 +970,7 @@ impl ProcessKernel {
             HostOp::Unlink { from, to, ack } => {
                 let outcome = if !self.table.is_alive(&from) {
                     Err(ProcessEffectError::ProcessGone)
-                } else if to.node() != self.table.local_node() {
+                } else if !self.table.is_local_node(to.node()) {
                     Err(ProcessEffectError::RemoteUnsupported)
                 } else if self.table.unlink(&from, &to) {
                     Ok(ProcessEffectOutcome::Done)
@@ -1155,7 +1155,7 @@ impl ProcessKernel {
             match query {
                 SubstrateQuery::IsProcessAlive { pid, reply } => {
                     let _ = reply
-                        .send(pid.node() != self.table.local_node() || self.table.is_alive(&pid));
+                        .send(!self.table.is_local_node(pid.node()) || self.table.is_alive(&pid));
                 }
                 SubstrateQuery::Whereis { name, reply } => {
                     let pid = match self.table.whereis_name(&AtomIndex::pack(name, 0, 0)) {
@@ -1665,7 +1665,7 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Link { target } => {
-                            let resume = if target.node() != self.table.local_node() {
+                            let resume = if !self.table.is_local_node(target.node()) {
                                 Resume::EffectRemoteUnsupported
                             } else if self.table.link(&pid, &target) {
                                 Resume::EffectDone
@@ -1679,7 +1679,7 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Unlink { target } => {
-                            let resume = if target.node() != self.table.local_node() {
+                            let resume = if !self.table.is_local_node(target.node()) {
                                 Resume::EffectRemoteUnsupported
                             } else {
                                 let _ = self.table.unlink(&pid, &target);
@@ -1692,7 +1692,7 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Monitor { target, ref_ } => {
-                            let resume = if target.node() != self.table.local_node() {
+                            let resume = if !self.table.is_local_node(target.node()) {
                                 Resume::EffectRemoteUnsupported
                             } else {
                                 if self.table.monitor(&pid, &target, ref_.clone()).is_none() {
@@ -1985,7 +1985,7 @@ impl ProcessKernel {
 
     fn resolve_fiber_dest(&self, destination: &Term) -> Option<ErlPid> {
         match destination.view() {
-            ReprView::Pid(pid) if pid.inner().node() == self.table.local_node() => {
+            ReprView::Pid(pid) if self.table.is_local_node(pid.inner().node()) => {
                 Some(pid.inner().clone())
             }
             ReprView::Atom(atom) => {
@@ -2003,7 +2003,7 @@ impl ProcessKernel {
                 else {
                     return None;
                 };
-                if node.atom() != self.table.local_node() {
+                if !self.table.is_local_node(node.atom()) {
                     return None;
                 }
                 match self.table.whereis_name(name)? {
@@ -2017,9 +2017,9 @@ impl ProcessKernel {
 
     fn fiber_dest_is_remote(&self, destination: &Term) -> bool {
         match destination.view() {
-            ReprView::Pid(pid) => pid.inner().node() != self.table.local_node(),
+            ReprView::Pid(pid) => !self.table.is_local_node(pid.inner().node()),
             ReprView::Tuple(fields) if fields.len() == 2 => {
-                matches!(fields[1].view(), ReprView::Atom(node) if node.atom() != self.table.local_node())
+                matches!(fields[1].view(), ReprView::Atom(node) if !self.table.is_local_node(node.atom()))
             }
             _ => false,
         }

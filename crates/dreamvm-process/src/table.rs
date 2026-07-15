@@ -2615,7 +2615,7 @@ impl ProcessTable {
         if self.cross_sched.is_some() || self.inbox_directory.is_some() {
             return FastSend::Fallback;
         }
-        if caller.node() != self.local_node() || target.node() != self.local_node() {
+        if !self.is_local_node(caller.node()) || !self.is_local_node(target.node()) {
             return FastSend::Fallback;
         }
         if self
@@ -2629,7 +2629,7 @@ impl ProcessTable {
 
         let target_local = self.localize_pid_for_lookup(target);
         let target: &ErlPid = &target_local;
-        if target.node() != self.local_node() {
+        if !self.is_local_node(target.node()) {
             return FastSend::Fallback;
         }
         let Some(proc) = self.processes.get_mut(target) else {
@@ -2715,7 +2715,7 @@ impl ProcessTable {
                 // EPMD creation, but our processes are keyed under the
                 // generator's creation. See `localize_pid_for_lookup`.
                 let target = self.localize_pid_for_lookup(p.inner()).into_owned();
-                if target.node() == self.local_node() {
+                if self.is_local_node(target.node()) {
                     // Route to the home scheduler when the target is sibling-owned
                     // (or mid-migration), else deliver locally -- the chunk-5d seam.
                     // A plain USER `!` / `send` RESETS the receiver's active
@@ -3212,9 +3212,32 @@ impl ProcessTable {
         self.wire_node_alias = Some(node);
     }
 
+    /// The wire-visible alias assigned to this VM, if it booted unnamed.
+    ///
+    /// Sibling scheduler construction copies this identity so every local
+    /// ownership check in a multi-scheduler VM classifies the same pid alike.
+    pub fn wire_node_alias(&self) -> Option<&erly_symbols::Atom> {
+        self.wire_node_alias.as_ref()
+    }
+
     /// Whether `node` names this process table, including a dynamic wire alias.
     pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
         node == self.local_node() || self.wire_node_alias.as_ref() == Some(node)
+    }
+
+    /// Convert a pid that names this VM to its internal process identity.
+    ///
+    /// Local process ownership is node-alias and creation agnostic. In
+    /// particular, a pid minted while an embedded VM was still
+    /// `nonode@nohost` may return from distribution carrying the VM's assigned
+    /// wire name and live creation. OTP decodes that external pid back to the
+    /// same internal `(id, serial)` identity; DREAM performs the equivalent
+    /// normalization at local ownership and routing boundaries.
+    ///
+    /// Returns `None` for a pid owned by another node.
+    pub fn canonical_local_pid<'a>(&self, pid: &'a ErlPid) -> Option<std::borrow::Cow<'a, ErlPid>> {
+        self.is_local_node(pid.node())
+            .then(|| self.localize_pid_for_lookup(pid))
     }
 
     /// Whether this table has a node identity that can route distribution work.
@@ -3342,9 +3365,10 @@ impl ProcessTable {
     /// local-node pid is local. Callers use [`Self::try_route_cross_sched`] when
     /// this method reports a sibling-owned target.
     pub fn home_is_local(&self, target: &ErlPid) -> bool {
-        if target.node() != self.local_node() {
+        let Some(target) = self.canonical_local_pid(target) else {
             return false; // remote-node pid: not owned by any local scheduler.
-        }
+        };
+        let target = target.as_ref();
         match &self.cross_sched {
             // N=1: one scheduler owns every local-node pid.
             None => true,
@@ -3481,10 +3505,8 @@ impl ProcessTable {
     /// to).
     pub fn resolve_home(&self, target: &ErlPid) -> Option<usize> {
         let outbox = self.cross_sched.as_ref()?;
-        if target.node() != self.local_node() {
-            return None; // remote-node pid: not a local-scheduler home.
-        }
-        Some((outbox.home_of)(target))
+        let target = self.canonical_local_pid(target)?;
+        Some((outbox.home_of)(target.as_ref()))
     }
 
     /// Route `signal` to its target's home scheduler inbox if the target is
@@ -3504,10 +3526,10 @@ impl ProcessTable {
         let Some(outbox) = &self.cross_sched else {
             return false;
         };
-        let target = signal.target().inner();
-        if target.node() != self.local_node() {
+        let Some(target) = self.canonical_local_pid(signal.target().inner()) else {
             return false; // remote-node: the dist queue handles it, not a sibling.
-        }
+        };
+        let target = target.as_ref();
         // Physically resident here: do NOT route away (mirrors the residency-first
         // check in `home_is_local`). Closes the spawn-then-send race -- a freshly-
         // spawned child whose override is not yet published lives here and must be
@@ -3576,10 +3598,10 @@ impl ProcessTable {
         let Some(outbox) = &self.cross_sched else {
             return false;
         };
-        let target = signal.target().inner();
-        if target.node() != self.local_node() {
+        let Some(target) = self.canonical_local_pid(signal.target().inner()) else {
             return false; // remote-node: the dist queue handles it.
-        }
+        };
+        let target = target.as_ref();
         if self.processes.contains_key(target) {
             return false; // resident here: the caller delivers locally.
         }
@@ -3894,10 +3916,9 @@ impl ProcessTable {
 
     /// Combined [`Self::ingest`] + signal check, the full-pid variant.
     pub fn ingest_and_check(&mut self, pid: &ErlPid) -> bool {
-        if pid.node() != self.local_node() {
+        let Some(key) = self.local_pid_key(pid) else {
             return false;
-        }
-        let key = LocalPidMap::local_key(pid);
+        };
         self.ingest_by_local_key_and_check(key)
     }
     /// poll-cell or the cross-scheduler reply route (the N>1 request/reply RESUME
@@ -4858,7 +4879,7 @@ impl ProcessTable {
             //
             // At N=1 every local pid is self-owned and present in `processes`, so
             // this arm is never taken -- the answer is byte-identical to before.
-            if pid.node() != self.local_node() {
+            if !self.is_local_node(pid.node()) {
                 return false;
             }
             // Normalize to the local-key shape before the set lookup, the same
@@ -5297,7 +5318,7 @@ impl ProcessTable {
                         // bif_demonitor's remote arm. No-op for the common local
                         // io-server (the intercept above only matches an
                         // io_reply_waiters ref).
-                        if mon_target.node() != self.local_node() {
+                        if !self.is_local_node(mon_target.node()) {
                             self.pending_dist_demonitors.push(PendingDistDemonitor {
                                 target_node: mon_target.node().as_str().to_string(),
                                 watcher: observer.clone(),
@@ -5510,26 +5531,20 @@ impl ProcessTable {
     ///
     /// Returns `false` if either PID is not in the table.
     pub fn link(&mut self, a: &ErlPid, b: &ErlPid) -> bool {
-        // Both must exist.
-        if !self.processes.contains_key(a) || !self.processes.contains_key(b) {
+        let Some(a_key) = self.local_pid_key(a) else {
             return false;
+        };
+        let Some(b_key) = self.local_pid_key(b) else {
+            return false;
+        };
+        if a_key == b_key {
+            return self.processes.contains_key(a);
         }
-        let a_pid = a.clone();
-        let b_pid = b.clone();
-        // Self-link: no-op.
-        if a_pid == b_pid {
-            return true;
-        }
-        // SAFETY: two distinct keys in the same HashMap -- use the separate
-        // remove + reinsert pattern to avoid double-borrow. At v0.2 this is
-        // correct; v0.3 sharding may revisit this approach.
-        if let Some(mut proc_a) = self.processes.remove(&a_pid) {
-            if let Some(proc_b) = self.processes.get_mut(&b_pid) {
-                proc_a.rare_mut().links.insert(b_pid.clone());
-                proc_b.rare_mut().links.insert(a_pid.clone());
-            }
-            self.processes.insert(a_pid, proc_a);
-        }
+        let [proc_a, proc_b] = self.processes.get_disjoint_mut(a_key, b_key);
+        let (Some(proc_a), Some(proc_b)) = (proc_a, proc_b) else {
+            return false;
+        };
+        SignalDispatch::link(proc_a, proc_b);
         true
     }
 
@@ -5545,8 +5560,12 @@ impl ProcessTable {
     /// reads it from the receiver's own link tree
     /// (`erl_proc_sig_queue.c:4709`). A no-op if `linker` is absent.
     pub fn mark_link_priority(&mut self, linker: &ErlPid, peer: &ErlPid) {
+        let peer = self
+            .canonical_local_pid(peer)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_else(|| peer.clone());
         if let Some(proc) = self.processes.get_mut(linker) {
-            proc.rare_mut().priority_links.insert(peer.clone());
+            proc.rare_mut().priority_links.insert(peer);
         }
     }
 
@@ -5573,23 +5592,35 @@ impl ProcessTable {
     /// linked, this still clears any stale half-link held by `a` and returns
     /// `true`. Returns `false` only when `a` itself no longer exists.
     pub fn unlink(&mut self, a: &ErlPid, b: &ErlPid) -> bool {
-        let a_pid = a.clone();
-        let b_pid = b.clone();
-        let Some(mut proc_a) = self.processes.remove(&a_pid) else {
+        let Some(a_key) = self.local_pid_key(a) else {
             return false;
         };
-
-        proc_a.rare_mut().links.remove(&b_pid);
-        proc_a.rare_mut().priority_links.remove(&b_pid);
-        proc_a.rare_mut().links_unlinking.remove(&b_pid);
-        if let Some(proc_b) = self.processes.get_mut(&b_pid)
-            && let Some(rare) = proc_b.rare_opt_mut()
-        {
-            rare.links.remove(&a_pid);
-            rare.priority_links.remove(&a_pid);
-            rare.links_unlinking.remove(&a_pid);
+        let Some(b_key) = self.local_pid_key(b) else {
+            return false;
+        };
+        if a_key == b_key {
+            return self.processes.contains_key(a);
         }
-        self.processes.insert(a_pid, proc_a);
+        let normalized_peer = self.localize_pid_for_lookup(b).into_owned();
+        let [proc_a, proc_b] = self.processes.get_disjoint_mut(a_key, b_key);
+        let Some(proc_a) = proc_a else {
+            return false;
+        };
+        let peer_pid = proc_b
+            .as_ref()
+            .map(|process| process.canonical_pid().clone())
+            .unwrap_or(normalized_peer);
+        if let Some(proc_b) = proc_b {
+            let local_pid = proc_a.canonical_pid().clone();
+            SignalDispatch::unlink(proc_a, proc_b);
+            proc_a.rare_mut().links_unlinking.remove(&peer_pid);
+            proc_b.rare_mut().links_unlinking.remove(&local_pid);
+        } else {
+            let rare = proc_a.rare_mut();
+            rare.links.remove(&peer_pid);
+            rare.priority_links.remove(&peer_pid);
+            rare.links_unlinking.remove(&peer_pid);
+        }
         true
     }
 
@@ -5953,7 +5984,7 @@ impl ProcessTable {
             let FiberPark::GenCall { reply_ref, server } = proc.fiber_park()? else {
                 return None;
             };
-            (server.node() != self.local_node()).then(|| (reply_ref.clone(), server.clone()))
+            (!self.is_local_node(server.node())).then(|| (reply_ref.clone(), server.clone()))
         });
         if let Some((reply_ref, server)) = abandoned_remote_call
             && !self.cancel_pending_dist_gen_call(pid, &server, &reply_ref)
@@ -7292,7 +7323,7 @@ impl ProcessTable {
         // non-atom term, is badarg at ARM time -- OTP rejects it in
         // `setup_bif_timer` rather than fizzling silently at fire.
         match dest.view() {
-            ReprView::Pid(p) if p.inner().node() == self.local_node() => {}
+            ReprView::Pid(p) if self.is_local_node(p.inner().node()) => {}
             ReprView::Atom(_) => {}
             _ => return Err(SendError::BadTarget),
         }
@@ -7334,7 +7365,7 @@ impl ProcessTable {
         wrapped: bool,
     ) -> Result<(), SendError> {
         match dest.view() {
-            ReprView::Pid(p) if p.inner().node() == self.local_node() => {}
+            ReprView::Pid(p) if self.is_local_node(p.inner().node()) => {}
             ReprView::Atom(_) => {}
             _ => return Err(SendError::BadTarget),
         }
@@ -10464,6 +10495,71 @@ mod tests {
             t.get(&from_wire).is_some(),
             "a peer-addressed dynamic pid must resolve to its pre-name local process"
         );
+    }
+
+    #[test]
+    fn dynamic_wire_node_alias_routes_to_a_sibling_owner() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
+        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
+        let assigned = "embedded@host".parse::<Atom>().expect("valid node atom");
+        sched_a.set_wire_node_alias(assigned.clone());
+        sched_b.set_wire_node_alias(assigned.clone());
+
+        let sender = sched_a.spawn(SpawnOpts::default());
+        let target = sched_b.spawn(SpawnOpts::default());
+        let from_wire = ErlPid::new(assigned, target.id(), target.serial(), 41);
+
+        let directory = Arc::new(InboxDirectory::new());
+        let producer = sched_b.get(&target).expect("target on B").inbox.producer();
+        directory.set(target.clone(), 1, producer);
+
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
+        let target_for_home = target.clone();
+        sched_a.install_cross_sched_outbox(
+            0,
+            vec![a_tx, b_tx],
+            Box::new(move |pid| usize::from(pid == &target_for_home)),
+        );
+        sched_a.install_inbox_directory(Arc::clone(&directory));
+
+        assert_eq!(sched_a.resolve_home(&from_wire), Some(1));
+        assert!(!sched_a.home_is_local(&from_wire));
+        assert!(sched_a.try_route_cross_sched(CrossSchedSignal::Link {
+            target: Pid::new(from_wire.clone()),
+            from: Pid::new(sender.clone()),
+        }));
+
+        let wakes = b_rx.drain();
+        assert_eq!(wakes.len(), 1, "the current owner receives one wake hint");
+        assert!(matches!(
+            &wakes[0],
+            CrossSchedSignal::Wake { target } if target.inner() == &from_wire
+        ));
+        assert!(
+            sched_b.ingest_and_check(&from_wire),
+            "the owner accepts the wire identity when it ingests the staged signal"
+        );
+        assert!(matches!(
+            sched_b
+                .get(&target)
+                .expect("target remains on B")
+                .inbox
+                .signal_iter()
+                .next(),
+            Some(crate::signal_queue::Signal::Link { from }) if from.inner() == &sender
+        ));
+
+        let remote = ErlPid::new(Atom::known("peer@host"), target.id(), target.serial(), 1);
+        assert_eq!(sched_a.resolve_home(&remote), None);
+        assert!(!sched_a.try_route_cross_sched(CrossSchedSignal::Link {
+            target: Pid::new(remote),
+            from: Pid::new(sender),
+        }));
     }
 
     #[test]

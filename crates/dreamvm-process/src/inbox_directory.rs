@@ -27,12 +27,12 @@ const DIRECTORY_SHARDS: usize = 16;
 /// The `home` is published synchronously with the producer (see [`InboxDirectory`]).
 type DirectoryEntry = (usize, Arc<InboxProducer>);
 
-/// The sharded `pid -> Arc<InboxProducer>` cross-scheduler addressing map.
+/// The sharded local-pid identity -> `Arc<InboxProducer>` cross-scheduler map.
 ///
 /// `Arc`-shared across every sibling `ProcessTable` via the scheduler
 /// `Environment`. See the module docs for the lifecycle and the N=1 fast path.
 pub struct InboxDirectory {
-    /// Per-shard `pid -> (home, producer)` maps. Empty until the first cross-
+    /// Per-shard `(id, serial) -> (home, producer)` maps. Empty until the first cross-
     /// scheduler-reachable process is published (never, at `+S 1`).
     ///
     /// The `home` is the 0-based owning-scheduler index of the process, published
@@ -44,7 +44,12 @@ pub struct InboxDirectory {
     /// on, closing the spawn-window race (a message to a just-spawned child whose
     /// pure home is a different scheduler would otherwise wake the wrong one and
     /// strand the parked child).
-    shards: Vec<RwLock<HashMap<ErlPid, DirectoryEntry>>>,
+    // This directory contains local processes only, so the key deliberately
+    // matches the VM's internal-pid identity: `(id, serial)`. A local pid that
+    // crossed distribution may carry a wire node alias and live creation, but
+    // OTP decodes it back to the same internal pid. Keeping node/creation out
+    // of this local-only index preserves that identity across the wire seam.
+    shards: Vec<RwLock<HashMap<u64, DirectoryEntry>>>,
     /// Total live entries across all shards. The `is_empty()` fast-path guard:
     /// [`Self::get`] reads this one atomic and skips the shard lock entirely when
     /// it is zero, so the no-cross-scheduler case pays one relaxed load, never a
@@ -68,6 +73,11 @@ impl InboxDirectory {
     #[inline]
     fn shard_index(pid: &ErlPid) -> usize {
         (pid.id() as usize) % DIRECTORY_SHARDS
+    }
+
+    #[inline]
+    fn local_key(pid: &ErlPid) -> u64 {
+        (pid.id() as u64) | ((pid.serial() as u64) << 32)
     }
 
     /// `true` when no producer entry exists -- the resident `&mut` delivery path
@@ -95,17 +105,21 @@ impl InboxDirectory {
         }
         let shard = &self.shards[Self::shard_index(pid)];
         let guard = shard.read().expect("inbox directory shard poisoned");
-        guard.get(pid).cloned()
+        guard.get(&Self::local_key(pid)).cloned()
     }
 
-    /// Publish `pid -> (home, producer)` (at spawn / `install_migrated`).
+    /// Publish the local pid's `(id, serial) -> (home, producer)` entry (at
+    /// spawn / `install_migrated`).
     /// Overwrites a prior entry; the producer handle is migration-stable, so a
     /// re-publish on migration re-inserts the SAME `Arc` and refreshes `home` to
     /// the new owning scheduler.
     pub fn set(&self, pid: ErlPid, home: usize, producer: Arc<InboxProducer>) {
         let shard = &self.shards[Self::shard_index(&pid)];
         let mut guard = shard.write().expect("inbox directory shard poisoned");
-        if guard.insert(pid, (home, producer)).is_none() {
+        if guard
+            .insert(Self::local_key(&pid), (home, producer))
+            .is_none()
+        {
             self.len.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -121,7 +135,7 @@ impl InboxDirectory {
         }
         let shard = &self.shards[Self::shard_index(pid)];
         let mut guard = shard.write().expect("inbox directory shard poisoned");
-        if guard.remove(pid).is_some() {
+        if guard.remove(&Self::local_key(pid)).is_some() {
             self.len.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -207,6 +221,28 @@ mod tests {
         assert_eq!(dir.len(), 1, "overwrite does not bump the live count");
         dir.remove(&pid(5));
         assert_eq!(dir.len(), 0);
+    }
+
+    #[test]
+    fn wire_round_tripped_local_pid_uses_the_same_directory_entry() {
+        let dir = InboxDirectory::new();
+        let inbox = crate::inbox::Inbox::new();
+        let internal = pid(9);
+        dir.set(internal.clone(), 2, inbox.producer());
+
+        let wire = ErlPid::new(
+            "embedded@host".parse::<Atom>().expect("valid atom"),
+            internal.id(),
+            internal.serial(),
+            73,
+        );
+        assert_eq!(
+            dir.get(&wire).map(|(home, _)| home),
+            Some(2),
+            "node alias and wire creation do not change local process ownership"
+        );
+        dir.remove(&wire);
+        assert!(dir.is_empty());
     }
 
     #[test]

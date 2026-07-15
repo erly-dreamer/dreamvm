@@ -2343,7 +2343,7 @@ impl Scheduler {
         for mut query in self.kernel.take_queries() {
             let process_target = query.process_target().cloned();
             if let Some(pid) = process_target.as_ref()
-                && pid.node() == self.kernel.table.local_node()
+                && self.kernel.table.is_local_node(pid.node())
             {
                 if self.is_inbound_migration_target(pid) {
                     self.pending_migration_queries
@@ -2368,7 +2368,7 @@ impl Scheduler {
     fn apply_substrate_query(&mut self, query: SubstrateQuery) {
         match query {
             SubstrateQuery::IsProcessAlive { pid, reply } => {
-                let alive = if pid.node() == self.kernel.table.local_node() {
+                let alive = if self.kernel.table.is_local_node(pid.node()) {
                     self.kernel.table.is_alive(&pid)
                 } else {
                     // Non-local pid: owning node authoritative -> alive.
@@ -3624,8 +3624,14 @@ impl Scheduler {
         target: &ErlPid,
         ref_: ErlRef,
     ) -> Result<ProcessEffectOutcome, ProcessEffectError> {
-        if target.node() == self.kernel.table.local_node() {
-            let routed = (!self.kernel.table.home_is_local(target)
+        if self.kernel.table.is_local_node(target.node()) {
+            let target = self
+                .kernel
+                .table
+                .canonical_local_pid(target)
+                .expect("local node has a canonical pid")
+                .into_owned();
+            let routed = (!self.kernel.table.home_is_local(&target)
                 && self
                     .kernel.table
                     .try_route_cross_sched(CrossSchedSignal::Monitor {
@@ -3651,11 +3657,11 @@ impl Scheduler {
             }
             if self
                 .kernel.table
-                .monitor(watcher, target, ref_.clone())
+                .monitor(watcher, &target, ref_.clone())
                 .is_none()
             {
                 self.kernel.table
-                    .deliver_immediate_pid_down(watcher, &ref_, target);
+                    .deliver_immediate_pid_down(watcher, &ref_, &target);
             }
             return Ok(ProcessEffectOutcome::Done);
         }
@@ -3690,7 +3696,7 @@ impl Scheduler {
             return false;
         };
 
-        if target.node() != self.kernel.table.local_node() {
+        if !self.kernel.table.is_local_node(target.node()) {
             self.kernel.table
                 .pending_dist_demonitors
                 .push(PendingDistDemonitor {
@@ -3719,8 +3725,14 @@ impl Scheduler {
         if !self.kernel.table.is_alive(from) {
             return Err(ProcessEffectError::ProcessGone);
         }
-        if to.node() == self.kernel.table.local_node() {
-            if !self.kernel.table.home_is_local(to)
+        if self.kernel.table.is_local_node(to.node()) {
+            let to = self
+                .kernel
+                .table
+                .canonical_local_pid(to)
+                .expect("local node has a canonical pid")
+                .into_owned();
+            if !self.kernel.table.home_is_local(&to)
                 && self
                     .kernel.table
                     .try_route_cross_sched(CrossSchedSignal::Link {
@@ -3731,11 +3743,11 @@ impl Scheduler {
                 if let Some(process) = self.kernel.table.get_mut(from) {
                     let rare = process.rare_mut();
                     rare.links.insert(to.clone());
-                    rare.links_unlinking.remove(to);
+                    rare.links_unlinking.remove(&to);
                 }
                 return Ok(ProcessEffectOutcome::Done);
             }
-            return if self.kernel.table.link(from, to) {
+            return if self.kernel.table.link(from, &to) {
                 Ok(ProcessEffectOutcome::Done)
             } else {
                 Err(ProcessEffectError::NoProcess)
@@ -3766,18 +3778,24 @@ impl Scheduler {
         if !self.kernel.table.is_alive(from) {
             return Err(ProcessEffectError::ProcessGone);
         }
-        if to.node() == self.kernel.table.local_node() {
+        if self.kernel.table.is_local_node(to.node()) {
+            let to = self
+                .kernel
+                .table
+                .canonical_local_pid(to)
+                .expect("local node has a canonical pid")
+                .into_owned();
             let linked = self
                 .kernel.table
                 .get(from)
                 .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.links.contains(to));
+                .is_some_and(|rare| rare.links.contains(&to));
             let unlinking = self
                 .kernel.table
                 .get(from)
                 .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.links_unlinking.contains_key(to));
-            if linked && !unlinking && !self.kernel.table.home_is_local(to) {
+                .is_some_and(|rare| rare.links_unlinking.contains_key(&to));
+            if linked && !unlinking && !self.kernel.table.home_is_local(&to) {
                 let id = self
                     .kernel.table
                     .get(from)
@@ -3800,7 +3818,7 @@ impl Scheduler {
                     return Ok(ProcessEffectOutcome::Done);
                 }
             }
-            let _ = self.kernel.table.unlink(from, to);
+            let _ = self.kernel.table.unlink(from, &to);
             return Ok(ProcessEffectOutcome::Done);
         }
         if !self.kernel.table.has_distribution_identity() {
@@ -5861,7 +5879,7 @@ impl Scheduler {
         let (lo, hi) = dreamvm_term::ref_counter_words(counter);
         let node = self.kernel.table.local_node().clone();
         let mref = ErlRef::new(node, 0, &[lo, hi, 0]).expect("fresh monitor ref: valid words");
-        let remote = server.node() != self.kernel.table.local_node();
+        let remote = !self.kernel.table.is_local_node(server.node());
         match server {
             FiberCallTarget::Pid(server_pid) if remote => {
                 let caller_proc = self.kernel.table.get_mut(caller)?;
@@ -5930,7 +5948,7 @@ impl Scheduler {
         flush: bool,
         notify_remote: bool,
     ) {
-        let remote = server.node() != self.kernel.table.local_node();
+        let remote = !self.kernel.table.is_local_node(server.node());
         let cancelled_before_flush = remote
             && self
                 .kernel.table
@@ -6087,7 +6105,7 @@ impl Scheduler {
                 else {
                     return Err(FiberDeliver::CallNoProc);
                 };
-                if node.atom() != self.kernel.table.local_node() {
+                if !self.kernel.table.is_local_node(node.atom()) {
                     return Ok(FiberCallTarget::RemoteName {
                         name: name.clone(),
                         node: node.clone(),

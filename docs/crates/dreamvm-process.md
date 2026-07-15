@@ -55,6 +55,13 @@ PID, reference, port, and atom identity comes from `erly-symbols`.
 `dreamvm-term` supplies the in-VM packed representation; this crate does not
 define competing identity types. See ADR 0004.
 
+Local pid ownership follows OTP's internal-pid identity. A pid that leaves an
+embedded VM may return with the VM's wire node name and live creation even
+though the resident process was minted under the boot-time internal name.
+Lookup, lifecycle bookkeeping, scheduler-home resolution, and the inbox
+directory all normalize that wire form to the same local `(id, serial)`
+identity. A genuinely foreign node remains on the distribution path.
+
 ## Process table responsibilities
 
 `ProcessTable` is the lifecycle coordinator for its resident processes. Its
@@ -127,9 +134,11 @@ still borrows the sender's heap into another process's inbox.
 ### Cross-scheduler delivery
 
 Every inbox can expose a stable `InboxProducer` for staged delivery. The shared
-`InboxDirectory` maps a pid to its current scheduler home and producer. The
-directory entry is published at spawn, updated during migration, and removed at
-exit.
+`InboxDirectory` maps a local pid's `(id, serial)` identity to its current
+scheduler home and producer. The directory entry is published at spawn,
+updated during migration, and removed at exit. Node and creation are excluded
+because this is a VM-local index, and excluding them lets a wire-round-tripped
+pid address the same producer.
 
 The inbox creates its producer lazily on first publication, and the handle then
 remains stable while the process moves between tables. The shared directory is

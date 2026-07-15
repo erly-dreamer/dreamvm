@@ -980,7 +980,7 @@ fn send_target_unconnected_remote(to: &Term, table: &ProcessTable) -> bool {
         _ => return false,
     };
     let node_str = node_atom.as_str();
-    if node_str == table.local_node().as_str() || node_str == "nonode@nohost" {
+    if table.is_local_node(&node_atom) || node_str == "nonode@nohost" {
         return false;
     }
     !crate::lifecycle::is_node_connected_bif(node_str)
@@ -2447,6 +2447,10 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
         ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+    let target_erl = table
+        .canonical_local_pid(&target_erl)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or(target_erl);
     let caller_erl = caller.inner().clone();
 
     // Self-link is a no-op per BEAM.
@@ -2469,7 +2473,7 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
     // unreachable at drain time the daemon delivers an immediate local
     // `noconnection` link-exit, matching OTP's
     // `erts_proc_sig_send_link_exit_noconnection` (`bif.c:339`).
-    if target_erl.node() != table.local_node() {
+    if !table.is_local_node(target_erl.node()) {
         if let Some(caller_proc) = table.get_mut(&caller_erl) {
             // Local link half: one-directional insert on the linker (the
             // remote side records its half when it drains the DOP_LINK).
@@ -2798,6 +2802,10 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
         ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+    let target_erl = table
+        .canonical_local_pid(&target_erl)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or(target_erl);
     let caller_erl = caller.inner().clone();
 
     // Short-circuit: if caller is not linked to target, return true (no-op).
@@ -2836,7 +2844,7 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
     // it has unlinked from). If the peer is unreachable the wire frame is
     // dropped and no ack arrives; the link is then torn down by the eventual
     // nodedown `noconnection` path, matching OTP.
-    if target_erl.node() != table.local_node() {
+    if !table.is_local_node(target_erl.node()) {
         let id = {
             let caller_proc = table
                 .get(&caller_erl)
@@ -3028,6 +3036,10 @@ pub fn do_exit_2(
     table: &mut ProcessTable,
     signal_wakeups: &mut Vec<ErlPid>,
 ) -> Result<Term, Exception> {
+    let normalized_target = table
+        .canonical_local_pid(target)
+        .map(std::borrow::Cow::into_owned);
+    let target = normalized_target.as_ref().unwrap_or(target);
     let exit_reason = term_to_exit_reason(&reason_term);
 
     // Remote target: `exit/2` to a process on another node sends a
@@ -3044,7 +3056,7 @@ pub fn do_exit_2(
     // delivery is best-effort (OTP drops the signal when the dist entry is not
     // connected). A self-targeted exit cannot be remote (the caller is local),
     // so the `normal_kills` quirk below never applies to this path.
-    if target.node() != table.local_node() {
+    if !table.is_local_node(target.node()) {
         table
             .pending_dist_exits
             .push(dreamvm_process::PendingDistExit {
@@ -3118,7 +3130,7 @@ pub fn do_exit_2(
     // `try_route_cross_sched` returns false and this takes the byte-identical
     // local path below.
     if !normal_kills
-        && target.node() == table.local_node()
+        && table.is_local_node(target.node())
         && !table.home_is_local(target)
         && table.try_route_cross_sched(CrossSchedSignal::Exit {
             target: Pid::new(target.clone()),
@@ -3525,9 +3537,8 @@ pub(crate) fn monitor_setup(
             // Check if Node is the local node (handles both the live
             // daemon name and the `nonode@nohost` sentinel used in
             // isolated test harnesses).
-            let local_node_str = table.local_node().as_str();
-            let is_local = node_idx.atom().as_str() == local_node_str
-                || node_idx.atom().as_str() == "nonode@nohost";
+            let is_local =
+                table.is_local_node(node_idx.atom()) || node_idx.atom().as_str() == "nonode@nohost";
             if !is_local {
                 // The cross-node `{Name, Node}` setup is shared with the native
                 // `Env::monitor_name` verb (v0.8 C6) via `setup_remote_name_monitor`
@@ -3548,6 +3559,10 @@ pub(crate) fn monitor_setup(
 
     match resolved {
         Ok(target_erl) => {
+            let target_erl = table
+                .canonical_local_pid(&target_erl)
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or(target_erl);
             // Remote-pid path: if target is on a different node, do not
             // check the local process table -- the target is not registered
             // there. Firing an immediate `noproc` DOWN for a live remote
@@ -3572,7 +3587,7 @@ pub(crate) fn monitor_setup(
             // monitor is purely for cleanup on node failure, which is already
             // handled by `nodedown`. A stale remote entry causes no harm at
             // v0.5 scale; the cleanup gap is a known deferred item.
-            let is_remote = target_erl.node() != table.local_node();
+            let is_remote = !table.is_local_node(target_erl.node());
             if is_remote {
                 // Distribution must be started (same `erts_dsig_prepare`
                 // NOT_ALIVE -> BADARG gate as the `{Name, Node}` remote form):
@@ -3792,7 +3807,7 @@ pub fn cleanup_mailbox_await(
     let alias = &cleanup.alias;
     let monitor = &cleanup.monitor;
     let target = &cleanup.target;
-    if target.node() != table.local_node() {
+    if !table.is_local_node(target.node()) {
         table
             .pending_dist_demonitors
             .push(dreamvm_process::PendingDistDemonitor {
@@ -4182,7 +4197,7 @@ pub fn demonitor_impl(
         // from the caller via `table.demonitor`'s dead-target arm
         // (b4a05ea closed that path); `flush` scrubs any
         // already-delivered DOWN.
-        if tgt.node() != table.local_node() {
+        if !table.is_local_node(tgt.node()) {
             let target_node = tgt.node().as_str().to_string();
             table
                 .pending_dist_demonitors
@@ -4383,8 +4398,7 @@ fn monitor_node_impl(
     // `dist.c:6561`) -- returns `true` and queues nothing, regardless of whether
     // distribution is started. `nonode@nohost` is the local node on a
     // non-distributed VM, so a self-monitor there is still the benign no-op.
-    let is_self =
-        node_atom.as_str() == table.local_node().as_str() || node_atom.as_str() == "nonode@nohost";
+    let is_self = table.is_local_node(&node_atom) || node_atom.as_str() == "nonode@nohost";
     if is_self {
         return Ok(cached_atom!("true"));
     }
@@ -6231,14 +6245,17 @@ fn normalize_timer_ref_for_lookup(
 ) -> Option<erly_symbols::Ref> {
     const SENTINEL: &str = "nonode@nohost";
     let node_str = r.node().as_str();
-    let local = table.local_node().as_str();
-    if node_str != local && node_str != SENTINEL {
+    if !table.is_local_node(r.node()) && node_str != SENTINEL {
         // Foreign node: not a local timer.
         return None;
     }
     if r.creation() == 0 {
         // The mint shape -- the wheel keyed the entry under this exact ref.
-        return Some(r.clone());
+        return if r.node() == table.local_node() {
+            Some(r.clone())
+        } else {
+            erly_symbols::Ref::new(table.local_node().clone(), 0, r.ids()).ok()
+        };
     }
     if r.creation() != crate::lifecycle::node_creation_value() {
         // Stale incarnation (or a stamped ref before any creation was
@@ -6249,7 +6266,7 @@ fn normalize_timer_ref_for_lookup(
     // creation-0 key shape.  `Ref::new` only fails on an out-of-range id-word
     // count, which `r` already satisfies; treat the impossible error as a
     // lookup miss rather than panicking on the BIF path.
-    erly_symbols::Ref::new(r.node().clone(), 0, r.ids()).ok()
+    erly_symbols::Ref::new(table.local_node().clone(), 0, r.ids()).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -6583,7 +6600,7 @@ fn bif_read_timer_1(
 fn validate_timer_dest(dest: &Term, table: &ProcessTable) -> Result<(), Exception> {
     match dest.view() {
         ReprView::Pid(p) => {
-            if p.inner().node() == table.local_node() {
+            if table.is_local_node(p.inner().node()) {
                 Ok(())
             } else {
                 // Remote (external) pid: OTP's `is_not_internal_pid` badarg arm.
@@ -8000,7 +8017,7 @@ fn bif_spawn_request_abandon_1(
                 .and_then(|r| r.monitors_out.get(&req_ref).cloned())
         });
         if let Some(tgt) = target {
-            if tgt.node() != table.local_node() {
+            if !table.is_local_node(tgt.node()) {
                 table
                     .pending_dist_demonitors
                     .push(dreamvm_process::PendingDistDemonitor {
@@ -9869,7 +9886,7 @@ fn bif_erts_internal_process_display_2(
 
     // OTP: `is_not_internal_pid(BIF_ARG_1)` -> badarg. A remote (non-local)
     // pid is rejected; process_display only inspects local processes.
-    if target_erl.node() != table.local_node() {
+    if !table.is_local_node(target_erl.node()) {
         return Ok(cached_atom!("badarg"));
     }
 
@@ -11502,6 +11519,38 @@ mod tests {
                 .rare_opt()
                 .is_none_or(|r| r.links.is_empty())
         );
+    }
+
+    #[test]
+    fn link_treats_an_embedded_wire_pid_as_internal() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let alias = erly_symbols::Atom::known("embedded@host");
+        pt.set_wire_node_alias(alias.clone());
+        let target_from_wire = ErlPid::new(alias.clone(), target_erl.id(), target_erl.serial(), 37);
+
+        bif_link_inner(&caller, Term::pid(Pid::new(target_from_wire)), &mut pt).unwrap();
+
+        assert!(
+            pt.get(&caller_erl)
+                .and_then(|process| process.rare_opt())
+                .is_some_and(|rare| rare.links.contains(&target_erl)),
+            "the caller stores the canonical local target"
+        );
+        assert!(pt.pending_dist_links.is_empty());
+
+        let caller_from_wire = ErlPid::new(alias, caller_erl.id(), caller_erl.serial(), 37);
+        bif_link_inner(&caller, Term::pid(Pid::new(caller_from_wire)), &mut pt).unwrap();
+        assert_eq!(
+            pt.get(&caller_erl)
+                .and_then(|process| process.rare_opt())
+                .map_or(0, |rare| rare.links.len()),
+            1,
+            "the wire form of self() is still a self-link no-op"
+        );
+        assert!(pt.pending_dist_links.is_empty());
     }
 
     #[test]
@@ -14271,6 +14320,37 @@ mod tests {
             pt.timers_mut().is_empty(),
             "timer must be removed after cancel via the round-tripped ref"
         );
+    }
+
+    #[test]
+    fn cancel_timer_accepts_an_embedded_wire_alias_ref() {
+        install_vm_with_creation(7);
+        let mut pt = make_table();
+        let caller = make_pid();
+        let timer_ref = bif_start_timer_3_inner(
+            &caller,
+            Term::from(3_600_000i64),
+            dest_pid_term(),
+            Term::from(7i64),
+            &mut pt,
+        )
+        .unwrap();
+        let ReprView::Ref(internal) = timer_ref.view() else {
+            panic!("start_timer must return a ref");
+        };
+        let alias = erly_symbols::Atom::known("embedded@host");
+        pt.set_wire_node_alias(alias.clone());
+        let from_wire = erly_symbols::Ref::new(alias, 7, internal.inner().ids())
+            .expect("same ref words remain valid");
+
+        let cancelled = ret(bif_cancel_timer_1_inner(
+            &caller,
+            Term::reference(dreamvm_term::Ref::new(from_wire)),
+            &mut pt,
+        )
+        .unwrap());
+        assert!(matches!(cancelled.view(), ReprView::Int(_)));
+        assert!(pt.timers_mut().is_empty());
     }
 
     /// `read_timer/1` must likewise accept the wire-round-tripped shape

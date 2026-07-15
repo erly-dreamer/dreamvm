@@ -730,26 +730,18 @@ impl<'y> Fiber<'y> {
     /// its decoded `R::Reply` (arrival order); `failed` lists the servers that
     /// were unmonitorable (dead), died mid-call (a `DOWN`), missed the deadline,
     /// or answered a shape that did not decode. `servers` are addressed by
-    /// local pid (the plain-Mref scatter); remote pids are returned in
-    /// `failed` until the fiber effect surface supports distribution.
+    /// pid. The owning scheduler classifies each destination against the VM's
+    /// complete local identity (including an embedded wire alias) and uses
+    /// distribution for genuinely remote pids when available.
     pub fn multi_call<R: Request>(
         &mut self,
         servers: &[Pid],
         req: R,
         deadline: Deadline,
     ) -> (Vec<(Pid, R::Reply)>, Vec<Pid>) {
-        let local_node = self.self_pid().node().clone();
-        let mut failed_remote = Vec::new();
         let servers = servers
             .iter()
-            .filter_map(|pid| {
-                if pid.node() == &local_node {
-                    Some(Term::pid(DreamPid::new(pid.clone())))
-                } else {
-                    failed_remote.push(pid.clone());
-                    None
-                }
-            })
+            .map(|pid| Term::pid(DreamPid::new(pid.clone())))
             .collect();
         let req = encode_owned_to_term(req);
         channel::record_desire(Desire::MultiCall {
@@ -762,7 +754,6 @@ impl<'y> Fiber<'y> {
             Resume::MultiCallDone { replies, failed } => {
                 let mut good = Vec::with_capacity(replies.len());
                 let mut bad: Vec<Pid> = failed.into_iter().map(|pid| pid.inner().clone()).collect();
-                bad.append(&mut failed_remote);
                 for (pid, reply) in replies {
                     // `reply` (an OffHeapTerm) owns its backing here on the stack,
                     // so the decode view is sound.

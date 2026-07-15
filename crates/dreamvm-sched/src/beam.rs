@@ -1038,6 +1038,9 @@ impl Scheduler {
         if let Some(lookup) = self.kernel.table.export_lookup() {
             table.set_export_lookup(Arc::clone(lookup));
         }
+        if let Some(alias) = self.kernel.table.wire_node_alias() {
+            table.set_wire_node_alias(alias.clone());
+        }
         table.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
         // Join the primary's node-global registered-name registry (K-A chunk
         // 5c). BEAM's registered-name namespace is one node-global table; a name
@@ -5974,6 +5977,20 @@ mod tests {
             &primary.vm_registries().prepared_code,
             &sibling.vm_registries().prepared_code,
         ));
+    }
+
+    #[test]
+    fn sibling_schedulers_inherit_the_wire_node_alias() {
+        let mut primary = make_scheduler_with_atom_table(AtomTable::default());
+        let alias = erly_symbols::Atom::known("embedded@host");
+        primary
+            .process_table_mut()
+            .set_wire_node_alias(alias.clone());
+
+        let sibling = primary.new_sibling(SchedulerId(2));
+
+        assert!(sibling.process_table().is_local_node(&alias));
+        assert_eq!(sibling.process_table().wire_node_alias(), Some(&alias));
     }
 
     #[test]

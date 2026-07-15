@@ -168,7 +168,7 @@ fn gl_io_server_target(caller: &Pid, table: &ProcessTable) -> Option<Term> {
     }
     // Only forward to a live local process. A remote / dead GL falls back to
     // the per-process store (matching the dead-io_server handling elsewhere).
-    if gl.node() != table.local_node() {
+    if !table.is_local_node(gl.node()) {
         return None;
     }
     if !table.is_alive(&gl) {
@@ -224,7 +224,7 @@ fn registered_format_io_server(
         "standard_io" | "standard_error" | "dreamvm_host_stdout" | "dreamvm_host_stderr" => None,
         _ => match table.whereis_name(a) {
             Some(dreamvm_process::RegName::Pid(p))
-                if p.node() == table.local_node() && table.is_alive(&p) && &p != caller.inner() =>
+                if table.is_local_node(p.node()) && table.is_alive(&p) && &p != caller.inner() =>
             {
                 Some(p)
             }
@@ -258,7 +258,7 @@ fn resolve_put_chars_device(device: &Term, caller: &Pid, table: &ProcessTable) -
         // live local process so it applies its device encoding. A remote /
         // dead / unregistered name falls through to the raw classification.
         if let Some(dreamvm_process::RegName::Pid(p)) = table.whereis_name(a)
-            && p.node() == table.local_node()
+            && table.is_local_node(p.node())
             && table.is_alive(&p)
             // OTP's `execute_request(Pid, ...) when Pid =:= self()` refuses to
             // send an io_request to self (`{ErrorTag, calling_self}`). An
@@ -887,7 +887,7 @@ fn send_io_request_to_pid(
         return Err(Exception::badarg_no_interner());
     };
     let io_erl_pid = io_pid.inner().clone();
-    let is_local = io_pid.inner().node() == table.local_node();
+    let is_local = table.is_local_node(io_pid.inner().node());
 
     let (erl_ref, reply_as_term) = fresh_reply_ref(table);
     let from_term = Term::pid(caller.clone());
@@ -1982,7 +1982,7 @@ fn send_input_request(
             Ok(NativeOutcome::Return(term_atom("eof")))
         }
         Device::IoServer(gl_pid) => {
-            let is_local_gl = gl_pid.node() == table.local_node();
+            let is_local_gl = table.is_local_node(gl_pid.node());
 
             if !is_local_gl {
                 // Remote GL: ROUTE the input io_request to the remote group
@@ -2075,7 +2075,7 @@ fn send_input_request_to_device(
     request_inner: Term,
 ) -> Result<NativeOutcome, Exception> {
     if let ReprView::Pid(device_pid) = device.view() {
-        let is_local = device_pid.inner().node() == table.local_node();
+        let is_local = table.is_local_node(device_pid.inner().node());
         if !is_local {
             // Remote device: distributed I/O is deferred; degrade to eof.
             return Ok(NativeOutcome::Return(term_atom("eof")));

@@ -346,7 +346,7 @@ impl Scheduler {
         use dreamvm_process::signal_queue::Signal;
         use dreamvm_term::Pid as DreamPid;
 
-        if pid.node() != self.kernel.table.local_node() || !self.kernel.table.is_alive(pid) {
+        if !self.kernel.table.is_local_node(pid.node()) || !self.kernel.table.is_alive(pid) {
             return false;
         }
         if let Some(proc) = self.kernel.table.get_mut(pid) {

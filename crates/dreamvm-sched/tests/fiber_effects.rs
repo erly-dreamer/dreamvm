@@ -616,6 +616,91 @@ fn fiber_remote_lifecycle_effects_use_an_embedded_wire_identity() {
 }
 
 #[test]
+fn fiber_treats_its_embedded_wire_pid_as_local() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let assigned = erly_symbols::Atom::known("embedded@host");
+    sched
+        .process_table_mut()
+        .set_wire_node_alias(assigned.clone());
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let target = sched.process_table_mut().spawn(SpawnOpts::default());
+    let from_wire = erly_symbols::Pid::new(assigned, target.id(), target.serial(), 41);
+    let wire_for_fiber = from_wire.clone();
+
+    let observer = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("embedded-local-lifecycle"), move |fiber| {
+            fiber
+                .link(wire_for_fiber.clone())
+                .expect("wire pid links to its local process");
+            let monitor = fiber
+                .monitor(wire_for_fiber.clone())
+                .expect("wire pid monitors its local process");
+            let _: Delivery<i64> = fiber.recv();
+            assert!(fiber.demonitor(&monitor).expect("monitor is active"));
+            fiber
+                .unlink(wire_for_fiber)
+                .expect("wire pid unlinks from its local process");
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    let mut armed = false;
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        armed = sched
+            .process_table()
+            .get(&target)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| {
+                rare.links.contains(&observer)
+                    && rare
+                        .monitors_in
+                        .values()
+                        .any(|watcher| watcher == &observer)
+            });
+        if armed {
+            break;
+        }
+    }
+    assert!(
+        armed,
+        "link and monitor must be installed on the local target"
+    );
+    assert!(
+        sched
+            .process_table()
+            .get(&observer)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| rare.links.contains(&target)),
+        "local bookkeeping stores the canonical internal pid"
+    );
+
+    assert!(sched.process_table_mut().send(&observer, Term::from(1i64)));
+    let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
+        .expect("fiber completes local lifecycle cleanup");
+    assert_eq!(reason, ExitReason::Normal);
+
+    let table = sched.process_table();
+    assert!(table.pending_dist_links.is_empty());
+    assert!(table.pending_dist_unlinks.is_empty());
+    assert!(table.pending_dist_monitors.is_empty());
+    assert!(table.pending_dist_demonitors.is_empty());
+    let target_rare = table
+        .get(&from_wire)
+        .expect("wire pid still resolves locally")
+        .rare_opt();
+    assert!(target_rare.is_none_or(|rare| {
+        !rare.links.contains(&observer)
+            && rare
+                .monitors_in
+                .values()
+                .all(|watcher| watcher != &observer)
+    }));
+}
+
+#[test]
 fn fiber_remote_lifecycle_effects_require_distribution() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
