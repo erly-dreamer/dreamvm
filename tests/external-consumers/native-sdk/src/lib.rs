@@ -17,12 +17,14 @@ use sdk::messaging::{
     Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo,
 };
 use sdk::process::{
-    AtomError, AtomTableError, CallError, CompileError, EtfTerm, EvalDispatchError, EvalError,
-    Fiber, FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
-    MfaParseError, MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError,
+    AtomError, AtomTableError, CallError, CallReply, CastReply, CompileError, EtfTerm,
+    EvalDispatchError, EvalError, Fiber, FiberCallError, FiberEvalError, FiberRecvTimeout,
+    FiberUnroutableDest, GenCallEnvelope, GenServer, InfoReply, IntoNodeDest, Mfa, MfaParseError,
+    MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError,
     ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, SpawnError,
     SpecError, SupervisorChildStartError, SupervisorOperationError, SupervisorStartError,
-    TryRecvError, atom, register_native_fiber, register_native_typed_gen_server,
+    TryRecvError, atom, register_native_fiber, register_native_gen_server,
+    register_native_typed_gen_server,
 };
 use sdk::resources::{
     NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
@@ -251,6 +253,13 @@ pub struct Ping {
 #[term(tuple)]
 pub struct Pong {
     pub sequence: u64,
+}
+
+#[derive(Clone, Debug, Encode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+pub struct RawAdd {
+    pub value: i64,
 }
 
 /// A hand-written codec impl must be possible through the facade alone.
@@ -757,6 +766,74 @@ pub fn deferred_pong(sequence: u64) -> TypedCallReply<Pong> {
 
 register_native_typed_gen_server!(native_sdk_counter, Counter, Counter::from_beam_args);
 
+/// Raw callback fixture registered under the type name used by the committed
+/// `native_spawn_contract` BEAM module.
+pub struct RawPlanner;
+
+impl GenServer for RawPlanner {
+    type State = i64;
+
+    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        match args {
+            EtfTerm::SmallInteger(value) => Ok(i64::from(value)),
+            EtfTerm::Integer(value) => Ok(i64::from(value)),
+            other => Err(other),
+        }
+    }
+
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        let EtfTerm::Tuple(elements) = envelope.request else {
+            return CallReply::Reply {
+                reply_term: EtfTerm::Atom(atom("bad_request")),
+                state,
+            };
+        };
+        let [EtfTerm::Atom(tag), value] = elements.as_slice() else {
+            return CallReply::Reply {
+                reply_term: EtfTerm::Atom(atom("bad_request")),
+                state,
+            };
+        };
+        if tag.as_str() != "raw_add" {
+            return CallReply::Reply {
+                reply_term: EtfTerm::Atom(atom("bad_request")),
+                state,
+            };
+        }
+        let value = match value {
+            EtfTerm::SmallInteger(value) => i64::from(*value),
+            EtfTerm::Integer(value) => i64::from(*value),
+            _ => {
+                return CallReply::Reply {
+                    reply_term: EtfTerm::Atom(atom("bad_request")),
+                    state,
+                };
+            }
+        };
+        let next = state + value;
+        let Ok(reply) = i32::try_from(next) else {
+            return CallReply::Reply {
+                reply_term: EtfTerm::Atom(atom("out_of_range")),
+                state,
+            };
+        };
+        CallReply::Reply {
+            reply_term: EtfTerm::Integer(reply),
+            state: next,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _message: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+register_native_gen_server!(typed_planner, RawPlanner);
+
 pub struct Watcher;
 
 impl NativeFiber for Watcher {
@@ -773,7 +850,8 @@ mod tests {
     use std::time::Duration;
 
     use crate::{
-        NestedNumbers, Ping, Pong, binary_wrapper_contract, is_first_row_value, unique_terms,
+        NestedNumbers, Ping, Pong, RawAdd, binary_wrapper_contract, is_first_row_value,
+        unique_terms,
     };
     use sdk::prelude::*;
     use sdk::bif::Term;
@@ -945,6 +1023,48 @@ mod tests {
             Err(AtomTableError::NameTooLong { len: 256, max: 255 })
         ));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn renamed_facade_registers_and_runs_a_raw_beam_started_gen_server() {
+        let scratch = std::env::temp_dir().join(format!(
+            "dreamvm-native-sdk-raw-registration-{}",
+            std::process::id()
+        ));
+        let ebin = scratch.join("native_sdk_fixture-0.0.0/ebin");
+        std::fs::create_dir_all(&ebin).expect("create fixture code path");
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "../../../crates/dreamvm-test-fixtures/fixtures/native_spawn_contract.beam",
+            ),
+            ebin.join("native_spawn_contract.beam"),
+        )
+        .expect("stage committed BEAM fixture");
+
+        let vm = Vm::start_blocking(VmConfig::new().library_dir(&scratch))
+            .expect("start external consumer VM");
+        let _: OwnedTerm = vm
+            .node()
+            .eval_blocking(
+                "native_spawn_contract",
+                "run",
+                &[] as &[i64],
+                Duration::from_secs(2),
+            )
+            .expect("interpreted BEAM reaches the raw registration");
+
+        assert_eq!(
+            vm.node()
+                .call_blocking(
+                    atom("typed_planner"),
+                    RawAdd { value: 35 },
+                    Duration::from_secs(2),
+                )
+                .expect("raw service answers through its ETF callback"),
+            42
+        );
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        std::fs::remove_dir_all(scratch).expect("remove staged fixture");
     }
 
     #[test]

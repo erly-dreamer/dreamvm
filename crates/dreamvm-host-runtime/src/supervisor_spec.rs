@@ -19,12 +19,9 @@
 //! acknowledges initialization. The builder does not introduce a second
 //! supervision model.
 //!
-//! # Runtime-agnostic tree
-//!
 //! The tree definition holds no Tokio [`Handle`]. `Node::spawn_supervisor`
 //! binds native child factories and nested subtrees to that VM's runtime and
-//! thread-process pool. Runtime hosts that already own and drive a scheduler
-//! may use the lower-level [`SupervisorSpec::start`] entry point.
+//! thread-process pool.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -35,7 +32,7 @@ use erly_genserver_core::GenServer;
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
 };
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 use thiserror::Error;
 use tokio::runtime::Handle;
 
@@ -45,9 +42,7 @@ use crate::gen_supervisor_host::{
     spawn_supervisor_initializing,
 };
 use crate::node::{SpawnError, map_spawn_error, registered_name_collision};
-use crate::process_tier::{
-    DEFAULT_THREAD_CEILING, ProcessSpec, SupervisedProcessHome, ThreadTierPool,
-};
+use crate::process_tier::{ProcessSpec, SupervisedProcessHome, ThreadTierPool};
 
 type RuntimeChildFactory = Arc<dyn Fn(&Handle, Arc<ThreadTierPool>) -> ChildFactory + Send + Sync>;
 
@@ -226,8 +221,8 @@ pub enum SupervisorOperationError {
     },
 }
 
-/// How a [`Child`] is (re)started when the tree runs. Lowered against the tokio
-/// runtime at [`SupervisorSpec::start`] time.
+/// How a [`Child`] is (re)started when the tree runs. Lowered against the VM's
+/// Tokio runtime when the tree is spawned.
 ///
 /// Native children carry a runtime-late `start` thunk rather than a bound
 /// [`ChildFactory`] so the tree definition stays runtime-agnostic (the thunk is
@@ -304,19 +299,6 @@ impl Child {
         });
         Self {
             spec: default_child_spec(name, ChildType::Worker),
-            source: ChildSource::Native(start),
-        }
-    }
-
-    /// A native child started by a raw [`ChildFactory`], for
-    /// cases the `gen_server` helper does not cover (a hand-built factory, a
-    /// non-gen_server native process). `id` names the child in the tree.
-    /// Defaults to a `worker`.
-    pub fn native(id: Atom, factory: ChildFactory) -> Self {
-        let start: RuntimeChildFactory =
-            Arc::new(move |_rt: &Handle, _thread_pool| factory.clone());
-        Self {
-            spec: default_child_spec(id, ChildType::Worker),
             source: ChildSource::Native(start),
         }
     }
@@ -510,8 +492,9 @@ impl SupervisorSpec {
     }
 
     /// Validate the tree against OTP's supervisor spec rules without starting
-    /// it. [`start`](Self::start) performs the same validation first. Recurses
-    /// into nested supervisors, so a bad grandchild fails the whole tree.
+    /// it. [`Node::spawn_supervisor`](crate::Node::spawn_supervisor) performs
+    /// the same validation first. Validation recurses into nested supervisors,
+    /// so a bad grandchild fails the whole tree.
     ///
     /// Rejects duplicate child ids and the two `significant` bad-combinations
     /// (`supervisor.erl:2207-2210`).
@@ -544,25 +527,6 @@ impl SupervisorSpec {
             }
         }
         Ok(())
-    }
-
-    /// Install a tree directly on a caller-owned scheduler and return its pid.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SpecError`] for invalid child specifications or a runtime
-    /// start failure.
-    ///
-    /// `runtime` is bound into every native child factory and nested subtree
-    /// here (the tree definition is runtime-agnostic until this point).
-    /// Initial children start asynchronously because this method borrows the
-    /// scheduler that must answer their spawn requests. The caller must keep
-    /// polling that scheduler. Use [`Node::spawn_supervisor`](crate::Node::spawn_supervisor)
-    /// for the application-facing contract that waits until every initial
-    /// child has acknowledged initialization and returns typed startup errors.
-    pub fn start(self, sched: &mut Scheduler, runtime: &Handle) -> Result<ErlPid, SpecError> {
-        self.start_with_thread_pool(sched, runtime, ThreadTierPool::new(DEFAULT_THREAD_CEILING))
-            .map(StartedSupervisor::into_pid)
     }
 
     pub(crate) fn start_with_thread_pool(

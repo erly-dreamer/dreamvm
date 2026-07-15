@@ -6,11 +6,14 @@
 //!
 //! ## Registering a spawnable type
 //!
-//! A native crate declares spawnable service types at link time, alongside its
-//! own code:
+//! Application code normally reaches this registry through the
+//! `dreamvm-native` facade. A native crate declares spawnable service types at
+//! link time, alongside its own code:
 //!
 //! ```ignore
-//! dreamvm_host_runtime::register_native_gen_server!(my_planner, MyPlanner);
+//! use dreamvm_native::process::register_native_gen_server;
+//!
+//! register_native_gen_server!(my_planner, MyPlanner);
 //! ```
 //!
 //! The macro submits a [`NativeChildType`] whose factory closes over the
@@ -149,14 +152,24 @@ pub fn raw_native_gen_server_init<G: erly_genserver_core::GenServer>(
     })
 }
 
-/// Register a `GenServer` as a spawnable native child type.
+/// Let BEAM code start a raw [`GenServer`](erly_genserver_core::GenServer).
 ///
-/// `$name` is the atom BEAM code spawns it by; `$ty` is the Rust type.
+/// `$name` is the type atom passed to `dreamvm:spawn_native/2,3`; `$ty` is the
+/// Rust service type. The macro adds the service to the executable's link-time
+/// registry and does not start a process by itself. Each spawn request calls
+/// `$ty`'s ordinary `GenServer::init` with the raw ETF `InitArgs` term.
 ///
 /// ```ignore
+/// use dreamvm_native::process::register_native_gen_server;
+///
 /// register_native_gen_server!(my_planner, MyPlanner);
-/// // => :dreamvm.spawn_native(:my_planner, init_args)
+/// // Elixir: :dreamvm.spawn_native(:my_planner, init_args)
 /// ```
+///
+/// Rust-started services do not need registration: construct them through
+/// [`Node::spawn_gen_server`](crate::Node::spawn_gen_server). Prefer
+/// [`register_native_typed_gen_server!`](crate::register_native_typed_gen_server)
+/// when the initialization and callback protocol can use the typed codec.
 #[macro_export]
 macro_rules! register_native_gen_server {
     ($name:ident, $ty:ty) => {

@@ -4,6 +4,7 @@
 //! OTP defaults and validation without starting a tree.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[cfg(feature = "beam")]
@@ -15,14 +16,14 @@ use dreamvm_host_runtime::{
     SpawnError, SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
     SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
 };
-use dreamvm_process::{ExitReason, RegName};
+use dreamvm_messaging::Request;
+use dreamvm_nif::{Encode, TermBuilder};
+use dreamvm_process::ExitReason;
 use dreamvm_sched::Scheduler;
-use dreamvm_term::AtomIndex;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
-use erly_symbols::{Atom, Pid as ErlPid};
-use tokio::runtime::Runtime;
+use erly_symbols::Atom;
 
 #[cfg(feature = "beam")]
 const NODE: &str = "dream@127.0.0.1";
@@ -37,14 +38,6 @@ fn scheduler() -> Scheduler {
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
-}
-
-fn runtime() -> Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("runtime builds")
 }
 
 /// A trivial supervised gen_server child; it just needs a live pid + name.
@@ -98,41 +91,71 @@ impl GenServer for FailingWorker {
     }
 }
 
-fn whereis(sched: &Scheduler, name: &str) -> Option<ErlPid> {
-    match sched
-        .process_table()
-        .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
-    {
-        Some(RegName::Pid(p)) => Some(p),
-        _ => None,
-    }
-}
+static TOP_WORKER_STARTS: AtomicUsize = AtomicUsize::new(0);
+static SUB_WORKER_STARTS: AtomicUsize = AtomicUsize::new(0);
 
-fn poll_until_pid(
-    sched: &mut Scheduler,
-    name: &str,
-    accept: impl Fn(&ErlPid) -> bool,
-    tries: usize,
-    what: &str,
-) -> ErlPid {
-    for _ in 0..tries {
-        let _ = sched.run_one();
-        if let Some(pid) = whereis(sched, name)
-            && accept(&pid)
-        {
-            return pid;
+struct RestartWorker;
+
+impl GenServer for RestartWorker {
+    type State = ();
+
+    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        match args {
+            EtfTerm::Atom(name) if name.as_str() == "top" => {
+                TOP_WORKER_STARTS.fetch_add(1, Ordering::SeqCst);
+            }
+            EtfTerm::Atom(name) if name.as_str() == "sub" => {
+                SUB_WORKER_STARTS.fetch_add(1, Ordering::SeqCst);
+            }
+            other => return Err(other),
         }
-        std::thread::sleep(Duration::from_millis(5));
+        Ok(())
     }
-    panic!("{what}: `{name}` never satisfied the predicate within {tries} slots");
+
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        if matches!(&envelope.request, EtfTerm::Atom(name) if name.as_str() == "stop") {
+            CallReply::Stop {
+                reply_term: EtfTerm::Atom(atom("ok")),
+                reason: EtfTerm::Atom(atom("normal")),
+                state,
+            }
+        } else {
+            CallReply::Reply {
+                reply_term: EtfTerm::Atom(atom("unknown_request")),
+                state,
+            }
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
 }
 
-/// Drain the scheduler a while so the drive task's async monitor installs land
-/// before we crash a child.
-fn settle(sched: &mut Scheduler) {
-    for _ in 0..40 {
-        let _ = sched.run_one();
-        std::thread::sleep(Duration::from_millis(3));
+struct StopWorker;
+
+impl Encode for StopWorker {
+    fn encode(&self, builder: &mut TermBuilder) {
+        atom("stop").encode(builder);
+    }
+}
+
+impl Request for StopWorker {
+    type Reply = Atom;
+}
+
+fn wait_for_starts(counter: &AtomicUsize, expected: usize, label: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while counter.load(Ordering::SeqCst) < expected {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{label} did not restart before the deadline"
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -355,92 +378,64 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
 
 #[test]
 fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
-    let rt = runtime();
-    let mut sched = scheduler();
+    TOP_WORKER_STARTS.store(0, Ordering::SeqCst);
+    SUB_WORKER_STARTS.store(0, Ordering::SeqCst);
+    let vm = SchedulerRuntime::spawn(scheduler());
+    let node = vm.node();
 
     // A one_for_one top supervisor owns a native gen_server and a nested
     // supervisor whose child is another gen_server.
     let subtree = SupervisorSpec::new()
         .named(atom("subtree"))
-        .child(Child::named_gen_server::<Worker>(
+        .child(Child::named_gen_server::<RestartWorker>(
             atom("sub_worker"),
-            EtfTerm::Nil,
+            EtfTerm::Atom(atom("sub")),
         ));
 
     let spec = SupervisorSpec::new()
         .named(atom("top_sup"))
         .intensity(5, 60)
-        .child(Child::named_gen_server::<Worker>(
+        .child(Child::named_gen_server::<RestartWorker>(
             atom("top_worker"),
-            EtfTerm::Nil,
+            EtfTerm::Atom(atom("top")),
         ))
         .child(Child::supervisor(atom("subtree"), subtree));
 
-    let sup_pid = spec
-        .start(&mut sched, rt.handle())
-        .expect("valid tree starts");
+    let supervisor = node
+        .spawn_supervisor_blocking(spec)
+        .expect("valid tree starts through Node");
+    assert_eq!(TOP_WORKER_STARTS.load(Ordering::SeqCst), 1);
+    assert_eq!(SUB_WORKER_STARTS.load(Ordering::SeqCst), 1);
     assert_eq!(
-        whereis(&sched, "top_sup"),
-        Some(sup_pid),
-        "the top supervisor registers under its name"
+        supervisor.child_counts_blocking().expect("count children"),
+        SupervisorChildCounts {
+            specs: 2,
+            workers: 1,
+            supervisors: 1,
+            active: 2,
+        }
     );
-
-    // The native child and the nested supervisor's own child both come up.
-    let top1 = poll_until_pid(
-        &mut sched,
-        "top_worker",
-        |_| true,
-        600,
-        "native child start",
-    );
-    let sub1 = poll_until_pid(
-        &mut sched,
-        "sub_worker",
-        |_| true,
-        600,
-        "nested child start",
-    );
-    assert!(
-        whereis(&sched, "subtree").is_some(),
-        "the nested supervisor registers under its name"
-    );
-
-    settle(&mut sched);
 
     // The top supervisor restarts its direct child.
-    sched
-        .process_table_mut()
-        .exit_process(&top1, ExitReason::Kill);
-    let top2 = poll_until_pid(
-        &mut sched,
-        "top_worker",
-        |p| p != &top1,
-        600,
-        "native child restart",
+    assert_eq!(
+        node.call_blocking(atom("top_worker"), StopWorker, Duration::from_secs(1))
+            .expect("top worker answers before stopping"),
+        atom("ok")
     );
-    assert_ne!(top1, top2, "the native child restarts to a fresh pid");
-
-    settle(&mut sched);
+    wait_for_starts(&TOP_WORKER_STARTS, 2, "top worker");
+    assert_eq!(SUB_WORKER_STARTS.load(Ordering::SeqCst), 1);
 
     // The nested supervisor, rather than the top supervisor, restarts its
     // child.
-    sched
-        .process_table_mut()
-        .exit_process(&sub1, ExitReason::Kill);
-    let sub2 = poll_until_pid(
-        &mut sched,
-        "sub_worker",
-        |p| p != &sub1,
-        600,
-        "nested child restart",
+    assert_eq!(
+        node.call_blocking(atom("sub_worker"), StopWorker, Duration::from_secs(1))
+            .expect("nested worker answers before stopping"),
+        atom("ok")
     );
-    assert_ne!(sub1, sub2, "the nested child restarts to a fresh pid");
-    assert!(
-        sched.process_table().is_alive(&sub2),
-        "the restarted nested child is a live process"
-    );
+    wait_for_starts(&SUB_WORKER_STARTS, 2, "nested worker");
+    assert_eq!(TOP_WORKER_STARTS.load(Ordering::SeqCst), 2);
 
-    drop(rt);
+    drop(vm);
 }
 
 // Child and tree settings preserve OTP values.
@@ -611,25 +606,25 @@ fn nested_bad_combination_fails_the_whole_tree() {
 
 #[test]
 fn start_rejects_an_invalid_tree_without_spawning() {
-    // start() runs validate() first: an invalid tree returns the SpecError
+    // Node startup runs validation first: an invalid tree returns the SpecError
     // rather than spawning a half-built supervisor.
-    let rt = runtime();
-    let mut sched = scheduler();
-    let err = SupervisorSpec::new()
-        .child(
-            Child::gen_server::<Worker>(atom("never_started"), EtfTerm::Nil)
-                .restart(RestartType::Transient)
-                .significant(true),
+    let vm = SchedulerRuntime::spawn(scheduler());
+    let err = vm
+        .node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new().child(
+                Child::gen_server::<Worker>(atom("never_started"), EtfTerm::Nil)
+                    .restart(RestartType::Transient)
+                    .significant(true),
+            ),
         )
-        .start(&mut sched, rt.handle())
         .expect_err("start must reject an invalid tree");
     assert!(matches!(
         err,
         SpecError::SignificantRequiresAutoShutdown { id } if id == atom("never_started")
     ));
-    assert!(
-        whereis(&sched, "never_started").is_none(),
-        "nothing was spawned for the rejected tree"
-    );
-    drop(rt);
+    vm.node()
+        .spawn_named_gen_server_blocking::<Worker>(atom("never_started"), EtfTerm::Nil)
+        .expect("the rejected tree did not claim the child name");
+    drop(vm);
 }

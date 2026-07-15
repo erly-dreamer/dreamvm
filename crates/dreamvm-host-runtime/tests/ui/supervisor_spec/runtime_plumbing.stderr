@@ -1,0 +1,11 @@
+error[E0599]: no function or associated item named `native` found for struct `dreamvm_host_runtime::Child` in the current scope
+ --> tests/ui/supervisor_spec/runtime_plumbing.rs:4:20
+  |
+4 |     let _ = Child::native;
+  |                    ^^^^^^ function or associated item not found in `dreamvm_host_runtime::Child`
+
+error[E0599]: no function or associated item named `start` found for struct `SupervisorSpec` in the current scope
+ --> tests/ui/supervisor_spec/runtime_plumbing.rs:5:29
+  |
+5 |     let _ = SupervisorSpec::start;
+  |                             ^^^^^ function or associated item not found in `SupervisorSpec`

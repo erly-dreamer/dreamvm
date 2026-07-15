@@ -238,6 +238,10 @@ containing native services, process-home factories, and nested Rust
 supervisors.
 `Child::process` invokes its factory for the initial child and every restart so
 each instance receives a fresh `ProcessSpec` and `FnOnce` body.
+Application code starts these trees through `Node::spawn_supervisor`; scheduler
+borrows and erased child factories remain private lowering details. The public
+child constructors cover raw and typed gen_servers, process homes, and nested
+supervisors without exposing scheduler-owned state.
 
 Group restarts stop affected siblings in reverse specification order, wait for
 each monitor DOWN, and restart non-temporary children in forward order. A

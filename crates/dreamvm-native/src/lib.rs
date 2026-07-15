@@ -496,6 +496,12 @@ pub mod process {
     //! reports a structured `native_init_decode_error` tuple when the argument
     //! does not decode as the constructor's input type.
     //!
+    //! A raw [`GenServer`] can opt into the same BEAM-started path with
+    //! [`register_native_gen_server!`]. Its ordinary [`GenServer::init`]
+    //! callback receives the `InitArgs` term and controls the raw ETF reply
+    //! protocol. Registration is unnecessary when Rust constructs the service
+    //! and starts it directly through [`Node::spawn_gen_server`].
+    //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
     //! identity types the host API speaks. Use [`atom`] for a name fixed in the
     //! program and [`Node::intern_atom`] for a name selected at runtime.
@@ -508,8 +514,6 @@ pub mod process {
     pub use crate::fixed_atom::atom;
     pub use dreamvm_host_runtime::AtomTableError;
     pub use dreamvm_host_runtime::HibernateAfter;
-    #[cfg(feature = "beam")]
-    pub use dreamvm_host_runtime::register_native_typed_gen_server;
     pub use dreamvm_host_runtime::{
         AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, ExitReason,
         ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node,
@@ -522,6 +526,8 @@ pub mod process {
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{CompileError, EvalError, NativeFiber, register_native_fiber};
+    #[cfg(feature = "beam")]
+    pub use dreamvm_host_runtime::{register_native_gen_server, register_native_typed_gen_server};
     // The fiber timeout is re-exported under a distinct name. The thread
     // context's channel-backed timeout also carries `Closed`, while a fiber
     // mailbox does not close.

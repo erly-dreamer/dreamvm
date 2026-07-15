@@ -156,6 +156,11 @@ envelopes, or system messages; it still starts through
 `Node::spawn_gen_server`. Both paths are anonymous by default. Registration is
 an explicit `.registered(name)` builder on `ProcessSpec`, or a
 `Node::spawn_named_gen_server` operation for the raw callback path.
+When BEAM code must start that raw service through `dreamvm:spawn_native/2,3`,
+`register_native_gen_server!` adds its type to the executable's link-time
+registry. This is the raw counterpart to
+`register_native_typed_gen_server!`; ordinary Rust-started services do not
+need either registration macro.
 
 Each `ProcessSpec` home exposes `resource_owner()` on its context. The
 capability binds the live process to its VM and passes directly to
