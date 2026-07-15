@@ -111,6 +111,11 @@ after the process has gone returns `noproc`. Local and remote waits use the same
 monitor contract. Casts and sends share destination resolution and bounded
 ingress; only the cast's standard `'$gen_cast'` envelope differs.
 
+`Node` itself has the same value-like identity contract for its VM scope.
+Clones compare and hash equally; handles into independent VMs remain distinct,
+including when both VMs use the same BEAM node name. Its debug output shows the
+BEAM node name without exposing the private ingress identity.
+
 Dynamic atom names use the same ownership boundary. `Node::intern_atom`
 admits a runtime-selected name through that VM's atom table and returns the
 canonical `erly_symbols::Atom`. Fixed protocol names continue to use

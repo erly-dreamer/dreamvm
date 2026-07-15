@@ -781,6 +781,13 @@ pub fn assert_public_error_contracts() {
     assert_error::<TryRecvError>();
 }
 
+/// Prove the facade's node handle exposes ordinary Rust identity traits.
+pub fn assert_node_identity_contract() {
+    fn assert_identity<T: Clone + std::fmt::Debug + Eq + std::hash::Hash>() {}
+
+    assert_identity::<Node>();
+}
+
 /// Prove an SDK-only consumer can inspect dynamic eval-name failures without
 /// depending on `erly-symbols` directly.
 pub fn invalid_eval_target(error: &EvalError) -> bool {

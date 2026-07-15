@@ -115,6 +115,23 @@ fn idle_async_spec(
 fn colliding_pids_never_cross_vm_process_handles() {
     let vm_a = runtime();
     let vm_b = runtime();
+    let node_a = vm_a.node().clone();
+    let node_a_clone = node_a.clone();
+    let node_b = vm_b.node().clone();
+
+    assert_eq!(node_a, node_a_clone);
+    assert_ne!(node_a, node_b);
+    assert_eq!(
+        format!("{node_a:?}"),
+        "Node { name: \"nonode@nohost\", .. }"
+    );
+
+    // Node owns mutable routing machinery, but its Eq and Hash implementations
+    // observe only the immutable VM-ingress identity.
+    #[allow(clippy::mutable_key_type)]
+    let nodes = HashSet::from([node_a, node_a_clone, node_b]);
+    assert_eq!(nodes.len(), 2);
+
     let process_a = vm_a
         .node()
         .spawn_service_blocking(counter_spec())

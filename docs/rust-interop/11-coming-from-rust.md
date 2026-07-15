@@ -114,7 +114,9 @@ The host-facing API has four main pieces:
   policy. BEAM-capable builds also configure BEAM-process queue
   backstops, code paths, runtime contents, and applications there.
 - `Node` is the cloneable handle host tasks and threads use to spawn, call,
-  send, and evaluate within the VM.
+  send, and evaluate within the VM. Its equality and hash identity follow that
+  VM, so clones compare equal and independent VMs remain distinct even when
+  their BEAM node names match.
 - `ProcessHandle` identifies a process together with the VM that created it.
   Its `pid()` is the canonical pid used in encoded terms and diagnostics.
 

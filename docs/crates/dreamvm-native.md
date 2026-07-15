@@ -260,6 +260,9 @@ them into a second set of startup variants.
   still encodes as an ordinary BEAM pid, but another VM's `Node` rejects the
   handle before delivery. Equality and hashing include that private VM scope,
   so equal pid values from independent VMs remain distinct map and set keys.
+- A `Node` compares and hashes by that same private VM scope. Cloned handles are
+  equal, while handles for independent VMs remain distinct even when their
+  BEAM node names match.
 - Fixed atom names use the prelude's `atom("name")`, which accepts only static
   names and returns the canonical `erly-symbols` identity. Names selected at
   runtime use `Node::intern_atom`, so construction participates in the owning

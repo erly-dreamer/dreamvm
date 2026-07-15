@@ -317,6 +317,10 @@ pub enum CompileError {
 }
 
 /// A cloneable, `Send` handle into a running DREAM VM for off-VM callers.
+///
+/// Equality and hashing identify the VM-owned ingress behind the handle.
+/// Clones compare equal, while handles for independent VMs remain distinct
+/// even when those VMs use the same BEAM node name.
 #[derive(Clone)]
 pub struct Node {
     eval: EvalHandle,
@@ -400,6 +404,28 @@ pub struct SupervisorChildCounts {
     pub supervisors: usize,
     /// Children that currently have a running process.
     pub active: usize,
+}
+
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("name", &self.eval.node().as_str())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        self.eval.shares_vm_ingress_with(&other.eval)
+    }
+}
+
+impl Eq for Node {}
+
+impl std::hash::Hash for Node {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.eval.vm_ingress_identity().hash(state);
+    }
 }
 
 impl SupervisorHandle {
@@ -791,7 +817,7 @@ impl Eq for ProcessHandle {}
 impl std::hash::Hash for ProcessHandle {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.pid.hash(state);
-        self.node.eval.vm_ingress_identity().hash(state);
+        self.node.hash(state);
     }
 }
 
