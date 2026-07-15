@@ -1358,6 +1358,7 @@ dependencies = [
  "dreamvm-code-server",
  "dreamvm-config",
  "dreamvm-distribution",
+ "dreamvm-etf",
  "dreamvm-host-runtime",
  "dreamvm-interp",
  "dreamvm-ir",
@@ -1744,6 +1745,7 @@ dependencies = [
 name = "dreamvm-nif-derive"
 version = "0.8.0-dev"
 dependencies = [
+ "heck",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
