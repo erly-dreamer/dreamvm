@@ -1,75 +1,14 @@
-//! `erlang:term_to_binary/1,2` and `erlang:binary_to_term/1,2`.
+//! Erlang's external-term-format BIFs.
 //!
-//! These are the external-term-format codec BIFs. Phoenix leans on them for
-//! ETS storage of arbitrary terms, distributed RPC payloads, and serialised
-//! process state. The conversion + codec live in `dreamvm-etf` (layer 5); this
-//! module is the thin BIF surface that parses options and maps errors to
-//! `badarg`.
+//! `dreamvm-etf` owns encoding, decoding, safe atom checks, and resource
+//! limits. This module parses BEAM option lists, applies compression, updates
+//! the node atom table, validates safe external funs against loaded code, and
+//! maps failures to Erlang exceptions.
 //!
-//! # OTP semantics matched
-//!
-//! `term_to_binary/1` -> a binary in the 131-prefixed external format.
-//! OTP source: `erts/emulator/beam/external.c` `term_to_binary_1`.
-//!
-//! `term_to_binary/2` accepts an option list:
-//!   - `{minor_version, V}` with `V` in `0..=2`. DREAM accepts and validates
-//!     the value but always emits the current (UTF-8 atoms + `NEW_FLOAT_EXT`)
-//!     wire shape, regardless of `V`. See the KNOWN BOUNDED DIVERGENCE note
-//!     below.
-//!   - `compressed` (level 6) and `{compressed, L}` with `L` in `0..=9`.
-//!     Level 0 disables compression (emits uncompressed). Levels 1-9 apply
-//!     zlib deflate to the raw ETF bytes and wrap with the COMPRESSED_EXT
-//!     framing (131 | 80 | 4-byte uncompressed size | deflated bytes).
-//!     If zlib fails or the compressed output would be larger than the plain
-//!     uncompressed form, the uncompressed form is emitted (matching OTP's
-//!     `erts_term_to_binary_simple` fallback).
-//!   - Any other option, a non-proper option list, or an out-of-range value is
-//!     `badarg`.
-//!
-//! OTP source: `external.c` `term_to_binary_2` -> the option-parsing loop
-//! (`am_compressed`, `am_minor_version`, ranges, and the
-//! `return 0 /* badarg */` fall-throughs).
-//!
-//! `binary_to_term/1` -> the decoded term; malformed or truncated bytes
-//! (including a bad version prefix) raise `badarg`.
-//! OTP source: `external.c` `binary_to_term_1`.
-//!
-//! `binary_to_term/2` accepts `[safe]`, `{max_term_depth, N}`,
-//! `{max_term_size, M}`, and `[]`. When `safe` is present the decoder runs a
-//! byte-level prescan and rejects any atom not already in the node atom table
-//! (mirroring OTP's `erts_atom_get` / `ERTS_DIST_EXT_BTT_SAFE`). Fun terms are
-//! always rejected in safe mode. `max_term_depth` and `max_term_size` are
-//! DREAM-specific extensions. Any other option is `badarg`.
-//! OTP source: `external.c` `binary_to_term_2` (`am_safe` handling).
-//!
-//! ## `minor_version` tag selection
-//!
-//! OTP's `minor_version` selects the distribution flags that gate atom and
-//! float tag selection (`external.c::term_to_binary_2`, mapping
-//! `TERM_TO_BINARY_DFLAGS = DFLAG_NEW_FLOATS | DFLAG_UTF8_ATOMS`):
-//!
-//! - `0`: `& ~(NEW_FLOATS | UTF8_ATOMS)` -> legacy `FLOAT_EXT` (tag 99, ASCII)
-//!   for floats AND latin1 `ATOM_EXT` (tag 100) for atoms.
-//! - `1`: `& ~UTF8_ATOMS` -> `NEW_FLOAT_EXT` (tag 70) but still latin1
-//!   `ATOM_EXT` (tag 100) for atoms.
-//! - `2` (OTP's modern default): full flags -> `NEW_FLOAT_EXT` +
-//!   `SMALL_ATOM_UTF8_EXT` / `ATOM_UTF8_EXT` (tags 119 / 118).
-//!
-//! DREAM threads the parsed `minor_version` through
-//! [`dreamvm_etf::term_to_binary_opts`] (erly-etf's options-aware encoder), so
-//! an explicit `{minor_version, 0|1}` emits the legacy tags byte-for-byte with
-//! OTP. The default path (`minor_version 2`) is unchanged.
-//!
-//! ## `term_to_binary(self())` node-atom fix
-//!
-//! When a distributed node is running, locally-minted Pid terms carry the
-//! live node name (not the `nonode@nohost` boot sentinel).  OTP's `enc_term`
-//! substitutes `erts_this_node` for `nonode@nohost` at encode time.  DREAM
-//! mirrors this: if `lifecycle::live_node_atom()` returns `Some(node)`, any
-//! Pid whose node atom equals `nonode@nohost` is re-stamped with the live
-//! node atom before encoding.  Non-distributed nodes (where `live_node_atom`
-//! returns `None`) preserve `nonode@nohost` unchanged -- matching OTP's
-//! non-distributed behaviour.
+//! `term_to_binary/2` supports OTP's compression and minor-version options.
+//! `binary_to_term/2` supports `safe` and `used`, plus DREAM's
+//! `{max_term_depth, N}` and `{max_term_size, N}` limits. OTP's
+//! `erts/emulator/beam/external.c` is the behavioral authority.
 
 use dreamvm_error::Exception;
 use dreamvm_etf::DecodeLimits;
@@ -678,14 +617,16 @@ pub fn bif_binary_to_term_1(
     // from the payload byte count we are about to traverse (no separate sizing
     // pass). OTP `BUMP_REDS(p, consumed / 128)`.
     charge_b2t_reductions(bytes.len());
-    // Intern atoms into the node table before the decode (OTP's non-safe
-    // `erts_atom_put`). The walker scans the raw ETF payload, so strip the 131
-    // version byte first (same offset the safe prescan uses). Best-effort:
-    // payload shapes the byte-walk cannot reach are left to the full decode,
-    // which is the authority for badarg. Interning failure here must not reject
-    // an otherwise-valid payload.
-    if bytes.len() > 1 {
-        let _ = dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table());
+    // The scanner may reject malformed shapes that the full decoder will map
+    // to badarg. Atom capacity is different: it is a process-level resource
+    // failure and must remain system_limit.
+    if bytes.len() > 1
+        && matches!(
+            dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table()),
+            Err(dreamvm_etf::EtfError::AtomTableCapExceeded)
+        )
+    {
+        return Err(Exception::system_limit_no_interner());
     }
     dreamvm_etf::binary_to_term(bytes).map_err(|_| Exception::badarg_no_interner())
 }
@@ -783,29 +724,22 @@ pub fn bif_binary_to_term_2(
     // Non-safe decode interns every decoded atom into the node table (OTP's
     // `dec_atom` -> `erts_atom_put`); the safe path only looks atoms up
     // (`erts_atom_get`, handled inside `binary_to_term_with_opts`'s prescan) and
-    // must not create new atoms. Strip the 131 version byte first, then
-    // best-effort intern as in `binary_to_term/1`.
-    if !safe && bytes.len() > 1 {
-        let _ = dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table());
+    // must not create new atoms. Strip the 131 version byte first.
+    if !safe
+        && bytes.len() > 1
+        && matches!(
+            dreamvm_etf::intern_atoms(&bytes[1..], table.atom_table()),
+            Err(dreamvm_etf::EtfError::AtomTableCapExceeded)
+        )
+    {
+        return Err(Exception::system_limit_no_interner());
     }
 
-    // `binary_to_term_with_opts` runs the size/depth caps and (under `safe`) the
-    // atom prescan, then decodes. When `used` was requested we additionally need
-    // the consumed-byte count, which the used-aware codec reports; running both
-    // would decode twice, so for the `used` path we decode once via the
-    // used-aware form and apply the same gates here.
+    // Both decoder forms share option validation in dreamvm-etf. Keeping the
+    // gates there prevents `used` from drifting away from the ordinary path.
     let (decoded, used_count) = if used {
-        // Enforce the size cap before decoding (the depth cap and safe prescan
-        // are applied by binary_to_term_with_opts; replicate the size guard and
-        // safe prescan inline so the `used` path honours every option).
-        if bytes.len() > limits.max_size_bytes {
-            return Err(Exception::badarg_no_interner());
-        }
-        if safe && bytes.len() > 1 {
-            dreamvm_etf::prescan_atoms_safe(&bytes[1..], table.atom_table())
-                .map_err(|_| Exception::badarg_no_interner())?;
-        }
-        dreamvm_etf::binary_to_term_used(bytes).map_err(|_| Exception::badarg_no_interner())?
+        dreamvm_etf::binary_to_term_used_with_opts(bytes, safe, table.atom_table(), limits)
+            .map_err(|_| Exception::badarg_no_interner())?
     } else {
         let term = dreamvm_etf::binary_to_term_with_opts(bytes, safe, table.atom_table(), limits)
             .map_err(|_| Exception::badarg_no_interner())?;
@@ -897,6 +831,13 @@ mod tests {
     fn make_proc_table() -> ProcessTable {
         let at = Arc::new(AtomTable::default());
         ProcessTable::new(at)
+    }
+
+    fn reason_atom(exc: &Exception) -> Option<&str> {
+        match exc.value.view() {
+            ReprView::Atom(atom) => Some(atom.atom().as_str()),
+            _ => None,
+        }
     }
 
     /// A dummy caller pid for process-context tests.
@@ -1377,6 +1318,50 @@ mod tests {
             Term::from(compressed_len),
             "[used] must report the compressed outer length, not the inflated size"
         );
+    }
+
+    #[test]
+    fn b2t_2_used_honours_depth_limit() {
+        let mut term = Term::from(1i64);
+        for _ in 0..6 {
+            term = tuple(vec![term]);
+        }
+        let bin = bif_term_to_binary_1_inner(term).unwrap();
+        let opts = list(vec![
+            atom("used"),
+            tuple(vec![atom("max_term_depth"), Term::from(5i64)]),
+        ]);
+
+        assert!(b2t_2(bin, opts).is_err());
+    }
+
+    #[test]
+    fn b2t_2_used_honours_inflated_size_limit() {
+        let bin = bif_term_to_binary_2_inner(
+            Term::binary(vec![b'a'; 4 * 1024]),
+            list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
+        )
+        .unwrap();
+        let ReprView::Binary(bytes) = bin.view() else {
+            panic!("expected binary");
+        };
+        assert!(bytes.len() < 128, "fixture must fit as compressed input");
+        let opts = list(vec![
+            atom("used"),
+            tuple(vec![atom("max_term_size"), Term::from(128i64)]),
+        ]);
+
+        assert!(b2t_2(bin, opts).is_err());
+    }
+
+    #[test]
+    fn non_safe_decode_reports_atom_table_capacity() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::new(0)));
+        let pid = dummy_pid();
+        let bin = bif_term_to_binary_1_inner(atom("new_atom")).unwrap();
+
+        let error = super::bif_binary_to_term_1_inner(&pid, bin, &mut table).unwrap_err();
+        assert_eq!(reason_atom(&error), Some("system_limit"));
     }
 
     /// `[used]` composes with `[safe]`: a known atom decodes and reports its

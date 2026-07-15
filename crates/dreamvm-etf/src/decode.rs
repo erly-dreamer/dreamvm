@@ -1,35 +1,10 @@
-//! Term-native ETF decoding: bytes -> `dreamvm_term::Term`, directly.
+//! Direct ETF decoding into DREAM terms.
 //!
-//! This is the decode half of the `binary_to_term` codec. It reads the
-//! external-term-format bytes and builds a DREAM [`Term`] in a single pass,
-//! with **no intermediate `erly_etf::Term` tree**.
-//!
-//! # Why this exists (and why it is not erly-etf's decoder + `etf_to_dream`)
-//!
-//! Decoding through an intermediate `erly_etf::Term` required one walk to build
-//! that tree and another to build DREAM terms. Profiling attributed about 18%
-//! of the workload to building and dropping the intermediate tree. This module
-//! fuses the walks, copies binary data once, and never materializes a second
-//! container tree.
-//!
-//! # Fidelity
-//!
-//! Every validation the old path performed is preserved, because it is ported
-//! one-to-one from `erly_etf::decode` (the depth cap, the `LARGE_BIG_EXT`
-//! digit-byte cap, duplicate-map-key rejection, `is_tiny_creation` creation
-//! checks, `BIT_BINARY_EXT` bit-count checks, reference id-word cap, export
-//! arity validation, the compressed-size cap) with the DREAM-term semantics
-//! from `etf_to_dream` applied at the leaves (bignum demotion to a small
-//! integer, atoms built from their canonical identity with `AtomIndex::pack`,
-//! map pairs canonicalised via `Term::map_from_pairs`). The differential decode
-//! oracles and the round-trip suites are the gate.
-//!
-//! The `etf_to_dream` conversion still exists in [`crate::conv`]: the
-//! distribution layer decodes into an `erly_etf::Term` (resolving atom-cache
-//! refs against connection state) before converting. This module is used
-//! **only** by the `binary_to_term` entry points, which never see cache refs.
-//!
-//! OTP source for every tag: `erts/emulator/beam/external.c` `dec_term`.
+//! The `binary_to_term` entry points use this decoder to avoid building an
+//! intermediate `erly_etf::Term`. Distribution still uses [`crate::conv`]
+//! because it must resolve connection-local atom-cache references first.
+//! Validation follows OTP's `erts/emulator/beam/external.c` `dec_term` and
+//! `decoded_size` paths.
 
 use std::collections::HashSet;
 use std::io::Read as _;
@@ -336,7 +311,12 @@ impl<'a> Decoder<'a> {
         let mut inflated = Vec::with_capacity(uncompressed_size);
         {
             let mut decoder = flate2::read::ZlibDecoder::new(remaining);
+            // OTP inflates into a buffer of exactly `declared_size` bytes. A
+            // corrupt stream must not make us allocate beyond the declared
+            // bound before the size mismatch is reported.
             decoder
+                .by_ref()
+                .take((uncompressed_size as u64).saturating_add(1))
                 .read_to_end(&mut inflated)
                 .map_err(|e| EtfError::Decode(DecodeError::Decompress(e.to_string())))?;
             let consumed = decoder.total_in() as usize;
@@ -640,6 +620,13 @@ impl<'a> Decoder<'a> {
             .expect("read_bytes(16) returned exactly 16 bytes");
         let index = self.read_u32().map_err(EtfError::Decode)?;
         let num_free = self.read_u32().map_err(EtfError::Decode)?;
+        if num_free > 255 {
+            return Err(EtfError::WireLimitExceeded {
+                field: "NEW_FUN_EXT num_free",
+                value: u64::from(num_free),
+                max: 255,
+            });
+        }
         let module = AtomIndex::pack(self.read_atom().map_err(EtfError::Decode)?, 0, 0);
         // OldIndex is decoded to advance the cursor but not retained (etf_to_dream
         // keeps only old_uniq); OldUniq feeds FunClosure.old_uniq.

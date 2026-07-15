@@ -1,35 +1,8 @@
-//! Term-native ETF encoding: `dreamvm_term::Term` -> bytes, directly.
+//! Direct encoding from DREAM terms to ETF bytes.
 //!
-//! This is the encode half of the `term_to_binary` codec. It walks a DREAM
-//! [`Term`] via [`ReprView`] and appends the external-term-format bytes to a
-//! caller buffer in a single pass, with **no intermediate `erly_etf::Term`
-//! tree**.
-//!
-//! # Why this exists (and why it is not `dream_to_etf` + erly-etf's encoder)
-//!
-//! Encoding through an intermediate `erly_etf::Term` required one walk to
-//! build that tree and another to emit bytes. Profiling attributed about 23%
-//! of the workload to building and dropping the intermediate tree, compared
-//! with roughly 3% for byte emission itself. This module fuses the walks, does
-//! not materialize a second container tree, and copies binary data once.
-//!
-//! The `dream_to_etf` conversion still exists in [`crate::conv`]: the
-//! distribution layer needs the `erly_etf::Term` shape (it resolves node-local
-//! atoms and atom-cache refs against the tree before framing). This module is
-//! used **only** by the `term_to_binary` / `term_to_binary_opts` entry points,
-//! which have no such need.
-//!
-//! # Byte-for-byte equivalence
-//!
-//! The emitted bytes are identical to the old path for every term class. The
-//! tag-selection rules are lifted verbatim from `dream_to_etf_inner`
-//! (`SMALL_INTEGER_EXT` for `0..=255`, `INTEGER_EXT` for the rest of `i32`,
-//! bignum otherwise; the `STRING_EXT` heuristic for a proper list of small
-//! bytes; `V4_PORT_EXT` / `NEW_PID_EXT` / `NEWER_REFERENCE_EXT` identity tags;
-//! `deterministic` term-sorted map order) and the byte layout is lifted from
-//! `erly_etf::encode`. The `term_to_binary_otp_golden` battery is the gate.
-//!
-//! OTP source for every tag: `erts/emulator/beam/external.c` `enc_term`.
+//! This path avoids an intermediate `erly_etf::Term`. Tag selection and wire
+//! layout follow OTP's `erts/emulator/beam/external.c` `enc_term`; golden tests
+//! cover the byte-level contract.
 
 use dreamvm_term::{FunClosure, FunKind, ReprView, Term};
 use erly_etf::MinorVersion;
@@ -135,11 +108,11 @@ impl Encoder<'_> {
                     self.push_u8(TAG_INTEGER_EXT);
                     self.push_bytes(&(v as i32).to_be_bytes());
                 } else {
-                    self.write_bigint(&NumBigInt::from(v));
+                    self.write_bigint(&NumBigInt::from(v))?;
                 }
             }
 
-            ReprView::BigInt(n) => self.write_bigint(n),
+            ReprView::BigInt(n) => self.write_bigint(n)?,
 
             // NEW_FLOAT_EXT (mv1/mv2) or legacy FLOAT_EXT (mv0). Non-finite
             // floats are not ETF-encodable (OTP never emits NaN/Inf); reject
@@ -197,7 +170,7 @@ impl Encoder<'_> {
                     self.push_u8(arity as u8);
                 } else {
                     self.push_u8(TAG_LARGE_TUPLE_EXT);
-                    self.push_u32_be(arity as u32);
+                    self.push_u32_be(wire_u32(arity, "tuple arity")?);
                 }
                 for elem in elems {
                     self.write_term(elem)?;
@@ -208,7 +181,7 @@ impl Encoder<'_> {
 
             ReprView::Binary(bytes) => {
                 self.push_u8(TAG_BINARY_EXT);
-                self.push_u32_be(bytes.len() as u32);
+                self.push_u32_be(wire_u32(bytes.len(), "binary length")?);
                 self.push_bytes(bytes);
             }
 
@@ -219,7 +192,7 @@ impl Encoder<'_> {
             ReprView::BitBinary(bb) => {
                 let (bytes, tail_bits) = bb.to_canonical_bytes();
                 self.push_u8(TAG_BIT_BINARY_EXT);
-                self.push_u32_be(bytes.len() as u32);
+                self.push_u32_be(wire_u32(bytes.len(), "bitstring length")?);
                 self.push_u8(tail_bits);
                 self.push_bytes(&bytes);
             }
@@ -230,7 +203,7 @@ impl Encoder<'_> {
             // map order); see docs/perf/runs/etf-map-order-parity-2026-07-10.md.
             ReprView::Map(sm) => {
                 self.push_u8(TAG_MAP_EXT);
-                self.push_u32_be(sm.iter().len() as u32);
+                self.push_u32_be(wire_u32(sm.iter().len(), "map arity")?);
                 for (k, v) in sm.iter() {
                     self.write_term(k)?;
                     self.write_term(v)?;
@@ -240,7 +213,7 @@ impl Encoder<'_> {
                 let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
                 pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
                 self.push_u8(TAG_MAP_EXT);
-                self.push_u32_be(pairs.len() as u32);
+                self.push_u32_be(wire_u32(pairs.len(), "map arity")?);
                 for (k, v) in pairs {
                     self.write_term(k)?;
                     self.write_term(v)?;
@@ -315,7 +288,7 @@ impl Encoder<'_> {
             })?;
         } else {
             self.push_u8(TAG_LIST_EXT);
-            self.push_u32_be(count as u32);
+            self.push_u32_be(wire_u32(count, "list length")?);
             self.for_each_element(head, tail, |enc, e| enc.write_term(e))?;
             self.write_term(final_tail)?;
         }
@@ -342,7 +315,7 @@ impl Encoder<'_> {
     /// SMALL_BIG_EXT (110) if the little-endian magnitude fits in `u8` digits,
     /// else LARGE_BIG_EXT (111); body is sign byte + LE base-256 digits. Mirrors
     /// `conv::bigint_to_etf` + `erly_etf::encode::write_bigint`.
-    fn write_bigint(&mut self, n: &NumBigInt) {
+    fn write_bigint(&mut self, n: &NumBigInt) -> Result<(), EtfError> {
         let (sign, digits) = n.to_bytes_le();
         let sign_byte = match sign {
             NumSign::Minus => 1u8,
@@ -354,10 +327,11 @@ impl Encoder<'_> {
             self.push_u8(len as u8);
         } else {
             self.push_u8(TAG_LARGE_BIG_EXT);
-            self.push_u32_be(len as u32);
+            self.push_u32_be(wire_u32(len, "bignum digit count")?);
         }
         self.push_u8(sign_byte);
         self.push_bytes(&digits);
+        Ok(())
     }
 
     /// Emit an atom, picking the tag per the active `minor_version`. Lifted
@@ -467,8 +441,7 @@ impl Encoder<'_> {
                     self.write_term(var)?;
                 }
 
-                let total = u32::try_from(self.out.len() - body_start)
-                    .expect("NEW_FUN_EXT body exceeds the 4 GiB u32 wire limit");
+                let total = wire_u32(self.out.len() - body_start, "NEW_FUN_EXT body length")?;
                 self.out[body_start..body_start + 4].copy_from_slice(&total.to_be_bytes());
             }
         }
@@ -486,6 +459,14 @@ impl Encoder<'_> {
             self.push_bytes(&v.to_be_bytes());
         }
     }
+}
+
+fn wire_u32(value: usize, field: &'static str) -> Result<u32, EtfError> {
+    u32::try_from(value).map_err(|_| EtfError::WireLimitExceeded {
+        field,
+        value: value as u64,
+        max: u64::from(u32::MAX),
+    })
 }
 
 /// Walk the cons chain rooted at `(head, tail)` once, returning the element
@@ -518,4 +499,21 @@ fn format_c_double_e20(f: f64) -> String {
         None => ('+', exp.strip_prefix('+').unwrap_or(exp)),
     };
     format!("{mantissa}e{sign}{digits:0>2}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_wire_count_is_an_error() {
+        let value = usize::try_from(u64::from(u32::MAX) + 1).unwrap();
+        assert!(matches!(
+            wire_u32(value, "test field"),
+            Err(EtfError::WireLimitExceeded {
+                field: "test field",
+                ..
+            })
+        ));
+    }
 }

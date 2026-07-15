@@ -57,8 +57,9 @@ impl From<dreamvm_etf::EtfError> for DistError {
             // distribution ETF->Term conversion path. Surface as unsupported shape.
             dreamvm_etf::EtfError::SafeAtomRejected { .. }
             | dreamvm_etf::EtfError::DepthLimitExceeded { .. }
-            | dreamvm_etf::EtfError::SizeLimitExceeded { .. } => DistError::UnsupportedTermShape {
-                reason: "safe/limits error surfaced during term conversion (unexpected path)",
+            | dreamvm_etf::EtfError::SizeLimitExceeded { .. }
+            | dreamvm_etf::EtfError::WireLimitExceeded { .. } => DistError::UnsupportedTermShape {
+                reason: "codec-only error surfaced during term conversion",
             },
         }
     }

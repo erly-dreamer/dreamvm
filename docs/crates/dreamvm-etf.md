@@ -1,266 +1,112 @@
 # dreamvm-etf
 
-Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
+Layer: 5
 
-## What this crate is
+## Purpose
 
-The single home for DREAM-term <-> Erlang external-term-format (ETF)
-conversion and codecs.
+`dreamvm-etf` is DREAM's boundary for the Erlang external term format (ETF).
+It provides:
 
-`erly-etf` (layer 2) owns the ETF wire encode/decode against `erly_etf::Term`.
-`dreamvm-etf` owns the bridge between `erly_etf::Term` and DREAM's in-VM
-`dreamvm_term::Term`. It also owns direct, 131-version-prefixed codecs over
-DREAM terms for the `erlang:` BIFs, avoiding an intermediate term tree.
+- direct encoding and decoding between 131-prefixed ETF bytes and
+  `dreamvm_term::Term`;
+- conversion between `dreamvm_term::Term` and `erly_etf::Term` for
+  distribution and other callers that need the generic ETF tree;
+- safe atom checks and configurable decode limits; and
+- typed errors for malformed input, resource limits, and term shapes that ETF
+  cannot carry.
 
-## Scope
+`erly-etf` owns the generic wire representation. This crate owns the DREAM-term
+bridge and the direct codec used by `erlang:term_to_binary/1,2` and
+`erlang:binary_to_term/1,2`.
 
-- The `dreamvm_term::Term` <-> `erly_etf::Term` conversion, both table-aware
-  (interning) and table-free, for every shape with a DREAM analogue.
-- The direct `term_to_binary` / `binary_to_term` /
-  `binary_to_term_with_opts` codec (131-prefix handling, trailing-byte
-  tolerance, `[safe]` prescan, depth and size limits) that backs the four
-  `erlang:` ETF BIFs.
-- The typed `EtfError` surface for unsupported shapes and malformed bytes.
+## Public surface
 
-The concrete API and `EtfError` variants are enumerated under *Surface*; the
-BIF behaviour this backs is under *BIF semantics*.
+- `term_to_binary` and `term_to_binary_opts` encode a DREAM term without an
+  intermediate ETF tree. Compression is applied by the BIF layer.
+- `binary_to_term` decodes the first term and ignores trailing bytes, matching
+  OTP's `binary_to_term/1` behavior.
+- `binary_to_term_used` also returns the number of input bytes consumed.
+- `binary_to_term_with_opts` and `binary_to_term_used_with_opts` add safe atom
+  checking plus depth and size limits. Both option-aware forms share the same
+  validation path.
+- `etf_to_dream` interns decoded atoms into a node `AtomTable`.
+  `etf_to_dream_unindexed` preserves canonical atom identity without adding a
+  node-local table entry.
+- `dream_to_etf` and `dream_to_etf_unindexed` convert DREAM terms to the generic
+  ETF tree. Encoding reads atom names from their canonical identity and does
+  not otherwise need an atom table.
 
-## Why it exists (the layering it resolves)
+`prescan_atoms_safe` and `intern_atoms` operate on the ETF body after the
+leading version byte. They exist for runtime integration; application code
+should normally use an option-aware decoder instead.
 
-The DREAM-Term <-> `erly_etf::Term` conversion (`dream_to_etf` / `etf_to_dream`)
-used to live in `dreamvm-distribution::term_conv` at layer 8. That blocked
-`erlang:term_to_binary/1,2` and `binary_to_term/1,2` -- the BIFs live in
-`dreamvm-bif-erlang` at layer 6 and cannot depend upward on layer 8. The BIFs
-were simply missing as a result, which blocks Phoenix (ETS storage of arbitrary
-terms, distributed RPC, serialised state all route through these BIFs).
+## Contracts
 
-`dreamvm-etf` sits at layer 5, below both consumers:
+The codec supports the DREAM representations of integers, floats, atoms,
+pids, ports, references, tuples, proper and improper lists, binaries,
+bitstrings, maps, big integers, external funs, local closures, and native
+records. Resources and internal sentinels are not serializable.
 
-- `dreamvm-bif-erlang` (layer 6) -- the four codec BIFs.
-- `dreamvm-distribution` (layer 8) -- its `term_conv` module now delegates here
-  and maps the error type, so its call sites and tests are unchanged.
+Local closures require their creator pid and 16-byte `uniq`. Missing identity
+data is an error; the encoder never invents it. Counts and byte lengths that do
+not fit their ETF wire fields also return an error rather than truncating or
+panicking.
 
-## Layer and dependencies
+`DecodeLimits::max_size_bytes` bounds the complete input slice, including the
+version byte and trailing bytes, and a compressed term's declared inflated
+size. `max_depth` is a DREAM extension. The direct decoder retains a hard
+1024-level safety cap even when a caller requests a larger value.
 
-Layer 5. Dependencies:
+Safe decoding rejects any atom that is absent from the supplied node atom
+table. The BIF layer additionally checks that an `EXPORT_EXT` names a loaded
+export because that requires code-server state unavailable here.
 
-- `erly-etf` (layer 2) -- the generic wire representation, minor-version
-  selector, and shared decode error vocabulary.
-- `erly-symbols` -- the canonical identity types (`Atom`, `Pid`, `Port`, `Ref`)
-  the conversion reads and rebuilds (ADR 0004).
-- `dreamvm-term` (layer 4) -- the in-VM `Term` / `Repr` / `AtomIndex` /
-  `FunClosure`.
-- `dreamvm-atom-table` (layer 5, same-layer DAG) -- atom interning for the
-  table-aware decode path.
+## Map encoding
 
-The same-layer dependency on `dreamvm-atom-table` is acyclic (nothing at layer 5
-depends back on `dreamvm-etf`), which the erly-equivalent same-layer-DAG rule
-permits.
+DREAM emits map pairs in BEAM term order. This matches OTP's deterministic
+encoding and makes output stable across processes and node restarts. OTP's
+ordinary encoder may use runtime-specific internal hash order, which is not a
+portable byte-level contract. Tests pin DREAM's output to OTP's deterministic
+form.
 
-## Surface
+## Trust and failure behavior
 
-- `dream_to_etf(&Term, &AtomTable) -> Result<EtfTerm, EtfError>` and
-  `etf_to_dream(&EtfTerm, &AtomTable) -> Result<Term, EtfError>` -- the
-  canonical table-aware conversion. The distribution layer uses these; the
-  `&AtomTable` decode path interns atoms into the node atom table.
-- `term_to_binary(&Term) -> Result<Vec<u8>, EtfError>` and
-  `binary_to_term(&[u8]) -> Result<Term, EtfError>` -- the 131-prefixed
-  external-format codec, implemented directly over DREAM terms.
-- `binary_to_term_with_opts(&[u8], safe, &AtomTable, DecodeLimits) ->
-  Result<Term, EtfError>` -- the `binary_to_term/2` form: safe-mode atom
-  prescan plus depth / size limits.
-- `binary_to_term_used(&[u8]) -> Result<(Term, usize), EtfError>` -- the
-  `binary_to_term/2` `used` form: returns the decoded term and the count of
-  input bytes consumed (version byte + term body, excluding trailing bytes).
-  For a COMPRESSED_EXT payload the count is the *compressed* outer length, not
-  the decompressed size, matching OTP's `ERTS_DIST_EXT_BTT_USED`.
-- `prescan_atoms_safe(&[u8], &AtomTable)` and `DecodeLimits` -- the safe-mode
-  prescan and the limit knobs, re-exported for the BIF layer.
+ETF is a format boundary. Malformed or truncated input returns `EtfError`; it
+must not panic. Compressed decoding is bounded by both the declared inflated
+size and the configured or hard size cap. Atom-table exhaustion remains a
+distinct error so distribution can close a peer connection cleanly.
 
-## Map key ordering (BEAM-compat boundary)
+The crate is synchronous and sans-I/O. It performs term transforms and
+byte-slice scans only.
 
-OTP's NON-deterministic map encoding emits keys in *internal hash order*
-(atom-id order for atom keys, HAMT-hash order for >32-entry maps) -- not term
-order, not insertion order, and not reproducible across node restarts. Under
-`term_to_binary(M, [deterministic])` OTP emits canonical *term order* instead
-(`external.c` `enc_term` MAP_DEF sorts under `DFLAG_DETERMINISTIC`).
+## Verification
 
-DREAM always emits term-sorted map keys (the `dreamvm-term` map invariant), so
-its `term_to_binary` output is byte-identical to OTP's `[deterministic]` form
-for every map, and DREAM's `deterministic` option is a validated no-op. DREAM
-does NOT replicate OTP's non-deterministic hash order: byte-matching it would
-require forking OTP's atom-id and HAMT hash functions, whose output is
-runtime-dependent and unspecified. This is a permanent, principled boundary, not
-a deferred gap -- the term-sorted form is the only portable/specified ordering
-and round-trips through any decoder. Pinned by
-`tests/term_to_binary_otp_golden.rs` and `tests/term_to_binary_map_order.rs`
-against OTP-29.0.1 golden bytes.
-- `EtfError` -- six variants: `UnsupportedTermShape { reason }` (shapes with no
-  analogue), `Decode(erly_etf::DecodeError)` (malformed bytes),
-  `AtomTableCapExceeded` (intern cap hit on the dist path), `SafeAtomRejected
-  { name }` ([safe] saw a novel atom), `DepthLimitExceeded { depth, max }`, and
-  `SizeLimitExceeded { size, max }`.
+- Unit and integration tests cover supported shapes, malformed input, limits,
+  safe atom handling, compression, and trailing-byte behavior.
+- Golden tests compare tag selection and deterministic bytes with the OTP
+  version pinned in `mise.toml`.
+- Fuzz targets exercise the plain and option-aware decoders with arbitrary
+  bytes.
 
-## Atom handling: table-aware vs table-free
+OTP's `erts/emulator/beam/external.c` is the authority for tag layout and
+`term_to_binary` / `binary_to_term` behavior.
 
-A `dreamvm_term::AtomIndex` carries its canonical `erly_symbols::Atom` directly
-(ADR 0004); atom equality, ordering, and MFA dispatch all key off that canonical
-`Atom`, never the packed table index. This gives two correct decode strategies:
+## Deferred
 
-- **Table-aware** (`etf_to_dream`): interns each decoded atom name into a node
-  `AtomTable`, so the resulting index resolves via `AtomTable::by_index`. The
-  distribution layer needs this (decoded atoms land in mailboxes).
-- **Table-free** (used internally by `binary_to_term`): builds atoms via
-  `AtomIndex::pack(a, 0, 0)` straight from the canonical identity. This is what
-  lets the codec run inside `dreamvm-bif-erlang`'s plain `BifFn` shim, which has
-  no `AtomTable` in scope. The decoded atom is identity-equal to a
-  table-interned one; only `by_index` lookup is meaningless for it, which the
-  BIF path never uses.
-
-Encoding never needs a table either way: the atom name is read from
-`idx.atom()`. `dream_to_etf` keeps the `&AtomTable` parameter purely for API
-symmetry and to leave the distribution call sites untouched.
-
-## Carried-over correctness invariants
-
-- **DRIFT-1 fix**: `Repr::Int` in `0..=255` encodes as `EtfTerm::SmallInteger`
-  (SMALL_INTEGER_EXT, tag 97), not `Integer` (INTEGER_EXT, tag 98). OTP source:
-  `erts/emulator/beam/external.c` SMALL_DEF (`if ((Uint)val < 256)`). Values
-  outside that range stay INTEGER_EXT (sint32) or fall through to the bignum
-  encoding.
-- **NativeRecord (RECORD_EXT, tag 67)**: a DREAM native record round-trips
-  `ReprView::NativeRecord` <-> `EtfTerm::NativeRecord`. Encode maps the
-  canonical `AtomIndex` module / name / field-name atoms and the
-  definition-ordered field values into `erly-etf`'s `write_native_record`
-  (tag, `u32` field count, `is_exported` byte, module atom, name atom,
-  field-name atoms, values -- all definition order, `external.c` `enc_term`
-  RECORD_DEF arm). Decode rebuilds the self-describing instance from the wire
-  bytes alone (no loaded definition needed, `external.c:5236`). Pinned by a
-  conv round-trip test plus the interp `term_to_binary` byte-match against
-  OTP 29.0.1 (`dreamvm-interp/tests/native_records_cross_module.rs`).
-
-## Maps (additive over the old distribution copy)
-
-The distribution copy rejected maps (`UnsupportedTermShape`) at v0.3 because no
-control-message payload carried them. `dreamvm-etf` converts maps in both
-directions: `term_to_binary` of arbitrary terms (Phoenix's headline use) needs
-them, and OTP treats maps as distributable. Decode normalises map pairs into
-term-sorted key order with last-write-wins on duplicate keys, the DREAM map
-invariant (mirrors `dreamvm-bif-maps::make_map_from_unsorted`, reimplemented
-locally because that helper is at layer 6). OTP source:
-`erts/emulator/beam/external.c` MAP_EXT arms and `erl_map.c`
-`flatmap_from_validated_list`. No distribution test asserted the old reject
-behaviour, so this is a strictly additive widening.
-
-## BIF semantics (`dreamvm-bif-erlang`, B.5)
-
-The four BIFs are thin option-parsers over this crate's `term_to_binary` /
-`binary_to_term` / `binary_to_term_with_opts` surface:
-
-- `term_to_binary/1` -> a binary in the 131-prefixed external format.
-- `term_to_binary/2` -> accepts `{minor_version, V}` (`V` in `0..=2`, default 1)
-  and `compressed` / `{compressed, L}` (`L` in `0..=9`). Options are validated
-  (badarg on anything unsupported, out-of-range value, or improper list). Real
-  zlib compression is wired in `dreamvm-bif-erlang` (`term_to_binary.rs`): when
-  `compressed` is requested and profitable, the BIF frames the output as
-  `131 | COMPRESSED_EXT(80) | u32 uncompressed-len | deflated`, falling back to
-  the uncompressed form when compression does not shrink the payload (matching
-  OTP). The raw-bytes builder here (`codec::term_to_binary`) always emits
-  uncompressed; compression is a BIF-layer concern, not part of this crate's
-  surface.
-- `binary_to_term/1` -> the decoded term; malformed / truncated bytes (including
-  a bad version prefix) raise `badarg`. Trailing bytes after the first complete
-  term are silently ignored, matching OTP.
-- `binary_to_term/2` -> accepts `[safe]`, `{max_term_depth, N}`, and
-  `{max_term_size, M}` (`[]` / no options behaves like `binary_to_term/1`); any
-  other option is `badarg`. `safe` is **enforced**: a prescan over the raw ETF
-  bytes rejects (`SafeAtomRejected`) any atom, including atoms inside compressed
-  payloads, funs, and reference / pid / port node names, that is not already in
-  the node atom table, mirroring OTP's `erts_atom_get` (lookup-only) under
-  `ERTS_DIST_EXT_BTT_SAFE`. The depth and size caps are DREAM-specific knobs
-  (OTP's analogues are the implicit C-stack bound and the 32 MB COMPRESSED_EXT
-  guard).
-
-OTP source of truth: `erts/emulator/beam/external.c` `term_to_binary_1` /
-`term_to_binary_2` (option loop) and `binary_to_term_1` / `binary_to_term_2`
-(`am_safe`, `binary2term_prepare` for the decompress-first pipeline).
-
-## Differential oracle (ADR 0008)
-
-The generic `erly_etf::Term` wire format is owned and oracle-tested by
-`erly-etf` (`crates/erly-etf/tests/fixtures/etf_oracle.toml`). DREAM's direct
-codec independently emits and reads those bytes, so its golden and differential
-tests are a compatibility boundary rather than tests of a thin wrapper. The
-crate also covers round trips, malformed input, safe-mode atom checks, trailing
-bytes, and depth and size limits.
-
-For the BEAM-visible shapes whose wire bytes this crate selects -- fun encoding
-in particular -- the tests bake in OTP-29.0.1 golden byte vectors verified
-against the pinned OTP (`round_trip_external_fun` asserts the exact EXPORT_EXT
-bytes `term_to_binary(fun erlang:length/1)` produces; the NEW_FUN_EXT and
-EXPORT_EXT bytes were also fed back through OTP's `binary_to_term` to confirm
-OTP accepts DREAM's output). Cross-version tag-selection golden assertions also
-ride `dreamvm-distribution::tests::etf_cross_version_roundtrip`, which exercises
-this crate's conversion through the delegating wrapper.
-
-## Supported shapes
-
-`Export` (EXPORT_EXT, external `fun M:F/A`) and `NewFun` (NEW_FUN_EXT, local
-closures) decode to `Repr::Fun`, and `Repr::Fun` encodes back. External funs
-always encode (module / function / arity suffice). A local closure needs its
-16-byte MD5 `uniq` (`FunClosure.new_uniq`) and creator pid
-(`FunClosure.creator`) to emit a faithful NEW_FUN_EXT; a closure missing either
-is an `UnsupportedTermShape` error rather than a fabricated term. The
-ETF-decoded fun carries `fun_label = u32::MAX` (resolve-at-call sentinel) like
-the loader's literal-table lowering.
-
-`Port` round-trips via `Repr::Port` <-> `EtfTerm::Port` as V4_PORT_EXT
-(tag 120); erly-etf widens the legacy NEW_PORT_EXT (tag 89) to the V4 shape on
-decode. Encode, decode, and the full `term_to_binary` / `binary_to_term`
-round-trip are wired and tested.
+- Collapse `dream_to_etf` and `dream_to_etf_unindexed`. Encoding does not use
+  an atom table, so the table-taking form is compatibility-shaped ceremony
+  rather than a meaningful choice.
+- The safe atom scanner and direct decoder duplicate parts of ETF traversal.
+  Consolidate them when the shared implementation can preserve the direct
+  decoder's allocation and performance properties.
+- `dream_to_etf_for_format` maps internal resources to display-only synthetic
+  ports. Revisit that API when resource identity and formatting have a stable
+  public contract.
 
 ## Out of scope
 
-### Out of domain
-
-- Wire encode/decode of `erly_etf::Term` -- owned by `erly-etf` (layer 2).
-  This crate's byte-level codec is deliberately specific to
-  `dreamvm_term::Term`; it does not replace erly's generic representation.
-- Shapes DREAM cannot represent as a term -- `UnsupportedTermShape`:
-  the internal sentinels `NonValue` / `MatchContext` (never serialisable) and
-  `Resource` (OTP: not distributable). (`BitBinary` and `NativeRecord` are both
-  supported -- BIT_BINARY_EXT tag 77 and RECORD_EXT tag 67 respectively.)
-
-## Definition of done
-
-- `dream_to_etf` / `etf_to_dream` and the `term_to_binary` / `binary_to_term`
-  codec convert every shape with a DREAM analogue (nil, integers, floats, atoms,
-  pids, ports, refs, tuples, proper/improper lists, binaries, maps, bigints,
-  funs) losslessly and emit the OTP-canonical wire tags for each.
-- `binary_to_term_with_opts` enforces `[safe]` (atom prescan), depth, and size
-  limits.
-- Shapes with no analogue surface as a typed `EtfError`, never a panic.
-- The fun-encoding wire bytes are pinned to OTP-29.0.1 golden vectors.
-
-## Performance budget
-
-The direct codec walks a DREAM term once in each direction and does not build an
-intermediate `erly_etf::Term` tree. The safe prescan and depth/size checks add
-bounded linear passes when requested. ETF round-trip cost is measured by the
-maintained subsystem rig; optimize it here when that row and a profile identify
-a local cost.
-
-## Test strategy
-
-Constructed-input round trips cover every supported shape. Golden tests pin the
-direct encoder to the `mise.toml`-selected OTP, including funs and map ordering,
-and feed DREAM output back through OTP where appropriate. The safe prescan,
-depth, and size limits have direct behavioural tests, including atoms nested
-inside funs and pid node names. A fuzz target (`fuzz/decode_etf.rs`) enforces the
-resilience guarantee that malformed bytes never panic.
-
-## Runtime stance
-
-Sans-io and synchronous. Pure term-tree transforms and byte-slice scans; no
-tokio, no I/O, no blocking. Runs inside the plain `BifFn` shim (no atom table in
-scope) on the table-free path and on the scheduler thread without yielding.
+- Connection-local atom-cache resolution belongs to distribution.
+- Compression option parsing and compression-benefit selection belong to the
+  Erlang BIF layer.
+- Hostile-tenant containment requires a process or OS sandbox; this crate's
+  limits are correctness and resilience bounds, not a security boundary.

@@ -1,35 +1,8 @@
-//! The single canonical home for `dreamvm_term::Term` <-> `erly_etf::Term`
-//! conversion.
+//! Conversion between DREAM terms and the generic `erly_etf::Term` tree.
 //!
-//! Before this crate existed the conversion lived in
-//! `dreamvm-distribution::term_conv` (layer 8). That meant the
-//! `term_to_binary` / `binary_to_term` BIFs in `dreamvm-bif-erlang` (layer 6)
-//! could not reach it without an upward dependency. `dreamvm-etf` is layer 5,
-//! below both consumers, so the conversion lives here once and both the BIF
-//! surface and the distribution wire codec delegate to it.
-//!
-//! # Supported shapes
-//!
-//! Every shape `erly_etf::Term` can represent that has a `dreamvm_term::Term`
-//! analogue round-trips here: nil, integers (small / sint32 / bignum), floats,
-//! atoms, pids, ports, refs, tuples, lists (proper and improper), binaries,
-//! and maps.
-//!
-//! Maps were rejected by the old distribution copy at v0.3 because no
-//! control-message payload carried them. `term_to_binary/1` is the opposite
-//! case: Phoenix stores arbitrary terms (including maps) via ETS and
-//! `term_to_binary`, so map conversion is required and is implemented here as
-//! an additive extension. The distribution delegating wrapper inherits it for
-//! free, which is strictly more capable than the old reject-Map behaviour and
-//! matches OTP (maps are distributable).
-//!
-//! `Port` round-trips via `Repr::Port`. Funs round-trip too: `Export`
-//! (EXPORT_EXT, external `fun M:F/A`) and `NewFun` (NEW_FUN_EXT, local
-//! closures) map to `Repr::Fun`, and `Repr::Fun` encodes back to the matching
-//! shape (a local closure needs its `new_uniq` MD5 and `creator` pid to encode).
-//!
-//! Shapes with no DREAM analogue (`BitBinary`, `NativeRecord`) surface as
-//! [`EtfError::UnsupportedTermShape`].
+//! Distribution uses the table-aware form so decoded atoms enter the node atom
+//! table. The unindexed form preserves canonical atom identity without
+//! requiring node state.
 
 use dreamvm_atom_table::{AtomTable, AtomTableError};
 use dreamvm_term::{

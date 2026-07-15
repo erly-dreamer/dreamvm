@@ -6,11 +6,7 @@ use thiserror::Error;
 /// term format, or while decoding external-format bytes.
 #[derive(Debug, Error)]
 pub enum EtfError {
-    /// A term shape has no analogue in the target representation.
-    ///
-    /// Raised both when converting an `erly_etf::Term` that DREAM does not
-    /// consume (e.g. `NativeRecord`) and when serialising a DREAM `Term` that
-    /// is not ETF-serialisable (e.g. `Fun`, `Resource`).
+    /// A term shape cannot be represented in ETF.
     #[error("unsupported ETF term shape: {reason}")]
     UnsupportedTermShape {
         /// Human-readable description of the unsupported shape.
@@ -24,6 +20,17 @@ pub enum EtfError {
     /// OTP source: `erts/emulator/beam/external.c` `binary_to_term_1`.
     #[error("malformed external-format bytes: {0}")]
     Decode(#[from] erly_etf::DecodeError),
+
+    /// A count or byte length does not fit the ETF field that carries it.
+    #[error("ETF field {field} value {value} exceeds its limit of {max}")]
+    WireLimitExceeded {
+        /// The wire field whose limit was exceeded.
+        field: &'static str,
+        /// The attempted count or length.
+        value: u64,
+        /// The largest value accepted by the wire format or OTP.
+        max: u64,
+    },
 
     /// The node atom table cap was exceeded while interning an atom during ETF
     /// conversion.
@@ -59,12 +66,7 @@ pub enum EtfError {
         name: String,
     },
 
-    /// The term nesting depth exceeded the configured `max_depth` limit.
-    ///
-    /// DREAM imposes a hard default of 256 levels (a DREAM-specific limit;
-    /// OTP's equivalent is the recursive `dec_term` C-stack depth, which
-    /// effectively caps at the OS thread stack size). Pass
-    /// `{max_term_depth, N}` to `binary_to_term/2` to override.
+    /// The term nesting depth exceeded the configured limit.
     #[error("binary_to_term: term depth {depth} exceeds max_depth {max}")]
     DepthLimitExceeded {
         /// The depth at which decoding was aborted.
@@ -73,16 +75,10 @@ pub enum EtfError {
         max: u32,
     },
 
-    /// The decoded term's total byte footprint exceeded the configured
-    /// `max_size_bytes` limit.
-    ///
-    /// DREAM's default is 32 MB -- the same guard OTP applies to
-    /// COMPRESSED_EXT decompression (`dest_len > 32*1024*1024` in
-    /// `erts/emulator/beam/external.c`). Pass `{max_term_size, M}` to
-    /// `binary_to_term/2` to override.
+    /// The input or declared inflated size exceeded the configured limit.
     #[error("binary_to_term: payload size {size} bytes exceeds max_size_bytes {max}")]
     SizeLimitExceeded {
-        /// Bytes consumed when the limit was hit.
+        /// Observed input or declared inflated size.
         size: usize,
         /// The configured limit.
         max: usize,
