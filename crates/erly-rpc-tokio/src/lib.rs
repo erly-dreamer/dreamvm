@@ -1,18 +1,17 @@
-//! Async RPC driver for [`Rpc`], the sans-io state machine that runs
+//! Drive an [`Rpc`] state machine over a tokio [`AsyncAdapter`], running
 //! `rpc:call/4` round trips against a BEAM node.
 //!
-//! Drives the codec over a tokio [`AsyncAdapter`] and exposes a standalone
-//! [`AsyncClient`] for the no-pool case, plus the [`AsyncRpcDriver`] and
-//! [`drive_loop`] primitives that higher-level crates (`erly-dist-pool-tokio`,
-//! per-peer node tasks) compose into their own select loops.
+//! Exposes [`AsyncClient`] for the standalone case, plus the
+//! [`AsyncRpcDriver`] and [`drive_loop`] primitives that higher-level
+//! crates (`erly-dist-pool-tokio`, per-peer node tasks) compose into
+//! their own select loops.
 //!
 //! ## Quick start
 //!
-//! Most consumers reach for this crate through a per-family async wrapper
-//! (`erly-supervisor-tokio`, `erly-net-kernel-tokio`, ...), which embeds an
-//! [`AsyncClient`] and adds typed query methods on top. Use this crate
-//! directly when you are writing a new wrapper or driving an ad-hoc RPC by
-//! hand.
+//! Most consumers use a per-family async wrapper (`erly-supervisor-tokio`,
+//! `erly-net-kernel-tokio`, ...) which embeds an [`AsyncClient`] and adds
+//! typed query methods. Use this crate directly when writing a new wrapper
+//! or driving an ad-hoc RPC by hand.
 //!
 //! [`AsyncClient::spawn`] takes a connected adapter and an [`Rpc`] state
 //! machine and runs the drive loop on its own tokio task. Each
@@ -24,11 +23,8 @@
 //! use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
 //! use erly_rpc_tokio::AsyncClient;
 //! use erly_symbols::{Atom, NodeName};
-//! #
-//! # // Adapter and error plumbing supplied by the consumer. A concrete
-//! # // adapter comes from e.g. erly-erldist-tokio's connect(); the error
-//! # // type wraps DriveError. Both are hidden here so the example focuses
-//! # // on the client API.
+//! // `adapter` is a connected tokio dist adapter (e.g. from erly-erldist-tokio);
+//! // `MyError` is your error type, converting from DriveError<A::Error>.
 //! # #[derive(Debug)]
 //! # struct MyError;
 //! # impl std::fmt::Display for MyError {
@@ -38,7 +34,7 @@
 //! # impl From<erly_rpc_tokio::DriveError<erly_otp_harness::mock_async::MockAsyncError>> for MyError {
 //! #     fn from(_: erly_rpc_tokio::DriveError<erly_otp_harness::mock_async::MockAsyncError>) -> Self { Self }
 //! # }
-//! # fn make_adapter() -> erly_otp_harness::mock_async::MockAsyncAdapter {
+//! # fn adapter() -> erly_otp_harness::mock_async::MockAsyncAdapter {
 //! #     erly_otp_harness::mock_async::MockAsyncAdapter::new(vec![]).0
 //! # }
 //! # async fn run() -> Result<(), MyError> {
@@ -51,7 +47,7 @@
 //! let local_caller = LocalCaller::try_from(&local).unwrap();
 //!
 //! let client: AsyncClient<_, MyError> =
-//!     AsyncClient::spawn(make_adapter(), Rpc::new(local_caller, false));
+//!     AsyncClient::spawn(adapter(), Rpc::new(local_caller, false));
 //!
 //! let env = RpcEnvelope {
 //!     module: Atom::known("erlang"),
