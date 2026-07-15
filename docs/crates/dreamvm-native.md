@@ -169,6 +169,15 @@ and BEAM support. It should not gain runtime behavior of its own. Adding or
 removing a facade export must preserve the one-dependency macro path and the
 two feature configurations.
 
+## Known limitation
+
+The facade deliberately rejects a build with both capability features
+disabled. Cargo currently reports that mistake from the first lower runtime
+crate it compiles rather than from `dreamvm-native` itself. Improving that
+diagnostic requires making the runtime dependency optional and gating the
+facade modules as one change; do that when the feature layout is next revised
+rather than adding parallel placeholder types.
+
 ## Verification
 
 Use the normal pre-commit gate after changing the facade:

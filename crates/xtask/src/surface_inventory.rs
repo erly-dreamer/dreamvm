@@ -656,9 +656,10 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     let _ = writeln!(s);
 
     for m in modules {
+        let item_label = if m.items.len() == 1 { "item" } else { "items" };
         let _ = writeln!(
             s,
-            "### `dreamvm_native::{}` -- tier `{}` ({} items)",
+            "### `dreamvm_native::{}` -- tier `{}` ({} {item_label})",
             m.name,
             m.tier,
             m.items.len()

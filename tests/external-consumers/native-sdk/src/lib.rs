@@ -1,21 +1,24 @@
 use sdk::prelude::*;
 use sdk::bif::{CancelToken, EnvOps, Exception, Term, bif};
-use sdk::codec::{ConvError, Inspect, TermBuilder};
-use sdk::config::{AppEnvError, app_env};
+use sdk::codec::{BeamException, ConvError, Inspect, TermBuilder};
+use sdk::config::{AppEnvError, AppEnvLookupError, app_env};
 use sdk::embed::{
-    ApplicationBundle, BeamEnvironment, BeamEnvironmentError, VmConfigNodeExt,
-    EmbeddedApplication, EpmdStrategy, LocalClusterConfig, NamedNodeConfig, RuntimeBundle,
-    RuntimeBundleError,
+    ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError, BootError,
+    ChildCommandInstallError, ChildCommandPolicyError, EmbeddedApplication, EpmdStrategy,
+    LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
+    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, VmConfigNodeExt,
 };
 use sdk::imports::{EnvImportHost, ImportError, beam_module};
 use sdk::interception::register_nif_interception;
-use sdk::messaging::{DestError, ReplyError, ReplyTo};
+use sdk::introspection::IntrospectionError;
+use sdk::messaging::{DestError, ReplyError, ReplyScopeError, ReplyTo};
 use sdk::process::{
-    AtomError, CallError, CompileError, EtfTerm, EvalDispatchError, EvalError, Fiber,
-    FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
-    MfaParseError, NativeFiber, NodeDest, Port, ProcessEffectError, ProcessMonitor, RecvTimeout, Ref,
-    ResolveError, SendError, SpawnError, SpawnProcessError, atom, register_native_fiber,
-    register_native_typed_gen_server,
+    AtomError, AtomTableError, CallError, CompileError, EtfTerm, EvalDispatchError, EvalError,
+    Fiber, FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
+    MfaParseError, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError, ProcessMonitor,
+    RecvTimeout, Ref, ResolveError, SendError, SpawnError, SpawnProcessError, SpecError,
+    SupervisorChildStartError, SupervisorOperationError, SupervisorStartError, TryRecvError, atom,
+    register_native_fiber, register_native_typed_gen_server,
 };
 use sdk::resources::{
     NifResource, Resource, ResourceError, ResourceRef, ResourceState, resource,
@@ -402,23 +405,47 @@ pub fn assert_public_error_contracts() {
     fn assert_error<E: std::error::Error>() {}
 
     assert_error::<AppEnvError>();
+    assert_error::<AppEnvLookupError>();
+    assert_error::<ApplicationBundleError>();
+    assert_error::<AtomError>();
+    assert_error::<AtomTableError>();
+    assert_error::<BeamEnvironmentError>();
+    assert_error::<BeamException>();
+    assert_error::<BootError>();
     assert_error::<CallError>();
+    assert_error::<ChildCommandInstallError>();
+    assert_error::<ChildCommandPolicyError>();
     assert_error::<CompileError>();
     assert_error::<ConvError>();
     assert_error::<DestError>();
     assert_error::<EvalDispatchError>();
     assert_error::<EvalError>();
     assert_error::<FiberCallError>();
+    assert_error::<FiberEvalError>();
     assert_error::<FiberRecvTimeout>();
     assert_error::<FiberUnroutableDest>();
     assert_error::<ImportError>();
+    assert_error::<IntrospectionError>();
+    assert_error::<LocalClusterStartError>();
     assert_error::<MfaParseError>();
+    assert_error::<NamedNodeBootError>();
+    assert_error::<NodeDestError>();
+    assert_error::<ProcessEffectError>();
     assert_error::<RecvTimeout>();
     assert_error::<ReplyError>();
+    assert_error::<ReplyScopeError>();
     assert_error::<ResolveError>();
+    assert_error::<ResourceError>();
+    assert_error::<RuntimeArchiveError>();
+    assert_error::<RuntimeBundleError>();
     assert_error::<SendError>();
     assert_error::<SpawnError>();
     assert_error::<SpawnProcessError>();
+    assert_error::<SpecError>();
+    assert_error::<SupervisorChildStartError>();
+    assert_error::<SupervisorOperationError>();
+    assert_error::<SupervisorStartError>();
+    assert_error::<TryRecvError>();
 }
 
 /// Prove an SDK-only consumer can inspect dynamic eval-name failures without

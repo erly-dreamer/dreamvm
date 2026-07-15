@@ -748,6 +748,16 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         .iter()
         .find(|package| package.name.as_str() == "facade-dependency-kinds")
         .ok_or_else(|| "external consumers must include facade-dependency-kinds".to_owned())?;
+    let native_capability = fixture
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "native-capability-requester")
+        .ok_or_else(|| "external consumers must include native-capability-requester".to_owned())?;
+    let beam_capability = fixture
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "beam-capability-requester")
+        .ok_or_else(|| "external consumers must include beam-capability-requester".to_owned())?;
 
     let dependencies = |package: &cargo_metadata::Package| {
         package
@@ -800,6 +810,47 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
     if kind_dependencies != expected_kinds {
         return Err(format!(
             "dependency-kind fixture must pair the normal facade with a dev-only component; found {kind_dependencies:?}"
+        ));
+    }
+
+    let capability_dependencies = dependencies(native_capability);
+    let expected_capability =
+        HashSet::from([("dreamvm-native".to_owned(), DependencyKind::Normal)]);
+    if capability_dependencies != expected_capability {
+        return Err(format!(
+            "native capability fixture must depend only on dreamvm-native; found {capability_dependencies:?}"
+        ));
+    }
+    let native_sdk = native_capability
+        .dependencies
+        .iter()
+        .find(|dependency| dependency.name == "dreamvm-native")
+        .ok_or_else(|| "native capability fixture must depend on dreamvm-native".to_owned())?;
+    if native_sdk.rename.as_deref() != Some("sdk")
+        || native_sdk.uses_default_features
+        || native_sdk.features != ["native-processes"]
+    {
+        return Err(format!(
+            "native capability fixture must rename the facade and request only native-processes; rename={:?}, default_features={}, features={:?}",
+            native_sdk.rename, native_sdk.uses_default_features, native_sdk.features
+        ));
+    }
+
+    let beam_dependencies = dependencies(beam_capability);
+    if beam_dependencies != expected_capability {
+        return Err(format!(
+            "BEAM capability fixture must depend only on dreamvm-native; found {beam_dependencies:?}"
+        ));
+    }
+    let beam_sdk = beam_capability
+        .dependencies
+        .iter()
+        .find(|dependency| dependency.name == "dreamvm-native")
+        .ok_or_else(|| "BEAM capability fixture must depend on dreamvm-native".to_owned())?;
+    if beam_sdk.uses_default_features || beam_sdk.features != ["beam"] {
+        return Err(format!(
+            "BEAM capability fixture must request only the additive beam feature; default_features={}, features={:?}",
+            beam_sdk.uses_default_features, beam_sdk.features
         ));
     }
 
@@ -966,6 +1017,30 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         return Err(format!(
             "native-only host-runtime tests failed (exit {})",
             host_runtime_status.code().unwrap_or(-1)
+        ));
+    }
+
+    // Run this package by itself before the external workspace's BEAM
+    // requester can unify features. This is the one-dependency proof that the
+    // native-only facade, its derives, and its runtime behavior stand alone.
+    let native_capability_status = Command::new("cargo")
+        .current_dir(&root.workspace_root)
+        .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+        .args([
+            "test",
+            "--frozen",
+            "--manifest-path",
+            manifest.as_str(),
+            "-p",
+            "native-capability-requester",
+            "--all-targets",
+        ])
+        .status()
+        .map_err(|error| format!("failed to run native-only SDK consumer: {error}"))?;
+    if !native_capability_status.success() {
+        return Err(format!(
+            "native-only SDK consumer failed (exit {})",
+            native_capability_status.code().unwrap_or(-1)
         ));
     }
 

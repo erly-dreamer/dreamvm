@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (153 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (149 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -81,7 +81,7 @@ requires every prelude item to have a tiered named-module owner.
 - `atom`
 - `calls`
 
-### `dreamvm_native::interception` -- tier `experimental` (1 items)
+### `dreamvm_native::interception` -- tier `experimental` (1 item)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -121,23 +121,19 @@ requires every prelude item to have a tiered named-module owner.
 | `Request` | `dreamvm-messaging` |
 | `classify` | `dreamvm-messaging` |
 
-### `dreamvm_native::env` -- tier `candidate` (4 items)
+### `dreamvm_native::env` -- tier `candidate` (1 item)
 
 | Item | Owning subsystem |
 | --- | --- |
-| `BifEnv` | `dreamvm-bif-traits` |
-| `Env` | `dreamvm-bif-traits` |
 | `EnvOps` | `dreamvm-bif-traits` |
-| `NoSuspend` | `dreamvm-bif-traits` |
 
-### `dreamvm_native::bif` -- tier `experimental` (9 items)
+### `dreamvm_native::bif` -- tier `experimental` (8 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `CancelToken` | `dreamvm-resources` |
 | `EnvOps` | `dreamvm-bif-traits` |
 | `Exception` | `dreamvm-error` |
-| `NativeOutcome` | `dreamvm-error` |
 | `ReprView` | `dreamvm-term` |
 | `Term` | `dreamvm-term` |
 | `bif` | `dreamvm-bif-macro` |

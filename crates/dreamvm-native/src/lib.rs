@@ -244,13 +244,12 @@ pub mod messaging {
 pub mod env {
     //! Native BIF call contexts.
     //!
-    //! **Stability: candidate.** BIF authors normally receive
-    //! `&mut dyn `[`EnvOps`] and do not construct the concrete [`Env`] or
-    //! [`BifEnv`] types. Every context exposed here is non-suspending. Rust code
-    //! that needs to park and resume uses [`Fiber`](crate::process::Fiber).
+    //! **Stability: candidate.** BIF authors receive `&mut dyn `[`EnvOps`]. The
+    //! runtime owns the concrete call context; application code neither names
+    //! nor constructs it. Every operation is non-suspending. Rust code that
+    //! needs to park and resume uses [`Fiber`](crate::process::Fiber).
     //!
-    pub use dreamvm_bif_traits::pole::NoSuspend;
-    pub use dreamvm_bif_traits::{BifEnv, Env, EnvOps};
+    pub use dreamvm_bif_traits::EnvOps;
 }
 
 #[cfg(feature = "beam")]
@@ -323,7 +322,7 @@ pub mod bif {
     //! it cannot forcibly stop arbitrary Rust code.
     pub use dreamvm_bif_macro::bif;
     pub use dreamvm_bif_traits::EnvOps;
-    pub use dreamvm_error::{Exception, NativeOutcome};
+    pub use dreamvm_error::Exception;
     pub use dreamvm_nif::{decode_arg, encode_return};
     pub use dreamvm_resources::cancel::CancelToken;
     pub use dreamvm_term::{ReprView, Term};

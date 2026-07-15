@@ -66,16 +66,9 @@ facade. The
 [`native-sdk` external consumer](../../tests/external-consumers/native-sdk/src/lib.rs)
 compiles regular, environment-aware, and dirty BIFs through that facade.
 
-The concrete runtime type underneath this erased facade is `BifEnv`, a
-non-suspending `Env`. The SDK exposes that implemented context and its
-`NoSuspend` marker for code that needs to name the concrete type, but BIF
-authors should normally use `&mut dyn EnvOps`. They do not construct an
-environment themselves.
-
-The lower runtime keeps an internal marker as compile-test scaffolding for a
-possible suspendable environment. It is deliberately absent from
-`dreamvm-native`: no runtime constructs it, and it has no application-facing
-suspend method. The usable suspend-and-resume API is `Fiber`.
+The concrete call context and its non-suspending marker are runtime plumbing,
+not part of the SDK. A BIF receives `&mut dyn EnvOps`; it does not construct or
+name the environment itself. The usable suspend-and-resume API is `Fiber`.
 
 ## A BIF must give the scheduler back
 

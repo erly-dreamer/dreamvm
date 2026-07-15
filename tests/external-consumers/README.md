@@ -4,6 +4,10 @@ These crates compile DREAM's public Rust entry points outside the main Cargo
 workspace. They cannot accidentally use DREAM's own direct dependencies.
 
 - `native-sdk` exercises the documented one-dependency SDK path.
+- `native-capability-requester` independently compiles and runs the renamed
+  facade with only `native-processes`, including concurrent VM isolation.
+- `beam-capability-requester` enables the additive `beam` capability in the
+  same workspace, proving that Cargo feature unification remains valid.
 - `nif-component` keeps the lower-level `dreamvm-nif` path honest for authors
   who intentionally use that component directly.
 - `facade-dependency-kinds` proves a dev-only component dependency cannot

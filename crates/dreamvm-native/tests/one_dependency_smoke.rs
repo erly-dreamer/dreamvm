@@ -28,7 +28,7 @@ mod author_surface {
         ApplicationBundle, ApplicationBundleError, BootError, EmbeddedApplication,
         RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
     };
-    use dreamvm_native::env::{BifEnv, Env, NoSuspend};
+    use dreamvm_native::env::EnvOps;
     use dreamvm_native::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
     use dreamvm_native::messaging::{Dest, DestError, IntoDest, ReplyError, ReplyTo};
     use dreamvm_native::prelude::*;
@@ -97,10 +97,8 @@ mod author_surface {
     type NamesReplyError = ReplyError;
     fn names_into_dest<T: IntoDest>() {}
 
-    // --- env: the implemented, non-suspending BIF call context. ---
-    type NamesEnv<'e, 'a, P, S> = Env<'e, 'a, P, S>;
-    type NamesBifEnv<'e, 'a, P> = BifEnv<'e, 'a, P>;
-    type NamesNoSuspend = NoSuspend;
+    // --- env: the non-suspending BIF capability facade. ---
+    fn names_env_ops(_: &mut dyn EnvOps) {}
 
     // --- typed services and native process homes. ---
     fn names_typed_gen_server<T: TypedGenServer>() {}
