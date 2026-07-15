@@ -148,6 +148,11 @@ envelopes, or system messages; it still starts through
 an explicit `.registered(name)` builder on `ProcessSpec`, or a
 `Node::spawn_named_gen_server` operation for the raw callback path.
 
+Each `ProcessSpec` home exposes `resource_owner()` on its context. The
+capability binds the live process to its VM and passes directly to
+`Resource::new_owned` or `track_owner`. A clone retained by detached work is
+revoked when the process exits rather than reviving ownership behind cleanup.
+
 ## Facade invariants
 
 - Public macros generate dependency paths through the facade's hidden

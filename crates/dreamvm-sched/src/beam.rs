@@ -944,6 +944,7 @@ impl Scheduler {
             dreamvm_port::PortIdGenerator::new(table.local_node().clone());
         let mut kernel = ProcessKernel::from_table(Arc::clone(&atom_table), table);
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
+        kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
 
         let mut sched = Self {
             pool: Pool::new(),
@@ -1069,6 +1070,7 @@ impl Scheduler {
             self.kernel.reply_scope(),
         );
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
+        kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
         let sched = Self {
             pool: Pool::new(),
             kernel,
@@ -1944,6 +1946,23 @@ impl Scheduler {
     /// the table reference through the call site.
     pub fn process_table(&self) -> &ProcessTable {
         &self.kernel.table
+    }
+
+    /// Capture a VM-scoped resource owner for a live process homed on this
+    /// scheduler.
+    #[doc(hidden)]
+    pub fn capture_resource_owner(
+        &self,
+        pid: &ErlPid,
+    ) -> Option<dreamvm_resources::ResourceOwner> {
+        self.kernel.capture_resource_owner(pid)
+    }
+
+    /// Roll back a process home whose off-scheduler body could not be
+    /// launched after its pid was installed.
+    #[doc(hidden)]
+    pub fn reap_failed_process_home_spawn(&mut self, pid: &ErlPid) {
+        self.kernel.reap_failed_process_home_spawn(pid);
     }
 
     /// Mutable borrow of the `ProcessTable`.

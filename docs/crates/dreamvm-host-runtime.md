@@ -279,6 +279,19 @@ Async and thread contexts provide `try_recv` for nonblocking drains and report
 empty and closed mailboxes separately. Fibers provide `try_recv` with no closed
 state because their mailbox is owned directly by the VM process.
 
+Every home also exposes a VM-scoped resource-owner capability through
+`resource_owner()`. Pass it to `Resource::new_owned` or `track_owner` when a
+native resource must run `OnOwnerDown` cleanup. The scheduler captures the
+capability after the pid becomes live and before the body starts. It is held by
+the context, can be cloned into detached work, and is revoked before owner-down
+hooks drain during exit. Application code never chooses a registry from a raw
+pid.
+
+Process-home construction is transactional after the pid is minted. If an
+async body constructor panics or the OS rejects a thread launch, the scheduler
+revokes the new owner capability, closes its bridge, removes the pid and any
+registered name, then returns the spawn error.
+
 `AsyncCtx`, `ThreadCtx`, and `Fiber` expose the same typed `send` operation for
 pids and registered names, plus the same pid lifecycle operations: `link`,
 `unlink`, `monitor`, and `demonitor`. Sends are fire-and-forget. Async lifecycle

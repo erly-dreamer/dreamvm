@@ -39,6 +39,7 @@ use dreamvm_node_substrate::{
     HostMonitorTarget, HostOp, HostOpSender, ProcessEffectAck, ProcessEffectOutcome, SendDest,
 };
 use dreamvm_process::{ExitReason, SpawnOpts};
+use dreamvm_resources::ResourceOwner;
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term, next_ref_counter, ref_counter_words};
@@ -310,12 +311,22 @@ pub struct AsyncCtx {
     ack: AckLatch,
     host_op_tx: HostOpSender,
     kernel_mask: KernelMask,
+    resource_owner: ResourceOwner,
 }
 
 impl AsyncCtx {
     /// This process's pid.
     pub fn self_pid(&self) -> ErlPid {
         self.pid.clone()
+    }
+
+    /// Borrow the VM-scoped owner capability for this process.
+    ///
+    /// Pass it to `Resource::new_owned` or `track_owner`. The capability is
+    /// minted while this pid is live; process exit revokes it before draining
+    /// owner-down hooks, including clones retained by detached work.
+    pub fn resource_owner(&self) -> &ResourceOwner {
+        &self.resource_owner
     }
 
     /// Explicitly ack init success for a loop-less body (one that never calls
@@ -634,12 +645,22 @@ pub struct ThreadCtx {
     ack: AckLatch,
     host_op_tx: HostOpSender,
     kernel_mask: KernelMask,
+    resource_owner: ResourceOwner,
 }
 
 impl ThreadCtx {
     /// This process's pid.
     pub fn self_pid(&self) -> ErlPid {
         self.pid.clone()
+    }
+
+    /// Borrow the VM-scoped owner capability for this process.
+    ///
+    /// Pass it to `Resource::new_owned` or `track_owner`. The capability is
+    /// minted while this pid is live; process exit revokes it before draining
+    /// owner-down hooks, including clones retained by detached work.
+    pub fn resource_owner(&self) -> &ResourceOwner {
+        &self.resource_owner
     }
 
     /// Explicitly ack init success for a loop-less body. Idempotent.
@@ -1353,14 +1374,28 @@ pub(crate) fn async_spawn_factory(
                 trap_exit,
                 "async",
             )?;
+            let resource_owner = sched
+                .capture_resource_owner(&pid)
+                .expect("a newly installed async process is live");
             let ctx = AsyncCtx {
                 pid: pid.clone(),
                 inbound: inbound_rx,
                 ack: latch.clone(),
                 host_op_tx: host_op_tx.clone(),
                 kernel_mask: KernelMask::EMPTY,
+                resource_owner,
             };
-            let fut = body(ctx);
+            let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx))) {
+                Ok(fut) => fut,
+                Err(payload) => {
+                    sched.reap_failed_process_home_spawn(&pid);
+                    return Err(format!(
+                        "async process body constructor panicked: {}",
+                        payload_string(payload)
+                    )
+                    .into());
+                }
+            };
             // The drive task rides the VM's own runtime (Handle::current() resolves
             // on the entered scheduler thread, exactly as spawn_gen_server relies on).
             tokio::runtime::Handle::current().spawn(drive_async(
@@ -1435,19 +1470,23 @@ pub(crate) fn thread_spawn_factory(
                 trap_exit,
                 "thread",
             )?;
+            let resource_owner = sched
+                .capture_resource_owner(&pid)
+                .expect("a newly installed thread process is live");
             let ctx = ThreadCtx {
                 pid: pid.clone(),
                 inbound: inbound_rx,
                 ack: latch.clone(),
                 host_op_tx: host_op_tx.clone(),
                 kernel_mask: KernelMask::EMPTY,
+                resource_owner,
             };
             let service = registration.as_ref().map_or_else(
                 || "dreamvm-native-thread".to_owned(),
                 |name| name.as_str().to_owned(),
             );
             let thread_pid = pid.clone();
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name(service.clone())
                 .spawn(move || {
                     // The permit lives for the whole thread; dropping it here
@@ -1455,10 +1494,11 @@ pub(crate) fn thread_spawn_factory(
                     let _permit = permit;
                     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx)));
                     finalize_thread(outcome, &latch, &host_op_tx, &thread_pid, &service);
-                })
-                .map_err(|e| -> ChildSpawnError {
-                    format!("thread-tier OS thread spawn failed: {e}").into()
-                })?;
+                });
+            if let Err(error) = spawned {
+                sched.reap_failed_process_home_spawn(&pid);
+                return Err(format!("thread-tier OS thread spawn failed: {error}").into());
+            }
             Ok(pid)
         },
     )
@@ -1545,6 +1585,7 @@ pub(crate) fn sync_spawn_factory(
         }
     })
     .map_err(|e| SpawnProcessError::Spawn(format!("fiber stack allocation failed: {e}").into()))?;
+    let install_resource_owner = fiber.resource_owner_setter();
 
     Ok(Box::new(
         move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
@@ -1568,6 +1609,10 @@ pub(crate) fn sync_spawn_factory(
                 }
             }
             let pid = dreamvm_sched::fiber::spawn_fiber(sched, fiber);
+            let resource_owner = sched
+                .capture_resource_owner(&pid)
+                .expect("a newly installed fiber process is live");
+            install_resource_owner(resource_owner);
             if let Some(name_idx) = name_idx {
                 let _ = sched
                     .process_table_mut()

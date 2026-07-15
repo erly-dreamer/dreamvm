@@ -163,15 +163,6 @@ implementation plan.
 
 Current quality-of-life candidates:
 
-- **Resource-owner capability reachability.** `ResourceOwner::current` captures
-  the active BEAM scheduler context and is therefore the right path for a
-  synchronous BIF, but native async, thread, and fiber process homes also need
-  a non-ambient way to obtain the capability for their own pid. After the
-  current host-runtime API work settles, carry the VM resource-owner registry
-  in the process execution context and expose the self-owner there. If
-  `ProcessHandle` later exposes an owner for another process, minting must
-  validate that the handle has the same VM scope and that the target is still
-  live; `Node` must not accept a raw pid and choose a registry implicitly.
 - **Language-launcher parity.** The namespaced and multi-call help surfaces
   track the pinned OTP and Elixir option inventories without requiring host
   language binaries. Known high-level launcher gaps fail explicitly instead

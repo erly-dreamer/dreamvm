@@ -400,7 +400,11 @@ pub mod process {
     //! [`recv_for`](Fiber::recv_for), `recv_refs`, and `sleep` operations. Use
     //! any context's `send` method for typed pid or registered-name messages;
     //! all three also provide `reply`, local-pid link and monitor effects, and
-    //! scheduler-owned one-shot timers. A `ReplyTo` moved into detached work
+    //! scheduler-owned one-shot timers. Each context's `resource_owner` method
+    //! returns the VM-scoped capability used by
+    //! [`Resource::new_owned`](crate::resources::Resource::new_owned) and
+    //! [`Resource::track_owner`](crate::resources::Resource::track_owner). A
+    //! `ReplyTo` moved into detached work
     //! can instead be answered with [`Node::reply`], which verifies that the
     //! capability came from the same VM. [`ProcessMonitor`] is the typed handle
     //! for lifecycle monitors, and [`ProcessEffectError`] reports effects that
@@ -611,7 +615,10 @@ pub mod resources {
     //! [`OnOwnerDown`] is the cleanup hook that fires when the owning process
     //! exits. A synchronous BIF or intercepted native call captures that
     //! process and its VM together with [`ResourceOwner::current`] before
-    //! creating an owner-tracked resource.
+    //! creating an owner-tracked resource. Native process bodies borrow the
+    //! same capability from `AsyncCtx::resource_owner`,
+    //! `ThreadCtx::resource_owner`, or `Fiber::resource_owner` instead of using
+    //! ambient interpreter state.
     //! [`ResourceRef`] is the type-erased handle stored in a BEAM term;
     //! [`ResourceError`] reports closed, poisoned, and mismatched handles.
     pub use dreamvm_nif::{

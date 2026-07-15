@@ -27,6 +27,7 @@ use dreamvm_process::{
     ExitReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, ProcessStatus, ProcessTable,
     RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
+use dreamvm_resources::{ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use futures_util::task::noop_waker_ref;
@@ -110,6 +111,7 @@ pub struct ProcessKernel {
     eval_pending: EvalPending,
     external_ingress_notify: Arc<tokio::sync::Notify>,
     reply_scope: ReplyScope,
+    resource_owner_registry: Arc<ResourceOwnerRegistry>,
     /// VM-wide collection totals used by BEAM-visible system GC requests.
     ///
     /// Native-only kernels cannot receive `erts_internal` system tasks. In a
@@ -215,6 +217,7 @@ impl ProcessKernel {
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
             reply_scope,
+            resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
             #[cfg(feature = "beam")]
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
         }
@@ -224,6 +227,48 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn set_gc_accounting(&mut self, accounting: Arc<dreamvm_gc::GcAccounting>) {
         self.gc_accounting = accounting;
+    }
+
+    /// Use the owner registry shared by every scheduler in this VM.
+    #[cfg(feature = "beam")]
+    pub(crate) fn set_resource_owner_registry(&mut self, registry: Arc<ResourceOwnerRegistry>) {
+        self.resource_owner_registry = registry;
+    }
+
+    /// Capture a VM-scoped resource owner for a process this kernel currently
+    /// owns.
+    ///
+    /// The liveness check and mint run on the scheduler's sole owner thread,
+    /// so an exit sweep cannot interleave between them. Higher runtime layers
+    /// call this while constructing a native process context and retain the
+    /// result for that context's lifetime.
+    #[doc(hidden)]
+    pub fn capture_resource_owner(&self, pid: &ErlPid) -> Option<ResourceOwner> {
+        self.table.is_alive(pid).then(|| {
+            self.resource_owner_registry
+                .capture_live_process(DreamPid::new(pid.clone()))
+        })
+    }
+
+    /// Tear down an async or thread process whose body could not be launched
+    /// after its pid and bridge were installed.
+    ///
+    /// This is the synchronous rollback half of process-home construction. It
+    /// revokes resource-owner capabilities before removing the process and
+    /// closes the installed bridge so a constructor panic or OS-thread spawn
+    /// error cannot leave a live, registered pid behind.
+    #[doc(hidden)]
+    pub fn reap_failed_process_home_spawn(&mut self, pid: &ErlPid) {
+        let killed = Term::atom(erly_symbols::Atom::known("killed"));
+        self.notify_rust_host_exit(pid, killed);
+        self.fibers.remove(pid);
+        self.exit_process(pid, ExitReason::Kill);
+    }
+
+    fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
+        self.resource_owner_registry
+            .fire_owner_down(&DreamPid::new(pid.clone()));
+        self.table.exit_process(pid, reason);
     }
 
     /// Borrow the canonical process table.
@@ -719,7 +764,7 @@ impl ProcessKernel {
         );
         for pid in pids {
             self.notify_rust_host_exit(&pid, normal.clone());
-            self.table.exit_process(&pid, ExitReason::Normal);
+            self.exit_process(&pid, ExitReason::Normal);
         }
     }
 
@@ -806,7 +851,7 @@ impl ProcessKernel {
                 self.table.unregister_name(&AtomIndex::pack(name, 0, 0));
             }
             HostOp::TerminateLocal { pid, reason } => {
-                self.table.exit_process(
+                self.exit_process(
                     &pid,
                     reason.map_or(ExitReason::Normal, |term| {
                         ExitReason::from_exit_term(term.into_term())
@@ -1093,7 +1138,7 @@ impl ProcessKernel {
                 SubstrateQuery::KillProcess { pid, reply } => {
                     let alive = self.table.is_alive(&pid);
                     if alive {
-                        self.table.exit_process(&pid, ExitReason::Kill);
+                        self.exit_process(&pid, ExitReason::Kill);
                     }
                     let _ = reply.send(alive);
                 }
@@ -1138,7 +1183,7 @@ impl ProcessKernel {
                     }
                     self.rust_hosts.retain(|host| !host.is_closed());
                     self.fibers.remove(&pid);
-                    self.table.exit_process(&pid, ExitReason::Kill);
+                    self.exit_process(&pid, ExitReason::Kill);
                     continue;
                 }
             };
@@ -1266,7 +1311,7 @@ impl ProcessKernel {
                     if died {
                         let reason_term = cascade_reason.term_clone(&self.atom_table);
                         self.notify_rust_host_exit(pid, reason_term);
-                        self.table.exit_process(pid, cascade_reason);
+                        self.exit_process(pid, cascade_reason);
                     }
                 }
                 Signal::Monitor { ref_id, by } => {
@@ -1431,12 +1476,11 @@ impl ProcessKernel {
             match polled {
                 Poll::Ready(Ok(_)) => {
                     self.fibers.remove(&pid);
-                    self.table.exit_process(&pid, ExitReason::Normal);
+                    self.exit_process(&pid, ExitReason::Normal);
                 }
                 Poll::Ready(Err(exception)) => {
                     self.fibers.remove(&pid);
-                    self.table
-                        .exit_process(&pid, ExitReason::from_exit_term(exception.value));
+                    self.exit_process(&pid, ExitReason::from_exit_term(exception.value));
                 }
                 Poll::Pending => {
                     let now = dreamvm_timer::now_ms();

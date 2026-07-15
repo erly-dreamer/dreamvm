@@ -29,6 +29,7 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::thread::ThreadId;
 
@@ -94,6 +95,9 @@ pub struct FiberFuture {
     /// Called when the body panics so the spawn handshake can report a failure
     /// before initialization. `None` for a fiber created without a handshake.
     on_pre_ack_fault: Option<Box<dyn FnOnce(OwnedTerm) + Send>>,
+    /// Filled by runtime assembly after the process pid is live and before the
+    /// coroutine's first poll constructs its public `Fiber` handle.
+    resource_owner: Arc<OnceLock<dreamvm_resources::ResourceOwner>>,
 }
 
 /// The knobs `ProcessSpec::fiber`'s spawn factory sets when it wraps a body as a
@@ -130,6 +134,7 @@ impl FiberFuture {
             pinned_to: None,
             label,
             on_pre_ack_fault: None,
+            resource_owner: Arc::new(OnceLock::new()),
         }
     }
 
@@ -158,11 +163,13 @@ impl FiberFuture {
             on_pre_ack_fault,
         } = build;
         let stack = DefaultStack::new(stack_bytes)?;
+        let resource_owner = Arc::new(OnceLock::new());
+        let body_resource_owner = Arc::clone(&resource_owner);
         let coroutine = Coroutine::with_stack(stack, move |yielder, ()| -> FiberOutcome {
             // The first resume carries `Resume::Start` (no verb parked yet):
             // consume it, then run the body with a Fiber over this yielder.
             let _ = channel::take_resume();
-            let mut fiber = Fiber::new(yielder, on_init_ack);
+            let mut fiber = Fiber::new(yielder, on_init_ack, body_resource_owner);
             body(&mut fiber)
         });
         Ok(Self {
@@ -170,7 +177,27 @@ impl FiberFuture {
             pinned_to: None,
             label,
             on_pre_ack_fault,
+            resource_owner,
         })
+    }
+
+    /// Return the runtime-only hook that installs this fiber's process owner.
+    ///
+    /// The scheduler calls it once after spawning the pid and before the first
+    /// poll. Keeping the setter detached lets the future move into scheduler
+    /// ownership before its pid exists without exposing a registry to the
+    /// fiber body.
+    #[doc(hidden)]
+    pub fn resource_owner_setter(
+        &self,
+    ) -> impl FnOnce(dreamvm_resources::ResourceOwner) + Send + 'static {
+        let slot = Arc::clone(&self.resource_owner);
+        move |owner| {
+            assert!(
+                slot.set(owner).is_ok(),
+                "fiber resource owner installed more than once"
+            );
+        }
     }
 
     #[inline]

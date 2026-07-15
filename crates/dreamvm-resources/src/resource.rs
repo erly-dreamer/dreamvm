@@ -405,9 +405,10 @@ impl<T: OnOwnerDown> Resource<T> {
     ///
     /// `owner` carries both the process pid and its VM scope, so this remains
     /// correct when construction happens in detached async work or when several
-    /// VMs share a host process. Capture it with [`ResourceOwner::current`] in
-    /// the synchronous BIF or intercepted call before leaving the interpreter
-    /// slot.
+    /// VMs share a host process. Synchronous BIFs and intercepted calls capture
+    /// it with [`ResourceOwner::current`] before leaving the interpreter slot;
+    /// native process homes expose their already-captured owner through the
+    /// process context.
     ///
     /// # Errors
     ///

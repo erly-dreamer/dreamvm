@@ -70,6 +70,7 @@ current release-build observation without treating it as a size promise.
 
 - the atom and process tables;
 - local routing, mailbox and lifecycle signals, links, monitors, and timers;
+- the VM-scoped native-resource owner registry and exit-time hook drain;
 - trusted and bounded host ingress;
 - native child spawning and authoritative process queries;
 - scheduler-driven Rust hosts and fibers; and
@@ -89,9 +90,9 @@ an explicit OS sandbox policy.
 
 The BEAM `Scheduler` contains `ProcessKernel`. The kernel owns its process
 table, host ingress, process queries, child-spawn queue, native hosts, timers,
-reply scope, and pending off-VM replies. The BEAM run loop uses that state and
-adds its interpreter pool, ports, distribution, ETS, code loading, and OTP
-controllers.
+resource-owner capabilities, reply scope, and pending off-VM replies. The BEAM
+run loop uses that state and adds its interpreter pool, ports, distribution,
+ETS, code loading, and OTP controllers.
 
 Ingress batching, native signal folding, and native-host driving are shared by
 both feature modes. Applying an ingress operation remains engine-aware: the

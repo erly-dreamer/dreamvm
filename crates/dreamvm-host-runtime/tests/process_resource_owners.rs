@@ -1,0 +1,192 @@
+//! Resource-owner lifecycle through every native process home.
+
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc;
+use std::time::Duration;
+
+#[cfg(feature = "beam")]
+use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime, SpawnProcessError};
+use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwnerError};
+use dreamvm_sched::Scheduler;
+use erly_symbols::{Atom, Pid};
+
+static LIVE_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+struct OwnerProbe {
+    home: &'static str,
+    down: mpsc::Sender<(&'static str, Pid)>,
+}
+
+impl NifResource for OwnerProbe {
+    const RESOURCE_NAME: &'static str = "process_home_owner_probe";
+
+    fn live_count() -> &'static AtomicUsize {
+        &LIVE_PROBES
+    }
+}
+
+impl OnOwnerDown for OwnerProbe {
+    fn on_owner_down(&self, owner: &Pid) {
+        self.down
+            .send((self.home, owner.clone()))
+            .expect("owner-down observer remains live");
+    }
+}
+
+fn booted_vm() -> SchedulerRuntime {
+    #[cfg(feature = "beam")]
+    let scheduler = Scheduler::with_node(
+        AtomTable::default(),
+        BifTable::new(),
+        Some("resource-owners@127.0.0.1"),
+    );
+    #[cfg(not(feature = "beam"))]
+    let scheduler = Scheduler::new();
+    SchedulerRuntime::spawn(scheduler)
+}
+
+fn fail_body_construction() {
+    panic!("constructor failed before returning its future");
+}
+
+#[test]
+fn every_process_home_exposes_a_revoked_owner_capability() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (created_tx, created_rx) = mpsc::channel();
+    let (down_tx, down_rx) = mpsc::channel();
+
+    let async_created = created_tx.clone();
+    let async_down = down_tx.clone();
+    node.spawn_process_blocking(ProcessSpec::async_task(move |ctx| async move {
+        let owner = ctx.resource_owner();
+        let resource = Resource::new_owned(
+            OwnerProbe {
+                home: "async",
+                down: async_down,
+            },
+            owner,
+        )
+        .expect("track async process owner");
+        async_created
+            .send(("async", owner.pid().clone(), resource, owner.clone()))
+            .expect("report async resource");
+        Ok(())
+    }))
+    .expect("spawn async resource owner");
+
+    let thread_created = created_tx.clone();
+    let thread_down = down_tx.clone();
+    node.spawn_process_blocking(ProcessSpec::thread(move |ctx| {
+        let owner = ctx.resource_owner();
+        let resource = Resource::new_owned(
+            OwnerProbe {
+                home: "thread",
+                down: thread_down,
+            },
+            owner,
+        )
+        .expect("track thread process owner");
+        thread_created
+            .send(("thread", owner.pid().clone(), resource, owner.clone()))
+            .expect("report thread resource");
+        Ok(())
+    }))
+    .expect("spawn thread resource owner");
+
+    let fiber_down = down_tx;
+    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let owner = fiber.resource_owner();
+        let resource = Resource::new_owned(
+            OwnerProbe {
+                home: "fiber",
+                down: fiber_down,
+            },
+            owner,
+        )
+        .expect("track fiber process owner");
+        created_tx
+            .send(("fiber", owner.pid().clone(), resource, owner.clone()))
+            .expect("report fiber resource");
+        Ok(())
+    }))
+    .expect("spawn fiber resource owner");
+
+    let mut resources = Vec::new();
+    let mut owners = Vec::new();
+    for _ in 0..3 {
+        let (home, owner, resource, capability) = created_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("process reports owner-tracked resource");
+        owners.push((home, owner));
+        resources.push((resource, capability));
+    }
+
+    let mut down = Vec::new();
+    for _ in 0..3 {
+        let event = down_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| {
+                panic!("owner-down hook missing while resources remain live; observed {down:?}")
+            });
+        down.push(event);
+    }
+    owners.sort_by_key(|(home, _)| *home);
+    down.sort_by_key(|(home, _)| *home);
+    assert_eq!(down, owners);
+
+    for (resource, capability) in &resources {
+        assert_eq!(
+            resource.track_owner(capability),
+            Err(ResourceOwnerError::OwnerExited),
+            "a retained capability must not revive its exited owner"
+        );
+    }
+
+    drop(resources);
+    drop(vm);
+}
+
+#[test]
+fn async_constructor_panic_revokes_the_owner_and_releases_the_name() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let name = Atom::from_utf8(b"panicking_owner_constructor").expect("valid atom");
+    let (owner_tx, owner_rx) = mpsc::channel();
+
+    let result = node.spawn_process_blocking(
+        ProcessSpec::async_task(move |ctx| {
+            owner_tx
+                .send(ctx.resource_owner().clone())
+                .expect("retain owner capability");
+            fail_body_construction();
+            async { Ok(()) }
+        })
+        .registered(name.clone()),
+    );
+    assert!(matches!(
+        result,
+        Err(SpawnProcessError::Spawn(error))
+            if error.to_string().contains("constructor failed before returning its future")
+    ));
+
+    let capability = owner_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("constructor exposes its owner before panicking");
+    let (down_tx, _down_rx) = mpsc::channel();
+    let resource = Resource::new(OwnerProbe {
+        home: "failed-constructor",
+        down: down_tx,
+    });
+    assert_eq!(
+        resource.track_owner(&capability),
+        Err(ResourceOwnerError::OwnerExited)
+    );
+
+    node.spawn_process_blocking(ProcessSpec::async_task(|_| async { Ok(()) }).registered(name))
+        .expect("rollback releases the failed process's registered name");
+    drop(vm);
+}

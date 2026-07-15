@@ -13,6 +13,7 @@
 //! direct process-table access: each effect method records a [`Desire`] and
 //! yields, then the scheduler performs the effect while it owns the process.
 //! The current surface provides [`self_pid`](Fiber::self_pid),
+//! [`resource_owner`](Fiber::resource_owner),
 //! [`send`](Fiber::send), [`reply`](Fiber::reply), [`link`](Fiber::link),
 //! [`unlink`](Fiber::unlink),
 //! [`monitor`](Fiber::monitor), [`demonitor`](Fiber::demonitor),
@@ -47,6 +48,7 @@ use dreamvm_nif::{
 };
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Atom, AtomError, Mfa, NodeName, Pid, Ref};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::channel::{self, Desire, Resume};
@@ -250,6 +252,9 @@ pub struct Fiber<'y> {
     /// `Foreign`. Only fiber verbs arm this fiber's mask, so the local mirror is
     /// authoritative for classification.
     kernel_mask: KernelMask,
+    /// Installed by the scheduler after it mints this fiber's pid and before
+    /// the first poll enters the body.
+    resource_owner: Arc<OnceLock<dreamvm_resources::ResourceOwner>>,
 }
 
 impl<'y> Fiber<'y> {
@@ -265,16 +270,34 @@ impl<'y> Fiber<'y> {
     /// first receive verb (the init-done ack); pass `None` for a fiber with no
     /// init handshake. Called by [`FiberFuture::from_body`](crate::FiberFuture::from_body)
     /// inside the coroutine, never by author code.
-    pub fn new(
+    pub(crate) fn new(
         yielder: &'y Yielder<(), ()>,
         on_init_ack: Option<Box<dyn FnOnce() + Send>>,
+        resource_owner: Arc<OnceLock<dreamvm_resources::ResourceOwner>>,
     ) -> Self {
         Self {
             yielder,
             on_init_ack,
             self_pid_cache: None,
             kernel_mask: KernelMask::EMPTY,
+            resource_owner,
         }
+    }
+
+    /// Borrow the VM-scoped resource owner for this process.
+    ///
+    /// Pass this capability to `Resource::new_owned` or `track_owner`. The
+    /// scheduler mints it while the fiber's pid is live and revokes it during
+    /// process exit, so a clone retained by detached work cannot register a
+    /// resource behind cleanup.
+    ///
+    /// Process bodies created with `ProcessSpec::fiber` always have an owner.
+    /// A runtime integration that constructs `FiberFuture` directly must
+    /// install one through the future's hidden runtime seam before polling.
+    pub fn resource_owner(&self) -> &dreamvm_resources::ResourceOwner {
+        self.resource_owner
+            .get()
+            .expect("fiber resource owner must be installed before first poll")
     }
 
     /// Fire the init-ack once, on the first receive verb.

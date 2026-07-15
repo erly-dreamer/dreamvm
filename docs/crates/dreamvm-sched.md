@@ -15,8 +15,9 @@ The crate has two build shapes:
   ports, distribution, or BIF crates.
 
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of process
-tables, host ingress, native hosts, timers, and VM-scoped reply identity. It
-adds the interpreter pool and BEAM runtime services around that kernel.
+tables, host ingress, native hosts, timers, resource-owner capabilities, and
+VM-scoped reply identity. It adds the interpreter pool and BEAM runtime services
+around that kernel.
 
 Application authors should normally enter through `dreamvm-native::Vm`. The types
 in this crate are useful to runtime maintainers, tests, and custom low-level
@@ -99,9 +100,9 @@ real per-VM counts; an offline sibling evacuates migratable work and continues
 to service pinned residue until none remains.
 
 The native-only `ProcessKernel` owns a single `ProcessTable`, native hosts,
-fibers, timers, and host/query ingress. `run_one` performs a bounded pass and
-returns `Progress` or `Drained`. It does not pretend to provide BEAM code,
-distribution, ports, or OTP services.
+fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
+performs a bounded pass and returns `Progress` or `Drained`. It does not pretend
+to provide BEAM code, distribution, ports, or OTP services.
 
 ## Scheduler slots and run queues
 

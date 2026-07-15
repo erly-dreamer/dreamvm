@@ -89,6 +89,19 @@ impl ResourceOwnerRegistry {
         }
     }
 
+    /// Mint a process owner after the scheduler has proved that `owner` is
+    /// live in this registry's VM.
+    ///
+    /// This is runtime assembly plumbing. Application code receives the
+    /// resulting capability from its process context and never handles the
+    /// registry directly. The caller must perform the liveness check while it
+    /// owns the process table; minting after the exit sweep could otherwise
+    /// create a fresh lease behind cleanup.
+    #[doc(hidden)]
+    pub fn capture_live_process(self: &Arc<Self>, owner: Pid) -> ResourceOwner {
+        self.owner(owner)
+    }
+
     pub(crate) fn register_resource(
         self: &Arc<Self>,
         owner: &ResourceOwner,
@@ -256,8 +269,9 @@ impl ResourceOwnerRegistry {
 
 /// A revocable process identity bound to the VM that owns it.
 ///
-/// Capture this value in a synchronous BIF or intercepted native call, then use
-/// it with [`Resource::new_owned`](crate::Resource::new_owned) or
+/// Capture this value in a synchronous BIF or intercepted native call, or
+/// borrow it from a native process context, then use it with
+/// [`Resource::new_owned`](crate::Resource::new_owned) or
 /// [`Resource::track_owner`](crate::Resource::track_owner). Cloning or moving
 /// the capability does not retain the VM. The process exit sweep revokes every
 /// outstanding clone before draining hooks, so late async registration fails
@@ -274,8 +288,8 @@ impl ResourceOwner {
     ///
     /// This method never consults test fallback state. The returned capability
     /// remains tied to this VM when moved to another thread or async task.
-    /// Native async, thread, and fiber process homes run outside this context;
-    /// their process APIs do not yet expose an owner capability.
+    /// Native async, thread, and fiber process homes run outside this ambient
+    /// context. Their explicit process contexts expose the same capability.
     ///
     /// # Errors
     ///

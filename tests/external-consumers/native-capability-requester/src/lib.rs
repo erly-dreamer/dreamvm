@@ -42,9 +42,18 @@ impl HandleCall<Ping> for Echo {
 
 /// Construct every native receive-loop home through the facade.
 pub fn process_specs() {
-    let _async = ProcessSpec::async_task(|_ctx| async { Ok(()) });
-    let _thread = ProcessSpec::thread(|_ctx| Ok(()));
-    let _fiber = ProcessSpec::fiber(|_fiber| Ok(()));
+    let _async = ProcessSpec::async_task(|ctx| async move {
+        let _owner_pid = ctx.resource_owner().pid();
+        Ok(())
+    });
+    let _thread = ProcessSpec::thread(|ctx| {
+        let _owner_pid = ctx.resource_owner().pid();
+        Ok(())
+    });
+    let _fiber = ProcessSpec::fiber(|fiber| {
+        let _owner_pid = fiber.resource_owner().pid();
+        Ok(())
+    });
     let _named = ProcessSpec::async_task(|_ctx| async { Ok(()) })
         .registered(atom("native_async"));
 }

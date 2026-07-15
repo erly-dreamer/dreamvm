@@ -2560,6 +2560,7 @@ impl Scheduler {
                     None => ExitReason::Normal,
                     Some(term) => term_to_exit_reason_sched(term.into_term()),
                 };
+                self.cleanup_owned_resources(&pid);
                 self.kernel.table.exit_process(&pid, exit_reason);
             }
 

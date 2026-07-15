@@ -81,10 +81,12 @@ capture, and a VM that stops after capture are typed errors. The exit sweep
 revokes the process lease under the same lock used by registration, so async
 work cannot register a hook behind an already-completed sweep. A captured owner
 may move into an async task or another thread without losing its VM scope.
-Capture is currently available in synchronous BIFs and intercepted native calls
-that run in an interpreter slot. Native async, thread, and fiber process homes
-need an explicit process-context capability; they do not use this ambient
-capture path.
+Synchronous BIFs and intercepted native calls capture through that ambient
+slot. Native async, thread, and fiber process homes instead borrow their
+already-captured capability from `ctx.resource_owner()` or
+`fiber.resource_owner()`. The scheduler mints it after the pid becomes live and
+before author code starts, then holds it with the process context. Native-only
+VMs use the same VM-scoped registry and drain it before process teardown.
 
 ## VM-owned state
 
