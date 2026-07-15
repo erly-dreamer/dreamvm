@@ -115,6 +115,8 @@ For extensions and tests:
 
 - [Native extension](../../examples/native-extension/) defines BEAM-callable
   Rust functions and resource-backed state.
+- [Ported NIF](../../examples/ported-nif/) keeps an Elixir NIF wrapper intact,
+  then compares its Rustler implementation with a linked DREAM-native port.
 - [Interop testing](../../examples/interop-testing/) exercises an Erlang caller
   and Rust service in one live VM, then shows the fixture-and-oracle path for
   compatibility tests.

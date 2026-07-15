@@ -1,0 +1,10 @@
+[runtime]
+profile = "elixir"
+
+[[beam_projects]]
+kind = "mix"
+
+[native]
+crates = [
+  { name = "ported-nif-dream", path = "native/dream" },
+]

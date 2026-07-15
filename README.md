@@ -100,6 +100,7 @@ teaches.
 | Call Erlang from Rust and Rust from Erlang | [Embedded rules](examples/embedded-rules/) | A small Erlang application compiled and embedded by Cargo with DREAM's minimal runtime. |
 | Develop and reload Elixir from a Rust host | [Embedded Elixir](examples/embedded-elixir/) | Filesystem-backed Elixir code calling a typed Rust service on owned and borrowed Tokio runtimes. |
 | Write short BEAM-callable Rust functions | [Native extension](examples/native-extension/) | `#[bif]`, opaque resources, and live OTP application configuration. |
+| Port a Rustler NIF | [Ported NIF](examples/ported-nif/) | One unchanged Elixir wrapper and a shared corpus on stock BEAM/Rustler and DREAM. |
 | Add Rust to a rebar3 application | [Erlang interop](examples/erlang-interop/) | Erlang and a typed Rust service assembled with OTP into one executable. |
 | Supervise Rust from a Mix application | [Supervised counter](examples/supervised-counter/) | An Elixir supervisor restarts a Rust service and calls it with `GenServer.call/2`. |
 | Add Rust to a Gleam application | [Gleam interop](examples/gleam-interop/) | Gleam and Rust sharing ordinary tagged BEAM messages in one executable. |

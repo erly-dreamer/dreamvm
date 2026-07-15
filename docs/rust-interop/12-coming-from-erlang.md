@@ -203,15 +203,19 @@ normal module-loading behavior, but arbitrary Rust or BEAM process stacks are
 not transparently migrated between nodes.
 
 DREAM does not load the general C NIF ABI. Existing NIF packages need a
-DREAM-native implementation or another supported backend. Review
-[Known limitations](../known-limitations.md) before porting an application
-that depends on native extensions, distribution, or deep runtime inspection.
+DREAM-native implementation or another supported backend. The
+[ported-NIF example](../../examples/ported-nif/) keeps an Elixir wrapper intact
+and checks its Rustler and DREAM-native implementations against one corpus.
+Review [Known limitations](../known-limitations.md) before porting an
+application that depends on native extensions, distribution, or deep runtime
+inspection.
 
 ## Continue from here
 
 - [Testing Erlang and Rust together](../../examples/interop-testing/)
 - [Erlang and Rust in one executable](../../examples/erlang-interop/)
 - [Supervised counter](../../examples/supervised-counter/)
+- [Port a Rustler NIF](../../examples/ported-nif/)
 - [Messaging](04-messaging.md)
 - [Calling Erlang and Elixir from Rust](06-imports.md)
 - [Failures and cancellation](05-lifecycle.md)

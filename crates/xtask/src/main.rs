@@ -16,6 +16,8 @@
 //!   compile two development revisions through its embedded runtime.
 //! - `check-native-extension` -- assemble the checked BIF/resource/config
 //!   example and run the resulting executable without source files or tools.
+//! - `check-ported-nif` -- run one unchanged Elixir NIF wrapper against
+//!   its Rustler implementation on stock BEAM and its linked DREAM-native port.
 //! - `check-gleam-interop` -- assemble the checked Gleam-and-Rust example, run
 //!   it without source files or language tools, and compile two development
 //!   revisions using only its BEAM tool entries.
@@ -203,6 +205,7 @@ fn main() {
         Some("check-supervised-counter") => exit_on_err(cmd_check_supervised_counter()),
         Some("check-erlang-interop") => exit_on_err(cmd_check_erlang_interop()),
         Some("check-native-extension") => exit_on_err(cmd_check_native_extension()),
+        Some("check-ported-nif") => exit_on_err(cmd_check_ported_nif()),
         Some("check-gleam-interop") => exit_on_err(cmd_check_gleam_interop()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("gen-fixtures") => {
@@ -294,6 +297,7 @@ fn usage() {
     eprintln!("  check-supervised-counter assemble and test the Elixir supervision example");
     eprintln!("  check-erlang-interop assemble and run the Erlang and Rust example");
     eprintln!("  check-native-extension assemble and run the Rust BIF example");
+    eprintln!("  check-ported-nif compare a Rustler NIF with its DREAM-native port");
     eprintln!("  check-gleam-interop assemble and run the Gleam and Rust example");
     eprintln!("  check-layers      enforce the layered-architecture rule");
     eprintln!("  gen-fixtures      recompile .beam fixtures via the mise-pinned OTP");
@@ -511,6 +515,7 @@ fn cmd_preflight() -> Result<(), String> {
                 "examples/erlang-interop/native/counter/src",
                 "examples/gleam-interop/native/counter/src",
                 "examples/native-extension/native/extension/src",
+                "examples/ported-nif/native/dream/src",
                 "examples/supervised-counter/native/counter/src",
                 "examples/tokio-host/src",
                 "tests/external-consumers/native-sdk/src",
@@ -530,6 +535,11 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "native extension example",
             &["xtask", "check-native-extension"],
+            None,
+        ),
+        (
+            "ported NIF differential",
+            &["xtask", "check-ported-nif"],
             None,
         ),
         (
@@ -1563,6 +1573,170 @@ fn cmd_check_native_extension() -> Result<(), String> {
     )?;
 
     eprintln!("check-native-extension: ok");
+    Ok(())
+}
+
+fn cmd_check_ported_nif() -> Result<(), String> {
+    let metadata = workspace_metadata()?;
+    let root = std::path::PathBuf::from(metadata.workspace_root.as_str());
+    let example = root.join("examples/ported-nif");
+    check_mixed_example_native_crate(&metadata, &example, "native/dream", "ported NIF")?;
+
+    let rustler_format = Command::new("cargo")
+        .current_dir(&example)
+        .args([
+            "fmt",
+            "--manifest-path",
+            "native/rustler/Cargo.toml",
+            "--",
+            "--check",
+        ])
+        .status()
+        .map_err(|error| format!("failed to check Rustler oracle formatting: {error}"))?;
+    if !rustler_format.success() {
+        return Err("Rustler oracle formatting check failed".to_owned());
+    }
+
+    let elixir_format = Command::new("mise")
+        .current_dir(&example)
+        .args(["exec", "--", "mix", "format", "--check-formatted"])
+        .status()
+        .map_err(|error| format!("failed to check ported-NIF Elixir formatting: {error}"))?;
+    if !elixir_format.success() {
+        return Err("ported-NIF Elixir formatting check failed".to_owned());
+    }
+
+    let rustler_target =
+        std::path::PathBuf::from(metadata.target_directory.as_str()).join("ported-nif-rustler");
+    let rustler_build = Command::new("cargo")
+        .current_dir(&example)
+        .args([
+            "build",
+            "--locked",
+            "--manifest-path",
+            "native/rustler/Cargo.toml",
+            "--target-dir",
+        ])
+        .arg(&rustler_target)
+        .status()
+        .map_err(|error| format!("failed to build the Rustler oracle: {error}"))?;
+    if !rustler_build.success() {
+        return Err(format!(
+            "Rustler oracle build failed (exit {})",
+            rustler_build.code().unwrap_or(-1)
+        ));
+    }
+
+    let mix_build = example.join("_build");
+    if mix_build.exists() {
+        std::fs::remove_dir_all(&mix_build)
+            .map_err(|error| format!("cannot clear the ported-NIF Mix build: {error}"))?;
+    }
+    let mix_compile = Command::new("mise")
+        .current_dir(&example)
+        .env("MIX_ENV", "dev")
+        .args(["exec", "--", "mix", "compile"])
+        .status()
+        .map_err(|error| format!("failed to compile the ported-NIF wrapper: {error}"))?;
+    if !mix_compile.success() {
+        return Err(format!(
+            "ported-NIF wrapper compilation failed (exit {})",
+            mix_compile.code().unwrap_or(-1)
+        ));
+    }
+
+    let oracle_library = rustler_target.join("debug").join(format!(
+        "{}ported_nif_rustler{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    let oracle_priv = mix_build.join("dev/lib/ported_nif/priv");
+    std::fs::create_dir_all(&oracle_priv)
+        .map_err(|error| format!("cannot create the Rustler oracle priv directory: {error}"))?;
+    std::fs::copy(
+        &oracle_library,
+        oracle_priv.join(format!(
+            "{}ported_nif{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        )),
+    )
+    .map_err(|error| {
+        format!(
+            "cannot install Rustler oracle library {}: {error}",
+            oracle_library.display()
+        )
+    })?;
+
+    let oracle_expr = "Application.ensure_all_started(:ported_nif); corpus = PortedNif.verify!(); IO.puts(\"PORTED_NIF=\" <> Base.encode64(:erlang.term_to_binary(corpus)))";
+    let oracle = Command::new("mise")
+        .current_dir(&example)
+        .env("MIX_ENV", "dev")
+        .args(["exec", "--", "mix", "run", "--no-start", "-e", oracle_expr])
+        .output()
+        .map_err(|error| format!("failed to run the Rustler oracle: {error}"))?;
+    if !oracle.status.success() {
+        return Err(format!(
+            "Rustler oracle failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+            oracle.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&oracle.stdout),
+            String::from_utf8_lossy(&oracle.stderr)
+        ));
+    }
+    let oracle_stdout = String::from_utf8(oracle.stdout)
+        .map_err(|error| format!("Rustler oracle output was not UTF-8: {error}"))?;
+    let expected = oracle_stdout.trim();
+    if !expected.starts_with("PORTED_NIF=") || expected.lines().count() != 1 {
+        return Err(format!(
+            "unexpected Rustler oracle output: {oracle_stdout:?}"
+        ));
+    }
+
+    // Do not let the stock-BEAM shared library enter the assembled artifact.
+    // The DREAM half must succeed only through its linked native registration.
+    std::fs::remove_dir_all(&mix_build)
+        .map_err(|error| format!("cannot clear the Rustler oracle build: {error}"))?;
+
+    let dreamvm = build_distribution_cli(&metadata, "ported NIF")?;
+    let output = format!("build/bin/ported-nif{}", std::env::consts::EXE_SUFFIX);
+    let assembly = Command::new(&dreamvm)
+        .current_dir(&example)
+        .args([
+            "build",
+            "--manifest",
+            "dream.build.toml",
+            "--locked",
+            "--eject",
+            "build/assembled",
+            "--output",
+            output.as_str(),
+        ])
+        .status()
+        .map_err(|error| format!("failed to assemble the ported-NIF example: {error}"))?;
+    if !assembly.success() {
+        return Err(format!(
+            "ported-NIF assembly failed (exit {})",
+            assembly.code().unwrap_or(-1)
+        ));
+    }
+
+    let generated_manifest = std::fs::read_to_string(example.join("build/assembled/Cargo.toml"))
+        .map_err(|error| format!("cannot read generated ported-NIF manifest: {error}"))?;
+    if !generated_manifest.contains("ported-nif-dream = { path = \"../../native/dream\" }") {
+        return Err("ported-NIF generated dependency is not application-relative".to_owned());
+    }
+
+    let eval = "{ok,_}=application:ensure_all_started(ported_nif), Corpus='Elixir.PortedNif':'verify!'(), Encoded=base64:encode(term_to_binary(Corpus)), io:format(\"PORTED_NIF=~s~n\", [Encoded]), halt(0).";
+    check_source_free_erl_eval(
+        &example,
+        &output,
+        "ported-nif",
+        eval,
+        expected,
+        "ported NIF",
+    )?;
+
+    eprintln!("check-ported-nif: ok");
     Ok(())
 }
 

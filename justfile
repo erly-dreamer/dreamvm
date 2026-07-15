@@ -28,6 +28,7 @@
 # `just check-sdk-consumer` -- compile the standalone Rust consumer fixtures.
 # `just supervised-counter` -- assemble and test the Elixir supervision example.
 # `just native-extension` -- assemble and run the BIF/resource/config example.
+# `just ported-nif` -- compare a Rustler NIF with its DREAM-native port.
 # `just gleam-interop` -- assemble, run, and recompile the Gleam and Rust example.
 # `just compat-cli` -- compare launcher help, version, status, and streams with
 #                     the OTP and Elixir tools selected by mise.
@@ -66,7 +67,7 @@ gate: _guard-cargo-target
     cargo xtask check-trace-oracle
     cargo xtask check-sdk-consumer
     cargo test --benches -p dreamvm-native
-    cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/erlang-interop/native/counter/src examples/gleam-interop/native/counter/src examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-extension/native/extension/src examples/native-supervision/src examples/process-homes/src examples/supervised-counter/native/counter/src examples/tokio-host/src tests/external-consumers/native-sdk/src
+    cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/erlang-interop/native/counter/src examples/gleam-interop/native/counter/src examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-extension/native/extension/src examples/native-supervision/src examples/ported-nif/native/dream/src examples/process-homes/src examples/supervised-counter/native/counter/src examples/tokio-host/src tests/external-consumers/native-sdk/src
 
 # Pre-commit + fast tests. Adds `cargo test --lib --tests` to `just gate`
 # so a BIF / registry / IR change that breaks an existing unit or integration
@@ -122,6 +123,10 @@ erlang-interop: _guard-cargo-target
 # Assemble and test the BEAM-callable Rust BIF/resource example (slow; preflight only).
 native-extension: _guard-cargo-target
     cargo xtask check-native-extension
+
+# Compare one NIF wrapper on stock BEAM/Rustler and DREAM (slow; preflight only).
+ported-nif: _guard-cargo-target
+    cargo xtask check-ported-nif
 
 # Assemble the Gleam and Rust example, then check source-free execution and two
 # development recompiles using the assembled executable's BEAM tools (slow;

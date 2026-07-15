@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "ported-nif-rustler"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustler = "=0.37.0"

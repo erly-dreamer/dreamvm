@@ -152,6 +152,9 @@ DREAM's Mix, rebar3, and Gleam producer acceptance tests cover smaller
 self-contained mixed-language executables and two-revision loose-output
 workflows. The supervised-counter example also compiles changed Elixir source
 and `priv` content over its bundled baseline through the assembled executable.
+The [ported-NIF example](../../examples/ported-nif/) runs one unchanged Elixir
+wrapper and shared corpus against stock BEAM with Rustler and an assembled
+DREAM-native implementation.
 
 For a smaller example whose Mix application is embedded and run from a clean
 directory, see the
