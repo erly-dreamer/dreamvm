@@ -108,49 +108,56 @@ stable across the supported range.
 
 #### Deferred (with engineering reason)
 
-- **Reply-mode flags (`no_reply`, `error_only`)**: `erpc:cast` and the
-  `error_only` mode (return value suppressed, exit signal only on failure)
-  require decoding additional spawn-opts and branching the reply path.
-  Trigger: a caller using `erpc:cast` or `erpc:multicall` with mode flags.
-- **`noconnection` handling**: when the requesting peer disconnects before the
-  work completes, the `Node::exit` call fails. The current behaviour returns
-  the error from `drain_results`; OTP cleans up silently. Adding silent
-  drop-on-disconnect is mechanical but requires deciding whether the caller
-  wants observability. Trigger: a caller that needs the OTP-faithful silent
-  cleanup behaviour for partition-tolerant workloads.
 - **`spawn_request_abandon` (OTP 26+)**: OTP 26 added a cancellation message
   to the spawn-request protocol that lets the caller withdraw an in-flight
-  request. Implementing this requires the node to surface
-  `spawn_request_abandon` messages and the host to drop the corresponding
-  `PendingEntry` (cancelling the queued work). Trigger: a caller using
-  `spawn_request_abandon` for cancellation-aware erpc.
+  request. Implementing this requires the substrate (`erly-node-substrate`)
+  to surface a new `SubstrateEvent` variant for abandon messages, which has
+  not yet been added to the enum, and the host to track in-flight requests
+  so the queued work can be cancelled. Blocked on the substrate event-model
+  extension.
+
+#### Speculative ergonomics (not shipped)
+
 - **Real Rust stack traces in the error envelope**: the inner `[]` of the
   single synthetic frame in `{Ref, error, erpc_panic, [{M, F, A, []}]}` is
   the OTP stack-trace slot. The crate fills the one synthetic frame OTP's
-  `trim_stack/4` guarantees, but does not walk the Rust panic into
-  Erlang-shape frames. Producing those requires either a frame-walking
-  dependency or a textual fallback (e.g., a list of `{rust_frame, "..."}`
-  tuples). Trigger: a caller that needs panic-site visibility in
-  cross-language erpc.
-- **`throw` and `exit` exit shapes**: OTP's `execute_call/4` builds
-  `{Ref, throw, Reason}` and `{Ref, exit, Reason}` when the handler throws or
-  exits. Rust has no direct equivalent; mapping a `Result::Err` to `throw`
-  would require a richer handler signature (returning `Result<Term, ErpcError>`
-  where `ErpcError` encodes the throw/exit/error trichotomy). Trigger: a
-  caller that needs to surface non-panic structured failures on the wire.
-- **Pool-death observability**: if all worker threads exit unexpectedly (panic
-  + unwind or OS thread failure) the pool's `work_tx` sender becomes
-  disconnected; subsequent `work_tx.send` returns `Err`, which the host
-  surfaces as `ErpcEvent::PoolShutdown`. However the host has no proactive
-  health signal: it never joins or polls the worker `JoinHandle`s, so a pool
-  collapse is only observable the next time a work item arrives (at
-  `handle_node_events` time). A caller that needs a closed / health signal
-  before the next inbound request would require either background `JoinHandle`
-  monitoring (its own task / thread) or a watchdog channel that the workers
-  ping. The `JoinHandle`-monitor shape is straightforward but the right
-  deployment (separate task vs caller-threaded) depends on the caller's
-  drive-loop topology. Trigger: a caller that needs to detect and recover
-  from pool collapse between incoming requests.
+  `trim_stack/4` guarantees (`erpc.erl` lines 1322-1323), which is
+  OTP-faithful. Producing real Rust panic backtraces in Erlang-shape frames
+  is diagnostic sugar on the correct envelope; the output shape
+  (frame-walking dependency vs textual fallback) depends on the caller's
+  diagnostic needs.
+- **Proactive pool-death observability**: the host surfaces
+  `ErpcEvent::PoolShutdown` reactively when a work-send fails because the
+  pool has collapsed. A proactive health signal (detecting pool collapse
+  before the next inbound request arrives) would require background
+  `JoinHandle` monitoring. The reactive signal is correct; proactive
+  monitoring is sugar whose deployment shape (separate thread vs
+  caller-driven) depends on the caller's drive-loop topology.
+
+### Known gaps
+
+- **Reply-mode flags (`no_reply`, `error_only`) and `erpc:cast`**: the
+  host accepts only `erpc:execute_call/4`. `erpc:cast` uses
+  `execute_cast/3`, and the `error_only` / `no_reply` spawn-opt reply
+  modes change when the spawn_reply is sent. Supporting these requires
+  accepting the cast MFA and decoding the reply-mode spawn-opt to
+  branch the reply path. No engineering blocker; the decode and branch
+  work is straightforward.
+- **`noconnection` handling**: when the requesting peer disconnects
+  before the work completes, the `substrate.exit(pid, result)` call
+  fails. The current behaviour returns the error from `drain_results`;
+  OTP's `erpc` catches `noconnection` and cleans up silently. The
+  OTP-faithful fix is to silently drop the result when the substrate
+  reports the peer gone. No engineering blocker.
+- **`throw` and `exit` exit shapes**: OTP's `execute_call/4` produces
+  `{Ref, throw, Reason}` and `{Ref, exit, Reason}` when the called
+  function throws or exits (`erpc.erl` lines 1264-1267). The host only
+  produces `return` (success) and `error`/`erpc_panic` (Rust panic).
+  Supporting throw/exit requires widening the handler signature from
+  `Fn(ErpcCall) -> Term` to return an outcome enum encoding the
+  return / throw / exit trichotomy. The OTP-faithful shape is
+  determinable from `execute_call/4`'s catch clauses; pre-1.0 the API
+  change is cheap.
 ---
 
 ## Runtime stance
@@ -217,8 +224,9 @@ Interim pinning (cross-substrate state-machine tests per ADR 0036 criterion
 
 ## Open questions
 
-- **Benchmarks** (deferred per ADR 0015): trigger is profiling showing host
-  dispatch on a measured-hot path. Not a v0.1 blocker.
+- **Benchmarks** (deferred per ADR 0015): a meaningful budget number
+  requires profiling showing host dispatch on a measured-hot path in a
+  real workload. Not a v0.1 blocker.
 
 ---
 
