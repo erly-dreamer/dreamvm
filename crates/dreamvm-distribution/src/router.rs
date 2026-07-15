@@ -168,12 +168,12 @@ pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
 ///
 /// # Rules (`creation` is the inbound ref's creation)
 ///
-/// | ref.creation() | local_creation | outcome |
-/// |---|---|---|
-/// | 0 | any | accept as-is -- already the canonical key shape |
-/// | N > 0 | 0 | re-mint creation 0 -- node not yet EPMD-registered; treat as live |
-/// | N > 0 | N (match) | re-mint creation 0 -- current incarnation, wire round-trip |
-/// | N > 0 | M != N | leave unchanged -- stale incarnation; lookup misses (no-op) |
+/// - A ref naming another node stays external, including its creation. Remote
+///   monitor refs must distinguish node incarnations.
+/// - A creation-zero local ref is already canonical.
+/// - A stamped local ref is re-minted with creation zero when it matches the
+///   current incarnation, or while the node is not registered yet.
+/// - A local ref from another creation stays unchanged so lookup misses.
 ///
 /// # OTP source
 ///
@@ -186,7 +186,17 @@ pub(crate) fn strip_creation(pid: ErlPid) -> ErlPid {
 /// creation stays external and never matches a local entry. DREAM performs the
 /// equivalent normalization at the collect boundary instead of decode time --
 /// the same place [`normalize_inbound_pid`] strips inbound pids.
-pub(crate) fn normalize_inbound_ref(ref_: ErlRef, local_creation: u32) -> ErlRef {
+pub(crate) fn normalize_inbound_ref(
+    ref_: ErlRef,
+    local_node: Option<&ErlAtom>,
+    local_creation: u32,
+) -> ErlRef {
+    // A monitor ref sent by another node belongs to that node. Keep its
+    // creation: stripping it would alias two incarnations of the remote node.
+    if local_node.is_some_and(|node| node != ref_.node()) {
+        return ref_;
+    }
+
     let creation = ref_.creation();
 
     // creation=0: already the canonical key shape.
@@ -678,17 +688,18 @@ pub fn collect_dist_events(
 /// Collect one wire message while preserving a connection-classified monitor
 /// recipient.
 ///
-/// `monitor_recipient` is consulted only for `MONITOR_P_EXIT`. PeerConnection
-/// supplies `ChannelAlias` from its local-monitor table, then retires that
-/// entry only after this function successfully pushes the event. Standalone
-/// router callers leave it `None` and retain ordinary process delivery.
+/// `monitor_route` is consulted only for `MONITOR_P_EXIT`. `PeerConnection`
+/// supplies the canonical local reference and its process-or-channel recipient,
+/// then retires that entry only after this function successfully pushes the
+/// event. Standalone router callers leave it `None` and retain ordinary process
+/// delivery.
 pub fn collect_dist_events_for_recipient(
     msg: &DistMessage,
     atom_table: &Arc<AtomTable>,
     inbox: &DistInboxSender,
     local_node: Option<&ErlAtom>,
     local_creation: u32,
-    monitor_recipient: Option<DistMonitorRecipient>,
+    monitor_route: Option<(ErlRef, DistMonitorRecipient)>,
 ) -> Result<bool, DistError> {
     // `DistEvent` pids/refs use `dreamvm_term` wrappers (ADR 0004); `DistMessage`
     // uses `erly_symbols` types directly. `.into()` converts via the From impls
@@ -1011,7 +1022,7 @@ pub fn collect_dist_events_for_recipient(
                     to: strip_creation(watched.clone()).into(),
                     // Normalize the wire ref to the creation-0 `monitors_in` key
                     // shape; a bounced-back monitor ref carries the EPMD creation.
-                    ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
+                    ref_: normalize_inbound_ref(ref_.clone(), local_node, local_creation).into(),
                 });
                 Ok(true)
             }
@@ -1023,7 +1034,7 @@ pub fn collect_dist_events_for_recipient(
                 // name-keyed monitor by ref and deletes it.
                 inbox.push(DistEvent::DemonitorPName {
                     name: name.as_str().to_owned(),
-                    ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
+                    ref_: normalize_inbound_ref(ref_.clone(), local_node, local_creation).into(),
                 });
                 Ok(true)
             }
@@ -1048,8 +1059,9 @@ pub fn collect_dist_events_for_recipient(
             match decode_inbound_payload(reason, atom_table, local_node, local_creation) {
                 Ok(Some(reason_term)) => {
                     inbox.push(DistEvent::MonitorPExit {
-                        recipient: monitor_recipient
-                            .clone()
+                        recipient: monitor_route
+                            .as_ref()
+                            .map(|(_, recipient)| recipient.clone())
                             .unwrap_or_else(|| DistMonitorRecipient::Process(normalized_to.into())),
                         // The monitor ref is DREAM's own (this-node): stamped to
                         // the live creation on the outbound `MONITOR_P` and echoed
@@ -1058,7 +1070,13 @@ pub fn collect_dist_events_for_recipient(
                         // matches the ref it holds from `monitor/2`. Without this
                         // the inbound cross-node DOWN misses and is silently
                         // dropped -- the demonitor divergence this fix closes.
-                        ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
+                        ref_: monitor_route
+                            .as_ref()
+                            .map(|(canonical_ref, _)| canonical_ref.clone())
+                            .unwrap_or_else(|| {
+                                normalize_inbound_ref(ref_.clone(), local_node, local_creation)
+                            })
+                            .into(),
                         from,
                         reason: transfer_term(reason_term),
                     });
@@ -1093,8 +1111,9 @@ pub fn collect_dist_events_for_recipient(
             match decode_inbound_payload(reason, atom_table, local_node, local_creation) {
                 Ok(Some(reason_term)) => {
                     inbox.push(DistEvent::MonitorPExit {
-                        recipient: monitor_recipient
-                            .clone()
+                        recipient: monitor_route
+                            .as_ref()
+                            .map(|(_, recipient)| recipient.clone())
                             .unwrap_or_else(|| DistMonitorRecipient::Process(normalized_to.into())),
                         // The monitor ref is DREAM's own (this-node): stamped to
                         // the live creation on the outbound `MONITOR_P` and echoed
@@ -1103,7 +1122,13 @@ pub fn collect_dist_events_for_recipient(
                         // matches the ref it holds from `monitor/2`. Without this
                         // the inbound cross-node DOWN misses and is silently
                         // dropped -- the demonitor divergence this fix closes.
-                        ref_: normalize_inbound_ref(ref_.clone(), local_creation).into(),
+                        ref_: monitor_route
+                            .as_ref()
+                            .map(|(canonical_ref, _)| canonical_ref.clone())
+                            .unwrap_or_else(|| {
+                                normalize_inbound_ref(ref_.clone(), local_node, local_creation)
+                            })
+                            .into(),
                         from,
                         reason: transfer_term(reason_term),
                     });
@@ -1189,7 +1214,8 @@ pub fn collect_dist_events_for_recipient(
                     inbox.push(DistEvent::AliasSend {
                         // Normalize the wire alias ref to the creation-0 key the
                         // alias was registered under in `alias_table`.
-                        alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
+                        alias: normalize_inbound_ref(alias.clone(), local_node, local_creation)
+                            .into(),
                         msg: transfer_term(dream_msg),
                         // Legacy DOP_ALIAS_SEND (op 33/34) has no priority form on
                         // the wire: always ordinary. A priority alias-send arrives
@@ -1403,7 +1429,12 @@ pub fn collect_dist_events_for_recipient(
                     match decode_inbound_payload(payload, atom_table, local_node, local_creation)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::AliasSend {
-                                alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
+                                alias: normalize_inbound_ref(
+                                    alias.clone(),
+                                    local_node,
+                                    local_creation,
+                                )
+                                .into(),
                                 msg: transfer_term(dream_msg),
                                 priority: *prio,
                             });
@@ -1462,7 +1493,8 @@ pub fn collect_dist_events_for_recipient(
                     let reason_term = etf_to_dream(payload, atom_table)
                         .unwrap_or_else(|_| malformed_exit_reason_dream_term(atom_table));
                     inbox.push(DistEvent::AliasExit {
-                        alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
+                        alias: normalize_inbound_ref(alias.clone(), local_node, local_creation)
+                            .into(),
                         from: from.clone().into(),
                         reason: transfer_term(reason_term),
                         priority: *prio,
@@ -5752,6 +5784,33 @@ mod tests {
         }
     }
 
+    /// A monitor ref owned by another node stays external even when its
+    /// creation happens to equal this node's creation. Creation values are
+    /// scoped by node name; stripping on the number alone aliases incarnations.
+    #[test]
+    fn collect_demonitor_preserves_foreign_ref_with_equal_creation() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let watcher = make_erl_pid("origin@host");
+        let wire_ref = wire_round_tripped_ref("origin@host", 7, 66);
+        let local_node = ErlAtom::from_utf8(b"receiver@host").unwrap();
+        let msg = DistMessage::DemonitorP {
+            from: watcher,
+            to: MonitorTarget::Name(ErlAtom::from_utf8(b"named_server").unwrap()),
+            ref_: wire_ref.clone(),
+        };
+
+        let (tx, rx) = DistInbox::new();
+        assert!(collect_dist_events(&msg, &at, &tx, Some(&local_node), 7).unwrap());
+        drop(tx);
+
+        assert!(matches!(
+            rx.drain().as_slice(),
+            [DistEvent::DemonitorPName { ref_, .. }] if ref_.inner() == &wire_ref
+        ));
+    }
+
     /// `DOP_ALIAS_SEND` carrying a wire-round-tripped alias ref normalizes the
     /// ref before pushing `AliasSend`, so the `alias_table` lookup hits the
     /// creation-0 key the alias was registered under.
@@ -6051,6 +6110,11 @@ mod tests {
         ];
 
         for message in messages {
+            let canonical_ref = match &message {
+                DistMessage::MonitorPExit { ref_, .. }
+                | DistMessage::PayloadMonitorPExit { ref_, .. } => ref_.clone(),
+                _ => unreachable!(),
+            };
             let (tx, rx) = DistInbox::new();
             assert!(
                 collect_dist_events_for_recipient(
@@ -6059,7 +6123,7 @@ mod tests {
                     &tx,
                     None,
                     0,
-                    Some(DistMonitorRecipient::ChannelAlias),
+                    Some((canonical_ref, DistMonitorRecipient::ChannelAlias)),
                 )
                 .unwrap()
             );

@@ -1457,6 +1457,12 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
         .unwrap();
     let moving_watcher = n1.spawn();
     let moving_ref = make_ref(NODE_NAMES[0], 103);
+    let moving_wire_ref = erly_symbols::Ref::new(
+        moving_ref.node().clone(),
+        n1.node.node_creation(),
+        moving_ref.ids(),
+    )
+    .expect("valid live monitor ref");
     let moving_placeholder = send_name_monitor(
         &mut n1,
         NODE_NAMES[1],
@@ -1492,7 +1498,7 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
                 process
                     .inbox
                     .signal_iter()
-                    .any(|signal| matches!(signal, Signal::Demonitor { ref_id } if ref_id == &moving_ref))
+                    .any(|signal| matches!(signal, Signal::Demonitor { ref_id } if ref_id == &moving_wire_ref))
             })
         })
         .await
@@ -1511,6 +1517,12 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
         .unwrap();
     let dead_watcher = n1.spawn();
     let watcher_exit_ref = make_ref(NODE_NAMES[0], 104);
+    let watcher_exit_wire_ref = erly_symbols::Ref::new(
+        watcher_exit_ref.node().clone(),
+        n1.node.node_creation(),
+        watcher_exit_ref.ids(),
+    )
+    .expect("valid live monitor ref");
     send_name_monitor(
         &mut n1,
         NODE_NAMES[1],
@@ -1534,7 +1546,7 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
                 .get(&watched_after_exit)
                 .is_some_and(|process| {
                     process.inbox.signal_iter().any(|signal| {
-                        matches!(signal, Signal::Demonitor { ref_id } if ref_id == &watcher_exit_ref)
+                        matches!(signal, Signal::Demonitor { ref_id } if ref_id == &watcher_exit_wire_ref)
                     })
                 })
         })

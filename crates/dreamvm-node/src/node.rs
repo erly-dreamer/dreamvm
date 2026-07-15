@@ -3274,6 +3274,10 @@ impl DreamNode {
                     Some(id) => id.resolve_pid(pid.clone()),
                     None => pid.clone(),
                 };
+                let wire_ref = match local_id.as_ref() {
+                    Some(id) => id.resolve_ref(ref_),
+                    None => ref_,
+                };
                 use erly_erldist_tokio::DistMessage;
                 if let Err(e) = peer
                     .conn
@@ -3281,7 +3285,7 @@ impl DreamNode {
                     .send(DistMessage::DemonitorP {
                         from: wire_watcher,
                         to: target,
-                        ref_,
+                        ref_: wire_ref,
                     })
                     .await
                     && first_error.is_none()

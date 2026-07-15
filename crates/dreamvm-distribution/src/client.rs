@@ -547,7 +547,11 @@ impl PeerConnection {
     /// that case compare the wire ref against each canonical key after applying
     /// this connection's live identity.
     fn canonical_local_monitor_ref(&self, wire_ref: &ErlRef) -> Option<ErlRef> {
-        let normalized = normalize_inbound_ref(wire_ref.clone(), self.local_creation);
+        let normalized = normalize_inbound_ref(
+            wire_ref.clone(),
+            self.local_node.as_ref(),
+            self.local_creation,
+        );
         if self.local_monitors.contains(&normalized) {
             return Some(normalized);
         }
@@ -595,9 +599,6 @@ impl PeerConnection {
             match event {
                 DistEvent::Message(msg) => {
                     let monitor_exit = self.monitor_exit_route(msg.as_ref());
-                    let monitor_recipient = monitor_exit
-                        .as_ref()
-                        .map(|(_, recipient)| recipient.clone());
                     // Record link/monitor state on `PeerConnection` so the node
                     // coordinator can drive the reverse DOP_EXIT / DOP_MONITOR_P_EXIT
                     // when a local target exits, and the nodedown fan-out when the
@@ -673,7 +674,7 @@ impl PeerConnection {
                         &tx,
                         self.local_node.as_ref(),
                         self.local_creation,
-                        monitor_recipient,
+                        monitor_exit.clone(),
                     );
                     drop(tx);
                     // AtomCapExceeded: close the connection -- a flooding peer
@@ -888,9 +889,6 @@ impl PeerConnection {
             match event {
                 DistEvent::Message(msg) => {
                     let monitor_exit = self.monitor_exit_route(msg.as_ref());
-                    let monitor_recipient = monitor_exit
-                        .as_ref()
-                        .map(|(_, recipient)| recipient.clone());
                     // --- Q2: connection-level recording (dist-side, before collect) ---
                     match msg.as_ref() {
                         DistMessage::Link { from, to } => {
@@ -948,7 +946,7 @@ impl PeerConnection {
                         inbox,
                         self.local_node.as_ref(),
                         self.local_creation,
-                        monitor_recipient,
+                        monitor_exit.clone(),
                     );
                     // AtomCapExceeded: close the connection cleanly.
                     // OTP: erts_atom_put -> THE_NON_VALUE -> connection torn down.
@@ -2686,8 +2684,9 @@ mod tests {
             rx.drain().as_slice(),
             [DreamDistEvent::MonitorPExit {
                 recipient: DistMonitorRecipient::ChannelAlias,
+                ref_: event_ref,
                 ..
-            }]
+            }] if event_ref.inner() == &ref_
         ));
         assert!(
             !peer.local_monitors.contains(&ref_),
@@ -2731,8 +2730,9 @@ mod tests {
             rx.drain().as_slice(),
             [DreamDistEvent::MonitorPExit {
                 recipient: DistMonitorRecipient::ChannelAlias,
+                ref_,
                 ..
-            }]
+            }] if ref_.inner() == &canonical_ref
         ));
         assert!(
             !peer.local_monitors.contains(&canonical_ref),
