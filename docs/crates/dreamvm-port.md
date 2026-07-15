@@ -283,33 +283,17 @@ descriptors and create no child, so they do not carry an environment handle.
   mirroring `dbg.erl`'s `read_term/2` (`dbg.erl:2667-2693`), asserting both the
   binary-frame term equality and the coalesced `{drop, N}` count -- the
   BEAM-faithful wire differential.
-- **IP-tracer port routing (`PortTable`) -- O9 core**: IP-tracer ports live in
-  the table alongside OS ports (a separate backing map, shared `PortIdGenerator`
-  so the ID spaces do not collide). `register_ip_tracer(IpTracerPort) -> ErlPort`
-  issues the port the `{tracer, Port}` term names; `route_trace_to_ip_tracer(id,
-  term)` is the port-tracer analogue of `ProcessTable::deliver_external` (frame
-  + queue); `flush_ip_tracers()` is the post-slot socket drain (sibling to
-  `drain_port_messages`; a hard socket error closes that tracer, OTP's
-  `driver_failure`). The `{tracer, Port}` BIF acceptance (`erlang:trace(Pid,
-  true, [{tracer, Port}])` no longer badargs) + the `Pid -> Port` side map live
-  in `dreamvm-bif-erlang` (`VmRegistries::port_tracers`, `record_port_tracer` /
-  `port_tracer_for`).
-- **IP-tracer `open_port` recognition (`ops`) -- O9 live wiring**: `open_port`
-  recognises the `{spawn, "trace_ip_drv P Q F"}` command form -- the exact
-  string `dbg:trace_port(ip, {PortNo, QueueSize})` builds (`dbg.erl:1339`),
-  parsed the way `trace_ip_drv.c`'s `sscanf` parses it -- and binds a
-  listener-backed `IpTracerPort` via `register_ip_tracer` instead of forking a
-  shell (there is no `trace_ip_drv` executable; the driver is in-VM). A normal
-  `{spawn, Cmd}` is unaffected. `ip_tracer_local_port(id)` on `PortTable`
-  exposes the bound port for the ephemeral case. The full live path
-  (`open_port` recognition -> the scheduler emit-routing fork -> the post-slot
-  `route_trace_to_ip_tracer` + `flush_ip_tracers` drain) is pinned end-to-end
-  by `dreamvm-sched`'s `ip_tracer_live_oracle.rs`: a real `TRACE_SEND` worker's
-  `{trace, From, send, Msg, To}` event is framed + streamed to a loopback
-  client decoding the OTP wire format. The emit-routing seam (a thread-local
-  drained by the scheduler) lives in `dreamvm-bif-erlang`
-  (`route_trace_event` / `drain_pending_ip_traces`) so L6 takes no
-  `dreamvm-port` dependency.
+- **IP trace driver**: `open_port` recognises the
+  `{spawn, "trace_ip_drv P Q F"}` command produced by
+  `dbg:trace_port(ip, ...)` and opens an in-VM listener instead of looking for
+  an external executable. Trace events use OTP's framed wire format and a
+  bounded queue, then drain to `dbg:trace_client` without blocking the
+  scheduler. The port retains its owner and original command name, appears in
+  `ports/0` and `port_info/1,2`, supports ownership transfer and explicit
+  close, and is removed when its owner exits. Its `$p` `port_control/3`
+  operation reports the actual listen port, including an OS-assigned ephemeral
+  port. The live trace path and the public control/lifecycle behavior are
+  covered against OTP.
 
 - **`ram_file_drv` port driver (`ram_file`)**: the in-memory file device
   behind `file:open(Bin, [ram, ...])`, `ram_file:open/2`, and
@@ -346,8 +330,12 @@ descriptors and create no child, so they do not carry an environment handle.
   drivers at runtime is deprecated upstream and never ships in DREAM. (OTP's
   *built-in* linked-in drivers that BEAM code depends on -- `trace_ip_drv`,
   `ram_file_drv` -- are emulated in-VM, above; this exclusion is about the
-  dynamic-load mechanism, not the built-ins.)
-- **`port_control/3`.** Deprecated upstream.
+  dynamic-load mechanism, not the built-ins.) This also excludes the custom
+  `control` and `call` callbacks reached through `port_control/3` and
+  `port_call/2,3`. Those functions remain available. The in-VM IP trace driver
+  implements its `$p` get-listen-port control; ports without the requested
+  callback return the same `badarg` result as OTP, with the raw
+  `erts_internal` sentinel and public exception kept distinct.
 - **UDP / TCP socket ports.** Classic and modern sockets belong to
   `dreamvm-bif-inet`; this crate owns the generic port-driver mechanism.
 

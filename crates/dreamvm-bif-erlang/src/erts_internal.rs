@@ -38,9 +38,11 @@
 //! - `new_connection/1`, `abort_pending_connection/2`, and
 //!   `create_dist_channel/3` return compatibility placeholders; actual
 //!   connection driving is owned by the runtime's distribution layer.
-//! - Off-scheduler port fallbacks return `badarg`. The interpreter owns the
-//!   real port path, while `port_control/3` and `port_call/3` also return
-//!   `badarg` because DREAM has no loadable port-driver substrate.
+//! - Off-scheduler port fallbacks raise `badarg`. The interpreter owns the
+//!   scheduler-aware port path, including the IP trace driver's control
+//!   callback. The flat `port_control/3` fallback and `port_call/3` return
+//!   OTP's `badarg` sentinel; the public `erlang` wrappers turn it into an
+//!   exception.
 //!
 //! Function documentation below states each fallback's exact behavior. OTP's
 //! pinned `erts_internal.erl` and ERTS implementation remain the authority for
@@ -2540,11 +2542,10 @@ pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, E
 // Port driver BIFs -- port_control/3, port_call/3
 // ---------------------------------------------------------------------------
 //
-// `port_control/3` and `port_call/3` are driver-model operations: they send
-// a synchronous control message or a call request to a *loadable port driver*
-// (a C `.so` loaded via the driver API).  DREAM's port substrate supports
-// only `{spawn, Cmd}` and `{spawn_executable, Path}` ports backed by OS
-// processes; it has no loadable port driver infrastructure.
+// `port_control/3` and `port_call/3` invoke optional synchronous callbacks on
+// a port driver. DREAM has no C linked-in driver ABI. The interpreter handles
+// the in-VM IP trace driver's one control operation; this module owns the
+// fallback used by ports without a callback.
 //
 // These BIFs are registered so that:
 //   1. `erlang:is_builtin(erts_internal, port_control, 3)` returns `true`
@@ -2552,10 +2553,10 @@ pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, E
 //   2. The `erlang:port_control/3` and `erlang:port_call/2,3` wrappers in
 //      `erlang.erl` can call the BIF without hitting `undef`.
 //
-// The `erlang.erl` wrapper maps `badarg`
-// from this BIF back to `badarg_with_info/error_with_info` for the caller,
-// which is the correct user-visible error for calling these on OS-process
-// ports that do not support the driver protocol.
+// The raw BIF result is the atom `badarg`, not a raised exception. The
+// `erlang.erl` wrapper maps that sentinel to `badarg_with_info/error_with_info`
+// for the caller. This distinction is observable to code that calls
+// `erts_internal` directly.
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:208`  (port_control/3 NIF stub)
@@ -2565,8 +2566,10 @@ pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, E
 
 /// `erts_internal:port_control(Port, Operation, Data) -> iodata() | binary() | Ref | badarg`.
 ///
-/// Sends a synchronous control request to a loadable port driver.  DREAM does
-/// not implement loadable port drivers, so this entry returns `badarg`.
+/// Requests a synchronous driver control operation.
+///
+/// The interpreter handles DREAM's IP trace driver. This fallback returns the
+/// atom `badarg`, matching OTP for a driver that does not implement `control`.
 ///
 /// The `erlang:port_control/3` wrapper maps `badarg` here back to a
 /// `badarg_with_info` call for the caller.
@@ -2579,14 +2582,15 @@ pub fn bif_erts_internal_port_control(
     _operation: Term,
     _data: Term,
 ) -> Result<Term, Exception> {
-    // DREAM has no loadable port-driver substrate.
-    Err(Exception::badarg_no_interner())
+    Ok(atom_named("badarg"))
 }
 
 /// `erts_internal:port_call(Port, Operation, Data) -> {ok, Result} | Ref | Error`.
 ///
-/// Performs a synchronous call into a loadable port driver.  DREAM does not
-/// implement loadable port drivers, so this entry returns `badarg`.
+/// Requests a synchronous driver call operation.
+///
+/// DREAM's supported ports have no call callback, so this returns the atom
+/// `badarg`, matching OTP for a driver that does not implement `call`.
 ///
 /// The `erlang:port_call/2,3` wrappers map `Error` from this BIF to
 /// `error_with_info` for the caller.
@@ -2599,8 +2603,7 @@ pub fn bif_erts_internal_port_call(
     _operation: Term,
     _data: Term,
 ) -> Result<Term, Exception> {
-    // DREAM has no loadable port-driver substrate.
-    Err(Exception::badarg_no_interner())
+    Ok(atom_named("badarg"))
 }
 
 // ---------------------------------------------------------------------------
@@ -4288,14 +4291,12 @@ mod tests {
         );
     }
 
-    /// erts_internal:port_control/3 returns badarg (honest-error: no driver substrate).
-    ///
-    /// DREAM has no loadable port driver interface.  The `erlang:port_control/3`
-    /// wrapper maps this back to `badarg_with_info` for the caller.
+    /// The raw control BIF returns OTP's `badarg` sentinel. The public wrapper
+    /// turns it into an exception.
     ///
     /// OTP source: `erts/preloaded/src/erts_internal.erl:208`.
     #[test]
-    fn port_control_honest_error_returns_badarg() {
+    fn port_control_returns_badarg_sentinel() {
         let fake_erl_port = erly_symbols::Port::new(
             erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
             1,
@@ -4304,20 +4305,15 @@ mod tests {
         let port_term = Term::port(dreamvm_term::Port::new(fake_erl_port));
         let result =
             bif_erts_internal_port_control_inner(port_term, int(0), Term::binary(Vec::new()));
-        assert!(
-            result.is_err(),
-            "erts_internal:port_control/3 must return badarg (no driver substrate)"
-        );
+        assert_eq!(result.unwrap(), atom_named("badarg"));
     }
 
-    /// erts_internal:port_call/3 returns badarg (honest-error: no driver substrate).
-    ///
-    /// DREAM has no loadable port driver interface.  The `erlang:port_call/2,3`
-    /// wrappers map this back to `error_with_info` for the caller.
+    /// The raw call BIF returns OTP's `badarg` sentinel. The public wrappers
+    /// turn it into an exception.
     ///
     /// OTP source: `erts/preloaded/src/erts_internal.erl:216`.
     #[test]
-    fn port_call_honest_error_returns_badarg() {
+    fn port_call_returns_badarg_sentinel() {
         let fake_erl_port = erly_symbols::Port::new(
             erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
             1,
@@ -4325,10 +4321,7 @@ mod tests {
         );
         let port_term = Term::port(dreamvm_term::Port::new(fake_erl_port));
         let result = bif_erts_internal_port_call_inner(port_term, int(0), nil());
-        assert!(
-            result.is_err(),
-            "erts_internal:port_call/3 must return badarg (no driver substrate)"
-        );
+        assert_eq!(result.unwrap(), atom_named("badarg"));
     }
 
     /// erts_internal:port_info/1 off-slot stub returns badarg.

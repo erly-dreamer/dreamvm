@@ -20,7 +20,6 @@
 //!   `erts/emulator/beam/erl_bif_info.c` `erts_bld_port_info` line 3661.
 
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{Port, ReprOwned, ReprView, Term};
@@ -188,7 +187,7 @@ pub fn open_port(
     // and create a listener-backed `IpTracerPort` instead of forking a shell --
     // there is no `trace_ip_drv` executable, the driver is in-VM.
     if let Some(spec) = ip_tracer_spec(&port_name) {
-        return open_ip_tracer_port(spec, table);
+        return open_ip_tracer_port(spec, owner_pid, table);
     }
     // `file:open(Bin, [ram, ...])` and `erl_tar:extract({binary, _}, ...)` open
     // the in-VM `ram_file_drv` via `open_port({spawn, "ram_file_drv"}, Opts)`
@@ -239,10 +238,11 @@ pub fn open_port(
 /// `trace_ip_drv.c:283`). `Flags` is always `2` (`FLAG_FILL_ALWAYS`) from dbg;
 /// DREAM's `IpTracerPort` already fills the queue regardless of a connected
 /// client, so the flag value is accepted but not separately stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct IpTracerSpec {
     port_no: u16,
     queue_size: usize,
+    name: String,
 }
 
 /// Recognise a `{spawn, "trace_ip_drv P Q F"}` port name and parse its args.
@@ -289,6 +289,7 @@ fn parse_trace_ip_drv_cmd(cmd: &str) -> Option<IpTracerSpec> {
     Some(IpTracerSpec {
         port_no,
         queue_size,
+        name: cmd.to_string(),
     })
 }
 
@@ -382,14 +383,18 @@ fn opts_contains_binary(opts: &Term) -> bool {
 /// port's `Term`.
 ///
 /// OTP: `trace_ip_drv` `start` binds + listens (`trace_ip_drv.c:305-343`).
-fn open_ip_tracer_port(spec: IpTracerSpec, table: &mut PortTable) -> Result<Term, Exception> {
+fn open_ip_tracer_port(
+    spec: IpTracerSpec,
+    owner: erly_symbols::Pid,
+    table: &mut PortTable,
+) -> Result<Term, Exception> {
     use std::net::TcpListener;
 
     // OTP binds `INADDR_ANY:PortNo` (`trace_ip_drv.c:303-307`).
     let listener = TcpListener::bind(("0.0.0.0", spec.port_no)).map_err(|_| badarg())?;
     let tracer =
         crate::ip_tracer::IpTracerPort::listen(listener, spec.queue_size).map_err(|_| badarg())?;
-    let port_id = table.register_ip_tracer(tracer);
+    let port_id = table.register_ip_tracer(tracer, owner, spec.name);
     Ok(Term::from(Port::new(port_id)))
 }
 
@@ -944,6 +949,39 @@ pub fn port_command(
     }
 }
 
+/// Run a synchronous control operation provided by an in-VM port driver.
+///
+/// DREAM's IP trace driver implements OTP's `$p` operation and returns
+/// `<<0, ListenPort:16>>`. OS-process, descriptor, and ram-file ports do not
+/// provide a control callback and therefore return `badarg`, as their OTP
+/// counterparts do. `operation` must fit in an unsigned 32-bit integer and
+/// `data` must be valid iodata even when the selected driver ignores it.
+///
+/// OTP sources: `erts/emulator/beam/io.c::erts_port_control` and
+/// `lib/runtime_tools/c_src/trace_ip_drv.c::trace_ip_control`.
+pub fn port_control(
+    port_term: Term,
+    operation: Term,
+    data: Term,
+    table: &PortTable,
+) -> Result<Term, Exception> {
+    let port_id = extract_port_id(&port_term)?;
+    let operation = match operation.view() {
+        ReprView::Int(value) if (0..=u32::MAX as i64).contains(&value) => value as u32,
+        _ => return Err(badarg()),
+    };
+    let _data = flatten_iodata(data)?;
+
+    if operation == u32::from(b'p')
+        && let Some(listen_port) = table.ip_tracer_local_port(port_id)
+    {
+        let [high, low] = listen_port.to_be_bytes();
+        return Ok(Term::binary(vec![0, high, low]));
+    }
+
+    Err(badarg())
+}
+
 // ---------------------------------------------------------------------------
 // port_close/1
 // ---------------------------------------------------------------------------
@@ -1041,7 +1079,7 @@ pub fn port_get_data(port_term: Term, table: &PortTable) -> Result<Term, Excepti
 /// `erts/emulator/beam/erl_port.h` `ERTS_PORT_INFO_1_ITEMS` line 100.
 pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_id = extract_port_id(&port_term)?;
-    let Some(port) = table.get(port_id) else {
+    let Some(port) = table.info_snapshot(port_id) else {
         return Ok(atom_term("undefined"));
     };
 
@@ -1057,28 +1095,22 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
         info_pair(
             "links",
             Term::cons(
-                Term::pid(dreamvm_term::Pid::new(port.owner_pid.clone())),
+                Term::pid(dreamvm_term::Pid::new(port.owner.clone())),
                 Term::nil(),
             ),
         ),
         info_pair("id", Term::from(port.id.id() as i64)),
         info_pair(
             "connected",
-            Term::pid(dreamvm_term::Pid::new(port.owner_pid.clone())),
+            Term::pid(dreamvm_term::Pid::new(port.owner.clone())),
         ),
         // input/output: bytes transferred.  `input` is bytes the port has
         // delivered up to Erlang (read from the child's stdout/stderr);
         // `output` is bytes Erlang has written to the port (the child's
         // stdin via `port_command`).  OTP: `prt->bytes_in` / `prt->bytes_out`
         // (`erl_bif_info.c` lines 3787-3795).
-        info_pair(
-            "input",
-            Term::from(port.bytes_in.load(Ordering::Relaxed) as i64),
-        ),
-        info_pair(
-            "output",
-            Term::from(port.bytes_out.load(Ordering::Relaxed) as i64),
-        ),
+        info_pair("input", Term::from(port.input_bytes as i64)),
+        info_pair("output", Term::from(port.output_bytes as i64)),
         match port.os_pid {
             Some(pid) => info_pair("os_pid", Term::from(pid as i64)),
             None => info_pair("os_pid", atom_term("undefined")),
@@ -1129,7 +1161,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         _ => return Err(badarg()),
     };
 
-    let Some(port) = table.get(port_id) else {
+    let Some(port) = table.info_snapshot(port_id) else {
         // Dead port: OTP returns `undefined` (not `badarg`).
         // OTP: `erts_internal_port_info_2` -- `erl_bif_port.c` line 543;
         // `port_sig_info` returning `am_undefined` when port state is invalid.
@@ -1141,7 +1173,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
 
         // `connected` -- owner pid.
         // OTP: `erl_bif_info.c` line 3779: `ERTS_PORT_GET_CONNECTED(prt)`.
-        "connected" => Term::pid(dreamvm_term::Pid::new(port.owner_pid.clone())),
+        "connected" => Term::pid(dreamvm_term::Pid::new(port.owner.clone())),
 
         // `id` -- port index (the low-bits numeric ID).
         // OTP: `erl_bif_info.c` line 3668: `internal_port_index(prt->common.id)`.
@@ -1182,7 +1214,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         //   P = open_port({spawn, "cat"}, []),
         //   erlang:port_info(P, links) -> {links, [<0.10.0>]}
         "links" => {
-            let owner_term = Term::pid(dreamvm_term::Pid::new(port.owner_pid.clone()));
+            let owner_term = Term::pid(dreamvm_term::Pid::new(port.owner.clone()));
             Term::cons(owner_term, Term::nil())
         }
 
@@ -1199,12 +1231,12 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         // `input` -- bytes the port has delivered up to Erlang (read from the
         // child's stdout/stderr and forwarded to the owner).
         // OTP: `erl_bif_info.c` line 3787: `prt->bytes_in`.
-        "input" => Term::from(port.bytes_in.load(Ordering::Relaxed) as i64),
+        "input" => Term::from(port.input_bytes as i64),
 
         // `output` -- bytes Erlang has written to the port (the child's stdin
         // via the `port_command` write path).
         // OTP: `erl_bif_info.c` line 3794: `prt->bytes_out`.
-        "output" => Term::from(port.bytes_out.load(Ordering::Relaxed) as i64),
+        "output" => Term::from(port.output_bytes as i64),
 
         // `memory` -- bytes consumed by the port (links + monitors + queue + linebuf).
         // OTP: `erl_bif_info.c` line 3825: `erts_port_data_size(prt) + ...`.
@@ -1233,7 +1265,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         // busy-port substrate (chunk 1); reflects in-flight writes and the
         // back-pressure watermark.
         // OTP: `erl_bif_info.c` line 3855: `erts_port_ioq_size(prt)`.
-        "queue_size" => Term::from(port.queue_size() as i64),
+        "queue_size" => Term::from(port.queue_bytes as i64),
 
         // `parallelism` -- whether parallelism scheduling hint is set.
         // OTP: `erl_bif_info.c` line 3884: `ERTS_PTS_FLG_PARALLELISM` flag.
@@ -1304,10 +1336,10 @@ pub fn port_connect(
     let port_id = extract_port_id(&port_term)?;
     let new_owner = extract_pid(&new_owner_term)?;
 
-    let Some(port) = table.get(port_id) else {
+    let Some(port) = table.info_snapshot(port_id) else {
         return Err(badarg());
     };
-    let old_owner = port.owner_pid.clone();
+    let old_owner = port.owner.clone();
     let erl_port = port.id.clone();
 
     if !table.connect_port(port_id, new_owner.clone()) {
@@ -1448,8 +1480,8 @@ pub fn dispatch_bang_op(
     // the port as `From`. The owner only changes on a successful `connect`
     // (which returns `Connected`, never `Badsig`), so this snapshot is the
     // correct badsig target for every malformed-shape / non-owner case below.
-    let (badsig_port, badsig_owner) = match table.get(port_id) {
-        Some(port) => (port.id.clone(), port.owner_pid.clone()),
+    let (badsig_port, badsig_owner) = match table.info_snapshot(port_id) {
+        Some(port) => (port.id, port.owner),
         None => return BangOpResult::Dropped,
     };
     let badsig = || BangOpResult::Badsig {
@@ -1497,10 +1529,10 @@ pub fn dispatch_bang_op(
             // OTP: bang-op close validates cntd == owner (io.c line 2180):
             // `if (bang_op && from != ERTS_PORT_GET_CONNECTED(prt))`.
             let owner = {
-                let Some(port) = table.get(port_id) else {
+                let Some(port) = table.info_snapshot(port_id) else {
                     return BangOpResult::Dropped;
                 };
-                port.owner_pid.clone()
+                port.owner
             };
             if owner != cntd_pid {
                 return badsig();
@@ -1535,21 +1567,18 @@ pub fn dispatch_bang_op(
                     // OTP `set_port_connected` bang-op path (io.c line 2340):
                     // `ERTS_PORT_GET_CONNECTED(prt) != from` -- `from` is cntd_pid.
                     let old_owner = {
-                        let Some(port) = table.get(port_id) else {
+                        let Some(port) = table.info_snapshot(port_id) else {
                             return BangOpResult::Dropped;
                         };
-                        if port.owner_pid != cntd_pid {
+                        if port.owner != cntd_pid {
                             // cntd_pid is not the current owner: badsig.
                             return badsig();
                         }
-                        port.owner_pid.clone()
+                        port.owner
                     };
 
                     // Retrieve ErlPort id before mutating the table.
-                    let erl_port = {
-                        let port = table.get(port_id).expect("port checked above");
-                        port.id.clone()
-                    };
+                    let erl_port = { table.info_snapshot(port_id).expect("port checked above").id };
 
                     // OTP line 2348: reparent.
                     if !table.connect_port(port_id, new_owner) {
@@ -1571,10 +1600,10 @@ pub fn dispatch_bang_op(
                     // call_driver_output line 1368:
                     // `if (bang_op && from != ERTS_PORT_GET_CONNECTED(prt))`.
                     {
-                        let Some(port) = table.get(port_id) else {
+                        let Some(port) = table.info_snapshot(port_id) else {
                             return BangOpResult::Dropped;
                         };
-                        if port.owner_pid != cntd_pid {
+                        if port.owner != cntd_pid {
                             return badsig();
                         }
                     }
@@ -1886,17 +1915,41 @@ mod tests {
             Term::binary(b"trace_ip_drv 0 200 2".to_vec()),
         ]);
         let opts = Term::cons(atom_term("eof"), Term::nil());
-        let result = open_port(port_name, opts, test_owner(), &mut table, &handle)
+        let port_term = open_port(port_name, opts, test_owner(), &mut table, &handle)
             .expect("IP-tracer open_port must succeed");
-        let ReprView::Port(p) = result.view() else {
+        let ReprView::Port(p) = port_term.view() else {
             panic!("open_port must return a Port term");
         };
         assert!(
             table.is_ip_tracer(p.inner().id()),
             "the returned port must be a registered IP tracer, not an OS port"
         );
-        // No OS child process was spawned for the IP tracer.
-        assert_eq!(table.len(), 0, "IP tracer is not an OS-backed port");
+        assert_eq!(table.len(), 1, "the IP tracer occupies a live port slot");
+        assert!(table.port_erl_ids().any(|id| id.id() == p.inner().id()));
+
+        let control_reply = port_control(
+            port_term.clone(),
+            Term::int(i64::from(b'p')),
+            Term::nil(),
+            &table,
+        )
+        .expect("the IP tracer implements the get-listen-port control");
+        assert!(
+            matches!(control_reply.view(), ReprView::Binary(bytes)
+                if bytes.len() == 3 && bytes[0] == 0 && u16::from_be_bytes([bytes[1], bytes[2]]) > 0),
+            "the control reply must be <<0, ListenPort:16>>, got {control_reply:?}"
+        );
+
+        let name = port_info_2(port_term.clone(), atom_term("name"), &table)
+            .expect("live tracer has port info");
+        assert_eq!(
+            name,
+            info_pair("name", string_to_charlist("trace_ip_drv 0 200 2"))
+        );
+        let (closed, info) = port_close(port_term, &mut table, &handle).expect("close tracer");
+        assert!(matches!(closed.view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
+        assert!(info.is_some());
+        assert!(table.is_empty());
     }
 
     #[test]

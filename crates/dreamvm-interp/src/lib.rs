@@ -17302,10 +17302,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// - `erlang.beam` calling `erts_internal:open_port/2` works.
     /// - Any future call to `erlang:open_port/2` directly still works.
     ///
-    /// `erts_internal:port_control/3` and `erts_internal:port_call/3` are
-    /// *not* handled here -- DREAM has no loadable port driver substrate and
-    /// their `#[bif]` stubs in `dreamvm-bif-erlang` return `badarg` as an
-    /// honest-error.
+    /// `erts_internal:port_control/3` is handled here because the in-VM IP
+    /// trace driver implements OTP's get-listen-port callback. Other supported
+    /// ports return OTP's `badarg` sentinel. `port_call/3` remains in the flat
+    /// BIF table because no DREAM port implements a call callback.
     ///
     /// Requires `ctx.port_table` to be `Some`; returns `None` otherwise
     /// (falls through to the BIF table stub which returns badarg, which is the
@@ -17627,6 +17627,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 | ("open_port", 2)
                 | ("port_command", 2)
                 | ("port_command", 3)
+                | ("port_control", 3)
                 | ("port_close", 1)
                 | ("port_connect", 2)
                 | ("port_info", 1)
@@ -17731,6 +17732,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 //
                 // OTP: `erl_bif_port.c::erts_internal_port_command_3`.
                 ("port_command", 3) => Self::dispatch_port_command(module_name, &args, port_table),
+                // port_control/3 -- the IP trace driver's `$p` callback returns
+                // its actual listener port. Other DREAM port drivers do not
+                // expose a control callback. The raw surface returns the atom
+                // `badarg`; the public wrapper raises.
+                ("port_control", 3) => {
+                    match dreamvm_port::ops::port_control(
+                        args[0].clone(),
+                        args[1].clone(),
+                        args[2].clone(),
+                        port_table,
+                    ) {
+                        Ok(value) => Ok(dreamvm_error::NativeOutcome::Return(value)),
+                        Err(_) if module_name == "erts_internal" => {
+                            Ok(dreamvm_error::NativeOutcome::Return(Term::atom(
+                                erly_symbols::Atom::from_utf8(b"badarg")
+                                    .expect("static badarg atom"),
+                            )))
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
                 // port_close/1 -- both erlang: and erts_internal: forms.
                 //
                 // OTP: `erlang.erl:12109` -> `erts_internal:port_close/1` (NIF).

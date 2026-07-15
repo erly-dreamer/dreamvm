@@ -152,22 +152,6 @@ impl QueuedFrame {
 
 /// The socket side of an IP-tracer port: either still waiting for the remote
 /// `dbg:trace_client(ip, Host, PortNo)` to connect, or connected and streaming.
-///
-/// OTP's `trace_ip_drv` binds + listens at `start` (`FLAG_LISTEN_PORT`,
-/// `trace_ip_drv.c:326,341`) and accepts the client lazily on the listen
-/// socket's readiness, dropping the listen state once a client attaches
-/// (`trace_ip_drv.c:419-432`). DREAM mirrors that with this two-state enum: the
-/// queue fills while `Listening` (dbg always passes the `FILL_ALWAYS` flag, so
-/// events accumulate up to `QueueSize` before a client is present) and drains
-/// once `Connected`.
-enum Conn {
-    /// Bound + listening; no client has connected yet. The accept is attempted
-    /// (non-blocking) on each [`IpTracerPort::flush`].
-    Listening(TcpListener),
-    /// A client `dbg:trace_client` is connected; frames stream to this socket.
-    Connected(TcpStream),
-}
-
 /// An IP-tracer port: the framing engine + bounded drop-coalescing queue +
 /// non-blocking socket writer behind `dbg:trace_port(ip, ...)`.
 ///
@@ -195,11 +179,13 @@ enum Conn {
 /// enqueue a binary; they bump a trailing `OP_DROP` frame's count (installing
 /// one if the tail is a binary). This is OTP's exact `enque_message` policy.
 pub struct IpTracerPort {
-    /// The socket side: a listener awaiting the client, or the connected stream.
-    /// A connected stream is non-blocking so a stalled reader degrades to drops
-    /// rather than blocking the scheduler thread (OTP's driver does
-    /// non-blocking `write`s).
-    conn: Conn,
+    /// Listener kept for the port's lifetime. OTP returns to it when a trace
+    /// client disconnects so a replacement client can attach. Direct-connected
+    /// test ports do not have one.
+    listener: Option<TcpListener>,
+    /// Current trace client, if one is attached. The stream is non-blocking so
+    /// a stalled reader cannot block the scheduler thread.
+    client: Option<TcpStream>,
     /// Pending frames awaiting a socket write.
     queue: VecDeque<QueuedFrame>,
     /// Maximum number of queued records (`QueueSize`). Zero means "unbounded"
@@ -218,7 +204,8 @@ impl IpTracerPort {
     pub fn new(sock: TcpStream, queue_limit: usize) -> std::io::Result<Self> {
         sock.set_nonblocking(true)?;
         Ok(Self {
-            conn: Conn::Connected(sock),
+            listener: None,
+            client: Some(sock),
             queue: VecDeque::new(),
             queue_limit: queue_limit.max(1),
         })
@@ -237,7 +224,8 @@ impl IpTracerPort {
     pub fn listen(listener: TcpListener, queue_limit: usize) -> std::io::Result<Self> {
         listener.set_nonblocking(true)?;
         Ok(Self {
-            conn: Conn::Listening(listener),
+            listener: Some(listener),
+            client: None,
             queue: VecDeque::new(),
             queue_limit: queue_limit.max(1),
         })
@@ -250,9 +238,15 @@ impl IpTracerPort {
     /// analogue of the driver's `$p` get-listen-port control message
     /// (`trace_ip_drv.c:541`).
     pub fn local_port(&self) -> std::io::Result<u16> {
-        let addr = match &self.conn {
-            Conn::Listening(l) => l.local_addr()?,
-            Conn::Connected(s) => s.local_addr()?,
+        let addr = if let Some(listener) = &self.listener {
+            listener.local_addr()?
+        } else if let Some(client) = &self.client {
+            client.local_addr()?
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "IP trace port has neither a listener nor a client",
+            ));
         };
         Ok(addr.port())
     }
@@ -260,6 +254,17 @@ impl IpTracerPort {
     /// Number of records currently queued (test/introspection aid).
     pub fn queued(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Bytes currently waiting in the driver's output queue.
+    pub fn queued_bytes(&self) -> usize {
+        self.queue
+            .iter()
+            .map(|frame| match frame {
+                QueuedFrame::Binary(payload) => 5 + payload.len(),
+                QueuedFrame::Drop(_) => 5,
+            })
+            .sum()
     }
 
     /// Serialize and enqueue a trace term, or coalesce a drop when the queue is
@@ -306,23 +311,27 @@ impl IpTracerPort {
         }
     }
 
-    /// Accept a pending `dbg:trace_client` connection if the port is still
-    /// listening and a client is waiting, transitioning to the connected state.
+    /// Accept a pending `dbg:trace_client` connection when no client is attached.
     ///
     /// Non-blocking: a `WouldBlock` (no client yet) leaves the port listening
     /// and is not an error. OTP: the listen socket's readiness triggers
     /// `my_accept` and clears `FLAG_LISTEN_PORT` (`trace_ip_drv.c:419-432`).
     fn try_accept(&mut self) -> std::io::Result<()> {
-        if let Conn::Listening(listener) = &self.conn {
+        if self.client.is_none()
+            && let Some(listener) = &self.listener
+        {
             match listener.accept() {
                 Ok((sock, _peer)) => {
-                    sock.set_nonblocking(true)?;
-                    self.conn = Conn::Connected(sock);
+                    if sock.set_nonblocking(true).is_ok() {
+                        self.client = Some(sock);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     // No client connected yet; stay in listen mode.
                 }
-                Err(e) => return Err(e),
+                // OTP's `my_accept` failure leaves the driver listening and
+                // retries on the next readiness event.
+                Err(_) => {}
             }
         }
         Ok(())
@@ -337,14 +346,14 @@ impl IpTracerPort {
     ///
     /// Returns the number of records written. A `WouldBlock` (the remote reader
     /// is not keeping up) stops the drain and leaves the remaining records
-    /// queued; a hard socket error stops the drain and is surfaced to the
-    /// caller (the scheduler closes the port on a hard error, OTP's
-    /// `driver_failure`).
+    /// queued. A hard client error drops that client and returns the live port
+    /// to its listener, matching `trace_ip_drv`'s `close_client`; a
+    /// direct-connected test port without a listener surfaces the error.
     ///
     /// OTP: `trywrite` / the queued-write drain (`trace_ip_drv.c:757-779`).
     pub fn flush(&mut self) -> std::io::Result<usize> {
         self.try_accept()?;
-        let Conn::Connected(sock) = &mut self.conn else {
+        let Some(sock) = &mut self.client else {
             // Still listening, no client yet: hold the queued frames.
             return Ok(0);
         };
@@ -361,10 +370,24 @@ impl IpTracerPort {
                     // the next flush. Not an error.
                     break;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.close_client();
+                    if self.listener.is_some() {
+                        return Ok(written);
+                    }
+                    return Err(e);
+                }
             }
         }
         Ok(written)
+    }
+
+    /// Drop the current client while retaining the listener and queued frames.
+    ///
+    /// OTP: `trace_ip_drv.c::close_client` switches the driver back to
+    /// `FLAG_LISTEN_PORT`; it does not terminate the Erlang port.
+    fn close_client(&mut self) {
+        self.client = None;
     }
 }
 
@@ -550,6 +573,37 @@ mod tests {
         match client_read_term(&mut client) {
             Decoded::Term(t) => assert_eq!(t, evt2),
             Decoded::Drop(_) => panic!("expected the live binary frame"),
+        }
+    }
+
+    /// `trace_ip_drv` keeps its listener after a client disconnects. A later
+    /// trace client can attach to the same port and receive events that queued
+    /// while no client was present.
+    #[test]
+    fn listener_accepts_a_replacement_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_no = listener.local_addr().unwrap().port();
+        let mut port = IpTracerPort::listen(listener, 64).unwrap();
+
+        let first = TcpStream::connect(("127.0.0.1", port_no)).unwrap();
+        assert_eq!(port.flush().unwrap(), 0, "first client is accepted");
+        assert!(port.client.is_some());
+        drop(first);
+        port.close_client();
+
+        let evt = Term::tuple(vec![atom("trace"), atom("send"), atom("replacement")]);
+        assert!(port.feed(&evt));
+        assert_eq!(
+            port.flush().unwrap(),
+            0,
+            "event remains queued without a client"
+        );
+
+        let mut replacement = TcpStream::connect(("127.0.0.1", port_no)).unwrap();
+        assert_eq!(port.flush().unwrap(), 1);
+        match client_read_term(&mut replacement) {
+            Decoded::Term(decoded) => assert_eq!(decoded, evt),
+            Decoded::Drop(_) => panic!("expected the queued replacement-client event"),
         }
     }
 

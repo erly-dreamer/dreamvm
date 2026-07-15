@@ -42,6 +42,25 @@ use crate::port::{Port, PortConfig, PortDeliverySignals, PortMessage};
 use crate::port_id::PortIdGenerator;
 use crate::ram_file::RamFilePort;
 
+/// Current metadata shared by the public port-info and ownership operations.
+#[derive(Clone, Debug)]
+pub struct PortInfoSnapshot {
+    /// Canonical port identity.
+    pub id: ErlPort,
+    /// Process currently connected to the port.
+    pub owner: ErlPid,
+    /// Driver or spawned-command name.
+    pub name: String,
+    /// Bytes delivered from the port to BEAM.
+    pub input_bytes: u64,
+    /// Bytes delivered from BEAM to the port.
+    pub output_bytes: u64,
+    /// Bytes waiting in the port's output queue.
+    pub queue_bytes: u64,
+    /// Child OS pid for spawned ports.
+    pub os_pid: Option<u32>,
+}
+
 // ---------------------------------------------------------------------------
 // PortTable
 // ---------------------------------------------------------------------------
@@ -82,7 +101,7 @@ pub struct PortTable {
     /// OTP: the IP tracer is an entry in the same port table as spawn ports
     /// (`erts/emulator/beam/io.c`); DREAM separates the two backing maps but
     /// shares the `PortIdGenerator` so the ID spaces do not collide.
-    ip_tracers: HashMap<u64, IpTracerPort>,
+    ip_tracers: HashMap<u64, (IpTracerPort, ErlPort, ErlPid, String)>,
     /// In-VM `ram_file_drv` ports keyed by numeric port ID.
     ///
     /// These back `file:open(Bin, [ram, ...])` and
@@ -249,7 +268,7 @@ impl PortTable {
 
     /// Snapshot every occupied port slot for the crash dump (`=port:<Id>`).
     ///
-    /// Covers the two port kinds that carry a recorded owner pid:
+    /// Covers all port kinds:
     /// - OS spawn / `fd` ports (`self.ports`): full fidelity -- owner, program
     ///   name, binary mode, and the live `Input`/`Output`/`Queue` byte
     ///   counters.
@@ -258,16 +277,14 @@ impl PortTable {
     ///   host stream, so they keep no `Input`/`Output`/`Queue` byte counters;
     ///   those fields are `None` rather than a fabricated zero.
     ///
-    /// IP-tracer ports (`self.ip_tracers`) are intentionally omitted: they are
-    /// ownerless trace-event sinks (the map records no owner pid), so emitting
-    /// one would fabricate a `Connected:` pid. OTP holds them in the same port
-    /// table; DREAM reports only the ports whose owner it can name faithfully.
+    /// - IP-tracer ports (`self.ip_tracers`): id + owner + driver name. They
+    ///   retain the owner assigned by `open_port/2`, just like OTP driver ports.
     ///
     /// Read-only over the in-memory maps; safe to call from the fault path.
     pub fn port_snapshot(&self) -> Vec<PortSnapshot> {
         use std::sync::atomic::Ordering::Relaxed;
 
-        let mut out = Vec::with_capacity(self.ports.len() + self.ram_files.len());
+        let mut out = Vec::with_capacity(self.occupied_slots());
 
         for (slot, port) in &self.ports {
             out.push(PortSnapshot {
@@ -294,6 +311,19 @@ impl PortTable {
                 // open mode; the port itself has no fixed binary flag, so it is
                 // reported as a non-binary linked-in driver port.
                 binary_mode: false,
+                input_bytes: None,
+                output_bytes: None,
+                queue_bytes: None,
+            });
+        }
+
+        for (slot, (_tracer, id, owner, name)) in &self.ip_tracers {
+            out.push(PortSnapshot {
+                id: id.to_string(),
+                slot: *slot,
+                connected_pid: owner.to_string(),
+                name: name.clone(),
+                binary_mode: true,
                 input_bytes: None,
                 output_bytes: None,
                 queue_bytes: None,
@@ -422,9 +452,15 @@ impl PortTable {
     /// OTP: `dbg:trace_port(ip, {PortNo, QueueSize})` opens the IP tracer port
     /// (`lib/runtime_tools/src/dbg.erl` `trace_port_ip` -> `open_port`); the
     /// resulting port is used as the `{tracer, Port}` term.
-    pub fn register_ip_tracer(&mut self, tracer: IpTracerPort) -> ErlPort {
+    pub fn register_ip_tracer(
+        &mut self,
+        tracer: IpTracerPort,
+        owner: ErlPid,
+        name: String,
+    ) -> ErlPort {
         let id = self.id_gen.next();
-        self.ip_tracers.insert(id.id(), tracer);
+        self.ip_tracers
+            .insert(id.id(), (tracer, id.clone(), owner, name));
         id
     }
 
@@ -441,7 +477,7 @@ impl PortTable {
     /// socket queue.
     pub fn route_trace_to_ip_tracer(&mut self, port_id: u64, term: &Term) -> bool {
         match self.ip_tracers.get_mut(&port_id) {
-            Some(tracer) => tracer.feed(term),
+            Some((tracer, _, _, _)) => tracer.feed(term),
             None => false,
         }
     }
@@ -466,18 +502,21 @@ impl PortTable {
     pub fn ip_tracer_local_port(&self, port_id: u64) -> Option<u16> {
         self.ip_tracers
             .get(&port_id)
-            .and_then(|t| t.local_port().ok())
+            .and_then(|(tracer, _, _, _)| tracer.local_port().ok())
     }
 
     /// Flush every IP-tracer port's queued frames to its socket.
     ///
     /// Called by the scheduler after a dispatch slot (the same cadence as
     /// `drain_port_messages`) so trace frames reach the remote client promptly.
-    /// A hard socket error closes that tracer (OTP's `driver_failure` on the IP
-    /// tracer port); a `WouldBlock` leaves frames queued for the next flush.
+    /// A disconnected client returns a listener-backed tracer to its accept
+    /// loop, matching OTP's `close_client`; a `WouldBlock` leaves frames queued
+    /// for the next flush. The failed-id cleanup is defensive for a tracer
+    /// constructed without a listener (the live `open_port` path always has
+    /// one).
     pub fn flush_ip_tracers(&mut self) {
         let mut failed: Vec<u64> = Vec::new();
-        for (id, tracer) in self.ip_tracers.iter_mut() {
+        for (id, (tracer, _, _, _)) in self.ip_tracers.iter_mut() {
             if tracer.flush().is_err() {
                 failed.push(*id);
             }
@@ -521,6 +560,43 @@ impl PortTable {
     /// Look up a port by its numeric ID.
     pub fn get(&self, id: u64) -> Option<&Port> {
         self.ports.get(&id)
+    }
+
+    /// Snapshot the common metadata of any live port kind.
+    pub fn info_snapshot(&self, id: u64) -> Option<PortInfoSnapshot> {
+        if let Some(port) = self.ports.get(&id) {
+            return Some(PortInfoSnapshot {
+                id: port.id.clone(),
+                owner: port.owner_pid.clone(),
+                name: port.name.clone(),
+                input_bytes: port.bytes_in.load(Ordering::Relaxed),
+                output_bytes: port.bytes_out.load(Ordering::Relaxed),
+                queue_bytes: port.queue_size(),
+                os_pid: port.os_pid,
+            });
+        }
+        if let Some((_ram, port, owner)) = self.ram_files.get(&id) {
+            return Some(PortInfoSnapshot {
+                id: port.clone(),
+                owner: owner.clone(),
+                name: "ram_file_drv".to_string(),
+                input_bytes: 0,
+                output_bytes: 0,
+                queue_bytes: 0,
+                os_pid: None,
+            });
+        }
+        self.ip_tracers
+            .get(&id)
+            .map(|(tracer, port, owner, name)| PortInfoSnapshot {
+                id: port.clone(),
+                owner: owner.clone(),
+                name: name.clone(),
+                input_bytes: 0,
+                output_bytes: 0,
+                queue_bytes: tracer.queued_bytes() as u64,
+                os_pid: None,
+            })
     }
 
     /// Look up a port by its numeric ID (mutable).
@@ -593,6 +669,9 @@ impl PortTable {
         // `ll_close` calls `port_close/1` then expects the owner to receive
         // `{Port, closed}` (caller-delivered, as for spawn ports).
         self.port_data.remove(&port_id);
+        if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
+            return Some((id, owner));
+        }
         if let Some((ram, id, owner)) = self.ram_files.remove(&port_id) {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
             return Some((id, owner));
@@ -652,6 +731,18 @@ impl PortTable {
                 closed.push((id, o));
             }
         }
+        let tracer_owned: Vec<u64> = self
+            .ip_tracers
+            .iter()
+            .filter(|(_, (_, _, tracer_owner, _))| tracer_owner == owner)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in tracer_owned {
+            self.port_data.remove(&key);
+            if let Some((_tracer, id, tracer_owner, _name)) = self.ip_tracers.remove(&key) {
+                closed.push((id, tracer_owner));
+            }
+        }
         closed
     }
 
@@ -666,6 +757,7 @@ impl PortTable {
     pub fn any_owned_by(&self, owner: &ErlPid) -> bool {
         self.ports.values().any(|p| &p.owner_pid == owner)
             || self.ram_files.values().any(|(_, _, o)| o == owner)
+            || self.ip_tracers.values().any(|(_, _, o, _)| o == owner)
     }
 
     /// Transfer port ownership to a new process (`port_connect/2`).
@@ -679,6 +771,10 @@ impl PortTable {
             return true;
         }
         if let Some((_, _, owner)) = self.ram_files.get_mut(&port_id) {
+            *owner = new_owner;
+            return true;
+        }
+        if let Some((_, _, owner, _)) = self.ip_tracers.get_mut(&port_id) {
             *owner = new_owner;
             return true;
         }
@@ -747,6 +843,9 @@ impl PortTable {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
             return true;
         }
+        if self.ip_tracers.remove(&port_id).is_some() {
+            return true;
+        }
         false
     }
 
@@ -813,17 +912,17 @@ impl PortTable {
             .values()
             .map(|p| p.id.clone())
             .chain(self.ram_files.values().map(|(_, id, _)| id.clone()))
+            .chain(self.ip_tracers.values().map(|(_, id, _, _)| id.clone()))
     }
 
-    /// Number of currently open ports (spawn + ram_file; IP tracers excluded,
-    /// matching the historical `len()` contract used by tests).
+    /// Number of currently open ports of every supported kind.
     pub fn len(&self) -> usize {
-        self.ports.len() + self.ram_files.len()
+        self.occupied_slots()
     }
 
     /// Returns `true` if no ports are open.
     pub fn is_empty(&self) -> bool {
-        self.ports.is_empty() && self.ram_files.is_empty()
+        self.occupied_slots() == 0
     }
 
     /// Whether any port message is queued for owner delivery.

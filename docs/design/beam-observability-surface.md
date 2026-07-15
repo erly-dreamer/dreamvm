@@ -1078,9 +1078,10 @@ real-`.beam`-fixture gate. Dependencies noted.
     table as OS ports (a separate backing map, shared ID generator):
     `register_ip_tracer` (issues the `ErlPort` the `{tracer, Port}` term names),
     `route_trace_to_ip_tracer(id, term)` (the port-tracer analogue of
-    `ProcessTable::deliver_external` -- frame + queue), `flush_ip_tracers` (the
-    post-slot socket drain, sibling to `drain_port_messages`; a hard socket
-    error closes that tracer, OTP's `driver_failure`).
+    `ProcessTable::deliver_external` -- frame + queue), and
+    `flush_ip_tracers` (the post-slot socket drain, sibling to
+    `drain_port_messages`; a disconnected client returns to the listener so a
+    replacement client can attach).
   - **BIF acceptance.** `erlang:trace(Pid, true, [{tracer, Port}])` no longer
     badargs on a port tracer (BEAM-compat of the option surface): `parse_flag_list`
     captures a `{tracer, Port}` into `port_tracer`, and `record_port_tracer`

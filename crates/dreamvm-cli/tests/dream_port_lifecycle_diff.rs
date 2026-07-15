@@ -39,6 +39,12 @@
 //!   `nosuspend`. The raw `erts_internal` call returns its sentinel atoms;
 //!   the public wrapper turns them into exceptions.
 //!
+//! - **Unsupported driver callbacks keep the wrapper contract.** The raw
+//!   `erts_internal:port_control/3` and `port_call/3` entries return the atom
+//!   `badarg` for an OS-process port. Their public `erlang` wrappers raise
+//!   `badarg` instead. The in-VM IP trace driver keeps its supported `$p`
+//!   get-listen-port control.
+//!
 //! Why differential, not golden: the message shapes + exit_status are the port
 //! contract; we assert DREAM emits the *same* bytes as OTP-29 on the same
 //! script, so the test tracks OTP if it shifts. Every spawned external program
@@ -241,6 +247,46 @@ fn port_command_options_and_registered_names_match_otp() {
     );
 }
 
+/// OS-process ports have no synchronous driver callbacks. The internal BIFs
+/// return a sentinel while the public wrappers raise.
+#[test]
+fn unsupported_driver_control_and_call_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: unsupported_driver_control_and_call_match_otp requires mise OTP 29.0.1");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "driver_callbacks",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/cat\"}, [binary, use_stdio]),\n\
+         \x20\x20\x20\x20true = register(callback_probe, P),\n\
+         \x20\x20\x20\x20Results = [capture(fun() -> erlang:port_control(P, 0, []) end),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20capture(fun() -> erts_internal:port_control(P, 0, []) end),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20capture(fun() -> erlang:port_call(callback_probe, 0, probe) end),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20capture(fun() -> erts_internal:port_call(callback_probe, 0, probe) end)],\n\
+         \x20\x20\x20\x20TracePort = (dbg:trace_port(ip, 0))(),\n\
+         \x20\x20\x20\x20TraceControls = [control_shape(fun() -> erlang:port_control(TracePort, $p, []) end),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20control_shape(fun() -> erts_internal:port_control(TracePort, $p, []) end)],\n\
+         \x20\x20\x20\x20TraceState = [erlang:port_info(TracePort, name),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erlang:port_info(TracePort, connected) =:= {connected, self()},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20lists:member(TracePort, erlang:ports())],\n\
+         \x20\x20\x20\x20io:format(\"callbacks=~p trace=~p state=~p~n\", [Results, TraceControls, TraceState]),\n\
+         \x20\x20\x20\x20true = port_close(P),\n\
+         \x20\x20\x20\x20true = port_close(TracePort),\n\
+         \x20\x20\x20\x20false = lists:member(TracePort, erlang:ports()),\n\
+         \x20\x20\x20\x20halt(0).\n\
+         control_shape(Fun) ->\n\
+         \x20\x20\x20\x20case capture(Fun) of\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20{returned, <<0, Port:16>>} when Port > 0 -> listen_port;\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20Other -> Other\n\
+         \x20\x20\x20\x20end.\n\
+         capture(Fun) -> try Fun() of Value -> {returned, Value} catch error:Reason -> {error, Reason} end.\n",
+    );
+}
+
 /// A trapping owner receives `{'EXIT', Port, Reason}` when the port's external
 /// program exits: the port<->owner link from `open_port/2` propagates the exit
 /// signal. Regression guard against the silent-close fix.
@@ -307,6 +353,17 @@ fn owner_exit_releases_registered_port_name_like_otp() {
          \x20\x20\x20\x20P2 = open_port({spawn_executable, \"/bin/cat\"}, []),\n\
          \x20\x20\x20\x20true = register(owner_exit_port, P2),\n\
          \x20\x20\x20\x20true = port_close(P2),\n\
+         \x20\x20\x20\x20{TraceOwner, TraceRef} = spawn_monitor(fun() ->\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20TracePort = (dbg:trace_port(ip, 0))(),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20true = register(owner_trace_port, TracePort),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20Parent ! trace_ready,\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20receive stop -> ok end\n\
+         \x20\x20\x20\x20end),\n\
+         \x20\x20\x20\x20receive trace_ready -> ok after 1500 -> erlang:error(trace_ready_timeout) end,\n\
+         \x20\x20\x20\x20exit(TraceOwner, kill),\n\
+         \x20\x20\x20\x20receive {'DOWN', TraceRef, process, TraceOwner, killed} -> ok\n\
+         \x20\x20\x20\x20after 1500 -> erlang:error(trace_down_timeout) end,\n\
+         \x20\x20\x20\x20undefined = whereis(owner_trace_port),\n\
          \x20\x20\x20\x20io:format(\"released=true~n\"),\n\
          \x20\x20\x20\x20halt(0).\n",
     );
