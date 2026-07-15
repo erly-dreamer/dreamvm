@@ -590,11 +590,11 @@ impl<M> FileHost<M> {
             // defer the cwd/root split. See the scope doc Out-of-scope section.
             FileRequest::SetCwd => encode_posix_error(&PosixError::Enotsup),
 
-            // write_file_info: deferred-with-engineering-reason. Setting
+            // write_file_info: not yet implemented. Setting
             // atime/mtime requires the `filetime` crate or libc `utimensat`;
-            // there is no std API. The boot path never calls write_file_info.
-            // Reply {error, enotsup} so a gen_server:call peer fails fast
-            // instead of hanging on an unanswered request.
+            // there is no std API. Reply {error, enotsup} so a
+            // gen_server:call peer fails fast instead of hanging on an
+            // unanswered request. See scope doc Known gaps.
             FileRequest::WriteFileInfo => encode_posix_error(&PosixError::Enotsup),
 
             // altname: faithful {error, enotsup} on non-Windows platforms,

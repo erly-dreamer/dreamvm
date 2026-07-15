@@ -34,7 +34,7 @@ The `erly-file-host` family ships as **three** crates, not the usual two:
   blocking-runtime tests.
 - **`erly-file-host-tokio`** -- the same bridge for `erly-node-tokio`'s
   `NodeSubstrateGuard` drive loop, plus tokio-runtime tests. The future
-  `spawn_blocking` offload (Open question 2) lands here.
+  `spawn_blocking` offload (Open question 2) would ship here.
 
 This is the first `-host-core` in the fleet, and the split is deliberate.
 ADR 0031 provides for `erly-<capability>-host-core` "if the seam is
@@ -67,9 +67,9 @@ device; a caller's drive loop must read each device pid's mailbox and call it.
 the BYO caller does this directly against its own process table. The
 `-blocking` / `-tokio` bridges currently drive only the `file_server_2`
 mailbox; wiring their drive loops to also drain device-pid mailboxes is a
-thin **bridge-tier follow-on** (deferred-with-trigger: an `erly-node-*`
-caller that needs `file:open`-style streaming, as opposed to the BYO
-caller that already drives `-core` directly).
+thin **bridge-tier follow-on**: deferred until an `erly-node-*`
+caller needs `file:open`-style streaming (the BYO caller already
+drives `-core` directly).
 
 ## What this crate is
 
@@ -176,7 +176,7 @@ re-encoded to the OTP wire reply, and answered via
 
   **Encoding scope note:** the UTF-8 native encoding case (`+fnw` / `+fnuw`)
   is modelled; latin-1 (`+fnl`) and no_translation (`+fnue`) are
-  deferred-with-engineering-reason (see *Out of scope*). `get_cwd` renders
+  deferred (see *Out of scope*). `get_cwd` renders
   the caller-supplied `FileRoot` path via `to_string_lossy` -- a
   caller-controlled path tracked as a known edge case under Deferred.
 - `get_cwd` / `{get_cwd}` -> `{ok, Cwd} | {error, Posix}` (the `FileRoot`)
@@ -329,71 +329,74 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
 
 ## Out of scope
 
-### Deferred (with engineering reason)
+### Known gaps
 
 - **`{write_file_info, Name, Info}` / `{write_file_info, Name, Info, Opts}`**
-  -- **deferred-with-engineering-reason**: setting `atime`/`mtime` requires
-  the `filetime` crate or libc `utimensat`; there is no std API. The boot path
-  never calls `write_file_info`. The host recognises and answers the request
-  with `{error, enotsup}` so a `gen_server:call` peer fails fast rather than
-  hanging. Trigger: a caller needing server-side metadata writes.
+  -- in-domain (a file host serving `file_server_2` requests would be
+  expected to honour metadata writes). Not yet implemented. Setting
+  `atime`/`mtime` requires the `filetime` crate or libc `utimensat`;
+  there is no std API, but the cost is bounded (a single dependency
+  add). The host recognises and answers the request with
+  `{error, enotsup}` so a `gen_server:call` peer fails fast rather
+  than hanging.
 
-- **`{set_cwd, Name}`** -- **deferred-with-engineering-reason**: a faithful
-  `set_cwd` needs a *cwd* tracked separately from the immovable sandbox *root*
-  (relative paths resolve against the cwd; the root stays the escape boundary).
-  Collapsing cwd into root -- the obvious shortcut -- is broken: it narrows the
-  sandbox irreversibly (after `set_cwd` into a subdir you could never reach a
-  sibling or climb back, since `..` would escape the new, smaller root). The
-  boot path never sets cwd, so the host recognises and answers `set_cwd` with
-  `{error, enotsup}` (fail-fast, never dropped) and defers the cwd/root split.
-  Trigger: a caller that needs server-side cwd semantics. (`get_cwd`
-  continues to report the fixed root.)
+### Deferred (with engineering reason)
 
-- **`{copy, ...}`** (the `file:copy/2,3` request that opens both a source and a
-  destination device and streams between them) -- **deferred** with an
-  engineering reason: it composes two `file_io_server` devices plus a copy
-  loop, a distinct protocol the boot path does not exercise. Trigger: a
-  caller needing server-side `file:copy`.
+- **`{set_cwd, Name}`** -- a faithful `set_cwd` needs a *cwd* tracked
+  separately from the immovable sandbox *root* (relative paths resolve
+  against the cwd; the root stays the escape boundary). Collapsing cwd
+  into root -- the obvious shortcut -- is broken: it narrows the
+  sandbox irreversibly (after `set_cwd` into a subdir you could never
+  reach a sibling or climb back, since `..` would escape the new,
+  smaller root). The host recognises and answers `set_cwd` with
+  `{error, enotsup}` (fail-fast, never dropped) and defers the
+  cwd/root split. *Engineering reason:* the cwd/root design has
+  correctness pitfalls (irreversible narrowing) that need careful
+  treatment beyond a v0.1 implementation window. (`get_cwd` continues
+  to report the fixed root.)
+
+- **`{copy, ...}`** (the `file:copy/2,3` request that opens both a
+  source and a destination device and streams between them). *Engineering
+  reason:* it composes two `file_io_server` devices plus a copy loop, a
+  distinct protocol with its own coordination concerns (cross-device
+  error handling, partial-copy cleanup). The boot path does not
+  exercise it.
 
 - **Streaming-device io_requests beyond the boot core** -- the
-  `file_io_server` device (`{open, Name, ModeList}` -> device pid) is now in
+  `file_io_server` device (`{open, Name, ModeList}` -> device pid) is in
   scope (see *In scope -- the streaming device*), serving the boot-path
-  protocol core. The remaining io_requests / file_requests are
-  **deferred-with-engineering-reason**, each answered with a typed error so a
-  `gen_server`-style caller fails fast rather than hangs:
-  - `{get_until, ...}` / `getopts`-driven custom scanners beyond `get_line` /
-    `get_chars` -- `{error, {request, _}}` (`file_io_server.erl:405-408`).
-    Trigger: a caller using `io:fread`-style custom scan over a file device.
-  - `advise` / `allocate` / `truncate` / `read_handle_info` file_requests --
-    `{error, enotsup}`. Trigger: a caller needing sparse-file / advisory
-    device I/O. (`close`, `position`, `pread`, `pwrite`, `datasync`/`sync` are
-    served.)
-  - utf16 / utf32 device encodings (`{encoding, {utf16, _}}` etc.) -- carried
-    as `BadEncoding` -> `{error, badarg}` at open, and `{error, badarg}` from
-    `setopts`. latin1 + utf8 are served. Trigger: a caller opening a device
-    under a utf16/utf32 encoding.
+  protocol core. The remaining io_requests / file_requests are deferred,
+  each answered with a typed error so a `gen_server`-style caller fails
+  fast rather than hangs:
+  - `{get_until, ...}` / `getopts`-driven custom scanners beyond
+    `get_line` / `get_chars` -- `{error, {request, _}}`
+    (`file_io_server.erl:405-408`).
+  - `advise` / `allocate` / `truncate` / `read_handle_info` file_requests
+    -- `{error, enotsup}`. (`close`, `position`, `pread`, `pwrite`,
+    `datasync`/`sync` are served.)
+  - utf16 / utf32 device encodings (`{encoding, {utf16, _}}` etc.) --
+    carried as `BadEncoding` -> `{error, badarg}` at open, and
+    `{error, badarg}` from `setopts`. latin1 + utf8 are served.
 
 - **Latin-1 native filename encoding (`+fnl`) and no_translation error
-  mode (`+fnue`)** -- **deferred-with-engineering-reason**: the codec
-  models the UTF-8 path (`+fnw` / `+fnuw`); latin-1 needs the encoder
-  to translate between Erlang's latin-1 byte sequences and Rust's
-  `OsStr`/`PathBuf` representations on POSIX. The boot path runs
-  under UTF-8 in all currently-supported deployment shapes; adding
-  the latin-1 paths is bounded encode/decode work but adds no
-  caller value until a deployment configures the BEAM peer with
-  `+fnl`. **Trigger**: a caller surfaces a deployment whose
-  peer is configured with `+fnl` or `+fnue`.
+  mode (`+fnue`)** -- the codec models the UTF-8 path (`+fnw` /
+  `+fnuw`); latin-1 needs the encoder to translate between Erlang's
+  latin-1 byte sequences and Rust's `OsStr`/`PathBuf` representations
+  on POSIX. *Engineering reason:* the translation is bounded
+  encode/decode work, but the boot path runs under UTF-8 in all
+  currently-supported deployment shapes; testing the latin-1 paths
+  requires a fixture set from a `+fnl`-configured peer that does not
+  yet exist in the workspace.
 
-- **`get_cwd` lossy filename conversion** -- **deferred** known edge
-  case: the caller-supplied `FileRoot` path is rendered through
-  `to_string_lossy`, which replaces non-UTF-8 bytes with the Unicode
-  replacement character before sending to the peer. The caller
-  controls the FileRoot it constructs, so a non-UTF-8 root is a
-  caller choice; the lossy rendering is a graceful fallback rather
-  than an error. **Trigger**: a caller that needs lossless
-  non-UTF-8 `get_cwd` responses (would shift the conversion to
-  encode the FileRoot as raw bytes per the peer's filename-encoding
-  config, dovetailing with the `+fnl` deferral above).
+- **`get_cwd` lossy filename conversion** -- the caller-supplied
+  `FileRoot` path is rendered through `to_string_lossy`, which replaces
+  non-UTF-8 bytes with the Unicode replacement character before sending
+  to the peer. The caller controls the FileRoot it constructs, so a
+  non-UTF-8 root is a caller choice; the lossy rendering is a graceful
+  fallback rather than an error. *Engineering reason:* lossless
+  non-UTF-8 `get_cwd` requires encoding the FileRoot as raw bytes per
+  the peer's filename-encoding config, which dovetails with the `+fnl`
+  deferral above (same fixture-set gap).
 
 ### Out of domain
 
@@ -433,7 +436,8 @@ v0.1 ships:
   core (`close` / `{position, _}` / `sync`); `close` and owner-`'DOWN'` tear
   the device down. Mode-list error outcomes (`einval` non-list, `badarg` bad
   encoding, `{error, Posix}` open failure) are faithful to OTP. The remaining
-  io/file_requests and utf16/utf32 encodings are deferred-with-trigger.
+  io/file_requests and utf16/utf32 encodings are deferred (see *Out of
+  scope*).
 - **`FileRoot`** and **`FileHostConfig`**: sandbox root + read/write opt-in.
 - **Typed errors**: `FileHostError<E>` with `Substrate(E)` variant and
   `std::io::Error` -> `PosixError` -> `{error, Atom}` mapping; no
@@ -465,8 +469,8 @@ v0.1 ships:
 **Workload.** Boot-path file reads (one `.app` per application, `.beam` reads
 on demand), occasional `list_dir` / `read_file_info`. Realistic N:
 tens-to-hundreds per boot. **Budget:** "don't be embarrassing" -- file I/O is
-dominated by the OS, not the host plumbing. No benchmark earned at v0.1
-(ADR 0015 deferred-with-trigger).
+dominated by the OS, not the host plumbing. No benchmark at v0.1
+(ADR 0015 cold-path deferral).
 
 ## Runtime stance
 
@@ -503,17 +507,17 @@ request is a capability the caller must enable deliberately.
   three shapes the codec decodes (`read_file`, `list_dir`,
   `read_file_info`), encode on the host then decode with
   `erly_file::parse_*_reply` and assert the value round-trips. This is the
-  interim differential until the real-OTP-as-client harness lands.
+  interim differential; the real-OTP-as-client harness is not yet built
+  (ADR 0036).
 - **Posix mapping:** `std::io::Error` kinds -> `PosixError` -> atom; assert
   against the documented OTP posix set, and round-trip
   `PosixError::from_atom_str(to_atom_str(p)) == p`.
 - **Differential oracle (ADR 0008):** a real OTP peer issues `file_server_2`
   requests against the host; assert our replies match a real OTP
-  `file_server`. **Deferred-with-engineering-reason** until the
-  "real-OTP-as-client" host harness shape lands
-  (`06-concurrency-direction.md`); the codec round-trip pins the wire shape in
-  the interim. The carve-out is ADR 0036 (host-crate oracle carve-out:
-  deferred-until-harness).
+  `file_server`. Deferred per ADR 0036 (host-crate oracle carve-out):
+  the "real-OTP-as-client" host harness shape
+  (`06-concurrency-direction.md`) is not yet built; the codec
+  round-trip pins the wire shape in the interim.
 
 ## Design notes
 
@@ -536,7 +540,7 @@ whole-file and infrequent, the host is single-threaded on the owning thread
 anyway (matching the `NodeSubstrate` model), and a non-blocking file backend
 is a sizable addition the boot path does not need. `erly-file-host-tokio` can
 later offload to `spawn_blocking` behind a config knob (Open question 2,
-deferred-with-trigger: a caller whose profile makes drive-thread file I/O a
+deferred: no caller has surfaced a profile where drive-thread file I/O is a
 measurable problem).
 
 ## Open questions
@@ -545,15 +549,15 @@ measurable problem).
    default) vs a separate `FileHostWriter` capability type. Settled at v0.1 as
    the flag; revisit only if a caller needs finer per-op write gating.
 2. **`-tokio` `spawn_blocking` offload** -- whether the async flavour offloads
-   `std::fs` by default or only under a config knob. Deferred until a caller
-   profile makes slot-blocking measurable (lands in `erly-file-host-tokio`).
+   `std::fs` by default or only under a config knob. Deferred: no caller has
+   surfaced a profile where slot-blocking is measurable (would ship in
+   `erly-file-host-tokio`).
 3. **`set_cwd` semantics under a sandbox** -- *resolved*: deferred, answered
    `{error, enotsup}` (see Out of scope). The rebind-within-root model
    considered at draft time is broken (irreversible sandbox narrowing); a
-   faithful impl needs a cwd tracked separately from the root, deferred until a
-   caller needs it.
-4. **Differential oracle** -- deferred-with-engineering-reason until the
-   real-OTP-as-client host harness shape lands
-   (`docs/design/06-concurrency-direction.md`); the carve-out is ADR 0036
-   (host-crate oracle carve-out: deferred-until-harness). Codec round-trip
-   + `StubSubstrate` unit tests pin the wire shape in the interim.
+   faithful impl needs a cwd tracked separately from the root.
+4. **Differential oracle** -- deferred per ADR 0036 (host-crate oracle
+   carve-out): the real-OTP-as-client host harness shape
+   (`docs/design/06-concurrency-direction.md`) is not yet built. Codec
+   round-trip + `StubSubstrate` unit tests pin the wire shape in the
+   interim.
