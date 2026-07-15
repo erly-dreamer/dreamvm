@@ -159,7 +159,9 @@ individual fiber call.
 
 Finite fiber waits and sleeps use `std::time::Duration`. Timeout-bearing
 methods accept it directly; `Timeout::infinity()` is the explicit unbounded
-form.
+form. Scheduler-owned timer delays in every process home use the same
+millisecond rule: zero is immediate, and a nonzero fractional millisecond
+rounds up so the timer cannot fire earlier than requested.
 
 When a service may be started again, describe it with `ServiceSpec` and start
 it through `Node::spawn_service` or `Child::service`. `typed` accepts a factory

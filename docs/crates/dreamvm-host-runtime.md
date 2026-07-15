@@ -403,8 +403,10 @@ All three contexts also expose scheduler-owned one-shot timers.
 `start_timer` delivers `{timeout, Ref, Message}`; `send_after` delivers the bare
 message. Both accept a local pid or registered name and return the timer ref.
 `read_timer` and `cancel_timer` return the remaining `Duration`, or `None` once
-the timer is inactive. Async operations are awaited, thread operations block
-their admitted thread, and fiber operations park cooperatively.
+the timer is inactive. The scheduler clock has millisecond precision: zero is
+immediate, and a nonzero fractional millisecond rounds up so a timer cannot
+fire earlier than requested. Async operations are awaited, thread operations
+block their admitted thread, and fiber operations park cooperatively.
 
 Each context can call `monitor_nodes` to subscribe to typed
 `Delivery::NodeUp` and `Delivery::NodeDown` events. The operation returns the

@@ -18,13 +18,14 @@ use sdk::messaging::{
     Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo,
 };
 use sdk::process::{
-    AtomError, AtomTableError, CallError, Child, CompileError, DetachedReplyError, EvalError, Fiber,
-    FiberCallError, FiberEvalError, FiberMultiCallOutcome, FiberRecvTimeout,
+    AsyncCtx, AtomError, AtomTableError, CallError, Child, CompileError, DetachedReplyError,
+    EvalError, Fiber, FiberCallError, FiberEvalError, FiberMultiCallOutcome, FiberRecvTimeout,
     FiberUnroutableDest, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome, NodeDest,
     NodeDestError, Port, ProcessEffectError,
     ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart,
     Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
-    SupervisorStartError, Timeout, TryRecvError, WaitError, atom, register_native_typed_gen_server,
+    SupervisorStartError, ThreadCtx, Timeout, TryRecvError, WaitError, atom,
+    register_native_typed_gen_server,
 };
 use sdk::process::raw::{
     Call, CallReply, CastReply, EtfTerm, GenServer, InfoReply, NativeFiber,
@@ -627,6 +628,22 @@ pub fn inspect_fiber_multi_call<T>(
 
 pub async fn send_to_spawned(process: &ProcessHandle, message: &Ping) -> Result<(), SendError> {
     process.send(message).await
+}
+
+/// Arm the async process home's scheduler timer through the renamed facade.
+pub async fn schedule_async_tick(
+    ctx: &mut AsyncCtx,
+    delay: std::time::Duration,
+) -> Result<Ref, ProcessEffectError> {
+    ctx.send_after(ctx.self_pid(), delay, ()).await
+}
+
+/// Arm the thread process home's scheduler timer through the renamed facade.
+pub fn schedule_thread_tick(
+    ctx: &mut ThreadCtx,
+    delay: std::time::Duration,
+) -> Result<Ref, ProcessEffectError> {
+    ctx.send_after(ctx.self_pid(), delay, ())
 }
 
 /// Await a point-in-time process summary without blocking the host task.

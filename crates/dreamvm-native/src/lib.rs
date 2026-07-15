@@ -404,7 +404,9 @@ pub mod process {
     //! [`recv_for`](Fiber::recv_for), `recv_refs`, and `sleep` operations. Use
     //! any context's `send` method for typed pid or registered-name messages;
     //! all three also provide `reply`, local-pid link and monitor effects, and
-    //! scheduler-owned one-shot timers. Each context's `resource_owner` method
+    //! scheduler-owned one-shot timers. Timer delays use [`Duration`](std::time::Duration);
+    //! nonzero fractional milliseconds round up so a timer never fires earlier
+    //! than requested. Each context's `resource_owner` method
     //! returns the VM-scoped capability used by
     //! [`Resource::new_owned`](crate::resources::Resource::new_owned) and
     //! [`Resource::track_owner`](crate::resources::Resource::track_owner). A

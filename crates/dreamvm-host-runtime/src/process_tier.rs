@@ -245,8 +245,39 @@ fn timer_dest_to_term(from: &ErlPid, dest: impl IntoDest) -> Result<Term, Proces
     }
 }
 
-fn duration_ms(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+/// Lower a Rust duration to the scheduler's relative millisecond clock.
+///
+/// Zero remains immediate. A nonzero fractional millisecond rounds up so a
+/// timer cannot fire earlier than the duration its caller requested. Durations
+/// beyond the scheduler's representation saturate.
+fn duration_to_relative_ms(duration: Duration) -> u64 {
+    if duration.is_zero() {
+        return 0;
+    }
+    let millis = duration.as_nanos().div_ceil(1_000_000);
+    u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod timer_duration_tests {
+    use super::duration_to_relative_ms;
+    use std::time::Duration;
+
+    #[test]
+    fn duration_lowering_never_shortens_a_timer() {
+        assert_eq!(duration_to_relative_ms(Duration::ZERO), 0);
+        assert_eq!(duration_to_relative_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(duration_to_relative_ms(Duration::from_micros(999)), 1);
+        assert_eq!(duration_to_relative_ms(Duration::from_millis(1)), 1);
+        assert_eq!(
+            duration_to_relative_ms(Duration::from_millis(1) + Duration::from_nanos(1)),
+            2
+        );
+        assert_eq!(
+            duration_to_relative_ms(Duration::new(u64::MAX, 999_999_999)),
+            u64::MAX
+        );
+    }
 }
 
 fn send_from_process_home(
@@ -376,6 +407,9 @@ impl AsyncCtx {
     }
 
     /// Arm a one-shot timer that delivers `{timeout, Ref, msg}`.
+    ///
+    /// The scheduler uses millisecond precision. A nonzero fractional
+    /// millisecond rounds up, so the timer never fires earlier than requested.
     pub async fn start_timer(
         &mut self,
         dest: impl IntoDest,
@@ -386,6 +420,9 @@ impl AsyncCtx {
     }
 
     /// Arm a one-shot timer that delivers the bare encoded message.
+    ///
+    /// The scheduler uses millisecond precision. A nonzero fractional
+    /// millisecond rounds up, so the timer never fires earlier than requested.
     pub async fn send_after(
         &mut self,
         dest: impl IntoDest,
@@ -409,7 +446,7 @@ impl AsyncCtx {
             .send(HostOp::ArmNativeTimer {
                 ref_: reference.clone(),
                 dest,
-                after_ms: duration_ms(delay),
+                after_ms: duration_to_relative_ms(delay),
                 msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
                 wrapped,
                 ack: Some(ack),
@@ -709,6 +746,9 @@ impl ThreadCtx {
     }
 
     /// Arm a one-shot timer that delivers `{timeout, Ref, msg}`.
+    ///
+    /// The scheduler uses millisecond precision. A nonzero fractional
+    /// millisecond rounds up, so the timer never fires earlier than requested.
     pub fn start_timer(
         &mut self,
         dest: impl IntoDest,
@@ -719,6 +759,9 @@ impl ThreadCtx {
     }
 
     /// Arm a one-shot timer that delivers the bare encoded message.
+    ///
+    /// The scheduler uses millisecond precision. A nonzero fractional
+    /// millisecond rounds up, so the timer never fires earlier than requested.
     pub fn send_after(
         &mut self,
         dest: impl IntoDest,
@@ -742,7 +785,7 @@ impl ThreadCtx {
             .send(HostOp::ArmNativeTimer {
                 ref_: reference.clone(),
                 dest: OffHeapTerm::detach(&dest),
-                after_ms: duration_ms(delay),
+                after_ms: duration_to_relative_ms(delay),
                 msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
                 wrapped,
                 ack: Some(ack),
