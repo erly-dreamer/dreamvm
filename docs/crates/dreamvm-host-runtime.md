@@ -151,10 +151,11 @@ sleep operations.
 
 `Vm::start` creates one local runtime and returns access to its `Node`.
 `VmConfig` can either lend an existing Tokio handle or let DREAM own a Tokio
-runtime. Both feature modes also configure the thread-home ceiling, VM-wide
-mailbox and signal-queue backstops, and shutdown deadline. The queue limits are
-off by default, preserving OTP's unbounded behavior. They are resilience bounds
-for one VM, not hostile-tenant isolation.
+runtime. Both feature modes configure the thread-home ceiling and shutdown
+deadline. The BEAM-capable configuration also exposes mailbox and signal-queue
+backstops for BEAM processes. Those limits are off by default,
+preserving OTP's unbounded behavior. They do not count deliveries already
+forwarded to native host channels and are not hostile-tenant isolation.
 
 The `beam` configuration additionally owns:
 
@@ -478,6 +479,13 @@ runtime remains the embedder's responsibility.
 
 ## Current limitations
 
+- The BEAM `VmConfig` queue backstops are enforced at BEAM process slots.
+  Native-only configuration does not expose them, and native async,
+  thread, gen_server, and runtime-host bridges use separate Rust channels whose
+  pending deliveries are absent from `ProcessSummary::message_queue_len`.
+  Per-process queue policy needs shared accounting across both stores before it
+  can promise one native mailbox limit. Rust-owned memory and off-scheduler work
+  are likewise outside BEAM heap and reduction accounting.
 - Host-runtime does not own distribution policy. `dreamvm-node` adds public
   named-node configuration above this crate and owns EPMD, listeners, peers,
   and distributed shutdown. Host-runtime does not configure peer seed lists,

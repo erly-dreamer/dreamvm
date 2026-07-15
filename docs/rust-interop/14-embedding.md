@@ -459,15 +459,17 @@ let vm = Vm::start_blocking(
 ```
 
 Both limits default to zero, which means unbounded and preserves ordinary OTP
-behavior. Reaching a non-zero mailbox limit exits the process with
+behavior. Reaching a non-zero mailbox limit exits the BEAM process with
 `{message_queue_overflow, Limit}`; reaching the signal limit exits it with
 `{signal_queue_overflow, Limit}`. Entries below the limit are not dropped or
 reordered.
 
-These settings apply to every process in one `Vm`. They are useful protection
-against accidental unbounded growth, but they do not isolate hostile code from
-the rest of the host process. Use an OS process or container when a security or
-crash boundary matters.
+These settings currently apply at BEAM process slots. They do not
+bound a native process home's Rust channel after the scheduler forwards a
+delivery, and they are not available in a native-only build. They are useful
+protection against accidental growth in BEAM mailboxes and signal queues, but
+they do not isolate hostile code from the rest of the host process. Use an OS
+process or container when a security or crash boundary matters.
 
 ## Shut down explicitly
 

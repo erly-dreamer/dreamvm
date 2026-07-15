@@ -380,7 +380,8 @@ same unified signal stream means an older fatal exit wins and the unfinished
 task replies `false`; a task-less code check returns `false` because there are
 no BEAM frames to inspect.
 
-The scheduler enforces these optional resilience bounds:
+At BEAM process slots, the scheduler enforces these optional
+resilience bounds:
 
 - `max_heap_size` follows the process heap policy and exits the process when the
   configured action requires it.
@@ -392,6 +393,8 @@ The scheduler enforces these optional resilience bounds:
 A zero queue cap disables the DREAM-specific bound. Caps never silently drop or
 reorder messages or signals. Termination follows the normal exit cascade so
 links, monitors, resource ownership, and reporting remain consistent.
+The native-only process kernel and native host bridge channels do not yet apply
+these queue caps; host-runtime records that API limitation.
 
 ## Shutdown
 

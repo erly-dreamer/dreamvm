@@ -285,14 +285,27 @@ Current quality-of-life candidates:
   host tasks. The daemon boots on the scheduler's final thread, and internal
   `AwaitMailbox` specialists can resume one short continuation before bytecode
   continues.
-- **Per-process resource policy.** The VM-wide message- and signal-queue caps
-  are useful node backstops, but the Rust SDK cannot assign different limits to
-  individual BEAM or native processes. Design one host-side spawn policy for
-  mailbox length, signal-queue length, memory, and scheduling budget, with
-  introspection and typed termination reasons. Keep the default OTP-compatible
-  and do not present in-process limits as a hostile-tenant sandbox. Avoid
-  inventing an OTP `process_flag` name that stock BEAM rejects; the Rust-owned
-  configuration boundary can be additive without changing pure-BEAM behavior.
+- **Per-process resource policy.** Close this in coherent layers:
+
+  - The VM-wide message- and signal-queue caps currently apply at BEAM process
+    slots. Native-only `VmConfig` does not expose them, and native async,
+    thread, and hosted-service bridges can move messages into unbounded Rust
+    channels that `ProcessSummary` does not count.
+  - First make pending-message and pending-signal accounting follow work across
+    the VM inbox and native bridge until the body receives it. Enforce and
+    introspect those counts in both feature modes. A process-specific limit may
+    tighten but not disable the VM backstop. Supervised restart must reapply the
+    policy, and overflow retains the existing typed exit reasons.
+  - Replace the queue-specific `VmConfig` builders with that narrow typed
+    process-limit configuration once the shared accounting exists. Keep the
+    thread-home ceiling as separate VM admission instead of collecting
+    unrelated settings in one policy object.
+  - Leave Rust-owned memory and scheduling budgets out until each process home
+    has real attribution and preemption semantics; a BEAM heap or reduction
+    count is not a Tokio or OS-thread budget. Defaults remain OTP-compatible,
+    and in-process limits are not a hostile-tenant sandbox. Do not invent an OTP
+    `process_flag` name that stock BEAM rejects; the Rust-owned spawn boundary
+    can be additive without changing pure-BEAM behavior.
 - **Distribution topology policy.** Named `Vm` instances and fixed local
   clusters already compose through the public SDK with explicit Tokio, EPMD,
   scheduler, listener, peer, and shutdown ownership. The next layer is dynamic

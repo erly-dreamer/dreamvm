@@ -48,8 +48,8 @@ max_message_queue_len = 100_000
 ```
 
 An absent value or `0` disables the cap. Any positive value `N` arms it. When
-an owner's mailbox reaches `N`, DREAM terminates that process at its next
-scheduler boundary with the trappable reason
+the mailbox of a BEAM process reaches `N`, DREAM terminates that
+process at its next scheduler boundary with the trappable reason
 `{message_queue_overflow, N}`. Normal process teardown handles links,
 monitors, ports, ETS tables, and other owned resources.
 
@@ -68,6 +68,13 @@ choice, not an OTP compatibility setting.
 yet expose a per-process override. Per-process and workload-class resource
 policy is tracked in the interop backlog rather than disguised as an OTP
 `process_flag` that stock BEAM does not recognize.
+
+The current check runs at BEAM process slots. Native process homes
+and hosted services forward VM inbox entries into separate Rust channels; the
+cap and `ProcessSummary::message_queue_len` do not include that forwarded
+backlog. Native-only `VmConfig` therefore does not expose this setting. A
+native process limit needs one count that follows a delivery across both stores
+instead of applying this check to only one of them.
 
 A message-count cap is useful for both on-heap and off-heap queues, but it is
 not a byte limit. On-heap byte growth is covered by `max_heap_size`; an

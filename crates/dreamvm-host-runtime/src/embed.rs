@@ -625,13 +625,16 @@ impl VmConfig {
 
     /// Set a VM-wide mailbox length backstop.
     ///
-    /// A non-zero `limit` terminates a process whose mailbox reaches the limit
-    /// with `{message_queue_overflow, Limit}` at its next scheduler boundary.
-    /// Zero, the default, leaves mailboxes unbounded and preserves ordinary OTP
-    /// behavior. Messages below the limit are neither dropped nor reordered.
+    /// A non-zero `limit` terminates a BEAM process whose mailbox reaches the
+    /// limit with `{message_queue_overflow, Limit}` at its next scheduler
+    /// boundary. Zero, the default, leaves mailboxes unbounded and preserves
+    /// ordinary OTP behavior. Messages below the limit are neither dropped nor
+    /// reordered.
     ///
-    /// This is a resilience bound for every process in this VM, not a hostile-
-    /// tenant isolation boundary.
+    /// This is a resilience bound for BEAM processes in this VM, not a
+    /// hostile-tenant isolation boundary. Native process homes and hosted
+    /// services currently forward deliveries into separate Rust channels that
+    /// this limit does not count.
     #[must_use]
     pub fn max_message_queue_len(mut self, limit: u64) -> Self {
         self.max_message_queue_len = limit;
@@ -640,14 +643,15 @@ impl VmConfig {
 
     /// Set a VM-wide in-transit signal-queue length backstop.
     ///
-    /// A non-zero `limit` terminates a process whose pending signal queue
+    /// A non-zero `limit` terminates a BEAM process whose pending signal queue
     /// reaches the limit with `{signal_queue_overflow, Limit}` at its next
     /// scheduler boundary. Zero, the default, leaves the queue unbounded and
     /// preserves ordinary OTP behavior. Signals below the limit are neither
     /// dropped nor reordered.
     ///
-    /// This is a resilience bound for every process in this VM, not a hostile-
-    /// tenant isolation boundary.
+    /// This is a resilience bound for BEAM processes in this VM, not a
+    /// hostile-tenant isolation boundary. Native process homes do not currently
+    /// apply this backstop.
     #[must_use]
     pub fn max_signal_queue_len(mut self, limit: u64) -> Self {
         self.max_signal_queue_len = limit;
