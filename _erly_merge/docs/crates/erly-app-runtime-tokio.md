@@ -61,27 +61,44 @@ Reference: `lib/kernel/src/application.erl`.
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+BIF coverage mirrors `erly-app-runtime`; the codec doc is the
+authority for the full list. See `docs/crates/erly-app-runtime.md`
+*Known gaps* and `docs/process/backlog.md` "BIF codec mutation
+gap." The `Status: ready` claim is in tension with these gaps.
+
+- **Mutation BIFs.** `application:load/1,2`, `unload/1`,
+  `start/1,2`, `stop/1`, `ensure_all_started/1,2,3`,
+  `ensure_started/1,2`, `takeover/2`, `permit/2`,
+  `set_env/1,2,3,4`, `unset_env/2,3`. Same module, same RPC
+  codec shape as the shipped query BIFs. A tool builder using
+  this client to query applications on a remote peer would expect
+  to `start` / `stop` them via the same client. No engineering
+  blocker.
+
 ### Out of domain
 
-- **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6),
-  same reason as the blocking sibling: the layer rule prevents this crate
-  (layer 5) from depending on the node crate (layer 7).
+- **Node-bound construction** -- lives on the node host
+  (`erly-node-tokio`) per ADR 0025, same reason as the blocking
+  sibling: the layer rule prevents this crate (layer 5) from
+  depending on the node crate (layer 7). The blocking sibling's
+  `Node::start_app_runtime_blocking` is shipped on
+  `erly-node-blocking`; the tokio counterpart is not yet on
+  `erly-node-tokio` (track there).
 - **Differential oracle** -- not applicable; this is an adapter-crate
   per ADR 0016 (adapter-crate oracle carve-out); the wire-format oracle
   is owned by `erly-app-runtime`.
 - **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
 - **TLS transport** -- out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
-- **Mutation BIFs** (`application:start/1,2`, `application:stop/1`, etc.) --
-  out of domain per the `erly-app-runtime` codec scope; this crate is
-  read-only, mirroring the blocking sibling.
+- **Blocking runtime** -- per ADR 0017 / ADR 0029 capability triplet
+  shape, the blocking surface lives in the sibling crate
+  `erly-app-runtime-blocking` (shipped). This crate is tokio-only by
+  design; the two siblings are separate crates with separate runtime
+  dependencies, not feature flags on one crate.
 - **Sans-io codec.** Encoders, decoders, typed shapes, typed key enums,
   and the codec error type all live in `erly-app-runtime`.
-
-### Deferred (with engineering reason)
-
-- **Blocking runtime** -- handled by the sibling crate `erly-app-runtime-blocking`
-  per ADR 0028. This crate is tokio-only.
 
 ## Definition of done for v0.1
 
@@ -99,13 +116,13 @@ Reference: `lib/kernel/src/application.erl`.
   the appropriate `AppRuntimeClientError` variant.
 - All five workspace gates green.
 - Scope-doc Status = `ready (v0.1)`, table row in `02-roadmap.md`
-  already reflects Wave 4 "Landed" status.
+  reflects the landed status.
 
 ## Trust model
 
 Inherits from `erly-erldist-tokio`'s peer model: the peer has
 presented a valid cookie at handshake time. Same posture as the
-rest of the phase-9.5 tokio family.
+rest of the live-node tokio family.
 
 ## Performance budget
 
@@ -138,7 +155,7 @@ The handle is movable across tasks when its adapter type satisfies
 the `A: Send + 'static` bound. The mutable adapter / RPC state lives
 inside the background `AsyncClient` driver task; all BIF methods take
 `&self`, so concurrent shared use is an `Arc<AppRuntimeClient<_>>`
-composition decision for consumers. Matches the rest of the phase-9.5
+composition decision for callers. Matches the rest of the live-node
 tokio family.
 
 ## Notes on design choices
@@ -157,7 +174,7 @@ tokio family.
   mutable RPC state. The tradeoff is `Arc` wrapping for true
   concurrent callers vs `&mut self`'s exclusive-borrow
   simplicity. Same design as `erly-supervisor-tokio` and the
-  rest of the phase-9.5 tokio family.
+  rest of the live-node tokio family.
 - **Error wrapping over flattening.** Same rationale as the
   blocking sibling: `AppRuntimeClientError` carries its own
   `BadRpc`, `UnexpectedReply`, and `DecodeKey` variants so
