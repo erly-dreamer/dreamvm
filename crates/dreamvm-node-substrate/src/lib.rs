@@ -53,8 +53,8 @@ pub use native_callback::{
 };
 pub use query::{
     BreakInfoKind, MemoryQueryAggregation, ProcessKillEntry, ProcessListQueryAggregation,
-    QueryError, QueryHandle, SubstrateQuery, query_break_info, query_kill_process,
-    query_process_killer_list,
+    QueryError, QueryHandle, SubstrateQuery, SystemInfoProcessStats, SystemInfoQueryAggregation,
+    SystemInfoShared, query_break_info, query_kill_process, query_process_killer_list,
 };
 
 /// Tag used to forward a distribution node-up event to the native

@@ -16,7 +16,10 @@ use dreamvm_node_substrate::{
     ReplyScope, SendDest, SubstrateQuery,
 };
 #[cfg(feature = "beam")]
-use dreamvm_node_substrate::{MemoryQueryAggregation, ProcessListQueryAggregation};
+use dreamvm_node_substrate::{
+    MemoryQueryAggregation, ProcessListQueryAggregation, SystemInfoQueryAggregation,
+    SystemInfoShared,
+};
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
     ExitReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, ProcessStatus, ProcessTable,
@@ -412,6 +415,39 @@ impl ProcessKernel {
         for (home, sender) in router.senders.iter().enumerate() {
             if sender
                 .send(SubstrateQuery::ProcessListPart {
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return None;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
+        None
+    }
+
+    /// Gather the process-owned portion of break-menu system info from every
+    /// scheduler while retaining one snapshot of the shared environment.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_system_info_query(
+        &self,
+        reply: std::sync::mpsc::Sender<String>,
+        shared: SystemInfoShared,
+    ) -> Option<(std::sync::mpsc::Sender<String>, SystemInfoShared)> {
+        let Some(router) = &self.query_router else {
+            return Some((reply, shared));
+        };
+        let aggregation = Arc::new(SystemInfoQueryAggregation::new(
+            router.senders.len(),
+            shared,
+            reply,
+        ));
+        for (home, sender) in router.senders.iter().enumerate() {
+            if sender
+                .send(SubstrateQuery::SystemInfoPart {
                     aggregation: Arc::clone(&aggregation),
                 })
                 .is_err()
@@ -976,6 +1012,9 @@ impl ProcessKernel {
                 }
                 SubstrateQuery::ProcessListPart { aggregation } => {
                     aggregation.contribute(Vec::new());
+                }
+                SubstrateQuery::SystemInfoPart { aggregation } => {
+                    aggregation.contribute(Default::default());
                 }
             }
         }

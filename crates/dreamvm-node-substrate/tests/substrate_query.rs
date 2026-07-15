@@ -38,6 +38,15 @@ use erly_symbols::Atom;
 
 const NODE: &str = "dream_query@localhost";
 
+fn break_info_value(rendered: &str, label: &str) -> u64 {
+    rendered
+        .lines()
+        .find_map(|line| line.strip_prefix(label))
+        .unwrap_or_else(|| panic!("missing {label} in break info:\n{rendered}"))
+        .parse()
+        .unwrap_or_else(|_| panic!("{label} is not an integer in break info:\n{rendered}"))
+}
+
 fn spawn_parked_receiver(scheduler: &mut Scheduler) -> erly_symbols::Pid {
     let module_name = scheduler
         .atom_table()
@@ -611,5 +620,83 @@ fn process_break_queries_do_not_return_partial_lists_after_sibling_shutdown() {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         ),
         "a stopped sibling must fail the killer list instead of returning a partial list"
+    );
+}
+
+#[test]
+fn system_info_sums_process_totals_without_multiplying_shared_state() {
+    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        2,
+        Arc::new(|pid| pid.id() as usize % 2),
+    );
+    let mut schedulers = set.into_schedulers();
+    schedulers[0]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    schedulers[1]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+
+    let first = schedulers[0].process_table().memory_stats();
+    let second = schedulers[1].process_table().memory_stats();
+    let shared_once = schedulers[0].render_break_info(BreakInfoKind::SystemInfo);
+
+    let (reply, reply_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::BreakInfo {
+            kind: BreakInfoKind::SystemInfo,
+            reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    schedulers[0].run_one();
+    schedulers[1].run_one();
+
+    let node_wide = reply_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the last scheduler contribution completes system info");
+    assert_eq!(
+        break_info_value(&node_wide, "Processes: "),
+        (first.process_count + second.process_count) as u64
+    );
+    assert_eq!(
+        break_info_value(&node_wide, "Process heap (words): "),
+        (first.total_heap_words + second.total_heap_words) as u64
+    );
+    for label in ["Atoms: ", "Modules: ", "ETS tables: ", "Code (words): "] {
+        assert_eq!(
+            break_info_value(&node_wide, label),
+            break_info_value(&shared_once, label),
+            "{label} comes from the shared environment and must appear exactly once"
+        );
+    }
+}
+
+#[test]
+fn system_info_does_not_return_partial_totals_after_sibling_shutdown() {
+    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
+    let mut schedulers = set.into_schedulers();
+    let stopped = schedulers.pop().expect("second scheduler");
+    drop(stopped);
+
+    let (reply, reply_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::BreakInfo {
+            kind: BreakInfoKind::SystemInfo,
+            reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    assert!(
+        matches!(
+            reply_rx.recv_timeout(Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "a stopped sibling must fail system info instead of returning partial process totals"
     );
 }

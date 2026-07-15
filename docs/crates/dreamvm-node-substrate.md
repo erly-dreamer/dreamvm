@@ -200,12 +200,12 @@ lifecycle policy do not belong in the substrate adapter.
 
 ## Current limitations
 
-- `BreakInfoKind::SystemInfo`, `DbTables`, and `PortInfo` still render on the
-  receiving scheduler. `SystemInfo` therefore has incomplete process totals in
-  a multi-scheduler VM, while the ETS and port views still need an explicit
-  ownership-aware node-wide strategy. Process info, `ProcessKillerList`, and
-  memory already gather one contribution from every scheduler; names use the
-  shared node registry, and `Nodes` reads shared connection state.
+- `BreakInfoKind::DbTables` and `PortInfo` still render on the receiving
+  scheduler and need an ownership-aware node-wide strategy. Process info,
+  process-killer, system-info process totals, and memory already gather one
+  contribution from every scheduler; system info snapshots shared environment
+  fields once, names use the shared node registry, and `Nodes` reads shared
+  connection state.
 These are implementation limits, not reasons to weaken BEAM-visible behavior.
 
 ## Validation

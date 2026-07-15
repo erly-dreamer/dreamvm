@@ -29,7 +29,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use dreamvm_node_substrate::{BreakInfoKind, ProcessKillEntry};
+use dreamvm_node_substrate::{
+    BreakInfoKind, ProcessKillEntry, SystemInfoProcessStats, SystemInfoShared,
+};
 
 use crate::Scheduler;
 
@@ -118,8 +120,13 @@ impl Scheduler {
     /// numbers are DREAM-native; the block is labelled as such so an operator is
     /// not misled into comparing them against C BEAM's allocator dump.
     fn render_break_system_info(&self) -> String {
+        self.break_system_info_shared()
+            .render(self.break_system_info_process_stats())
+    }
+
+    /// Snapshot fields backed by the environment shared by every scheduler.
+    pub(crate) fn break_system_info_shared(&self) -> SystemInfoShared {
         let atoms = self.env.atom_table.len() as u64;
-        let processes = self.kernel.table.iter_pids().count() as u64;
         let modules = self.module_size_set();
         let module_count = modules.len() as u64;
         let code_words: u64 = modules.iter().map(|(_, c, _)| *c).sum::<u64>() / 8;
@@ -130,25 +137,16 @@ impl Scheduler {
             .expect("ets registry lock poisoned")
             .ets_snapshot()
             .len() as u64;
-        let proc_heap_words: u64 = self
-            .kernel.table
-            .process_snapshot()
-            .iter()
-            .map(|s| s.stack_heap_words)
-            .sum();
+        SystemInfoShared::new(atoms, module_count, ets_tables, code_words)
+    }
 
-        let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "=system_info (DREAM-native; counts/sizes are DREAM's internals, not C BEAM's)"
-        );
-        let _ = writeln!(out, "Atoms: {atoms}");
-        let _ = writeln!(out, "Processes: {processes}");
-        let _ = writeln!(out, "Modules: {module_count}");
-        let _ = writeln!(out, "ETS tables: {ets_tables}");
-        let _ = writeln!(out, "Code (words): {code_words}");
-        let _ = writeln!(out, "Process heap (words): {proc_heap_words}");
-        out
+    /// Snapshot the fields owned by this scheduler's process table.
+    pub(crate) fn break_system_info_process_stats(&self) -> SystemInfoProcessStats {
+        let stats = self.kernel.table.memory_stats();
+        SystemInfoProcessStats {
+            process_count: stats.process_count as u64,
+            process_heap_words: stats.total_heap_words as u64,
+        }
     }
 
     /// Render one process in the `break.c::print_process_info` layout. Shared by

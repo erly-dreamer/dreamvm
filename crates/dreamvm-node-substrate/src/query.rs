@@ -39,6 +39,127 @@ pub struct ProcessListQueryAggregation {
     state: Mutex<ProcessListQueryAggregationState>,
 }
 
+/// Node-global fields in DREAM's `i` break-menu report.
+///
+/// Sibling schedulers share these stores through one environment, so the
+/// receiving scheduler snapshots them once instead of contributing one copy
+/// per scheduler.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct SystemInfoShared {
+    atoms: u64,
+    modules: u64,
+    ets_tables: u64,
+    code_words: u64,
+}
+
+impl SystemInfoShared {
+    /// Build the shared portion of a system-info report.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(atoms: u64, modules: u64, ets_tables: u64, code_words: u64) -> Self {
+        Self {
+            atoms,
+            modules,
+            ets_tables,
+            code_words,
+        }
+    }
+
+    /// Render the report after node-wide process totals have been gathered.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn render(self, processes: SystemInfoProcessStats) -> String {
+        format!(
+            "=system_info (DREAM-native; counts/sizes are DREAM's internals, not C BEAM's)\n\
+             Atoms: {}\n\
+             Processes: {}\n\
+             Modules: {}\n\
+             ETS tables: {}\n\
+             Code (words): {}\n\
+             Process heap (words): {}\n",
+            self.atoms,
+            processes.process_count,
+            self.modules,
+            self.ets_tables,
+            self.code_words,
+            processes.process_heap_words,
+        )
+    }
+}
+
+/// Scheduler-owned fields in DREAM's `i` break-menu report.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SystemInfoProcessStats {
+    /// Live processes resident in one scheduler's process table.
+    pub process_count: u64,
+    /// VM-tracked young and old heap words for those processes.
+    pub process_heap_words: u64,
+}
+
+/// Shared completion state for a node-wide system-info query.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct SystemInfoQueryAggregation {
+    state: Mutex<SystemInfoQueryAggregationState>,
+}
+
+#[derive(Debug)]
+struct SystemInfoQueryAggregationState {
+    remaining: usize,
+    shared: SystemInfoShared,
+    processes: SystemInfoProcessStats,
+    reply: Option<Sender<String>>,
+}
+
+impl SystemInfoQueryAggregation {
+    /// Start an aggregation with one process contribution per scheduler.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(scheduler_count: usize, shared: SystemInfoShared, reply: Sender<String>) -> Self {
+        debug_assert!(scheduler_count > 0);
+        Self {
+            state: Mutex::new(SystemInfoQueryAggregationState {
+                remaining: scheduler_count,
+                shared,
+                processes: SystemInfoProcessStats::default(),
+                reply: Some(reply),
+            }),
+        }
+    }
+
+    /// Add one scheduler's process totals and render after the final part.
+    #[doc(hidden)]
+    pub fn contribute(&self, part: SystemInfoProcessStats) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("system-info query aggregation poisoned");
+        if state.reply.is_none() || state.remaining == 0 {
+            return;
+        }
+        state.processes.process_count += part.process_count;
+        state.processes.process_heap_words += part.process_heap_words;
+        state.remaining -= 1;
+        if state.remaining == 0
+            && let Some(reply) = state.reply.take()
+        {
+            let _ = reply.send(state.shared.render(state.processes));
+        }
+    }
+
+    /// Abort the aggregate when any scheduler can no longer accept its part.
+    #[doc(hidden)]
+    pub fn fail(&self) {
+        self.state
+            .lock()
+            .expect("system-info query aggregation poisoned")
+            .reply
+            .take();
+    }
+}
+
 #[derive(Debug)]
 struct ProcessListQueryAggregationState {
     remaining: usize,
@@ -344,8 +465,9 @@ pub enum SubstrateQuery {
     /// scheduler reads the requested process-table, code-server, or ETS state
     /// and replies with text in the OTP `break.c` layout. `ProcInfo` gathers a
     /// structured contribution from every scheduler before rendering the
-    /// node-wide result. Unlike the liveness reads, this carries no pid/name;
-    /// `kind` selects the dump. See [`query_break_info`].
+    /// node-wide result, as does `SystemInfo` for its scheduler-owned process
+    /// totals. Unlike the liveness reads, this carries no pid/name; `kind`
+    /// selects the dump. See [`query_break_info`].
     BreakInfo {
         /// Which state dump to render.
         kind: BreakInfoKind,
@@ -377,6 +499,13 @@ pub enum SubstrateQuery {
     ProcessListPart {
         /// Shared aggregate completed by the last scheduler to contribute.
         aggregation: Arc<ProcessListQueryAggregation>,
+    },
+
+    /// One scheduler's process contribution to node-wide system info.
+    #[doc(hidden)]
+    SystemInfoPart {
+        /// Shared aggregate completed by the last scheduler to contribute.
+        aggregation: Arc<SystemInfoQueryAggregation>,
     },
 
     /// Deliver a `kill` exit signal to `pid` (the `k` sub-loop's kill action).
@@ -456,6 +585,7 @@ impl SubstrateQuery {
             | Self::BreakInfo { .. }
             | Self::ProcessKillerList { .. }
             | Self::ProcessListPart { .. }
+            | Self::SystemInfoPart { .. }
             | Self::Registered { .. }
             | Self::Nodes { .. }
             | Self::Memory { .. }

@@ -2321,6 +2321,17 @@ impl Scheduler {
                     let _ = reply.send(self.render_break_info(kind));
                 }
             }
+            SubstrateQuery::BreakInfo {
+                kind: BreakInfoKind::SystemInfo,
+                reply,
+            } => {
+                let shared = self.break_system_info_shared();
+                if let Some((reply, shared)) =
+                    self.kernel.fanout_system_info_query(reply, shared)
+                {
+                    let _ = reply.send(shared.render(self.break_system_info_process_stats()));
+                }
+            }
             SubstrateQuery::BreakInfo { kind, reply } => {
                 // The break-menu state dumps (`p`/`i`/`l`/`d`/`D`/`o`): the
                 // SIGINT handler cannot reach the live tables, so it round-
@@ -2346,6 +2357,9 @@ impl Scheduler {
             }
             SubstrateQuery::ProcessListPart { aggregation } => {
                 aggregation.contribute(self.render_break_process_entries());
+            }
+            SubstrateQuery::SystemInfoPart { aggregation } => {
+                aggregation.contribute(self.break_system_info_process_stats());
             }
             SubstrateQuery::KillProcess { pid, reply } => {
                 // `k` sub-loop kill action: deliver an untrappable `kill`
