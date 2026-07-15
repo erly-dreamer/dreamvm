@@ -170,6 +170,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `start_application` uses OTP's `application:ensure_all_started/1`, so declared
 dependencies start first. Repeated calls retain the first requested order.
 
+The checked [embedded Elixir example](../../examples/embedded-elixir/) takes
+this filesystem-backed development path through a complete application. It
+compiles the same Elixir module twice, calls a typed Rust service from both
+generations, and runs with either a DREAM-owned or host-lent Tokio runtime.
+
 When a host already receives an `ERL_LIBS` environment value,
 `DreamConfig::erl_libs` can parse that platform-separated string. Prefer the
 typed path builders in ordinary Rust code.
@@ -364,8 +369,9 @@ Multiple VMs may borrow the same handle; stopping one leaves the runtime and
 the other VMs running.
 
 The checked [Tokio-host example](../../examples/tokio-host/) adds a typed
-service and awaited call to this lifecycle. Its test runs the complete path
-against a native-only VM.
+service and awaited call to this lifecycle against a native-only VM. The
+[embedded Elixir example](../../examples/embedded-elixir/) checks the same
+ownership choice while the VM boots Elixir and reloads live code.
 
 ## Run multiple local VMs
 

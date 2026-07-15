@@ -501,6 +501,8 @@ fn cmd_preflight() -> Result<(), String> {
                 "--deny-lints",
                 "examples/embedded-rules/src",
                 "examples/embedded-rules/tests",
+                "examples/embedded-elixir/src",
+                "examples/embedded-elixir/tests",
                 "examples/interop-testing/src",
                 "examples/interop-testing/tests",
                 "examples/native-counter/src",
@@ -819,6 +821,11 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             "embedded-rules",
             "dreamvm-embedded-rules-example",
             embedded_rules,
+        ),
+        (
+            "embedded-elixir",
+            "dreamvm-embedded-elixir-example",
+            native_with_tokio.clone(),
         ),
         (
             "process-homes",

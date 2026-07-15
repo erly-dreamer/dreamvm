@@ -7,6 +7,7 @@ example.
 
 - [Run the native counter example](../examples/native-counter/)
 - [Embed DREAM in a Tokio application](../examples/tokio-host/)
+- [Boot and reload Elixir from Rust](../examples/embedded-elixir/)
 - [Choose a Rust process home](../examples/process-homes/)
 - [Embed a BEAM application in a Rust binary](../examples/embedded-rules/)
 - [Write a BEAM-callable Rust extension](../examples/native-extension/)

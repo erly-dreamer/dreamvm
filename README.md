@@ -86,6 +86,11 @@ small Erlang application in a Rust-owned binary, then demonstrates typed calls
 in both directions between Rust and Erlang. Its clean-copy test runs without
 loose application files or Erlang installed at runtime.
 
+The [embedded Elixir example](examples/embedded-elixir/) covers the live
+development path: a Rust application boots Elixir, defines and reloads a
+module, and lets that module call a typed Rust service. Its test runs with both
+a DREAM-owned Tokio runtime and a runtime lent by the host.
+
 The [native extension example](examples/native-extension/) shows the other
 BEAM-facing Rust shape: short `#[bif]` functions share state through an opaque
 `#[resource]` handle and read live OTP application configuration.

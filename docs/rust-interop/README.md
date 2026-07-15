@@ -31,6 +31,9 @@ Choose the example closest to the application you are building:
 - [Embedded rules](../../examples/embedded-rules/) compiles and packages an
   Erlang application during the Rust build, then uses a generated typed import
   to call a module which calls a typed Rust service in the same VM.
+- [Embedded Elixir](../../examples/embedded-elixir/) boots Elixir from a Rust
+  application, reloads a module, and calls a typed Rust service with both
+  DREAM-owned and host-lent Tokio runtimes.
 - [Native extension](../../examples/native-extension/) defines BEAM-callable
   Rust functions, keeps shared state in a resource, and reads live OTP
   application configuration.
@@ -68,8 +71,9 @@ therefore remains additive if another dependency requests the full VM.
   service fits into BEAM protocols, tests, and supervision trees.
 - [Embedding DREAM](14-embedding.md) covers VM ownership, runtime contents,
   Tokio integration, multiple local VMs, and shutdown. The checked
-  [Tokio-host example](../../examples/tokio-host/) provides the complete async
-  application path.
+  [embedded Elixir](../../examples/embedded-elixir/) and
+  [Tokio-host](../../examples/tokio-host/) examples provide the BEAM-capable
+  and Rust-only async application paths.
 - [Building a mixed application](07-assembly.md) covers `dreamvm build`, native
   crates, Mix/rebar3/Gleam projects, runtime profiles, and application startup.
 - [Terms and codecs](02-terms-and-codec.md), [messaging](04-messaging.md), and
