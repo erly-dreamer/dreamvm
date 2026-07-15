@@ -50,10 +50,17 @@ pub struct ConnectOptions {
 }
 
 pub enum AliveResolution { Decline, Replace }
+
+/// Error returned by an async wait-pending resolver.
+pub type WaitPendingError = Box<dyn Error + Send + Sync + 'static>;
+
 pub type WaitPendingResolver = Arc<
-    dyn Fn(NodeName) -> Pin<Box<dyn Future<Output = Result<(), Box<dyn Error + Send + Sync>>> + Send>>
+    dyn Fn(NodeName) -> Pin<Box<dyn Future<Output = Result<(), WaitPendingError>> + Send>>
     + Send + Sync,
 >;
+
+/// Assigns a concrete node identity to an inbound dynamic-name peer.
+pub type DynamicNameAssigner = Arc<dyn Fn(&str) -> Option<(NodeName, u32)> + Send + Sync>;
 
 pub async fn connect(
     local: &HandshakeIdentity,
@@ -86,6 +93,13 @@ impl DistConnection {
     pub fn set_traffic_observer(&mut self, observer: Arc<dyn TrafficObserver>);
     pub fn clear_traffic_observer(&mut self);
     pub fn pending_write_bytes(&self) -> usize;
+
+    /// Encode and queue a message without flushing (accumulating-producer seam).
+    pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), DistTokioError>;
+
+    /// Non-blocking partial flush; returns bytes drained from the write buffer.
+    pub fn try_flush(&mut self) -> Result<usize, DistTokioError>;
+
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
     pub fn stats(&self) -> DistConnectionStats;
     pub async fn health_check(&mut self) -> Result<(), DistTokioError>;
@@ -322,18 +336,20 @@ nothing to cover here that isn't already covered there.
 - Budget: connect latency dominated by TCP round-trips and handshake
   (not by this adapter); the async layer adds negligible overhead
   over the raw socket. Idle: zero CPU (parked at the read future).
-- Benchmarks: deferred per ADR 0015. No benchmark has been earned
-  yet: the crate ships as a foundational async I/O wrapper with no
-  performance-sensitive caller workloads identified. Trigger:
-  a caller reports that handshake latency or post-handshake
-  message throughput is a measurable bottleneck in a real workload.
+- Benchmarks: deferred per ADR 0015. A meaningful budget number
+  requires a representative caller workload; the crate ships as a
+  foundational async I/O wrapper with no performance-sensitive
+  caller workload identified. A synthetic microbenchmark from the
+  test harness would not be an honest budget.
 
 ## Runtime stance
 
 Tokio multi-thread runtime. `AsyncAdapter` futures are
-`Send`-bounded. Callers wanting single-threaded async use
-the future `erly-erldist-tokio-local` sibling (deferred --
-no caller yet, but trait machinery supports it).
+`Send`-bounded. Callers wanting single-threaded async use a
+future `erly-erldist-tokio-local` sibling: the trait machinery
+(`LocalAsyncAdapter` in `erly-erldist`) supports an `Rc`-based
+impl, which would be a separate crate with a different `Send`
+bound and runtime model.
 
 MSRV per the workspace pin (1.75+ per ADR 0028).
 
@@ -356,10 +372,10 @@ Dev-only:
 
 1. **`erly-erldist-tokio-local` for `LocalAsyncAdapter`**:
    serves Pattern G / per-core callers. Same crate shape
-   with `Rc` instead of `Arc`. Trigger: a caller surfaces
-   the need. Currently shipped is `LocalAsyncAdapter`-as-
-   trait in `erly-erldist`; a concrete impl lands when
-   needed.
+   with `Rc` instead of `Arc`. The trait exists in
+   `erly-erldist`; a concrete `Rc`-based impl is speculative
+   ergonomics whose shape depends on the thread-per-core
+   caller's ownership model.
 
 ## Notes on shape
 
