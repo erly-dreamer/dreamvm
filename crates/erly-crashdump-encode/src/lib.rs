@@ -95,7 +95,7 @@ use erly_symbols::{MonitorTarget, Pid, Port};
 /// Encode a [`CrashDump`] to the OTP `erl_crash.dump` text format.
 ///
 /// The output opens with the source dump's `=erl_crash_dump:<version>`
-/// header line and ends with the `=end` marker whenever the source dump
+/// header line and ends with the `=end` marker when the source dump
 /// is not flagged truncated; a truncated dump is rendered without
 /// `=end` so the round-trip preserves the truncation bit
 /// ([`CrashDump::is_truncated`]).
@@ -681,13 +681,20 @@ fn port_flag_token(flag: PortFlag) -> &'static str {
 }
 
 /// Encode raw bytes as a `=binary:<HexAddr>` section body line
-/// (`<hex_size>:<base64>`), the shape
-/// [`erly_crashdump`]'s binary decoder expects. Exposed for hosts that
-/// emit refc-binary contents alongside the summary sections.
+/// (`<hex_size>:<base64>`), the shape [`erly_crashdump`]'s binary
+/// decoder expects. Use this when emitting refc-binary contents
+/// alongside the summary sections.
 ///
-/// `erts/emulator/beam/erl_process_dump.c` writes the size in hex and
-/// the payload as base64; the reader's `decode_binary_body` reads
-/// `u64::from_str_radix(.., 16)` + STANDARD base64.
+/// The size is written in hexadecimal and the payload in standard
+/// base64.
+///
+/// # Examples
+///
+/// ```
+/// let line = erly_crashdump_encode::encode_binary_body(b"hello");
+/// // 5 bytes -> hex "5", then standard base64 of the payload.
+/// assert_eq!(line, "5:aGVsbG8=");
+/// ```
 pub fn encode_binary_body(bytes: &[u8]) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     format!("{:x}:{}", bytes.len(), b64)
