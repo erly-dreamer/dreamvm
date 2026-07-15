@@ -1,10 +1,11 @@
-//! Path selection logic for `erly-cover-blocking`.
+//! Path selection for `erly-cover-blocking`.
 //!
-//! `CoverPath::Auto` resolves at `begin()` via [`resolve_path`] according
-//! to the 6-step rules in `docs/crates/erly-cover-blocking.md`.
-//!
-//! Chunk B c2: `FormPatch` is fully operational for `Function`,
-//! `FunctionCounters`, `Line`, `LineCounters`, and `Branch` modes.
+//! [`CoverPath::Auto`] resolves at `begin()` via [`resolve_path`]: it probes
+//! `code:coverage_support/0` on the peer and picks `Native` when supported and
+//! the requested mode allows, otherwise `FormPatch`. Both paths are
+//! operational for `Function`, `FunctionCounters`, `Line`, and `LineCounters`
+//! modes; `Branch` resolves to `FormPatch` (the native path has no branch
+//! hook).
 
 use crate::error::CoverClientError;
 use crate::types::{CoverPath, CoverageMode};
@@ -16,13 +17,13 @@ use crate::types::{CoverPath, CoverageMode};
 ///   calling this for `Auto`, and may pass `false` if they skip the probe).
 /// - `mode`: the coverage mode the consumer requested.
 ///
-/// Follows the 6-step rules from the scope doc:
+/// Resolution rules:
 ///
 /// 1. `Auto` + `coverage_support = true` + mode in {Function, FunctionCounters,
 ///    Line, LineCounters} -> prefer **Native**.
 /// 2. `Auto` (or resolved `Native`) + mode is `Line` / `LineCounters` ->
 ///    `Native` (no per-module line-coverage check here; that gate is at
-///    snapshot time per the "best-effort" semantics).
+///    snapshot time per the best-effort semantics).
 /// 3. `Auto` + mode is `Branch` -> **FormPatch**.
 /// 4. `Auto` + mode is `Line` / `LineCounters` + coverage_support = false ->
 ///    **FormPatch** (EveryLine instrumentation handles per-line bumps).

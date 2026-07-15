@@ -1,9 +1,9 @@
-//! Cluster-wide coverage session (`ClusterCoverSession`).
+//! Cluster-wide coverage session ([`ClusterCoverSession`]).
 //!
-//! Wraps a `Pool<A>` and drives per-peer coverage instrumentation, survey,
-//! and cleanup. Uses the pool's `fan_out` primitive directly. Per-peer Rpc
-//! state machines live on the pool's worker threads (ADR 0030 thread-per-peer);
-//! this session owns only the per-peer coverage metadata (`PeerCoverState`).
+//! Wraps a [`Pool<A>`] and drives per-peer coverage instrumentation, survey,
+//! and cleanup via the pool's `fan_out` primitive. Per-peer RPC state
+//! machines live on the pool's worker threads; this session owns only the
+//! per-peer coverage metadata.
 
 use std::collections::HashMap;
 use std::fmt;

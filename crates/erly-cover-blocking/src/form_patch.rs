@@ -1,4 +1,4 @@
-//! Form-patch instrumentation path (chunk B).
+//! Form-patch instrumentation path.
 //!
 //! Flow per module:
 //!
@@ -10,7 +10,8 @@
 //! 3. `erly_erl_ast::parse_forms(forms_term)` -> `Module`.
 //! 4. Run `erly-erl-rewrite` `Instrument` pass with a `Custom` bump closure ->
 //!    instrumented `Module`. The closure records a site->location table.
-//! 5. `erly_erl_ast::print_module(&module)` -> Erlang source `String` (round-trip faithful).
+//! 5. `erly_erl_ast::print_module(&module)` -> Erlang source `String` (round-trips
+//!    the instrumented AST back to source).
 //! 6. RPC `erly_companion:cover_instrument(Module, Source::binary, NumSites)` ->
 //!    `{ok, Module}` | `{error, Reason}`.
 //!

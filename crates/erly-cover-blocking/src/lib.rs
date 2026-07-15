@@ -1,37 +1,120 @@
-//! `erly-cover-blocking` -- blocking runtime control plane for BEAM coverage.
+//! Drive BEAM code coverage from Rust: install instrumentation on a peer,
+//! snapshot counters, reset, and tear down cleanly.
 //!
-//! Points a Rust-side tool at a connected BEAM peer (or a pool of peers) and
-//! asks "what code is executing right now?"; handles instrumentation install,
-//! counter survey, lifecycle, and cleanup.
+//! The crate wraps OTP's coverage BIFs and a source-rewriting form-patch
+//! pipeline behind a single session handle, so a Rust tool can ask "what code
+//! ran on this node?" and get typed coverage data back without hand-assembling
+//! RPC envelopes or managing peer-side cleanup.
 //!
-//! Two instrumentation paths sit underneath the same [`CoverSession`] handle:
+//! ## Quick start
 //!
-//! - **Native path** (OTP 27+): wraps `code:set_coverage_mode/1`,
-//!   `code:get_coverage/2`, `code:reset_coverage/1`, and
-//!   `code:coverage_support/0` via `erly-rpc`. No module recompilation.
-//!   Supports `Function`, `FunctionCounters`, `Line`, `LineCounters` modes.
+//! The session borrows a caller-owned transport (`Rpc` plus an
+//! `Adapter`), so the caller is responsible for opening it first.
+//! `CoverSession::begin` is generic over the adapter, so any
+//! `erly_erldist::Adapter` (blocking TCP, TLS, a pool worker, ...) plugs in.
 //!
-//! - **Form-patch path** (OTP 26+ / Elixir): reads `Dbgi` forms via
-//!   `erly-beam-format` + `erly-erl-ast`, runs them through
-//!   `erly-erl-rewrite`'s `Instrument` pass, recompiles via
-//!   `compile:forms/2`, and hot-loads the instrumented module via the
-//!   `erly_companion` helper. Supports all modes including `Branch`.
+//! ```no_run
+//! use erly_cover_blocking::{
+//!     CoverClientError, CoverConfig, CoverPath, CoverageMode, CoverSession,
+//! };
+//! use erly_erldist::Adapter;
+//! use erly_rpc::{LocalCaller, Rpc};
+//! use erly_symbols::NodeName;
+//! use std::num::NonZeroU32;
+//! use std::time::Duration;
 //!
-//! [`CoverPath::Auto`] falls back to form-patch when native is unavailable or
-//! the requested mode requires it (e.g. `Branch`, Elixir line coverage).
+//! fn run<A: Adapter>(rpc: &mut Rpc, adapter: &mut A) -> Result<(), CoverClientError> {
+//!     let timeout = Duration::from_secs(5);
+//!     let config = CoverConfig {
+//!         path: CoverPath::Auto,
+//!         mode: CoverageMode::Function,
+//!         ..CoverConfig::default()
+//!     };
 //!
-//! **Chunk A / chunk B:** The native path is fully operational in this release.
-//! The form-patch path is scaffolded; method bodies return
-//! [`CoverClientError::FormPatchDeferred`] until chunk B lands the companion
-//! extension and implements the rewrite + reload pipeline.
+//!     let mut session = CoverSession::begin(rpc, adapter, config, timeout)?;
+//!     let snapshot = session.snapshot(timeout)?;
+//!     for module in &snapshot.modules {
+//!         eprintln!("{}: {} functions", module.module.as_str(), module.functions.len());
+//!     }
+//!     session.end(timeout)?;
+//!     Ok(())
+//! }
 //!
-//! Layer 7 per `crates/xtask/src/main.rs::layer_map`. Lifecycle-oriented
-//! single crate per ADR 0017 "phase-9.5 crates whose value-add is lifecycle
-//! stay single-crate." The BIF codec lives in `erly-cover` (sans-io); the
-//! value-add here is composition + lifecycle.
+//! // Construct the transport the same way you would for any other dist client:
+//! // a LocalCaller carrying the EPMD-negotiated node name + creation, plus an
+//! // Adapter opened against the peer (e.g. erly_erldist_blocking::DistConnection).
+//! # fn _wire(rpc: &mut Rpc) {
+//! let _local = LocalCaller::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     NonZeroU32::new(1).unwrap(),
+//! );
+//! // let mut rpc = Rpc::new(_local, true);
+//! // let mut adapter: DistConnection = DistConnection::connect(...);
+//! // run(&mut rpc, &mut adapter)
+//! # }
+//! ```
 //!
-//! See `docs/crates/erly-cover-blocking.md` for scope, path selection logic,
-//! behavioural guarantees, and design notes.
+//! ## Background
+//!
+//! OTP ships two ways to measure which code ran. The **native** path (OTP 27+)
+//! flips a flag in the VM and reads per-function or per-line counters back via
+//! `code:get_coverage/2`; no module is recompiled, so it is cheap but limited
+//! to `Function`, `FunctionCounters`, `Line`, and `LineCounters` granularity.
+//! The **form-patch** path works on OTP 26+ and Elixir modules: it reads a
+//! module's debug-info forms, inserts `counters:add` calls via the
+//! `erly-erl-rewrite` `Instrument` pass, recompiles, and hot-loads the
+//! instrumented module through an `erly_companion` helper on the peer. It also
+//! covers `Branch` mode, which the native path has no hook for.
+//!
+//! [`CoverPath::Auto`] probes `code:coverage_support/0` and prefers native when
+//! it is available, falling back to form-patch when the peer is older, the
+//! requested mode needs it (e.g. `Branch`), or native line coverage is
+//! unavailable.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! driving `cover`/`code:set_coverage_mode` from a script, except the counters
+//! come back as typed [`CoverageSnapshot`] values and peer-side cleanup
+//! (uncovering modules, dropping counter arrays) runs on `end()` or
+//! best-effort on `Drop`.
+//!
+//! ## Main entry points
+//!
+//! - [`CoverSession`] - a single-peer session. Construct via
+//!   [`CoverSession::begin`], which borrows a caller-owned `Rpc` and
+//!   `Adapter`, resolves the path, installs the anchor, and instruments the
+//!   filtered module set.
+//! - [`ClusterCoverSession`] - the cluster-wide variant; fans the same
+//!   lifecycle out over every healthy peer in a `Pool`.
+//! - [`CoverageWatcher`] - interval-driven snapshots from a [`CoverSession`].
+//! - [`CoverConfig`] - path, mode, anchor policy, and module filter.
+//! - [`CoverClientError`] - the error surface; `BadRpc`, `NotCovered`, and
+//!   `UnexpectedReply` carry the offending term for diagnostics.
+//!
+//! The coverage data model ([`CoverageSnapshot`] and its sub-types) is re-
+//! exported from [`erly_cover_types`] so renderers and analyzers can consume
+//! it without pulling in the live stack.
+//!
+//! ## Related crates
+//!
+//! - `erly-cover-tokio` - the async sibling. Same session shape, driven over a
+//!   tokio adapter.
+//! - `erly-cover-types` - the coverage data model shared by the live clients
+//!   and offline renderers.
+//! - `erly-cover` - a read-only parser for `.coverdata` files exported by
+//!   OTP's `cover:export`. Use it to read previously captured coverage
+//!   instead of driving a live session.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Blocking. The session does not own a transport: it borrows an `Rpc` and an
+//! `Adapter` for its lifetime, so the caller retains ownership and can reuse
+//! them after `end()` completes. Each method call blocks until the reply
+//! arrives or the configured timeout expires.
+//!
+//! The form-patch path needs the `erly_companion` helper loaded on the peer to
+//! compile and hot-load instrumented modules; the native path needs OTP 27+.
+//! Set [`CoverConfig::companion_required_for_form_patch`] to fail fast when the
+//! companion is absent rather than discovering it mid-instrumentation.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

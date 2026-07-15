@@ -63,9 +63,9 @@ pub fn is_stdlib_module(module: &Atom) -> bool {
 /// user filter choice -- instrumenting them breaks the cover server itself
 /// (counter feedback loop, instrumentation machinery owner, etc.).
 ///
-/// Currently: `cover_` prefix (matches `cover_server` and any future
-/// cover-side helpers). Does NOT include general stdlib apps; that is
-/// `is_stdlib_module`'s job (used only for `ModuleFilter::All`).
+/// Matches the `cover_` prefix (`cover_server` and any cover-side helpers).
+/// Does NOT include general stdlib apps; that is [`is_stdlib_module`]'s job
+/// (used only for `ModuleFilter::All`).
 pub fn is_instrumentation_invariant_skip(module: &Atom) -> bool {
     module.as_str().starts_with("cover_")
 }

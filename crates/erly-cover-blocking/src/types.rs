@@ -60,7 +60,8 @@ pub enum AnchorPolicy {
 #[derive(Debug, Clone)]
 pub enum ModuleFilter {
     /// All currently-loaded user modules, skipping kernel / stdlib / cover
-    /// machinery. See `crate::native::STDLIB_SKIP_SET` for the full list.
+    /// machinery (the OTP applications that, if instrumented, can feed counter
+    /// loops or break the instrumentation itself).
     All,
     /// Instrument exactly these modules.
     Include(Vec<Atom>),

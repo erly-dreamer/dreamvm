@@ -1,7 +1,8 @@
 //! Error type for `erly-cover-blocking`.
 //!
-//! The canonical [`TermDescription`] type is re-exported from `erly-etf`
-//! per the project-level pitfall note -- no local redefinition.
+//! [`TermDescription`] is re-exported from `erly-etf` so consumers can name the
+//! type behind [`CoverClientError::UnexpectedReply`] without a direct
+//! `erly-etf` dependency.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -63,8 +64,7 @@ pub enum CoverClientError {
     /// Adapter-level transport failure.
     ///
     /// The typed source is boxed and preserved so consumers can downcast or
-    /// walk the source chain. Previously stringified; widened to keep the
-    /// chain intact.
+    /// walk the source chain.
     #[error("adapter error: {source}")]
     Adapter {
         /// The typed adapter error.
@@ -83,16 +83,16 @@ pub enum CoverClientError {
     SpawnNotNegotiated(#[source] erly_rpc::SpawnNotNegotiated),
 
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope
-    /// that does not map to a special cover outcome.
+    /// that does not map to a cover-specific outcome.
     ///
     /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
     /// shape (`rpc.erl::execute_call/3`). The full reason term is preserved so
-    /// consumers can write cross-capability retry logic against the uniform
-    /// top-level `BadRpc` convention. The special cover badrpc shapes
-    /// (`coverage_support/0` undef -> [`CoverClientError::CoverageSupportUndef`],
-    /// `get_coverage/2` badarg -> [`CoverClientError::NotCovered`],
-    /// `elixir_erl` undef -> [`CoverClientError::InstrumentationFailed`]) are
-    /// discriminated before this catch-all and keep their dedicated variants.
+    /// consumers can retry or report against a uniform top-level shape. The
+    /// cover-specific badrpc envelopes (`coverage_support/0` undef ->
+    /// [`CoverClientError::CoverageSupportUndef`], `get_coverage/2` badarg ->
+    /// [`CoverClientError::NotCovered`], `elixir_erl` undef ->
+    /// [`CoverClientError::InstrumentationFailed`]) are surfaced as their
+    /// dedicated variants before this catch-all fires.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call that returned the badrpc envelope.
@@ -114,9 +114,8 @@ pub enum CoverClientError {
     /// Per-peer cluster-session error surfaced from the fan-out layer.
     ///
     /// The typed source is boxed so consumers can downcast or walk the source
-    /// chain. The boxing sidesteps the `SessionError<E>: Error only when
-    /// E: Error` bound; the concrete `E` is captured at the call site where
-    /// it is known to satisfy `Error + Send + Sync`.
+    /// chain; the concrete per-peer error type is captured at the call site
+    /// where it is known to satisfy `Error + Send + Sync`.
     #[error("cluster session error: {source}")]
     Cluster {
         /// The typed cluster error.
@@ -140,20 +139,18 @@ pub enum CoverClientError {
         module: Atom,
     },
 
-    /// The form-patch path has not been implemented yet (chunk B). Returned
-    /// when `CoverPath::FormPatch` (or `Auto` resolving to `FormPatch`) is
-    /// selected in chunk A.
-    #[error("form-patch path deferred to chunk B: {reason}")]
+    /// The form-patch instrumentation path is unavailable for the requested
+    /// mode or peer.
+    #[error("form-patch path unavailable: {reason}")]
     FormPatchDeferred {
         /// Static description of why form-patch was needed but not available.
         reason: &'static str,
     },
 
     /// `code:coverage_support/0` is not exported on the peer, indicating the
-    /// peer runs an OTP version older than 27. The minimum supported peer OTP
-    /// version for the native path is 27.0 (see `mise.toml`). Surfaced via a
+    /// peer runs an OTP version older than 27. Surfaced via a
     /// `{badrpc, {'EXIT', {undef, _}}}` reply. Callers should inspect the peer
-    /// version or switch to `CoverPath::FormPatch`.
+    /// version or switch to [`CoverPath::FormPatch`].
     #[error(
         "code:coverage_support/0 is undefined on peer (OTP < 27?); \
          native path requires OTP 27+"

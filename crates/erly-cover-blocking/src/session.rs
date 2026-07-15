@@ -130,12 +130,11 @@ fn resolve_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
 
 /// Build the `args` term for `erly_companion:cleanup_anchor/2`.
 ///
-/// Used by `CoverSession::end` (and `Drop`) to manually reconstruct the
-/// cleanup_now RPC from the stashed `(anchor_pid, action_count)`. Cross-crate
-/// use of `erly_anchor::args_cleanup_anchor` is intentional: stashing only
-/// the pid + count (not the `Anchor` handle) avoids lifetime co-ownership
-/// between the anchor and the session, while still allowing a proper
-/// cleanup_now call with the scaled reply timeout.
+/// Used by `CoverSession::end` (and `Drop`) to reconstruct the cleanup_now
+/// RPC from the stashed `(anchor_pid, action_count)`. Stashing only the pid
+/// and count (rather than the `Anchor` handle) keeps the anchor and session
+/// lifetimes decoupled while still allowing a cleanup_now call with the scaled
+/// reply timeout.
 fn args_cleanup_anchor_term(pid: &Pid, action_count: usize) -> Result<Term, CoverClientError> {
     erly_anchor::args_cleanup_anchor(pid, action_count).map_err(CoverClientError::from)
 }
