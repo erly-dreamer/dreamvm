@@ -143,10 +143,11 @@ parse, `Some(Err(_))` carrying the typed sibling error. The raw
 byte slices remain public for callers that want to parse
 differently or feed the bytes elsewhere.
 
-`sys.config` and `vm.args` parsing is **not in v0.1** -- those
-entries surface as raw byte slices (`sys.config` is an Erlang
-proplist file, `vm.args` is line-based shell-style args; each is a
-separate parser -- see Out of scope / Deferred).
+`sys.config` and `vm.args` parsing is surfaced as raw byte
+slices (`sys.config` is an Erlang proplist file, `vm.args` is
+line-based shell-style args). The typed parser for both,
+`erly-config`, exists as a sibling; wiring typed accessors
+here is a small follow-up (see Known gaps).
 
 ### The `RELEASES` registry surface
 
@@ -184,14 +185,14 @@ vsn, erts_vsn, libs, status})` (`release_handler.erl:285`).
 `write_releases` is the single-node `do_write_release/3` path (a
 plain overwrite). `write_releases_atomic` reproduces the local
 steps of the master-node `write_releases_m/3`
-(`release_handler.erl:2596`): back up the current `RELEASES`,
+(`release_handler.erl:2620`): back up the current `RELEASES`,
 stage the new content in `RELEASES.change`, `rename` it over
 `RELEASES` (the atomic commit on POSIX), then remove the backup;
 a failure before the rename leaves the original untouched and a
-failed rename restores from the backup. The cross-*node* fan-out
+failed rename restores from the backup. The cross-node fan-out
 (running these steps at every master via RPC) is
-`release_handler`'s job over the a BYO-substrate runtime substrate / `erly-rpc`,
-not this host-side primitive. `ensure_releases` writes the
+`release_handler`'s job over the caller's runtime substrate /
+`erly-rpc`, not this host-side primitive. `ensure_releases` writes the
 literal `"[]. "` for a missing file, matching `do_ensure_RELEASES/1`.
 
 The writer is term-equivalent to OTP's, not byte-identical:
@@ -442,11 +443,19 @@ but semantically invalid per OTP.
 - **Code execution.** We do not run the boot script. We do
   not load any BEAMs.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
-  A `erly-release-salsa` adapter is a focused sibling
-  crate that lands when its scope is nailed down.
+  A salsa adapter would be a focused sibling crate; no
+  consumer has surfaced the need for incremental
+  recomputation over a release tarball.
 - **Writing tarballs.** Encoder is out of domain; callers
   generating a release reach for OTP's `systools` or
   `rebar3 release` directly.
+- **erts directory introspection.** A self-contained
+  tarball ships `erts-<Vsn>/` with the runtime binaries.
+  ERTS contents are platform-specific executables and
+  shared libraries (different shapes on Linux, macOS,
+  Windows). Typed inspection of those binaries is binary
+  analysis, not release walking; surfacing them as raw
+  `extras` is the faithful shape.
 
 ### Implemented typed accessors
 
@@ -462,34 +471,30 @@ done in-release. See the Output shape and Re-exports sections.
 
 ### Deferred (with engineering reason)
 
-- **Typed `sys.config` and `vm.args`.** Tool-builder test:
-  a caller wants to know which Erlang nodes the release
-  configures, which kernel parameters, etc. Engineering
-  reason: `sys.config` is an Erlang term file
-  (`[{App, [{Key, Val}, ...]}]` proplist of proplists);
-  `vm.args` is line-based shell-style args, not Erlang
-  terms. Each is a separate parser. `sys.config` parsing
-  lands in a focused sibling (separate from `erly-app-
-  resource`, which models `.app` resource files); `vm.args`
-  lands in a future `erly-vm-args` crate. Neither has
-  surfaced a caller yet.
-- **erts directory introspection.** Tool-builder test: a
-  self-contained tarball ships `erts-<Vsn>/` with the
-  runtime binaries. Engineering reason: ERTS contents are
-  binary-platform-specific (different shapes on Linux /
-  macOS / Windows). Surfacing them as raw `extras` is
-  faithful; typed inspection is a deeper rabbit hole.
-  Not v0.1.
-- **Streaming / lazy-decompression.** Tool-builder test: a
-  multi-gigabyte release tarball that fits in disk but not
-  RAM. Engineering reason: in-memory decompression is the
-  simple and correct shape for tarballs of typical size
-  (tens to hundreds of MB). A streaming variant lands as
-  a sibling adapter when a real caller surfaces a need
-  (none has).
+- **Streaming / lazy-decompression.** Engineering reason:
+  in-memory decompression is the simple and correct shape
+  for tarballs of typical size (tens to hundreds of MB). A
+  streaming variant would be a fundamentally different I/O
+  modality (streaming tar + gzip + term parsing); the cost
+  is high enough to defer. No caller with a multi-gigabyte
+  release has surfaced the need.
 - **Multi-OTP-version real-fixture corpus.** Same constraint
   as `erly-appup`, `erly-relup`, `erly-beam-diff`. v0.1
   ships single-toolchain fixtures.
+
+### Known gaps
+
+- **Typed `sys_config` and `vm_args` accessors.** `erly-config`
+  exists and is ready, parsing both `sys.config` and `vm.args`
+  into typed values. This crate exposes the raw bytes
+  (`sys_config_bytes`, `vm_args_bytes`) and composes sibling
+  parsers for the other release entries (`.boot` via
+  `erly-boot-script`, `relup` via `erly-relup`, `.app` via
+  `erly-app-resource`). Adding `Release::sys_config()` and
+  `Release::vm_args()` accessors that compose `erly-config`
+  would match that pattern; the cost is small (each is a
+  one-line delegation plus a re-export). The gap is
+  inconsistent with the implemented typed-accessors pattern.
 
 ## Definition of done for v0.1
 
@@ -696,15 +701,15 @@ Four load-bearing decisions:
   must keep the input bytes around) but matches the
   `erly-beam-format::ParsedBeam` precedent. An owned
   wrapper lands later if needed.
-- **Raw bytes for `.script`, `.boot`, `relup`,
-  `sys.config`, `vm.args`.** Surfacing these as typed
-  values would more than double the crate's surface area
-  and require pulling in (or shipping) parsers for each
-  format. Deferring keeps the crate focused: v0.1 walks
-  the tarball and parses `.rel`; downstream parsers handle
-  the rest. The forcing function for typed accessors is a
-  caller that demands them; until then, `&[u8]` is
-  faithful and unambiguous.
+- **Raw bytes for `sys.config`, `vm.args`.** The typed
+  accessors for `.boot`, `.script`, `relup`, and `.app`
+  compose ready sibling parsers. `sys.config` and
+  `vm.args` are exposed as raw byte slices because their
+  typed parser (`erly-config`) landed after this crate's
+  v0.1 scope was set; wiring `Release::sys_config()` and
+  `Release::vm_args()` accessors is a small follow-up
+  (see Known gaps). Callers can compose `erly-config`
+  directly on the raw bytes today.
 - **Path-traversal rejection at the parser.** Even though
   this crate never writes to disk, downstream callers
   reasonably treat our exposed paths as filesystem-safe.
