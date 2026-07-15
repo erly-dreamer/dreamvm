@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-15T03:03:45Z"
-git_commit       = "a145eca30e771a64c6c255aae0ea0e564d7b8489"
+generated_at     = "2026-07-15T13:01:19Z"
+git_commit       = "09d3a4876fadb123757f967cdb18f104670dfa49"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -207,6 +207,7 @@ named_boot_probe = "1a3c84605dbb8776253de62a1bd155d85fbc913620311191b3c163b37551
 native_app_env_facade_probe = "63a98ca81abe8e8e5ce2629e71c58f14841c15828e43b4b5c9f462b9ce49ccb0"
 native_get_state_probe = "819adb38a5e00b13a4ea6ca740c4de171b17f5253c830b5ee30aaf5a9c87031e"
 native_records = "d207c92eda04944132ee77c7c7988bac03c3ce2fed332d73d3c08cf8f4943331"
+native_spawn_contract = "f065ec13b8a2693557ffdc6f273ac291cad6ea03f5323c3e5931c5d6d79afe6b"
 native_wrapper_call = "d11ecec92c6a462736bca7960359659e44acc34b14b1a52918fca5b3487d3804"
 nested_ho_bif_test = "8f2bc7c0ec22e05cf97e3a976dd413a03b9307b371d16f8a71335b544f4993be"
 nested_receive_saveptr = "2a94d982eaa49c6319f6d1c0a6c9b803260e632c4b96d3f59d58211adb0fa9dc"

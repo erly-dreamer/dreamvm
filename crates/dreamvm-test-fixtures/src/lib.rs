@@ -142,6 +142,10 @@ static FIBER_VIA_REGISTRY_BEAM: &[u8] = include_bytes!("../fixtures/fiber_via_re
 // Rust test runs never discover or invoke an Erlang compiler.
 static NATIVE_GET_STATE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/native_get_state_probe.beam");
+// BEAM-to-Rust native-child contract probe. The host-runtime test binary
+// supplies the inventory registration; this bytecode calls the public
+// dreamvm:spawn_native/2,3 BIFs and observes exact failures and name cleanup.
+static NATIVE_SPAWN_CONTRACT_BEAM: &[u8] = include_bytes!("../fixtures/native_spawn_contract.beam");
 static NODE_EVAL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_eval_probe.beam");
 static NAMED_BOOT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/named_boot_probe.beam");
 static NODE_IMPORT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_import_probe.beam");
@@ -1775,6 +1779,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "boot_action_native_fiber" => BOOT_ACTION_NATIVE_FIBER_BEAM,
         "fiber_via_registry" => FIBER_VIA_REGISTRY_BEAM,
         "native_get_state_probe" => NATIVE_GET_STATE_PROBE_BEAM,
+        "native_spawn_contract" => NATIVE_SPAWN_CONTRACT_BEAM,
         "node_eval_probe" => NODE_EVAL_PROBE_BEAM,
         "named_boot_probe" => NAMED_BOOT_PROBE_BEAM,
         "node_import_probe" => NODE_IMPORT_PROBE_BEAM,
@@ -2482,6 +2487,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "native_app_env_facade_probe",
         "native_get_state_probe",
         "native_records",
+        "native_spawn_contract",
         "native_wrapper_call",
         "nested_ho_bif_test",
         "nested_receive_saveptr",

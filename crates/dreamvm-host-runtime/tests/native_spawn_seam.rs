@@ -17,12 +17,13 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    NativeFiber, NoMessage, TypedAction, TypedGenServer, install_native_spawner,
+    NativeFiber, NoMessage, SchedulerRuntime, TypedAction, TypedGenServer, install_native_spawner,
     register_native_fiber, register_native_gen_server, register_native_typed_gen_server,
 };
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_mailbox::RecvResult;
 use dreamvm_messaging::{Delivery, Request};
-use dreamvm_nif::{Decode, Encode};
+use dreamvm_nif::{Decode, Encode, OwnedTerm, Resource, resource};
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term as DreamTerm};
@@ -103,6 +104,48 @@ fn typed_planner(value: i64) -> Result<TypedPlanner, (Atom, i64)> {
 }
 
 register_native_typed_gen_server!(typed_planner, TypedPlanner, typed_planner);
+
+#[resource(name = "native_init_contract_probe")]
+struct NativeInitProbe {
+    value: i64,
+}
+
+struct ResourcePlanner;
+
+impl TypedGenServer for ResourcePlanner {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn handle_foreign(&mut self, _term: dreamvm_nif::TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+}
+
+fn resource_planner(resource: Resource<NativeInitProbe>) -> Result<ResourcePlanner, Atom> {
+    resource
+        .with_value_mut(|probe| probe.value += 1)
+        .map_err(|_| atom("closed_resource"))?;
+    Ok(ResourcePlanner)
+}
+
+register_native_typed_gen_server!(resource_planner, ResourcePlanner, resource_planner);
+
+struct TableLowerer<'a>(&'a AtomTable);
+
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &Atom) -> AtomIndex {
+        self.0.intern(atom.as_str()).expect("atom table cap")
+    }
+}
+
+fn load_fixture(sched: &mut Scheduler, name: &str) {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+        .expect("fixture parses");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("fixture lowers");
+    sched.register_module(Arc::new(module));
+}
 
 fn whereis(sched: &Scheduler, name: &str) -> Option<ErlPid> {
     match sched
@@ -207,6 +250,89 @@ fn typed_native_start_decodes_input_and_preserves_failure_terms() {
         &DreamTerm::tuple2(DreamTerm::atom(atom("rejected")), DreamTerm::int(-4))
     );
     assert!(whereis(&sched, "typed_planner_rejected").is_none());
+}
+
+#[test]
+fn typed_native_start_preserves_a_public_non_etf_resource() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    install_native_spawner(&mut sched, rt.handle());
+    let spawner = Arc::clone(
+        sched
+            .process_table()
+            .native_spawner()
+            .expect("the native spawner is installed"),
+    );
+    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+
+    let resource = Resource::new(NativeInitProbe { value: 41 });
+    let init = OwnedTerm::encode(&resource);
+    assert!(
+        init.borrow().raw().is_resource(),
+        "the control value must be a public opaque resource"
+    );
+    assert!(
+        dreamvm_etf::dream_to_etf_unindexed(init.borrow().raw()).is_err(),
+        "a passing test must not be explainable by an ETF-compatible value"
+    );
+
+    let reply = spawner
+        .request_spawn(
+            "resource_planner",
+            init.into_off_heap(),
+            Some(atom("resource_planner")),
+            caller,
+        )
+        .expect("the registered typed resource service issues a request");
+    pump_spawn_reply(&mut sched, reply).expect("the resource initializes the service");
+
+    assert_eq!(
+        resource
+            .with_value(|probe| probe.value)
+            .expect("the original resource remains live"),
+        42,
+        "the constructor received the same allocation, not a copied value"
+    );
+}
+
+#[test]
+fn real_beam_calls_spawn_native_and_observes_exact_typed_failures() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    install_native_spawner(&mut sched, rt.handle());
+    load_fixture(&mut sched, "native_spawn_contract");
+
+    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
+    let result: OwnedTerm = vm
+        .node()
+        .eval_blocking(
+            "native_spawn_contract",
+            "run",
+            &[] as &[i64],
+            std::time::Duration::from_secs(2),
+        )
+        .expect("the real BEAM fixture completes through both spawn BIF arities");
+
+    let error = |reason| DreamTerm::tuple2(DreamTerm::atom(atom("error")), reason);
+    let expected = DreamTerm::tuple(vec![
+        DreamTerm::atom(atom("true")),
+        error(DreamTerm::tuple2(
+            DreamTerm::atom(atom("rejected")),
+            DreamTerm::int(-4),
+        )),
+        DreamTerm::atom(atom("undefined")),
+        error(DreamTerm::tuple(vec![
+            DreamTerm::atom(atom("native_init_decode_error")),
+            DreamTerm::atom(atom("undefined")),
+            DreamTerm::tuple(vec![
+                DreamTerm::atom(atom("wrong_type")),
+                DreamTerm::binary(b"integer".to_vec()),
+                DreamTerm::binary(b"atom \"bad\"".to_vec()),
+            ]),
+        ])),
+        DreamTerm::atom(atom("undefined")),
+    ]);
+    assert_eq!(result.borrow().raw(), &expected);
 }
 
 /// The full seam: register -> install -> request -> drain -> live linked pid ->
