@@ -3145,43 +3145,16 @@ impl ProcessTable {
         Arc::clone(&self.pid_gen)
     }
 
-    /// Whether `target` is owned by *this* scheduler's table (the pid-home
-    /// routing fast-path predicate, multi-scheduler R1).
+    /// Whether `target` is owned by this scheduler's table.
     ///
-    /// This is the layer-6 face of the scheduler-level routing function
-    /// (`dreamvm_sched::routing::home_scheduler`, which resolves a pid to a
-    /// `SchedulerId`). `bif_send` consults this before delivering: a self-owned
-    /// target stays on the direct `send` / `deliver_send` fast path; a target
-    /// owned by another scheduler would (at N>1) be routed through that
-    /// scheduler's cross-scheduler inbox instead (R2).
+    /// A physically resident target is local even before a newly spawned
+    /// process's residency override is published. Otherwise the installed
+    /// resolver decides which sibling owns the pid. Remote-node pids always
+    /// return `false`; distribution handles them on a separate path.
     ///
-    /// # N=1 behaviour
-    ///
-    /// `ProcessTable` is per-scheduler, and the VM constructs exactly one
-    /// scheduler today. Every local-node pid is therefore owned by this
-    /// scheduler's table, so a local-node `target` is always self-owned and the
-    /// caller takes the existing fast path -- byte-identical to before R1. A
-    /// remote-node pid is not owned by any local scheduler (it routes via the
-    /// dist queue, a separate axis from scheduler ownership), so this returns
-    /// `false` for it.
-    ///
-    /// # The reserved N>1 path
-    ///
-    /// When N>1 lands (R6), a *local-node* pid may be owned by a different
-    /// scheduler; this predicate gains the home-from-pid check (and the
-    /// post-migration override). Until then there is exactly one local
-    /// scheduler, so local-node == self-owned. See
-    /// `docs/design/multi-scheduler-runtime.md` (R1: pid-home routing).
-    ///
-    /// # R2 -- outbox-aware
-    ///
-    /// When a cross-scheduler outbox is installed (N>1, or the R2 routing test),
-    /// a *local-node* pid resolved to a sibling scheduler's home reports
-    /// `false`, so the caller takes the cross-scheduler arm
-    /// ([`Self::try_route_cross_sched`]). A remote-*node* pid still reports
-    /// `false` via the node check (it routes via the dist queue, a separate
-    /// axis). With no outbox installed (N=1), this is the pure node check from
-    /// R1 -- byte-identical.
+    /// With no cross-scheduler outbox, the runtime has one scheduler and every
+    /// local-node pid is local. Callers use [`Self::try_route_cross_sched`] when
+    /// this method reports a sibling-owned target.
     pub fn home_is_local(&self, target: &ErlPid) -> bool {
         if target.node() != self.local_node() {
             return false; // remote-node pid: not owned by any local scheduler.

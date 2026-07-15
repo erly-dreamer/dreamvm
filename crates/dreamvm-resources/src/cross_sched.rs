@@ -1,17 +1,15 @@
-//! Cross-scheduler signal transport: [`CrossSchedSignal`] + the MPSC
-//! [`Channel`] it travels on (multi-scheduler R1).
+//! Cross-scheduler signal transport: [`CrossSchedSignal`] and its MPSC
+//! [`Channel`].
 //!
 //! # What this is
 //!
-//! The H4 keystone of the multi-scheduler runtime (ADR 0014 /
-//! `docs/design/multi-scheduler-runtime.md`). `ProcessTable` is per-scheduler:
+//! `ProcessTable` is per-scheduler:
 //! scheduler A owns the `HashMap<ErlPid, Process>` for the processes *it* runs.
 //! A send/signal targeting a pid owned by scheduler B cannot reach B's table
 //! directly (`&mut self` single-owner). The mechanism is a per-scheduler MPSC
 //! inbox carrying [`CrossSchedSignal`] values to the owning scheduler, drained
-//! at slot boundaries (R2); a pid resolves to its home scheduler via the routing
-//! function (`dreamvm_sched::routing::home_scheduler`, which needs the
-//! scheduler-layer `SchedulerId`).
+//! at slot boundaries. The scheduler set supplies the residency-aware routing
+//! policy, including migration overrides.
 //!
 //! # Layer placement (why here, not in `dreamvm-sched`)
 //!
@@ -29,9 +27,8 @@
 //! crate cannot compile under `RUSTFLAGS="--cfg loom"`. `dreamvm-resources` has
 //! no tokio dependency, so its loom suite (`tests/loom_*.rs`) compiles cleanly;
 //! the cross-scheduler-inbox harness joins the existing socket-delivery one
-//! here. The scheduler-layer routing function still lives in `dreamvm-sched`,
-//! which re-exports `CrossSchedSignal` + `Channel` so callers see one routing
-//! surface.
+//! here. `dreamvm-sched` re-exports `CrossSchedSignal` and `Channel` so callers
+//! see one scheduler-facing routing surface.
 //!
 //! # Sans-IO
 //!

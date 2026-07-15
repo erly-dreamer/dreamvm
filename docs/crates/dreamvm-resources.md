@@ -90,9 +90,9 @@ becomes a priority.
   the tokio-free home keeps the inbox loom harness buildable (`dreamvm-sched`
   cannot compile under `--cfg loom` because `tokio::net` is
   `#![cfg(not(loom))]`). The
-  scheduler-layer routing function (`home_scheduler`) lives in `dreamvm-sched`,
-  which re-exports these types. See ADR 0014 /
-  `docs/design/multi-scheduler-runtime.md` (R1). Observability O4a (ADR 0016)
+  `dreamvm-sched` re-exports these types and installs the residency-aware
+  routing policy when it builds a scheduler set. See ADR 0014 and
+  `docs/design/multi-scheduler-runtime.md`. Observability O4a (ADR 0016)
   added the first *request/reply* variant `IntrospectRequest { target,
   requester, req_ref, items }` (a cross-process `process_info` snapshot
   request) plus its companions: `IntrospectItems` (the snapshot-key set --

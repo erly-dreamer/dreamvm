@@ -52,7 +52,7 @@ pub use module_registry::ModuleRegistry;
 pub use dreamvm_node_substrate::{NativeCallbackError, NativeCallbackHandle};
 pub use pool::Pool;
 pub use queue::{Priority, PriorityQueue, StealHandles};
-pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, StagedToken, home_scheduler};
+pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, StagedToken};
 pub use scheduler_set::{SchedulerSet, home_index};
 pub use task::Task;
 

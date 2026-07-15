@@ -421,7 +421,7 @@ and sends `{req_ref, ResultList}` back.
 | --- | --- | --- |
 | O4 mechanism (park-request, serve-in-dispatch, reply) | R1 (`CrossSchedSignal` enum, landed) + R2 (inbox + drain, landed) | **Now** (N=1 path elides the inbox hop; correct today) |
 | Cross-process `process_info` snapshot keys at N=1 | O4 mechanism | **Now** |
-| Same keys correct when target on another scheduler | R6 (N>1 flip) wires `home_scheduler` to real ids + installs the cross-sched outbox; the `IntrospectRequest` arm is already present, so it "just works" at R6 with no O4 rework | At R6 |
+| Same keys correct when target is on another scheduler | The scheduler set's residency resolver and cross-scheduler outbox route `IntrospectRequest` to the owner | Implemented |
 | soft_purge / check_process_code real scan at N=1 | O4 mechanism (frame-reach) | **Now** (O4d) |
 | soft_purge fan-out/collect correct at N>1 | R6 + a thread-progress-equivalent barrier (the per-scheduler "all schedulers have run one slot" guarantee OTP gets from `erts_schedule_thr_prgr_later_op`) | At R6; **the barrier is the one genuinely-new N>1 primitive O4d needs and must be designed with R6** |
 
@@ -765,7 +765,7 @@ regeneration-is-audited rule.
   the new `IntrospectRequest` variant's home);
   `dreamvm-sched/src/run_loop/drain.rs` (`drain_scheduler_inbox` 284,
   `apply_cross_sched_signal` 298, the new park-arm's home);
-  `dreamvm-sched/src/routing.rs` (`home_scheduler`, the N=1-elide point);
+  `dreamvm-sched/src/scheduler_set.rs` (residency-aware routing installation);
   `dreamvm-code-server/src/registry.rs` (`has_processes_in_old` 780 /
   `kill_processes_in_old` 813, the proxy O4d replaces; KNOWN-INCORRECT
   note 764);

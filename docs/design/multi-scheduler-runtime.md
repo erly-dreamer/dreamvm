@@ -618,12 +618,10 @@ against a `Channel<CrossSchedSignal>` even though only one scheduler
 exists.
 Commit: `feat(sched): pid-home routing + CrossSchedSignal (multi-sched R1)`.
 
-**Landed shape (R1).** `SchedulerId` already existed (decomposition chunk
-8); R1 builds on it. The routing *function* `home_scheduler(&Pid) ->
-SchedulerId` lives in `dreamvm-sched` (`src/routing.rs`); at N=1 it returns
-`SchedulerId::FIRST` for every pid (the home-from-pid encoding + the
-migration override are reserved for R6, where threads + work-stealing make
-them load-bearing). The `CrossSchedSignal` enum + the `Channel<T>` MPSC
+**Current shape.** `SchedulerId` identifies a scheduler. `SchedulerSet`
+installs the pid residency resolver on every process table, combining the
+initial placement policy with the shared migration override. There is no
+context-free global home function. The `CrossSchedSignal` enum + the `Channel<T>` MPSC
 transport live in `dreamvm-resources` (`src/cross_sched.rs`), the sans-io
 layer-5 home of the analogous `DistEvent`/`DistInbox` cross-thread
 primitives; `dreamvm-sched::routing` re-exports them so callers see one
@@ -633,11 +631,11 @@ so the crate cannot compile under `--cfg loom`; placing the transport in
 the tokio-free `dreamvm-resources` keeps loom harness #1 buildable. The
 harness (`tests/loom_cross_sched_inbox.rs` in `dreamvm-resources`) models
 two producers + a concurrent consumer over `Channel<CrossSchedSignal>` and
-asserts no-loss/no-dup + per-sender FIFO. `bif_send`'s routing consultation
-is the layer-6 `ProcessTable::home_is_local` predicate (the L6 face of
-`home_scheduler`): a self-owned pid falls through to the existing
-`deliver_send` fast path; the cross-scheduler arm is the reserved R2 seam
-(unreachable at N=1). Behaviour is byte-identical at N=1.
+asserts no-loss/no-dup + per-sender FIFO. `bif_send` consults the layer-6
+`ProcessTable::home_is_local` predicate: a self-owned pid falls through to the
+existing `deliver_send` fast path, while a sibling-owned pid uses the
+cross-scheduler outbox. At N=1 no outbox is installed, so local delivery keeps
+the direct path.
 
 ### R2: per-scheduler MPSC inbox + slot-boundary drain -- LANDED
 
