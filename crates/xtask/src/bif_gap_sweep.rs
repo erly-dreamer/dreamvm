@@ -115,6 +115,10 @@ const INTERP_DISPATCH_BIFS: &[(&str, &str, u32)] = &[
     ("erlang", "ports", 0),
     // system / introspection.
     ("erlang", "display_string", 1),
+    // Preloaded `erlang.beam` wrapper over `garbage_collect/2`. Keep this
+    // explicit because the sweep deliberately ignores `erlang` exports: most
+    // of that module's exported functions are unresolved BIF/NIF stubs.
+    ("erlang", "garbage_collect", 1),
     ("erlang", "garbage_collect", 2),
     ("erlang", "match_spec_test", 3),
     ("erlang", "memory", 0),
@@ -564,9 +568,10 @@ mod tests {
             ("erlang", "spawn", 4),       // opcode
             ("erlang", "system_info", 1), // interp dispatch
             ("erlang", "module_loaded", 1),
-            ("erlang", "ports", 0),        // try_intercept_port
-            ("erlang", "port_control", 3), // erts_internal-backed wrapper
-            ("erlang", "hibernate", 0),    // try_intercept_hibernate
+            ("erlang", "ports", 0),           // try_intercept_port
+            ("erlang", "port_control", 3),    // erts_internal-backed wrapper
+            ("erlang", "garbage_collect", 1), // preloaded bytecode wrapper
+            ("erlang", "hibernate", 0),       // try_intercept_hibernate
         ] {
             assert!(
                 known.contains(&(m.to_string(), f.to_string(), a)),
