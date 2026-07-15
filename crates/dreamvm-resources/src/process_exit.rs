@@ -1,9 +1,10 @@
 //! Best-effort cleanup for resources that must survive until OS process exit.
 //!
 //! Normal VM shutdown still relies on ordinary ownership and `Drop`. This
-//! registry covers only hard exits through [`exit`], where Rust destructors do
-//! not run. Registrations are weak: the registry never extends a VM resource's
-//! lifetime or makes independently owned VMs share that resource.
+//! registry covers only explicit hard termination through [`exit`] or
+//! [`abort`], where Rust destructors do not run. Registrations are weak: the
+//! registry never extends a VM resource's lifetime or makes independently
+//! owned VMs share that resource.
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -64,6 +65,17 @@ pub fn run_registered_cleanups() {
 pub fn exit(code: i32) -> ! {
     run_registered_cleanups();
     std::process::exit(code)
+}
+
+/// Abort the OS process after running registered best-effort cleanup.
+///
+/// This is for an explicit application-requested abort such as
+/// `erlang:halt(abort)`. It must not be called from an allocation-failure hook:
+/// collecting cleanup targets and locking their state are not safe there.
+#[doc(hidden)]
+pub fn abort() -> ! {
+    run_registered_cleanups();
+    std::process::abort()
 }
 
 #[cfg(test)]

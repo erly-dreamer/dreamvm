@@ -442,7 +442,7 @@ fn atom(s: &'static [u8]) -> Term {
 pub enum HaltAction {
     /// Exit the OS process. Code is already masked to the `i32` range.
     ExitCode(i32),
-    /// Call `std::process::abort()` (atom `abort`).
+    /// Abort the OS process (atom `abort`).
     Abort,
     /// Print slogan to stderr and exit with code 1 (charlist form).
     ///
@@ -666,7 +666,7 @@ pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
         // `abort` exits via abort() (OTP ERTS_ABORT_EXIT -> abort()); no flush.
         HaltAction::Abort => {
             crate::prim_tty::force_restore_tty();
-            std::process::abort()
+            dreamvm_resources::process_exit::abort()
         }
         HaltAction::SloganExit(slogan) => {
             tracing::warn!(
@@ -727,7 +727,7 @@ pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
         // `abort` always aborts (OTP ERTS_ABORT_EXIT -> abort()); flush N/A.
         HaltAction::Abort => {
             crate::prim_tty::force_restore_tty();
-            std::process::abort()
+            dreamvm_resources::process_exit::abort()
         }
         HaltAction::SloganExit(slogan) => {
             tracing::warn!(

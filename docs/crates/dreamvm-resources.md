@@ -153,11 +153,12 @@ becomes a priority.
   surface (6), the native-process tier, and the CLI hook all reach it without an
   upward edge -- the same rationale as `connect_queue`. See below.
 - `process_exit` module: weakly registered, process-wide cleanup callbacks for
-  the narrow paths that terminate through `std::process::exit` and therefore
-  skip Rust destructors. VM resources remain independently owned and normally
-  clean up through `Drop`; the registry neither retains nor shares them. The
-  exit boundary upgrades only still-live owners and asks each to release
-  process-local filesystem state before terminating.
+  the narrow explicit exit and abort paths that skip Rust destructors. VM
+  resources remain independently owned and normally clean up through `Drop`;
+  the registry neither retains nor shares them. The termination boundary
+  upgrades only still-live owners and asks each to release process-local
+  filesystem state before terminating. Allocation-failure aborts deliberately
+  bypass this registry because locking and allocation are unsafe there.
 
 ## `env_store` -- per-VM environment table
 
