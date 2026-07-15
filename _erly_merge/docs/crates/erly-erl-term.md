@@ -78,8 +78,8 @@ content with typed errors.
 ### Output shape
 
 The output `Term` is `erly_etf::Term` -- the same value the
-ETF decoder produces. No new term type. This is the
-load-bearing decision: a single canonical term shape across
+ETF decoder produces. No new term type. This is the key
+decision: a single canonical term shape across
 the workspace means callers do not need to convert between
 "source-parsed terms" and "ETF-decoded terms" before passing
 to `from_term`.
@@ -163,7 +163,7 @@ pub enum ParseErrorKind {
     BadInteger { detail: String },
     BadFloat { detail: String },
     BadBinarySegment { detail: String },
-    BadMapKeyDuplicate { detail: String },  // strict for v0.1; see Open Q
+    BadMapKeyDuplicate { detail: String },  // strict for v0.1; see Deferred
     AtomTooLong { detail: String },         // OTP's 255-character cap (per erts/emulator/beam/atom.h::MAX_ATOM_CHARACTERS; erlang:atom_length/1 returns the character length, not byte length)
     UnsupportedSyntax { shape: &'static str },  // records, variables, expressions
     TrailingContent,                // for parse_term only
@@ -185,12 +185,12 @@ syntactically valid Erlang but not term-source; a parser that
 silently accepts them would mask caller bugs.
 
 `BadMapKeyDuplicate` fires when a `#{...}` literal contains
-the same key twice. Per `erl_parse:parse_term/1`'s behaviour
-(see Open Q), duplicate keys are accepted at parse time and
-the last value wins. v0.1 surfaces them as a typed error,
-matching the conservative "don't paper over a foot-gun" stance
-the rest of erly takes; the lenient mode lands as a
-configuration switch if a caller surfaces a need.
+the same key twice. Per `erl_parse:parse_term/1`'s behaviour,
+duplicate keys are accepted at parse time and the last value
+wins. v0.1 surfaces them as a typed error, matching the
+conservative "don't paper over a foot-gun" stance the rest
+of erly takes; the lenient mode is deferred (see Out of scope,
+Deferred).
 
 ### Pretty-printer
 
@@ -240,43 +240,69 @@ printer is not the bar.
   the distinction. The pretty-printer chooses the
   charlist-string form for any all-printable-byte list to
   produce shorter readable output.
+- **Comment-preserving CST.** The output type is
+  `erly_etf::Term`, which has no slot for comments. Preserving
+  them requires a separate CST variant tree, which is a
+  different data structure (and likely a different crate,
+  `erly-erl-source`-shaped) rather than a mode of this crate.
+  Comments are stripped at v0.1; round-trip property is
+  structural, not textual.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
   A `erly-erl-term-salsa` adapter is a focused sibling crate
-  that ships when its scope is nailed down.
+  that needs its own scope doc before it ships, not a surface
+  this crate grows.
+
+### Known gaps (in-domain, not yet implemented)
+
+Binary-segment specifier coverage is the gap. `file:consult/1`
+accepts each of these as valid term syntax; v0.1 rejects them
+with `BadBinarySegment`. Each is in-domain for a
+`file:consult/1`-compatible parser.
+
+- **`utf16` and `utf32` binary segment specifiers.** v0.1
+  rejects `<<X/utf16>>` and `<<X/utf32>>`. Implementing these
+  requires UCS-2 / UTF-16 LE / BE conversion (the OTP semantics
+  depend on endianness flags). The work is a focused commit
+  either pulling `encoding_rs` or hand-rolling the conversion;
+  no engineering blocker.
+- **Non-byte-aligned binary segment sizes.** v0.1 rejects
+  segments where `size_bits % 8 != 0` (e.g. `<<X:3>>`).
+  `erly_etf::Term::BitBinary(BitBinary)` already models sub-
+  byte trailing bits; the v0.1 deferral reason ("would need a
+  new `Term::Bitstring` variant") was wrong on the facts. The
+  gap is parser-side: the binary-segment decoder needs to
+  produce `Term::BitBinary` for non-byte-aligned sizes. No
+  engineering blocker.
+- **`signed`, `little`, and `native` binary segment
+  specifiers.** v0.1 rejects `<<X/signed>>`, `<<X/little>>`,
+  and `<<X/native>>` (only `big`, `unsigned`, `integer`,
+  `float`, and `utf8` are accepted). Byte-level segment values
+  in `file:consult/1` source are big-endian unsigned by
+  default; supporting `signed` / `little` / `native` means
+  threading signedness and endianness flags through the
+  segment-packing path and reconciling them with explicit
+  sizes. No engineering blocker.
 
 ### Deferred (with engineering reason)
 
-- **Comment-preserving CST.** Tool-builder test: a developer's
-  `%% upgrade from 1.2.3` comment survives a round-trip.
-  Engineering reason: the AST shape `Term` has no place to
-  carry comments; surfacing them requires a separate CST
-  variant tree (probably `erly-erl-source` shape, not this
-  crate's). Comments are stripped at v0.1; round-trip
-  property is structural, not textual.
 - **Lenient duplicate-map-keys mode.** Tool-builder test:
   `parse_term(b"#{a => 1, a => 2}")` succeeds, last value
   wins (matching OTP's `erl_parse:parse_term/1`). Engineering
   reason: making the parser permissive by default papers over
   a foot-gun callers should know about. v0.1 surfaces
   duplicate keys as a typed error; a `parse_terms_lenient`
-  variant lands when a real caller surfaces a need.
-- **`erlang:abs(-2147483648)`-class integer-min boundary.**
-  Tool-builder test: a literal `-2147483648` parses correctly
-  even though `2147483648` overflows `i32`. Engineering
-  reason: covered already at `Term::BigInt` -- any integer
-  outside `i32` range goes there regardless of sign. No
-  special case needed; just ensure the BigInt encoding round-
-  trips for negative-min values in tests.
-- **Property-tested pretty-printer round trip with Term::Map.**
-  Tool-builder test: a generated map round-trips through
-  print + parse cleanly. Engineering reason: map-key
+  variant is a focused addition once a caller shows that OTP-
+  parity parse semantics matter for their pipeline.
+- **Property-tested pretty-printer round trip with
+  `Term::Map`.** Tool-builder test: a generated map round-trips
+  through print + parse cleanly. Engineering reason: map-key
   iteration order through the parser-print-parse cycle is
   deterministic in our representation (`Vec<(Term, Term)>`
-  in insertion order) but the map-equality semantics of `Term`
-  is order-sensitive at v0.1. The proptest excludes
+  in insertion order) but the map-equality semantics of
+  `Term` is order-sensitive at v0.1. The proptest excludes
   `Term::Map` from the round-trip generator and covers maps
   via per-shape unit tests until the Term-map equality
-  semantics question is settled.
+  semantics question is settled (Open question 1).
 - **Latin-1 source bytes.** Tool-builder test: a `.appup`
   file written by an old build pipeline using ISO-8859-1
   encoding. Engineering reason: Erlang's `file:consult/1`
@@ -284,35 +310,10 @@ printer is not the bar.
   `%% coding: utf-8` directive at the top. Modern tooling
   (rebar3, Mix) emits UTF-8. v0.1 accepts UTF-8 only and
   surfaces non-UTF-8 input as `InvalidUtf8`. Latin-1 mode
-  lands when a real-world caller surfaces a fixture this
-  rejects.
-- **`utf16` and `utf32` binary segment specifiers.** v0.1
-  rejects `<<X/utf16>>` and `<<X/utf32>>` with
-  `BadBinarySegment`. Engineering reason: implementing these
-  requires UCS-2/UTF-16 LE/BE conversion (the OTP semantics
-  depend on endianness flags), which warrants an `encoding_rs`
-  dep evaluation or hand-rolled conversion in its own focused
-  commit. `file:consult/1` files rarely use these specifiers
-  in practice; surfaces when a real caller hits the gap.
-- **Non-byte-aligned binary segment sizes.** v0.1 rejects
-  segments where `size_bits % 8 != 0` (e.g. `<<X:3>>`).
-  Engineering reason: bit-precision tracking through the term
-  tree adds modelling cost (`Term::Binary` would need to carry
-  sub-byte trailing bits, or a new `Term::Bitstring` variant).
-  `file:consult/1` files rarely carry non-byte-aligned
-  binaries; surfaces when a real caller hits the gap.
-- **`signed`, `little`, and `native` binary segment
-  specifiers.** v0.1 rejects `<<X/signed>>`, `<<X/little>>`,
-  and `<<X/native>>` with `BadBinarySegment` (only `big`,
-  `unsigned`, `integer`, `float`, and `utf8` are accepted).
-  Engineering reason: byte-level segment values in
-  `file:consult/1` source are big-endian unsigned by default;
-  supporting `signed` / `little` / `native` means threading
-  signedness and endianness flags through the segment-packing
-  path and reconciling them with explicit sizes, which warrants
-  its own focused commit. Same framing as `utf16` / `utf32`
-  above: `file:consult/1` files rarely use these specifiers;
-  surfaces when a real caller hits the gap.
+  needs a committed real-world fixture the oracle can
+  differential-test against; without one the decoder shape
+  is unverified. Deferred until a caller surfaces a fixture
+  the UTF-8-only path rejects.
 
 ## Definition of done for v0.1
 
@@ -384,7 +385,7 @@ boundary.
   `.rel` file on a warm cache. Tokenizer is a single linear
   pass over bytes; parser is a recursive-descent walk over
   tokens; both are `O(n)` in input size.
-- Benchmarks: not earned at v0.1. The crate is not in any
+- Benchmarks: deferred at v0.1. The crate is not in any
   hot loop; callers parse one source file per artefact per
   analysis pass. If a future incremental analyzer or LSP-
   shaped caller surfaces a perf concern, reconsider.
@@ -451,11 +452,7 @@ bounds-checked by a preceding guard (peek/match/length-check).
    for `Term`. Track in plan.md *Open questions*; revisit
    when `erly-etf` surfaces a forcing function (likely a
    second caller of `Term::Map` beyond erly-erl-term).
-2. **Latin-1 source bytes.** Documented as deferred above.
-   If a caller ships a `.appup` written in latin-1, add a
-   `parse_terms_with_encoding` entry that takes an explicit
-   encoding hint.
-3. **Long-string handling.** The parser always emits
+2. **Long-string handling.** The parser always emits
    `Term::List`-of-`Term::SmallInteger` for double-quoted
    strings, regardless of length. The `erly-etf` encoder
    may optimize to `STRING_EXT` at encode time for lists
@@ -463,18 +460,10 @@ bounds-checked by a preceding guard (peek/match/length-check).
    65,535. The boundary behaviour (parser always List;
    encoder sometimes STRING_EXT) should be documented with
    a test asserting the parser-side invariant.
-4. **Comment-preserving variant.** See Out of scope. Tracked
-   here for future visibility; not v0.1.
-5. **Numeric-literal corner cases.** Integers like
-   `16#FFFFFFFF`, `2#11111111111111111111111111111111`,
-   `36#zzzzzz` should round-trip through our parser into
-   `Term::Integer` or `Term::BigInt` at the right boundary.
-   The oracle covers each base; this open question is just a
-   visibility flag for future fixture additions.
 
 ## Notes on design choices
 
-Three load-bearing decisions:
+Three design decisions:
 
 - **Output is `erly_etf::Term`, not a parallel
   `SourceTerm`.** ADR 0004 is non-negotiable: identity types
@@ -501,4 +490,4 @@ Three load-bearing decisions:
   format-decoder-equivalent bias risk. Dispatch across atom-
   vs-quoted-atom-vs-string-vs-binary-vs-...; arity validation
   on tuple shapes; default behaviour on omitted clauses. The
-  oracle is load-bearing.
+  The oracle is essential.
