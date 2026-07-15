@@ -271,7 +271,13 @@ descriptors and create no child, so they do not carry an environment handle.
   `0x83`-prefixed external format) and enqueues an `OP_BINARY` frame, or
   coalesces a drop when the queue is full; `flush()` drains queued frames to
   the socket with non-blocking writes (a stalled reader degrades to drops, not
-  a blocked VM -- OTP's non-blocking driver semantics). OTP-exact wire framing
+  a blocked VM -- OTP's non-blocking driver semantics). Each queued frame keeps
+  the next byte to write, matching OTP's `TraceIpMessage::written`, so a short
+  write followed by `WouldBlock` resumes without replaying the accepted prefix.
+  When a client disconnects, retained frames rewind before the listener accepts
+  a replacement because that new byte stream did not receive the old prefix.
+  The writer-level regression forces both boundaries without relying on socket
+  buffer timing. OTP-exact wire framing
   (`lib/runtime_tools/c_src/trace_ip_drv.c`): a 5-byte header
   `[Op][Size:32 big-endian]` -- `Op == OP_BINARY (0)` with an external-term
   payload of `Size` bytes, or `Op == OP_DROP (1)` with `Size` = the consecutive

@@ -48,9 +48,10 @@
 //! `QueueSize` (from `trace_port(ip, {PortNo, QueueSize})`) bounds the number
 //! of queued records. When the queue saturates the driver does not enqueue a
 //! new binary; it instead records a drop. If the trailing queued record is
-//! already an `OP_DROP` frame it increments that frame's BE32 count in place;
-//! otherwise it installs a fresh `OP_DROP` frame with count 1
-//! (`enque_message`, `trace_ip_drv.c:689-713`). The count is therefore "the
+//! already an unsent `OP_DROP` frame it increments that frame's BE32 count in
+//! place; otherwise it installs a fresh `OP_DROP` frame with count 1. A partly
+//! written header is immutable because bytes already accepted by the socket
+//! cannot be changed (`enque_message`, `trace_ip_drv.c:689-713`). The count is therefore "the
 //! number of consecutive messages dropped since the last delivered frame", not
 //! a lifetime total.
 //!
@@ -124,9 +125,8 @@ pub fn frame_drop(count: u32) -> [u8; 5] {
 // ---------------------------------------------------------------------------
 
 /// One record sitting in the IP-tracer's send queue: either a binary trace
-/// frame or a drop indicator. Kept structured (rather than pre-serialized) so
-/// the drop path can increment a trailing drop count in place, mirroring OTP's
-/// `enque_message`.
+/// frame or a drop indicator. Kept structured so the drop path can increment a
+/// trailing drop count in place, mirroring OTP's `enque_message`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QueuedFrame {
     /// A trace term, already `term_to_binary`-serialized (with the `0x83`
@@ -136,13 +136,103 @@ enum QueuedFrame {
     Drop(u32),
 }
 
-impl QueuedFrame {
-    /// Serialize this queued frame to its on-wire bytes.
-    fn to_wire(&self) -> Vec<u8> {
-        match self {
+/// A framed queue record and the next byte to write.
+///
+/// OTP carries the same cursor as `TraceIpMessage::written` and resumes at
+/// `bin + written` after a non-blocking short write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TraceIpMessage {
+    frame: QueuedFrame,
+    wire: Vec<u8>,
+    written: usize,
+}
+
+impl TraceIpMessage {
+    fn new(frame: QueuedFrame) -> Self {
+        let wire = match &frame {
             QueuedFrame::Binary(payload) => frame_binary(payload),
             QueuedFrame::Drop(count) => frame_drop(*count).to_vec(),
+        };
+        Self {
+            frame,
+            wire,
+            written: 0,
         }
+    }
+
+    fn remaining(&self) -> &[u8] {
+        &self.wire[self.written..]
+    }
+
+    fn advance(&mut self, bytes: usize) {
+        debug_assert!(bytes <= self.remaining().len());
+        self.written += bytes;
+    }
+
+    fn is_complete(&self) -> bool {
+        self.written == self.wire.len()
+    }
+
+    fn rewind(&mut self) {
+        self.written = 0;
+    }
+
+    fn increment_unwritten_drop(&mut self) -> bool {
+        if self.written != 0 {
+            return false;
+        }
+        let QueuedFrame::Drop(count) = &mut self.frame else {
+            return false;
+        };
+        *count = count.saturating_add(1);
+        self.wire[1..5].copy_from_slice(&put_be32(*count));
+        true
+    }
+}
+
+#[derive(Debug)]
+struct QueueFlushError {
+    completed: usize,
+    error: std::io::Error,
+}
+
+/// Write queued frames until the writer blocks, the queue drains, or a hard
+/// error occurs. A short write advances the front message's cursor before the
+/// next `write`, so a later call cannot replay the accepted prefix.
+fn flush_queue<W: Write>(
+    queue: &mut VecDeque<TraceIpMessage>,
+    writer: &mut W,
+) -> Result<usize, QueueFlushError> {
+    let mut completed = 0;
+    while let Some(message) = queue.front_mut() {
+        match writer.write(message.remaining()) {
+            Ok(0) => {
+                return Err(QueueFlushError {
+                    completed,
+                    error: std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "IP trace client accepted no bytes",
+                    ),
+                });
+            }
+            Ok(bytes) => {
+                message.advance(bytes);
+                if message.is_complete() {
+                    queue.pop_front();
+                    completed += 1;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(QueueFlushError { completed, error }),
+        }
+    }
+    Ok(completed)
+}
+
+fn rewind_queue(queue: &mut VecDeque<TraceIpMessage>) {
+    for message in queue {
+        message.rewind();
     }
 }
 
@@ -150,8 +240,6 @@ impl QueuedFrame {
 // IpTracerPort
 // ---------------------------------------------------------------------------
 
-/// The socket side of an IP-tracer port: either still waiting for the remote
-/// `dbg:trace_client(ip, Host, PortNo)` to connect, or connected and streaming.
 /// An IP-tracer port: the framing engine + bounded drop-coalescing queue +
 /// non-blocking socket writer behind `dbg:trace_port(ip, ...)`.
 ///
@@ -187,7 +275,7 @@ pub struct IpTracerPort {
     /// a stalled reader cannot block the scheduler thread.
     client: Option<TcpStream>,
     /// Pending frames awaiting a socket write.
-    queue: VecDeque<QueuedFrame>,
+    queue: VecDeque<TraceIpMessage>,
     /// Maximum number of queued records (`QueueSize`). Zero means "unbounded"
     /// is NOT permitted -- OTP requires a positive queue size; the BIF surface
     /// validates this before construction.
@@ -260,10 +348,7 @@ impl IpTracerPort {
     pub fn queued_bytes(&self) -> usize {
         self.queue
             .iter()
-            .map(|frame| match frame {
-                QueuedFrame::Binary(payload) => 5 + payload.len(),
-                QueuedFrame::Drop(_) => 5,
-            })
+            .map(|message| message.remaining().len())
             .sum()
     }
 
@@ -282,7 +367,8 @@ impl IpTracerPort {
         }
         match dreamvm_etf::term_to_binary(term) {
             Ok(payload) => {
-                self.queue.push_back(QueuedFrame::Binary(payload));
+                self.queue
+                    .push_back(TraceIpMessage::new(QueuedFrame::Binary(payload)));
                 true
             }
             Err(_) => {
@@ -299,16 +385,19 @@ impl IpTracerPort {
     ///
     /// OTP: the queue-full arm of `enque_message` (`trace_ip_drv.c:691-705`),
     /// which increments the BE32 count of the last frame when it is already a
-    /// drop indicator and otherwise inserts a new `OP_DROP` frame.
+    /// drop indicator and otherwise inserts a new `OP_DROP` frame. Once any
+    /// bytes of a drop header have reached the socket, a later drop gets a new
+    /// frame because changing that in-flight header would corrupt the stream.
     fn record_drop(&mut self) {
-        match self.queue.back_mut() {
-            Some(QueuedFrame::Drop(count)) => {
-                *count = count.saturating_add(1);
-            }
-            _ => {
-                self.queue.push_back(QueuedFrame::Drop(1));
-            }
+        if self
+            .queue
+            .back_mut()
+            .is_some_and(TraceIpMessage::increment_unwritten_drop)
+        {
+            return;
         }
+        self.queue
+            .push_back(TraceIpMessage::new(QueuedFrame::Drop(1)));
     }
 
     /// Accept a pending `dbg:trace_client` connection when no client is attached.
@@ -357,29 +446,17 @@ impl IpTracerPort {
             // Still listening, no client yet: hold the queued frames.
             return Ok(0);
         };
-        let mut written = 0;
-        while let Some(frame) = self.queue.front() {
-            let bytes = frame.to_wire();
-            match sock.write_all(&bytes) {
-                Ok(()) => {
-                    self.queue.pop_front();
-                    written += 1;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // Remote reader is slow; leave the rest queued and retry on
-                    // the next flush. Not an error.
-                    break;
-                }
-                Err(e) => {
-                    self.close_client();
-                    if self.listener.is_some() {
-                        return Ok(written);
-                    }
-                    return Err(e);
+        match flush_queue(&mut self.queue, sock) {
+            Ok(written) => Ok(written),
+            Err(failure) => {
+                self.close_client();
+                if self.listener.is_some() {
+                    Ok(failure.completed)
+                } else {
+                    Err(failure.error)
                 }
             }
         }
-        Ok(written)
     }
 
     /// Drop the current client while retaining the listener and queued frames.
@@ -388,6 +465,10 @@ impl IpTracerPort {
     /// `FLAG_LISTEN_PORT`; it does not terminate the Erlang port.
     fn close_client(&mut self) {
         self.client = None;
+        // A replacement client starts a new byte stream and did not receive a
+        // prior client's prefix. Retain FILL_ALWAYS frames, but restart each
+        // one at its framing boundary.
+        rewind_queue(&mut self.queue);
     }
 }
 
@@ -396,8 +477,44 @@ mod tests {
     use super::*;
     use dreamvm_term::Term;
     use erly_symbols::Atom;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
+
+    enum WriteStep {
+        Bytes(usize),
+        WouldBlock,
+    }
+
+    struct ScriptedWriter {
+        steps: VecDeque<WriteStep>,
+        bytes: Vec<u8>,
+    }
+
+    impl ScriptedWriter {
+        fn new(steps: impl IntoIterator<Item = WriteStep>) -> Self {
+            Self {
+                steps: steps.into_iter().collect(),
+                bytes: Vec::new(),
+            }
+        }
+    }
+
+    impl Write for ScriptedWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            match self.steps.pop_front().expect("test supplied a write step") {
+                WriteStep::Bytes(limit) => {
+                    let count = limit.min(buffer.len());
+                    self.bytes.extend_from_slice(&buffer[..count]);
+                    Ok(count)
+                }
+                WriteStep::WouldBlock => Err(std::io::ErrorKind::WouldBlock.into()),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn atom(s: &str) -> Term {
         Term::atom(Atom::from_utf8(s.as_bytes()).unwrap())
@@ -428,6 +545,74 @@ mod tests {
     #[test]
     fn put_be32_is_network_byte_order() {
         assert_eq!(put_be32(0x0A0B0C0D), [0x0A, 0x0B, 0x0C, 0x0D]);
+    }
+
+    #[test]
+    fn short_write_then_would_block_resumes_without_replaying_the_prefix() {
+        let payload = vec![0x83, 0x61, 0x07, 0x83, 0x61, 0x08];
+        let expected = frame_binary(&payload);
+        let mut queue = VecDeque::from([TraceIpMessage::new(QueuedFrame::Binary(payload))]);
+        let mut writer = ScriptedWriter::new([WriteStep::Bytes(4), WriteStep::WouldBlock]);
+
+        assert_eq!(flush_queue(&mut queue, &mut writer).unwrap(), 0);
+        assert_eq!(writer.bytes, expected[..4]);
+        assert_eq!(queue.front().expect("frame remains queued").written, 4);
+        assert_eq!(
+            queue
+                .front()
+                .expect("frame remains queued")
+                .remaining()
+                .len(),
+            expected.len() - 4
+        );
+
+        writer.steps.push_back(WriteStep::Bytes(usize::MAX));
+        assert_eq!(flush_queue(&mut queue, &mut writer).unwrap(), 1);
+        assert!(queue.is_empty());
+        assert_eq!(writer.bytes, expected, "the accepted prefix appears once");
+    }
+
+    #[test]
+    fn replacement_client_restarts_a_partial_frame_at_its_boundary() {
+        let payload = vec![0x83, 0x61, 0x2A];
+        let expected = frame_binary(&payload);
+        let (socket, _peer) = loopback_pair();
+        let mut port = IpTracerPort::new(socket, 8).expect("construct test port");
+        port.queue
+            .push_back(TraceIpMessage::new(QueuedFrame::Binary(payload)));
+        let mut first_client = ScriptedWriter::new([WriteStep::Bytes(3), WriteStep::WouldBlock]);
+
+        assert_eq!(flush_queue(&mut port.queue, &mut first_client).unwrap(), 0);
+        assert_eq!(first_client.bytes, expected[..3]);
+
+        // The replacement did not receive the old stream's prefix, so the
+        // production disconnect path must rewind before accepting it.
+        port.close_client();
+        assert_eq!(port.queue.front().expect("frame retained").written, 0);
+        let mut replacement = ScriptedWriter::new([WriteStep::Bytes(usize::MAX)]);
+        assert_eq!(flush_queue(&mut port.queue, &mut replacement).unwrap(), 1);
+        assert_eq!(replacement.bytes, expected);
+    }
+
+    #[test]
+    fn a_partly_written_drop_header_is_not_mutated_by_later_drops() {
+        let (socket, _peer) = loopback_pair();
+        let mut port = IpTracerPort::new(socket, 1).expect("construct test port");
+        port.queue
+            .push_back(TraceIpMessage::new(QueuedFrame::Drop(1)));
+        let mut writer = ScriptedWriter::new([WriteStep::Bytes(2), WriteStep::WouldBlock]);
+        assert_eq!(flush_queue(&mut port.queue, &mut writer).unwrap(), 0);
+
+        assert!(!port.feed(&atom("dropped")));
+        assert_eq!(port.queue.len(), 2);
+        assert!(matches!(
+            port.queue.front().map(|message| &message.frame),
+            Some(QueuedFrame::Drop(1))
+        ));
+        assert!(matches!(
+            port.queue.back().map(|message| &message.frame),
+            Some(QueuedFrame::Drop(1))
+        ));
     }
 
     /// The payload for a binary frame is a full term_to_binary encoding -- it
