@@ -10,14 +10,14 @@
 //!
 //! ```text
 //! bits [23:0]  -- 24-bit atom table index (assigned at intern time)
-//! bits [39:24] -- 16-bit generation counter (ABA detection for atom GC)
+//! bits [39:24] -- 16-bit generation field (zero for append-only atoms)
 //! bits [63:40] -- 24-bit reserved field; currently zero
 //! ```
 //!
 //! Both the process-wide immediate-atom registry and per-VM atom tables
 //! construct these values. Equality is defined on the wrapped atom, not the
 //! packed fields, so equal canonical names remain equal across table
-//! generations.
+//! instances.
 
 use erly_symbols::Atom;
 
@@ -90,10 +90,10 @@ impl AtomIndex {
         (self.packed & INDEX_MASK) as u32
     }
 
-    /// The 16-bit generation counter from the packed representation.
+    /// The 16-bit generation field from the packed representation.
     ///
-    /// Used by `dreamvm-atom-table` for ABA detection in the atom GC.
-    /// Not part of the canonical identity.
+    /// DREAM's append-only atom registries set this to zero. It remains part
+    /// of the packed shape but is not part of canonical identity.
     pub fn generation(&self) -> u16 {
         ((self.packed >> GENERATION_SHIFT) & GENERATION_MASK) as u16
     }

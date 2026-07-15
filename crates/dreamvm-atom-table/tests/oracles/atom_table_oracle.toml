@@ -8,8 +8,8 @@
 # UTF-8 bytes using OTP's staggered-shift formula
 #   (c[0] << 23) + (c[1] << 15) + (c[2] << 7) + (c[3] >> 1)
 # where missing bytes are treated as 0. This is the authoritative ordering
-# key in erts/emulator/beam/atom.c:173-184. DREAM's `ord0_of()` (lib.rs)
-# must produce identical values for all entries below.
+# key in erts/emulator/beam/atom.c:173-184. DREAM's process-wide atom
+# registry must produce identical values for all entries below.
 #
 # ord0 values were captured from a running OTP 29.0.1 node using the same
 # formula applied to the atom's UTF-8 byte representation:
@@ -29,11 +29,8 @@
 [provenance]
 otp_version    = "29.0.1"
 generated_at   = "2026-06-06T00:00:00Z"
-# No `gen-atom-table-oracle` xtask subcommand exists yet (cross-crate xtask
-# item; see the crate scope doc Open questions). The `ord0` values are
-# hand-captured against the pinned OTP using the `Ord0` snippet in the header
-# above -- the same convention as the `gen-bif-oracle` probe. To refresh after
-# an OTP bump, re-run that snippet against the newly pinned OTP and diff.
+# No dedicated xtask refresh command exists yet. To refresh after an OTP bump,
+# run the snippet above with the pinned OTP and review the diff.
 xtask_command  = "hand-captured via the Ord0 erl snippet in the file header"
 
 # ---------------------------------------------------------------------------

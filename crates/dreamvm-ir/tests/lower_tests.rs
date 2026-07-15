@@ -1606,16 +1606,13 @@ fn factorial_instruction_count_is_known_value() {
 // by running the test with DREAMVM_UPDATE_SNAPSHOT=1 and committed. If the
 // snapshot does not exist yet this test generates it.
 //
-// The snapshot uses a stable string representation that omits the
-// `AtomIndex::packed` field -- which embeds a hash-derived shard ID that
-// varies across Rust process runs due to `DefaultHasher` randomisation.
-// Instead atoms are rendered as their canonical string name.
+// The snapshot uses atom names instead of process-wide packed indices. Names
+// are the identity; registry allocation order is an implementation detail.
 
 /// Render a `DreamModule` as a stable, process-independent snapshot string.
 ///
 /// Renders atoms as `atom("name")` instead of their full `AtomIndex::Debug`
-/// output, which contains hash-derived shard IDs that vary between process
-/// runs because `DefaultHasher` randomises the seed.
+/// output, whose process-wide registry index depends on admission order.
 ///
 /// `BifRef` operands are rendered as `M:F/A` rather than the raw registry
 /// index. The index shifts every time a new entry is inserted in the middle

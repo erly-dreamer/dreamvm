@@ -1,14 +1,12 @@
 //! `dreamvm-atom-table`: in-VM atom table for DREAM.
 //!
-//! Owns the VM-local observed set, name and index lookups, generation-tagged
-//! slots, and the configurable atom-creation limit. The default limit matches
-//! OTP's one-million-atom table. Newly admitted names also reserve their
-//! process-wide immediate-term identity through `dreamvm-term`; both limits
-//! are fallible on this VM-owned path.
+//! Owns each VM's admitted atom set and configurable creation limit. The
+//! process-wide registry in `dreamvm-term` supplies the packed index used by
+//! immediate terms; this table decides which of those identities belong to a
+//! particular VM.
 //!
 //! Sits at layer 5, above `dreamvm-term` (layer 4), which owns the
-//! `AtomIndex` packed in-VM shape; this crate allocates index values but
-//! does not define the bit layout they live in.
+//! `AtomIndex` packed in-VM shape and allocates its process-wide indices.
 //!
 //! ## Sans-io
 //!
@@ -18,17 +16,13 @@
 //! ## Shard layout
 //!
 //! 16 shards. Shard selection: `hash(name) & 0xF`. Each shard holds a
-//! HashMap (name -> shard-local index), an entry array, and a freelist of
-//! recycled shard-local indices protected by a single `RwLock`.
-//!
-//! Global `AtomIndex` = `(shard_id << 20) | shard_local_index`. Shard id
-//! occupies the high 4 bits of the 24-bit index field; shard-local index
-//! occupies the low 20 bits. 20 bits gives 1M slots per shard; with 16
-//! shards that exceeds the configurable cap ceiling.
+//! name-to-index map protected by one `RwLock`. Indices are dense,
+//! process-wide, and append-only, matching the representation used by atom
+//! terms. Atoms themselves are never garbage-collected, as on OTP.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use rustc_hash::FxHashMap;
@@ -46,39 +40,23 @@ use erly_symbols::Atom;
 const SHARD_COUNT: usize = 16;
 const SHARD_MASK: u64 = (SHARD_COUNT as u64) - 1;
 
-/// Number of bits the shard id occupies in the high end of the 24-bit
-/// `AtomIndex.index()` field. With 16 shards, 4 bits suffice.
-const SHARD_SHIFT: u32 = 20;
-
 /// Default atom cap -- matches OTP's `+t` default.
 const DEFAULT_CAP: u32 = 1_048_576;
+/// Number of distinct indices representable by the 24-bit atom field.
+const INDEX_CAPACITY: u32 = 1 << 24;
 
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
-
-/// Per-tenant partitioning identifier.
-///
-/// The current table uses `TenantId(0)`. The type is retained by the existing
-/// low-level API, but the table does not partition atoms by tenant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct TenantId(pub u32);
 
 /// Errors that can arise during atom-table operations.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AtomTableError {
     /// The table is at its cap; the new atom cannot be created.
     ///
-    /// This is a deliberate additive divergence from OTP. OTP's
-    /// `index_put_entry` calls `erts_exit(ERTS_DUMP_EXIT, ...)` and aborts
-    /// the whole emulator when the atom table is full
-    /// (`erts/emulator/beam/index.c:75-90`). DREAM instead follows the
-    /// resilience doctrine of hard caps as correctness bounds
-    /// (`docs/stewardship/resilience.md`): this crate returns a typed error
-    /// and never aborts the VM. The BIF caller (`dreamvm-bif-erlang`) is
-    /// responsible for surfacing this to the BEAM level as a `system_limit`
-    /// exit on the *offending process*, terminating the offending unit
-    /// cleanly rather than destabilizing the VM.
+    /// OTP aborts the emulator when its atom table is full. DREAM reports the
+    /// bound to its runtime caller, which can raise `system_limit` in the
+    /// process that attempted the creation.
     CapExceeded {
         /// The configured cap that was reached.
         cap: u32,
@@ -98,9 +76,7 @@ pub enum AtomTableError {
     /// OTP's cap is `MAX_ATOM_CHARACTERS = 255` *Unicode codepoints*, not
     /// bytes (`erts/emulator/beam/atom.h:29`); a multi-byte name can be far
     /// longer than 255 bytes and still be a valid atom. This variant surfaces
-    /// that specific rejection rather than collapsing it into `CapExceeded`,
-    /// which carries a different semantic (table-level resource exhaustion vs
-    /// per-atom length invariant).
+    /// that rejection separately from table-level resource exhaustion.
     NameTooLong {
         /// The codepoint count of the rejected name (same unit as `max`).
         len: usize,
@@ -131,42 +107,16 @@ impl std::error::Error for AtomTableError {}
 // Internal types
 // ---------------------------------------------------------------------------
 
-/// One atom's runtime metadata.
-struct AtomEntry {
-    /// Canonical UTF-8 name. Stored as `Arc<str>` so `by_index` returns a
-    /// cheap clone (one atomic refcount bump) rather than a heap allocation.
-    name: Arc<str>,
-    /// First 3-4 bytes packed for fast lexicographic comparison, preserving
-    /// BEAM's ord0-then-memcmp ordering. Assigned in intern-time order at
-    /// v0.1; v0.2+ may reorder for full lexicographic sort.
-    ord0: u32,
-    /// Bumped on recycle; ABA detection. Paired with the packed index in
-    /// `AtomIndex` to detect stale references after a GC recycle.
-    generation: u16,
-    /// GC live-atom mark. Set by the root walker; cleared at GC cycle start.
-    /// v0.1: placeholder (always 0); the root walker API is defined but not
-    /// wired to a GC caller until v0.2+.
-    gc_mark: AtomicU8,
-}
-
 /// Mutable per-shard state, held behind a `RwLock`.
 struct ShardState {
-    /// Name-to-shard-local-index lookup. Values are shard-local indices
-    /// (NOT global packed indices). Key is `Arc<str>` to share allocation
-    /// with `AtomEntry.name` and avoid double-allocation on intern.
-    by_name: FxHashMap<Arc<str>, u32>,
-    /// Shard-local-index to entry. Grows as atoms are allocated.
-    entries: Vec<AtomEntry>,
-    /// Recycled shard-local indices available for re-use.
-    freelist: Vec<u32>,
+    /// Names admitted by this VM and their process-wide packed identities.
+    by_name: FxHashMap<Arc<str>, AtomIndex>,
 }
 
 impl ShardState {
     fn new() -> Self {
         Self {
             by_name: FxHashMap::default(),
-            entries: Vec::new(),
-            freelist: Vec::new(),
         }
     }
 }
@@ -196,8 +146,7 @@ impl Shard {
 // AtomTable
 // ---------------------------------------------------------------------------
 
-/// In-VM atom table. Sharded hash + segmented array layout with index
-/// recycling and generation-counter ABA prevention.
+/// One VM's admitted atom table.
 ///
 /// All public methods take `&self`; interior mutability is via `RwLock`
 /// on each shard. `AtomTable` is `Send + Sync` and safe for concurrent use
@@ -217,17 +166,10 @@ impl AtomTable {
     ///
     /// # Contract
     ///
-    /// `cap` must be positive and must not exceed `16_777_215` (the 24-bit
-    /// index ceiling; `(1 << 24) - 1`). In debug builds this is enforced by
-    /// an assertion. In release builds, values above the ceiling are silently
-    /// clamped as a defensive measure; callers are responsible for honoring
-    /// the contract.
+    /// A zero cap creates a read-only empty table. Values above the 24-bit
+    /// representation capacity are clamped to that capacity.
     pub fn new(cap: u32) -> Self {
-        debug_assert!(
-            cap < (1 << 24),
-            "atom cap {cap} exceeds 24-bit index ceiling (16_777_215)"
-        );
-        let cap = cap.min((1 << 24) - 1);
+        let cap = cap.min(INDEX_CAPACITY);
         let shards: Box<[Shard]> = (0..SHARD_COUNT).map(|_| Shard::new()).collect();
         Self {
             shards,
@@ -244,32 +186,11 @@ impl AtomTable {
     ///
     /// Returns `Err(CapExceeded)` if the table is at its cap and `name` is new.
     pub fn intern(&self, name: &str) -> Result<AtomIndex, AtomTableError> {
-        self.intern_in_tenant(name, TenantId(0))
-    }
-
-    /// Per-tenant intern.
-    ///
-    /// `tenant` must be `TenantId(0)`. The current table does not store or
-    /// partition entries by tenant.
-    ///
-    /// Returns `Err(CapExceeded)` if the table is at its cap and `name` is new.
-    pub fn intern_in_tenant(
-        &self,
-        name: &str,
-        tenant: TenantId,
-    ) -> Result<AtomIndex, AtomTableError> {
-        debug_assert_eq!(
-            tenant.0, 0,
-            "v0.1 only supports TenantId(0); multi-tenant lands v0.5+"
-        );
-
         // Length guard before any table mutation. OTP caps atom names at 255
         // characters (MAX_ATOM_CHARACTERS in erts/emulator/beam/atom.h:29);
         // names beyond that are rejected with a typed error, never a panic.
-        // Without this guard, pack_index's `name.parse::<Atom>().expect(...)`
-        // panics on an overlong name. `len` reports the codepoint count, the
-        // same unit as `max`, so the error never mixes bytes against a
-        // character limit.
+        // `len` reports the codepoint count, the same unit as `max`, so the
+        // error never mixes bytes against a character limit.
         let char_count = name.chars().count();
         if char_count > 255 {
             return Err(AtomTableError::NameTooLong {
@@ -284,16 +205,24 @@ impl AtomTable {
         // Fast path: read lock, atom already present.
         {
             let state = shard.read();
-            if let Some(&local_idx) = state.by_name.get(name) {
-                let entry = &state.entries[local_idx as usize];
-                return Ok(pack_index(shard_id, local_idx, entry.generation, name));
+            if let Some(index) = state.by_name.get(name) {
+                return Ok(index.clone());
             }
         }
 
-        // Cap enforcement before acquiring the write lock: compare_exchange
-        // atomically increments total_count if under cap, preventing TOCTOU
-        // races where two threads both observe count < cap and both proceed
-        // to insert, overshooting the cap by one.
+        // Slow path: write lock, insert new atom.
+        let mut state = shard.write();
+
+        // Re-check after acquiring the write lock. Capacity is claimed only
+        // after this check, so concurrent first interns of the same name wait
+        // for the winner instead of observing its in-flight slot as a full
+        // table.
+        if let Some(index) = state.by_name.get(name) {
+            return Ok(index.clone());
+        }
+
+        // Claim one VM-local capacity slot. The CAS prevents different shards
+        // from overshooting the table cap concurrently.
         loop {
             let current = self.total_count.load(Ordering::Acquire);
             if current >= self.cap {
@@ -308,75 +237,28 @@ impl AtomTable {
             }
         }
 
-        // Slow path: write lock, insert new atom.
-        let mut state = shard.write();
-
-        // Re-check after acquiring write lock (another thread may have beaten
-        // us). If the atom is now present, undo the pre-claimed count slot.
-        if let Some(&local_idx) = state.by_name.get(name) {
-            self.total_count.fetch_sub(1, Ordering::Relaxed);
-            let entry = &state.entries[local_idx as usize];
-            return Ok(pack_index(shard_id, local_idx, entry.generation, name));
-        }
-
         // Reserve the process-wide immediate-term identity before publishing
         // the VM-local entry. `Term::atom_indexed` can then only find an
         // existing identity and cannot turn aggregate multi-VM exhaustion into
         // a process-wide panic. Nothing in the VM table has been mutated yet;
         // on failure, release the count slot claimed above.
-        if let Err(error) = atom_registry::try_intern(name) {
-            self.total_count.fetch_sub(1, Ordering::Relaxed);
-            return Err(match error {
-                AtomRegistryError::CapacityExceeded { capacity } => {
-                    AtomTableError::ProcessCapacityExceeded { capacity }
-                }
-                AtomRegistryError::InvalidName(_) => AtomTableError::NameTooLong {
-                    len: name.chars().count(),
-                    max: 255,
-                },
-            });
-        }
-
-        // Allocate an Arc<str> once; share it between by_name and the entry.
-        let arc_name: Arc<str> = Arc::from(name);
-
-        // ord0: pack the first up-to-4 bytes of the UTF-8 name for fast
-        // lexicographic comparison (BEAM's ord0-then-memcmp ordering). The
-        // field is populated correctly here so v0.2+ can rely on it without a
-        // migration. The staggered-shift formula mirrors OTP exactly so that a
-        // signed `aa->ord0 - bb->ord0` subtraction yields the correct sort
-        // order; OTP leaves the sign bit clear and spaces the bytes to avoid
-        // byte-boundary aliasing (atom.c:173-184, erts_cmp_atoms in
-        // erl_utils.h:193-220).
-        let ord0 = ord0_of(name);
-
-        // Pop a recycled index or allocate a fresh one.
-        let local_idx: u32 = if let Some(idx) = state.freelist.pop() {
-            // Reuse a freed slot. The generation was already bumped at free
-            // time (by the GC or free_for_test), so the old AtomIndex is
-            // already stale. We do NOT bump again here; the current
-            // (post-free) generation is the correct generation for the new
-            // occupant's AtomIndex.
-            let entry = &mut state.entries[idx as usize];
-            entry.name = Arc::clone(&arc_name);
-            entry.ord0 = ord0;
-            entry.gc_mark.store(0, Ordering::Relaxed);
-            state.by_name.insert(arc_name, idx);
-            idx
-        } else {
-            let idx = state.entries.len() as u32;
-            state.entries.push(AtomEntry {
-                name: Arc::clone(&arc_name),
-                ord0,
-                generation: 0,
-                gc_mark: AtomicU8::new(0),
-            });
-            state.by_name.insert(arc_name, idx);
-            idx
+        let index = match atom_registry::try_intern(name) {
+            Ok(index) => index,
+            Err(error) => {
+                self.total_count.fetch_sub(1, Ordering::Relaxed);
+                return Err(match error {
+                    AtomRegistryError::CapacityExceeded { capacity } => {
+                        AtomTableError::ProcessCapacityExceeded { capacity }
+                    }
+                    AtomRegistryError::InvalidName(_) => AtomTableError::NameTooLong {
+                        len: name.chars().count(),
+                        max: 255,
+                    },
+                });
+            }
         };
-
-        let generation = state.entries[local_idx as usize].generation;
-        Ok(pack_index(shard_id, local_idx, generation, name))
+        state.by_name.insert(Arc::from(name), index.clone());
+        Ok(index)
     }
 
     /// OTP `erts_atom_get` -- the existence predicate behind
@@ -428,91 +310,49 @@ impl AtomTable {
     pub fn by_name(&self, name: &str) -> Option<AtomIndex> {
         let shard_id = shard_id_for(name);
         let state = self.shards[shard_id].read();
-        let &local_idx = state.by_name.get(name)?;
-        let entry = &state.entries[local_idx as usize];
-        Some(pack_index(shard_id, local_idx, entry.generation, name))
+        state.by_name.get(name).cloned()
     }
 
     /// Returns the name for a given `AtomIndex`.
     ///
-    /// Returns a cloned `Arc<str>` (one atomic refcount bump; no heap
-    /// allocation). Returns `None` if the index is stale (generation mismatch
-    /// after a GC recycle) or out of range. This is the ABA-detection gate: an
-    /// `AtomIndex` captured before a recycle carries the old generation and
-    /// will not match the new generation stored in the entry.
+    /// Returns a cloned `Arc<str>` (one atomic refcount bump, no string
+    /// allocation). Returns `None` when the identity was not admitted by this
+    /// table or its packed index does not match the process registry. The
+    /// latter check prevents an index produced by another registry or test
+    /// helper from resolving to an unrelated local atom.
     pub fn by_index(&self, idx: AtomIndex) -> Option<Arc<str>> {
-        let packed = idx.index(); // global 24-bit index
-        let shard_id = (packed >> SHARD_SHIFT) as usize;
-        let local_idx = packed & ((1 << SHARD_SHIFT) - 1);
-
-        if shard_id >= SHARD_COUNT {
-            return None;
-        }
-
-        let state = self.shards[shard_id].read();
-        let entry = state.entries.get(local_idx as usize)?;
-
-        // Generation check: stale reference returns None.
-        if entry.generation != idx.generation() {
-            return None;
-        }
-
-        Some(Arc::clone(&entry.name))
+        self.admitted_name_at(idx.atom().as_str(), idx.index(), idx.generation())
     }
 
-    /// Returns the name for a given raw global index, without a generation check.
+    /// Returns the admitted name for a process-wide raw atom index.
     ///
     /// Used by `erlang:list_to_ref/1` and `erlang:list_to_port/1` when parsing
     /// the numeric channel-number slot in `"#Ref<N.X.Y.Z>"` format.  The
     /// channel number is a raw atom-table index (matching OTP's `atom_val` /
     /// `erts_channel_no_to_dist_entry` convention); no `AtomIndex` ABA guard is
-    /// appropriate here because the caller obtained `N` from a string, not from
-    /// a live in-VM reference.
+    /// appropriate here because atoms are append-only and the caller obtained
+    /// `N` from a string rather than a live term.
     ///
-    /// Returns `None` if `raw` is out of range or the slot is empty (recycled
-    /// and not yet re-interned).
+    /// Returns `None` if `raw` is unassigned process-wide or its atom was not
+    /// admitted by this VM.
     ///
     /// OTP analogue: `erts_channel_no_to_dist_entry` (`erl_node_tables.c:316`)
     /// calls `make_atom(cno)` then `find_dist_entry`; this method is the
     /// equivalent raw index-to-name lookup on the DREAM atom table.
     pub fn by_raw_index(&self, raw: u32) -> Option<Arc<str>> {
-        let shard_id = (raw >> SHARD_SHIFT) as usize;
-        let local_idx = raw & ((1 << SHARD_SHIFT) - 1);
-
-        if shard_id >= SHARD_COUNT {
-            return None;
-        }
-
-        let state = self.shards[shard_id].read();
-        state
-            .entries
-            .get(local_idx as usize)
-            .map(|e| Arc::clone(&e.name))
+        let entry = atom_registry::resolve(raw)?;
+        self.admitted_name_at(entry.name(), raw, 0)
     }
 
-    /// Returns the `ord0` field for a live `AtomIndex`.
+    /// Returns OTP's `ord0` key for an atom admitted by this table.
     ///
     /// `ord0` holds the first up-to-4 bytes of the atom name packed as a big-
     /// endian `u32`, enabling fast lexicographic comparison without a full
-    /// string compare (BEAM's ord0-then-memcmp ordering). Returns `None` for
-    /// stale or out-of-range indices (same generation check as `by_index`).
+    /// string compare (BEAM's ord0-then-memcmp ordering). Returns `None` for an
+    /// identity that this VM did not admit or whose packed index is invalid.
     pub fn ord0(&self, idx: AtomIndex) -> Option<u32> {
-        let packed = idx.index();
-        let shard_id = (packed >> SHARD_SHIFT) as usize;
-        let local_idx = packed & ((1 << SHARD_SHIFT) - 1);
-
-        if shard_id >= SHARD_COUNT {
-            return None;
-        }
-
-        let state = self.shards[shard_id].read();
-        let entry = state.entries.get(local_idx as usize)?;
-
-        if entry.generation != idx.generation() {
-            return None;
-        }
-
-        Some(entry.ord0)
+        self.admitted_name_at(idx.atom().as_str(), idx.index(), idx.generation())?;
+        atom_registry::global().ord0(idx.index())
     }
 
     /// Latin-1 intern path.
@@ -540,14 +380,6 @@ impl AtomTable {
         self.intern(&name)
     }
 
-    /// GC root walker.
-    ///
-    /// This reserved hook is currently a no-op. Production atom entries are
-    /// append-only; only tests exercise slot recycling.
-    pub fn walk_roots<F: FnMut(AtomIndex)>(&self, _f: F) {
-        // Reserved for a future atom-liveness policy.
-    }
-
     /// Returns the current atom count across all shards.
     ///
     /// The count is maintained atomically. A concurrent insertion claims its
@@ -562,45 +394,11 @@ impl AtomTable {
         self.len() == 0
     }
 
-    /// Test-only hook: free the slot for `idx`, making it available for
-    /// recycling.
-    ///
-    /// After calling this, `by_index(idx)` returns `None` (the entry is
-    /// removed from the name map, its generation is bumped to invalidate
-    /// the old index immediately, and its slot is pushed to the freelist).
-    /// The generation is bumped exactly once, here on free; a subsequent
-    /// `intern` that reuses the slot does NOT bump again, so the recycled
-    /// `AtomIndex` carries `generation = idx.generation() + 1`.
-    ///
-    /// Bumping on free (rather than only on re-use) is the correct
-    /// invariant: a freed slot is stale the moment it is freed, not only
-    /// after it is reused. The production GC walker will follow the same
-    /// discipline if production recycling is added.
-    #[cfg(test)]
-    pub(crate) fn free_for_test(&self, idx: AtomIndex) {
-        let packed = idx.index();
-        let shard_id = (packed >> SHARD_SHIFT) as usize;
-        let local_idx = packed & ((1 << SHARD_SHIFT) - 1);
-
-        let mut state = self.shards[shard_id].write();
-
-        // Only free if the generation still matches (idempotent on double-free).
-        let should_free = state
-            .entries
-            .get(local_idx as usize)
-            .is_some_and(|e| e.generation == idx.generation());
-
-        if should_free {
-            let name = Arc::clone(&state.entries[local_idx as usize].name);
-            state.by_name.remove(&name);
-            // Bump the generation immediately so by_index returns None right
-            // after free, not only after the slot is re-used. This is the
-            // ABA-prevention invariant: a freed slot is stale on free.
-            state.entries[local_idx as usize].generation =
-                state.entries[local_idx as usize].generation.wrapping_add(1);
-            state.freelist.push(local_idx);
-            self.total_count.fetch_sub(1, Ordering::Relaxed);
-        }
+    fn admitted_name_at(&self, name: &str, index: u32, generation: u16) -> Option<Arc<str>> {
+        let state = self.shards[shard_id_for(name)].read();
+        let (stored_name, stored_index) = state.by_name.get_key_value(name)?;
+        (stored_index.index() == index && stored_index.generation() == generation)
+            .then(|| Arc::clone(stored_name))
     }
 }
 
@@ -641,35 +439,6 @@ fn shard_id_for(name: &str) -> usize {
     let mut h = FxHasher::default();
     name.hash(&mut h);
     (h.finish() & SHARD_MASK) as usize
-}
-
-/// Compute the OTP-compatible `ord0` collation key for an atom name.
-///
-/// Packs the first up-to-4 bytes with OTP's staggered-shift formula
-/// `(c[0] << 23) + (c[1] << 15) + (c[2] << 7) + (c[3] >> 1)` (missing bytes
-/// treated as `0`). The shifts space the bytes so a signed difference of two
-/// ord0 values reproduces lexicographic order without byte-boundary aliasing,
-/// and leave the sign bit clear so the subtraction never overflows into it.
-/// Verified against OTP `erts/emulator/beam/atom.c:173-184`.
-fn ord0_of(name: &str) -> u32 {
-    let b = name.as_bytes();
-    let byte = |i: usize| -> u32 { u32::from(if i < b.len() { b[i] } else { 0 }) };
-    (byte(0) << 23) + (byte(1) << 15) + (byte(2) << 7) + (byte(3) >> 1)
-}
-
-/// Pack a global `AtomIndex` from shard id, shard-local index, generation,
-/// and the canonical atom name string.
-///
-/// Global index = `(shard_id << SHARD_SHIFT) | local_idx`. The high 4 bits
-/// of the 24-bit field are the shard id; the low 20 bits are the shard-local
-/// index. With 16 shards and a cap of 1M, the shard-local index needs at
-/// most 17 bits; 20 bits gives headroom.
-fn pack_index(shard_id: usize, local_idx: u32, generation: u16, name: &str) -> AtomIndex {
-    let global_idx = ((shard_id as u32) << SHARD_SHIFT) | local_idx;
-    let atom = name
-        .parse::<Atom>()
-        .expect("atom name already validated on insert");
-    AtomIndex::pack(atom, global_idx, generation)
 }
 
 // ---------------------------------------------------------------------------
@@ -745,16 +514,39 @@ mod tests {
     }
 
     #[test]
-    fn by_index_returns_none_for_stale_generation() {
+    fn by_index_rejects_a_forged_packed_identity() {
         let table = AtomTable::default();
         let idx = table.intern("transient").unwrap();
-        table.free_for_test(idx.clone());
+        let forged = AtomIndex::pack(idx.atom().clone(), idx.index(), 1);
 
-        // After freeing, the old index is stale and must return None.
         assert!(
-            table.by_index(idx).is_none(),
-            "stale AtomIndex must return None from by_index"
+            table.by_index(forged).is_none(),
+            "the table must reject a non-canonical generation"
         );
+    }
+
+    #[test]
+    fn vm_tables_share_the_process_wide_dense_index() {
+        let first = AtomTable::default();
+        let second = AtomTable::default();
+
+        let first_index = first.intern("shared_between_vms").unwrap();
+        let second_index = second.intern("shared_between_vms").unwrap();
+
+        assert_eq!(first_index.index(), second_index.index());
+        assert_eq!(
+            second.by_raw_index(first_index.index()).as_deref(),
+            Some("shared_between_vms")
+        );
+    }
+
+    #[test]
+    fn raw_lookup_requires_admission_by_this_vm() {
+        let first = AtomTable::default();
+        let second = AtomTable::default();
+        let index = first.intern("first_vm_only").unwrap();
+
+        assert!(second.by_raw_index(index.index()).is_none());
     }
 
     #[test]
@@ -786,6 +578,35 @@ mod tests {
             result.is_ok(),
             "re-intern of existing atom must succeed at cap"
         );
+    }
+
+    #[test]
+    fn concurrent_first_intern_of_one_name_succeeds_at_cap() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let thread_count = 16;
+        let table = Arc::new(AtomTable::new(1));
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let handles: Vec<_> = (0..thread_count)
+            .map(|_| {
+                let table = Arc::clone(&table);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    table.intern("one_shared_name")
+                })
+            })
+            .collect();
+
+        let indices: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("intern thread must not panic"))
+            .collect::<Result<_, _>>()
+            .expect("duplicate admission must not spuriously hit the cap");
+
+        assert_eq!(table.len(), 1);
+        assert!(indices.windows(2).all(|pair| pair[0] == pair[1]));
     }
 
     #[test]
@@ -987,13 +808,13 @@ mod tests {
     }
 
     #[test]
-    fn ord0_returns_none_for_stale_index() {
+    fn ord0_returns_none_for_forged_generation() {
         let table = AtomTable::default();
         let idx = table.intern("ord0_atom").unwrap();
-        table.free_for_test(idx.clone());
+        let forged = AtomIndex::pack(idx.atom().clone(), idx.index(), 1);
         assert!(
-            table.ord0(idx).is_none(),
-            "stale index must return None from ord0"
+            table.ord0(forged).is_none(),
+            "a forged generation must return None from ord0"
         );
     }
 
@@ -1011,113 +832,6 @@ mod tests {
 
         table.intern("b").unwrap();
         assert_eq!(table.len(), 2);
-    }
-
-    #[test]
-    fn freelist_reused_before_fresh_allocation() {
-        // Intern one atom, free it, intern a different one.
-        // The new atom should reuse the same shard-local slot (freelist pop)
-        // and the new AtomIndex must have generation == 1.
-        //
-        // We construct names that hash to the same shard to make this
-        // deterministic. We search for two such names.
-        let table = AtomTable::default();
-
-        // "foo" and "qux" -- find two names that land on the same shard.
-        // Rather than relying on a specific hash value, derive the shard ids.
-        let name_a = "slot_a";
-        let shard_a = shard_id_for(name_a);
-
-        // Find a second name on the same shard.
-        let name_b = (0u32..)
-            .map(|i| format!("slot_b_{i}"))
-            .find(|n| shard_id_for(n) == shard_a)
-            .unwrap();
-
-        let idx_a = table.intern(name_a).unwrap();
-        let local_before = idx_a.index() & ((1 << SHARD_SHIFT) - 1);
-
-        table.free_for_test(idx_a.clone());
-
-        // Intern a different name; it should pop local_before from the freelist.
-        let idx_b = table.intern(&name_b).unwrap();
-        let local_after = idx_b.index() & ((1 << SHARD_SHIFT) - 1);
-
-        assert_eq!(
-            local_before, local_after,
-            "freelist must be used before fresh allocation"
-        );
-        assert_eq!(
-            idx_b.generation(),
-            1,
-            "generation must be 1 after first free (bumped on free) + reuse (not bumped again)"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // ABA prevention (canonical correctness test)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn aba_prevention_stale_index_not_equal_to_recycled_index() {
-        // Step 1: intern "aba_atom", capture AtomIndex(idx=N, gen=G1).
-        let table = AtomTable::default();
-        let idx_g1 = table.intern("aba_atom").unwrap();
-        let gen_g1 = idx_g1.generation();
-        assert_eq!(gen_g1, 0, "first allocation must have generation 0");
-
-        // Step 2: free the slot (simulates GC).
-        table.free_for_test(idx_g1.clone());
-
-        // After free, old index is stale.
-        assert!(
-            table.by_index(idx_g1.clone()).is_none(),
-            "freed AtomIndex must return None from by_index"
-        );
-
-        // Step 3: intern a different atom that forces reuse of the same
-        // shard-local slot (freelist pop). We need a name on the same shard.
-        let shard_of_aba = shard_id_for("aba_atom");
-        let recycled_name = (0u32..)
-            .map(|i| format!("recycled_{i}"))
-            .find(|n| shard_id_for(n) == shard_of_aba)
-            .unwrap();
-
-        let idx_g2 = table.intern(&recycled_name).unwrap();
-
-        // Step 4: verify generation was bumped.
-        assert_eq!(
-            idx_g2.generation(),
-            gen_g1 + 1,
-            "recycled slot must have generation G1+1"
-        );
-
-        // Step 5: old and new AtomIndex are NOT equal under ==.
-        // (AtomIndex equality is on the canonical Atom, so comparing two
-        // different atom names is always false. The critical assertion is that
-        // the packed bits -- specifically the generation -- differ, preventing
-        // silent ABA confusion when checking `by_index`.)
-        assert_ne!(
-            idx_g1, idx_g2,
-            "AtomIndex for old slot and recycled slot must not be equal"
-        );
-        assert_ne!(
-            idx_g1.generation(),
-            idx_g2.generation(),
-            "generation must differ between old and recycled AtomIndex"
-        );
-
-        // Step 6: by_index with the old (stale) index still returns None.
-        assert!(
-            table.by_index(idx_g1).is_none(),
-            "stale AtomIndex must still return None after slot is recycled"
-        );
-
-        // Step 7: by_index with the new index returns the correct name.
-        let retrieved = table
-            .by_index(idx_g2)
-            .expect("fresh AtomIndex must resolve");
-        assert_eq!(retrieved.as_ref(), recycled_name.as_str());
     }
 
     // -----------------------------------------------------------------------

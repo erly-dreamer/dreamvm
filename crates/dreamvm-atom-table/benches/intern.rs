@@ -1,9 +1,4 @@
-// Criterion benchmark: AtomTable intern / lookup throughput.
-//
-// PURPOSE -- measurement rig for the atom-table hot path. The atom table is
-// hit on every atom literal in executed bytecode, every function name, every
-// record tag, so its intern/lookup cost is a systemic floor on VM throughput.
-// This rig isolates that cost below the BIF dispatch layer.
+// Criterion benchmarks for atom admission and lookup.
 //
 // Cases:
 //   intern_existing -- repeated intern of names already in the table. This is
@@ -15,12 +10,9 @@
 //                      steady state but exercises allocation + hashmap grow.
 //   existing_lookup -- existing()/1 read-only existence check (no insert).
 //
-// DISCIPLINE: drives the real AtomTable over constructed ASCII names (no .beam
-// needed: the cost being measured is the hash + shard lookup, below the loader).
-//
-// HOW TO READ IT: run `cargo bench -p dreamvm-atom-table --bench intern`.
-// Compare before/after a hasher change; the existing-path number is the one
-// that moves when the per-lookup hash cost changes.
+// Run with `cargo bench -p dreamvm-atom-table --bench intern`. Constructed
+// ASCII names are appropriate here because the measured work is below the
+// loader: hashing, shard locking, registry admission, and lookup.
 
 #![allow(missing_docs)]
 

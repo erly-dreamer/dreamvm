@@ -51,7 +51,7 @@ just init-bytecode dispatch:
 - **BEAM disassembly ~10%** -- `erly_beam_disasm::decode::disassemble` (4.6%) +
   `Cursor::decode_operand` (3.9%) + `resolve_instruction` (1.2%).
 - **malloc/free/memcpy churn ~15%** (libc) -- per-module allocation during load.
-- **atom interning ~4%** (`intern_in_tenant` + SipHash), **IR lowering ~3%**
+- **atom interning ~4%** (the former SipHash-based intern path), **IR lowering ~3%**
   (`lower_instruction_into` + `check_label_refs`), **MD5 ~2%** (module version
   hash), **ETF literal decode ~1%**.
 - Only a modest slice is `Dispatcher::run` (~2.7%) -- the actual boot init bytecode.

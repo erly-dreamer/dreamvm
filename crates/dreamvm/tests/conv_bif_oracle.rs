@@ -11,12 +11,9 @@
 //! `erts/emulator/beam/erl_node_container_utils.h` `dist_entry_channel_no`:
 //! a term that belongs to the local node prints channel `0`
 //! (`ERST_INTERNAL_CHANNEL_NO`); a remote node prints `atom_val(sysname)` --
-//! the dense atom-table index of the node-name atom. ADR 0013 chunk N2 gave
-//! `dreamvm-term` the OTP-faithful node-index table; the DREAM conversion
-//! BIFs (`ref_node_slot` / `channel_no_to_atom` in
-//! `dreamvm-bif-erlang/src/process.rs`) read that dense index off the atom
-//! table -- `0` for local, the node atom's `AtomIndex` index for remote --
-//! rather than re-deriving the old `(shard_id<<20)|local` packed scheme.
+//! the dense atom-table index of the node-name atom. DREAM's process-wide,
+//! append-only atom registry supplies that index. The conversion BIFs use `0`
+//! for local terms and the node atom's packed index for remote terms.
 //!
 //! # Why this fixture only exercises LOCAL terms
 //!

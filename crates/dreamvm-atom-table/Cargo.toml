@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "In-VM atom table with index-recycling GC and generation counter"
+description = "Per-VM atom admission table with process-wide packed identities"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
