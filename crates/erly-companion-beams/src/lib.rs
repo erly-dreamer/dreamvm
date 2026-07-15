@@ -101,9 +101,9 @@ pub struct CompanionBeam {
     /// Exposed for asserting against the peer's `code:which/1` result
     /// after a load.
     pub module: Atom,
-    /// Companion library version, parsed from the `.beam`'s `vsn`
-    /// attribute. Bumps when the companion's wire-shape protocol with
-    /// `erly-anchor` / `erly-cluster` changes.
+    /// The companion's protocol version, parsed from the `.beam`'s `vsn`
+    /// attribute. Equal to [`COMPANION_PROTOCOL_VSN`] for every bundled
+    /// blob.
     pub companion_vsn: u32,
     /// The raw `.beam` bytes, ready to feed to `code:load_binary/3` on
     /// the peer.
