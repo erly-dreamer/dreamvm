@@ -61,12 +61,8 @@ cargo test
 The generated project carries the exact SDK sources bundled with the `dreamvm`
 executable while DREAM's crates remain unpublished.
 
-The [native supervision example](examples/native-supervision/) is the next
-Rust-only step. It restarts a failed async worker behind one registered name
-without loading an OTP runtime payload.
-
-Applications that only need DREAM's Rust process model leave the BEAM engine
-out of the executable with the same dependency declaration:
+Applications that only need DREAM's Rust process model can leave the BEAM
+engine out of the executable:
 
 ```toml
 [dependencies]
@@ -76,51 +72,35 @@ dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features =
 This keeps pids, mailboxes, links, monitors, supervision, and the async,
 thread, and fiber process homes. It leaves out bytecode execution, BIFs, ETS,
 ports, distribution, code loading, and runtime bundles. The ordinary
-`dreamvm-native = "..."` declaration still enables the complete BEAM-capable
-runtime. DREAM's crates are currently source-only, so the path points into a
-checkout. See the [process homes example](examples/process-homes/) for the
-async, thread, and fiber homes in a checked native-only application.
+`dreamvm-native = "..."` declaration enables the complete BEAM-capable runtime.
+DREAM's crates are currently source-only, so the path points into a checkout.
 
-The [embedded rules example](examples/embedded-rules/) compiles and embeds a
-small Erlang application in a Rust-owned binary, then demonstrates typed calls
-in both directions between Rust and Erlang. Its clean-copy test runs without
-loose application files or Erlang installed at runtime.
+## Choose an example
 
-The [embedded Elixir example](examples/embedded-elixir/) covers the live
-development path: a Rust application boots Elixir, defines and reloads a
-module, and lets that module call a typed Rust service. Its test runs with both
-a DREAM-owned Tokio runtime and a runtime lent by the host.
+Each example is a buildable project with an automated test for the behavior it
+teaches.
 
-The [native extension example](examples/native-extension/) shows the other
-BEAM-facing Rust shape: short `#[bif]` functions share state through an opaque
-`#[resource]` handle and read live OTP application configuration.
+| If you want to... | Start with | What it shows |
+| --- | --- | --- |
+| Add restart policy to a Rust service | [Native supervision](examples/native-supervision/) | A failed async worker is replaced behind the same registered name, with no BEAM runtime payload. |
+| Use an existing Tokio runtime | [Tokio host](examples/tokio-host/) | Async startup, calls, and shutdown while DREAM borrows the host runtime. |
+| Choose between async, thread, and fiber processes | [Process homes](examples/process-homes/) | One typed protocol across the three native process styles. |
+| Call Erlang from Rust and Rust from Erlang | [Embedded rules](examples/embedded-rules/) | A small Erlang application compiled and embedded by Cargo with DREAM's minimal runtime. |
+| Develop and reload Elixir from a Rust host | [Embedded Elixir](examples/embedded-elixir/) | Filesystem-backed Elixir code calling a typed Rust service on owned and borrowed Tokio runtimes. |
+| Write short BEAM-callable Rust functions | [Native extension](examples/native-extension/) | `#[bif]`, opaque resources, and live OTP application configuration. |
+| Add Rust to a rebar3 application | [Erlang interop](examples/erlang-interop/) | Erlang and a typed Rust service assembled with OTP into one executable. |
+| Supervise Rust from a Mix application | [Supervised counter](examples/supervised-counter/) | An Elixir supervisor restarts a Rust service and calls it with `GenServer.call/2`. |
+| Add Rust to a Gleam application | [Gleam interop](examples/gleam-interop/) | Gleam and Rust sharing ordinary tagged BEAM messages in one executable. |
+| Test a mixed Rust and Erlang component | [Interop testing](examples/interop-testing/) | Live source compilation for small tests and committed `.beam` fixtures with OTP oracle results. |
 
-Rust services can also be linked into a DREAM command-line binary and started
-from an Erlang or Elixir supervision tree. BEAM callers use ordinary
-`gen_server:call` messages; there is no second bridge protocol.
+Rust services linked into a DREAM executable can be started from ordinary
+Erlang, Elixir, or Gleam supervision trees. BEAM callers use the normal
+`gen_server` protocol; DREAM does not add a separate bridge protocol.
 
-The [interop testing example](examples/interop-testing/) is the shortest
-Erlang-side development loop. It compiles a small Erlang client inside a live
-DREAM test, calls the real typed Rust service, and also demonstrates committed
-`.beam` fixtures and oracle replay.
-
-The [Erlang interop example](examples/erlang-interop/) is a normal rebar3
-application that calls a typed Rust counter through `gen_server:call/2`. The
-application, Rust service, and OTP runtime ship together in one executable.
-
-The [supervised counter example](examples/supervised-counter/) is a normal Mix
-application that starts a typed Rust service as an OTP child. Its ExUnit test
-crashes that service, observes the supervisor replace it with a new pid and
-fresh state, then calls it again.
-
-The [Gleam interop example](examples/gleam-interop/) keeps the same boundary
-smaller: a Gleam module and a typed Rust counter exchange ordinary tagged
-tuples through `gen_server:call/2`, then ship together in one executable.
-
-`dreamvm build` can assemble these applications into standalone executables.
-The generated Cargo project includes DREAM's currently unpublished sources, so
-it can be copied away from the original checkout and built there. See the
-[assembly guide](docs/rust-interop/07-assembly.md) and
+`dreamvm build` assembles mixed-language applications into standalone
+executables. The generated Cargo project includes DREAM's currently
+unpublished sources, so it can be copied away from the original checkout and
+built there. See the [assembly guide](docs/rust-interop/07-assembly.md) and
 [installation requirements](docs/install.md).
 
 ## Run BEAM code

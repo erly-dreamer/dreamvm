@@ -5,15 +5,23 @@ example.
 
 ## Build with Rust and BEAM
 
-- [Run the native counter example](../examples/native-counter/)
+Choose an executable example first:
+
+- [Run a typed Rust service](../examples/native-counter/)
+- [Supervise Rust processes without a BEAM runtime](../examples/native-supervision/)
 - [Embed DREAM in a Tokio application](../examples/tokio-host/)
-- [Boot and reload Elixir from Rust](../examples/embedded-elixir/)
 - [Choose a Rust process home](../examples/process-homes/)
 - [Embed a BEAM application in a Rust binary](../examples/embedded-rules/)
+- [Boot and reload Elixir from Rust](../examples/embedded-elixir/)
 - [Write a BEAM-callable Rust extension](../examples/native-extension/)
-- [Assemble an Erlang and Rust application](../examples/erlang-interop/)
+- [Add Rust to a rebar3 application](../examples/erlang-interop/)
 - [Supervise a Rust service from Elixir](../examples/supervised-counter/)
+- [Add Rust to a Gleam application](../examples/gleam-interop/)
 - [Test Erlang and Rust together](../examples/interop-testing/)
+
+Use these guides when you need the API choices and contracts behind the
+examples:
+
 - [Rust and BEAM interoperability](rust-interop/README.md)
 - [Coming from Rust](rust-interop/11-coming-from-rust.md)
 - [Coming from Erlang or Elixir](rust-interop/12-coming-from-erlang.md)
