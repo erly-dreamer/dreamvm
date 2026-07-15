@@ -286,7 +286,7 @@ impl<'y> Fiber<'y> {
     }
 
     /// Park until the next message and classify it into a typed [`Delivery`]
-    /// (`infinity` receive-any -- the head of the queue, BEAM-faithful FIFO).
+    /// (`infinity` receive-any from the head of the mailbox queue).
     /// The first `recv` acks init.
     pub fn recv<T: Decode>(&mut self) -> Delivery<T> {
         self.ack_init();

@@ -1,20 +1,10 @@
-//! Typed introspection reads: the Rust-facing twin of `process_info` /
-//! `erlang:memory` (v0.8 E3).
+//! Typed process and memory snapshots for Rust callers.
 //!
-//! These are the value types the introspection twin projects in BOTH caller
-//! contexts: an on-scheduler `Env` reads them directly from the `ProcessTable`
-//! ([`Env::process_summary`](crate::Env::process_summary) /
-//! [`Env::memory`](crate::Env::memory)), and an off-VM caller reads them over
-//! the ADR-0015 `SubstrateQuery` authoritative-read channel (a stated
-//! round-trip). They live HERE, in the layer-5 `Env` crate, because it is the
-//! lowest crate both the on-scheduler surface (this crate) and the off-VM
-//! surface (`dreamvm-node-substrate`) can name -- `dreamvm-process` (where the
-//! data lives, and which populates these via `ProcessTable::process_summary` /
-//! `memory_stats`) sits ABOVE this crate and cannot be its return type.
-//!
-//! Honesty posture (`08-observability.md`): every field is REAL VM-tracked
-//! state. Rust-side (system-heap) state is explicitly NOT included -- that lives
-//! in `dreamvm:native_info`, honestly labelled. Nothing here is fabricated.
+//! [`Env::process_summary`](crate::Env::process_summary) and
+//! [`Env::memory`](crate::Env::memory) read them from a running process.
+//! Off-VM handles expose the same values through a scheduler round trip. The
+//! memory totals cover VM-managed process state; they do not include Rust heap
+//! allocations.
 
 use erly_symbols::{Atom, Pid};
 
@@ -37,9 +27,9 @@ pub struct ProcessSummary {
     pub status: &'static str,
     /// The current mailbox depth (`process_info(P, message_queue_len)`).
     pub message_queue_len: usize,
-    /// VM-tracked heap words (young + old). Rust-side state is NOT included --
-    /// that number lives in `dreamvm:native_info`, honestly labelled (the same
-    /// SCOPED rule `process_info(P, memory)` follows on a native pid).
+    /// VM-tracked heap words (young + old).
+    ///
+    /// This does not include Rust heap allocations owned by a native process.
     pub heap_words: usize,
     /// Cumulative reductions consumed.
     pub reductions: u64,
@@ -50,12 +40,11 @@ pub struct ProcessSummary {
     pub trap_exit: bool,
 }
 
-/// Node-wide, process-tier memory aggregates -- the `erlang:memory()`-shaped
-/// read of the introspection twin, scoped to what the `ProcessTable` tracks
-/// honestly. Broader allocator breakdowns (ETS / atom / binary carriers) are
-/// deliberately out: DREAM has no `alloc_util` framework to attribute them
-/// (the same posture `erlang:system_info(info)` takes), so reporting them would
-/// be a fabrication.
+/// Node-wide memory aggregates for VM-managed process state.
+///
+/// These values do not include ETS tables, the atom table, binary carriers, or
+/// Rust heap allocations. DREAM does not currently attribute those allocations
+/// per VM.
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryStats {
     /// The number of live processes.

@@ -241,7 +241,7 @@ pub trait BifProcess {
 
     /// Monitor a remote registered name `{Name, Node}` (BEAM `monitor(process,
     /// {Name, Node})` across nodes), minting and returning the correlation
-    /// `Ref` (the substrate op backing [`Env::monitor_name`], v0.8 C6). Default:
+    /// `Ref` (the substrate operation backing [`Env::monitor_name`]). Default:
     /// `error:badarg` (no scheduler context). `ProcessImpl<P>` mints the ref and
     /// routes to the shared `monitor/2` remote-arm setup, so the `{'DOWN', Ref,
     /// process, {Name, Node}, Reason}` folds into this process's mailbox on the

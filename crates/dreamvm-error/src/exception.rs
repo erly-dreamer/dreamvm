@@ -103,9 +103,9 @@ pub struct Exception {
     /// `None` for ordinary exceptions whose top frame is recovered from the
     /// live instruction pointer.
     ///
-    /// The tuple is `(Module, Function, ArgsOrArity)`; the location slot is
-    /// always `[]` (DREAM has no source location at v0.4-v0.5, matching
-    /// OTP's `Loc = []` for the synthesised frame).
+    /// The tuple is `(Module, Function, ArgsOrArity)`. Materialisation uses an
+    /// empty location list for this synthetic frame, matching the shape OTP
+    /// uses when no source location is available.
     ///
     /// Boxed so the common-case `None` keeps `Exception` pointer-sized,
     /// matching the same trade-off as `top_frame_args`.
@@ -603,9 +603,7 @@ impl Exception {
     /// `error:undef` -- undefined function.
     ///
     /// Interner-free variant. Raised when bytecode calls a function that
-    /// is not exported by the loaded module (or, at v0.4, when a cross-
-    /// module call is attempted -- inter-module dispatch lands when the
-    /// module registry is wired).
+    /// is not exported by the loaded module.
     ///
     /// OTP: `EXC_UNDEF` (index 9), `error_atom[9] = am_undef`.
     /// `erts/emulator/beam/error.h` line 147; `beam_common.c:392`.
@@ -1083,10 +1081,9 @@ impl Exception {
     /// from `try`/`catch` pattern matching.
     ///
     /// The class atom (`error`, `exit`, or `throw`) and the reason term are
-    /// taken from `self`. **v0.1 always returns `Nil` (`[]`) for the stacktrace
-    /// element.** Live trace materialisation -- converting the captured
-    /// `StackTrace` to the `[{M,F,A,Info}]` term list OTP produces -- arrives
-    /// with `dreamvm-interp`'s try/catch landing in B5.
+    /// taken from `self`. This low-level conversion returns `[]` for the
+    /// stacktrace element; the interpreter materialises captured frames when it
+    /// handles `try`/`catch`.
     ///
     /// OTP source: the `{Class, Reason, Stacktrace}` shape is documented in
     /// `https://www.erlang.org/doc/system/errors.html` and produced by the
@@ -1094,8 +1091,7 @@ impl Exception {
     pub fn to_beam_tuple<I: AtomInterner>(&self, interner: &I) -> Term {
         let class_atom = Term::atom_indexed(interner.intern(self.class.as_str()));
         let reason = self.value.clone();
-        // v0.1: stacktrace is always []. Full materialisation lands with
-        // dreamvm-interp's try/catch implementation.
+        // The interpreter owns live stacktrace materialisation.
         let stacktrace = Term::nil();
         Term::tuple(vec![class_atom, reason, stacktrace])
     }

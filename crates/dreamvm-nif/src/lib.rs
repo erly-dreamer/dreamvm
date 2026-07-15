@@ -1085,12 +1085,9 @@ impl<T: Decode> Decode for Vec<T> {
 
 /// Encode `Vec<T>` as a proper list.
 ///
-/// **FOOTGUN (`Vec<u8>`):** this encodes a byte vector as a LIST of small
-/// integers (`[104, 105, ...]`) -- one cons cell per byte -- NOT a binary.
-/// That is correct by the container rule but almost never what a byte buffer
-/// wants, and it fails *quietly-badly* (a valid but wrong-shaped, bloated
-/// term) rather than loudly. For binary data reach for [`Bytes`] (owned) or
-/// `&[u8]` (borrowed). Reserved lint: `DVM-L050` (`13-lints.md`).
+/// A `Vec<u8>` follows the same rule and becomes a list of integers such as
+/// `[104, 105]`, not a BEAM binary. Use [`Bytes`] for an owned binary or
+/// `&[u8]` for a borrowed one.
 impl<T: Encode> Encode for Vec<T> {
     fn encode(&self, b: &mut TermBuilder) {
         // Build tail-first so the resulting cons spine is in element order.

@@ -24,9 +24,10 @@ pub enum BootError {
 
 /// Configuration for a native-process-only DREAM runtime.
 ///
-/// The default owns its Tokio runtime, admits up to
-/// [`DEFAULT_THREAD_CEILING`] thread-home processes, and uses the runtime's
-/// five-second shutdown default.
+/// The default owns its Tokio runtime, admits up to 128 concurrent thread-home
+/// processes, and uses a five-second shutdown deadline. Use
+/// [`DreamConfig::thread_ceiling`] or [`DreamConfig::shutdown_timeout`] to
+/// change those limits.
 #[derive(Clone)]
 pub struct DreamConfig {
     pub(crate) tokio_handle: Option<tokio::runtime::Handle>,
@@ -114,7 +115,16 @@ impl Dream {
             .map_err(|_| BootError::BootPanicked)?
     }
 
-    /// Blocking twin of [`Self::start`] for callers outside an async runtime.
+    /// Start a native process system and block until its scheduler is ready.
+    ///
+    /// This is the blocking form of [`Self::start`] for callers outside an
+    /// async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BootError::PanicAbort`] when the binary uses `panic = "abort"`,
+    /// or [`BootError::BootPanicked`] when runtime construction panics before
+    /// the scheduler starts.
     pub fn start_blocking(config: DreamConfig) -> Result<Self, BootError> {
         if cfg!(panic = "abort") {
             return Err(BootError::PanicAbort);
@@ -166,7 +176,8 @@ impl Dream {
             .unwrap_or(ShutdownOutcome::SchedulerStopped)
     }
 
-    /// Blocking twin of [`Self::stop`] for callers outside an async runtime.
+    /// Perform the same bounded drain as [`Self::stop`] and block until the
+    /// scheduler thread has joined.
     pub fn stop_blocking(mut self) -> ShutdownOutcome {
         self.runtime.shutdown_with_timeout(self.shutdown_timeout)
     }

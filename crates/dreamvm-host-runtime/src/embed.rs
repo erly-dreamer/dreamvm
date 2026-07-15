@@ -628,7 +628,14 @@ impl Dream {
             .map_err(|_| BootError::BootPanicked)?
     }
 
-    /// Blocking twin of [`Self::start`] for callers outside an async runtime.
+    /// Start an embedded VM and block until its scheduler is ready.
+    ///
+    /// This is the blocking form of [`Self::start`] for callers outside an
+    /// async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`BootError`] variants as [`Self::start`].
     pub fn start_blocking(config: DreamConfig) -> Result<Self, BootError> {
         check_panic_strategy(cfg!(panic = "abort"))?;
         let (runtime, child_commands) = Self::boot(&config)?;
@@ -776,7 +783,8 @@ impl Dream {
             .unwrap_or(ShutdownOutcome::SchedulerStopped)
     }
 
-    /// Blocking twin of [`Self::stop`] for callers outside an async runtime.
+    /// Perform the same bounded drain as [`Self::stop`] and block until the
+    /// scheduler thread has joined.
     pub fn stop_blocking(mut self) -> ShutdownOutcome {
         self.runtime.shutdown_with_timeout(self.shutdown_timeout)
     }

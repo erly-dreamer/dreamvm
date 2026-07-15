@@ -224,7 +224,7 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     }
 
     /// Monitor a remote registered name `{Name, Node}` (BEAM `monitor(process,
-    /// {Name, Node})` across nodes), returning the correlation `Ref` (v0.8 C6).
+    /// {Name, Node})` across nodes), returning the correlation `Ref`.
     /// The `{'DOWN', Ref, process, {Name, Node}, Reason}` folds into this
     /// process's mailbox on the remote target's exit (or `noconnection`),
     /// exactly as a BEAM monitor's does -- so a native process watches a remote
@@ -355,8 +355,7 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
 
     /// Remove the registration for `name`, returning whether one existed
     /// (BEAM `erlang:unregister/1`, which raises `badarg` on an absent name --
-    /// this verb reports it as `false` instead of raising, the honest native
-    /// spelling).
+    /// this Rust API reports that case as `false` instead).
     #[inline]
     pub fn unregister(&mut self, name: &Atom) -> bool {
         self.proc.unregister_name(&mut *self.ctx, name)

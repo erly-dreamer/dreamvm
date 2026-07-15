@@ -107,10 +107,14 @@ macro_rules! register_native_gen_server {
 
 /// Register a [`TypedGenServer`](crate::TypedGenServer) for BEAM child specs.
 ///
-/// The constructor receives the `EtfTerm` passed to `dreamvm:spawn_native/2,3`
-/// and returns the Rust service value or a BEAM error term. It must be a function
-/// item or non-capturing closure because the registration is collected at link
-/// time.
+/// `$name` becomes the type atom accepted by `dreamvm:spawn_native/2,3`. `$ty`
+/// implements [`TypedGenServer`](crate::TypedGenServer), and `$constructor`
+/// receives the caller's [`EtfTerm`] and returns `Result<$ty, EtfTerm>`.
+///
+/// The macro adds one factory to the executable's link-time native-child
+/// registry; it does not start a process. The constructor runs for every spawn
+/// request, so each child receives a fresh service value. Use a function item
+/// or non-capturing closure because the registry stores a function pointer.
 ///
 /// ```ignore
 /// register_native_typed_gen_server!(pool_manager, PoolManager, PoolManager::from_beam_args);
@@ -246,9 +250,11 @@ pub fn spawn_native_fiber<F: NativeFiber>(
 
 /// Register a [`NativeFiber`] as a spawnable native child type.
 ///
-/// The macro submits a [`NativeChildType`] to the link-time registry. BEAM code
-/// can then start the type with `dreamvm:spawn_native/2,3` using `$name` as the
-/// type atom.
+/// `$name` becomes the type atom accepted by `dreamvm:spawn_native/2,3`, and
+/// `$ty` implements [`NativeFiber`]. The macro adds one factory to the
+/// executable's link-time native-child registry; it does not start a process.
+/// Each spawn request starts a new fiber and passes its init term to
+/// [`NativeFiber::run`].
 ///
 /// ```ignore
 /// register_native_fiber!(doc_watcher, DocWatcher);
