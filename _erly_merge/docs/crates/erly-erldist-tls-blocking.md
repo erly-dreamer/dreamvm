@@ -20,7 +20,7 @@ plaintext sibling. Callers depending on the trait (a
 `erly-rpc` driver, a `erly-cluster` watcher) can swap
 transports without code changes; the dist-protocol surface is
 identical because the dist protocol is itself unchanged. This is
-the load-bearing reason the two adapters live in sibling crates
+the key reason the two adapters live in sibling crates
 rather than collapsing into a feature flag: the dependency tree
 diverges (`rustls` is heavy) but the contract above the
 transport is bit-for-bit the same.
@@ -478,7 +478,7 @@ operator a hook to do CN/SAN matching against the expected
 owns. The adapter does not ship a default implementation in
 v0.1; see "Notes on OTP's verification posture" below for
 what OTP itself does and why we leave the policy choice to
-the operator. See also Open question 1.
+the operator. See also Deferred (default verifier).
 
 #### Notes on OTP's verification posture
 
@@ -507,13 +507,13 @@ directions, which the doc previously elided:
 
 The adapter's `ClientCertVerifier` hook is the place where
 operators replicate this posture if they want it. The
-default-implementation deferral in Open question 1 is for
+default-implementation deferral (see Deferred) is for
 *both* directions: the asymmetry above means a single default
 is wrong half the time (outbound has no allow-list, inbound
 has one only when the operator opts in), and the right v0.1
 shape is to ship the hook with no policy baked in. A future
-release lands a `default_verifier::host_match_allowed_nodes`
-helper that mirrors OTP's inbound posture once we have a
+release could add a `default_verifier::host_match_allowed_nodes`
+helper that mirrors OTP's inbound posture once there is a
 clean way to surface "the allow-list the caller has
 configured" through the operator's `ClientCertVerifier`
 trait impl.
@@ -742,21 +742,68 @@ crate does not pick these up.
   OTP itself does not do this; `verify_fun` is the operator's
   hook. The adapter ships the equivalent hook
   (`additional_verifier`); inventing a hostname-vs-cert policy
-  on top is the operator's call. See Open question 1.
-- **SNI inference from peer node name.** Operators terminating
+  on top is the operator's call. See Deferred below.
+- **SNI infer from peer node name.** Operators terminating
   TLS at a fronting load balancer or testing against
   self-signed certs need to control SNI; the adapter exposes
   `server_name_override` for that. An automatic
   "node-name-becomes-SNI" rule would be wrong half the time.
 - **Async runtimes.** `tokio`, `async-std`, `mio` are banned.
-  A `erly-erldist-tls-tokio` adapter is a focused sibling
-  crate when designed.
+  A `erly-erldist-tls-tokio` adapter is a separate sibling
+  crate that needs its own scope doc, not a feature flag.
 - **`native-tls` / `openssl` backends.** `rustls` only:
   pure Rust, better for static linking, fewer system-cert /
   loader surprises across platforms. A `native-tls` adapter
-  is a different crate if a caller surfaces.
+  is a different crate.
+- **Reconnection / retry policy.** Same posture as the
+  plaintext sibling: a connection is a `Result`; callers
+  decide whether to reconnect. Pool-level reconnection lives
+  in `erly-dist-pool-blocking`.
+- **Codec round-trip property tests over TLS frames.** The
+  `erly-erldist` oracle pins dist-wire shapes; the TLS frame
+  layer is `rustls`'s responsibility. This crate's
+  correctness is pinned by its real-OTP integration test
+  (ADR 0016 adapter-crate oracle carve-out).
 - **Salsa, logging, DoS hardening.** Same stance as the
   plaintext sibling.
+
+### Speculative ergonomics (wait for a caller)
+
+Sugar layered on an already-complete functional surface. The
+adapter's functional surface (connect, accept, send, poll,
+close, health_check, stats, cert verification hooks, PEM
+helpers) is complete; these wait for a caller to justify
+their shape.
+
+- **Cert rotation / hot reload.** v0.1 ships immutable
+  `TlsConfig`; callers rotate by building a new config and
+  reconnecting. A hot-reload helper is sugar whose shape
+  (rotate-all, drain-then-rotate, blue/green) depends on the
+  caller's connection-lifecycle model. Revisit when a
+  long-running caller surfaces a rotation shape the manual
+  rebuild-and-reconnect path does not cover.
+- **Named cipher / version profiles.** v0.1 ships
+  `allowed_versions` as an explicit list. Named profiles
+  ("modern", "intermediate") a la Mozilla's SSL configuration
+  generator are sugar that brings a recurring upstream-
+  tracking obligation. Revisit when enough callers stand up
+  `TlsConfig` boilerplate that the named-profile shortcut
+  justifies the tracking cost.
+- **Iterator-return for `poll`.** v0.1 returns
+  `Vec<DistEvent>`, matching the plaintext sibling. An
+  `Iterator<Item = DistEvent>` shape avoids per-call
+  allocation; revisit if the warm-path benchmark shows the
+  allocation cost matters on a real workload.
+- **TLS-side stats surface.** v0.1 exposes
+  `negotiated_tls_version` and `negotiated_cipher_suite`
+  accessors. A future `tls_stats() -> TlsStats` returning
+  bytes-encrypted, records-sent, peer-cert-fingerprint would
+  help long-running callers diagnose slowdowns and confirm
+  cert pinning. Revisit when `erly-cluster` or another
+  caller surfaces the need. Note: TLS 1.3
+  forbids renegotiation, so a counter for that is
+  permanently zero for TLS 1.3-only deployments; the
+  stats surface omits it.
 
 ### Deferred (with engineering reason)
 
@@ -773,34 +820,8 @@ deferred for concrete engineering reasons.
   use a node-name-to-cert-DN mapping table. Shipping a default
   forces a policy choice on every caller. v0.1 ships the
   hook (`additional_verifier`); a default implementation
-  lands when a caller surfaces a concrete shape and we can
-  see which policy is the right default.
-- **Cert rotation / hot reload.** Tool-builder test: a
-  long-running tool talking to a TLS-dist cluster wants to
-  rotate certs without dropping every connection. Engineering
-  reason for deferral: rotation policy is caller-shaped
-  (rotate-all, drain-then-rotate, blue/green) and depends on
-  the caller's connection-lifecycle model. v0.1 ships
-  immutable `TlsConfig`; callers rotate by building a new
-  config and reconnecting. A future helper landing when a
-  caller surfaces a concrete need.
-- **Named cipher / version profiles.** Tool-builder test: a
-  hardened-deployment tool might expect "modern" / "intermediate"
-  named profiles a la Mozilla's SSL configuration generator.
-  Engineering reason for deferral: the profile set drifts
-  over time and is a recurring upstream-tracking obligation;
-  v0.1 ships `allowed_versions` as an explicit list and lets
-  callers pin themselves. Named profiles land as additive
-  constants when a caller surfaces.
-- **Round-trip property tests over TLS frames.** The
-  `erly-erldist` oracle pins dist-wire shapes; the TLS frame
-  layer is `rustls`'s responsibility. Property-testing over
-  the combined stack would add coverage but is concrete work
-  that lands when a regression escapes the integration tests.
-- **Reconnection / retry policy.** Same posture as the
-  plaintext sibling: a connection is a `Result`; callers
-  decide whether to reconnect. Hardcoding policy would force
-  it on every caller.
+  needs a caller to surface a concrete deployment shape so
+  the right default becomes visible.
 - **System trust store loading via `rustls-native-certs`.**
   v0.1 ships the PEM file helpers for the file-paths case;
   system trust store ("trust whatever the OS already
@@ -813,8 +834,7 @@ deferred for concrete engineering reasons.
   that need real fixtures from each platform CI lane to pin
   behaviour. Without macOS and Windows CI lanes the cross-
   platform correctness is untested; that is the concrete
-  blocker. Lands as `tls_config_from_native_certs` when the
-  platform CI lanes exist; the trait surface stays unchanged.
+  blocker.
 - **TLS 1.3 PSK / session resumption.** rustls 0.23+ supports
   external PSK and resumption tickets; for long-running tool
   builders maintaining many short-lived connections to the
@@ -824,11 +844,8 @@ deferred for concrete engineering reasons.
   -- a session-cache trait implementation, ticket-lifetime
   configuration, and PSK identity-hint handling, each carrying
   correctness obligations -- and that integration is the unbuilt
-  work, not a missing caller. Out-of-domain alternative
-  considered: "use a long-lived `TlsDistConnection` and skip
-  reconnect" -- valid for steady-state RPC but doesn't help probes.
-  Unblocks when the rustls session-cache integration is built; no
-  caller dependency.
+  work, not a missing caller. Unblocks when the rustls
+  session-cache integration is built; no caller dependency.
 
 ## Definition of done for v0.1
 
@@ -942,7 +959,7 @@ deferred for concrete engineering reasons.
   against a committed test cert chain. Performs `connect`,
   runs an `rpc:call`-equivalent `RegSend` round-trip,
   verifies the reply matches. Owns both processes via RAII;
-  pins the load-bearing live-differential behaviour.
+  pins the essential live-differential behaviour.
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle
   carve-out), adapters do not commit oracle TOMLs. The
   wire-format oracle lives in `erly-erldist`; the
@@ -987,12 +1004,11 @@ testing-only.
   buffer reused across `send`. rustls's record buffers are
   reused per its own internal management. The
   `Vec<DistEvent>` returned by `poll` is fresh per call --
-  the iterator-return shape lands when profiling shows it
-  matters.
+  the iterator-return shape is speculative ergonomics (see
+  Out of scope).
 - **Benchmarks.** Deferred for v0.1, matching the
-  format-crate and protocol-crate pattern (ADR 0015
-  deferred-with-trigger). Lands when a caller surfaces
-  a measured workload. Criterion target at
+  format-crate and protocol-crate pattern (ADR 0015). A
+  Criterion target at
   `crates/erly-erldist-tls-blocking/benches/throughput.rs`
   with the same three input sizes as the plaintext sibling.
 
@@ -1015,56 +1031,23 @@ plaintext sibling: the caller owns the threading model.
 
 ## Open questions
 
-These are deferred design decisions, each with a concrete
-trigger for revisiting. Resolved questions are removed.
+The default-verifier, cert-rotation, named-profile,
+iterator-return, and TLS-stats items are in *Speculative
+ergonomics* and *Deferred* above. The one live design question
+is:
 
-1. **Default `additional_verifier` for CN/SAN matching
-   against node name.** v0.1 ships the hook without a default
-   implementation. OTP itself does not auto-match; the right
-   policy varies by deployment (CN, SAN, fingerprint pin,
-   node-name-to-DN map). Trigger: a caller surfaces a
-   concrete deployment shape and the right default becomes
-   visible. At that point, a `default_verifier::cn_san_match`
-   helper lands as an additive value.
-2. **Named cipher / version profiles.** v0.1 ships
-   `allowed_versions` as an explicit `Vec<&'static rustls::SupportedProtocolVersion>`.
-   Named profiles ("modern", "intermediate") matching
-   Mozilla's SSL configuration generator are an ergonomic
-   nice-to-have but bring upstream-tracking obligation.
-   Trigger: enough callers stand up `TlsConfig` boilerplate
-   that the named-profile shortcut earns its place.
-3. **Cert rotation / hot reload.** v0.1 ships immutable
-   `TlsConfig`; callers rotate by building a new config and
-   reconnecting. Trigger: a long-running caller surfaces a
-   rotation shape (rotate-all, drain-then-rotate, blue/green)
-   and the right helper becomes visible.
-4. **PEM loading helper coverage.** v0.1 ships four PEM file
+1. **PEM loading helper coverage.** v0.1 ships four PEM file
    helpers and four in-memory bytes helpers (both modes per
    side per surface). `tls_config_from_native_certs` is
-   tracked in *Deferred (with engineering reason)* above.
-   This entry stays as an open question for *which* loader
-   becomes the default ergonomic recommendation; the answer
-   depends on caller profiles we have not gathered yet
+   tracked in *Deferred* above. The open question is *which*
+   loader becomes the default ergonomic recommendation; the
+   answer depends on caller profiles not yet gathered
    (managed enterprise -> native-certs; ephemeral CI ->
    PEM-bytes; classic operator -> file paths).
-5. **Iterator-return for `poll`.** v0.1 returns
-   `Vec<DistEvent>`, matching the plaintext sibling. Trigger:
-   warm-path benchmark shows the per-call allocation cost
-   matters.
-6. **TLS-side stats surface.** v0.1 exposes
-   `negotiated_tls_version` and `negotiated_cipher_suite`
-   accessors. A future `tls_stats() -> TlsStats` returning
-   bytes-encrypted, records-sent, peer-cert-fingerprint
-   would help long-running callers diagnose slowdowns and
-   confirm cert pinning. Trigger: `erly-cluster` or another
-   caller surfaces the need. Note: TLS 1.3
-   forbids renegotiation, so a counter for that is
-   permanently zero for TLS 1.3-only deployments; the
-   stats surface omits it.
 
 ## Notes on design choices
 
-Five load-bearing decisions, surfaced because the alternatives
+Five design decisions, surfaced because the alternatives
 are tempting:
 
 - **Sibling crate, not feature flag on `erly-erldist-blocking`.**
@@ -1076,7 +1059,7 @@ are tempting:
   ADR-0002 sans-io / -adapter split posture.
 - **Same `Adapter` trait impl as the plaintext sibling.**
   Callers naming the trait can swap transports without
-  changing call-site code. This is the load-bearing reason the
+  changing call-site code. This is the key reason the
   two adapters exist as siblings rather than as a single
   protocol-changing crate -- the dist protocol is unchanged
   under TLS, and the caller's contract above the transport
@@ -1091,18 +1074,18 @@ are tempting:
   acceptor lands together with the plaintext acceptor.
 - **`rustls`, not `native-tls`.** Pure Rust; cleaner static
   linking; fewer per-platform surprises with system cert
-  stores and OpenSSL versions. A `native-tls` adapter would
-  be a different sibling crate if a caller surfaces a
-  concrete need; v0.1 picks the path with the fewest
-  cross-platform footguns.
+  stores and OpenSSL versions. A `native-tls` adapter is a
+  different sibling crate (Out of domain); v0.1 picks the
+  path with the fewest cross-platform footguns.
 - **Operator-provided cert verifier callback, no default
   CN/SAN match.** OTP's `verify_fun` is the same posture: the
   TLS library validates the chain; the operator's callback
   does whatever else. Inventing a default
   "node-name-becomes-cert-CN" rule would be wrong in real
   deployments (SAN-based, fingerprint-pinned, DN-mapped).
-  v0.1 ships the hook; a default implementation lands when a
-  caller surfaces a concrete deployment shape.
+  v0.1 ships the hook; a default implementation is deferred
+  (see Deferred) until a deployment shape makes the right
+  default visible.
 
 ## Notes on shape
 
