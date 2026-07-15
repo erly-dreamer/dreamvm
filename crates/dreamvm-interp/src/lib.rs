@@ -7675,6 +7675,23 @@ fn dispatch_runtime_bif(
             },
         );
     }
+    // `erlang:memory/*` owns a proportional VM-state scan and therefore
+    // returns its observed work alongside the value. Keep that explicit at
+    // the runtime-intercept seam instead of hiding it in the baseline-only
+    // fan-out below.
+    if module_name == "erlang" {
+        let memory = match (func_name, arity) {
+            ("memory", 0) => Some(dispatch::runtime_memory::dispatch_memory_0(ctx)),
+            ("memory", 1) => Some(dispatch::runtime_memory::dispatch_memory_1(args, ctx)),
+            _ => None,
+        };
+        if let Some(outcome) = memory {
+            return Some(RuntimeBifDispatch {
+                result: outcome.result,
+                extra_reductions: outcome.extra_reductions,
+            });
+        }
+    }
     dispatch_erlang_runtime_bif(
         func_name,
         arity,
@@ -7795,12 +7812,11 @@ fn dispatch_erlang_runtime_bif(
                             // sys_alloc/mseg_alloc return the `false` disabled sentinel.
                             // Everything else (erts_mmap, unknown) raises badarg.
                             if dispatch::runtime_system_info::ALLOC_UTIL_NAMES.contains(&n) {
-                                let used =
-                                    dispatch::runtime_memory::memory_bytes("processes_used", ctx);
+                                let memory = dispatch::runtime_memory::MemorySnapshot::capture(ctx);
+                                let used = memory.bytes("processes_used");
                                 // Ensure total is at least used + 1 so the ratio < 1.0
                                 // even when memory tracking is thin.
-                                let total = dispatch::runtime_memory::memory_bytes("total", ctx)
-                                    .max(used + 1);
+                                let total = memory.bytes("total").max(used + 1);
                                 match dispatch::runtime_system_info::alloc_util_instance(
                                     n, used, total,
                                 ) {
@@ -7838,8 +7854,6 @@ fn dispatch_erlang_runtime_bif(
                 None => Some(Err(Exception::badarg_no_interner())),
             }
         }
-        ("memory", 0) => dispatch::runtime_memory::dispatch_memory_0(ctx),
-        ("memory", 1) => dispatch::runtime_memory::dispatch_memory_1(args, ctx),
         ("statistics", 1) => {
             let key = match args[0].view() {
                 ReprView::Atom(a) => a.atom().as_str().to_string(),

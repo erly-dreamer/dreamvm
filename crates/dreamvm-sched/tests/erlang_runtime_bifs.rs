@@ -102,6 +102,42 @@ fn drive_caller_with_args(dir: &Path, caller: &str, args: Vec<Term>) -> Term {
     panic!("entry did not reach a terminal state in 2000 slots")
 }
 
+/// Run a caller with additional resident table entries that are deliberately
+/// absent from the scheduler pool. This isolates process-table scan cost from
+/// the scheduling work of running helper processes.
+fn drive_caller_with_resident_processes(dir: &Path, caller: &str, extra: usize) -> Term {
+    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    sched.code_path_mut().add_pathz(dir.to_path_buf());
+    for _ in 0..extra {
+        sched.process_table_mut().spawn(SpawnOpts::default());
+    }
+
+    let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower caller");
+    sched.register_module(std::sync::Arc::new(module.clone()));
+
+    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..2_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exception(pid, err) if pid == entry => panic!("entry raised: {err:?}"),
+            RunResult::Drained => panic!("scheduler drained with no exit"),
+            _ => {}
+        }
+    }
+    panic!("entry did not reach a terminal state in 2000 slots")
+}
+
 fn install_module(sched: &mut Scheduler, dir: &Path, name: &str) -> DreamModule {
     sched.code_path_mut().add_pathz(dir.to_path_buf());
     let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read module .beam");
@@ -1187,14 +1223,15 @@ fn erlang_memory_1_single_and_list_forms() {
              Total = erlang:memory(total),\n\
              Pairs = erlang:memory([atom, code]),\n\
              BadKey = (catch erlang:memory(not_a_valid_key)),\n\
-             {Total, length(Pairs), BadKey}.\n",
+             Improper = (catch erlang:memory([total | bad_tail])),\n\
+             {Total, length(Pairs), BadKey, Improper}.\n",
     );
 
     let value = drive_caller(&dir, "erlang_runtime_memory1");
     let ReprView::Tuple(elems) = value.view() else {
-        panic!("expected 3-tuple, got {value:?}");
+        panic!("expected 4-tuple, got {value:?}");
     };
-    assert_eq!(elems.len(), 3);
+    assert_eq!(elems.len(), 4);
 
     // Total: non-negative integer
     match elems[0].view() {
@@ -1219,6 +1256,58 @@ fn erlang_memory_1_single_and_list_forms() {
         },
         other => panic!("invalid key must produce EXIT tuple, got {other:?}"),
     }
+
+    // OTP's list-shaped clause gathers memory, then its private `memory_1/2`
+    // helper raises function_clause when it reaches an improper tail.
+    match elems[3].view() {
+        ReprView::Tuple(exit) if exit.len() == 2 => {
+            assert!(matches!(exit[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT"));
+            let ReprView::Tuple(reason) = exit[1].view() else {
+                panic!("improper-list EXIT reason must be a tuple")
+            };
+            assert!(
+                matches!(reason.first().map(Term::view), Some(ReprView::Atom(a)) if a.atom().as_str() == "function_clause"),
+                "memory([total | bad_tail]) must raise function_clause"
+            );
+        }
+        other => panic!("improper-list catch must be an EXIT tuple, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// DREAM estimates process memory by visiting each local process. The runtime
+/// intercept charges that one real scan, without the old scan per category.
+#[test]
+fn erlang_memory_charges_the_single_process_snapshot() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("memory-reductions");
+
+    compile(
+        &erlc,
+        &dir,
+        "erlang_runtime_memory_reductions",
+        "-module(erlang_runtime_memory_reductions).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {reductions, Before} = process_info(self(), reductions),\n\
+             _ = erlang:memory(),\n\
+             {reductions, After} = process_info(self(), reductions),\n\
+             After - Before.\n",
+    );
+
+    let empty = drive_caller_with_resident_processes(&dir, "erlang_runtime_memory_reductions", 0);
+    let full = drive_caller_with_resident_processes(&dir, "erlang_runtime_memory_reductions", 64);
+    let (ReprView::Int(empty), ReprView::Int(full)) = (empty.view(), full.view()) else {
+        panic!("reduction deltas must be integers: empty={empty:?}, full={full:?}")
+    };
+    assert!(
+        full - empty >= 60,
+        "64 additional live processes must contribute one charged visit each: empty={empty}, full={full}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -323,14 +323,10 @@ fn build_dist_binary(this_node: &str) -> Vec<u8> {
 fn build_info_binary(ctx: &ProcessBifCtx<'_>) -> Vec<u8> {
     use std::io::Write;
 
+    let snapshot = super::runtime_memory::MemorySnapshot::capture(ctx);
     let memory: Vec<(&str, u64)> = super::runtime_memory::MEMORY_CATEGORIES
         .iter()
-        .map(|category| {
-            (
-                *category,
-                super::runtime_memory::memory_bytes(category, ctx),
-            )
-        })
+        .map(|category| (*category, snapshot.bytes(category)))
         .collect();
     let memory_value = |category: &str| {
         memory

@@ -169,9 +169,19 @@ nor yield, so DREAM intentionally leaves them at the ordinary call baseline.
 The Erlang `binary_to_atom/1` and `binary_to_existing_atom/1` wrappers are the
 exception: direct interception skips their `allocate` and nested `/2` call, so
 DREAM restores those two fixed reductions. The synchronous `statistics/1`
-counter and run-queue arms remain baseline-only. The
-allocator-gathering `memory/*` path and the asynchronous
-`statistics(scheduler_wall_time | microstate_accounting |
+counter and run-queue arms remain baseline-only.
+
+`memory/0,1` capture one VM-local snapshot per call. The snapshot visits each
+resident process once for DREAM's heap estimate, derives every requested
+category from those aggregates, and charges one additional reduction per entry
+visited. This is DREAM implementation work, not a copied ERTS cost: OTP 29
+requests allocator summaries from its fixed set of auxiliary threads and
+receives their replies in Erlang (`erlang.erl::au_mem_data/1`,
+`erl_alloc.c::erts_request_alloc_info`). A pinned oracle remains flat when the
+live-process count grows, so DREAM does not add a process-count continuation
+that OTP does not have. Atom- and list-shaped `memory/1` arguments capture
+before category validation, like OTP; the scalar fallback does not. The
+asynchronous `statistics(scheduler_wall_time | microstate_accounting |
 garbage_collection | io)` gatherers still need explicit continuation contracts;
 their synchronous DREAM projections must not be assigned invented costs.
 
