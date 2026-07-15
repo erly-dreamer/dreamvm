@@ -346,8 +346,12 @@ lane and drives finite runnable work until the scheduler reports drained.
 Parked processes, future timers, and idle long-lived services do not hold the
 fence open.
 
-`Dream::stop` runs the bounded shutdown hooks, begins process shutdown, joins
-the scheduler thread, and reports `Drained`, `TimedOut`, or `SchedulerStopped`.
+`Dream::stop` first settles work that was already runnable, then asks OTP's
+application controller to stop applications in controller order. The bounded
+drain keeps timers and I/O moving while a managed stop callback is in progress;
+an empty run queue by itself does not end that drain. It then joins the
+scheduler thread and reports `Drained`, `TimedOut`, or `SchedulerStopped`.
+Detached and unsupervised processes do not hold graceful shutdown open.
 Dropping without an explicit stop still stops and joins the scheduler, but
 callers that care about graceful drain should inspect `Dream::stop`'s outcome.
 An owned Tokio runtime is released only after the scheduler has joined; a lent

@@ -393,6 +393,13 @@ impl<'a> BootExecutor<'a> {
         // (`fix_path/2` / `add_var/2`).
         apply_path_directives(scheduler, script, root_dir.as_deref(), &boot_vars);
 
+        let starts_application_controller = script.instructions.iter().any(|instruction| {
+            matches!(
+                instruction,
+                BootInstruction::KernelProcess(entry)
+                    if entry.name.as_str() == "application_controller"
+            )
+        });
         let script_term =
             build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
 
@@ -431,6 +438,15 @@ impl<'a> BootExecutor<'a> {
             },
             SpawnOpts::default(),
         );
+        if starts_application_controller {
+            // Kernel processes started inline by the driver retain this pid as
+            // their OTP parent identity even after the driver exits. Graceful
+            // shutdown later sends application_controller the matching special
+            // `{'EXIT', Parent, shutdown}` message so its real terminate callback
+            // can stop applications sequentially. Eval and escript boot drivers
+            // must not replace that identity.
+            scheduler.record_boot_parent(driver_pid.clone());
+        }
 
         // Seed the boot/root process's `initial_call` to `{erlang, apply, 2}`.
         //

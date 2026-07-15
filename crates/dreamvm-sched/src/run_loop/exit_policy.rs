@@ -191,26 +191,54 @@ impl Scheduler {
     /// teardown clause fires) and the master is woken if parked. OTP:
     /// `application_controller:terminate/2` (`application_controller.erl:1263`).
     pub(crate) fn deliver_node_teardown(&mut self) {
-        let masters = self.running_application_masters();
-        if masters.is_empty() {
-            return;
-        }
-        let controller_name = self
-            .env
-            .atom_table
-            .intern("application_controller")
-            .expect("atom table cap");
-        let controller = match self.kernel.table.whereis_name(&controller_name) {
-            Some(RegName::Pid(pid)) => pid,
-            _ => self.runtime_helper_pid.clone(),
-        };
-        let from = dreamvm_term::Pid::new(controller);
         let shutdown = Term::atom_indexed(
             self.env
                 .atom_table
                 .intern("shutdown")
                 .expect("atom table cap"),
         );
+        let controller_name = self
+            .env
+            .atom_table
+            .intern("application_controller")
+            .expect("atom table cap");
+
+        // Full OTP boot records the boot driver as application_controller's
+        // parent. Enqueue its shutdown as an exit signal; the controller traps
+        // it into the same `{'EXIT', Parent, shutdown}` message sent by
+        // `init:shutdown_pids`. `gen_server` then invokes
+        // `application_controller:terminate/2`, which walks its ordered running
+        // state and waits for each master before the next. The parent pid
+        // remains a valid identity after that process has exited.
+        if let Some(parent) = self.boot_parent_pid.clone()
+            && let Some(RegName::Pid(controller)) =
+                self.kernel.table.whereis_name(&controller_name)
+        {
+            if let Some(controller_process) = self.kernel.table.get_mut(&controller) {
+                controller_process.push_signal(dreamvm_process::Signal::Exit {
+                    from: dreamvm_term::Pid::new(parent),
+                    reason: ExitReason::Abnormal(shutdown),
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+            }
+            self.wake_for_signal(controller);
+            return;
+        }
+
+        // Isolated scheduler tests and deliberately minimal runtimes may have
+        // no application controller. Preserve their bounded direct fallback.
+        let masters = self.running_application_masters();
+        if masters.is_empty() {
+            return;
+        }
+        let controller = match self.kernel.table.whereis_name(&controller_name) {
+            Some(RegName::Pid(pid)) => pid,
+            _ => self.runtime_helper_pid.clone(),
+        };
+        let from = dreamvm_term::Pid::new(controller);
         for master in masters {
             // Exit-to trace: node teardown delivers `shutdown` to each
             // remaining application master. Match on the master's registered

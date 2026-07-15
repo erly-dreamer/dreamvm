@@ -91,6 +91,46 @@ fn elixir_profile() -> RuntimeBundle {
     .unwrap()
 }
 
+const SHUTDOWN_ORDER_PROBE: &str = r#"
+-module(dreamvm_shutdown_order_probe).
+-behaviour(application).
+-export([setup/1, start/2, stop/1, loop/0]).
+
+setup(Path) when is_binary(Path) ->
+    ok = load(shutdown_first, first, Path),
+    ok = load(shutdown_second, second, Path),
+    ok = application:start(shutdown_first),
+    ok = application:start(shutdown_second),
+    ok.
+
+load(App, Label, Path) ->
+    application:load(
+      {application, App,
+       [{description, "shutdown order probe"},
+        {vsn, "1"},
+        {modules, [dreamvm_shutdown_order_probe]},
+        {registered, []},
+        {applications, [kernel, stdlib]},
+        {mod, {dreamvm_shutdown_order_probe, {Label, Path}}}]}).
+
+start(_Type, State) ->
+    {ok, spawn_link(dreamvm_shutdown_order_probe, loop, []), State}.
+
+loop() ->
+    receive
+        _ -> loop()
+    end.
+
+stop({second, Path}) ->
+    receive after 100 -> ok end,
+    append(Path, second);
+stop({first, Path}) ->
+    append(Path, first).
+
+append(Path, Label) ->
+    file:write_file(Path, [atom_to_list(Label), "\n"], [append]).
+"#;
+
 #[test]
 fn otp_profile_reports_a_missing_kernel_application_at_boot() {
     let runtime = RuntimeBundle::otp(
@@ -200,4 +240,50 @@ fn elixir_profile_boot_is_isolated_per_vm() {
 
     assert_eq!(alpha.stop_blocking(), ShutdownOutcome::Drained);
     assert_eq!(beta.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn application_shutdown_waits_for_each_master_in_controller_order() {
+    let Some(otp) = otp_root() else {
+        eprintln!("SKIP: application shutdown order needs OTP");
+        return;
+    };
+    let mut path = std::env::temp_dir();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock is after the Unix epoch")
+        .as_nanos();
+    path.push(format!(
+        "dreamvm-shutdown-order-{}-{nonce}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+
+    let dream = Dream::start_blocking(
+        DreamConfig::new()
+            .library_dir(otp.join("lib"))
+            .start_application("stdlib"),
+    )
+    .expect("embedded DREAM boots the OTP application controller");
+    dream
+        .node()
+        .compile_and_load_blocking(SHUTDOWN_ORDER_PROBE, Duration::from_secs(10))
+        .expect("shutdown-order application callback compiles");
+    let path_arg = path.to_string_lossy().into_owned();
+    let _: OwnedTerm = dream
+        .node()
+        .eval_blocking(
+            "dreamvm_shutdown_order_probe",
+            "setup",
+            &[path_arg],
+            Duration::from_secs(10),
+        )
+        .expect("both probe applications start");
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    let observed = std::fs::read_to_string(&path).expect("both stop callbacks write their order");
+    let _ = std::fs::remove_file(path);
+    assert_eq!(
+        observed, "second\nfirst\n",
+        "OTP stops the most recently started application completely before the previous one"
+    );
 }

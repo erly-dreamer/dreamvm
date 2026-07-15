@@ -354,10 +354,14 @@ slot backstop.
 
 OTP's interpreted application controller remains authoritative for
 application lifecycle. The runtime owner initiates application and kernel
-shutdown, keeps schedulers driving while stop signals and replies flow, and
-joins scheduler threads only after the bounded drain or its deadline. The
-scheduler reports `NodeTerminated` when application-controller policy takes the
-node down.
+shutdown through the controller's real terminate path, which stops application
+masters sequentially in controller order. The runtime keeps schedulers, timers,
+and I/O driving while stop signals and replies flow, and joins scheduler
+threads only after the managed application tree exits or the bounded drain
+reaches its deadline. The scheduler reports `NodeTerminated` when
+application-controller policy takes the node down. A direct master-signal path
+remains only for deliberately minimal runtimes without an application
+controller.
 
 Process exit cleanup is not optional, including during shutdown. It propagates
 links and monitors, unregisters names, clears migration state, cancels traps and

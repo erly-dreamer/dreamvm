@@ -110,7 +110,7 @@ use dreamvm_ets::EtsRegistry;
 use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
-use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable};
+use dreamvm_process::{ExitReason, ProcessStatus, ProcessTable, RegName};
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 use dreamvm_term::{AtomIndex, ReprView, Term};
@@ -415,6 +415,13 @@ pub struct Scheduler {
     /// It is not registered and has no application-controller role. OTP's
     /// interpreted application controller owns application state.
     runtime_helper_pid: ErlPid,
+    /// The boot driver pid used as the parent identity of OTP kernel processes.
+    ///
+    /// The process has normally exited by runtime shutdown, but
+    /// `application_controller` still recognizes its identity in the special
+    /// `{'EXIT', Parent, shutdown}` message that invokes the controller's
+    /// sequential terminate callback.
+    boot_parent_pid: Option<ErlPid>,
     /// Per-scheduler BEAM I/O state: ports, distribution ingress, wake signals,
     /// pending wire replies, and halt state.
     io: SchedulerIo,
@@ -937,6 +944,7 @@ impl Scheduler {
             env: Arc::new(env),
             slot_context_cache,
             runtime_helper_pid,
+            boot_parent_pid: None,
             io: SchedulerIo::new(io_accounting, environment),
             // Single scheduler today (N=1). SchedulerId::FIRST == 1, matching
             // OTP's 1-based scheduler numbering. The multi-scheduler runtime
@@ -1056,6 +1064,7 @@ impl Scheduler {
             env,
             slot_context_cache,
             runtime_helper_pid,
+            boot_parent_pid: None,
             io: SchedulerIo::new(io_accounting, environment),
             id,
             slot_clock: 0,
@@ -2431,6 +2440,39 @@ impl Scheduler {
         fields.get(1).cloned()
     }
 
+    /// Remember the process identity OTP kernel processes recorded as their
+    /// parent during boot.
+    pub(crate) fn record_boot_parent(&mut self, pid: ErlPid) {
+        self.boot_parent_pid = Some(pid);
+    }
+
+    /// Whether graceful shutdown can run through the real OTP application
+    /// controller instead of DREAM's direct fallback.
+    fn has_application_controller_shutdown_path(&self) -> bool {
+        if self.boot_parent_pid.is_none() {
+            return false;
+        }
+        let Ok(name) = self.env.atom_table.intern("application_controller") else {
+            return false;
+        };
+        matches!(self.kernel.table.whereis_name(&name), Some(RegName::Pid(_)))
+    }
+
+    /// Whether graceful shutdown still owns a live application process.
+    ///
+    /// An empty run queue is only a momentary idle state when an application
+    /// stop callback is waiting on a timer or I/O. Runtime owners use this to
+    /// keep driving the bounded shutdown until the OTP application controller,
+    /// or a directly managed fallback master, has actually exited.
+    #[doc(hidden)]
+    pub fn graceful_shutdown_pending(&self) -> bool {
+        self.has_application_controller_shutdown_path()
+            || self
+                .running_application_masters()
+                .iter()
+                .any(|pid| self.kernel.table.contains(pid))
+    }
+
     /// Snapshot application master pids from OTP's live `ac_tab`.
     fn running_application_masters(&self) -> Vec<ErlPid> {
         let atoms = &self.env.atom_table;
@@ -3152,6 +3194,14 @@ impl Scheduler {
         //    deadline when no CLI value was provided (matching the intent of
         //    giving operators control via the kernel env).
         self.apply_kernel_shutdown_timeout(shutdown_time_ms);
+
+        // A live OTP application controller owns shutdown_func and the ordered
+        // application-master walk in its terminate callback. Running the hook
+        // here as well would invoke it twice. Isolated schedulers without a
+        // controller continue through the direct fallback below.
+        if self.has_application_controller_shutdown_path() {
+            return true;
+        }
 
         // 2. Read shutdown_func: {Mod, Fun}.  If present and valid, spawn a
         //    BEAM process that calls Mod:Fun(shutdown) and drive it to

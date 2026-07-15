@@ -4,10 +4,12 @@
 //!
 //! # What these tests cover
 //!
-//! `Scheduler::begin_shutdown_drain` enqueues `exit(Master, shutdown)` to
-//! every registered application master and wakes each parked master so the
-//! teardown signal is drained at its next `LoopRec` boundary.  After the
-//! call the scheduler is ready for a drain loop that completes gracefully.
+//! In a full OTP boot, `Scheduler::begin_shutdown_drain` asks the real
+//! application controller to run its ordered terminate path. These unit tests
+//! construct a deliberately minimal scheduler without that controller, so they
+//! cover the fallback: enqueue `exit(Master, shutdown)` to every registered
+//! application master and wake each parked master. After the call the scheduler
+//! is ready for a bounded drain loop.
 //!
 //! `Scheduler::apply_kernel_shutdown_hooks` reads two `kernel` application
 //! env keys before the drain:

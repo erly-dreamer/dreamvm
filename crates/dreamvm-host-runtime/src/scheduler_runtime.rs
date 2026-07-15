@@ -577,7 +577,7 @@ fn drain_for_shutdown(
     // host eval which just returned. This settling pass shares the graceful
     // shutdown deadline and therefore cannot turn a bounded stop into an
     // unbounded wait for a busy process.
-    let settled = drive_until_terminal(scheduler, service.as_deref_mut(), runtime, deadline);
+    let settled = drive_until_terminal(scheduler, service.as_deref_mut(), runtime, deadline, false);
     if let Some(service) = service.as_deref_mut() {
         service.begin_shutdown(scheduler, runtime);
     }
@@ -592,7 +592,7 @@ fn drain_for_shutdown(
         return ShutdownOutcome::TimedOut;
     }
 
-    if drive_until_terminal(scheduler, service, runtime, deadline) {
+    if drive_until_terminal(scheduler, service, runtime, deadline, true) {
         ShutdownOutcome::Drained
     } else {
         ShutdownOutcome::TimedOut
@@ -604,6 +604,7 @@ fn drive_until_terminal(
     mut service: Option<&mut dyn SchedulerRuntimeService>,
     runtime: &tokio::runtime::Handle,
     deadline: Option<Instant>,
+    wait_for_managed_shutdown: bool,
 ) -> bool {
     loop {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -613,15 +614,46 @@ fn drive_until_terminal(
         if let Some(service) = service.as_deref_mut() {
             service.drive(scheduler, runtime);
         }
-        if run_is_terminal(result) {
+        if shutdown_run_is_terminal(&result, scheduler, wait_for_managed_shutdown) {
             // The service cycle may have admitted scheduler work after the
             // slot reported `Drained`. Recheck once before declaring the whole
             // VM quiescent; a non-terminal result returns to the ordinary loop.
-            if service.is_none() || run_is_terminal(scheduler.run_one()) {
+            if service.is_none() {
                 return true;
             }
+            let recheck = scheduler.run_one();
+            if shutdown_run_is_terminal(&recheck, scheduler, wait_for_managed_shutdown) {
+                return true;
+            }
+        } else if matches!(result, RunResult::Drained) {
+            // A managed application can be alive but temporarily have no
+            // runnable process, for example while its stop callback waits on a
+            // receive timeout. Let timers and I/O advance without spinning.
+            scheduler.park_for_io_public(1);
         }
     }
+}
+
+#[cfg(feature = "beam")]
+fn shutdown_run_is_terminal(
+    result: &RunResult,
+    scheduler: &Scheduler,
+    wait_for_managed_shutdown: bool,
+) -> bool {
+    match result {
+        RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => true,
+        RunResult::Drained => !wait_for_managed_shutdown || !scheduler.graceful_shutdown_pending(),
+        _ => false,
+    }
+}
+
+#[cfg(not(feature = "beam"))]
+fn shutdown_run_is_terminal(
+    result: &RunResult,
+    _scheduler: &Scheduler,
+    _wait_for_managed_shutdown: bool,
+) -> bool {
+    matches!(result, RunResult::Drained)
 }
 
 fn drain_to_quiescence(scheduler: &mut Scheduler) {
