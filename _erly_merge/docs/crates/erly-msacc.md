@@ -39,11 +39,11 @@ the parser's output for a curated set of fixtures. The probe
 escript drives msacc against deterministic workloads, captures
 `term_to_binary(Result)` bytes, decodes them via OTP's
 `binary_to_term/1`, and emits a TOML reduction the parser is
-collapsed against. Comparison is exact-equal on integer counts
-(raw form is microseconds-since-reset; for a fixed workload the
-values are not bit-stable across runs, so the oracle compares
-*shape* -- thread count by type, state-key set, all-counters-
-non-negative -- rather than absolute counter values). The oracle
+collapsed against. Counter values are microseconds-since-reset;
+for a fixed workload they are not bit-stable across runs, so the
+oracle compares *shape* (thread count by type, state-key set,
+all-counters-non-negative) rather than absolute counter values.
+The oracle
 exercises the 7 non-extended states only (`aux`, `check_io`,
 `emulator`, `gc`, `other`, `port`, `sleep`), because the
 mise.toml-pinned standard OTP build is compiled with
@@ -219,10 +219,10 @@ pub enum MsaccError {
 
 - `'$type'`: atom `msacc_data` or `msacc_stats`. **Required;**
   `erlang:statistics(microstate_accounting)` (the lower-level
-  BIF) does *not* emit this key -- callers serializing for this
-  crate must go through `msacc:stats/0,2` (the documented public
-  API per `lib/runtime_tools/src/msacc.erl` lines 100-102) to
-  get the canonical wrapped form. Determines
+  BIF) does *not* emit this key -- `msacc:stats/0` adds it when
+  wrapping the raw BIF result (`msacc.erl:317`). Callers
+  serialising for this crate must go through `msacc:stats/0,2`
+  to get the canonical wrapped form. Determines
   the counter shape across the rest of the map.
 - `type`: atom -- one of `aux`, `async`, `dirty_cpu_scheduler`,
   `dirty_io_scheduler`, `poll`, `scheduler`.
@@ -240,10 +240,9 @@ pub enum MsaccError {
 - `system` (only when `'$type'` is `msacc_stats`): float. The
   per-thread system percentage.
 
-The parser mixes `msacc_data` and `msacc_stats` *threads*
-within the same list permissively only if every thread agrees
-on `'$type'` -- a heterogeneous list is rejected as
-`MsaccError::InvalidShape` since it has no defined OTP origin.
+All threads in the list must share the same `'$type'`; a list
+mixing `msacc_data` and `msacc_stats` threads is rejected as
+`MsaccError::InvalidShape` since OTP never produces such a list.
 
 **Counter shape (`msacc_data`).** Each `counters` value is a
 non-negative integer (microseconds). Values may exceed
@@ -265,13 +264,20 @@ parser does not range-check them.
 - **Pretty-printing.** msacc's own `print/1,2,3` produces a
   tabular representation; that is presentation work and lives
   at the caller.
+- **`msacc:stats/2` analysis transformations**
+  (`system_realtime`, `system_runtime`, `realtime`, `runtime`,
+  `type`). These are pure functions over `msacc_data()` terms
+  (percentage calculation, merge-by-type), not a wire format
+  or decode concern. A caller with a parsed `MsaccData` can
+  compute them client-side from the typed counters.
 - **`msacc:to_file/1` text format.** msacc's text dump uses
   `io_lib:format("~p.~n", ...)` and `file:consult/1` for
-  read-back. Decoding requires an Erlang term-text parser
-  (`erly-erl-term` could be added as a dep), and the format
-  is rarely persisted -- ETF is the dominant carry-on-wire
-  shape. Out-of-domain at v0.1; may revisit if a caller
-  surfaces.
+  read-back. Decoding requires a general Erlang term-text
+  parser, which is a separate crate's responsibility (not an
+  ETF decoder concern). ETF is the dominant carry-on-wire
+  shape for msacc data; callers who persisted via `to_file/1`
+  can re-read it via `file:consult/1` on the BEAM side and
+  re-serialise through `term_to_binary/1`.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not log.
 
@@ -279,10 +285,11 @@ parser does not range-check them.
 
 - **Cross-msacc-snapshot diffing.** Computing a delta between
   two msacc captures (per-state delta-microseconds, per-thread
-  busy-wait drift) is the natural follow-on. *Engineering
-  reason:* not earned at v0.1; a `erly-msacc-diff` view-crate
-  is the right shape but waits for a caller's diff semantics
-  (paired-by-id vs aggregated-across-types) to be concrete.
+  busy-wait drift). *Speculative ergonomics:* the typed
+  `MsaccData` surface is complete; diffing is analysis sugar
+  layered on it. A focused `erly-msacc-diff` view-crate is the
+  right shape if multiple callers converge on shared diff
+  semantics (paired-by-id vs aggregated-across-types).
 - **Criterion benchmarks.** Per the deferred-benchmark pattern.
   *Engineering reason:* parse cost is dominated by ETF decode
   of small terms; sibling profiler crates establish the
