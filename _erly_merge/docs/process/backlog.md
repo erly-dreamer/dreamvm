@@ -26,19 +26,18 @@ removed entirely; git log carries the history.
 
 ## Cross-cutting work
 
-- **BIF codec mutation gap.** Seven codec crates defer in-domain
+- **BIF codec mutation gap.** Eight codec crates defer in-domain
   mutation BIFs to hypothetical `-control` sibling crates that do
   not exist, are not in the roadmap, and have no scope docs. The
   `erly-supervisor` codec ships `start_child` / `terminate_child`
   / `delete_child` / `restart_child`; `erly-sys` ships `suspend`
-  / `resume` / `change_code` / `replace` / `terminate`;
-  `erly-system-info` ships `system_flag`; `erly-code` explicitly
-  decided mutation belongs in the codec. These four are the
-  precedent. The seven that got it wrong:
+  / `resume`; `erly-system-info` ships `system_flag`. These three
+  are the precedent.
 
   Note: `erly-sys` partially got it right (ships suspend/resume)
-  but still defers six other mutation BIFs with the same codec
-  shape. Counted among the affected crates above.
+  but still defers six other mutation BIFs. `erly-code` partially
+  got it right (ships `purge` / `soft_purge`) but defers code-path
+  and load BIFs. Both counted among the affected crates below.
 
   | Crate | Missing BIFs | Ghost routing target |
   |---|---|---|
@@ -50,6 +49,7 @@ removed entirely; git log carries the history.
   | erly-process-info | process_flag | erly-process-control (does not exist) |
   | erly-net-kernel | start, stop, connect_node, disconnect, setopts, set_net_ticktime, allow | erly-net-kernel-control (does not exist) |
   | erly-sys | replace_state, install, remove, no_debug, change_code, terminate | claimed "no consumer profile" despite shipping suspend/resume in the same codec |
+  | erly-code | add_path, set_path, del_path, load_file, load_binary, load_abs, ensure_loaded, ensure_modules_loaded | claimed "separate control crate" despite shipping purge/soft_purge in the same codec |
 
   Each missing BIF has the same codec shape as the shipped query
   BIFs: encode args, send RPC, parse typed reply. No engineering
@@ -65,6 +65,81 @@ removed entirely; git log carries the history.
   `persistent_term:put_new/2` is OTP-28.4+ only and has a
   legitimate OTP-version blocker (same shape as the
   `supervisor:which_child/2` deferral).
+
+- **Scope doc audit findings (from scan pass).** The following
+  substance issues were found during a read-only scan of scope
+  docs. Each needs verification against source before
+  implementation. Grouped by crate family.
+
+  **erly-cluster family (4 docs):**
+  - `code:which/1` deferred with consumer language despite being
+    called internally (erly-cluster line ~380).
+  - Mutation routing to ghost `erly-cluster-mutate` across
+    cluster/blocking/tokio. `system_flag` already in scope makes
+    the "read-only by design" claim inconsistent.
+  - `erly-cluster-fanout`: per-query peer filter (`fan_out_to`)
+    rests on false premise. Claimed `Ok(skip)` workaround does
+    not exist in the closure API. Verify against source.
+  - `erly-cluster-mutate` (anticipated, not yet built):
+    `system_flag` routed to ghost `erly-system-mutate`;
+    `process_flag(error_handler)` deferral contradicts shipping
+    `exit/2`/`code:purge`/`application:stop`; `set_flag` signature
+    mismatch between standalone and session forms.
+
+  **erly-node-blocking:**
+  - Full `global` participation listed TWICE (Out-of-domain AND
+    Deferred) with ghost routing to `erly-node-global-full`.
+  - `pg` participation routes to ghost `erly-node-pg`.
+  - DFLAG_EXIT_PAYLOAD / DFLAG_SEND_SENDER admit "no engineering
+    blocker, low impact" (explicit non-blocker).
+  - `undef` reply for unimplemented MFAs admitted to "lie about
+    why it failed." Ships under `Status: ready`. Verify severity
+    against source.
+  - Outbound SPAWN_REQUEST referenced as deferred but no matching
+    Deferred entry exists (dangling pointer).
+
+  **erly-mnesia:**
+  - Secondary index reads (`<tab>_<Pos>.DAT`) are in-domain for
+    forensic readers. "Functional duplicates" reasoning is
+    authoring cost, not an engineering blocker.
+  - `current_state()` helper deferred with "wait for second
+    consumer" despite admitting "fold is straightforward."
+  - FALLBACK.BUP read misclassified as Deferred (actually
+    out-of-domain: different audience, restore tools).
+
+  **erly-crashdump:**
+  - Ships `CrashDumpBuilder` (a writer) while claiming "read-only
+    crate" in out-of-scope. Doc contradiction; resolve one way or
+    the other.
+
+  **erly-childspec:**
+  - Multi-var let-binding gap has no engineering blocker, fix is
+    small and understood. `Status: ready` in tension.
+
+- **Code issues from scope-doc audit.** Found while reading
+  source during the deep audit pass.
+
+  - **erly-beam-disasm: `DisasmError::ChunkDecode` stringifies
+    typed `BeamError`.** `error.rs:153-158` holds `detail: String`
+    instead of the typed `BeamError` (which is already in scope
+    via `use erly_beam_format::BeamError`). Source chain breaks;
+    callers cannot downcast. Matches the AGENTS.md "stringifying
+    typed error" pitfall. Fix: widen to hold `BeamError` directly.
+
+  - **erly-beam-format: `AtomTableMalformed` variant used for
+    ExpT/ImpT/LocT index-table truncation.** `chunk.rs:237,248`.
+    The variant name says "atom table" but the error fires for
+    index tables. Misleading. Fix: add `IndexTableMalformed` or
+    rename to a general `TableMalformed`.
+
+  - **erly-beam-format: em-dash characters in `unreachable!`
+    messages.** `iff.rs:256,276`. Violates ASCII-purity style.
+    Mechanical fix.
+
+  - **erly-boot-script: `KernelProcess` fields lack `pub`.**
+    `types.rs:88-91`. Fields `server` and `mfa` are not `pub`
+    unlike sibling structs. Style inconsistency, not a
+    correctness bug (enum variant fields are accessible).
 
 - **erly-sys oracle.** 11 of 12 BIF codecs that owe an ADR-0008 oracle
   have committed oracles; erly-sys is the remainder. Engineering
