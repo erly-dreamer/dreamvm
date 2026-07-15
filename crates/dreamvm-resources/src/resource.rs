@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use crate::erased::ErasedResource;
 use crate::error::ResourceError;
 use crate::nif_resource::{NifResource, OnOwnerDown};
-use crate::resource_registry::{OwnerDownHook, OwnerRegistration};
+use crate::resource_registry::{
+    OwnerDownHook, OwnerRegistration, ResourceOwner, ResourceOwnerError,
+};
 // ResourceRef re-exported from dreamvm-term; used in as_resource_ref() below.
 use crate::resource_ref::ResourceRef;
 use dreamvm_term::Pid;
@@ -401,32 +403,38 @@ impl<T: OnOwnerDown> Resource<T> {
     /// [`OnOwnerDown::on_owner_down`] hook fires during the exit sweep, before
     /// the GC force-close.
     ///
-    /// When called from a native function, ownership is assigned to the current
-    /// BEAM process. Without a current process context, the resource remains
-    /// counted and collectable but has no owner-down registration. Use
-    /// [`Self::track_owner`] when the owner is known explicitly.
-    pub fn new_owned(value: T) -> Self {
-        let res = Self {
-            inner: Arc::new(ResourceInner::new_counted(value, T::live_count())),
-        };
-        if let Some(owner) = crate::async_bif::owning_pid_attribution() {
-            res.track_owner(owner);
-        }
-        res
+    /// `owner` carries both the process pid and its VM scope, so this remains
+    /// correct when construction happens in detached async work or when several
+    /// VMs share a host process. Capture it with [`ResourceOwner::current`] in
+    /// the synchronous BIF or intercepted call before leaving the interpreter
+    /// slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResourceOwnerError::VmStopped`] if the owner's VM stopped, or
+    /// [`ResourceOwnerError::OwnerExited`] if the process exited before the
+    /// resource could be registered.
+    pub fn new_owned(value: T, owner: &ResourceOwner) -> Result<Self, ResourceOwnerError> {
+        let resource = Self::new(value);
+        resource.track_owner(owner)?;
+        Ok(resource)
     }
 
     /// Explicitly register this resource for owner-down cleanup under `owner`.
     ///
-    /// [`Resource::new_owned`] calls this with the ambient owner; a resource
-    /// whose owner changes (a hand-off analog to `controlling_process/2`) can
-    /// re-register under the new owner. Re-registering replaces the previous
-    /// owner and registering the same owner twice is a no-op. Registration
-    /// holds only weak handles, so neither the resource nor its VM is kept alive
-    /// by tracking. Closing the resource removes its registration; tracking an
-    /// already-closed resource is a no-op.
-    pub fn track_owner(&self, owner: Pid) {
+    /// A resource whose owner changes (a hand-off analogous to
+    /// `controlling_process/2`) can re-register with another capability.
+    /// Re-registering replaces the previous owner, including across VMs, and
+    /// registering the same owner twice is a no-op. Tracking an already-closed
+    /// resource is also a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResourceOwnerError::VmStopped`] if the capability's VM has
+    /// stopped, or [`ResourceOwnerError::OwnerExited`] if its process has
+    /// exited. The existing registration is left unchanged.
+    pub fn track_owner(&self, owner: &ResourceOwner) -> Result<(), ResourceOwnerError> {
         let hook: std::sync::Weak<dyn OwnerDownHook> = Arc::downgrade(&self.inner) as _;
-        let registry = crate::resource_registry::current_or_fallback();
         let mut registration = self
             .inner
             .owner_registration
@@ -441,22 +449,19 @@ impl<T: OnOwnerDown> Resource<T> {
             Err(_) => false,
         };
         if !is_open {
-            return;
+            return Ok(());
         }
-        if registration
-            .as_ref()
-            .is_some_and(|current| current.matches(&registry, &owner))
-        {
-            return;
+        let registry = owner.registry()?;
+        let next = registry.register_resource(owner, hook)?;
+        let previous = registration.replace(next);
+        if let Some(previous) = previous {
+            if previous.belongs_to(&registry) {
+                previous.release_lease();
+            } else {
+                previous.unregister();
+            }
         }
-
-        let previous = registration.take();
-        if let Some(previous) = previous
-            && !previous.belongs_to(&registry)
-        {
-            previous.unregister();
-        }
-        *registration = Some(registry.register_resource(owner, hook));
+        Ok(())
     }
 }
 
@@ -475,7 +480,7 @@ impl<T: OnOwnerDown> OwnerDownHook for ResourceInner<T> {
         if let Some(value) = guard.as_ref() {
             // A panicking hook must not unwind into the exit sweep. The panic is
             // contained and the resource proceeds to its normal force-close.
-            let _ = catch_unwind(AssertUnwindSafe(|| value.on_owner_down(owner)));
+            let _ = catch_unwind(AssertUnwindSafe(|| value.on_owner_down(owner.inner())));
         }
     }
 }

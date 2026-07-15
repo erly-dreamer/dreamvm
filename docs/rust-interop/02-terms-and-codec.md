@@ -271,11 +271,37 @@ fn make_counter_term() -> OwnedTerm {
 ```
 
 `#[resource]` implements the type registration and live-instance counter.
-Create a registered resource with `Resource::new`. Use `Resource::new_owned`
-when the type implements `OnOwnerDown` and needs a hook as its owning process
-exits. Owner attribution is available when construction runs in a scheduler
-context; outside one, the resource is still counted and collected but has no
-implicit owner.
+Create a registered resource with `Resource::new`. A type that implements
+`OnOwnerDown` can bind its cleanup hook to the current BEAM process explicitly:
+
+```rust
+use dreamvm_native::prelude::*;
+use dreamvm_native::resources::{
+    OnOwnerDown, Resource, ResourceOwner, ResourceOwnerError, resource,
+};
+
+#[resource(name = "session")]
+struct Session;
+
+impl OnOwnerDown for Session {
+    fn on_owner_down(&self, _owner: &Pid) {
+        // Release state associated with the process here.
+    }
+}
+
+fn open_session_from_bif() -> Result<Resource<Session>, ResourceOwnerError> {
+    let owner = ResourceOwner::current()?;
+    Resource::new_owned(Session, &owner)
+}
+```
+
+`ResourceOwner` carries both the pid and its VM scope. Capture it in a
+synchronous BIF or intercepted native call, then move it into async work if
+construction finishes later. Capture fails outside an interpreter process
+slot. Native async, thread, and fiber process homes do not currently expose
+this capability. Registration fails if the process exits or its VM stops after
+capture. None of these cases silently creates an untracked resource. Use
+`track_owner(&new_owner)` for an explicit ownership handoff.
 
 Use `with_value` or `with_value_mut` to access the state. They hold the
 resource's mutex while the closure runs, so do not block or re-enter the same

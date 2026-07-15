@@ -37,7 +37,9 @@ mod author_surface {
         GenCallEnvelope, GenServer, InfoReply, RecvTimeout, SpawnProcessError, SysReply,
         SystemMessage, ThreadCtx, Timeout, TypedDeferredReply,
     };
-    use dreamvm_native::resources::{OnOwnerDown, Resource, resource};
+    use dreamvm_native::resources::{
+        OnOwnerDown, Resource, ResourceOwner, ResourceOwnerError, resource,
+    };
 
     // --- codec: common derives plus explicitly imported specialist types. ---
     #[derive(Encode, Decode, PartialEq, Debug, Clone)]
@@ -151,6 +153,8 @@ mod author_surface {
     type NamesAppEnvError = AppEnvError;
 
     type NamesResource<T> = Resource<T>;
+    type NamesResourceOwner = ResourceOwner;
+    type NamesResourceOwnerError = ResourceOwnerError;
     fn names_on_owner_down<T: OnOwnerDown>() {}
 
     #[resource(name = "shared_counter")]

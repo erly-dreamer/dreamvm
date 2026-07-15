@@ -55,7 +55,7 @@ use std::thread;
 use criterion::{Criterion, criterion_group, criterion_main};
 
 use dreamvm_resources::{
-    NifResource, OnOwnerDown, Resource, ResourceOwnerRegistry, resource_registry,
+    NifResource, OnOwnerDown, Resource, ResourceOwner, ResourceOwnerRegistry, resource_registry,
 };
 use dreamvm_term::Pid;
 
@@ -68,7 +68,7 @@ impl NifResource for Bench {
     }
 }
 impl OnOwnerDown for Bench {
-    fn on_owner_down(&self, _owner: &Pid) {
+    fn on_owner_down(&self, _owner: &erly_symbols::Pid) {
         black_box(());
     }
 }
@@ -76,6 +76,14 @@ impl OnOwnerDown for Bench {
 fn pid(n: u32) -> Pid {
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
     Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+}
+
+fn owner(registry: &Arc<ResourceOwnerRegistry>, pid: Pid) -> ResourceOwner {
+    resource_registry::set_current_registry(Arc::clone(registry));
+    resource_registry::set_current_process(pid);
+    let owner = ResourceOwner::current().expect("installed owner context");
+    resource_registry::clear_current_registry();
+    owner
 }
 
 fn bench_resource(c: &mut Criterion) {
@@ -118,17 +126,16 @@ fn bench_resource(c: &mut Criterion) {
                     for t in 0..threads {
                         let reg = Arc::clone(&reg);
                         s.spawn(move || {
-                            resource_registry::set_current_registry(Arc::clone(&reg));
+                            let owner = owner(&reg, pid(t as u32));
                             // Each thread creates + registers a batch of resources.
                             let batch: Vec<_> = (0..256)
                                 .map(|_| {
                                     let r = Resource::new(Bench);
-                                    r.track_owner(pid(t as u32));
+                                    r.track_owner(&owner).unwrap();
                                     r
                                 })
                                 .collect();
                             black_box(&batch);
-                            resource_registry::clear_current_registry();
                         });
                     }
                 });
@@ -142,15 +149,14 @@ fn bench_resource(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let reg = Arc::new(ResourceOwnerRegistry::new());
-                resource_registry::set_current_registry(Arc::clone(&reg));
+                let owner = owner(&reg, pid(1));
                 let batch: Vec<_> = (0..256)
                     .map(|_| {
                         let r = Resource::new(Bench);
-                        r.track_owner(pid(1));
+                        r.track_owner(&owner).unwrap();
                         r
                     })
                     .collect();
-                resource_registry::clear_current_registry();
                 (reg, batch)
             },
             |(reg, batch)| {

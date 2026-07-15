@@ -52,8 +52,8 @@ pub use dreamvm_nif_derive::{Decode, DecodeRef, Encode, Inspect};
 #[cfg(feature = "derive")]
 pub use dreamvm_nif_derive::resource;
 pub use dreamvm_resources::{
-    NifResource, OnOwnerDown, Resource, ResourceError, ResourceState, resource_info_all,
-    resource_info_one,
+    NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
+    ResourceState, resource_info_all, resource_info_one,
 };
 pub use dreamvm_term::ResourceRef;
 

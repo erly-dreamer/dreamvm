@@ -21,9 +21,10 @@
 //! [`NifResource`] adds registered per-type live counts. [`Resource::new`] is
 //! the ordinary constructor for a registered resource. [`OnOwnerDown`] is a
 //! separate opt-in lifecycle callback fired by the scheduler through
-//! [`ResourceOwnerRegistry`]. The registry holds weak handles so tracking an
-//! owner never pins a resource against collection or retains its VM. Closing a
-//! resource or dropping its last handle removes the registration immediately.
+//! [`ResourceOwner`]. The capability binds a pid to its VM registry and holds
+//! that registry weakly, so tracking never pins a resource against collection
+//! or retains its VM. Closing a resource or dropping its last handle removes
+//! the registration immediately.
 //!
 //! # Sans-IO
 //!
@@ -90,7 +91,7 @@ pub use nif_resource::{
     NifResource, OnOwnerDown, ResourceTypeInfo, resource_info_all, resource_info_one,
 };
 pub use resource::{Resource, ResourceState};
-pub use resource_registry::{OwnerDownHook, ResourceOwnerRegistry};
+pub use resource_registry::{ResourceOwner, ResourceOwnerError, ResourceOwnerRegistry};
 
 // Re-exported so `#[resource]`-generated code (and hand-written NIF resource
 // impls) can submit `ResourceTypeInfo` registrations through a single

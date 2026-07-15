@@ -1486,10 +1486,9 @@ impl Scheduler {
                 // installed once by install_vm_globals; this lightweight call
                 // only updates the per-slot PID thread-local + executing bit,
                 // avoiding the per-slot Arc::clone + drop cycle.
-                async_bif::set_slot_pid_only(
-                    &self.async_bif_vm_state,
-                    dreamvm_term::Pid::new(erl_pid.clone()),
-                );
+                let current_pid = dreamvm_term::Pid::new(erl_pid.clone());
+                async_bif::set_slot_pid_only(&self.async_bif_vm_state, current_pid.clone());
+                resource_registry::set_current_process(current_pid);
                 // Pre-seed `dispatch_module` with the task's Arc on the first slot
                 // so `Dispatcher::new` takes the `Some(saved)` path and reuses the
                 // shared Arc instead of creating a new one via `Arc::new(module.clone())`.
@@ -1516,6 +1515,7 @@ impl Scheduler {
                     Some(&mut proc_ctx),
                 )
                 .run();
+                resource_registry::clear_current_process();
                 async_bif::clear_slot_pid_only(&self.async_bif_vm_state);
                 // Store elapsed as Duration for sub-ms precision comparison.
                 let slot_elapsed = slot_start.map(|start| start.elapsed());

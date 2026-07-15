@@ -607,10 +607,14 @@ pub mod resources {
     //! [`macro@resource`] to the state type, then construct it with
     //! [`Resource::new`]. The attribute implements [`NifResource`], and
     //! [`OnOwnerDown`] is the cleanup hook that fires when the owning process
-    //! exits. [`ResourceRef`] is the type-erased handle stored in a BEAM term;
+    //! exits. A synchronous BIF or intercepted native call captures that
+    //! process and its VM together with [`ResourceOwner::current`] before
+    //! creating an owner-tracked resource.
+    //! [`ResourceRef`] is the type-erased handle stored in a BEAM term;
     //! [`ResourceError`] reports closed, poisoned, and mismatched handles.
     pub use dreamvm_nif::{
-        NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState,
+        NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
+        ResourceRef, ResourceState,
     };
     pub use dreamvm_nif_derive::native_resource as resource;
 }

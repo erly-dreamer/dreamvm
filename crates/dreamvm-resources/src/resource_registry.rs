@@ -14,20 +14,20 @@
 //! resource cannot retain the VM that created it. A dead weak encountered in a
 //! race with owner-down dispatch is harmless and is skipped.
 //!
-//! ## Install discipline
+//! ## Owner capabilities
 //!
-//! Each `Scheduler` owns one [`ResourceOwnerRegistry`] in an `Arc` and installs
-//! it into a slot-scoped thread-local registry every dispatch
-//! step, mirroring `async_bif` / `socket_delivery`. Resource *creation* (in a
-//! BIF body) registers through the thread-local; the scheduler *fires* through
-//! its own `Arc` directly at exit -- both reach the same instance because the
-//! scheduler installed that very `Arc`. Off-slot callers (unit tests) fall back
-//! to a per-thread instance so they still function in isolation.
+//! [`ResourceOwner`] binds a pid to the registry of the VM that owns it. Native
+//! code can capture the current owner while a BEAM process is executing, then
+//! move that capability into async work without relying on thread-local state.
+//! The registry reference is weak, so the capability cannot keep a stopped VM
+//! alive. Process exit revokes the capability under the registration lock.
 //!
 //! Sans-IO: `Mutex`, `HashMap`, `Weak` only -- no async, no tokio.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_term::Pid;
@@ -36,7 +36,7 @@ use dreamvm_term::Pid;
 /// `T: OnOwnerDown` (in `resource.rs`, which can see the inner value). The
 /// registry stores `Weak<dyn OwnerDownHook>` so it can fire the hook without
 /// naming the concrete resource type.
-pub trait OwnerDownHook: Send + Sync {
+pub(crate) trait OwnerDownHook: Send + Sync {
     /// Run the resource's owner-down hook for `owner`, if the resource is still
     /// live and open. Panics are caught by the resource implementation; the
     /// registry provides once-per-owner dispatch.
@@ -53,6 +53,11 @@ pub struct ResourceOwnerRegistry {
 struct RegistryState {
     by_owner: HashMap<Pid, HashMap<usize, Weak<dyn OwnerDownHook>>>,
     owner_by_hook: HashMap<usize, Pid>,
+    leases: HashMap<Pid, Weak<OwnerLease>>,
+}
+
+struct OwnerLease {
+    active: AtomicBool,
 }
 
 impl ResourceOwnerRegistry {
@@ -61,23 +66,62 @@ impl ResourceOwnerRegistry {
         Self::default()
     }
 
-    /// Track `hook` under `owner`. Called at resource construction via
-    /// [`Resource::new_owned`](crate::Resource::new_owned) /
-    /// [`Resource::track_owner`](crate::Resource::track_owner).
-    ///
-    /// A hook has one current owner. Registering it again removes its previous
-    /// registration, whether the owner changed or remained the same.
-    pub fn register(&self, owner: Pid, hook: Weak<dyn OwnerDownHook>) {
-        // The data address identifies the Arc allocation across repeated trait
-        // object coercions. The stored Weak keeps that allocation's control
-        // block alive, so the address cannot be reused before the entry leaves
-        // the registry.
+    fn owner(self: &Arc<Self>, owner: Pid) -> ResourceOwner {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lease = state
+            .leases
+            .get(&owner)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let lease = Arc::new(OwnerLease {
+                    active: AtomicBool::new(true),
+                });
+                state.leases.insert(owner.clone(), Arc::downgrade(&lease));
+                lease
+            });
+        ResourceOwner {
+            pid: owner,
+            registry: Arc::downgrade(self),
+            lease,
+        }
+    }
+
+    pub(crate) fn register_resource(
+        self: &Arc<Self>,
+        owner: &ResourceOwner,
+        hook: Weak<dyn OwnerDownHook>,
+    ) -> Result<OwnerRegistration, ResourceOwnerError> {
         let identity = hook.as_ptr() as *const () as usize;
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !owner.lease.active.load(Ordering::Acquire) {
+            return Err(ResourceOwnerError::OwnerExited);
+        }
+        self.register_locked(&mut state, owner.pid.clone(), identity, hook);
+        Ok(OwnerRegistration {
+            registry: Arc::downgrade(self),
+            identity,
+            owner: owner.pid.clone(),
+            lease: Arc::clone(&owner.lease),
+        })
+    }
 
+    fn register_locked(
+        &self,
+        state: &mut RegistryState,
+        owner: Pid,
+        identity: usize,
+        hook: Weak<dyn OwnerDownHook>,
+    ) {
+        // The data address identifies the Arc allocation across repeated trait
+        // object coercions. The stored Weak keeps that allocation's control
+        // block alive, so the address cannot be reused before the entry leaves
+        // the registry.
         if let Some(previous_owner) = state.owner_by_hook.insert(identity, owner.clone()) {
             let remove_previous_bucket =
                 state
@@ -99,20 +143,6 @@ impl ResourceOwnerRegistry {
             .insert(identity, hook);
     }
 
-    pub(crate) fn register_resource(
-        self: &Arc<Self>,
-        owner: Pid,
-        hook: Weak<dyn OwnerDownHook>,
-    ) -> OwnerRegistration {
-        let identity = hook.as_ptr() as *const () as usize;
-        self.register(owner.clone(), hook);
-        OwnerRegistration {
-            registry: Arc::downgrade(self),
-            identity,
-            owner,
-        }
-    }
-
     fn unregister(&self, identity: usize) {
         let mut state = self
             .state
@@ -130,6 +160,21 @@ impl ResourceOwnerRegistry {
         }
     }
 
+    fn remove_lease_if_last(&self, owner: &Pid, lease: &Arc<OwnerLease>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Arc::strong_count(lease) == 1
+            && state
+                .leases
+                .get(owner)
+                .is_some_and(|stored| stored.ptr_eq(&Arc::downgrade(lease)))
+        {
+            state.leases.remove(owner);
+        }
+    }
+
     /// Fire every owner-down hook registered for `owner`, then forget them.
     /// Returns the number of hooks that actually fired (live + upgradeable).
     ///
@@ -142,6 +187,9 @@ impl ResourceOwnerRegistry {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lease) = state.leases.get(owner).and_then(Weak::upgrade) {
+            lease.active.store(false, Ordering::Release);
+        }
         let Some(hooks) = state.by_owner.remove(owner) else {
             return 0;
         };
@@ -172,6 +220,7 @@ impl ResourceOwnerRegistry {
         let RegistryState {
             by_owner,
             owner_by_hook,
+            leases,
         } = &mut *state;
         by_owner.retain(|_, hooks| {
             hooks.retain(|identity, weak| {
@@ -183,6 +232,7 @@ impl ResourceOwnerRegistry {
             });
             !hooks.is_empty()
         });
+        leases.retain(|_, lease| lease.strong_count() > 0);
     }
 
     /// Number of owner entries currently held (test / diagnostic).
@@ -204,6 +254,97 @@ impl ResourceOwnerRegistry {
     }
 }
 
+/// A revocable process identity bound to the VM that owns it.
+///
+/// Capture this value in a synchronous BIF or intercepted native call, then use
+/// it with [`Resource::new_owned`](crate::Resource::new_owned) or
+/// [`Resource::track_owner`](crate::Resource::track_owner). Cloning or moving
+/// the capability does not retain the VM. The process exit sweep revokes every
+/// outstanding clone before draining hooks, so late async registration fails
+/// instead of landing behind process cleanup.
+#[derive(Clone)]
+pub struct ResourceOwner {
+    pid: Pid,
+    registry: Weak<ResourceOwnerRegistry>,
+    lease: Arc<OwnerLease>,
+}
+
+impl ResourceOwner {
+    /// Capture the BEAM process running in the current interpreter slot.
+    ///
+    /// This method never consults test fallback state. The returned capability
+    /// remains tied to this VM when moved to another thread or async task.
+    /// Native async, thread, and fiber process homes run outside this context;
+    /// their process APIs do not yet expose an owner capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResourceOwnerError::NoProcessContext`] outside an active BEAM
+    /// process slot.
+    pub fn current() -> Result<Self, ResourceOwnerError> {
+        CURRENT_CONTEXT.with(|current| {
+            let current = current.borrow();
+            let context = current
+                .as_ref()
+                .ok_or(ResourceOwnerError::NoProcessContext)?;
+            let pid = context
+                .pid
+                .clone()
+                .ok_or(ResourceOwnerError::NoProcessContext)?;
+            Ok(context.registry.owner(pid))
+        })
+    }
+
+    /// Return the canonical pid represented by this capability.
+    pub fn pid(&self) -> &erly_symbols::Pid {
+        self.pid.inner()
+    }
+
+    pub(crate) fn registry(&self) -> Result<Arc<ResourceOwnerRegistry>, ResourceOwnerError> {
+        self.registry.upgrade().ok_or(ResourceOwnerError::VmStopped)
+    }
+}
+
+impl Drop for ResourceOwner {
+    fn drop(&mut self) {
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        registry.remove_lease_if_last(&self.pid, &self.lease);
+    }
+}
+
+impl fmt::Debug for ResourceOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourceOwner")
+            .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a resource owner could not be captured or used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceOwnerError {
+    /// No BEAM process is running in the current scheduler slot.
+    NoProcessContext,
+    /// The VM captured by this owner capability has stopped.
+    VmStopped,
+    /// The owning process exited before the resource could be registered.
+    OwnerExited,
+}
+
+impl fmt::Display for ResourceOwnerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoProcessContext => write!(f, "no BEAM process is running in this context"),
+            Self::VmStopped => write!(f, "the resource owner's VM has stopped"),
+            Self::OwnerExited => write!(f, "the resource owner process has exited"),
+        }
+    }
+}
+
+impl std::error::Error for ResourceOwnerError {}
+
 /// The information a resource needs to remove itself from its VM's registry.
 ///
 /// This deliberately holds a `Weak` registry reference: keeping a resource
@@ -212,13 +353,10 @@ pub(crate) struct OwnerRegistration {
     registry: Weak<ResourceOwnerRegistry>,
     identity: usize,
     owner: Pid,
+    lease: Arc<OwnerLease>,
 }
 
 impl OwnerRegistration {
-    pub(crate) fn matches(&self, registry: &Arc<ResourceOwnerRegistry>, owner: &Pid) -> bool {
-        self.owner == *owner && self.registry.ptr_eq(&Arc::downgrade(registry))
-    }
-
     pub(crate) fn belongs_to(&self, registry: &Arc<ResourceOwnerRegistry>) -> bool {
         self.registry.ptr_eq(&Arc::downgrade(registry))
     }
@@ -226,47 +364,69 @@ impl OwnerRegistration {
     pub(crate) fn unregister(self) {
         if let Some(registry) = self.registry.upgrade() {
             registry.unregister(self.identity);
+            registry.remove_lease_if_last(&self.owner, &self.lease);
+        }
+    }
+
+    pub(crate) fn release_lease(self) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.remove_lease_if_last(&self.owner, &self.lease);
         }
     }
 }
 
+struct CurrentOwnerContext {
+    registry: Arc<ResourceOwnerRegistry>,
+    pid: Option<Pid>,
+}
+
 thread_local! {
-    /// The per-VM owner registry installed by the Scheduler driving the current
-    /// slot. `None` outside a slot; off-slot callers fall back to a per-thread
-    /// instance (see [`fallback_registry`]).
-    static CURRENT_REGISTRY: RefCell<Option<Arc<ResourceOwnerRegistry>>> =
+    /// The VM registry and active process installed by the scheduler. Keeping
+    /// both values in one cell prevents owner capture from combining a pid and
+    /// registry installed by different contexts.
+    static CURRENT_CONTEXT: RefCell<Option<CurrentOwnerContext>> =
         const { RefCell::new(None) };
 }
 
 /// Install `registry` as the per-VM owner registry for the running slot. Paired
 /// with [`clear_current_registry`]; mirrors `async_bif::set_current_vm_state`.
+#[doc(hidden)]
 pub fn set_current_registry(registry: Arc<ResourceOwnerRegistry>) {
-    CURRENT_REGISTRY.with(|c| *c.borrow_mut() = Some(registry));
+    CURRENT_CONTEXT.with(|current| {
+        *current.borrow_mut() = Some(CurrentOwnerContext {
+            registry,
+            pid: None,
+        });
+    });
 }
 
 /// Remove the per-VM owner registry from the slot-scoped thread-local.
+#[doc(hidden)]
 pub fn clear_current_registry() {
-    CURRENT_REGISTRY.with(|c| *c.borrow_mut() = None);
+    CURRENT_CONTEXT.with(|current| *current.borrow_mut() = None);
 }
 
-/// The slot-scoped owner registry, if a scheduler slot is active on this thread.
-pub fn current_registry() -> Option<Arc<ResourceOwnerRegistry>> {
-    CURRENT_REGISTRY.with(|c| c.borrow().clone())
+/// Set the process running in the current VM's scheduler slot.
+///
+/// The scheduler calls this immediately before dispatch and pairs it with
+/// [`clear_current_process`]. Direct scheduler test drivers that do not install
+/// VM globals leave owner capture unavailable for that slot.
+#[doc(hidden)]
+pub fn set_current_process(pid: Pid) {
+    CURRENT_CONTEXT.with(|current| {
+        let mut current = current.borrow_mut();
+        if let Some(context) = current.as_mut() {
+            context.pid = Some(pid);
+        }
+    });
 }
 
-/// Per-thread fallback registry for off-slot callers (unit tests that create
-/// resources without a Scheduler). Per OS thread so parallel `cargo test`
-/// threads do not cross-register.
-pub fn fallback_registry() -> Arc<ResourceOwnerRegistry> {
-    thread_local! {
-        static THREAD_FALLBACK: Arc<ResourceOwnerRegistry> =
-            Arc::new(ResourceOwnerRegistry::new());
-    }
-    THREAD_FALLBACK.with(Arc::clone)
-}
-
-/// The slot-scoped registry, or the per-thread fallback when off-slot. The
-/// resource-creation registration path uses this.
-pub fn current_or_fallback() -> Arc<ResourceOwnerRegistry> {
-    current_registry().unwrap_or_else(fallback_registry)
+/// Clear the process from the current VM's resource-owner context.
+#[doc(hidden)]
+pub fn clear_current_process() {
+    CURRENT_CONTEXT.with(|current| {
+        if let Some(context) = current.borrow_mut().as_mut() {
+            context.pid = None;
+        }
+    });
 }

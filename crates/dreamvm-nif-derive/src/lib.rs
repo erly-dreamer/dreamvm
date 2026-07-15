@@ -1308,7 +1308,8 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 /// **not** touch the type definition and does **not** generate owner-down
 /// behaviour: a resource that must clean up when its owner exits implements the
 /// separate [`OnOwnerDown`] trait by hand (its body is application logic, not
-/// boilerplate) and is created via `Resource::new_owned`.
+/// boilerplate), captures a `ResourceOwner` in its native call, and passes that
+/// capability to `Resource::new_owned`.
 ///
 /// Generated code resolves through `dreamvm-native` when the attribute comes
 /// from the SDK facade and through `dreamvm-nif` for component-crate users.

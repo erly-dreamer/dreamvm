@@ -52,9 +52,11 @@ the ordinary registered handle. The macro also submits
 the inventory, including registered types with zero live instances.
 
 `OnOwnerDown` is separate and opt-in. It is behavior, not registration
-boilerplate. `Resource::new_owned` and `track_owner` place a weak hook in the
-VM's `ResourceOwnerRegistry`. During process cleanup the scheduler removes that
-owner's entry and fires every still-live hook before process-heap teardown.
+boilerplate. `ResourceOwner` captures a pid together with a weak reference to
+its VM's `ResourceOwnerRegistry`. Pass that capability to
+`Resource::new_owned` or `track_owner`; raw pids never select a registry.
+During process cleanup the scheduler removes that owner's entry and fires every
+still-live hook before process-heap teardown.
 
 The owner registry stores only `Weak` handles. Tracking must not keep a
 resource alive after its last BEAM or Rust handle disappears, and a resource's
@@ -67,6 +69,22 @@ through a different VM registry first removes the old VM's entry. Tracking an
 already-closed resource is a no-op. Hook dispatch catches panics. `Drop` may run
 on any thread; owner-visible scheduler work belongs in `OnOwnerDown`, and both
 paths must tolerate being followed by the other.
+
+`OnOwnerDown` receives the canonical `erly_symbols::Pid` exposed by the native
+SDK, not DREAM's packed in-VM wrapper. Native resource authors therefore use
+the same pid type as messaging and process handles without depending on
+`dreamvm-term`.
+
+`ResourceOwner::current` succeeds only while a BEAM process is running with its
+VM context installed. Missing process context, a process that exits after
+capture, and a VM that stops after capture are typed errors. The exit sweep
+revokes the process lease under the same lock used by registration, so async
+work cannot register a hook behind an already-completed sweep. A captured owner
+may move into an async task or another thread without losing its VM scope.
+Capture is currently available in synchronous BIFs and intercepted native calls
+that run in an interpreter slot. Native async, thread, and fiber process homes
+need an explicit process-context capability; they do not use this ambient
+capture path.
 
 ## VM-owned state
 
@@ -88,9 +106,10 @@ Independent or recreated VMs receive independent instances:
 - `build_info`: immutable assembled-executable provenance.
 
 Production code reaches these stores through an explicitly installed current-VM
-context or a captured `Arc`. Thread-local fallbacks exist for focused BIF tests
-that do not construct a scheduler; they are not a process-wide production
-owner.
+context or a captured `Arc`. Some stores retain thread-local fallbacks for
+focused BIF tests that do not construct a scheduler; they are not a
+process-wide production owner. Resource owner tracking deliberately has no
+fallback because a fallback cannot prove which VM owns a pid.
 
 `EnvStore` samples or accepts owned `OsString` values and never mutates the C
 process environment. This preserves non-UTF-8 entries on Unix and avoids the
@@ -138,9 +157,10 @@ scheduling are different responsibilities.
 ## Async ownership attribution
 
 `async_bif` provides per-VM, slot-scoped attribution of resource creation to
-the process currently executing a BIF. Socket and other resource constructors
-capture that pid so scheduler cleanup can find the resources owned by a dying
-process.
+the process currently executing a BIF. Socket constructors capture that pid so
+scheduler cleanup can find handles owned by a dying process. Generic native
+resources pair the slot pid with the current owner registry in a
+`ResourceOwner`, avoiding independent ambient lookups.
 
 The actual async BIF future lives on the process and is driven by the scheduler.
 There is no global trap registry in this crate. Off-slot unit tests use a
@@ -196,7 +216,8 @@ Ordinary tests cover resource close/drop/downcast/poison behavior, per-VM state
 isolation, queue routing, active socket modes, owner-down hooks, metrics, and
 environment handling. `tests/nif_resource_lifecycle.rs` exercises counted and
 owner-tracked resource lifecycles, including immediate deregistration,
-concurrent owner changes, and transfers between VM registries.
+concurrent owner changes, exit-versus-registration races, capability
+revocation, and transfers between VM registries.
 
 The `cfg(loom)` test binaries model the shared concurrency seams:
 

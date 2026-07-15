@@ -11,14 +11,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_resources::{
-    NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwnerRegistry, resource_info_one,
-    resource_registry,
+    NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
+    ResourceOwnerRegistry, resource_info_one, resource_registry,
 };
 use dreamvm_term::Pid;
 
 fn pid(n: u32) -> Pid {
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
     Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+}
+
+fn owner_for(registry: &Arc<ResourceOwnerRegistry>, pid: Pid) -> ResourceOwner {
+    resource_registry::set_current_registry(Arc::clone(registry));
+    resource_registry::set_current_process(pid);
+    let owner = ResourceOwner::current().expect("installed resource owner context");
+    resource_registry::clear_current_registry();
+    owner
+}
+
+fn owner(registry: &Arc<ResourceOwnerRegistry>, n: u32) -> ResourceOwner {
+    owner_for(registry, pid(n))
 }
 
 // ---------------------------------------------------------------------------
@@ -40,7 +52,7 @@ impl NifResource for Widget {
 }
 
 impl OnOwnerDown for Widget {
-    fn on_owner_down(&self, _owner: &Pid) {
+    fn on_owner_down(&self, _owner: &erly_symbols::Pid) {
         self.owner_downs.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -170,9 +182,171 @@ fn panicking_drop_is_caught_on_natural_drop() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn current_owner_requires_a_process_and_vm_context() {
+    resource_registry::clear_current_registry();
+    assert!(matches!(
+        ResourceOwner::current(),
+        Err(ResourceOwnerError::NoProcessContext)
+    ));
+
+    let registry = Arc::new(ResourceOwnerRegistry::new());
+    resource_registry::set_current_registry(Arc::clone(&registry));
+    assert!(matches!(
+        ResourceOwner::current(),
+        Err(ResourceOwnerError::NoProcessContext)
+    ));
+    resource_registry::set_current_process(pid(40));
+    let captured = ResourceOwner::current().expect("complete scheduler context");
+    assert_eq!(captured.pid(), pid(40).inner());
+
+    resource_registry::clear_current_process();
+    resource_registry::clear_current_registry();
+}
+
+#[test]
+fn current_owner_cannot_mix_a_pid_with_another_vm_registry() {
+    let first = Arc::new(ResourceOwnerRegistry::new());
+    let second = Arc::new(ResourceOwnerRegistry::new());
+
+    resource_registry::set_current_registry(Arc::clone(&first));
+    resource_registry::set_current_process(pid(50));
+    let first_owner = ResourceOwner::current().unwrap();
+
+    // Installing another VM replaces the whole context and clears its process.
+    // A stale pid from the first VM must not survive that switch.
+    resource_registry::set_current_registry(Arc::clone(&second));
+    assert!(matches!(
+        ResourceOwner::current(),
+        Err(ResourceOwnerError::NoProcessContext)
+    ));
+    resource_registry::set_current_process(pid(51));
+    let second_owner = ResourceOwner::current().unwrap();
+
+    let first_resource = Resource::new_owned(
+        Widget {
+            owner_downs: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::new(AtomicUsize::new(0)),
+        },
+        &first_owner,
+    )
+    .unwrap();
+    let second_resource = Resource::new_owned(
+        Widget {
+            owner_downs: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::new(AtomicUsize::new(0)),
+        },
+        &second_owner,
+    )
+    .unwrap();
+
+    assert_eq!(first.tracked_resources(), 1);
+    assert_eq!(second.tracked_resources(), 1);
+    drop((first_resource, second_resource));
+    resource_registry::clear_current_registry();
+}
+
+#[test]
+fn captured_owner_does_not_retain_a_stopped_vm() {
+    let registry = Arc::new(ResourceOwnerRegistry::new());
+    let registry_weak = Arc::downgrade(&registry);
+    let captured = owner(&registry, 41);
+    drop(registry);
+
+    assert!(registry_weak.upgrade().is_none());
+    let result = Resource::new_owned(
+        Widget {
+            owner_downs: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::new(AtomicUsize::new(0)),
+        },
+        &captured,
+    );
+    assert!(matches!(result, Err(ResourceOwnerError::VmStopped)));
+}
+
+#[test]
+fn new_owned_registers_with_the_captured_vm() {
+    let registry = Arc::new(ResourceOwnerRegistry::new());
+    let owner_pid = pid(42);
+    let owner = owner_for(&registry, owner_pid.clone());
+    let owner_downs = Arc::new(AtomicUsize::new(0));
+    let resource = Resource::new_owned(
+        Widget {
+            owner_downs: Arc::clone(&owner_downs),
+            drops: Arc::new(AtomicUsize::new(0)),
+        },
+        &owner,
+    )
+    .expect("live owner VM");
+
+    assert_eq!(registry.tracked_resources(), 1);
+    assert_eq!(registry.fire_owner_down(&owner_pid), 1);
+    assert_eq!(owner_downs.load(Ordering::SeqCst), 1);
+    drop(resource);
+}
+
+#[test]
+fn owner_exit_revokes_a_capability_before_late_registration() {
+    let registry = Arc::new(ResourceOwnerRegistry::new());
+    let owner_pid = pid(43);
+    let owner = owner_for(&registry, owner_pid.clone());
+    assert_eq!(registry.fire_owner_down(&owner_pid), 0);
+
+    let result = Resource::new_owned(
+        Widget {
+            owner_downs: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::new(AtomicUsize::new(0)),
+        },
+        &owner,
+    );
+    assert!(matches!(result, Err(ResourceOwnerError::OwnerExited)));
+    assert_eq!(registry.tracked_resources(), 0);
+}
+
+#[test]
+fn exit_racing_registration_cannot_lose_a_successful_hook() {
+    for n in 0..256 {
+        let registry = Arc::new(ResourceOwnerRegistry::new());
+        let owner_pid = pid(1_000 + n);
+        let owner = owner_for(&registry, owner_pid.clone());
+        let resource = Resource::new(Widget {
+            owner_downs: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::new(AtomicUsize::new(0)),
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+
+        let registration = {
+            let resource = resource.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                resource.track_owner(&owner)
+            })
+        };
+        let exit = {
+            let registry = Arc::clone(&registry);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                registry.fire_owner_down(&owner_pid)
+            })
+        };
+        barrier.wait();
+
+        let registration = registration.join().unwrap();
+        let fired = exit.join().unwrap();
+        assert!(
+            matches!(
+                (registration, fired),
+                (Ok(()), 1) | (Err(ResourceOwnerError::OwnerExited), 0)
+            ),
+            "registration must land before the exit sweep or be rejected"
+        );
+    }
+}
+
+#[test]
 fn owner_down_fires_once_before_close_and_is_idempotent() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
-    resource_registry::set_current_registry(Arc::clone(&reg));
 
     let owner_downs = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
@@ -180,7 +354,7 @@ fn owner_down_fires_once_before_close_and_is_idempotent() {
         owner_downs: Arc::clone(&owner_downs),
         drops: Arc::clone(&drops),
     });
-    res.track_owner(pid(1));
+    res.track_owner(&owner(&reg, 1)).unwrap();
 
     // Fire: the hook runs exactly once.
     assert_eq!(
@@ -207,14 +381,11 @@ fn owner_down_fires_once_before_close_and_is_idempotent() {
     // Now the GC force-close path runs the drop, exactly once.
     res.close();
     assert_eq!(drops.load(Ordering::SeqCst), 1, "T::drop ran once at close");
-
-    resource_registry::clear_current_registry();
 }
 
 #[test]
 fn tracking_the_same_owner_twice_registers_one_hook() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
-    resource_registry::set_current_registry(Arc::clone(&reg));
 
     let owner_downs = Arc::new(AtomicUsize::new(0));
     let res = Resource::new(Widget {
@@ -222,20 +393,18 @@ fn tracking_the_same_owner_twice_registers_one_hook() {
         drops: Arc::new(AtomicUsize::new(0)),
     });
     let owner = pid(10);
-    res.track_owner(owner.clone());
-    res.track_owner(owner.clone());
+    let capability = owner_for(&reg, owner.clone());
+    res.track_owner(&capability).unwrap();
+    res.track_owner(&capability).unwrap();
 
     assert_eq!(reg.tracked_owners(), 1);
     assert_eq!(reg.fire_owner_down(&owner), 1);
     assert_eq!(owner_downs.load(Ordering::SeqCst), 1);
-
-    resource_registry::clear_current_registry();
 }
 
 #[test]
 fn tracking_a_new_owner_replaces_the_old_registration() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
-    resource_registry::set_current_registry(Arc::clone(&reg));
 
     let owner_downs = Arc::new(AtomicUsize::new(0));
     let res = Resource::new(Widget {
@@ -244,16 +413,16 @@ fn tracking_a_new_owner_replaces_the_old_registration() {
     });
     let old_owner = pid(20);
     let new_owner = pid(21);
-    res.track_owner(old_owner.clone());
-    res.track_owner(new_owner.clone());
+    res.track_owner(&owner_for(&reg, old_owner.clone()))
+        .unwrap();
+    res.track_owner(&owner_for(&reg, new_owner.clone()))
+        .unwrap();
 
     assert_eq!(reg.tracked_owners(), 1);
     assert_eq!(reg.fire_owner_down(&old_owner), 0);
     assert_eq!(owner_downs.load(Ordering::SeqCst), 0);
     assert_eq!(reg.fire_owner_down(&new_owner), 1);
     assert_eq!(owner_downs.load(Ordering::SeqCst), 1);
-
-    resource_registry::clear_current_registry();
 }
 
 #[test]
@@ -266,21 +435,18 @@ fn concurrent_owner_updates_leave_one_registration() {
     });
     let barrier = Arc::new(std::sync::Barrier::new(3));
 
-    let track = |owner: Pid| {
-        let reg = Arc::clone(&reg);
+    let track = |capability: ResourceOwner| {
         let res = res.clone();
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
-            resource_registry::set_current_registry(reg);
             barrier.wait();
-            res.track_owner(owner);
-            resource_registry::clear_current_registry();
+            res.track_owner(&capability).unwrap();
         })
     };
     let first = pid(30);
     let second = pid(31);
-    let first_update = track(first.clone());
-    let second_update = track(second.clone());
+    let first_update = track(owner_for(&reg, first.clone()));
+    let second_update = track(owner_for(&reg, second.clone()));
     barrier.wait();
     first_update.join().unwrap();
     second_update.join().unwrap();
@@ -296,7 +462,6 @@ fn concurrent_owner_updates_leave_one_registration() {
 #[test]
 fn dropping_a_resource_deregisters_before_owner_down() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
-    resource_registry::set_current_registry(Arc::clone(&reg));
 
     let owner_downs = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
@@ -304,7 +469,7 @@ fn dropping_a_resource_deregisters_before_owner_down() {
         owner_downs: Arc::clone(&owner_downs),
         drops: Arc::clone(&drops),
     });
-    res.track_owner(pid(2));
+    res.track_owner(&owner(&reg, 2)).unwrap();
 
     // Resource is collected while its owner is still alive: its hook leaves
     // both registry indexes immediately.
@@ -317,28 +482,24 @@ fn dropping_a_resource_deregisters_before_owner_down() {
     // again.
     assert_eq!(reg.fire_owner_down(&pid(2)), 0);
     assert_eq!(owner_downs.load(Ordering::SeqCst), 0);
-
-    resource_registry::clear_current_registry();
 }
 
 #[test]
 fn dropped_resources_do_not_accumulate_under_a_long_lived_owner() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
-    resource_registry::set_current_registry(Arc::clone(&reg));
     let owner = pid(22);
+    let capability = owner_for(&reg, owner.clone());
 
     for _ in 0..1_000 {
         let res = Resource::new(Widget {
             owner_downs: Arc::new(AtomicUsize::new(0)),
             drops: Arc::new(AtomicUsize::new(0)),
         });
-        res.track_owner(owner.clone());
+        res.track_owner(&capability).unwrap();
         drop(res);
         assert_eq!(reg.tracked_resources(), 0);
     }
     assert_eq!(reg.tracked_owners(), 0);
-
-    resource_registry::clear_current_registry();
 }
 
 #[test]
@@ -353,10 +514,10 @@ fn tracking_in_a_new_vm_registry_removes_the_old_vm_registration() {
     let old_owner = pid(23);
     let new_owner = pid(24);
 
-    resource_registry::set_current_registry(Arc::clone(&old_reg));
-    res.track_owner(old_owner.clone());
-    resource_registry::set_current_registry(Arc::clone(&new_reg));
-    res.track_owner(new_owner.clone());
+    res.track_owner(&owner_for(&old_reg, old_owner.clone()))
+        .unwrap();
+    res.track_owner(&owner_for(&new_reg, new_owner.clone()))
+        .unwrap();
 
     assert_eq!(old_reg.tracked_resources(), 0);
     assert_eq!(old_reg.tracked_owners(), 0);
@@ -364,30 +525,25 @@ fn tracking_in_a_new_vm_registry_removes_the_old_vm_registration() {
     assert_eq!(old_reg.fire_owner_down(&old_owner), 0);
     assert_eq!(new_reg.fire_owner_down(&new_owner), 1);
     assert_eq!(owner_downs.load(Ordering::SeqCst), 1);
-
-    resource_registry::clear_current_registry();
 }
 
 #[test]
 fn a_closed_resource_cannot_acquire_an_owner_registration() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
-    resource_registry::set_current_registry(Arc::clone(&reg));
     let res = Resource::new(Widget {
         owner_downs: Arc::new(AtomicUsize::new(0)),
         drops: Arc::new(AtomicUsize::new(0)),
     });
-    res.track_owner(pid(25));
+    res.track_owner(&owner(&reg, 25)).unwrap();
     assert_eq!(reg.tracked_resources(), 1);
     let surviving_handle = res.clone();
 
     res.close();
     assert_eq!(reg.tracked_resources(), 0);
-    surviving_handle.track_owner(pid(26));
+    surviving_handle.track_owner(&owner(&reg, 26)).unwrap();
 
     assert_eq!(reg.tracked_resources(), 0);
     assert_eq!(reg.tracked_owners(), 0);
-
-    resource_registry::clear_current_registry();
 }
 
 #[test]
@@ -401,21 +557,18 @@ fn owner_down_hook_panic_is_contained() {
         }
     }
     impl OnOwnerDown for PanicHook {
-        fn on_owner_down(&self, _owner: &Pid) {
+        fn on_owner_down(&self, _owner: &erly_symbols::Pid) {
             panic!("hook boom");
         }
     }
 
     let reg = Arc::new(ResourceOwnerRegistry::new());
-    resource_registry::set_current_registry(Arc::clone(&reg));
 
     let res = Resource::new(PanicHook);
-    res.track_owner(pid(3));
+    res.track_owner(&owner(&reg, 3)).unwrap();
     // A panicking hook must not unwind into the exit sweep. fire returns
     // normally; this test reaching its end proves containment.
     assert_eq!(reg.fire_owner_down(&pid(3)), 1);
-
-    resource_registry::clear_current_registry();
 }
 
 // ---------------------------------------------------------------------------

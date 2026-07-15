@@ -16,7 +16,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use dreamvm_term::Pid;
+use erly_symbols::Pid;
 
 /// A resource type that participates in `dreamvm:resource_info` live counts.
 ///
@@ -42,11 +42,11 @@ pub trait NifResource: Send + Sync + 'static {
 
 /// Opt-in owner-exit cleanup for a NIF resource.
 ///
-/// A resource implementing this is tracked by the per-VM owner-down registry
-/// when created via [`Resource::new_owned`](crate::Resource::new_owned). When
-/// the owning process exits, [`on_owner_down`](Self::on_owner_down) fires once
-/// on the scheduler thread during the exit sweep, **before** the GC-driven
-/// force-close.
+/// Create an owner-tracked resource with
+/// [`Resource::new_owned`](crate::Resource::new_owned) and a captured
+/// [`ResourceOwner`](crate::ResourceOwner). When the owning process exits,
+/// [`on_owner_down`](Self::on_owner_down) fires once on the scheduler thread
+/// during the exit sweep, **before** the GC-driven force-close.
 ///
 /// ## Contract
 ///

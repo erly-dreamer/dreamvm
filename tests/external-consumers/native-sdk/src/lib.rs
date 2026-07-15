@@ -21,7 +21,8 @@ use sdk::process::{
     TryRecvError, atom, register_native_fiber, register_native_typed_gen_server,
 };
 use sdk::resources::{
-    NifResource, Resource, ResourceError, ResourceRef, ResourceState, resource,
+    NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
+    ResourceRef, ResourceState, resource,
 };
 
 register_nif_interception! {
@@ -379,6 +380,18 @@ fn configured_pool_size(env: &mut dyn EnvOps) -> Result<u64, Exception> {
 
 #[resource(name = "native_sdk_consumer_cache")]
 pub struct Cache;
+
+impl OnOwnerDown for Cache {
+    fn on_owner_down(&self, _owner: &Pid) {}
+}
+
+pub fn make_owned_cache(owner: &ResourceOwner) -> Result<Resource<Cache>, ResourceOwnerError> {
+    Resource::new_owned(Cache, owner)
+}
+
+pub fn capture_resource_owner() -> Result<ResourceOwner, ResourceOwnerError> {
+    ResourceOwner::current()
+}
 
 pub fn erase_cache(resource: &Resource<Cache>) -> ResourceRef {
     resource.as_resource_ref()

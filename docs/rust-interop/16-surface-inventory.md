@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (150 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (152 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -266,7 +266,7 @@ requires every prelude item to have a tiered named-module owner.
 | `AppEnvLookupError` | `dreamvm-nif` |
 | `app_env` | `dreamvm-nif-derive` |
 
-### `dreamvm_native::resources` -- tier `experimental` (7 items)
+### `dreamvm_native::resources` -- tier `experimental` (9 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -274,6 +274,8 @@ requires every prelude item to have a tiered named-module owner.
 | `OnOwnerDown` | `dreamvm-nif` |
 | `Resource` | `dreamvm-nif` |
 | `ResourceError` | `dreamvm-nif` |
+| `ResourceOwner` | `dreamvm-nif` |
+| `ResourceOwnerError` | `dreamvm-nif` |
 | `ResourceRef` | `dreamvm-nif` |
 | `ResourceState` | `dreamvm-nif` |
 | `resource` | `dreamvm-nif-derive` |
