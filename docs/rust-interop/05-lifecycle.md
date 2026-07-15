@@ -298,6 +298,10 @@ An abnormal post-start exit follows the ordinary BEAM process rules:
 `SupervisorSpec::intensity(max_restarts, period)` takes a `Duration`. OTP
 accepts zero restarts but requires a positive whole-second period; invalid
 periods fail specification validation rather than being rounded at startup.
+`Shutdown::Timeout` also takes a `Duration`. A zero timeout is valid; finer
+than millisecond precision or overflow of DREAM's internal `u64`-millisecond
+form returns `SpecError::InvalidShutdownTimeout` with the child id and original
+duration.
 
 For a transient child, `normal`, `shutdown`, and `{shutdown, _}` are graceful
 and do not trigger a restart. Use an abnormal reason from `ExitReason::stop`

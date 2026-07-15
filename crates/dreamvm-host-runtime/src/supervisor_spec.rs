@@ -31,7 +31,8 @@ use std::time::Duration;
 use dreamvm_process::PendingWorkLimits;
 use dreamvm_sched::{ChildSpawnError, Scheduler};
 use erly_supervisor_host_core::{
-    AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
+    AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType,
+    Shutdown as CoreShutdown,
 };
 use erly_symbols::Atom;
 use thiserror::Error;
@@ -53,10 +54,47 @@ type RuntimeChildFactory =
 const DEFAULT_MAX_RESTARTS: u32 = 1;
 const DEFAULT_RESTART_PERIOD: Duration = Duration::from_secs(5);
 
-/// OTP default child shutdown for a `worker` (`supervisor.erl:267`): 5000ms
-/// then escalate to `kill`. A `supervisor` child defaults to `infinity`
-/// (`supervisor.erl:268`).
-const DEFAULT_WORKER_SHUTDOWN_MS: u64 = 5000;
+/// OTP default child shutdown for a `worker`: wait 5 seconds, then escalate to
+/// `kill`. A `supervisor` child defaults to `infinity`.
+const DEFAULT_WORKER_SHUTDOWN: Shutdown = Shutdown::Timeout(Duration::from_secs(5));
+
+/// How a supervisor stops a child.
+///
+/// This is DREAM's Rust-facing form of OTP's child shutdown policy. Durations
+/// stay typed until [`SupervisorSpec::validate`] succeeds; DREAM then lowers a
+/// finite timeout to the supervisor core's `u64`-millisecond representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shutdown {
+    /// Kill the child immediately without sending a `shutdown` exit first.
+    BrutalKill,
+    /// Send `shutdown`, wait for this duration, then escalate to `kill`.
+    ///
+    /// Zero is valid. The duration must be exactly representable as a `u64`
+    /// number of milliseconds; validation rejects finer precision or overflow.
+    Timeout(Duration),
+    /// Send `shutdown` and wait without a deadline.
+    Infinity,
+}
+
+impl Shutdown {
+    fn lower(self) -> CoreShutdown {
+        match self {
+            Self::BrutalKill => CoreShutdown::BrutalKill,
+            Self::Timeout(timeout) => CoreShutdown::Timeout(
+                exact_timeout_millis(timeout)
+                    .expect("validated shutdown timeout must fit core milliseconds"),
+            ),
+            Self::Infinity => CoreShutdown::Infinity,
+        }
+    }
+}
+
+fn exact_timeout_millis(timeout: Duration) -> Option<u64> {
+    if !timeout.subsec_nanos().is_multiple_of(1_000_000) {
+        return None;
+    }
+    u64::try_from(timeout.as_millis()).ok()
+}
 
 /// How a Rust-authored supervisor restarts children after one child fails.
 ///
@@ -86,8 +124,8 @@ impl SupervisorStrategy {
 
 /// Why a [`SupervisorSpec`] was invalid or could not start.
 ///
-/// Restart-period, significant-child, and duplicate-id variants mirror OTP's
-/// supervisor and child-spec validation.
+/// Restart-period, shutdown-timeout, significant-child, and duplicate-id
+/// variants mirror OTP's supervisor and child-spec validation.
 #[derive(Debug, Error)]
 pub enum SpecError {
     /// OTP requires the restart period to be a positive integer number of
@@ -96,6 +134,19 @@ pub enum SpecError {
     InvalidRestartPeriod {
         /// The period supplied to [`SupervisorSpec::intensity`].
         period: Duration,
+    },
+    /// A finite child shutdown timeout cannot be represented by DREAM's
+    /// internal `u64`-millisecond policy without losing precision or
+    /// overflowing.
+    #[error(
+        "shutdown timeout for child `{}` must be exactly representable in DREAM's internal u64-millisecond form, got {timeout:?}",
+        id.as_str()
+    )]
+    InvalidShutdownTimeout {
+        /// The child whose shutdown policy is invalid.
+        id: Atom,
+        /// The duration supplied to [`Child::shutdown`].
+        timeout: Duration,
     },
     /// Two children in one supervisor share an id. OTP requires unique child
     /// ids (`supervisor.erl` `check_startspec` -> `already_present`).
@@ -257,8 +308,31 @@ enum ChildSource {
 /// `infinity` for a supervisor. The setters override individual knobs.
 #[derive(Clone)]
 pub struct Child {
-    spec: ChildSpec,
+    spec: AuthoredChildSpec,
     source: ChildSource,
+}
+
+#[derive(Clone)]
+struct AuthoredChildSpec {
+    id: Atom,
+    restart_type: RestartType,
+    shutdown: Shutdown,
+    child_type: ChildType,
+    modules: Modules,
+    significant: bool,
+}
+
+impl AuthoredChildSpec {
+    fn lower(&self) -> ChildSpec {
+        ChildSpec {
+            id: self.id.clone(),
+            restart_type: self.restart_type,
+            shutdown: self.shutdown.lower(),
+            child_type: self.child_type,
+            modules: self.modules.clone(),
+            significant: self.significant,
+        }
+    }
 }
 
 impl Child {
@@ -325,8 +399,8 @@ impl Child {
         self
     }
 
-    /// Set the shutdown discipline (`brutal_kill` / `Timeout(ms)` /
-    /// `infinity`). Defaults to `5000ms` for a worker / `infinity` for a
+    /// Set the shutdown discipline (`brutal_kill` / finite timeout /
+    /// `infinity`). Defaults to 5 seconds for a worker / `infinity` for a
     /// supervisor.
     pub fn shutdown(mut self, shutdown: Shutdown) -> Self {
         self.spec.shutdown = shutdown;
@@ -355,6 +429,10 @@ impl Child {
         thread_pool: Arc<ThreadTierPool>,
         scope: VmScopeId,
     ) -> Result<SupervisedChildSpec, SupervisorOperationError> {
+        self.validate_shutdown()
+            .map_err(|source| SupervisorOperationError::InvalidChildSpec {
+                source: Box::new(source),
+            })?;
         if let ChildSource::Nested(spec) = &self.source {
             spec.validate()
                 .map_err(|source| SupervisorOperationError::InvalidChildSpec {
@@ -362,9 +440,21 @@ impl Child {
                 })?;
         }
         Ok(SupervisedChildSpec {
-            spec: self.spec,
+            spec: self.spec.lower(),
             factory: self.source.lower(runtime, thread_pool, scope),
         })
+    }
+
+    fn validate_shutdown(&self) -> Result<(), SpecError> {
+        if let Shutdown::Timeout(timeout) = self.spec.shutdown
+            && exact_timeout_millis(timeout).is_none()
+        {
+            return Err(SpecError::InvalidShutdownTimeout {
+                id: self.spec.id.clone(),
+                timeout,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -482,9 +572,11 @@ impl SupervisorSpec {
     /// the same validation first. Validation recurses into nested supervisors,
     /// so a bad grandchild fails the whole tree.
     ///
-    /// Rejects a zero or fractional-second restart period, duplicate child ids,
-    /// and the two `significant` bad-combinations
-    /// (`supervisor.erl:2207-2210`). Zero restart intensity is valid.
+    /// Rejects a zero or fractional-second restart period, child shutdown
+    /// timeouts that cannot be represented exactly in milliseconds, duplicate
+    /// child ids, and the two `significant` bad-combinations
+    /// (`supervisor.erl:2207-2210`). Zero restart intensity and zero shutdown
+    /// timeout are valid.
     pub fn validate(&self) -> Result<(), SpecError> {
         if self.restart_period.is_zero() || self.restart_period.subsec_nanos() != 0 {
             return Err(SpecError::InvalidRestartPeriod {
@@ -499,6 +591,7 @@ impl SupervisorSpec {
                     id: child.spec.id.clone(),
                 });
             }
+            child.validate_shutdown()?;
             // supervisor.erl:2207-2210, mirroring erly's `validate_significant`
             // order: significant-requires-auto_shutdown before
             // significant-cannot-be-permanent.
@@ -567,7 +660,7 @@ impl SupervisorSpec {
         self.children
             .iter()
             .map(|child| SupervisedChildSpec {
-                spec: child.spec.clone(),
+                spec: child.spec.lower(),
                 factory: child.source.lower(runtime, Arc::clone(&thread_pool), scope),
             })
             .collect()
@@ -610,12 +703,12 @@ fn nested_factory(
 }
 
 /// A child spec carrying OTP's child-spec defaults for `child_type`.
-fn default_child_spec(id: Atom, child_type: ChildType) -> ChildSpec {
-    ChildSpec {
+fn default_child_spec(id: Atom, child_type: ChildType) -> AuthoredChildSpec {
+    AuthoredChildSpec {
         id,
         restart_type: RestartType::Permanent,
         shutdown: match child_type {
-            ChildType::Worker => Shutdown::Timeout(DEFAULT_WORKER_SHUTDOWN_MS),
+            ChildType::Worker => DEFAULT_WORKER_SHUTDOWN,
             ChildType::Supervisor => Shutdown::Infinity,
         },
         child_type,
@@ -664,7 +757,10 @@ mod tests {
         );
         assert_eq!(default_worker.spec.id, Atom::known("worker"));
         assert_eq!(default_worker.spec.restart_type, RestartType::Permanent);
-        assert_eq!(default_worker.spec.shutdown, Shutdown::Timeout(5000));
+        assert_eq!(
+            default_worker.spec.shutdown,
+            Shutdown::Timeout(Duration::from_secs(5))
+        );
         assert_eq!(default_worker.spec.child_type, ChildType::Worker);
         assert_eq!(default_worker.spec.modules, Modules::Dynamic);
         assert!(!default_worker.spec.significant);
@@ -706,7 +802,7 @@ mod tests {
         }
         for shutdown in [
             Shutdown::BrutalKill,
-            Shutdown::Timeout(1234),
+            Shutdown::Timeout(Duration::from_millis(1_234)),
             Shutdown::Infinity,
         ] {
             let child = Child::service(

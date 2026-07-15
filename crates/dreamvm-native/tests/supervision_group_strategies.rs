@@ -575,7 +575,7 @@ fn timed_shutdown_escalates_before_one_for_all_restarts() {
         events_tx,
         Arc::new(AtomicUsize::new(0)),
         ShutdownBehavior::Ignore,
-        Shutdown::Timeout(50),
+        Shutdown::Timeout(Duration::from_millis(50)),
     );
     let _supervisor = node
         .spawn_supervisor_blocking(
@@ -796,7 +796,7 @@ fn timed_shutdown_of_a_nested_supervisor_escalates_the_whole_subtree() {
             .named(atom("nested_timeout_supervisor"))
             .child(worker),
     )
-    .shutdown(Shutdown::Timeout(50));
+    .shutdown(Shutdown::Timeout(Duration::from_millis(50)));
     node.spawn_supervisor_blocking(
         SupervisorSpec::new()
             .strategy(SupervisorStrategy::OneForAll)

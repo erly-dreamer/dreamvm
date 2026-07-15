@@ -6,7 +6,9 @@ use std::sync::{
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::{Child, RestartType, SupervisorChildStatus, SupervisorSpec};
+use dreamvm_native::process::{
+    Child, RestartType, Shutdown, SupervisorChildStatus, SupervisorSpec,
+};
 
 #[derive(Clone, Decode, Encode, Request)]
 #[term(tuple)]
@@ -72,7 +74,8 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
         }).registered(atom("job_worker"))
         .init_timeout(Duration::from_secs(1))
     })
-    .restart(RestartType::Transient);
+    .restart(RestartType::Transient)
+    .shutdown(Shutdown::Timeout(Duration::from_secs(5)));
 
     let supervisor = node.spawn_supervisor_blocking(
         SupervisorSpec::new()

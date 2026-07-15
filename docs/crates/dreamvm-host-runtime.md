@@ -312,14 +312,17 @@ supervisors without exposing scheduler-owned state.
 
 Group restarts stop affected siblings in reverse specification order, wait for
 each monitor DOWN, and restart non-temporary children in forward order. A
-finite `Shutdown::Timeout` escalates to `kill`; unrelated child exits received
-during that selective wait are replayed after the current group settles. A
-nested Rust supervisor participates as one child and finishes stopping its own
-tree before its parent continues. Its configured policy is preserved:
-`BrutalKill` recursively kills the subtree, while a finite timeout begins with
-`shutdown` and escalates the remaining subtree only when the deadline expires.
-The nested supervisor publishes `killed` after escalation, as OTP does for
-`exit(Pid, kill)`.
+finite `Shutdown::Timeout(Duration)` escalates to `kill`; zero is valid, while
+sub-millisecond precision and values larger than `u64` milliseconds produce
+`SpecError::InvalidShutdownTimeout` with the child id and supplied duration.
+DREAM lowers the duration only after recursive tree validation. Unrelated
+child exits received during that selective wait are replayed after the current
+group settles. A nested Rust supervisor participates as one child and finishes
+stopping its own tree before its parent continues. Its configured policy is
+preserved: `BrutalKill` recursively kills the subtree, while a finite timeout
+begins with `shutdown` and escalates the remaining subtree only when the
+deadline expires. The nested supervisor publishes `killed` after escalation,
+as OTP does for `exit(Pid, kill)`.
 
 `Node::spawn_supervisor` starts initial children in specification order and
 returns only after the complete tree acknowledges initialization. If an

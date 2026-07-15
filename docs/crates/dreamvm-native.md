@@ -184,6 +184,10 @@ Rust supervision uses `SupervisorSpec::intensity(max_restarts, period)` for
 restart limits. The period is a `Duration`, making the unit explicit. OTP
 allows `max_restarts` to be zero and accepts only positive, whole-second
 periods; `SupervisorSpec::validate` reports an invalid period before startup.
+`Child::shutdown(Shutdown::Timeout(duration))` likewise uses `Duration` for a
+finite grace period. Zero is valid. Durations with sub-millisecond precision or
+more than `u64` milliseconds fail recursive specification validation instead
+of being rounded or truncated for DREAM's internal supervisor core.
 
 A service that BEAM code starts through
 `dreamvm:spawn_native/2,3` also supplies a fallible constructor from its

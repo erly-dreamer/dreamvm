@@ -23,7 +23,7 @@ use sdk::process::{
     FiberUnroutableDest, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome, NodeDest,
     NodeDestError, Port, ProcessEffectError,
     ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart,
-    SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
+    Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
     SupervisorStartError, TryRecvError, WaitError, atom, register_native_typed_gen_server,
 };
 use sdk::process::raw::{
@@ -79,7 +79,8 @@ pub fn pending_work_facade_contract() -> (VmConfig, ServiceSpec, ServiceStart, C
         VmConfig::new().pending_work_limits(vm_limits),
         spec.clone(),
         ServiceStart::typed(Counter { calls: 0 }).registered(atom("sdk_counter_once")),
-        Child::service(atom("counter_slot"), spec),
+        Child::service(atom("counter_slot"), spec)
+            .shutdown(Shutdown::Timeout(std::time::Duration::from_secs(5))),
     )
 }
 

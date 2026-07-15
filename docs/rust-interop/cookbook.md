@@ -166,7 +166,7 @@ A supervisor child is a factory, not one `ProcessSpec`. Each restart needs a
 fresh process body because the body closure is consumed when it starts:
 
 ```rust,ignore
-use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
+use dreamvm_native::process::{Child, RestartType, Shutdown, SupervisorSpec};
 use std::time::Duration;
 
 let worker = Child::process(atom("worker"), || {
@@ -178,7 +178,8 @@ let worker = Child::process(atom("worker"), || {
     }).registered(atom("worker"))
     .init_timeout(Duration::from_secs(1))
 })
-.restart(RestartType::Transient);
+.restart(RestartType::Transient)
+.shutdown(Shutdown::Timeout(Duration::from_secs(5)));
 
 let supervisor = node
     .spawn_supervisor(

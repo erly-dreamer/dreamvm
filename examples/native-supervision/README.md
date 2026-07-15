@@ -34,7 +34,8 @@ useful here because the worker also needs process policy: a stable address,
 typed mailbox protocol, failure reason, dynamic child lifecycle, restart
 strategy, restart intensity, and bounded shutdown. Those rules use the same
 process model when an Erlang, Elixir, or Gleam process joins the application
-later.
+later. The worker's `Shutdown::Timeout(Duration::from_secs(5))` keeps the unit
+explicit while matching OTP's finite grace-period behavior.
 
 The example uses the SDK's Rust-only process capability:
 

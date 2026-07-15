@@ -699,6 +699,75 @@ fn fractional_restart_period_is_rejected() {
     ));
 }
 
+#[test]
+fn zero_shutdown_timeout_validates_and_starts() {
+    let vm = SchedulerRuntime::spawn(scheduler());
+    let child = raw_service::<Worker>(atom("zero_shutdown"), EtfTerm::Nil)
+        .shutdown(Shutdown::Timeout(Duration::ZERO));
+
+    vm.node()
+        .spawn_supervisor_blocking(SupervisorSpec::new().child(child))
+        .expect("OTP accepts a zero shutdown timeout");
+    drop(vm);
+}
+
+#[test]
+fn sub_millisecond_shutdown_timeout_is_rejected_with_child_context() {
+    let timeout = Duration::from_nanos(1);
+    let id = atom("precise_shutdown");
+    let err = SupervisorSpec::new()
+        .child(raw_service::<Worker>(id.clone(), EtfTerm::Nil).shutdown(Shutdown::Timeout(timeout)))
+        .validate()
+        .expect_err("DREAM's internal millisecond timeout cannot retain finer precision");
+
+    assert!(matches!(
+        err,
+        SpecError::InvalidShutdownTimeout {
+            id: got_id,
+            timeout: got_timeout,
+        } if got_id == id && got_timeout == timeout
+    ));
+}
+
+#[test]
+fn overflowing_shutdown_timeout_is_rejected_with_child_context() {
+    let timeout = Duration::from_secs(u64::MAX);
+    let id = atom("overflowing_shutdown");
+    let err = SupervisorSpec::new()
+        .child(raw_service::<Worker>(id.clone(), EtfTerm::Nil).shutdown(Shutdown::Timeout(timeout)))
+        .validate()
+        .expect_err("DREAM's internal millisecond timeout is bounded by u64");
+
+    assert!(matches!(
+        err,
+        SpecError::InvalidShutdownTimeout {
+            id: got_id,
+            timeout: got_timeout,
+        } if got_id == id && got_timeout == timeout
+    ));
+}
+
+#[test]
+fn nested_shutdown_validation_reports_the_nested_child() {
+    let timeout = Duration::from_micros(1);
+    let nested_id = atom("nested_bad_shutdown");
+    let nested = SupervisorSpec::new().child(
+        raw_service::<Worker>(nested_id.clone(), EtfTerm::Nil).shutdown(Shutdown::Timeout(timeout)),
+    );
+    let err = SupervisorSpec::new()
+        .child(Child::supervisor(atom("nested_tree"), nested))
+        .validate()
+        .expect_err("shutdown validation recurses into nested trees");
+
+    assert!(matches!(
+        err,
+        SpecError::InvalidShutdownTimeout {
+            id: got_id,
+            timeout: got_timeout,
+        } if got_id == nested_id && got_timeout == timeout
+    ));
+}
+
 // Invalid trees fail validation before startup.
 
 #[test]
