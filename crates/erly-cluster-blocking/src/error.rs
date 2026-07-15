@@ -1,30 +1,12 @@
 //! Error type for `erly-cluster-blocking`.
 //!
-//! [`ClusterClientError`] is the single error surface for all cluster-blocking
-//! failure modes.
-//!
-//! # Variant mapping from `SessionError<A::Error>`
-//!
-//! `Session::drive` returns `SessionError<A::Error>`. Each variant maps to
-//! `ClusterClientError` as follows:
-//!
-//! | `SessionError` variant     | `ClusterClientError` variant               |
-//! |---------------------------|------------------------------------------|
-//! | `Cluster(e)`              | `Cluster(SessionError::Cluster(e))`      |
-//! | `Adapter(e)`              | `Adapter(Box::new(e))`                   |
-//! | `Timeout`                 | `RpcTimeout { call }`                    |
-//! | `BadReply { reason }`     | `Cluster(SessionError::BadReply { .. })` |
-//! | `BadRpc(term)`            | `Cluster(SessionError::BadRpc(term))`    |
-//! | `NodeDown`                | `NodeDown { call }`                      |
-//!
-//! `Adapter` errors from session verbs are boxed into the top-level `Adapter`
-//! variant. This lets the generic `ClusterClient<A>` impl work with any adapter
-//! (including `MockAdapter` in tests) while the `Cluster` variant retains a
-//! clean `SessionError<DistBlockingError>` shape for production use.
-//!
-//! `RpcTimeout` and `NodeDown` carry a `call: &'static str` naming the verb
-//! method. Because `Session::drive` does not carry an envelope label, the call
-//! name is threaded from each `ClusterClient` method.
+//! [`ClusterClientError`] is the single error surface for all
+//! [`ClusterClient`](crate::ClusterClient) methods. It covers connection setup
+//! ([`Connect`](ClusterClientError::Connect)), adapter transport errors
+//! ([`Adapter`](ClusterClientError::Adapter)), session-level encode, decode,
+//! and bad-rpc failures ([`Cluster`](ClusterClientError::Cluster)), the
+//! per-call deadline ([`RpcTimeout`](ClusterClientError::RpcTimeout)), and
+//! connection loss ([`NodeDown`](ClusterClientError::NodeDown)).
 
 use erly_cluster::SessionError;
 use erly_erldist::NodeDownReason;
@@ -57,9 +39,9 @@ pub enum ClusterClientError {
 
     /// The transport adapter returned an error.
     ///
-    /// Receives adapter errors from session verbs (erased from the generic
-    /// `A::Error` to `Box<dyn Error>` so the generic `ClusterClient<A>` impl
-    /// works with test adapters like `MockAdapter`).
+    /// Adapter errors from session verbs are type-erased to
+    /// `Box<dyn Error>` so the generic `ClusterClient<A>` works with any
+    /// adapter implementation.
     #[error("adapter error: {0}")]
     Adapter(Box<dyn std::error::Error + Send + Sync + 'static>),
 
@@ -75,10 +57,9 @@ pub enum ClusterClientError {
 
     /// The caller-supplied [`HandshakeIdentity`] had `creation == 0`.
     ///
-    /// `LocalCaller` requires a non-zero creation (ADR 0012); a zero creation
-    /// is the pre-distribution / local-encoding marker and is not valid for
-    /// distribution-tier RPC. Surfaced by [`ClusterClient::connect`] rather
-    /// than panicking on user-supplied input.
+    /// A zero creation is the pre-distribution, local-encoding marker and is
+    /// not valid for distribution-tier RPC. Surfaced by
+    /// [`ClusterClient::connect`] rather than panicking on user-supplied input.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     /// [`ClusterClient::connect`]: crate::ClusterClient::connect
@@ -87,11 +68,10 @@ pub enum ClusterClientError {
 
     /// The underlying connection was lost while waiting for a reply.
     ///
-    /// `call` names the `ClusterClient` method that saw node-down.
-    /// `reason` mirrors `SessionError::NodeDown`'s payload: the OTP-
-    /// `nodedown_reason`-faithful coarse cause captured from the
-    /// `DistEvent::Closed` event that purged the pending entry, or
-    /// `None` if no `Closed` was observed in the same poll batch.
+    /// `call` names the `ClusterClient` method that saw the node-down event.
+    /// `reason` carries the dist-layer close reason captured from the
+    /// `DistEvent::Closed` event that purged the pending entry, or `None` if
+    /// no `Closed` was observed in the same poll batch.
     #[error("node down during {call}")]
     NodeDown {
         /// Name of the ClusterClient method that saw the node-down event.
@@ -101,22 +81,19 @@ pub enum ClusterClientError {
     },
 }
 
-/// Map a `SessionError<E>` into a `ClusterClientError`, naming the verb.
+/// Map a `SessionError<E>` into a [`ClusterClientError`], naming the verb.
 ///
 /// Variant mapping:
-/// - `Timeout`        -> `RpcTimeout { call }`
-/// - `NodeDown`       -> `NodeDown { call }`
-/// - `Adapter(e)`     -> `Adapter(Box::new(e))` (type-erased)
-/// - `Cluster(e)`     -> `Cluster(SessionError::Cluster(e))`
-/// - `BadReply { r }` -> `Cluster(SessionError::BadReply { reason: r })`
-/// - `BadRpc(term)`   -> `Cluster(SessionError::BadRpc(term))`
+/// - `Timeout`        -> [`RpcTimeout`](ClusterClientError::RpcTimeout) `{ call }`
+/// - `NodeDown`       -> [`NodeDown`](ClusterClientError::NodeDown) `{ call, reason }`
+/// - `Adapter(e)`     -> [`Adapter`](ClusterClientError::Adapter) (type-erased)
+/// - `Cluster(e)`     -> [`Cluster`](ClusterClientError::Cluster) `(SessionError::Cluster(e))`
+/// - `BadReply { r }` -> [`Cluster`](ClusterClientError::Cluster) `(SessionError::BadReply { reason: r })`
+/// - `BadRpc(term)`   -> [`Cluster`](ClusterClientError::Cluster) `(SessionError::BadRpc(term))`
 ///
-/// The `Adapter` variant is type-erased so this function works generically
-/// over any `A: Adapter` (including `MockAdapter` in tests). The remaining
-/// variants carry no adapter-typed data and fold directly into
-/// `Cluster(SessionError<DistBlockingError>)`.
-///
-/// Public so integration tests can verify the mapping invariants directly.
+/// The `Adapter` variant is type-erased so this function works over any
+/// `A: Adapter`. The remaining variants carry no adapter-typed data and fold
+/// into `Cluster(SessionError<DistBlockingError>)`.
 pub fn map_session_error<E>(err: SessionError<E>, call: &'static str) -> ClusterClientError
 where
     E: std::error::Error + Send + Sync + 'static,

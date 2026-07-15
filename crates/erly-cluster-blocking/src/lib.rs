@@ -1,14 +1,16 @@
-//! Connection-owning blocking client for BEAM-cluster introspection.
+//! Blocking client for BEAM cluster introspection.
 //!
-//! Pairs with the sans-io aggregator [`erly_cluster`] per ADR 0017.
-//! [`ClusterClient`] owns the dist adapter and `Rpc` state machine; each
-//! method constructs a short-lived [`erly_cluster::Session`] over
-//! `&mut self`'s borrows and delegates the full verb pipeline.
+//! Connect to a remote BEAM node over the Erlang distribution protocol and
+//! query its live state: processes, applications, ETS tables, system info,
+//! memory, supervision trees, loaded code, and the distribution layer itself.
+//! Each method is a synchronous round-trip that returns a typed reply.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! use erly_cluster_blocking::{ClusterClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use erly_cluster_blocking::{
+//!     ClusterClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//! };
 //! use erly_symbols::NodeName;
 //!
 //! let local = HandshakeIdentity::new(
@@ -18,7 +20,10 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let mut client = ClusterClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).unwrap();
+//!
+//! let mut client = ClusterClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).unwrap();
 //!
 //! let pids = client.process_list().unwrap();
 //! eprintln!("{} processes", pids.len());
@@ -26,9 +31,60 @@
 //! client.close();
 //! ```
 //!
-//! See `docs/crates/erly-cluster-blocking.md` for scope, DoD, and design notes.
+//! ## Background
 //!
-//! Layer 7 per `crates/xtask/src/main.rs::layer_map`.
+//! This crate is the blocking sibling in the cluster family. The sans-io
+//! codec ([`erly_cluster`]) owns the wire shapes, reply parsers, and the
+//! [`erly_cluster::Session`] aggregator; this crate owns the connection
+//! lifecycle and the request/reply round-trip. You call
+//! [`ClusterClient::connect`], invoke methods, and get typed values back
+//! without hand-assembling RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! calling `rpc:call(Node, erlang, processes, [])` (or any of the other
+//! introspection BIFs) from an Erlang shell, except the reply is typed
+//! (`Vec<Pid>` rather than a raw list).
+//!
+//! If you need async rather than blocking, use `erly-cluster-tokio`. If you
+//! need full protocol control (custom transport, pooling, etc.), use the
+//! [`erly_cluster`] codec directly.
+//!
+//! ## Main entry points
+//!
+//! - [`ClusterClient`] - the client handle. Construct via
+//!   [`ClusterClient::connect`] (standalone) or
+//!   [`ClusterClient::with_adapter`] (pre-existing transport).
+//! - **Process verbs**: `process_list`, `process_info`, `registered`,
+//!   `whereis`, `is_alive`.
+//! - **Application verbs**: `which_applications`, `loaded_applications`,
+//!   `supervision_tree`, `application_master`, `count_children`.
+//! - **ETS verbs**: `ets_all`, `ets_info`, `ets_fixed`, `ets_fixation`,
+//!   `ets_first_keys`.
+//! - **System verbs**: `system_info`, `memory`, `statistics`, `nodes`,
+//!   `system_flag`.
+//! - **Code verbs**: `code_all_loaded`, `code_module_status_all`.
+//! - **Distribution verbs**: `net_kernel_state`, `peer_node_name`,
+//!   `net_ticktime`.
+//! - **Global verbs**: `globally_registered_names`, `whereis_globally`.
+//! - `probe` - zero-side-effect liveness check.
+//! - `close` - shuts down the connection.
+//! - `set_timeout` - per-RPC timeout control.
+//!
+//! The codec types are re-exported so you do not need a separate
+//! `erly-cluster` dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-cluster` - the sans-io codec. Use directly if you drive your own
+//!   transport.
+//! - `erly-cluster-tokio` - async tokio sibling with the same API shape.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. The client owns a TCP connection thread. Each method call
+//! blocks until the reply arrives or the configured timeout expires.
+//! [`ClusterClient`] is not `Clone`; share it via `Arc<Mutex<>>` if multiple
+//! callers need access.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

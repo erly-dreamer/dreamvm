@@ -1,23 +1,4 @@
-//! `ClusterClient` -- connection-owning blocking client over `erly-cluster::Session`.
-//!
-//! # Why this crate does not build on `erly-rpc-blocking::BlockingClient`
-//!
-//! Most `-blocking` crates are thin newtypes over `BlockingClient<A, E>`, which owns
-//! `adapter` + `rpc` and exposes `run_rpc(env)` for a single round-trip.
-//! That works when each verb is "build one envelope, send, decode reply".
-//!
-//! `erly-cluster::Session<'a, A>` is different: it is a borrow-based
-//! aggregator that constructs over `&'a mut Rpc` and `&'a mut A`. The session
-//! owns each verb's encode/drive/decode pipeline, including multi-step probes
-//! (`probe_companion` before `ets_first_keys`) and `drive_codec` delegation.
-//! Fitting Session into `BlockingClient`'s `run_rpc(env)` slot would require
-//! either a wrapper that re-implements Session's drive loop or a redesign of
-//! Session's internals -- both worse than owning the fields directly.
-//!
-//! `ClusterClient` therefore holds `adapter` and `rpc` directly and constructs
-//! a short-lived `Session<'_, A>` from `&mut self` borrows for each call.
-//! Same category as `erly-cover-blocking`, which the roadmap notes "stays
-//! separate from the base" for analogous composition reasons.
+//! `ClusterClient` connection type and cluster-query wrappers.
 
 use std::time::Duration;
 
@@ -30,7 +11,7 @@ use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::{ClusterClientError, map_session_error};
 
-/// Default per-RPC timeout: 5s (matches `Session`'s common pattern).
+/// Default per-RPC timeout: 5 seconds.
 ///
 /// Multi-RPC methods such as [`ClusterClient::system_info`] apply this
 /// deadline to each underlying round trip, not to the aggregate method.
@@ -79,15 +60,18 @@ where
 {
     /// Build a `ClusterClient` from caller-supplied parts.
     ///
-    /// Composition point for non-default adapters: tests substitute a
-    /// recording `erly_otp_harness::mock::MockAdapter`; Node-bound
-    /// constructors (per ADR 0025, on `erly-node-blocking`) build the adapter and
-    /// `Rpc` themselves, then call this.
+    /// Constructor for sharing an existing adapter across multiple clients or
+    /// wiring a non-default transport (TLS, custom). Bypasses
+    /// [`connect`](Self::connect) when the consumer already holds an
+    /// authenticated `(adapter, rpc, peer_info)` triple and wants to chain
+    /// several clients on a single connection without re-running the EPMD
+    /// lookup and dist handshake.
     ///
     /// The `peer_info` value is part of that caller-supplied authenticated
-    /// triple. Generic [`Adapter`] implementations do not expose peer identity,
-    /// so this constructor cannot validate it. The concrete [`connect`](Self::connect)
-    /// path derives `peer_info` from the established [`DistConnection`].
+    /// triple. Generic [`Adapter`] implementations do not expose peer
+    /// identity, so this constructor cannot validate it. The concrete
+    /// [`connect`](Self::connect) path derives `peer_info` from the
+    /// established [`DistConnection`].
     ///
     /// The default per-RPC timeout is [`DEFAULT_TIMEOUT`] (5s).
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
@@ -128,12 +112,11 @@ where
 
     /// Zero-side-effect liveness probe via `erlang:node/0`.
     ///
-    /// Returns the peer's own node name atom. Matches the `probe()` convention
-    /// adopted across the `-live` family. Used as the sentinel for
-    /// `erly_otp_harness::OtpFixture::connect_live_with_retry`.
-    ///
-    /// A probe call (typically wrapped in `connect_live_with_retry`) absorbs
-    /// the fresh-connection `NodeDown` race documented on `Session::probe`.
+    /// Returns the peer's own node name atom. Useful as the first call after
+    /// [`connect`](Self::connect): a freshly opened dist connection can
+    /// surface a one-shot `NodeDown` race (the peer's first tick has not
+    /// settled), and a probe call absorbs that race before the real query
+    /// runs.
     pub fn probe(&mut self) -> Result<Atom, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
@@ -473,8 +456,7 @@ where
     ///
     /// Returns [`erly_net_kernel::NodeName::Named`] when the remote
     /// `net_kernel` gen_server is running, or
-    /// [`erly_net_kernel::NodeName::Ignored`] when it is unavailable
-    /// (the `ignored` sentinel from `retry_request_maybe/1`).
+    /// [`erly_net_kernel::NodeName::Ignored`] when it is unavailable.
     pub fn peer_node_name(&mut self) -> Result<erly_net_kernel::NodeName, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
