@@ -1,33 +1,37 @@
-//! Blocking-runtime bridge for `erly-supervisor-host-core`.
+//! Blocking-runtime drive loop for the substrate-generic supervisor host.
 //!
-//! `erly-supervisor-host-blocking` is a thin convenience layer that wires
-//! [`erly_supervisor_host_core::SupervisorHost`] onto `erly-node-blocking`'s
-//! [`Node`]. It re-exports the core types you need
-//! to operate the host and adds:
+//! Wires [`erly_supervisor_host_core::SupervisorHost`] onto
+//! [`erly_node_blocking::Node`] so a Rust-side BEAM node can run an OTP
+//! supervisor tree under blocking I/O. The supervisor state machine, restart
+//! strategies, and child tracking live in the core crate; this bridge adds:
 //!
-//! - A user-facing [`ChildSpec<S>`] that bundles the metadata-only core spec
-//!   with a sync `start_fn` closure over `&mut S` (`S: NodeSubstrate`).
-//! - A [`SupervisorHost<S>`] wrapper that stores the user closures alongside
+//! - A user-facing [`ChildSpec<S>`] that pairs the metadata-only core spec
+//!   with a synchronous `start_fn` closure over `&mut S`.
+//! - A [`SupervisorHost<S>`] wrapper that stores the user closures next to
 //!   the core state machine and drains the core's pending-start queue by
-//!   invoking the right closure for each restart.
-//! - For the concrete `S = Node`: synchronous shutdown ergonomics
-//!   ([`terminate_child`](SupervisorHost::terminate_child) /
-//!   [`handle_mailbox_event`](SupervisorHost::handle_mailbox_event) /
-//!   `drive_pending`), owning the `Mailbox::recv` wait + the shutdown deadline
-//!   clock so blocking consumers see `terminate_child` return only once the
-//!   child is dead.
+//!   invoking the right closure for each (re-)start.
+//! - For the concrete `S = Node`, synchronous shutdown ergonomics
+//!   ([`terminate_child`](SupervisorHost::terminate_child) and
+//!   [`handle_mailbox_event`](SupervisorHost::handle_mailbox_event)) that own
+//!   the `Mailbox::recv` wait and the shutdown deadline clock, so a blocking
+//!   caller sees `terminate_child` return only once the child is dead.
 //!
-//! BYO-substrate consumers (DREAM) link [`erly_supervisor_host_core`] directly
-//! instead.
+//! Bring-your-own-substrate consumers link
+//! [`erly_supervisor_host_core`] directly.
 //!
-//! ## Drive-loop sketch
+//! ## Quick start
+//!
+//! Construct the host over a blocking [`Node`], register children with
+//! [`SupervisorHost::start_child`], then drain mailbox and peer-lifecycle
+//! events from your poll loop.
 //!
 //! ```ignore
 //! use std::sync::Arc;
 //! use std::time::Duration;
+//! use erly_symbols::Atom;
 //! use erly_supervisor_host_blocking::{
-//!     SupervisorHost, RestartStrategy, ChildSpec, ChildType, Shutdown, Modules, RestartType,
-//!     handle_node_event,
+//!     SupervisorHost, RestartStrategy, ChildSpec, ChildType, Shutdown,
+//!     Modules, RestartType, StartOutcome, handle_node_event,
 //! };
 //!
 //! let mut node = Node::start(config)?;
@@ -36,9 +40,9 @@
 //! )?;
 //!
 //! sup.start_child(&mut node, ChildSpec {
-//!     id: atom("my_worker"),
+//!     id: Atom::known("my_worker"),
 //!     start_fn: Arc::new(|node| {
-//!         let (pid, _mb) = node.spawn_local_named(atom("my_worker"), opts)?;
+//!         let (pid, _mb) = node.spawn_local_named(Atom::known("my_worker"), opts)?;
 //!         Ok(StartOutcome::Started(pid))
 //!     }),
 //!     restart_type: RestartType::Permanent,
@@ -49,7 +53,7 @@
 //! })?;
 //!
 //! loop {
-//!     // Peer connect/disconnect comes from poll()'s NodeEvent stream.
+//!     // Peer connect/disconnect arrives via poll()'s NodeEvent stream.
 //!     for ev in node.poll(Duration::from_millis(10)) {
 //!         handle_node_event(&mut sup, &mut node, ev)?;
 //!     }
@@ -62,9 +66,47 @@
 //! }
 //! ```
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! (ADR 0009): depends on `erly-supervisor-host-core` (8) and
-//! `erly-node-blocking` (7).
+//! ## Background
+//!
+//! An OTP supervisor is a process that starts, monitors, and restarts child
+//! processes according to a restart strategy; [`erly_supervisor_host_core`]
+//! implements that state machine and explains the concept. This bridge
+//! exists because the closure that starts each child has a runtime-shaped
+//! signature (synchronous here, asynchronous under tokio), so it cannot live
+//! in the runtime-neutral core. The bridge stores those closures and drives
+//! the core's pending-start queue, and for the blocking `Node` it pumps
+//! shutdown to completion so a caller does not have to.
+//!
+//! ## Main types
+//!
+//! - [`SupervisorHost<S>`] - the host handle. Construct via
+//!   [`with_substrate`](SupervisorHost::with_substrate) for the named
+//!   strategies, or
+//!   [`with_substrate_dynamic`](SupervisorHost::with_substrate_dynamic) for
+//!   `SimpleOneForOne`.
+//! - [`ChildSpec<S>`] - child specification plus start closure.
+//! - [`handle_node_event`] - feeds peer lifecycle from [`Node::poll`] into
+//!   the host.
+//! - For `S = Node`, [`SupervisorHost::terminate_child`] and
+//!   [`SupervisorHost::handle_mailbox_event`] run termination to completion
+//!   synchronously.
+//!
+//! ## Related crates
+//!
+//! - `erly-supervisor-host-core` - the substrate-generic supervisor state
+//!   machine this bridge drives.
+//! - `erly-supervisor-host-tokio` - asynchronous sibling over
+//!   `erly-node-tokio`.
+//! - `erly-supervisor` - client-side codec for querying a remote node's
+//!   supervisor.
+//! - `erly-node-blocking` - the concrete substrate used here.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. Depends on `erly-node-blocking` for the concrete substrate and
+//! `erly-supervisor-host-core` for the state machine. The crate is
+//! `forbid(unsafe_code)`. For an asynchronous drive loop, use the `-tokio`
+//! sibling.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -92,14 +134,14 @@ type SubErr<S> = SupervisorHostError<<S as NodeSubstrate>::Error>;
 /// The user-facing start closure:
 /// `Arc<dyn Fn(&mut S) -> Result<StartOutcome, StartError>>`.
 ///
-/// Generic over the substrate `S` (`NodeSubstrate`, ADR 0034): the closure
-/// spawns the child on whatever substrate hosts the supervisor (the blocking
-/// `Node`, the spike's `StubSubstrate`, or any other foreign substrate).
+/// Generic over the substrate `S` ([`NodeSubstrate`]): the closure spawns the
+/// child on whatever substrate hosts the supervisor (the blocking [`Node`], a
+/// test double, or any other foreign substrate).
 ///
 /// Return [`StartOutcome::Started`] when the child started successfully,
 /// or [`StartOutcome::Ignored`] when the child should be skipped without
 /// treating it as a failure (OTP's `ignore` return: spec retained for
-/// non-temporary children). Aliased to satisfy `clippy::type_complexity`.
+/// non-temporary children).
 pub type StartFn<S> =
     Arc<dyn Fn(&mut S) -> Result<StartOutcome, StartError> + Send + Sync + 'static>;
 
@@ -173,13 +215,12 @@ impl<S: NodeSubstrate> ChildSpec<S> {
 /// [`RestartStrategy::SimpleOneForOne`] the **shared** dynamic spec is set
 /// once at construction via [`with_substrate_dynamic`](Self::with_substrate_dynamic)
 /// and used for every [`start_dynamic_child`](Self::start_dynamic_child) call
-/// (OTP keeps a single shared `#child{}` record for all dynamic children,
-/// `supervisor.erl:1072-1078` and `get_dynamic_child/1` at 1921-1924).
+/// (OTP keeps a single shared child spec for all dynamic children).
 ///
 /// For `S = Node`, the wrapper additionally provides the synchronous shutdown
-/// ergonomics ([`terminate_child`](Self::terminate_child) /
+/// ergonomics ([`terminate_child`](Self::terminate_child) and
 /// [`handle_mailbox_event`](Self::handle_mailbox_event)) that own the
-/// `Mailbox::recv` wait + escalation clock.
+/// `Mailbox::recv` wait and escalation clock.
 pub struct SupervisorHost<S: NodeSubstrate> {
     core: erly_supervisor_host_core::SupervisorHost<S::Mailbox>,
     /// Starter closures keyed by spec id. For named children (every strategy
@@ -203,10 +244,9 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// that strategy needs a shared spec set at construction.
     ///
     /// Returns [`SupervisorHostError::SimpleOneForOneRequiresDynamic`] if
-    /// `strategy` is `SimpleOneForOne` (every dynamic child shares one
-    /// `#child{}` record per OTP `supervisor.erl:1072-1078` and
-    /// `get_dynamic_child/1` at 1921-1924; storing per-call specs would let
-    /// dynamic child A's restart silently use child B's closure).
+    /// `strategy` is `SimpleOneForOne`: every dynamic child shares one spec,
+    /// and storing per-call specs would let one child's restart silently use
+    /// another's closure.
     pub fn with_substrate(
         substrate: &mut S,
         strategy: RestartStrategy,
@@ -231,12 +271,11 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// Create a new `SimpleOneForOne` `SupervisorHost`, stashing the shared
     /// child spec used for every dynamic child.
     ///
-    /// OTP `simple_one_for_one` (`supervisor.erl:1072-1078` and
-    /// `get_dynamic_child/1` at 1921-1924) keeps a single shared `#child{}`
-    /// record set at supervisor init; each dynamic child instance is spawned
-    /// from that one spec. On restart, OTP re-uses the same spec for the failed
-    /// child. This constructor mirrors that:
-    /// `shared_spec` is the one-and-only child template, and every
+    /// OTP `simple_one_for_one` keeps a single shared child spec set at
+    /// supervisor init; each dynamic child instance is spawned from that one
+    /// spec, and on restart OTP reuses it for the failed child. This
+    /// constructor mirrors that: `shared_spec` is the one-and-only child
+    /// template, and every
     /// [`start_dynamic_child`](Self::start_dynamic_child) call spawns a new
     /// instance via the shared `start_fn`. For per-instance differentiation,
     /// encode it via the closure's captured state (e.g.
@@ -411,11 +450,10 @@ impl<S: NodeSubstrate> SupervisorHost<S> {
     /// because no shared spec is stored.
     ///
     /// Returns `Ok(Some(pid))` on success, `Ok(None)` when the start function
-    /// returned [`StartOutcome::Ignored`] (OTP's dynamic `{ok, undefined}` --
-    /// in the `simple_one_for_one` case the child is NOT tracked;
-    /// `supervisor.erl:1079-1080` returns `{ok, undefined}` and discards the
-    /// entry). Returns an error if the start function failed or the supervisor
-    /// was constructed without a shared spec.
+    /// returned [`StartOutcome::Ignored`] (OTP's dynamic `{ok, undefined}`:
+    /// in the `simple_one_for_one` case the child is not tracked). Returns an
+    /// error if the start function failed or the supervisor was constructed
+    /// without a shared spec.
     pub fn start_dynamic_child(&mut self, substrate: &mut S) -> Result<Option<Pid>, SubErr<S>> {
         let (core_spec, start_fn) = self
             .dynamic_spec
