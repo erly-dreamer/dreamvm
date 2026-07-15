@@ -436,6 +436,10 @@ fn wire_scheduler_refs(
         .iter()
         .map(|s| s.cross_sched_inbox_notify())
         .collect();
+    let query_senders: Vec<_> = scheds
+        .iter()
+        .map(|scheduler| scheduler.substrate_query_sender())
+        .collect();
     let stealers: Vec<StealHandles> = scheds.iter().map(|s| s.pool_stealers()).collect();
 
     // Install the cross-scheduler outbox on every scheduler's table at N>1.
@@ -453,6 +457,7 @@ fn wire_scheduler_refs(
     let inbox_directory = Arc::new(InboxDirectory::new());
     if scheds.len() > 1 {
         for (i, sched) in scheds.iter_mut().enumerate() {
+            sched.install_substrate_query_router(i, query_senders.clone(), notifies.clone());
             let senders_for_i = senders.clone();
             let resolver = Arc::clone(home_of);
             sched.install_cross_sched_outbox(

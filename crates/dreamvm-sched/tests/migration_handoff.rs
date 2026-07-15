@@ -31,6 +31,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_node_substrate::SubstrateQuery;
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
@@ -201,9 +202,30 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
         "the forwarded send must NOT resurrect P on V"
     );
 
+    // A process query follows the same residency override. Route it through V
+    // while P is still in transit. T drains queries before its migration inbox,
+    // so it must hold the request until the records are installed rather than
+    // reporting the not-yet-resident process as dead.
+    let (summary_tx, summary_rx) = std::sync::mpsc::channel();
+    scheds[VICTIM]
+        .substrate_query_sender()
+        .send(SubstrateQuery::ProcessSummary {
+            pid: p.clone(),
+            reply: summary_tx,
+        })
+        .expect("victim query lane remains open");
+    let _ = scheds[VICTIM].run_one();
+
     // ---- Phase 3: T drains -> installs the Process + Task, enqueues P, and then
     // drains the forwarded Send into P's mailbox.
     let _ = scheds[THIEF].run_one();
+    assert!(
+        summary_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("thief replies after installing the process")
+            .is_some(),
+        "a query that races the handoff must wait for the process records"
+    );
     // Drive T a couple more slots so the forwarded message + any wakeups settle.
     for _ in 0..4 {
         let _ = scheds[THIEF].run_one();

@@ -338,7 +338,10 @@ impl DreamSubstrateTx {
         }
     }
 
-    /// The node-wide process-tier memory aggregates (`erlang:memory()`-shaped).
+    /// Process-tier memory aggregates for the receiving scheduler's table.
+    ///
+    /// This is a complete node total in a single-scheduler VM. Sibling-table
+    /// aggregation is not implemented yet.
     pub fn memory(&self) -> dreamvm_bif_traits::MemoryStats {
         match &self.query_tx {
             Some(tx) => query::query_memory(tx),
@@ -535,8 +538,10 @@ impl NodeSubstrate for DreamSubstrateTx {
     fn whereis(&self, name: &Atom) -> Option<Pid> {
         // A host wired with the query channel
         // (global) round-trips to the scheduler drain so `whereis` sees names
-        // registered by any host or BEAM process, not just this host's own. The
-        // snapshot-only path (file / code / io) answers from `own_names`.
+        // outside this host's own snapshot. Sibling process tables share one
+        // node-global name registry, so the receiving scheduler does not affect
+        // this answer. The snapshot-only path (file / code / io) answers from
+        // `own_names`.
         if let Some(query_tx) = &self.query_tx {
             return query::query_whereis(query_tx, name);
         }

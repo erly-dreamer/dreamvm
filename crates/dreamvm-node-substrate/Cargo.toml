@@ -39,6 +39,8 @@ dreamvm-mailbox    = { path = "../dreamvm-mailbox" }
 # DistEvent values exercise node-up/down forwarding in the distribution
 # conformance scenario.
 dreamvm-resources  = { path = "../dreamvm-resources" }
+# Build a real parked BEAM process for the multi-scheduler query-routing test.
+dreamvm-ir         = { path = "../dreamvm-ir" }
 
 [lints]
 workspace = true

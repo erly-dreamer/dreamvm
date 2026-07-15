@@ -85,6 +85,8 @@ pub struct ProcessKernel {
     pending_quiescence_acks: Vec<dreamvm_node_substrate::QuiescenceAck>,
     query_tx: std::sync::mpsc::Sender<SubstrateQuery>,
     query_rx: std::sync::mpsc::Receiver<SubstrateQuery>,
+    #[cfg(feature = "beam")]
+    query_router: Option<SubstrateQueryRouter>,
     spawn_child_tx: std::sync::mpsc::Sender<SpawnChildRequest>,
     #[cfg_attr(feature = "beam", allow(dead_code))]
     spawn_child_rx: std::sync::mpsc::Receiver<SpawnChildRequest>,
@@ -93,6 +95,13 @@ pub struct ProcessKernel {
     eval_pending: EvalPending,
     external_ingress_notify: Arc<tokio::sync::Notify>,
     reply_scope: ReplyScope,
+}
+
+#[cfg(feature = "beam")]
+struct SubstrateQueryRouter {
+    home: usize,
+    senders: Vec<std::sync::mpsc::Sender<SubstrateQuery>>,
+    notifies: Vec<Arc<tokio::sync::Notify>>,
 }
 
 // SAFETY: `ProcessKernel` is the native runtime's exclusive ownership
@@ -174,6 +183,8 @@ impl ProcessKernel {
             pending_quiescence_acks: Vec::new(),
             query_tx,
             query_rx,
+            #[cfg(feature = "beam")]
+            query_router: None,
             spawn_child_tx,
             spawn_child_rx,
             rust_hosts: Vec::new(),
@@ -235,6 +246,48 @@ impl ProcessKernel {
     #[must_use]
     pub fn substrate_query_sender(&self) -> std::sync::mpsc::Sender<SubstrateQuery> {
         self.query_tx.clone()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn install_substrate_query_router(
+        &mut self,
+        home: usize,
+        senders: Vec<std::sync::mpsc::Sender<SubstrateQuery>>,
+        notifies: Vec<Arc<tokio::sync::Notify>>,
+    ) {
+        debug_assert!(home < senders.len());
+        debug_assert_eq!(senders.len(), notifies.len());
+        self.query_router = Some(SubstrateQueryRouter {
+            home,
+            senders,
+            notifies,
+        });
+    }
+
+    /// Forward a query to `home`, returning it only when this kernel owns it.
+    ///
+    /// A closed destination consumes and drops the request so its one-shot
+    /// receiver observes scheduler shutdown. Answering from this scheduler's
+    /// non-owning table would turn shutdown into a false authoritative result.
+    #[cfg(feature = "beam")]
+    pub(crate) fn route_substrate_query(
+        &self,
+        home: usize,
+        query: SubstrateQuery,
+    ) -> Option<SubstrateQuery> {
+        let Some(router) = &self.query_router else {
+            return Some(query);
+        };
+        if home == router.home {
+            return Some(query);
+        }
+        if let Some(sender) = router.senders.get(home)
+            && sender.send(query).is_ok()
+            && let Some(notify) = router.notifies.get(home)
+        {
+            notify.notify_one();
+        }
+        None
     }
 
     /// Clone the scheduler-thread child-spawn sender.

@@ -3,8 +3,8 @@
 //! [`HostOp`](crate::HostOp) is a one-way effect lane. Reads such as process
 //! liveness, registered-name lookup, and process summaries instead use
 //! [`SubstrateQuery`]. Each request carries a fresh standard-library channel;
-//! the scheduler reads its process table and sends the answer from a later
-//! drain pass.
+//! the scheduler runtime reads the owning process table and sends the answer
+//! from a later drain pass.
 //!
 //! These APIs wait synchronously. They must run on a host or application thread,
 //! never on the scheduler thread that must answer them. The two lanes do not
@@ -26,8 +26,8 @@ pub enum QueryError {
 /// Cloneable handle for authoritative reads from a running scheduler.
 ///
 /// The scheduler owns its process table. This handle sends a query to that
-/// scheduler and waits for the answer, so callers never observe partially
-/// updated runtime state.
+/// runtime and waits for the answer. In a multi-scheduler VM, pid-scoped reads
+/// follow the process to its resident scheduler.
 ///
 /// # Blocking
 ///
@@ -64,7 +64,10 @@ impl QueryHandle {
         reply_rx.recv().map_err(|_| QueryError::SchedulerStopped)
     }
 
-    /// Read node-wide process memory totals.
+    /// Read process memory totals from the receiving scheduler's table.
+    ///
+    /// Multi-scheduler aggregation is not implemented yet. Until it is, this
+    /// is a complete node total only for a single-scheduler VM.
     ///
     /// # Errors
     ///
@@ -180,7 +183,8 @@ pub enum SubstrateQuery {
         reply: Sender<String>,
     },
 
-    /// Snapshot the live process list for the interactive `k` killer sub-loop.
+    /// Snapshot the receiving scheduler's live process list for the interactive
+    /// `k` killer sub-loop.
     ///
     /// The break handler issues this once when the operator presses `k`, then
     /// drives the per-process `(k)ill (n)ext (r)eturn:` navigation itself over
@@ -236,11 +240,37 @@ pub enum SubstrateQuery {
         reply: Sender<Option<dreamvm_bif_traits::ProcessSummary>>,
     },
 
-    /// The node-wide process-tier memory aggregates (`erlang:memory()`-shaped).
+    /// Process-tier memory aggregates for the receiving scheduler's table.
+    ///
+    /// This is node-wide at one scheduler. Multi-scheduler runtimes do not yet
+    /// aggregate sibling tables for this query.
     Memory {
         /// The one-shot reply channel the scheduler fills with the aggregates.
         reply: Sender<dreamvm_bif_traits::MemoryStats>,
     },
+}
+
+impl SubstrateQuery {
+    /// Return the local-process target whose resident scheduler must answer.
+    ///
+    /// The remaining variants describe node-scoped reads and are not candidates
+    /// for pid-residency routing. Their multi-scheduler aggregation or central
+    /// ownership is a separate runtime contract.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn process_target(&self) -> Option<&Pid> {
+        match self {
+            Self::IsProcessAlive { pid, .. }
+            | Self::ProcessSummary { pid, .. }
+            | Self::KillProcess { pid, .. } => Some(pid),
+            Self::Whereis { .. }
+            | Self::BreakInfo { .. }
+            | Self::ProcessKillerList { .. }
+            | Self::Registered { .. }
+            | Self::Nodes { .. }
+            | Self::Memory { .. } => None,
+        }
+    }
 }
 
 /// Issue an authoritative `is_process_alive` round-trip: send the query, block
@@ -315,8 +345,9 @@ pub fn query_process_killer_list(tx: &Sender<SubstrateQuery>) -> Option<Vec<Proc
 /// Returns `true` if the scheduler confirmed the target was alive and the `kill`
 /// signal was delivered, `false` for an already-dead pid or if the scheduler is
 /// gone / did not answer in the bound. The round-trip (rather than fire-and-
-/// forget) guarantees the kill is applied before the sub-loop advances to the
-/// next process, so a follow-up `is_process_alive` observes the death.
+/// forget) guarantees the untrappable kill signal is queued before the sub-loop
+/// advances. The process reaches its exit boundary asynchronously; this reply
+/// is not a termination fence.
 pub fn query_kill_process(tx: &Sender<SubstrateQuery>, pid: Pid) -> bool {
     use std::time::Duration;
     let (reply, reply_rx) = channel::<bool>();

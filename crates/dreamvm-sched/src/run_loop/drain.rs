@@ -9,7 +9,7 @@ use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_l
 use dreamvm_ir::DreamModule;
 use dreamvm_node_substrate::{
     HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError, ProcessEffectOutcome,
-    SendDest, SpawnReplyResponse,
+    SendDest, SpawnReplyResponse, SubstrateQuery,
 };
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{MonitorObject, Signal};
@@ -1990,6 +1990,11 @@ impl Scheduler {
                 self.apply_local_cross_sched_signal(signal);
             }
         }
+        if let Some(buffered) = self.pending_migration_queries.remove(&key) {
+            for query in buffered {
+                self.apply_substrate_query(query);
+            }
+        }
         // Decoupled-delivery arrival ingest (ADR 0022): a message may have been
         // STAGED into this process's migration-stable producer during the in-flight
         // window (after `pack_for_migration` removed it from the victim but before
@@ -2181,13 +2186,10 @@ impl Scheduler {
     ///   walking the live tables to render the ERTS break-menu state dump (the
     ///   `p`/`i`/`l`/`d`/`D`/`k` keys). See `break_info.rs`.
     ///
-    /// # Cross-scheduler note (N>1, ADR 0014)
-    ///
-    /// At N=1 the answer reads this scheduler's table directly. At N>1 a query
-    /// for a pid this scheduler does not own would need to route to that pid's
-    /// home scheduler (the same generalisation `HostOp::Reply` gets); the v0.6
-    /// global host runs single-scheduler, so the direct read is faithful. The
-    /// routing point is this method, marked for the multi-scheduler series.
+    /// Pid-scoped queries route through the same residency resolver as process
+    /// signals. Node-scoped queries remain on the receiving scheduler; the
+    /// process-derived variants need explicit sibling aggregation before they
+    /// can claim complete node-wide results at `N > 1`.
     /// Run queued child factories and cleanup requests under `&mut Scheduler`.
     ///
     /// The `&mut Scheduler` sibling of [`Self::drain_substrate_queries`]: a
@@ -2241,72 +2243,96 @@ impl Scheduler {
     }
 
     pub(super) fn drain_substrate_queries(&mut self) {
-        for query in self.kernel.take_queries() {
-            match query {
-                dreamvm_node_substrate::SubstrateQuery::IsProcessAlive { pid, reply } => {
-                    let alive = if pid.node() == self.kernel.table.local_node() {
-                        self.kernel.table.is_alive(&pid)
-                    } else {
-                        // Non-local pid: owning node authoritative -> alive.
-                        true
+        for mut query in self.kernel.take_queries() {
+            let process_target = query.process_target().cloned();
+            if let Some(pid) = process_target.as_ref()
+                && pid.node() == self.kernel.table.local_node()
+            {
+                if self.is_inbound_migration_target(pid) {
+                    self.pending_migration_queries
+                        .entry(pid.clone())
+                        .or_default()
+                        .push(query);
+                    continue;
+                }
+                if !self.kernel.table.home_is_local(pid)
+                    && let Some(home) = self.kernel.table.resolve_home(pid)
+                {
+                    let Some(local_query) = self.kernel.route_substrate_query(home, query) else {
+                        continue;
                     };
-                    // A dropped receiver means the host stopped waiting; ignore.
-                    let _ = reply.send(alive);
+                    query = local_query;
                 }
-                dreamvm_node_substrate::SubstrateQuery::Whereis { name, reply } => {
-                    let resolved = match self.kernel.table.whereis_name(&AtomIndex::pack(name, 0, 0)) {
-                        Some(dreamvm_process::RegName::Pid(p)) => Some(p),
-                        _ => None,
-                    };
-                    let _ = reply.send(resolved);
-                }
-                dreamvm_node_substrate::SubstrateQuery::BreakInfo { kind, reply } => {
-                    // The break-menu state dumps (`p`/`i`/`l`/`d`/`D`/`o`): the
-                    // SIGINT handler cannot reach the live tables, so it round-
-                    // trips here and we render under `&self` on the scheduler
-                    // thread. See `break_info.rs`. A dropped reply (handler timed
-                    // out / shell exited) is a benign no-op.
-                    let _ = reply.send(self.render_break_info(kind));
-                }
-                dreamvm_node_substrate::SubstrateQuery::ProcessKillerList { reply } => {
-                    // `k` sub-loop: hand the break handler the whole process
-                    // listing (newest-first, each entry carrying its resolved pid
-                    // + pre-rendered info block) so it can drive the interactive
-                    // `(k)ill (n)ext (r)eturn:` navigation over the tty. See
-                    // `break_info.rs`.
-                    let _ = reply.send(self.render_break_process_killer_entries());
-                }
-                dreamvm_node_substrate::SubstrateQuery::KillProcess { pid, reply } => {
-                    // `k` sub-loop kill action: deliver an untrappable `kill`
-                    // exit signal to the selected process (OTP `break.c` sends
-                    // `am_kill` from init). Reply whether the target was alive.
-                    let _ = reply.send(self.kill_process_from_break(&pid));
-                }
-                // --- typed introspection reads (E3, the off-VM twin) --------
-                //
-                // An off-VM caller cannot read the scheduler-owned ProcessTable
-                // in place, so it round-trips here; we answer under `&mut self`
-                // on the scheduler thread. Each mirrors the on-scheduler `Env`
-                // read of the same name (`dreamvm_bif_traits::Env`), reading the
-                // SAME table / node-pool source so the two twins never diverge.
-                dreamvm_node_substrate::SubstrateQuery::Registered { reply } => {
-                    let _ = reply.send(self.kernel.table.registered_atoms());
-                }
-                dreamvm_node_substrate::SubstrateQuery::Nodes { reply } => {
-                    // The same connected-node snapshot `erlang:nodes/0` and the
-                    // Env `nodes()` read use; an unparseable name is dropped.
-                    let names = dreamvm_bif_erlang::lifecycle::connected_node_names()
-                        .iter()
-                        .filter_map(|n| erly_symbols::NodeName::parse(n).ok())
-                        .collect();
-                    let _ = reply.send(names);
-                }
-                dreamvm_node_substrate::SubstrateQuery::ProcessSummary { pid, reply } => {
-                    let _ = reply.send(self.kernel.table.process_summary(&pid));
-                }
-                dreamvm_node_substrate::SubstrateQuery::Memory { reply } => {
-                    let _ = reply.send(self.kernel.table.memory_stats());
-                }
+            }
+            self.apply_substrate_query(query);
+        }
+    }
+
+    fn apply_substrate_query(&mut self, query: SubstrateQuery) {
+        match query {
+            SubstrateQuery::IsProcessAlive { pid, reply } => {
+                let alive = if pid.node() == self.kernel.table.local_node() {
+                    self.kernel.table.is_alive(&pid)
+                } else {
+                    // Non-local pid: owning node authoritative -> alive.
+                    true
+                };
+                // A dropped receiver means the host stopped waiting; ignore.
+                let _ = reply.send(alive);
+            }
+            SubstrateQuery::Whereis { name, reply } => {
+                let resolved = match self.kernel.table.whereis_name(&AtomIndex::pack(name, 0, 0)) {
+                    Some(dreamvm_process::RegName::Pid(p)) => Some(p),
+                    _ => None,
+                };
+                let _ = reply.send(resolved);
+            }
+            SubstrateQuery::BreakInfo { kind, reply } => {
+                // The break-menu state dumps (`p`/`i`/`l`/`d`/`D`/`o`): the
+                // SIGINT handler cannot reach the live tables, so it round-
+                // trips here and we render under `&self` on the scheduler
+                // thread. See `break_info.rs`. A dropped reply (handler timed
+                // out / shell exited) is a benign no-op.
+                let _ = reply.send(self.render_break_info(kind));
+            }
+            SubstrateQuery::ProcessKillerList { reply } => {
+                // `k` sub-loop: hand the break handler the whole process
+                // listing (newest-first, each entry carrying its resolved pid
+                // + pre-rendered info block) so it can drive the interactive
+                // `(k)ill (n)ext (r)eturn:` navigation over the tty. See
+                // `break_info.rs`.
+                let _ = reply.send(self.render_break_process_killer_entries());
+            }
+            SubstrateQuery::KillProcess { pid, reply } => {
+                // `k` sub-loop kill action: deliver an untrappable `kill`
+                // exit signal to the selected process (OTP `break.c` sends
+                // `am_kill` from init). Reply whether the target was alive.
+                let _ = reply.send(self.kill_process_from_break(&pid));
+            }
+            // --- typed introspection reads (E3, the off-VM twin) --------
+            //
+            // An off-VM caller cannot read the scheduler-owned ProcessTable
+            // in place, so it round-trips here; we answer under `&mut self`
+            // on the scheduler thread. Each mirrors the on-scheduler `Env`
+            // read of the same name (`dreamvm_bif_traits::Env`), reading the
+            // SAME table / node-pool source so the two twins never diverge.
+            SubstrateQuery::Registered { reply } => {
+                let _ = reply.send(self.kernel.table.registered_atoms());
+            }
+            SubstrateQuery::Nodes { reply } => {
+                // The same connected-node snapshot `erlang:nodes/0` and the
+                // Env `nodes()` read use; an unparseable name is dropped.
+                let names = dreamvm_bif_erlang::lifecycle::connected_node_names()
+                    .iter()
+                    .filter_map(|n| erly_symbols::NodeName::parse(n).ok())
+                    .collect();
+                let _ = reply.send(names);
+            }
+            SubstrateQuery::ProcessSummary { pid, reply } => {
+                let _ = reply.send(self.kernel.table.process_summary(&pid));
+            }
+            SubstrateQuery::Memory { reply } => {
+                let _ = reply.send(self.kernel.table.memory_stats());
             }
         }
     }

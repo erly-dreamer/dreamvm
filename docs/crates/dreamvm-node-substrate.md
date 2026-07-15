@@ -83,19 +83,32 @@ that a trapping process may handle. Composite native processes can register a
 
 ## Authoritative reads
 
-Some erly host operations are synchronous even though their answer lives in
-the scheduler. `DreamSubstrateTx::with_query` uses `SubstrateQuery` to send a
-request and wait on a one-shot reply from the scheduler's next drain pass. This
-path serves global name and liveness checks as well as registered-name,
-connected-node, process-summary, and memory reads. `QueryHandle` exposes the
-fallible process-summary and memory subset to off-VM SDK consumers.
+Some erly host operations are synchronous even though their answer lives in a
+scheduler. `DreamSubstrateTx::with_query` uses `SubstrateQuery` to send a
+request and wait on a one-shot reply from a later drain pass. Process-scoped
+queries (`IsProcessAlive`, `ProcessSummary`, and `KillProcess`) follow the pid's
+current residency, including after migration. The destination scheduler is
+woken after a forwarded query. A query that reaches the announced destination
+before a migration handoff is installed waits for the handoff instead of
+reporting a false miss.
+
+The other variants ask about node state. `Whereis` and `Registered` read the
+shared node name registry, and `Nodes` reads shared connection state, so any
+scheduler can answer them. Memory totals and the process- or port-oriented
+break-menu listings still read only the receiving scheduler's tables. They are
+complete at one scheduler but are not aggregated across siblings yet.
+`QueryHandle` exposes the fallible process-summary and memory subset to off-VM
+SDK consumers; its memory result has the same multi-scheduler limit.
 
 The waiting side must not be the scheduler thread. Production callers use a
 separate host or application thread, leaving the scheduler free to answer.
 Most host-facing trait reads degrade conservatively during shutdown: liveness
 assumes alive, an unresolved name becomes `None`, and collection reads become
-empty. `QueryHandle` instead returns `QueryError::SchedulerStopped`. Break-menu
-queries use a finite wait so a stuck scheduler cannot strand the terminal.
+empty. `QueryHandle` instead returns `QueryError::SchedulerStopped`. Forwarding
+preserves that one-shot failure behavior: if the resident scheduler has
+stopped, the request is dropped rather than answered from the wrong table.
+Break-menu queries use a finite wait so a stuck scheduler cannot strand the
+terminal.
 
 `DreamSubstrateTx::new` has no authoritative query channel. It can resolve
 names registered through that same transmitter, while arbitrary liveness is a
@@ -133,9 +146,17 @@ available to native BIF code and is cleared at the end of the slot.
 - A reply sender is deposited before its eval or callback op becomes visible.
   Failed dispatch reclaims the sender.
 - Host effects retain their channel order. Effects and queries use separate
-  channels, so they do not provide a cross-lane total order; a caller must not
-  use a query as a fence for an effect queued concurrently with the drain.
-- Every production sender wakes an idle scheduler after successful enqueue.
+  channels, so they do not provide a cross-lane total order. This matters at
+  the drain boundary: an effect queued after the host-effect pass can be
+  overtaken by a query in the same scheduler turn. At multiple schedulers, an
+  effect routed through the cross-scheduler inbox can likewise be observed
+  after a query routed directly to the resident scheduler's query lane. A
+  caller must not use a query as an effect fence.
+- Every production effect sender wakes an idle scheduler after successful
+  enqueue.
+- The initial standard-library query sender has no wake handle. An idle
+  scheduler discovers a new local query through the run loop's bounded poll;
+  forwarding then wakes the resident sibling immediately.
 - No callback or query may block a scheduler thread. Genuine asynchronous work
   returns to a native task or a scheduled BEAM process.
 - Pids, references, atoms, and node names use the canonical `erly-symbols`
@@ -164,10 +185,12 @@ lifecycle policy do not belong in the substrate adapter.
 
 ## Current limitations
 
-- Authoritative process queries read the scheduler that drains the request.
-  They do not yet route a pid query to its home scheduler. Callers that depend
-  on cross-scheduler process-table reads need that routing before the contract
-  is complete for multi-scheduler nodes.
+- Node-scoped queries that derive their result from a process or port table are
+  not yet aggregated across sibling schedulers. This affects `Memory`, process
+  and port break-info views, and `ProcessKillerList`. Names already use the
+  shared node registry, and `Nodes` reads shared connection state. The remaining
+  variants need explicit aggregation; routing them all to the primary scheduler
+  would still miss sibling state.
 - The erly host-timer adapter currently supports the consumer shape where the
   timer owner is also its destination. Cancellation is queued asynchronously
   and returns no remaining-time value. A consumer that needs a distinct owner

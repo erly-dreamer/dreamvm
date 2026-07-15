@@ -612,6 +612,10 @@ pub struct Scheduler {
     /// `HashMap::is_empty` check per drained forwardable signal and never allocates.
     pending_migration_arrivals: HashMap<ErlPid, Vec<CrossSchedSignal>>,
 
+    /// Process-scoped host queries that reached their announced destination
+    /// before an in-flight migration installed the process records.
+    pending_migration_queries: HashMap<ErlPid, Vec<dreamvm_node_substrate::SubstrateQuery>>,
+
     /// Per-scheduler async-BIF attribution slot (K-A chunk 5g).
     ///
     /// Holds this scheduler's slot-attribution state. The scheduler installs it
@@ -971,6 +975,7 @@ impl Scheduler {
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
             pending_migration_arrivals: HashMap::new(),
+            pending_migration_queries: HashMap::new(),
             // Per-scheduler attribution slot (K-A chunk 5g): a fresh instance,
             // never shared with a sibling. At N=1 there is no sibling, so this
             // is the only one and N=1 is byte-identical.
@@ -1093,6 +1098,7 @@ impl Scheduler {
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
             msacc_cycle_start: None,
             pending_migration_arrivals: HashMap::new(),
+            pending_migration_queries: HashMap::new(),
             // Per-scheduler attribution slot (K-A chunk 5g): each sibling owns a
             // DISTINCT instance. Sharing the primary's (the prior bug, via
             // `Environment`) raced `current_pid` across the N slot threads and
@@ -2186,6 +2192,16 @@ impl Scheduler {
         &self,
     ) -> std::sync::mpsc::Sender<dreamvm_node_substrate::SubstrateQuery> {
         self.kernel.substrate_query_sender()
+    }
+
+    pub(crate) fn install_substrate_query_router(
+        &mut self,
+        home: usize,
+        senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::SubstrateQuery>>,
+        notifies: Vec<Arc<tokio::sync::Notify>>,
+    ) {
+        self.kernel
+            .install_substrate_query_router(home, senders, notifies);
     }
 
     /// Clone this scheduler's cross-scheduler inbox sender.

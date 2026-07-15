@@ -22,19 +22,72 @@
 //! queries from the main thread.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_node_substrate::DreamSubstrateTx;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_node_substrate::{DreamSubstrateTx, SubstrateQuery, query_kill_process};
 use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::Scheduler;
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::AtomIndex;
 use erly_node_substrate::NodeSubstrate;
 use erly_symbols::Atom;
 
 const NODE: &str = "dream_query@localhost";
+
+fn spawn_parked_receiver(scheduler: &mut Scheduler) -> erly_symbols::Pid {
+    let module_name = scheduler
+        .atom_table()
+        .intern("substrate_query_receiver")
+        .expect("intern module name");
+    let function_name = scheduler
+        .atom_table()
+        .intern("loop")
+        .expect("intern function name");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::Wait { start: Label(2) },
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    for (offset, instruction) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instruction {
+            label_offsets.insert(Label(*n), offset);
+        }
+    }
+    let module = DreamModule::with_defaults(
+        module_name,
+        vec![FunctionIr {
+            name: function_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    let pid = scheduler.spawn(
+        module,
+        EntryPoint {
+            function: function_name,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..16 {
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            break;
+        }
+    }
+    pid
+}
 
 /// A control message from the test (main thread) to the scheduler worker thread.
 enum Ctl {
@@ -228,4 +281,133 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
 
     stop_tx.send(()).expect("send stop");
     worker.join().expect("worker thread joins");
+}
+
+#[test]
+fn pid_queries_follow_the_target_to_its_resident_scheduler() {
+    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 1));
+    let mut schedulers = set.into_schedulers();
+
+    let target = spawn_parked_receiver(&mut schedulers[1]);
+    let query_tx = schedulers[0].substrate_query_sender();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let workers: Vec<_> = schedulers
+        .into_iter()
+        .map(|mut scheduler| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    scheduler.run_one();
+                    std::thread::yield_now();
+                }
+            })
+        })
+        .collect();
+
+    let (summary_tx, summary_rx) = channel();
+    query_tx
+        .send(SubstrateQuery::ProcessSummary {
+            pid: target.clone(),
+            reply: summary_tx,
+        })
+        .expect("primary scheduler query lane remains open");
+    assert!(
+        summary_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("resident scheduler replies to the summary query")
+            .is_some(),
+        "a handle wired to scheduler 1 must read a process resident on scheduler 2"
+    );
+    let (alive_tx, alive_rx) = channel();
+    query_tx
+        .send(SubstrateQuery::IsProcessAlive {
+            pid: target.clone(),
+            reply: alive_tx,
+        })
+        .expect("primary scheduler query lane remains open");
+    assert!(
+        alive_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("resident scheduler replies"),
+        "liveness must be read from the resident scheduler"
+    );
+    assert!(query_kill_process(&query_tx, target.clone()));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let (reply, reply_rx) = channel();
+        query_tx
+            .send(SubstrateQuery::IsProcessAlive {
+                pid: target.clone(),
+                reply,
+            })
+            .expect("primary scheduler query lane remains open");
+        if !reply_rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("resident scheduler replies while the process exits")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the routed kill signal must eventually reap the sibling process"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    stop.store(true, Ordering::Release);
+    for worker in workers {
+        worker.join().expect("scheduler worker joins");
+    }
+}
+
+#[test]
+fn shared_name_queries_are_node_wide_without_pid_routing() {
+    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 1));
+    let mut schedulers = set.into_schedulers();
+    let sibling_pid = schedulers[1]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    let name = Atom::from_utf8(b"sibling_registered").expect("valid atom");
+    schedulers[1]
+        .process_table_mut()
+        .register_name(AtomIndex::pack(name.clone(), 0, 0), sibling_pid.clone())
+        .expect("register sibling-owned name");
+
+    let (primary_reply, primary_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::Whereis {
+            name: name.clone(),
+            reply: primary_reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    assert_eq!(
+        primary_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("primary scheduler replies"),
+        Some(sibling_pid.clone()),
+        "the node-global name registry must expose a sibling registration"
+    );
+
+    let (sibling_reply, sibling_rx) = channel();
+    schedulers[1]
+        .substrate_query_sender()
+        .send(SubstrateQuery::Whereis {
+            name,
+            reply: sibling_reply,
+        })
+        .expect("sibling query lane remains open");
+    schedulers[1].run_one();
+    assert_eq!(
+        sibling_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("sibling scheduler replies"),
+        Some(sibling_pid),
+        "every scheduler reads the same node-global name registry"
+    );
 }

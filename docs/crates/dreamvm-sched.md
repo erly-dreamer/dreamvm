@@ -203,7 +203,9 @@ A pid's initial home is resolved from `pid.id() % scheduler_count`, with a
 per-VM residency override for processes whose actual home differs. Routing
 always consults the override first. A scheduler that does not own the target
 sends a `CrossSchedSignal` to the owner and pokes its notify; it does not reach
-into the sibling's table.
+into the sibling's table. Pid-scoped off-VM queries use the same residency
+resolver, but travel over the destination scheduler's query lane. Queries that
+race ahead of a migration handoff are held until the process records arrive.
 
 Migration happens only at scheduler boundaries. The victim removes the
 process's lifecycle `Process` and execution `Task`, moves both records through
@@ -314,8 +316,10 @@ blocking a scheduler thread or dropping an effect.
 Host calls into BEAM are submitted as typed operations with one-shot replies.
 The scheduler performs the application under the target process's ownership;
 the caller waits off-thread. Authoritative process queries use the same
-request/reply shape. A host must not take a lock around the process table or
-invent a second name, pid, or mailbox registry.
+request/reply shape and route to the pid's resident scheduler. Node names use
+the shared registry, while memory and break-menu process listings still need
+multi-scheduler aggregation. A host must not take a lock around the process
+table or invent a second name, pid, or mailbox registry.
 
 Terms queued beyond a process slot must not retain pointers into that
 process's movable heap. Distribution payloads and other cross-boundary terms
