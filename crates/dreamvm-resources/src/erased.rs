@@ -1,8 +1,7 @@
 //! `ErasedResource` re-export.
 //!
-//! The trait moved to `dreamvm-term` at v0.4 P1 so that `Repr::Resource(ResourceRef)`
-//! can live at layer 4 without the layer inversion that would result from
-//! dreamvm-term (layer 4) depending on dreamvm-resources (layer 5).
+//! The trait lives in `dreamvm-term` so that `Repr::Resource(ResourceRef)` can
+//! stay at layer 4 without making `dreamvm-term` depend on this layer-5 crate.
 //!
 //! This module re-exports the trait from `dreamvm-term` for use within this crate.
 //! External consumers should import from `dreamvm-term` directly if they need

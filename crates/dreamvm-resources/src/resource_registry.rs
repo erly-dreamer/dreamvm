@@ -1,4 +1,4 @@
-//! Per-VM owner-down registry for NIF resources (NIF-3).
+//! Per-VM owner-down registry for NIF resources.
 //!
 //! Maps an owning process's [`Pid`] to the [`OnOwnerDown`](crate::OnOwnerDown)
 //! resources it created, so the scheduler can fire each resource's owner-down
@@ -37,14 +37,21 @@ use dreamvm_term::Pid;
 /// naming the concrete resource type.
 pub trait OwnerDownHook: Send + Sync {
     /// Run the resource's owner-down hook for `owner`, if the resource is still
-    /// live and open. Idempotent and panic-caught (see the impl in `resource.rs`).
+    /// live and open. Panics are caught by the resource implementation; the
+    /// registry provides once-per-owner dispatch.
     fn fire_owner_down(&self, owner: &Pid);
 }
 
 /// Per-VM registry of owner-down-tracked resources, keyed by owning pid.
 #[derive(Default)]
 pub struct ResourceOwnerRegistry {
-    by_owner: Mutex<HashMap<Pid, Vec<Weak<dyn OwnerDownHook>>>>,
+    state: Mutex<RegistryState>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    by_owner: HashMap<Pid, HashMap<usize, Weak<dyn OwnerDownHook>>>,
+    owner_by_hook: HashMap<usize, Pid>,
 }
 
 impl ResourceOwnerRegistry {
@@ -53,13 +60,42 @@ impl ResourceOwnerRegistry {
         Self::default()
     }
 
-    /// Record that `owner` created `hook`. Called at resource construction via
+    /// Track `hook` under `owner`. Called at resource construction via
     /// [`Resource::new_owned`](crate::Resource::new_owned) /
     /// [`Resource::track_owner`](crate::Resource::track_owner).
+    ///
+    /// A hook has one current owner. Registering it again removes its previous
+    /// registration, whether the owner changed or remained the same.
     pub fn register(&self, owner: Pid, hook: Weak<dyn OwnerDownHook>) {
-        if let Ok(mut map) = self.by_owner.lock() {
-            map.entry(owner).or_default().push(hook);
+        // The data address identifies the Arc allocation across repeated trait
+        // object coercions. The stored Weak keeps that allocation's control
+        // block alive, so the address cannot be reused before the entry leaves
+        // the registry.
+        let identity = hook.as_ptr() as *const () as usize;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some(previous_owner) = state.owner_by_hook.insert(identity, owner.clone()) {
+            let remove_previous_bucket =
+                state
+                    .by_owner
+                    .get_mut(&previous_owner)
+                    .is_some_and(|hooks| {
+                        hooks.remove(&identity);
+                        hooks.is_empty()
+                    });
+            if remove_previous_bucket {
+                state.by_owner.remove(&previous_owner);
+            }
         }
+
+        state
+            .by_owner
+            .entry(owner)
+            .or_default()
+            .insert(identity, hook);
     }
 
     /// Fire every owner-down hook registered for `owner`, then forget them.
@@ -70,15 +106,19 @@ impl ResourceOwnerRegistry {
     /// the fire idempotent per owner: a second exit-sweep pass for the same pid
     /// finds nothing.
     pub fn fire_owner_down(&self, owner: &Pid) -> usize {
-        let hooks = match self.by_owner.lock() {
-            Ok(mut map) => map.remove(owner),
-            Err(_) => None,
-        };
-        let Some(hooks) = hooks else {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(hooks) = state.by_owner.remove(owner) else {
             return 0;
         };
+        for identity in hooks.keys() {
+            state.owner_by_hook.remove(identity);
+        }
+        drop(state);
         let mut fired = 0;
-        for weak in hooks {
+        for weak in hooks.into_values() {
             if let Some(strong) = weak.upgrade() {
                 strong.fire_owner_down(owner);
                 fired += 1;
@@ -91,17 +131,34 @@ impl ResourceOwnerRegistry {
     /// exposed for a periodic sweep / tests. The live-count observability comes
     /// from `dreamvm:resource_info`, so this is housekeeping only.
     pub fn compact(&self) {
-        if let Ok(mut map) = self.by_owner.lock() {
-            map.retain(|_, hooks| {
-                hooks.retain(|w| w.strong_count() > 0);
-                !hooks.is_empty()
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let RegistryState {
+            by_owner,
+            owner_by_hook,
+        } = &mut *state;
+        by_owner.retain(|_, hooks| {
+            hooks.retain(|identity, weak| {
+                let live = weak.strong_count() > 0;
+                if !live {
+                    owner_by_hook.remove(identity);
+                }
+                live
             });
-        }
+            !hooks.is_empty()
+        });
     }
 
     /// Number of owner entries currently held (test / diagnostic).
     pub fn tracked_owners(&self) -> usize {
-        self.by_owner.lock().map(|m| m.len()).unwrap_or(0)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_owner
+            .len()
     }
 }
 

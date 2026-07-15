@@ -14,11 +14,9 @@
 //! Explicit close drops the value immediately, while natural collection drops
 //! it when the last typed or erased handle disappears.
 //!
-//! The explicit-close pattern prevents resource leaks in long-lived processes
-//! that hold open handles (sockets, file descriptors, DB connections) without
-//! waiting for GC. After an explicit close, any remaining `Resource<T>` or
-//! `ResourceRef` clones observe a "closed" tombstone; operations return
-//! `ResourceError::AlreadyClosed`.
+//! Explicit close releases scarce handles without waiting for GC. Remaining
+//! typed and erased clones observe a closed tombstone; typed access through
+//! [`Resource::with_value`] returns [`ResourceError::AlreadyClosed`].
 //!
 //! [`NifResource`] adds registered per-type live counts. [`OnOwnerDown`] is a
 //! separate opt-in lifecycle callback fired by the scheduler through
@@ -97,8 +95,8 @@ pub use resource_registry::{OwnerDownHook, ResourceOwnerRegistry};
 // `dreamvm-resources` dependency without naming the `inventory` crate directly.
 #[doc(hidden)]
 pub use inventory;
-// ResourceRef lives in dreamvm-term since v0.4 P1; re-exported here for
-// backwards-compat of any code that imports it from dreamvm-resources.
+// `dreamvm-term` owns the canonical in-VM handle. Re-export it here alongside
+// `Resource<T>` so native-resource consumers need only this crate's API.
 pub use resource_ref::ResourceRef;
 
 #[cfg(test)]

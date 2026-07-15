@@ -11,12 +11,8 @@
 //!   resource implements when it must run cleanup as its owning process exits.
 //!   Only `OnOwnerDown` resources are tracked by the owner-down registry.
 //!
-//! The split is deliberate (the serde model: a derive supplies the mechanical
-//! impl; custom behaviour lives in a separate hand-written impl). It keeps the
-//! common "just count it" case a one-liner while leaving the owner-down hook an
-//! explicit, reviewable choice -- and it sidesteps the fact that a single trait
-//! impl cannot be part macro-generated (the count boilerplate) and part
-//! hand-written (the hook body).
+//! Keeping the traits separate lets the derive handle type registration while
+//! owner cleanup remains an explicit, reviewable choice.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -65,6 +61,9 @@ pub trait NifResource: Send + Sync + 'static {
 ///   already-aborted task, flushing an already-flushed buffer, ...).
 /// - **Panics** are caught: a panicking hook is contained and does not
 ///   unwind into the exit sweep; the resource proceeds to normal teardown.
+/// - **Locking**: the resource stays locked while the hook runs. Do not reenter
+///   the same resource, perform blocking work, or acquire locks in an order
+///   that can cycle with another resource callback.
 pub trait OnOwnerDown: NifResource {
     /// Release owner-visible state as `owner` exits. See the trait contract.
     fn on_owner_down(&self, owner: &Pid);

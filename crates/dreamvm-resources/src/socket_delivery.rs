@@ -218,7 +218,15 @@ pub enum ActiveMode {
 impl ActiveMode {
     /// Whether this mode currently delivers (i.e. is not `Passive`).
     pub fn is_active(&self) -> bool {
-        !matches!(self, ActiveMode::Passive)
+        matches!(self, ActiveMode::Once | ActiveMode::True)
+            || matches!(self, ActiveMode::Multi(n) if *n > 0)
+    }
+
+    fn normalized(self) -> Self {
+        match self {
+            ActiveMode::Multi(0) => ActiveMode::Passive,
+            mode => mode,
+        }
     }
 
     /// Apply OTP's `INET_CHECK_ACTIVE_TO_PASSIVE` transition after one data
@@ -494,7 +502,7 @@ impl SocketDeliveryRegistry {
         let mut reg = self.inner.lock().expect("socket registry poisoned");
         match reg.sockets.get_mut(&id) {
             Some(s) => {
-                s.active = active;
+                s.active = active.normalized();
                 s.owner = owner;
                 if rx.is_some() {
                     s.rx = rx;
@@ -1089,6 +1097,22 @@ mod tests {
         let delivered = reg.drain();
         assert!(delivered.is_empty(), "passive socket must deliver nothing");
         reg.deregister(id);
+    }
+
+    #[test]
+    fn zero_count_is_normalized_to_passive_without_consuming_data() {
+        let reg = SocketDeliveryRegistry::new();
+        let (tx, rx) = channel();
+        let owner = test_pid(43);
+        let id = reg.register(owner.clone(), dummy_socket_term(), SocketKind::Tcp);
+        reg.arm(id, ActiveMode::Multi(0), owner.clone(), Some(rx));
+        tx.send(SocketMessage::Data(b"queued".to_vec())).unwrap();
+
+        assert_eq!(reg.active_mode(id), Some(ActiveMode::Passive));
+        assert!(reg.drain().is_empty());
+
+        reg.arm(id, ActiveMode::Once, owner, None);
+        assert_eq!(reg.drain().len(), 1, "the buffered message was not lost");
     }
 
     #[test]

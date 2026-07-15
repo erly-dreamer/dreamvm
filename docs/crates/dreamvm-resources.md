@@ -56,10 +56,11 @@ VM's `ResourceOwnerRegistry`. During process cleanup the scheduler removes that
 owner's entry and fires every still-live hook before process-heap teardown.
 
 The owner registry stores only `Weak` handles. Tracking must not keep a
-resource alive after its last BEAM or Rust handle disappears. Hook dispatch is
-idempotent for an owner and catches panics. `Drop` may run on any thread;
-owner-visible scheduler work belongs in `OnOwnerDown`, and both paths must
-tolerate being followed by the other.
+resource alive after its last BEAM or Rust handle disappears. A resource has
+one tracked owner: registering the same owner twice is idempotent, and tracking
+a new owner replaces the old registration. Hook dispatch catches panics.
+`Drop` may run on any thread; owner-visible scheduler work belongs in
+`OnOwnerDown`, and both paths must tolerate being followed by the other.
 
 ## VM-owned state
 

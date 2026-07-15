@@ -1,5 +1,5 @@
-//! NIF-3 resource lifecycle: typed downcast, owner-down hook, poison (P3),
-//! drop-catch (P7), and `dreamvm:resource_info` counting.
+//! NIF resource lifecycle: typed downcast, owner-down hooks, poisoned callbacks,
+//! panic-safe destruction, and `dreamvm:resource_info` counting.
 //!
 //! Constructed-input tests over the public `dreamvm-resources` surface -- the
 //! Term / VM leg (a resource surviving a real `.beam` round trip) lives in
@@ -78,7 +78,7 @@ dreamvm_resources::inventory::submit! {
 }
 
 // ---------------------------------------------------------------------------
-// P3: poisoned resource behaves as a dead resource
+// A poisoned resource behaves as a dead resource
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -92,8 +92,8 @@ fn poisoned_resource_access_returns_poisoned_not_torn_state() {
     }));
     assert!(poisoned.is_err(), "the closure panic must unwind out");
 
-    // P3: access is refused with a defined error, not undefined behaviour, and
-    // never hands back the possibly-torn value.
+    // Access is refused with a defined error and never hands back the
+    // possibly-torn value.
     assert_eq!(
         res.with_value(|_| ()).unwrap_err(),
         ResourceError::Poisoned,
@@ -105,8 +105,42 @@ fn poisoned_resource_access_returns_poisoned_not_torn_state() {
     );
 }
 
+#[test]
+fn explicit_close_drops_a_poisoned_value_before_the_last_handle() {
+    struct DropProbe(Arc<AtomicUsize>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let res = Resource::new(DropProbe(Arc::clone(&drops)));
+    let survivor = res.clone();
+
+    let poisoned = catch_unwind(AssertUnwindSafe(|| {
+        let _ = res.with_value_mut(|_| panic!("poison the resource"));
+    }));
+    assert!(poisoned.is_err());
+
+    res.close();
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "explicit close releases the value even while another handle survives"
+    );
+
+    drop(survivor);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "the final handle does not drop the value twice"
+    );
+}
+
 // ---------------------------------------------------------------------------
-// P7: a panicking T::drop is caught, never unwinds into the collector
+// A panicking T::drop never unwinds into the collector
 // ---------------------------------------------------------------------------
 
 struct PanicOnDrop;
@@ -119,7 +153,7 @@ impl Drop for PanicOnDrop {
 #[test]
 fn panicking_drop_is_caught_on_explicit_close() {
     let res = Resource::new(PanicOnDrop);
-    // force_close drops the value; the panic must be contained (P7). If it
+    // force_close drops the value; the panic must be contained. If it
     // escaped, this test would unwind and fail.
     res.close();
 }
@@ -178,6 +212,88 @@ fn owner_down_fires_once_before_close_and_is_idempotent() {
 }
 
 #[test]
+fn tracking_the_same_owner_twice_registers_one_hook() {
+    let reg = Arc::new(ResourceOwnerRegistry::new());
+    resource_registry::set_current_registry(Arc::clone(&reg));
+
+    let owner_downs = Arc::new(AtomicUsize::new(0));
+    let res = Resource::new_nif(Widget {
+        owner_downs: Arc::clone(&owner_downs),
+        drops: Arc::new(AtomicUsize::new(0)),
+    });
+    let owner = pid(10);
+    res.track_owner(owner.clone());
+    res.track_owner(owner.clone());
+
+    assert_eq!(reg.tracked_owners(), 1);
+    assert_eq!(reg.fire_owner_down(&owner), 1);
+    assert_eq!(owner_downs.load(Ordering::SeqCst), 1);
+
+    resource_registry::clear_current_registry();
+}
+
+#[test]
+fn tracking_a_new_owner_replaces_the_old_registration() {
+    let reg = Arc::new(ResourceOwnerRegistry::new());
+    resource_registry::set_current_registry(Arc::clone(&reg));
+
+    let owner_downs = Arc::new(AtomicUsize::new(0));
+    let res = Resource::new_nif(Widget {
+        owner_downs: Arc::clone(&owner_downs),
+        drops: Arc::new(AtomicUsize::new(0)),
+    });
+    let old_owner = pid(20);
+    let new_owner = pid(21);
+    res.track_owner(old_owner.clone());
+    res.track_owner(new_owner.clone());
+
+    assert_eq!(reg.tracked_owners(), 1);
+    assert_eq!(reg.fire_owner_down(&old_owner), 0);
+    assert_eq!(owner_downs.load(Ordering::SeqCst), 0);
+    assert_eq!(reg.fire_owner_down(&new_owner), 1);
+    assert_eq!(owner_downs.load(Ordering::SeqCst), 1);
+
+    resource_registry::clear_current_registry();
+}
+
+#[test]
+fn concurrent_owner_updates_leave_one_registration() {
+    let reg = Arc::new(ResourceOwnerRegistry::new());
+    let owner_downs = Arc::new(AtomicUsize::new(0));
+    let res = Resource::new_nif(Widget {
+        owner_downs: Arc::clone(&owner_downs),
+        drops: Arc::new(AtomicUsize::new(0)),
+    });
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+
+    let track = |owner: Pid| {
+        let reg = Arc::clone(&reg);
+        let res = res.clone();
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            resource_registry::set_current_registry(reg);
+            barrier.wait();
+            res.track_owner(owner);
+            resource_registry::clear_current_registry();
+        })
+    };
+    let first = pid(30);
+    let second = pid(31);
+    let first_update = track(first.clone());
+    let second_update = track(second.clone());
+    barrier.wait();
+    first_update.join().unwrap();
+    second_update.join().unwrap();
+
+    assert_eq!(reg.tracked_owners(), 1);
+    assert_eq!(
+        reg.fire_owner_down(&first) + reg.fire_owner_down(&second),
+        1
+    );
+    assert_eq!(owner_downs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn owner_down_skips_a_resource_already_collected() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
     resource_registry::set_current_registry(Arc::clone(&reg));
@@ -222,7 +338,7 @@ fn owner_down_hook_panic_is_contained() {
 
     let res = Resource::new_nif(PanicHook);
     res.track_owner(pid(3));
-    // A panicking hook must not unwind into the exit sweep (P7). fire returns
+    // A panicking hook must not unwind into the exit sweep. fire returns
     // normally; this test reaching its end proves containment.
     assert_eq!(reg.fire_owner_down(&pid(3)), 1);
 
