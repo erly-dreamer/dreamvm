@@ -23,9 +23,9 @@ exposes two entry points working in series:
 
 The crate decides nothing about whether a change is *safe* for
 hot code reload -- it only surfaces the *shape* of the change,
-deduplicated and normalised, so consumers do not redo per-chunk
+deduplicated and normalised, so tool builders do not redo per-chunk
 sifting work. Safety classification is policy that lives in a
-higher-tier consumer.
+higher-tier analyzer.
 
 This is the second crate of phase 6 (HCR safety primitives).
 
@@ -33,7 +33,7 @@ Reference: `lib/kernel/src/code.erl` and `erts/preloaded/src/
 erlang.erl` for the runtime's view of an upgraded module
 (`code:soft_purge/1`, `code:purge/1`, the on-load hook, the
 `-vsn` attribute), and `erts/emulator/beam/beam_load.c` /
-`lib/compiler/src/beam_lib.erl` for the IFF chunk vocabulary
+`lib/stdlib/src/beam_lib.erl` for the IFF chunk vocabulary
 this crate diffs.
 
 Nothing in this crate is wire-format; ADR 0008's differential-
@@ -79,7 +79,7 @@ then degrades gracefully to chunk-only comparison.
 
 `attributes` and `compile_info` are decoded from their `Attr` /
 `CInf` ETF lists into `Vec<(Atom, Term)>` form: the OTP
-representation is a proplist, but consumers downstream prefer
+representation is a proplist, but callers downstream prefer
 keyed access. Order is the compiler-emitted order from the `Attr`
 chunk (OTP allows duplicate keys, e.g. multiple `-vsn` attributes;
 the diff is multiset-aware). This differs from source order in
@@ -186,7 +186,7 @@ pub struct FunctionsPresenceDiff {
 ```
 
 `BTreeSet` / `BTreeMap` (not `HashSet` / `HashMap`) so iteration
-order is deterministic and consumers diffing two `ModuleDiff`s
+order is deterministic and callers diffing two `ModuleDiff`s
 or rendering them side-by-side benefit from stable order.
 
 ### `BeamDiffError`
@@ -220,12 +220,12 @@ identifies which proplist atom failed.
 
 - **Module name.** Compared first; differs only when callers
   diff truly unrelated modules. `ModuleNameDiff::Changed` is the
-  consumer's signal to question its inputs.
+  caller's signal to question its inputs.
 - **Exports / imports / behaviours.** Set-difference. An
   arity-changed export (`f/1` -> `f/2`) appears as one entry in
   `removed` and one in `added` rather than a synthetic
   "arity_changed" variant -- `f/1` and `f/2` are distinct
-  functions in OTP's model, and consumers downstream can match
+  functions in OTP's model, and callers downstream can match
   on name to surface the renaming if they care.
 - **Attributes.** Multiset-aware: OTP allows duplicate keys
   (`-vsn(...)` may appear multiple times in pathological cases).
@@ -237,19 +237,19 @@ identifies which proplist atom failed.
   removes it from the `Attr` proplist before serialising and
   encodes the function identity as an `on_load` instruction in
   the `Code` chunk instead (`beam_asm.erl::on_load/2`, lines
-  102-115). Consumers needing on_load visibility should use the
+  102-115). Callers needing on_load visibility should use the
   Dbgi/absform-derived axis, where the source
   `-on_load(Name/0)` declaration appears as a wild-attribute
   form.
 - **Compile info.** Three first-class fields named because
-  consumers care about them ubiquitously: `compiler_version`
+  callers care about them ubiquitously: `compiler_version`
   (the `{version, ?COMPILER_VSN}` entry from `CInf` per
   `beam_asm.erl::build_attributes`), `source`, `options`.
   Everything else falls into `other`.
 - **Absform diff.** Only computed when both sides have
   `Some(abstract_form)`. Surfaces what's *present*, not what
   changed in the body -- body-level work (specs, types, callbacks,
-  function clauses) belongs in consumers above this crate. Records and
+  function clauses) belongs in callers above this crate. Records and
   function/callback names matter at the upgrade-safety layer
   because adding or removing them breaks ABI; this crate
   surfaces presence diffs, not body diffs.
@@ -264,71 +264,78 @@ identifies which proplist atom failed.
 
 - **Spec / type / callback signature diff.** This crate surfaces
   *presence* (`-callback f/1` exists on right, not on left) but
-  does not classify how a callback's signature changed.
-- **Function-body / clause diff.** A function's body shape (clauses,
-  guards, expressions) is not in scope. A separate
-  `erly-funbody-diff` (anticipated, deferred) would do that
-  work; it earns its place when an HCR-safety consumer needs
-  it. Body diffs are large and noisy and most upgrades intend
-  to change bodies; the safety question is signature shape.
-- **Bytecode-instruction diff.** The `Code` chunk is a stream
-  of BEAM ops; instruction-level diff lands in `erly-asm` (a
-  future bytecode crate, not on the immediate roadmap). Not
-  this crate.
+  does not classify how a callback's signature changed. Signature
+  classification is a different concern, with its own typed shape
+  (spec clauses, guard normalisation, type-subtyping questions);
+  a focused spec-diff crate is the right home, not this crate's
+  presence-only surface.
+- **Function-body / clause diff.** A function's body shape
+  (clauses, guards, expressions) is not in scope. Body diffs are
+  large and noisy and most upgrades intend to change bodies; the
+  safety question this crate answers is signature shape, not body
+  shape. A focused funbody-diff crate (not on the roadmap, no
+  scope doc) is the right home if that question earns its own
+  surface, not this crate.
+- **Bytecode-instruction diff.** The `Code` chunk is a stream of
+  BEAM ops; instruction-level diff is a different concern from
+  structural diff over decoded chunks. `erly-beam-disasm` decodes
+  the instruction stream but does not diff it; an instruction-diff
+  surface, if it earns its place, is a separate crate with its own
+  scope doc. Not this crate.
+- **Line-table diff.** The `Line` chunk is non-load-bearing for
+  upgrade safety: the runtime ignores it for code identity, and
+  it is noisy across recompiles (line numbers shift when source
+  is edited, even when the structural diff is empty). This crate
+  is the HCR-safety diff; line-table comparison is a debugger-
+  tool concern, not an upgrade-safety concern.
+- **Cross-version absform normalisation.** A `-spec` form's
+  representation differs slightly across OTP releases (column
+  tracking, end-location stability). The absform-side diff in
+  this crate is presence-only, so cross-version anno noise does
+  not affect it; structural anno-ignoring comparison is a
+  higher-layer spec-diff concern, not this crate's surface.
 - **Documentation diff** (the `Docs` chunk). Documentation
-  changes are not load-bearing for upgrade safety; consumers
-  who care can diff `parsed.documentation()` directly.
+  changes are not load-bearing for upgrade safety; callers that
+  care can diff `parsed.documentation()` directly.
 - **OTP version compatibility classification.** "Module compiled
   on OTP 25 vs OTP 28" surfaces here as a `compile_info`
   difference, not as a typed "incompatible" verdict; the
-  classification is policy and lives in a higher-tier consumer.
+  classification is policy at a higher tier, in an analyzer that
+  holds the compiled beam pair.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002. A
-  `erly-beam-diff-salsa` adapter is a focused sibling crate
-  that ships when its scope is nailed down.
+  `erly-beam-diff-salsa` adapter, if it earns its place, ships as
+  a focused sibling with its own scope doc.
 - **Three-way merge.** Surfacing the diff of `(A, B)` is in
-  scope; resolving `(A, B, C)` for a release-management consumer
-  is not. That's `erly-relup`'s problem (anticipated).
+  scope; resolving `(A, B, C)` for release management is not.
+  `erly-relup` (ready v0.1) is the home for that work.
 
 ### Deferred (with engineering reason)
 
-- **Literal-pool diff.** Tool-builder test: an HCR-safety
-  consumer wants to know if a function's literal arguments
-  changed (e.g. baked-in port number). Engineering reason:
-  `LitT` is decoded by `erly-beam-format` but consumers of the
-  literal pool need a stable index across the two sides --
-  literals are pool-keyed positionally, and reordering produces
-  spurious diffs. Lands once the literal-stability question
-  is settled (likely a per-literal content hash).
-- **Line-table diff.** Tool-builder test: two compiles of the
-  same source produce the same `Line` chunk. Engineering reason:
-  `Line` is non-load-bearing for upgrade safety (the runtime
-  ignores it for code identity) and noisy across recompiles.
-  Lands as opt-in if a debugger-tool consumer surfaces a need.
-- **Attribute-value structural diff.** Tool-builder test: a
-  `-vsn({1, 2, 3})` -> `-vsn({1, 2, 4})` should surface the
-  tuple-element delta, not just "this term changed."
-  Engineering reason: structural diff over `erly_etf::Term`
-  lands in `erly-etf-diff` (anticipated, deferred); reusing it
-  here is a single line. Until that crate exists, v0.1 ships
-  whole-value comparison and `AttributeValueDiff` carries the
-  raw `Vec<Term>` pair.
-- **Cross-version absform normalisation.** Tool-builder test: a
-  `-spec` form's representation differs slightly across OTP
-  releases (column tracking, end-location stability).
-  Engineering reason: the absform-side diff in this crate is
-  presence-only, so cross-version anno noise does not affect
-  the diff; structural anno-ignoring comparison is for
-  a higher-layer spec-diff consumer. Not a v0.1 concern here.
-- **Compiler-version-bump real-fixture pair.** Tool-builder test:
-  the same module compiled across two OTP minor versions
-  exercises `compile_info.compiler_version_changed`. Engineering
-  reason: the workspace pins a single OTP toolchain in
-  `mise.toml` today; multi-version fixture regeneration would
-  require either committing pre-built BEAMs (drift risk) or a
-  multi-toolchain build pipeline. Lands once the
-  multi-toolchain question is resolved (likely a
-  `mise.toml`-companion file naming the secondary OTP
-  release). Until then, the
+- **Literal-pool diff.** A tool builder analysing whether a
+  function's literal arguments changed (e.g. a baked-in port
+  number) would expect a literal-pool axis here. *Engineering
+  reason:* `LitT` is decoded by `erly-beam-format` but
+  cross-side literal comparison needs a stable index; literals
+  are pool-keyed positionally, and a reordering produces
+  spurious diffs. Lands once the literal-stability question is
+  settled (likely a per-literal content hash).
+- **Attribute-value structural diff.** A `-vsn({1, 2, 3})` ->
+  `-vsn({1, 2, 4})` change should surface the tuple-element
+  delta, not just "this term changed." *Engineering reason:*
+  structural diff over `erly_etf::Term` belongs in a generic
+  Term-diff utility (no such crate exists today in the
+  workspace); reusing it here is a single line once one lands.
+  Until then, v0.1 ships whole-value comparison and
+  `AttributeValueDiff` carries the raw `Vec<Term>` pair.
+- **Compiler-version-bump real-fixture pair.** The same module
+  compiled across two OTP minor versions exercises
+  `compile_info.compiler_version_changed`. *Engineering reason:*
+  the workspace pins a single OTP toolchain in `mise.toml`;
+  multi-version fixture regeneration would require either
+  committing pre-built BEAMs (drift risk) or a multi-toolchain
+  build pipeline. Tracked in `docs/process/backlog.md` under
+  "Multi-toolchain fixture regeneration"; lands when that
+  workspace-wide question resolves. Until then, the
   `compile_info.compiler_version_changed` axis is exercised by
   hand-constructed `CompiledModule` unit tests, not by a real
   fixture.
@@ -347,12 +354,13 @@ identifies which proplist atom failed.
     callback added, record field reordered, attribute value
     changed).
   A third pair (same module compiled across two OTP minor
-  versions, exercising `compile_info.otp_release_changed`)
+  versions, exercising `compile_info.compiler_version_changed`)
   lands later -- see Out of scope / Deferred. Fixtures
   regenerate via the recipe documented in
   `crates/erly-beam-diff/tests/fixtures/README.md`. A
-  `cargo xtask gen-beam-diff-fixtures` automation lands when
-  consumer demand surfaces (see Open questions).
+  `cargo xtask gen-beam-diff-fixtures` automation, if it earns
+  its place, lands when the fixture set grows enough that the
+  manual recipe becomes painful (see Open questions).
 - Property test: `diff_modules(m, m)` is empty for any
   `CompiledModule m` produced by the synthetic
   `compiled_module_strategy()` generator.
@@ -383,7 +391,7 @@ user diffing their own modules.
   via `BTreeMap` insertion + lookup; the log-factor is
   invisible against decode cost upstream.
 - Benchmarks: not earned at v0.1. The crate is downstream of
-  expensive decode work; consumers measure end-to-end (decode
+  expensive decode work; callers measure end-to-end (decode
   + diff) and the diff layer is rarely the bottleneck. Adding
   a Criterion target before a profiled regression appears is
   premature optimisation.
@@ -432,7 +440,7 @@ values). No `unsafe`, no panics on user input.
 ## Open questions
 
 1. **Absform diff scope.** v0.1 ships *presence* (records,
-   callbacks, functions). If a consumer later wants a
+   callbacks, functions). If a caller later wants a
    record-arity-changed delta or function-arity-changed delta
    surfaced separately, that's an extension to `RecordsDiff`
    / `FunctionsPresenceDiff` rather than a new axis. Revisit
@@ -446,23 +454,22 @@ values). No `unsafe`, no panics on user input.
    attribute keys; v0.1 compares the value-vec under each key
    as an ordered sequence (preserving source order). A
    multiset-equal-but-different-order case would surface as a
-   diff today; if real-world consumers want order-insensitive
+   diff today; if real-world callers want order-insensitive
    compare, add a flag.
 4. **Record-field-type comparison.** A `-record(point, {x, y
    :: integer()})` -> `-record(point, {x, y :: float()})`
    change is detected as `reordered: false, added: [], removed:
    []` because field names match. Field-type diff requires a
-   consumer that parses the typed-record-field absform (records
+   caller that parses the typed-record-field absform (records
    compile to a form that `erly-spec` already sees); revisit
-   when a consumer demands it.
+   if a real-world need surfaces.
 5. **Fixture regeneration toolchain.** v0.1 ships hand-curated
    real-fixture pairs with the regen recipe documented in
    `tests/fixtures/README.md`. A `cargo xtask
-   gen-beam-diff-fixtures` automation is deferred --
-   the fixture set is small and stable enough that the manual
-   recipe holds, and the xtask earns its place when a consumer
-   surfaces a need (e.g. a fixture-churn pattern that the
-   manual recipe makes painful).
+   gen-beam-diff-fixtures` automation is deferred: the fixture
+   set is small and stable enough that the manual recipe holds,
+   and the xtask earns its place when a fixture-churn pattern
+   emerges that the manual recipe makes painful.
 
 ## Notes on design choices
 
@@ -483,6 +490,6 @@ Three load-bearing decisions:
 - **Arity-changed exports as remove + add.** Modelling `f/1
   -> f/2` as a special "arity_changed" entry would invite a
   modelling debate (is `f/1 -> f/2` the same function?) that
-  the consumer should answer, not us. Set-difference keeps the
-  representation honest; consumers who want the rename heuristic
+  the caller should answer, not us. Set-difference keeps the
+  representation honest; callers who want the rename heuristic
   apply it themselves.

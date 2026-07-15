@@ -189,8 +189,10 @@ fn decode_charlist(t: &Term) -> Option<String> {
 /// OTP's `Attr` and `CInf` chunks are encoded as proper lists of
 /// `{atom(), Value}` 2-tuples (sometimes the value is itself a list
 /// of forms; we keep it as a single `Term`). Reference:
-/// `lib/stdlib/src/beam_lib.erl::beam_a/2` and
-/// `lib/compiler/src/compile.erl` for how OTP itself emits these.
+/// `lib/stdlib/src/beam_lib.erl::attributes/1` (line 1173,
+/// including the `keysort/2` that this crate deliberately does
+/// not perform) and `lib/compiler/src/compile.erl` for how OTP
+/// itself emits these.
 ///
 /// Non-conforming inputs fail loud with [`BeamDiffError::MalformedProplist`]:
 /// decoders at a format boundary do not coerce unexpected shapes.

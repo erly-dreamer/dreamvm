@@ -192,7 +192,7 @@ fn diff_compile_info(left: &CompiledModule, right: &CompiledModule) -> CompileIn
     // there; both-sides-present + values differ flips the typed
     // *_changed slot. A one-sided presence falls through the raw walk
     // below into `other`, preserving the "key disappeared / appeared"
-    // signal consumers already rely on.
+    // signal callers already rely on.
     if let (Some(ls), Some(rs)) = (&left.compiler_version, &right.compiler_version)
         && ls != rs
     {

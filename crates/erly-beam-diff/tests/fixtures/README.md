@@ -1,7 +1,7 @@
 # erly-beam-diff fixtures
 
 Real `.beam` files used by `tests/realfixture.rs`. Compiled with the
-`mise.toml`-pinned OTP toolchain (currently OTP 28).
+`mise.toml`-pinned OTP toolchain (currently OTP 29).
 
 ## Pairs
 
@@ -18,10 +18,12 @@ Real `.beam` files used by `tests/realfixture.rs`. Compiled with the
 ## v0.1 deferral: OTP-version-bump pair
 
 The scope doc's "same module compiled across two OTP minor versions"
-fixture is deferred to v0.2. v0.1 ships with OTP 28 only on the pinned
+fixture is deferred. v0.1 ships with OTP 29 only on the pinned
 toolchain; introducing a second OTP version into the fixture corpus
 needs either a second `mise` channel or a hand-curated `compile_info`
-rewrite. Recorded in the crate's Open Questions.
+rewrite. Recorded in the crate's Open Questions and tracked in
+`docs/process/backlog.md` under "Multi-toolchain fixture
+regeneration".
 
 ## Source
 

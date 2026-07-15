@@ -78,12 +78,12 @@ pub struct CompiledModule {
 /// by [`crate::diff_modules`].
 ///
 /// Every axis is walked exactly once. Each diff sub-type's "empty"
-/// shape signals "no differences on this axis"; consumers can check
+/// shape signals "no differences on this axis"; callers can check
 /// [`ModuleDiff::is_empty`] for the overall verdict.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleDiff {
     /// Module name comparison. [`ModuleNameDiff::Changed`] is the
-    /// consumer's signal to question its inputs (the diff is rarely
+    /// caller's signal to question its inputs (the diff is rarely
     /// meaningful across genuinely unrelated modules).
     pub module_name: ModuleNameDiff,
     /// Set-difference over [`erly_beam_format::Export`] entries.
@@ -184,7 +184,7 @@ impl ImportsDiff {
 /// Keys unique to one side flow into `added` / `removed`; keys present
 /// on both sides whose value lists differ flow into `changed`. The
 /// `behaviour` / `behavior` keys remain in the attribute diff *and* are
-/// also routed into [`BehavioursDiff`] for ergonomics; consumers
+/// also routed into [`BehavioursDiff`] for ergonomics; callers
 /// should not assume they were filtered out here.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AttributesDiff {
@@ -245,7 +245,7 @@ impl BehavioursDiff {
 }
 
 /// Compile-info proplist diff. Three first-class fields named because
-/// consumers care about them ubiquitously; everything else falls into
+/// callers care about them ubiquitously; everything else falls into
 /// `other` keyed on the proplist atom.
 ///
 /// Each named field is `Some` only when that key's values differ
@@ -281,7 +281,7 @@ impl CompileInfoDiff {
 
 /// Absform-derived presence diff. Surfaces what's *present* on each
 /// side, not what changed in the body. Body-level work (specs, types,
-/// function clauses) belongs in a higher-layer consumer.
+/// function clauses) belongs in a higher-layer caller.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AbsformDiff {
     /// Records added, removed, or whose field list changed.
@@ -340,7 +340,7 @@ pub struct RecordFieldsDiff {
 /// each side, by name + arity.
 ///
 /// Signature changes (`-callback f() -> ok.` -> `-callback f() ->
-/// {ok, term()}.`) belong to a higher-layer spec-diff consumer, not this crate.
+/// {ok, term()}.`) belong to a higher-layer spec-diff caller, not this crate.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CallbacksPresenceDiff {
     /// Callbacks declared on the right but not on the left.

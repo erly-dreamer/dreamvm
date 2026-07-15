@@ -8,7 +8,7 @@
 //!
 //! The crate surfaces the *shape* of a change. It does not decide
 //! whether a change is safe for hot code reload; that classification is
-//! policy for a higher-layer consumer.
+//! policy for a higher-layer caller.
 //!
 //! ## Quick start
 //!
@@ -89,7 +89,7 @@
 //! The crate reports *presence* diffs (a record was added, an export
 //! was removed) rather than *body* diffs (how a function's clauses
 //! changed). Signature, spec, type, and function-body diff belong to
-//! higher-layer consumers. See the `absform` field on [`ModuleDiff`]
+//! higher-layer callers. See the `absform` field on [`ModuleDiff`]
 //! for the boundary.
 
 #![forbid(unsafe_code)]
