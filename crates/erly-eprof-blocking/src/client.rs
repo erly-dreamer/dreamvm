@@ -46,24 +46,24 @@ pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Produce a per-instance temp file path for `eprof:log/1` + `file:read_file/1`.
 ///
-/// eprof writes analysis output to this file; the live wrapper reads it back
+/// eprof writes analysis output to this file; the client reads it back
 /// after `analyze/2` completes and parses the text locally with
 /// `erly_eprof::parse`. The file lives in /tmp, which is writable on all
 /// target platforms.
 ///
 /// The path is per-instance and includes the sanitised peer node name
 /// (e.g. `/tmp/erly_eprof_blocking_eproflivetest@localhost.log`). This
-/// prevents two `EprofClient` sessions connected to different remote nodes that
-/// share the same `/tmp` -- multi-node-on-one-host deployments and the realotp
-/// test setup both qualify -- from colliding: `eprof:log/1` overwrites the
-/// file; a racing `file:read_file/1` in another session would see the other
-/// session's output.
+/// prevents two `EprofClient` sessions connected to different remote
+/// nodes that share the same `/tmp` -- multi-node-on-one-host
+/// deployments qualify -- from colliding: `eprof:log/1` overwrites the
+/// file, so a racing `file:read_file/1` in another session would see
+/// the other session's output.
 ///
-/// The peer node name is known at connection construction time (points (b) and
-/// (c) from the prior design, which actually favour per-peer uniqueness rather
-/// than a fixed name). The sanitiser replaces `/` with `_`; `@` and `.` are
-/// left as-is because they are filesystem-safe on all target platforms and
-/// keep the path human-readable.
+/// The peer node name is known at connection construction time, which
+/// favours per-peer uniqueness over a fixed name. The sanitiser
+/// replaces `/` with `_`; `@` and `.` are left as-is because they are
+/// filesystem-safe on all target platforms and keep the path
+/// human-readable.
 fn eprof_log_path(peer_name: &str) -> String {
     format!(
         "/tmp/erly_eprof_blocking_{}.log",
@@ -94,7 +94,8 @@ fn sanitize_for_path(s: &str) -> String {
 /// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
 /// adds the typed eprof query surface. Generic over the control-plane adapter
-/// so tests can substitute a recording mock; production code uses the default
+/// so a single connection can be shared across BIF families or driven over a
+/// custom transport (TLS, bespoke). Production code uses the default
 /// [`DistConnection`] adapter via [`EprofClient::connect`].
 ///
 /// ## Lifecycle
@@ -160,9 +161,7 @@ impl<A: Adapter> EprofClient<A> {
     /// Bypasses [`EprofClient::connect`] when the consumer already
     /// holds an authenticated `(adapter, rpc, peer_info)` triple: chain
     /// several client constructors on a single connection without
-    /// re-running EPMD lookup + dist handshake. Also the entry point
-    /// tests use to drive the lifecycle through a recording
-    /// `erly_otp_harness::mock::MockAdapter`.
+    /// re-running EPMD lookup + dist handshake.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
@@ -216,10 +215,8 @@ impl<A: Adapter> EprofClient<A> {
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
     /// peer is reachable and the dist control plane is alive.
     ///
-    /// Useful as a no-op sentinel for callers that need to check liveness
-    /// without starting eprof, and as the sentinel for
-    /// `erly_otp_harness::OtpFixture::connect_live_with_retry` in
-    /// realotp tests.
+    /// Useful as a no-op liveness check for callers that need to confirm
+    /// the peer is up without starting eprof.
     ///
     /// Returns the peer's `node()` atom on success.
     pub fn probe(&mut self) -> Result<Atom, EprofClientError> {
@@ -1073,7 +1070,7 @@ mod tests {
         );
     }
 
-    /// `sanitize_for_path` maps the common node-name characters faithfully.
+    /// `sanitize_for_path` maps the common node-name characters.
     #[test]
     fn sanitize_for_path_handles_node_name_characters() {
         // `@` and `.` are left as-is; they are filesystem-safe.

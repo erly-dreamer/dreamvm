@@ -1,4 +1,4 @@
-//! Error type for the live eprof wrapper.
+//! Error type for the eprof blocking client.
 
 use std::error::Error as StdError;
 
@@ -19,8 +19,9 @@ pub enum EprofClientError {
 
     /// Mid-call control-plane error from the underlying [`Adapter`].
     /// For the default [`DistConnection`] adapter this wraps a
-    /// [`DistBlockingError`]; tests may surface their mock's own error
-    /// type through the same variant.
+    /// [`DistBlockingError`]; a custom adapter surfaces its own error
+    /// type through the same variant, which is why the source is held
+    /// as a boxed trait object.
     ///
     /// [`Adapter`]: crate::Adapter
     /// [`DistConnection`]: erly_erldist_blocking::DistConnection

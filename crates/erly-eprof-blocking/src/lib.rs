@@ -1,14 +1,11 @@
-//! Drive OTP's call-time profiler (`eprof`) against a remote BEAM node
-//! over the Erlang distribution protocol, with typed replies.
+//! Blocking client for OTP's call-time profiler (`eprof`).
 //!
-//! [`EprofClient::sample`] runs a controlled measurement window (start
-//! the gen_server, log to file, start_profiling, sleep remotely,
-//! stop_profiling, analyze, read the file, parse) and returns an
-//! [`EprofAnalysis`]. For longer or interactive profiling passes, the
-//! fine-grained controls ([`EprofClient::start`],
-//! [`EprofClient::start_profiling`], [`EprofClient::stop_profiling`],
-//! [`EprofClient::analyze`], [`EprofClient::stop`]) are available
-//! individually.
+//! Connects to a remote BEAM node over the Erlang distribution
+//! protocol and drives the profiling lifecycle with typed replies.
+//! Owns the dist connection; each method is a synchronous round-trip.
+//! [`EprofClient::sample`] runs a complete measurement window in one
+//! call; the fine-grained controls cover interactive or longer
+//! sessions.
 //!
 //! ## Quick start
 //!
@@ -51,14 +48,14 @@
 //! runtime with `erlang:trace_pattern(_, _, [call_time])` and
 //! accumulates per-function call counts and accrued time, then formats
 //! the result as a text table via `eprof:analyze/1,2`. This crate
-//! drives the full profiling lifecycle over a dist connection: it
-//! starts the gen_server, installs traces on a rootset of processes,
-//! opens a measurement window, stops tracing, runs `analyze`, reads
-//! the resulting text back over RPC, and parses it locally via
+//! drives the full lifecycle over a dist connection: it starts the
+//! gen_server, installs traces on a rootset of processes, opens a
+//! measurement window, stops tracing, runs `analyze`, reads the
+//! resulting text back over RPC, and parses it locally via
 //! [`erly_eprof::parse`] into typed rows.
 //!
-//! If you are coming from the BEAM side: this is the Rust equivalent of
-//! driving `eprof:start/0`, `eprof:log/1`, `eprof:start_profiling/2`,
+//! If you are coming from the BEAM side: this is the Rust equivalent
+//! of driving `eprof:start/0`, `eprof:log/1`, `eprof:start_profiling/2`,
 //! `eprof:stop_profiling/0`, and `eprof:analyze/2` from an Erlang shell
 //! over `rpc:call/4`, except the analysis comes back as an
 //! [`EprofAnalysis`] value rather than text on stdout.
