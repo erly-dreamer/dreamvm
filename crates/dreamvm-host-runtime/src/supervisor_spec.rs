@@ -38,7 +38,6 @@ use erly_symbols::Atom;
 use thiserror::Error;
 use tokio::runtime::Handle;
 
-use crate::HibernateAfter;
 use crate::gen_server_host::spawn_gen_server;
 use crate::gen_supervisor_host::{
     ChildFactory, DynamicChildLowerer, StartedChild, StartedSupervisor, SupervisedChildSpec,
@@ -47,6 +46,7 @@ use crate::gen_supervisor_host::{
 use crate::node::{SpawnError, map_spawn_error, registered_name_collision};
 use crate::process_tier::{ProcessSpec, SupervisedProcessHome, ThreadTierPool};
 use crate::typed_gen_server::{TypedGenServer, TypedHibernate};
+use crate::{Hibernate, HibernateAfter};
 
 type RuntimeChildFactory = Arc<dyn Fn(&Handle, Arc<ThreadTierPool>) -> ChildFactory + Send + Sync>;
 
@@ -376,6 +376,75 @@ impl Child {
                 spawn_gen_server::<G>(sched, name.clone(), init_args.clone(), &rt)
                     .map_err(|e| -> ChildSpawnError { Box::new(e) })
                     .map(StartedChild::ready)
+            });
+            factory
+        });
+        Self {
+            spec: default_child_spec(name, ChildType::Worker),
+            source: ChildSource::Native(start),
+        }
+    }
+
+    /// An anonymous hibernating native Rust `gen_server` child.
+    ///
+    /// `id` names the child inside the supervisor; it does not register the
+    /// process. `G::init` runs for the initial start and every restart, and
+    /// `hibernate_after` controls idle compaction for each instance.
+    pub fn hibernating_gen_server<G: Hibernate>(
+        id: Atom,
+        init_args: EtfTerm,
+        hibernate_after: HibernateAfter,
+    ) -> Self {
+        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool| {
+            let init_args = init_args.clone();
+            let rt = rt.clone();
+            let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
+                crate::gen_server_host::spawn_anonymous_hibernating_gen_server::<G>(
+                    sched,
+                    init_args.clone(),
+                    &rt,
+                    hibernate_after,
+                )
+                .map_err(|e| -> ChildSpawnError { Box::new(e) })
+                .map(StartedChild::ready)
+            });
+            factory
+        });
+        Self {
+            spec: default_child_spec(id, ChildType::Worker),
+            source: ChildSource::Native(start),
+        }
+    }
+
+    /// A hibernating native Rust `gen_server` child registered under `name`.
+    ///
+    /// The registered name is also used as the supervisor child id. Use
+    /// [`Child::id`] when those identities should differ. `G::init` runs for
+    /// the initial start and every restart, and `hibernate_after` controls idle
+    /// compaction for each instance.
+    pub fn named_hibernating_gen_server<G: Hibernate>(
+        name: Atom,
+        init_args: EtfTerm,
+        hibernate_after: HibernateAfter,
+    ) -> Self {
+        let reg_name = name.clone();
+        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool| {
+            let name = reg_name.clone();
+            let init_args = init_args.clone();
+            let rt = rt.clone();
+            let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
+                if let Some(error) = registered_name_collision(sched, &name) {
+                    return Err(Box::new(error));
+                }
+                crate::gen_server_host::spawn_hibernating_gen_server::<G>(
+                    sched,
+                    name.clone(),
+                    init_args.clone(),
+                    &rt,
+                    hibernate_after,
+                )
+                .map_err(|e| -> ChildSpawnError { Box::new(e) })
+                .map(StartedChild::ready)
             });
             factory
         });

@@ -421,9 +421,9 @@ pub mod process {
     //! [`Child::typed_gen_server`] accepts a factory that returns fresh service
     //! state for the initial process and every restart. Its `named_*` counterpart
     //! registers each replacement under the same name; `.id(...)` keeps the
-    //! supervisor child id independent when needed. Hibernation-capable typed
-    //! services have matching constructors. [`Child::process`] asks for a fresh
-    //! `ProcessSpec` because each spec owns an `FnOnce` body.
+    //! supervisor child id independent when needed. Hibernation-capable raw and
+    //! typed services have matching constructors. [`Child::process`] asks for
+    //! a fresh `ProcessSpec` because each spec owns an `FnOnce` body.
     //! [`SupervisorStrategy`] selects
     //! `one_for_one`, `one_for_all`, or `rest_for_one`; restart type, shutdown
     //! policy, intensity, and nested supervisors use the ordinary OTP

@@ -63,10 +63,12 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use sdk::codec::TermBuilder;
     use sdk::process::{
-        CallError, Child, HibernateAfter, NodeDestError, RegisteredNameOwner, SpawnError,
-        SpecError, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
-        SupervisorSpec, SupervisorStartError, TypedHibernate,
+        CallError, CallReply, CastReply, Child, EtfTerm, GenCallEnvelope, GenServer, Hibernate,
+        HibernateAfter, InfoReply, NodeDestError, RegisteredNameOwner, SpawnError, SpecError,
+        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle, SupervisorSpec,
+        SupervisorStartError, TypedHibernate,
     };
 
     use super::*;
@@ -145,6 +147,68 @@ mod tests {
                 resumes: dormant.resumes,
             })
         }
+    }
+
+    static RAW_HIBERNATIONS: AtomicUsize = AtomicUsize::new(0);
+    static RAW_RESUMES: AtomicUsize = AtomicUsize::new(0);
+
+    struct RawHibernatingCounter;
+
+    impl GenServer for RawHibernatingCounter {
+        type State = i64;
+
+        fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
+            match args {
+                EtfTerm::SmallInteger(value) => Ok(i64::from(value)),
+                EtfTerm::Integer(value) => Ok(i64::from(value)),
+                other => Err(other),
+            }
+        }
+
+        fn handle_call(
+            state: Self::State,
+            _request: GenCallEnvelope,
+        ) -> CallReply<Self::State> {
+            let next = state + 1;
+            CallReply::Reply {
+                reply_term: EtfTerm::Integer(i32::try_from(next).expect("test value fits in ETF")),
+                state: next,
+            }
+        }
+
+        fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+
+        fn handle_info(state: Self::State, _message: EtfTerm) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    impl Hibernate for RawHibernatingCounter {
+        type Dormant = i64;
+
+        fn hibernate(state: Self::State) -> Self::Dormant {
+            RAW_HIBERNATIONS.fetch_add(1, Ordering::SeqCst);
+            state
+        }
+
+        fn resume(dormant: Self::Dormant) -> Result<Self::State, EtfTerm> {
+            RAW_RESUMES.fetch_add(1, Ordering::SeqCst);
+            Ok(dormant)
+        }
+    }
+
+    struct RawIncrement;
+
+    impl Encode for RawIncrement {
+        fn encode(&self, builder: &mut TermBuilder) {
+            atom("increment").encode(builder);
+        }
+    }
+
+    impl Request for RawIncrement {
+        type Reply = i64;
     }
 
     fn running_child(supervisor: &SupervisorHandle, id: &Atom) -> ProcessHandle {
@@ -355,6 +419,49 @@ mod tests {
             Pong { sequence: 9 }
         );
         assert_eq!(resumes.load(Ordering::SeqCst), 1);
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn supervised_raw_services_keep_their_hibernation_policy() {
+        RAW_HIBERNATIONS.store(0, Ordering::SeqCst);
+        RAW_RESUMES.store(0, Ordering::SeqCst);
+
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+        let node = vm.node().clone();
+        let anonymous_id = atom("raw_sleeping_counter_slot");
+        let named = atom("raw_named_counter");
+        let supervisor = node
+            .spawn_supervisor_blocking(SupervisorSpec::new().children([
+                Child::hibernating_gen_server::<RawHibernatingCounter>(
+                    anonymous_id.clone(),
+                    EtfTerm::SmallInteger(0),
+                    HibernateAfter::After(Duration::from_millis(10)),
+                ),
+                Child::named_hibernating_gen_server::<RawHibernatingCounter>(
+                    named.clone(),
+                    EtfTerm::SmallInteger(40),
+                    HibernateAfter::Never,
+                ),
+            ]))
+            .expect("start raw hibernating children");
+
+        wait_until(Duration::from_secs(1), || {
+            RAW_HIBERNATIONS.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(
+            running_child(&supervisor, &anonymous_id)
+                .call_blocking(RawIncrement, Duration::from_secs(1))
+                .expect("wake and call the anonymous child"),
+            1
+        );
+        assert_eq!(RAW_RESUMES.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            node.call_blocking(named, RawIncrement, Duration::from_secs(1))
+                .expect("call the named child through the registry"),
+            41
+        );
 
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }

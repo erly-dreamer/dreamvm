@@ -268,6 +268,9 @@ them for the initial start and every restart, giving each typed service fresh
 Rust state and each process home a fresh `ProcessSpec` and `FnOnce` body.
 `Child::hibernating_typed_gen_server` and its named counterpart carry the same
 factory contract plus a `HibernateAfter` policy into every replacement.
+Raw `Hibernate` children use `Child::hibernating_gen_server` and its named
+counterpart; `G::init` creates fresh working state for every replacement and
+the idle policy follows the replacement.
 Application code starts these trees through `Node::spawn_supervisor`; scheduler
 borrows and erased child factories remain private lowering details. The public
 child constructors cover raw and typed gen_servers, process homes, and nested

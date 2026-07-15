@@ -168,7 +168,9 @@ after an idle deadline or directly from a callback with
 resumes the working state before dispatch. Rust supervision offers the same
 choice through `Child::hibernating_typed_gen_server` and
 `Child::named_hibernating_typed_gen_server`; their factory and registration
-semantics match the ordinary typed constructors.
+semantics match the ordinary typed constructors. Raw `Hibernate` services use
+`Child::hibernating_gen_server` or `Child::named_hibernating_gen_server`, with
+the same idle policy as their direct `Node` spawn methods.
 
 Use `ProcessSpec` instead when the process is better expressed as an async,
 blocking-thread, or scheduler-fiber receive loop. Implement `GenServer` from

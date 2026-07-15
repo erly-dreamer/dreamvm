@@ -150,6 +150,11 @@ four constructors invoke the factory for the first child and every restart.
 Factories run briefly on a VM scheduler thread, so use them to assemble state
 from ready values rather than to wait on network or filesystem work.
 
+For a raw `GenServer` that implements `Hibernate`, use
+`Child::hibernating_gen_server` or `Child::named_hibernating_gen_server`.
+Those constructors run `G::init` for every replacement and preserve the same
+`HibernateAfter` policy across restarts.
+
 ## Supervise a restartable process home
 
 A supervisor child is a factory, not one `ProcessSpec`. Each restart needs a

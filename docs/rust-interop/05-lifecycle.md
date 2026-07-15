@@ -247,7 +247,9 @@ every replacement receive fresh service state. Its named counterpart registers
 each replacement under the same name. `Child::process` similarly asks for a
 fresh `ProcessSpec` because every process-home restart needs a new `FnOnce`
 body. The hibernating typed constructors add a `HibernateAfter` policy without
-changing that factory contract.
+changing that factory contract. Raw services that implement `Hibernate` use
+`Child::hibernating_gen_server` or `Child::named_hibernating_gen_server`; their
+`G::init` callback runs again for each replacement.
 
 `SupervisorStrategy` offers the named-child `OneForOne`, `OneForAll`, and
 `RestForOne` strategies. Group strategies stop affected siblings in reverse
