@@ -1,6 +1,6 @@
-//! Core pool implementation: thread-per-peer per ADR 0030.
+//! Core pool implementation: thread-per-peer.
 //!
-//! One worker thread per peer. Each worker blocks in `adapter.poll(LONG_TIMEOUT)`
+//! One worker thread per peer. Each worker blocks in `adapter.poll(WORKER_POLL_TIMEOUT)`
 //! and wakes on I/O or an explicit `waker.wake()` call via the coordinator.
 //! Commands flow via a per-peer crossbeam_channel cmd channel; lifecycle events
 //! flow back via a shared unbounded event channel.
@@ -13,9 +13,9 @@
 //! coordinator stores a `Receiver<A::Waker>` in `PeerHandle`; the first call
 //! to `with_peer` or `fan_out` on an Up peer calls `waker_rx.try_recv()` to
 //! materialise the waker and caches it. Until the waker is cached,
-//! `cmd_tx.send(cmd)` alone suffices -- the worker drains cmds after every
-//! `poll()` return, so a cmd sent without a concurrent wake is picked up at the
-//! next poll timeout (at most `WORKER_POLL_TIMEOUT`). In practice, the waker
+//! `cmd_tx.send(cmd)` alone suffices: the worker drains commands after every
+//! `poll()` return, so a command sent without a concurrent wake is picked up at
+//! the next poll timeout (at most `WORKER_POLL_TIMEOUT`). In practice the waker
 //! arrives almost immediately after `PeerUp`, so the first `with_peer` call
 //! always has it cached.
 
@@ -43,13 +43,13 @@ use crate::types::{
 /// How long the worker blocks in `adapter.poll` before returning to drain
 /// commands.
 ///
-/// `DistConnection::poll` (and its TLS sibling) now use `select(2)` over
-/// the socket and the wakeup pipe (ADR 0030). A `waker.wake()` call writes
-/// to the pipe, causing `select` to return immediately. For those adapters
-/// this constant is a safety-net ceiling, not a latency bound: the worker
-/// returns promptly on `wake()` under any normal load.
+/// `DistConnection::poll` (and its TLS sibling) use `select(2)` over the
+/// socket and the wakeup pipe. A `waker.wake()` call writes to the pipe,
+/// causing `select` to return immediately. For those adapters this constant
+/// is a safety-net ceiling, not a latency bound: the worker returns promptly
+/// on `wake()` under any normal load.
 ///
-/// Kept at 100 ms (the previous value) because:
+/// Kept at 100 ms because:
 /// - The pool's mock-adapter tests use `MockWaker`, a no-op, so the worker
 ///   actually sleeps for the full timeout on each idle poll cycle. Bumping
 ///   this above ~100 ms would proportionally slow those tests.
@@ -508,16 +508,14 @@ type ProbeFn<A> = Arc<dyn Fn(&mut A) -> Result<(), ConnectError> + Send + Sync +
 // The Pool coordinator
 // ---------------------------------------------------------------------------
 
-/// A connection pool for `erly-erldist` adapters, keyed by [`NodeName`].
+/// A connection pool for [`Adapter`]s, keyed by `NodeName`.
 ///
-/// Thread-per-peer per ADR 0030. Workers self-drive: each blocks in
-/// `adapter.poll(LONG_TIMEOUT)` and wakes on I/O or `waker.wake()`.
-/// Consumers use `with_peer` for per-peer operations and `fan_out` for
-/// parallel fleet-wide operations.
+/// Each peer runs on its own OS thread that blocks in `adapter.poll` and
+/// wakes on I/O or an explicit `waker.wake()`. Use [`Pool::with_peer`] for
+/// per-peer operations and [`Pool::fan_out`] for parallel fleet-wide
+/// operations.
 ///
 /// `Pool<A>: Send` when `A: Adapter + Send + 'static`.
-///
-/// See `docs/crates/erly-dist-pool-blocking.md` for scope and design.
 pub struct Pool<A: Adapter + Send + 'static> {
     config: PoolConfig,
     connector: ConnectorFn<A>,
@@ -536,13 +534,14 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     ///
     /// `local_caller` is the local identity used to construct per-peer
     /// [`erly_rpc::Rpc`] state machines on worker threads. Construct it via
-    /// [`erly_rpc::LocalCaller::try_from_raw`] or from a `HandshakeIdentity`.
+    /// [`erly_rpc::LocalCaller::try_from_raw`].
     ///
-    /// # The connector must return a *live* connection
-    ///
-    /// The pool treats any `Ok(adapter)` as immediately usable. See
-    /// [`with_liveness_probe`](Pool::with_liveness_probe) for the enforced
-    /// form of this contract.
+    /// The connector is called on every (re)connect attempt for every peer.
+    /// The pool treats any `Ok(adapter)` as immediately usable: if a freshly
+    /// opened connection may not yet be serviced (handshake complete but the
+    /// peer not yet answering), attach a check via
+    /// [`Pool::with_liveness_probe`] and the pool will run it before
+    /// declaring the peer `Up`.
     pub fn with_connector<F>(config: PoolConfig, local_caller: LocalCaller, connector: F) -> Self
     where
         F: Fn(&NodeName) -> Result<A, ConnectError> + Send + Sync + 'static,
@@ -565,9 +564,10 @@ impl<A: Adapter + Send + 'static> Pool<A> {
     /// Attach a liveness probe run on every freshly-connected adapter before
     /// the pool declares the peer `Up`.
     ///
-    /// This is the enforced form of the `with_connector` "must return a live
-    /// connection" contract. The connector establishes the connection; the probe
-    /// answers "is it actually being serviced?"
+    /// The probe answers "is this connection actually being serviced?" after
+    /// the connector has established it. A probe that returns `Err` is treated
+    /// as a connection failure and routed through the configured
+    /// [`ReconnectPolicy`].
     pub fn with_liveness_probe<P>(mut self, probe: P) -> Self
     where
         P: Fn(&mut A) -> Result<(), ConnectError> + Send + Sync + 'static,
@@ -925,10 +925,9 @@ impl<A: Adapter + Send + 'static> Pool<A> {
 
     /// Drain lifecycle events from all worker threads.
     ///
-    /// Processes all pending `WorkerEvent`s from the internal channel (blocking
-    /// up to `timeout` for the first one if the queue is empty), then returns
-    /// buffered `PoolEvent`s. Pass `Duration::ZERO` for a pure non-blocking
-    /// drain.
+    /// Blocks up to `timeout` for the first event if none is queued, then
+    /// drains the rest non-blocking. Returns the buffered [`PoolEvent`]s.
+    /// Pass `Duration::ZERO` for a pure non-blocking drain.
     pub fn poll_events(&mut self, timeout: Duration) -> Vec<PoolEvent> {
         self.drain_worker_events(timeout);
         self.drain_events()
