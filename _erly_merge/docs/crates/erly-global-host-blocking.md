@@ -29,11 +29,15 @@ have a home. There is no per-call shim today.
 
 ## Surface
 
-`pub use erly_global_host_core::{GlobalHost, GlobalHostError};` -- the full
+`pub use erly_global_host_core::GlobalHost;` re-exports the full
 substrate-generic surface (`new`, `new_allowing_multi_name`, `register_name`,
 `unregister_name`, `whereis_name`, `send`, `registered_names`,
-`registered_count`). For callers, `S = erly_node_blocking::Node`, so
-`GlobalHostError<NodeError>` is what the error path surfaces.
+`registered_count`). `GlobalHostError` is a type alias specialising the
+core's generic error to the blocking node's substrate:
+`pub type GlobalHostError = CoreError<erly_node_blocking::NodeError>;`
+(where `CoreError` is the re-exported
+`erly_global_host_core::GlobalHostError`). For callers,
+`S = erly_node_blocking::Node`.
 
 See `docs/crates/erly-global-host-core.md` for full scope (names,
 liveness-gated register / whereis, idempotent unregister, local/remote send
@@ -43,21 +47,22 @@ routing, multi-name opt-in, OTP references).
 
 All deferred and out-of-domain items live on `erly-global-host-core`:
 
-#### Deferred (with engineering reason)
-
-- Cluster-wide lock-set protocol (substantial engineering cost; trigger:
-  cluster-wide caller).
-- `global:register_name/3` with resolve function (follows from cluster
-  deferral).
-- `global:trans/3,4` (requires lock-set protocol).
-- Monitor-based departure detection (follows from cluster deferral).
-
-#### Out of domain
+### Out of domain
 
 - `global:send/3` with resolver (function-dispatch indirection layer, not
   local-registry state).
 - Thread ownership (this bridge is a re-export; thread concerns are the
   caller's).
+
+### Deferred (with engineering reason)
+
+- Cluster-wide lock-set protocol (substantial engineering cost; four
+  subsystems, none landed).
+- `global:register_name/3` with resolve function (blocked on cluster-wide
+  lock-set protocol).
+- `global:trans/3,4` (requires lock-set protocol).
+- Monitor-based departure detection (blocked on cluster-wide protocol,
+  which brings the monitoring infrastructure).
 
 This bridge declares no additional scope beyond the core.
 
