@@ -15,9 +15,7 @@
 //! use erly_trace_events::{TraceEvent, TraceEventKind};
 //! use std::str::FromStr;
 //!
-//! // Build the wire shape `{trace, Pid, call, {M, F, A}}`, encode it
-//! // to ETF bytes with the 131 version prefix, and decode the bytes
-//! // back as a typed trace event.
+//! // Build the wire shape `{trace, Pid, call, {M, F, A}}`.
 //! let pid = Pid::new(Atom::from_str("nonode@nohost").unwrap(), 1, 0, 1);
 //! let term = Term::Tuple(vec![
 //!     Term::Atom(Atom::known("trace")),
@@ -29,8 +27,12 @@
 //!         Term::SmallInteger(1),
 //!     ]),
 //! ]);
+//!
+//! // Encode with the 131 version prefix and decode back as a typed event.
 //! let bytes = encode_with_prefix(&term);
 //! let event = erly_trace_events::decode_event(&bytes).unwrap();
+//!
+//! // The call event lifts the MFA into a typed field.
 //! match event {
 //!     TraceEvent::Trace(msg) => match msg.event {
 //!         TraceEventKind::Call { mfa, .. } => {
