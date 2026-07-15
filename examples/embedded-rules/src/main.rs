@@ -2,6 +2,10 @@ use std::io;
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
+use dreamvm_native::embed::{
+    ApplicationBundle, ApplicationBundleError, EmbeddedApplication, RuntimeBundle,
+};
+use dreamvm_native::imports::beam_module;
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]

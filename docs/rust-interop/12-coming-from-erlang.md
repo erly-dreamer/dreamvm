@@ -60,6 +60,7 @@ The Rust crate registers a native child type in the executable:
 
 ```rust
 use dreamvm_native::prelude::*;
+use dreamvm_native::process::{EtfTerm, register_native_typed_gen_server};
 
 struct Counter {
     value: i64,

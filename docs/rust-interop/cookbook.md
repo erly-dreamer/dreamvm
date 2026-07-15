@@ -1,9 +1,11 @@
 # Rust process recipes
 
 These small patterns cover mailbox work that appears in many native services.
-They assume `use dreamvm_native::prelude::*;` and a running `Dream`. Start with
-[Coming from Rust](11-coming-from-rust.md) if the process homes or typed message
-codec are new to you.
+They assume `use dreamvm_native::prelude::*;` and a running `Dream`. Recipes
+that need mailbox internals, fiber deadlines, or supervision policy import
+those specialist names from `messaging` or `process`. Start with [Coming from
+Rust](11-coming-from-rust.md) if the process homes or typed message codec are
+new to you.
 
 ## Keep a message for the next protocol phase
 
@@ -13,6 +15,7 @@ next phase and classify them later:
 
 ```rust,ignore
 use std::collections::VecDeque;
+use dreamvm_native::messaging::{OffHeapTerm, classify};
 
 let mut later = VecDeque::<OffHeapTerm>::new();
 
@@ -45,6 +48,8 @@ Fibers can avoid a manual stash when waiting for one of several known reply,
 monitor, or timer references:
 
 ```rust,ignore
+use dreamvm_native::process::Deadline;
+
 let delivery = fiber.recv_refs::<Command>(&pending_refs, Deadline::ms(500))?;
 ```
 
@@ -58,6 +63,8 @@ useful after an explicit stop command when the service promises to finish work
 that has already reached its mailbox:
 
 ```rust,ignore
+use dreamvm_native::process::TryRecvError;
+
 loop {
     match ctx.try_recv::<Command>() {
         Ok(delivery) => finish_queued(delivery),
@@ -118,6 +125,8 @@ A supervisor child is a factory, not one `ProcessSpec`. Each restart needs a
 fresh process body because the body closure is consumed when it starts:
 
 ```rust,ignore
+use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
+
 let worker = Child::process(Atom::known("worker"), || {
     ProcessSpec::async_task(Atom::known("worker"), |mut ctx| async move {
         while let Some(delivery) = ctx.recv::<Command>().await {

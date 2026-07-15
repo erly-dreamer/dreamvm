@@ -8,6 +8,10 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use dreamvm_native::prelude::*;
+use dreamvm_native::process::{
+    Child, RestartType, Shutdown, SpecError, SupervisorChildStartError, SupervisorSpec,
+    SupervisorStartError, SupervisorStrategy,
+};
 
 #[derive(Clone, Decode, Encode, Request)]
 #[reply(bool)]

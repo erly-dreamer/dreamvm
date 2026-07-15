@@ -1,6 +1,9 @@
 //! BEAM-callable functions backed by a shared Rust resource.
 
-use dreamvm_native::prelude::*;
+use dreamvm_native::bif::{EnvOps, Exception, Term, bif};
+use dreamvm_native::config::{AppEnvError, app_env};
+use dreamvm_native::process::Atom;
+use dreamvm_native::resources::{Resource, resource};
 
 #[app_env("native_extension_demo")]
 mod config {

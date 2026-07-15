@@ -1,6 +1,7 @@
 //! Typed Rust counter called by the Gleam half of the example.
 
 use dreamvm_native::prelude::*;
+use dreamvm_native::process::{EtfTerm, register_native_typed_gen_server};
 
 /// The Gleam tuple `{increment, By}`.
 #[derive(Clone, Decode, Encode, Request)]

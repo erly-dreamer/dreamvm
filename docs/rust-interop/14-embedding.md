@@ -110,6 +110,7 @@ for generated rules, test protocols, and other source that does not need
 ```rust,no_run
 use std::time::Duration;
 use dreamvm_native::prelude::*;
+use dreamvm_native::process::CompileError;
 
 const SOURCE: &str = r#"
 -module(example_rules).
@@ -194,6 +195,7 @@ bundles share immutable archive bytes.
 
 ```rust,no_run
 use dreamvm_native::prelude::*;
+use dreamvm_native::embed::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
 
 fn config(
     otp_zip: &'static [u8],
@@ -243,6 +245,7 @@ not inherit the host environment:
 
 ```rust
 use dreamvm_native::prelude::*;
+use dreamvm_native::embed::{BeamEnvironment, BeamEnvironmentError};
 
 let environment = BeamEnvironment::from_pairs([
     ("APP_MODE", "test"),
@@ -392,6 +395,7 @@ in-process full mesh explicitly:
 
 ```rust,no_run
 use dreamvm_native::prelude::*;
+use dreamvm_native::embed::{LocalCluster, LocalClusterConfig};
 
 let cluster = LocalCluster::start_blocking(
     LocalClusterConfig::new("development-cookie")

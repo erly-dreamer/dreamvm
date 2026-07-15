@@ -51,13 +51,26 @@ a consumer where another dependency enables `beam`.
 
 ## Public API layout
 
-Most application modules begin with:
+Modules that define typed protocols, services, or receive-loop processes can
+begin with the small application prelude:
 
 ```rust
 use dreamvm_native::prelude::*;
 ```
 
-The named modules group the same API by purpose:
+The prelude intentionally contains only the common vocabulary for those paths.
+Named modules expose the complete API by purpose:
+
+- protocol derives and the `Bytes` binary and `OwnedTerm` dynamic-value escape
+  hatches used by the checked examples;
+- typed service callbacks and receive-loop process bodies;
+- canonical process identity and the `Node` / `ProcessHandle` host handles; and
+- embedded VM startup and shutdown.
+
+Bundle assembly, BIF authoring, typed imports, resources, distribution,
+supervision policy, raw ETF callbacks, and detailed error matching use their
+named module. This boundary follows the maintained examples and external SDK
+consumer; it is not a requirement that every public item be glob-importable.
 
 - `codec` converts Rust values to and from BEAM terms. It owns the `Encode`,
   `Decode`, and `DecodeRef` facade paths and their derive macros.
@@ -120,8 +133,9 @@ envelopes, or system messages; it still starts through
 - Public macros generate dependency paths through the facade's hidden
   `__private` module. A consumer does not need direct dependencies on the
   implementation crates, even when it renames `dreamvm-native`.
-- The prelude contains the public items from every non-internal facade module.
-  The surface-inventory check rejects missing or unclassified exports.
+- The prelude is a curated subset of the public facade. Every prelude item has
+  one named-module home; the surface inventory rejects unowned entries and
+  lists both the curated prelude and complete module surface.
 - A `ProcessHandle` stays attached to the VM that created it. Its canonical pid
   still encodes as an ordinary BEAM pid, but another VM's `Node` rejects the
   handle before delivery.
@@ -157,8 +171,8 @@ just gate
 
 The relevant checks include:
 
-- `cargo xtask surface-inventory`, which verifies module stability tags and
-  prelude coverage;
+- `cargo xtask surface-inventory`, which verifies module stability tags,
+  complete named-module coverage, and prelude ownership;
 - `cargo xtask check-sdk-consumer`, which builds external-shaped default,
   native-only, renamed-dependency, and feature-unified consumers;
 - the `dreamvm-native` tests and benchmark smoke; and

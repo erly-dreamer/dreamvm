@@ -31,7 +31,7 @@
 //! facade:
 //!
 //! ```rust,ignore
-//! use dreamvm_native::prelude::*;
+//! use dreamvm_native::embed::{ApplicationBundle, EmbeddedApplication};
 //!
 //! let application = EmbeddedApplication::from_zip_bytes(
 //!     "my_app",

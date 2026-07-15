@@ -2,6 +2,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
+use dreamvm_native::process::{
+    Child, Deadline, RestartType, SpawnProcessError, SupervisorSpec,
+};
 
 #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
 #[term(tuple)]

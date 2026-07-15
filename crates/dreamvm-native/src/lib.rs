@@ -1,9 +1,11 @@
 //! The public Rust SDK for running Rust code as part of a DREAM node.
 //!
 //! Add this crate as the runtime dependency for a Rust service. [`prelude`]
-//! provides the codec, messaging, process, embedding, resource, and
-//! introspection APIs. BEAM-capable builds also expose BIF authoring, typed
-//! imports, application configuration, NIF interception, and runtime bundles.
+//! provides the common typed protocol, service, receive-loop, and embedding
+//! vocabulary. Named modules expose the complete facade, including resources,
+//! introspection, supervision policy, raw ETF callbacks, and, in BEAM-capable
+//! builds, BIF authoring, typed imports, application configuration, NIF
+//! interception, and runtime bundles.
 //!
 //! Start with [`DreamConfig::new`](crate::embed::DreamConfig::new) when the
 //! application needs only native Rust processes:
@@ -265,7 +267,9 @@ pub mod bif {
     //! trailing [`CancelToken`].
     //!
     //! ```
-    //! use dreamvm_native::prelude::*;
+    //! use dreamvm_native::bif::{CancelToken, Term, bif};
+    //! use dreamvm_native::codec::Bytes;
+    //! use dreamvm_native::process::Atom;
     //!
     //! #[bif(module = "Elixir.MyApp.Native", name = "increment", arity = 1, cost = 1)]
     //! fn increment(value: u64) -> u64 {
@@ -435,6 +439,7 @@ pub mod process {
     //! # #[cfg(feature = "beam")]
     //! # mod example {
     //! use dreamvm_native::prelude::*;
+    //! use dreamvm_native::process::{EtfTerm, register_native_typed_gen_server};
     //!
     //! struct Pool;
     //!
@@ -535,7 +540,9 @@ pub mod config {
     //! environment; it does not cache values.
     //!
     //! ```
-    //! use dreamvm_native::prelude::*;
+    //! use dreamvm_native::bif::{EnvOps, Exception, Term, bif};
+    //! use dreamvm_native::config::{AppEnvError, app_env};
+    //! use dreamvm_native::process::Atom;
     //!
     //! #[app_env("my_app")]
     //! mod config {
@@ -600,69 +607,16 @@ pub mod introspection {
 
 /// The application prelude: `use dreamvm_native::prelude::*;`.
 ///
-/// Import this at the top of an application module to reach the public codec,
-/// messaging, process, embedding, resource, and introspection APIs. With the
-/// `beam` feature it also includes BIF authoring, call environments, typed
-/// imports, application configuration, interception, runtime bundles, and
-/// native child registration.
-///
-/// Runtime plumbing and hidden macro support are intentionally excluded.
+/// This is the small common path for defining typed protocols and services,
+/// running receive-loop processes, and embedding a VM. More specialized APIs
+/// remain available through `bif`, [`embed`], `imports`, [`process`],
+/// [`resources`], and the other named modules.
 pub mod prelude {
-    #[cfg(feature = "beam")]
-    pub use crate::bif::{
-        CancelToken, EnvOps, Exception, NativeOutcome, ReprView, Term, bif, decode_arg,
-        encode_return,
-    };
-    pub use crate::codec::{
-        BeamException, BigInt, Bytes, ConvError, ConvErrorKind, Decode, DecodeRef, Encode,
-        ExceptionClass, Inspect, IoData, OwnedTerm, TermBuilder, TermRef,
-    };
-    #[cfg(feature = "beam")]
-    pub use crate::config::{AppEnvError, AppEnvLookupError, app_env};
-    #[cfg(feature = "beam")]
-    pub use crate::embed::{
-        ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
-        BootError, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError, Dream,
-        DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
-        RuntimeProfile, ShutdownOutcome,
-    };
-    #[cfg(not(feature = "beam"))]
-    pub use crate::embed::{BootError, Dream, DreamConfig, ShutdownOutcome};
-    #[cfg(feature = "beam")]
-    pub use crate::embed::{
-        DreamConfigNodeExt, EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError,
-        NamedNodeBootError, NamedNodeConfig,
-    };
-    #[cfg(feature = "beam")]
-    pub use crate::env::{BifEnv, Env, NoSuspend};
-    #[cfg(feature = "beam")]
-    pub use crate::imports::{EnvImportHost, ImportError, beam_module};
-    #[cfg(feature = "beam")]
-    pub use crate::interception::register_nif_interception;
-    pub use crate::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
-    pub use crate::messaging::{
-        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ProcessEffectError, ProcessMonitor,
-        ReplyError, ReplyScopeError, ReplyTo, Request, classify,
-    };
+    pub use crate::codec::{Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
+    pub use crate::embed::{Dream, DreamConfig, ShutdownOutcome};
+    pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{
-        AsyncCtx, Atom, AtomError, AtomTableError, AutoShutdown, CallError, CallReply, CastReply,
-        Child, ChildType, ContinueReply, Deadline, EtfTerm, EvalDispatchError, ExitReason,
-        ExitReasonExt, Fiber, FiberCallError, FiberEvalError, FiberRecvTimeout,
-        FiberUnroutableDest, GenCallEnvelope, GenServer, HandleCall, HibernateAfter, InfoReply,
-        IntoNodeDest, Mfa, MfaParseError, Modules, NoMessage, Node, NodeDest, NodeDestError,
-        NodeName, Pid, Port, ProcessHandle, ProcessSpec, RecvTimeout, Ref, ResolveError,
-        RestartType, SendError, Shutdown, SpawnError, SpawnProcessError, SpecError,
-        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
-        SupervisorStrategy, SysReply, SystemMessage, ThreadCtx, Timeout, TryRecvError, TypedAction,
-        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
-    };
-    #[cfg(feature = "beam")]
-    pub use crate::process::{
-        CompileError, EvalError, NativeFiber, register_native_fiber,
-        register_native_typed_gen_server,
-    };
-    pub use crate::resources::{
-        NifResource, OnOwnerDown, Resource, ResourceError, ResourceRef, ResourceState, resource,
+        Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, Pid, ProcessHandle,
+        ProcessSpec, TypedAction, TypedCallReply, TypedGenServer, calls,
     };
 }

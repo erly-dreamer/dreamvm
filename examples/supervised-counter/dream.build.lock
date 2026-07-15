@@ -1188,6 +1188,7 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "libc",
+ "nix",
  "socket2 0.5.10",
  "tokio",
  "tracing",
@@ -1259,6 +1260,8 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "num-bigint",
+ "num-traits",
  "rustix",
 ]
 
@@ -1840,6 +1843,7 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "loom",
+ "num-bigint",
 ]
 
 [[package]]

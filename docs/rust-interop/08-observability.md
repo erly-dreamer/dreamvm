@@ -153,6 +153,7 @@ Mark secrets with `#[inspect(redact)]`:
 
 ```rust
 use dreamvm_native::prelude::*;
+use dreamvm_native::codec::Inspect;
 
 #[derive(Inspect)]
 struct CounterState {

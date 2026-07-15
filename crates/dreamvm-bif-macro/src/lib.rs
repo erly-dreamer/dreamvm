@@ -7,7 +7,7 @@
 //! # Example
 //!
 //! ```text
-//! use dreamvm_native::prelude::*;
+//! use dreamvm_native::bif::bif;
 //!
 //! #[bif(module = "Elixir.Counter.Native", name = "add", arity = 2, cost = 1)]
 //! fn add(left: u64, right: u64) -> u64 {

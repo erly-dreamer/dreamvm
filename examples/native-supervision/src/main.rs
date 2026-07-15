@@ -6,6 +6,7 @@ use std::sync::{
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
+use dreamvm_native::process::{Child, RestartType, SupervisorChildStatus, SupervisorSpec};
 
 #[derive(Clone, Decode, Encode, Request)]
 #[term(tuple)]

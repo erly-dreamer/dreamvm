@@ -1,4 +1,24 @@
 use sdk::prelude::*;
+use sdk::bif::{CancelToken, EnvOps, Exception, Term, bif};
+use sdk::codec::{ConvError, Inspect, TermBuilder};
+use sdk::config::{AppEnvError, app_env};
+use sdk::embed::{
+    ApplicationBundle, BeamEnvironment, BeamEnvironmentError, DreamConfigNodeExt,
+    EmbeddedApplication, EpmdStrategy, LocalClusterConfig, NamedNodeConfig, RuntimeBundle,
+    RuntimeBundleError,
+};
+use sdk::imports::{EnvImportHost, ImportError, beam_module};
+use sdk::interception::register_nif_interception;
+use sdk::messaging::{DestError, ReplyError, ReplyTo};
+use sdk::process::{
+    AtomError, CallError, CompileError, EtfTerm, EvalDispatchError, EvalError, Fiber,
+    FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
+    MfaParseError, NativeFiber, NodeDest, Port, RecvTimeout, Ref, ResolveError, SendError,
+    SpawnError, SpawnProcessError, register_native_fiber, register_native_typed_gen_server,
+};
+use sdk::resources::{
+    NifResource, Resource, ResourceError, ResourceRef, ResourceState, resource,
+};
 
 register_nif_interception! {
     package: "native_sdk_consumer_nif",
@@ -477,6 +497,15 @@ mod tests {
 
     use crate::{Ping, Pong};
     use sdk::prelude::*;
+    use sdk::bif::Term;
+    use sdk::codec::ConvError;
+    use sdk::config::{AppEnvError, AppEnvLookupError};
+    use sdk::embed::{ApplicationBundle, RuntimeArchiveError, RuntimeBundle};
+    use sdk::imports::ImportError;
+    use sdk::process::{
+        AtomError, AtomTableError, CallError, EvalDispatchError, EvalError, FiberCallError,
+        FiberEvalError, NodeDestError, ResolveError, SpawnError,
+    };
 
     #[test]
     fn test_facade_is_reachable() {

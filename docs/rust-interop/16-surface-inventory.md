@@ -49,10 +49,36 @@ analogue for differential testing. Public Erlang-visible extensions use a
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names the 154 items from
-non-internal modules below. Internal modules remain available through
-explicit imports. The inventory check requires the prelude and the union of
-non-internal modules to match.
+`use dreamvm_native::prelude::*` names 24 common-path items.
+The named modules below remain the complete facade. The inventory check
+requires every prelude item to have a tiered named-module owner.
+
+### Curated prelude (24 items)
+
+- `Atom`
+- `Bytes`
+- `Decode`
+- `DecodeRef`
+- `Delivery`
+- `Dream`
+- `DreamConfig`
+- `Encode`
+- `ExitReason`
+- `ExitReasonExt`
+- `HandleCall`
+- `NoMessage`
+- `Node`
+- `OwnedTerm`
+- `Pid`
+- `ProcessHandle`
+- `ProcessSpec`
+- `Request`
+- `ShutdownOutcome`
+- `TermRef`
+- `TypedAction`
+- `TypedCallReply`
+- `TypedGenServer`
+- `calls`
 
 ### `dreamvm_native::interception` -- tier `experimental` (1 items)
 
@@ -270,9 +296,9 @@ interception, or SDK module lacks a `stability:` tag, or when this page has
 drifted from the source tree. It also checks the source scan against the BIF
 registries linked by xtask.
 
-The prelude check runs in both directions. It rejects an application item
-omitted from the prelude and a prelude name that has no tiered owning
-module.
+The prelude check rejects a curated name that has no tiered owning module.
+Specialist items are expected to remain available only through their named
+modules.
 
 `ExitReasonExt` is sealed because it is an extension trait for the concrete
 `ExitReason` type and no generic API consumes downstream implementations.

@@ -6,9 +6,10 @@ stable function you call repeatedly. Use `Node::eval` when the target is
 dynamic or a generated wrapper would add no value. If dynamic code stores or
 shares the target, parse it into an `Mfa` once and use the `*_mfa` methods.
 
-This guide uses the application-facing `dreamvm_native::prelude::*`. For the
-term representation used by arguments and return values, see
-[Terms and the codec](02-terms-and-codec.md).
+This guide uses the application prelude for codec and process types, then
+imports the typed-import macro from its `imports` module. For the term
+representation used by arguments and return values, see [Terms and the
+codec](02-terms-and-codec.md).
 
 ## Declare a typed module
 
@@ -16,6 +17,7 @@ term representation used by arguments and return values, see
 
 ```rust
 use dreamvm_native::prelude::*;
+use dreamvm_native::imports::beam_module;
 
 #[derive(Decode, Encode)]
 #[term(tuple)]
@@ -117,6 +119,8 @@ When the same dynamic target is reused, a canonical `Mfa` keeps its module,
 function, and arity together and avoids reparsing the names on every call:
 
 ```rust
+use dreamvm_native::process::Mfa;
+
 let absolute: Mfa = "erlang:abs/1".parse()?;
 
 let result: i64 = node
@@ -139,7 +143,7 @@ If the BEAM code raises, the helper exits and the Rust caller receives
 cancels the helper. DREAM also validates the dynamic module and function names
 before dispatch. A name that cannot be a BEAM atom returns
 `EvalError::InvalidModuleName` or `EvalError::InvalidFunctionName`; the source
-is an `AtomError` available from the `dreamvm-native` prelude. Use
+is an `AtomError`. Both error types live in `dreamvm_native::process`. Use
 `eval_blocking` only from an ordinary OS thread, never from a Tokio worker or
 the scheduler thread.
 
@@ -171,6 +175,8 @@ home can use `eval_blocking`. A fiber calls the same kind of isolated MFA
 through its own handle:
 
 ```rust
+use dreamvm_native::process::{Fiber, FiberEvalError};
+
 fn absolute(fiber: &mut Fiber<'_>) -> Result<i64, FiberEvalError> {
     fiber.eval(
         "erlang",
@@ -268,6 +274,9 @@ Inline wrappers accept `EnvImportHost`, which is constructed from the
 environment available to a native BIF:
 
 ```rust
+use dreamvm_native::env::EnvOps;
+use dreamvm_native::imports::{EnvImportHost, ImportError};
+
 fn convert(
     env: &mut dyn EnvOps,
     value: f64,
@@ -288,6 +297,8 @@ current scheduler turn or fail with `InlineSuspended`.
 Match `ImportError` rather than parsing its display text:
 
 ```rust
+use dreamvm_native::imports::ImportError;
+
 match pricing::quote(
     &node,
     sku,

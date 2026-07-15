@@ -20,9 +20,9 @@
 //!   module, its `Stability:` rustdoc tag, and its re-exported items. Doc-hidden
 //!   macro plumbing is excluded.
 //!
-//! The prelude must be exactly the union of non-internal modules. The check
-//! catches both public items missing from the prelude and prelude names with no
-//! owning public module.
+//! The prelude is a curated subset of the non-internal modules. The check keeps
+//! every prelude name attached to a tiered owning module while the inventory
+//! lists the complete named surface separately.
 //!
 //! ## The cross-check that keeps the parse honest
 //!
@@ -69,8 +69,7 @@ struct BeamVerb {
 
 /// One re-exported item on the Rust SDK surface.
 ///
-/// There is no `in_prelude` flag because [`enforce_prelude_is_the_union`]
-/// checks that relationship separately.
+/// Prelude membership is tracked separately from module ownership.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct RustItem {
     name: String,
@@ -86,6 +85,12 @@ struct SdkModule {
     items: Vec<RustItem>,
 }
 
+/// The complete named facade and its curated common-path prelude.
+struct SdkSurface {
+    modules: Vec<SdkModule>,
+    prelude: BTreeSet<String>,
+}
+
 pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {
     let root = workspace_root()?;
 
@@ -94,19 +99,19 @@ pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {
     verbs.sort();
     cross_check_against_registry(&verbs)?;
 
-    let modules = scan_sdk_surface(&root)?;
-    let rendered = render(&verbs, &modules);
+    let surface = scan_sdk_surface(&root)?;
+    let rendered = render(&verbs, &surface);
 
     let page = root.join(PAGE);
     if write {
         std::fs::write(&page, &rendered).map_err(|e| format!("writing {}: {e}", page.display()))?;
-        let items: usize = modules.iter().map(|m| m.items.len()).sum();
+        let items: usize = surface.modules.iter().map(|m| m.items.len()).sum();
         println!(
             "surface-inventory: wrote {} ({} BEAM verbs, {} SDK items across {} modules)",
             PAGE,
             verbs.len(),
             items,
-            modules.len()
+            surface.modules.len()
         );
         return Ok(());
     }
@@ -120,7 +125,7 @@ pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {
              Run `cargo xtask surface-inventory --write` and commit the result."
         ));
     }
-    let items: usize = modules.iter().map(|m| m.items.len()).sum();
+    let items: usize = surface.modules.iter().map(|m| m.items.len()).sum();
     println!(
         "surface-inventory: {PAGE} up to date ({} BEAM verbs, {items} SDK items, every one tiered)",
         verbs.len()
@@ -360,20 +365,12 @@ fn cross_check_against_registry(scanned: &[BeamVerb]) -> Result<(), String> {
     Ok(())
 }
 
-/// THE PRELUDE LAW: the prelude is exactly the union of non-internal modules.
+/// Keep every curated prelude name attached to a non-internal owning module.
 ///
-/// Not a convention -- a checked law. The generator can only render what
-/// `lib.rs` exports, so surface that a module exposes but the prelude omits is
-/// invisible to an author following the documented path (`use
-/// dreamvm_native::prelude::*`) AND invisible to any inventory built from the
-/// prelude. That gap is exactly what this page exists to catch, so it is caught
-/// here rather than recorded per-item.
-///
-/// Internal modules remain explicitly reachable but do not pollute the default
-/// application import. Both directions otherwise fail: an author item missing
-/// from the prelude is unreachable surface; a prelude name no author module
-/// exports has no tier or owning subsystem.
-fn enforce_prelude_is_the_union(
+/// The named modules are the complete facade. Omitting a specialist item from
+/// the prelude is intentional; adding a prelude name with no public home is an
+/// ownership error.
+fn enforce_prelude_is_owned(
     modules: &[SdkModule],
     prelude: &BTreeSet<String>,
 ) -> Result<(), String> {
@@ -384,55 +381,28 @@ fn enforce_prelude_is_the_union(
         .map(|i| i.name.as_str())
         .collect();
 
-    let unreachable: Vec<&str> = union
-        .iter()
-        .filter(|n| !prelude.contains(**n))
-        .copied()
-        .collect();
-    let untiered: Vec<&str> = prelude
+    let unowned: Vec<&str> = prelude
         .iter()
         .map(String::as_str)
         .filter(|n| !union.contains(n))
         .collect();
 
-    if unreachable.is_empty() && untiered.is_empty() {
+    if unowned.is_empty() {
         return Ok(());
     }
-
-    let mut msg = String::from(
-        "the prelude is not the union of the non-internal modules \
-         (dreamvm-native/src/lib.rs).\n\
-         The prelude LAW: every item an author module exports, the prelude carries -- and \
-         nothing else. Internal modules require an explicit import.\n",
-    );
-    if !unreachable.is_empty() {
-        let _ = write!(
-            msg,
-            "\n  EXPORTED BUT NOT IN THE PRELUDE ({}): {}\n  \
-             -> an author who globs the prelude cannot name these. Either add them to \
-             `prelude`, or drop them from the module if they are not author-facing.",
-            unreachable.len(),
-            unreachable.join(", ")
-        );
-    }
-    if !untiered.is_empty() {
-        let _ = write!(
-            msg,
-            "\n  IN THE PRELUDE BUT NO MODULE EXPORTS THEM ({}): {}\n  \
-             -> these carry no tier and no owning subsystem. Re-export them from the \
-             module that owns them.",
-            untiered.len(),
-            untiered.join(", ")
-        );
-    }
-    Err(msg)
+    Err(format!(
+        "the curated dreamvm-native prelude contains names with no non-internal \
+         owning module: {}. Re-export each from its named module or remove it \
+         from the prelude.",
+        unowned.join(", ")
+    ))
 }
 
 // ---------------------------------------------------------------------------
 // Source 3: the SDK's re-export tree.
 // ---------------------------------------------------------------------------
 
-fn scan_sdk_surface(root: &Path) -> Result<Vec<SdkModule>, String> {
+fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
     let path = root.join("crates/dreamvm-native/src/lib.rs");
     let text =
         std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
@@ -488,9 +458,9 @@ fn scan_sdk_surface(root: &Path) -> Result<Vec<SdkModule>, String> {
             path.display()
         ));
     }
-    enforce_prelude_is_the_union(&modules, &prelude)?;
+    enforce_prelude_is_owned(&modules, &prelude)?;
     enforce_no_internal_env_markers(&modules)?;
-    Ok(modules)
+    Ok(SdkSurface { modules, prelude })
 }
 
 fn enforce_no_internal_env_markers(modules: &[SdkModule]) -> Result<(), String> {
@@ -584,14 +554,11 @@ fn flatten_use(tree: &syn::UseTree, origin: Option<&str>, out: &mut Vec<(String,
 // Rendering.
 // ---------------------------------------------------------------------------
 
-fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
+fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     let mut s = String::new();
+    let modules = &surface.modules;
     let sdk_items: usize = modules.iter().map(|m| m.items.len()).sum();
-    let prelude_items: usize = modules
-        .iter()
-        .filter(|m| m.tier != "internal")
-        .map(|m| m.items.len())
-        .sum();
+    let prelude_items = surface.prelude.len();
 
     let _ = writeln!(s, "{BANNER}");
     let _ = writeln!(s);
@@ -665,11 +632,16 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "`use dreamvm_native::prelude::*` names the {prelude_items} items from\n\
-         non-internal modules below. Internal modules remain available through\n\
-         explicit imports. The inventory check requires the prelude and the union of\n\
-         non-internal modules to match."
+        "`use dreamvm_native::prelude::*` names {prelude_items} common-path items.\n\
+         The named modules below remain the complete facade. The inventory check\n\
+         requires every prelude item to have a tiered named-module owner."
     );
+    let _ = writeln!(s);
+    let _ = writeln!(s, "### Curated prelude ({prelude_items} items)");
+    let _ = writeln!(s);
+    for name in &surface.prelude {
+        let _ = writeln!(s, "- `{name}`");
+    }
     let _ = writeln!(s);
 
     for m in modules {
@@ -702,9 +674,9 @@ fn render(verbs: &[BeamVerb], modules: &[SdkModule]) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "The prelude check runs in both directions. It rejects an application item\n\
-         omitted from the prelude and a prelude name that has no tiered owning\n\
-         module."
+        "The prelude check rejects a curated name that has no tiered owning module.\n\
+         Specialist items are expected to remain available only through their named\n\
+         modules."
     );
     let _ = writeln!(s);
     let _ = writeln!(
@@ -889,41 +861,29 @@ mod tests {
         ns.iter().map(|s| (*s).to_string()).collect()
     }
 
-    /// The law holds when the prelude carries exactly what author modules export.
+    /// A curated subset of an author module remains owned and tiered.
     #[test]
-    fn prelude_law_holds_when_prelude_is_the_union() {
+    fn curated_prelude_accepts_a_named_module_subset() {
         let mods = vec![module(&["Node", "CallError"])];
-        assert!(enforce_prelude_is_the_union(&mods, &names(&["Node", "CallError"])).is_ok());
+        assert!(enforce_prelude_is_owned(&mods, &names(&["Node"])).is_ok());
     }
 
     #[test]
-    fn prelude_law_keeps_internal_modules_explicit() {
+    fn curated_prelude_keeps_internal_modules_explicit() {
         let author = module(&["Node"]);
         let mut host = module(&["Scheduler", "spawn_gen_server"]);
         host.name = "host".into();
         host.tier = "internal".into();
 
-        assert!(enforce_prelude_is_the_union(&[author, host], &names(&["Node"])).is_ok());
+        assert!(enforce_prelude_is_owned(&[author, host], &names(&["Node"])).is_ok());
     }
 
-    /// The gap that motivated the law: `Node` is exported by the `process` module
-    /// but missing from the prelude, so an author who globs the prelude -- the ONE
-    /// documented path -- cannot name the type they are told to spawn through.
+    /// A prelude name no module exports has no tier or owning subsystem.
     #[test]
-    fn prelude_law_catches_surface_the_prelude_cannot_reach() {
-        let mods = vec![module(&["Node", "CallError"])];
-        let err = enforce_prelude_is_the_union(&mods, &names(&["CallError"])).unwrap_err();
-        assert!(err.contains("EXPORTED BUT NOT IN THE PRELUDE"), "{err}");
-        assert!(err.contains("Node"), "{err}");
-    }
-
-    /// And the other direction: a prelude name no module exports has no tier and
-    /// no owning subsystem, so the page could not render a row for it.
-    #[test]
-    fn prelude_law_catches_a_name_with_no_owning_module() {
+    fn curated_prelude_catches_a_name_with_no_owning_module() {
         let mods = vec![module(&["Node"])];
-        let err = enforce_prelude_is_the_union(&mods, &names(&["Node", "Ghost"])).unwrap_err();
-        assert!(err.contains("NO MODULE EXPORTS THEM"), "{err}");
+        let err = enforce_prelude_is_owned(&mods, &names(&["Node", "Ghost"])).unwrap_err();
+        assert!(err.contains("no non-internal owning module"), "{err}");
         assert!(err.contains("Ghost"), "{err}");
     }
 

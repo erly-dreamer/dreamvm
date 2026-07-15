@@ -250,6 +250,7 @@ allocation; it does not clone `T`.
 
 ```rust
 use dreamvm_native::prelude::*;
+use dreamvm_native::resources::{Resource, ResourceError, resource};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[resource(name = "shared_counter")]

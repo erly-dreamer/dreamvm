@@ -2,26 +2,44 @@
 //!
 //! Two proofs:
 //!
-//! 1. `author_surface` names the application surface, including raw ETF
-//!    gen_server callbacks, using only `dreamvm_native::prelude`.
+//! 1. `author_surface` proves the small prelude covers the common path and the
+//!    complete specialist surface remains reachable through named modules.
 //!
 //! 2. `end_to_end` spawns typed, raw, and async services through `Node` and
 //!    calls them with `Node::call_blocking`.
-//!    The test uses `dreamvm_test::LiveVm` plus the prelude's `Node`, without
+//!    The test uses `dreamvm_test::LiveVm` plus the facade's `Node`, without
 //!    reaching into scheduler setup or constructing `$gen_call` envelopes.
 
 #![cfg(feature = "beam")]
 
 // ===========================================================================
-// Proof 1: the author surface is nameable from the prelude alone.
+// Proof 1: the common path is prelude-only; specialist APIs use named modules.
 // ===========================================================================
 mod author_surface {
     #![allow(dead_code, unused_imports, type_alias_bounds)]
 
-    // The ONE import. Everything below resolves through it.
+    // The common protocol, service, process, and VM lifecycle vocabulary.
+    use dreamvm_native::bif::{decode_arg, encode_return};
+    use dreamvm_native::codec::{
+        BeamException, BigInt, ConvError, ExceptionClass, Inspect, IoData, TermBuilder,
+    };
+    use dreamvm_native::config::AppEnvError;
+    use dreamvm_native::embed::{
+        ApplicationBundle, ApplicationBundleError, BootError, EmbeddedApplication,
+        RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+    };
+    use dreamvm_native::env::{BifEnv, Env, NoSuspend};
+    use dreamvm_native::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
+    use dreamvm_native::messaging::{Dest, DestError, IntoDest, ReplyError, ReplyTo};
     use dreamvm_native::prelude::*;
+    use dreamvm_native::process::{
+        AsyncCtx, CallReply, CastReply, ContinueReply, Deadline, EtfTerm, Fiber, FiberRecvTimeout,
+        GenCallEnvelope, GenServer, InfoReply, RecvTimeout, SpawnProcessError, SysReply,
+        SystemMessage, ThreadCtx, Timeout, TypedDeferredReply,
+    };
+    use dreamvm_native::resources::{OnOwnerDown, Resource, resource};
 
-    // --- codec: derives + traits + the container/scalar types. ---
+    // --- codec: common derives plus explicitly imported specialist types. ---
     #[derive(Encode, Decode, PartialEq, Debug, Clone)]
     #[term(tuple)]
     struct Pong {
@@ -119,8 +137,7 @@ mod author_surface {
     type NamesDeadline = Deadline;
     type NamesFiberRecvTimeout = FiberRecvTimeout;
 
-    // --- resources: the handle + the owner-down hook. ---
-    // The embedded VM gateway is available from the one-dependency facade.
+    // --- resources and bundle assembly use their named modules. ---
     type NamesDream = Dream;
     type NamesDreamConfig = DreamConfig;
     type NamesBootError = BootError;
@@ -173,8 +190,13 @@ mod author_surface {
 // Proof 2: define + spawn + call a gen_server, author code prelude-only.
 // ===========================================================================
 mod end_to_end {
-    // Typed and raw ETF callbacks use the ordinary application prelude.
+    // Typed callbacks use the prelude. The raw ETF callback opts into the
+    // lower-level process vocabulary explicitly.
     use dreamvm_native::prelude::*;
+    use dreamvm_native::process::{
+        CallError, CallReply, CastReply, EtfTerm, GenCallEnvelope, GenServer, InfoReply,
+        IntoNodeDest, NodeDest, NodeDestError,
+    };
 
     const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
