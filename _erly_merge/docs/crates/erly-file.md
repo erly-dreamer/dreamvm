@@ -291,11 +291,6 @@ when they asked for epoch seconds.
   separate, well-scoped ADR-0017 pair.
 - **Native OS file handles.** `std::fs` or OS-level file I/O. This crate
   is a BEAM distribution protocol codec; direct OS I/O is not in scope.
-- **`file:list_dir_all/1`.** The `_all` variant returns raw filenames
-  including those that fail UTF-8 decoding (for `+fnu` mode). That form
-  returns binary terms for filenames, not charlists, and requires a
-  different decoder path. Out of domain for this crate; a future
-  `erly-file-raw` (or extended `erly-file` v2) could cover it.
 - **`file:read_link/1`, `file:altname/1`.** Symlink and alternate-name
   queries. Standalone BIFs; not part of the read-file / list-dir /
   file-info trio. Out of domain.
@@ -304,27 +299,33 @@ when they asked for epoch seconds.
 
 ### Deferred (with engineering reason)
 
-- **`file:list_dir_all/1`.** Separate BIF whose reply mixes `string`
-  and `binary` filename entries (the `filename_all()` shape) so callers
-  see every directory entry even when bytes are not valid under the
-  current filename encoding. This is a distinct encoder / decoder pair
-  from `list_dir/1` (different reply shape, mixed-element list).
-  Deferred as a separate scoping call; `list_dir/1` itself never
-  returns binaries -- per `file.erl`, "the functions `list_dir/1` and
-  `read_link/1` never return raw filenames," and under the default
-  `+fnue` flag the decoder already surfaces unconvertible entries as
-  `{error, {no_translation, Binary}}`. The `+fnui` (silently drop) and
-  `+fnuw` (warn and drop) flags change server-side behaviour for
-  unconvertible entries and need no client-side decoder change.
 - **Differential oracle against OTP.** ADR 0008 mandates differential
   testing for format / protocol crates. `erly-file` is a BIF wrapper:
   the reply shapes are documented in the OTP source, tests drive
   hand-built `Term` values that match the spec, and the `realotp`
   integration test in `erly-file-blocking` verifies the round trip against
   a real BEAM. A committed oracle file would add confidence at the ETF
-  decode boundary. Deferred until the xtask oracle generator is extended
-  to cover this BIF family; the integration test covers the gap in the
-  interim.
+  decode boundary. *Engineering reason:* the xtask oracle generator has
+  not been extended to cover this BIF family; the integration test
+  covers the gap in the interim.
+
+### Known gaps
+
+- **`file:list_dir_all/1`.** In-domain (same `file` module, same
+  encode-parse codec shape as `list_dir/1`; a tool builder using
+  `list_dir/1` would expect the `_all` variant). Not yet implemented.
+  The reply mixes `string` and `binary` filename entries (the
+  `filename_all()` shape) so callers see every directory entry even
+  when bytes are not valid under the current filename encoding.
+  `list_dir/1` itself never returns binaries -- per `file.erl`, "the
+  functions `list_dir/1` and `read_link/1` never return raw
+  filenames," and under the default `+fnue` flag the decoder already
+  surfaces unconvertible entries as
+  `{error, {no_translation, Binary}}`. The `+fnui` (silently drop) and
+  `+fnuw` (warn and drop) flags change server-side behaviour for
+  unconvertible entries and need no client-side decoder change. The
+  gap is a decoder variant for the mixed-element list, not a
+  fundamentally different codec architecture.
 
 ## Definition of done for v0.1
 
@@ -374,8 +375,8 @@ query cycle.
 allocation-proportional to the content (binary bytes, charlist-to-string
 filename decoding, 14-field tuple). No unnecessary clones.
 
-**Benchmarks.** Deferred-with-trigger per ADR 0015: trigger is a second
-caller whose performance profile makes the codec a bottleneck.
+**Benchmarks.** Deferred per ADR 0015 (cold path; no caller has
+surfaced a workload where the codec is the bottleneck).
 
 ## Test strategy
 
@@ -412,7 +413,7 @@ ADR-0017 / ADR-0029 codec / `-blocking` split is the canonical shape
 for this crate family; round-trip properties test the wrong invariant.
 
 **Differential oracle against OTP** is deferred per ADR 0008. See the
-Deferred section above for the documented trigger and the interim
+Deferred section above for the engineering reason and the interim
 coverage story.
 
 ## Runtime stance
