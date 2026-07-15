@@ -1,5 +1,6 @@
 //! Off-VM process handles keep colliding local pid values attached to one VM.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 #[cfg(feature = "beam")]
@@ -82,6 +83,19 @@ fn colliding_pids_never_cross_vm_process_handles() {
         process_b.pid(),
         "independent nonode pid spaces must exercise the collision"
     );
+    let process_a_clone = process_a.clone();
+    assert_eq!(process_a, process_a_clone);
+    assert_ne!(process_a, process_b);
+
+    // ProcessHandle owns mutable routing machinery, but its Eq and Hash
+    // implementations observe only its immutable pid and VM-scope identity.
+    #[allow(clippy::mutable_key_type)]
+    let mut handles = HashSet::new();
+    assert!(handles.insert(process_a.clone()));
+    assert!(!handles.insert(process_a_clone));
+    assert!(handles.insert(process_b.clone()));
+    assert_eq!(handles.len(), 2);
+
     let encoded = dreamvm_nif::encode_to_term(&process_a);
     assert_eq!(
         encoded.as_pid().expect("handle encodes as pid").inner(),

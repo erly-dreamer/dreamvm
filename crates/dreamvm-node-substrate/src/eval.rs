@@ -91,6 +91,17 @@ impl EvalHandle {
         Arc::ptr_eq(&self.pending, &other.pending)
     }
 
+    /// Return the stable identity of this handle's VM-owned eval registry.
+    ///
+    /// The registry `Arc` remains alive for the lifetime of every handle that
+    /// can return this token, so its address cannot be reused while two tokens
+    /// are compared or hashed. Host facades use the token to keep canonical
+    /// pid values scoped to the VM that minted their process handles.
+    #[doc(hidden)]
+    pub fn vm_ingress_identity(&self) -> *const () {
+        Arc::as_ptr(&self.pending).cast()
+    }
+
     /// Build a handle from the scheduler's eval wiring. Called by
     /// `Scheduler::eval_handle`; not constructed directly by consumers.
     ///

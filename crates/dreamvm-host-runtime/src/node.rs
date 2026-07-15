@@ -304,6 +304,10 @@ pub struct Node {
 /// private VM scope prevents an off-VM caller from accidentally using one VM's
 /// pid as a local address in another. Use [`Self::pid`] when the canonical pid
 /// is needed for logging, encoding, or an in-VM protocol.
+///
+/// Equality and hashing include both the canonical pid and the identity of
+/// that private VM scope. Clones compare equal, while equal pid values from
+/// independent VMs remain distinct keys in maps and sets.
 #[derive(Clone)]
 pub struct ProcessHandle {
     node: Node,
@@ -630,6 +634,21 @@ impl ProcessHandle {
 impl std::fmt::Debug for ProcessHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("ProcessHandle").field(&self.pid).finish()
+    }
+}
+
+impl PartialEq for ProcessHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.belongs_to(&other.node)
+    }
+}
+
+impl Eq for ProcessHandle {}
+
+impl std::hash::Hash for ProcessHandle {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.pid.hash(state);
+        self.node.eval.vm_ingress_identity().hash(state);
     }
 }
 

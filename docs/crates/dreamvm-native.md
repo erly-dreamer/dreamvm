@@ -172,7 +172,8 @@ revoked when the process exits rather than reviving ownership behind cleanup.
   lists both the curated prelude and complete module surface.
 - A `ProcessHandle` stays attached to the VM that created it. Its canonical pid
   still encodes as an ordinary BEAM pid, but another VM's `Node` rejects the
-  handle before delivery.
+  handle before delivery. Equality and hashing include that private VM scope,
+  so equal pid values from independent VMs remain distinct map and set keys.
 - Fixed atom names use the prelude's `atom("name")`, which accepts only static
   names and returns the canonical `erly-symbols` identity. Names selected at
   runtime use `Node::intern_atom`, so construction participates in the owning

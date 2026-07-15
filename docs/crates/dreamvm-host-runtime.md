@@ -98,7 +98,9 @@ public codec without exposing the runtime's detached-storage type.
 prevents equal pid values from independent local VMs being routed through the
 wrong process table. `Node::assume_pid_scope` explicitly asserts that a raw pid
 should be routed through this node; it does not check locality, liveness, or
-reachability.
+reachability. Equality and hashing use both the pid and the identity of that
+private VM scope, so clones are the same key while colliding pids from separate
+VMs remain distinct.
 
 Dynamic atom names use the same ownership boundary. `Node::intern_atom`
 admits a runtime-selected name through that VM's atom table and returns the
