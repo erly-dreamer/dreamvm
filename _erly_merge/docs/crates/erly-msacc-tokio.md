@@ -214,8 +214,11 @@ over unchanged:
   Same reasoning as the blocking sibling's out-of-domain
   section.
 - **`stats/2` analysis transformations.** Pure data
-  manipulations over an `MsaccData` value; caller-side or
-  `erly-msacc` when a caller surfaces the need.
+  manipulations over an `MsaccData` value. Wrapping as RPC
+  would round-trip data we already have client-side; the
+  caller can compute them from the typed counters.
+  `erly-msacc` classifies them as out-of-domain for the
+  same reason.
 - **`to_file` / `from_file` / `print*` helpers.** I/O and
   formatting; out-of-domain for a live RPC adapter. The
   group-leader hang hazard from the blocking sibling also
@@ -232,21 +235,20 @@ over unchanged:
 - **Node-bound construction (`Node::start_msacc_tokio`).** Per
   ADR 0025, the Node-bound constructor lives on `erly-node-tokio`
   at layer 7; this crate is layer 5 and cannot carry that dep.
-  *Engineering reason:* `erly-node-tokio` release-readiness is
-  pending (Wave 6); lands when the first Node-hosted caller
-  materialises.
+  *Engineering reason:* the `start_msacc_tokio` entry point has
+  not been added to `erly-node-tokio`. The blocking sibling's
+  `start_msacc_blocking` shipped on `erly-node-blocking`; the
+  tokio equivalent follows the same pattern when added.
 - **Standalone `start` / `stop` / `reset` with per-instance
   lifecycle ownership.** Same engineering reason as the blocking
   sibling: per-instance RAII cannot solve the "two callers,
   one system flag" coordination problem alone.
 - **Differential reset.** Requires `reset()` exposure; lands
   with the standalone lifecycle work.
-- **`stats/2`-style analysis on the live path.** Lands when
-  `erly-msacc` adds those transformations.
 - **Criterion benchmarks.** Per ADR 0015. The hot path is
   per-call ETF decode owned by `erly-etf` and `erly-msacc`.
-  Trigger: a caller with a high-frequency snapshot workload
-  that pressures wrapper overhead.
+  Trigger: a sustained snapshot workload that pressures
+  wrapper overhead.
 
 ## Definition of done for v0.1
 
@@ -363,12 +365,12 @@ tokio`, `thiserror`, `tokio` (features: `sync`, `time`, `rt`,
    structurally possible). Two callers running `sample`
    concurrently against the same node could see their start
    windows overlap -- this is a remote-side property, not
-   fixable in the wrapper. Lands as a documented constraint
-   when an observability tool surfaces such a workload.
+   fixable in the wrapper. The same coordination question
+   underlies the deferred standalone-primitives entry.
 2. **Real-OTP integration test.** Covered by the blocking
-   sibling today. A tokio-native real-OTP test is welcome once
-   the underlying tokio distribution layer matures; not a
-   v0.1 blocker.
+   sibling today. A tokio-native real-OTP test follows once
+   `erly-erldist-tokio` and `erly-rpc-tokio` carry their own
+   oracle-backed CI; not a v0.1 blocker.
 
 ## Notes on design choices
 
