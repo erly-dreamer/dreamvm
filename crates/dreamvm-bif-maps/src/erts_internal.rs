@@ -67,7 +67,7 @@ use crate::helpers::as_map;
 /// Returns whatever `map_next/3` produces: the atom `none` (empty map),
 /// or a `{K, V, NextIter}` triple chain.
 ///
-/// Non-map / non-iterator inputs return the empty list `[]`, NOT `false`.
+/// Non-map or non-iterator inputs return the empty list `[]`, not `false`.
 /// The compiler-generated comprehension code reaches a `bad_generator`
 /// error path only when this returns `[]` AND the original argument was
 /// not iterable -- but the outer test for the comprehension's first

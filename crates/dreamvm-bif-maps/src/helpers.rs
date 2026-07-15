@@ -19,7 +19,7 @@
 //! - `MapRepr::Large` -- `HashMap::get` / `contains_key`, O(log n) HAMT.
 //!
 //! Use this for single-key read BIFs (`get/2`, `find/2`, `is_key/2`, etc.) --
-//! they do NOT need to sort the full HAMT for a point lookup.
+//! they do not need to sort the full HAMT for a point lookup.
 //!
 //! ### `as_map(t)` -- sorted-pairs materialiser (needed for bulk/ordered BIFs)
 //!
@@ -221,7 +221,7 @@ pub fn map_remove(mut pairs: Vec<(Term, Term)>, key: &Term) -> Vec<(Term, Term)>
 // ## The flip-ON off-heap invariant
 //
 // A `HamtMap` is structurally shared, so every interior `Term` it holds must be
-// the heap-independent off-heap form (C1.6; `dreamvm-term` 9.9.2) -- a node
+// the heap-independent off-heap form -- a node
 // pointing into a collectable young `Region` would dangle after that process's
 // next GC. The source's interiors are already off-heap (they came from a
 // previously-constructed map), and `imbl::HashMap::clone` / `without` only

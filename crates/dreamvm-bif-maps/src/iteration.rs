@@ -141,7 +141,7 @@ pub fn maps_iterator_1(map: Term) -> Result<Term, Exception> {
 /// it has no process context to call the comparator.
 #[dreamvm_bif_macro::bif(module = "maps", name = "iterator", arity = 2, cost = 3)]
 pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
-    // Non-map raises badarg (NOT badmap): every OTP iterator/2 clause guards
+    // Non-map raises badarg rather than badmap: every OTP iterator/2 clause guards
     // on is_map(M), so a non-map falls to the final badarg clause.
     let pairs = as_map(&map).ok_or_else(badarg)?;
 
@@ -313,7 +313,7 @@ mod tests {
     fn iterator_2_ordered_returns_sorted_key_list_path() {
         // OTP: iterator(M, ordered) -> [Keys | M] where Keys is the
         // ascending-sorted key list. The iterator term is observable, so the
-        // head must be the key list, NOT the integer 0.
+        // head must be the key list rather than the integer 0.
         let m = map_from_int_pairs(vec![(2, 20), (1, 10)]);
         let r = maps_iterator_2_inner(m.clone(), atom("ordered")).unwrap();
         let ReprView::Cons(cell_h, cell_t) = r.view() else {
@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn iterator_2_non_map_raises_badarg_not_badmap() {
         // OTP: iterator/2 guards on is_map(M), so a non-map falls to the
-        // final badarg clause -- NOT {badmap, M} (which is iterator/1 only).
+        // final badarg clause rather than {badmap, M} (which is iterator/1 only).
         let r = maps_iterator_2_inner(int(42), atom("ordered"));
         assert!(r.is_err());
     }

@@ -1,4 +1,4 @@
-//! Higher-order `maps:*` BIFs (v0.4 A4 trap+resume + v0.6 gap-fill).
+//! Higher-order `maps:*` BIFs.
 //!
 //! `maps:update_with/{3,4}` take a `Fun` term as an argument.  They use the
 //! trap+resume substrate (#54): when the implementation is a real interpreter
@@ -70,7 +70,7 @@ fn callback_requested_halt<P: BifProcess + ?Sized>(
 // + next/1 walk the map by repeatedly calling the native
 // erts_internal:map_next/3 (in `crate::erts_internal`); Fun(K, V[, Acc])
 // is invoked from maps.beam's local fold_1/map_1/etc. via the regular
-// CallFun dispatch path (NOT BIF-internal apply_fun). Funs that park on
+// CallFun dispatch path rather than BIF-internal apply_fun. Funs that park on
 // a receive unwind cleanly the same way they would in any other call
 // site. BEAM-faithful by construction.
 //
@@ -940,7 +940,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// `maps:update_with(K, BadFun, #{})` raises badarg (valid map, invalid Fun)
-    /// before the key lookup -- NOT badkey.
+    /// before the key lookup, so the result is not `badkey`.
     #[test]
     fn update_with_3_invalid_fun_raises_badarg_not_badkey() {
         let mut proc = StubProcess;
@@ -1040,7 +1040,7 @@ mod tests {
         assert_eq!(*cell_t, m, "tail must be the map");
     }
 
-    /// Fun-order iterator on a non-map raises badarg (NOT badmap): iterator/2
+    /// Fun-order iterator on a non-map raises badarg rather than badmap: iterator/2
     /// clauses guard on is_map(M).
     #[test]
     fn iterator_2_fun_non_map_raises_badarg() {

@@ -1,8 +1,8 @@
 //! BIF registry and runtime dispatch table for `dreamvm-bif-maps`.
 //!
-//! [`BIF_REGISTRY`] is a static array of all v0.3 maps: BIFs.
-//! [`HO_BIF_REGISTRY`] is the v0.4 higher-order BIF set: BIFs that take a
-//! `Fun` argument and call it via `BifProcess::apply_fun`.
+//! [`BIF_REGISTRY`] contains the pure native map operations.
+//! [`HO_BIF_REGISTRY`] contains operations that invoke a callback through a
+//! resumable [`BifProcess`] continuation.
 //!
 //! Two separate registries: `BIF_REGISTRY` stores `BifFn` pure-BIF function
 //! pointers; `HO_BIF_REGISTRY` stores metadata only (HO BIF bodies are
@@ -72,7 +72,7 @@ pub struct BifEntry {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The v0.3 static `maps:` BIF registry.
+/// Static registry for pure native `maps:*` operations.
 ///
 /// 18 BIFs in 5 categories: construction/sizing, access/update, iteration,
 /// combination, and the `get/3` default-value variant. Entries are in
@@ -349,7 +349,7 @@ impl BifResolver for BifTable {
 // HoBifEntry
 // ---------------------------------------------------------------------------
 
-/// A single higher-order BIF registration entry (v0.4 A4).
+/// A single higher-order BIF registration entry.
 ///
 /// Carries metadata only: the HO BIF bodies are generic over `P: BifProcess`
 /// (so they can name `P::Ctx<'_>` without type erasure) and Rust `fn`
@@ -370,7 +370,7 @@ pub struct HoBifEntry {
 // HO_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Higher-order `maps:*` BIF registry (v0.4 A4 + v0.6 gap-fill).
+/// Higher-order `maps:*` BIF registry.
 ///
 /// `update_with/{3,4}` remain native (single-key, no iterator fallthrough),
 /// alongside `merge_with/3`, `intersect_with/3`, and `iterator/2` with a fun
