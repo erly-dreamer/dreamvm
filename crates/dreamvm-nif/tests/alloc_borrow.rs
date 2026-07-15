@@ -13,7 +13,7 @@ use dreamvm_nif::{Bytes, Decode, DecodeRef, EncodeExt, TermRef};
 
 #[test]
 fn u8_slice_decode_aliases_the_source_backing() {
-    let term = Bytes(b"the quick brown fox jumps".to_vec()).to_term();
+    let term = Bytes::from(b"the quick brown fox jumps".to_vec()).to_term();
     let backing = term.as_binary().expect("binary term");
 
     let decoded = <&[u8]>::decode_ref(TermRef::new(&term)).expect("binary decodes as &[u8]");
@@ -28,7 +28,7 @@ fn u8_slice_decode_aliases_the_source_backing() {
 
 #[test]
 fn str_decode_aliases_the_source_backing() {
-    let term = Bytes("utf8 payload with no copy".as_bytes().to_vec()).to_term();
+    let term = Bytes::from("utf8 payload with no copy".as_bytes().to_vec()).to_term();
     let backing = term.as_binary().expect("binary term");
 
     let decoded = <&str>::decode_ref(TermRef::new(&term)).expect("binary decodes as &str");
@@ -46,7 +46,7 @@ fn owned_decode_copies_out_a_distinct_buffer() {
     // The contrast: the owned counterpart (`Bytes`) DOES allocate a fresh buffer
     // (it is not part of the zero-copy set), so its pointer differs from the
     // source.
-    let term = Bytes(b"distinct backing".to_vec()).to_term();
+    let term = Bytes::from(b"distinct backing".to_vec()).to_term();
     let backing = term.as_binary().expect("binary term");
 
     let owned = Bytes::decode(TermRef::new(&term)).expect("binary decodes as Bytes");

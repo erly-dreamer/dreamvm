@@ -37,9 +37,10 @@ cannot depend on the SDK facade.
   inspection.
 - `#[derive(Encode, Decode, DecodeRef, Inspect)]` implements those traits for
   protocol types. Generic derives add the required codec bounds themselves.
-- `Bytes` is an owned BEAM binary. `Vec<T>`, including `Vec<u8>`, is a proper
-  BEAM list.
-- `IoData` decodes binaries, byte lists, and nested iodata into bytes.
+- `Bytes` is an owned BEAM binary with slice access and an explicit
+  `into_vec` handoff. `Vec<T>`, including `Vec<u8>`, is a proper BEAM list.
+- `IoData` decodes binaries, byte lists, and nested iodata into a flattened
+  buffer exposed through `as_slice` and `into_vec`.
 - `Resource<T>` and the resource derives expose typed native resources.
 - `decode_arg` and `encode_return` bridge synchronous BIF signatures to the
   typed codec. Application code normally imports them through `dreamvm-native`.

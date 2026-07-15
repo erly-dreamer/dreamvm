@@ -390,7 +390,7 @@ fn init_panic_before_ack_is_a_typed_init_failure() {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
             reason.decode::<RustPanic>(),
             Ok(RustPanic {
-                message: Bytes(b"kaboom in init".to_vec())
+                message: Bytes::from(b"kaboom in init".to_vec())
             })
         ),
         other => panic!("a pre-ack panic must be InitFailed, got {other:?}"),

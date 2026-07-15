@@ -147,6 +147,9 @@ rule applies only to derived structs and named enum payloads.
 let payload = Bytes::from(vec![0x44, 0x52, 0x45, 0x41, 0x4d]);
 ```
 
+Read the buffer through `as_slice()`, `AsRef<[u8]>`, or dereferencing. Use
+`into_vec()` when the next operation should take ownership of the bytes.
+
 Use `String` for an owned UTF-8 binary. Decoding either `Bytes` or `String`
 copies the binary into Rust-owned storage. Use `DecodeRef` with `&[u8]` or
 `&str` for a borrowed view of a byte-aligned binary. `&str` also validates
@@ -239,6 +242,9 @@ fn consume(body: IoData) -> Vec<u8> {
     body.into_vec()
 }
 ```
+
+Use `as_slice()` instead when the consumer only needs to borrow the flattened
+bytes.
 
 Bytes must be in `0..=255`. A non-binary improper tail or any other invalid
 element returns a `WrongType` conversion error describing the expected iodata

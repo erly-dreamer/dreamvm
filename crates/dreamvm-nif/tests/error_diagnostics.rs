@@ -28,7 +28,10 @@ enum Command {
 
 #[test]
 fn nested_derive_error_names_the_complete_field_path_and_term_shape() {
-    let age = Term::map_from_pairs(vec![(atom("years"), Bytes(b"old".to_vec()).into_term())]);
+    let age = Term::map_from_pairs(vec![(
+        atom("years"),
+        Bytes::from(b"old".to_vec()).into_term(),
+    )]);
     let profile = Term::map_from_pairs(vec![(atom("age"), age)]);
 
     let error = Profile::decode(TermRef::new(&profile)).expect_err("years must be an integer");

@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(
             reason.decode::<RustPanic>(),
             Ok(RustPanic {
-                message: Bytes(b"smoke me another kipper".to_vec())
+                message: Bytes::from(b"smoke me another kipper".to_vec())
             })
         );
     }

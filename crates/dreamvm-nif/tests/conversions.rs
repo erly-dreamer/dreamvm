@@ -195,22 +195,22 @@ fn borrowing_set_round_trips() {
     // the list container) and `String`.
     assert_eq!(
         Bytes::decode(TermRef::new(&bin)),
-        Ok(Bytes(b"hello".to_vec()))
+        Ok(Bytes::from(b"hello".to_vec()))
     );
     assert_eq!(String::decode(TermRef::new(&bin)), Ok("hello".to_string()));
 
     // `Bytes` round-trips through encode (as a binary), and its by-value
     // `into_term` moves the buffer.
-    let rt = Bytes(b"hello".to_vec()).into_term();
+    let rt = Bytes::from(b"hello".to_vec()).into_term();
     assert_eq!(
         Bytes::decode(TermRef::new(&rt)),
-        Ok(Bytes(b"hello".to_vec()))
+        Ok(Bytes::from(b"hello".to_vec()))
     );
 }
 
 #[test]
 fn str_decode_rejects_invalid_utf8() {
-    let bin = Bytes([0xffu8, 0xfe].to_vec()).to_term();
+    let bin = Bytes::from([0xffu8, 0xfe].to_vec()).to_term();
     assert_eq!(
         <&str>::decode_ref(TermRef::new(&bin)),
         Err(ConvError::invalid_utf8(0))
@@ -584,7 +584,7 @@ struct BorrowedView<'a> {
 fn decode_ref_borrows_str_and_bytes_beside_a_scalar() {
     let map = Term::map_from_pairs(vec![
         (atom_key("name"), "neo".to_owned().to_term()),
-        (atom_key("blob"), Bytes(vec![1u8, 2, 3]).to_term()),
+        (atom_key("blob"), Bytes::from(vec![1u8, 2, 3]).to_term()),
         (atom_key("id"), 42i64.to_term()),
     ]);
     let view = BorrowedView::decode_ref(TermRef::new(&map)).expect("decode_ref");
@@ -635,7 +635,7 @@ fn untagged_first_match_structural_decode() {
     // A term matching NO variant is the open-world case -> UnknownVariant (the
     // messaging layer turns this into `Delivery::Foreign`; the derive only
     // makes the decode fallible).
-    let garbage = Bytes(b"garbage".to_vec()).to_term();
+    let garbage = Bytes::from(b"garbage".to_vec()).to_term();
     assert_eq!(
         Inbound::decode(TermRef::new(&garbage)),
         Err(ConvError::unknown_variant(
@@ -913,13 +913,16 @@ fn iodata_flattens_binary_charlist_and_nested_iolist() {
     // A bare binary.
     let t = Term::binary(b"abc".to_vec());
     assert_eq!(
-        IoData::decode(TermRef::new(&t)),
-        Ok(IoData(b"abc".to_vec()))
+        IoData::decode(TermRef::new(&t)).map(IoData::into_vec),
+        Ok(b"abc".to_vec())
     );
 
     // A charlist `[104, 105]` = "hi".
     let t = cons_list(vec![104i64.to_term(), 105i64.to_term()], Term::nil());
-    assert_eq!(IoData::decode(TermRef::new(&t)), Ok(IoData(b"hi".to_vec())));
+    assert_eq!(
+        IoData::decode(TermRef::new(&t)).map(IoData::into_vec),
+        Ok(b"hi".to_vec())
+    );
 
     // Nested: `[<<"a">>, [<<"b">>, 99], <<"d">>]` = "abcd" (99 = 'c').
     let inner = cons_list(
@@ -935,13 +938,16 @@ fn iodata_flattens_binary_charlist_and_nested_iolist() {
         Term::nil(),
     );
     assert_eq!(
-        IoData::decode(TermRef::new(&t)),
-        Ok(IoData(b"abcd".to_vec()))
+        IoData::decode(TermRef::new(&t)).map(IoData::into_vec),
+        Ok(b"abcd".to_vec())
     );
 
     // A permitted binary TAIL: `[<<"x">> | <<"y">>]` = "xy".
     let t = Term::cons(Term::binary(b"x".to_vec()), Term::binary(b"y".to_vec()));
-    assert_eq!(IoData::decode(TermRef::new(&t)), Ok(IoData(b"xy".to_vec())));
+    assert_eq!(
+        IoData::decode(TermRef::new(&t)).map(IoData::into_vec),
+        Ok(b"xy".to_vec())
+    );
 }
 
 #[test]
@@ -1002,7 +1008,7 @@ fn large_and_deeply_nested_inputs_do_not_overflow_the_stack() {
         nested = cons_list(vec![nested], Term::nil());
     }
     assert_eq!(
-        IoData::decode(TermRef::new(&nested)),
-        Ok(IoData(b"z".to_vec()))
+        IoData::decode(TermRef::new(&nested)).map(IoData::into_vec),
+        Ok(b"z".to_vec())
     );
 }

@@ -77,7 +77,7 @@ impl Shape {
 }
 
 fn shapes() -> [Shape; 2] {
-    let payload = OwnedTerm::encode_owned(Bytes(vec![0xA5; BINARY_BYTES]));
+    let payload = OwnedTerm::encode_owned(Bytes::from(vec![0xA5; BINARY_BYTES]));
     assert_eq!(
         payload
             .borrow()

@@ -1,6 +1,6 @@
 use sdk::prelude::*;
 use sdk::bif::{CancelToken, EnvOps, Exception, Term, bif};
-use sdk::codec::{BeamException, ConvError, Inspect, TermBuilder};
+use sdk::codec::{BeamException, ConvError, Inspect, IoData, TermBuilder};
 use sdk::config::{AppEnvError, AppEnvLookupError, app_env};
 use sdk::embed::{
     ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError, BootError,
@@ -258,6 +258,23 @@ pub struct BorrowedPair<'left, 'right> {
 /// Turning borrowed bytes into a BEAM binary makes the copy explicit.
 pub fn binary_from_borrowed(bytes: &[u8]) -> Bytes {
     Bytes::copy_from_slice(bytes)
+}
+
+/// Owned binaries and decoded iodata expose byte views without exposing their
+/// storage representation.
+pub fn binary_wrapper_contract(
+    source: Vec<u8>,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), ConvError> {
+    let binary = Bytes::from(source);
+    let borrowed = binary.as_ref().to_vec();
+    let term = OwnedTerm::encode_owned(binary);
+    let binary_round_trip: Bytes = term.decode()?;
+    let iodata: IoData = term.decode()?;
+    Ok((
+        borrowed,
+        binary_round_trip.into_vec(),
+        iodata.into_vec(),
+    ))
 }
 
 #[beam_module("erlang")]
@@ -585,7 +602,7 @@ mod tests {
     use std::error::Error;
     use std::time::Duration;
 
-    use crate::{Ping, Pong};
+    use crate::{Ping, Pong, binary_wrapper_contract};
     use sdk::prelude::*;
     use sdk::bif::Term;
     use sdk::codec::ConvError;
@@ -604,6 +621,17 @@ mod tests {
         fn assert_error<E: std::error::Error>() {}
         assert_error::<dreamvm_test::TestVmError>();
         let _structured_eval: Option<dreamvm_test::EvalError> = None;
+    }
+
+    #[test]
+    fn binary_wrappers_preserve_bytes_across_the_public_codec() {
+        let source = vec![0, 1, 127, 128, 255];
+        let (borrowed, binary, iodata) =
+            binary_wrapper_contract(source.clone()).expect("binary codec round-trip");
+
+        assert_eq!(borrowed, source);
+        assert_eq!(binary, source);
+        assert_eq!(iodata, source);
     }
 
     #[test]

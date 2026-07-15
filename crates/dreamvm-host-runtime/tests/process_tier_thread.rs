@@ -457,7 +457,7 @@ fn thread_body_panic_before_ack_preserves_the_rust_panic_reason() {
         Err(SpawnProcessError::InitFailed { reason }) => assert_eq!(
             reason.decode::<RustPanic>(),
             Ok(RustPanic {
-                message: Bytes(b"kaboom in thread init".to_vec())
+                message: Bytes::from(b"kaboom in thread init".to_vec())
             })
         ),
         other => panic!("a pre-ack thread panic must be InitFailed, got {other:?}"),

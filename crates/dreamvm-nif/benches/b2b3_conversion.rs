@@ -97,8 +97,8 @@ fn alloc_asserts() {
         black_box(i64::decode(TermRef::new(&i)).unwrap());
         black_box(bool::decode(TermRef::new(&bl)).unwrap());
         black_box(f64::decode(TermRef::new(&fl)).unwrap());
-        black_box(Bytes(vec![1u8, 2, 3]).to_term());
-        black_box(Bytes(vec![1u8, 2, 3]).into_term());
+        black_box(Bytes::from(vec![1u8, 2, 3]).to_term());
+        black_box(Bytes::from(vec![1u8, 2, 3]).into_term());
         black_box(1_234_567_i64.to_term());
         black_box("abc".to_owned().to_term());
         black_box("abc".to_owned().into_term());
@@ -163,14 +163,14 @@ fn alloc_asserts() {
     // reflects the ENCODE alone. `&self` clones the buffer; the by-value
     // `into_term` moves it -- a strictly smaller count (the elided clone).
     let payload = vec![0u8; 256];
-    let bytes_ref = Bytes(payload.clone());
+    let bytes_ref = Bytes::from(payload.clone());
     let (n_ref, v) = count_allocs(|| bytes_ref.to_term());
     assert_eq!(
         n_ref, ENCODE_BYTES_ALLOCS,
         "encode Bytes (&self) alloc count drifted: got {n_ref}"
     );
     black_box(v);
-    let bytes_owned = Bytes(payload.clone());
+    let bytes_owned = Bytes::from(payload.clone());
     let (n_owned, v) = count_allocs(|| bytes_owned.into_term());
     assert_eq!(
         n_owned, ENCODE_BYTES_OWNED_ALLOCS,
@@ -246,10 +246,10 @@ fn bench_encode(c: &mut Criterion) {
         bch.iter(|| black_box(black_box(9_876_i64).to_term()))
     });
     g.bench_function("bytes_arc", |bch| {
-        bch.iter(|| black_box(Bytes(black_box(payload.clone())).to_term()))
+        bch.iter(|| black_box(Bytes::from(black_box(payload.clone())).to_term()))
     });
     g.bench_function("bytes_arc_owned_move", |bch| {
-        bch.iter(|| black_box(Bytes(black_box(payload.clone())).into_term()))
+        bch.iter(|| black_box(Bytes::from(black_box(payload.clone())).into_term()))
     });
     g.finish();
 }

@@ -934,9 +934,12 @@ where
 /// Reach for `Bytes` (or `&[u8]`) for binary data. It is the owned
 /// counterpart of the borrowed [`&[u8]`](DecodeRef), and distinct from
 /// `Vec<u8>`, which is the proper-list container (`[b0, b1, ...]`). By-value
-/// encoding avoids cloning the `Vec` before DREAM constructs the term binary.
+/// encoding avoids cloning the buffer before DREAM constructs the term binary.
+/// Use [`Bytes::as_slice`], [`AsRef<[u8]>`](AsRef), or dereferencing to inspect
+/// the contents, and [`Bytes::into_vec`] when ownership of a `Vec<u8>` is
+/// needed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct Bytes(pub Vec<u8>);
+pub struct Bytes(Vec<u8>);
 
 impl Bytes {
     /// Copy a byte slice into an owned BEAM binary value.
@@ -1341,9 +1344,10 @@ impl<K: Encode, V: Encode> Encode for BTreeMap<K, V> {
 /// any other element type is rejected as `WrongType { expected: "iodata" }` --
 /// matching the `badarg` a C NIF's `enif_inspect_iolist_as_binary` returns.
 /// This type is decode-only. Use [`Bytes`] when an API requires one binary
-/// rather than general iodata.
+/// rather than general iodata. Use [`IoData::as_slice`] to inspect the
+/// flattened bytes or [`IoData::into_vec`] to take ownership of them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct IoData(pub Vec<u8>);
+pub struct IoData(Vec<u8>);
 
 impl IoData {
     /// The flattened bytes.
