@@ -28,7 +28,7 @@ lattice-based spec-diff). The lowering logic is ~1k-1.5k lines of real
 work (a `TypeExpr` walker with type-variable scoping, `when`-constraint
 binding, and user-type / opaque body registration); burying it inside a
 build-time generator would force an extraction later when the inference
-layer needs the same lowering. It earns its own crate now.
+layer needs the same lowering. A focused crate avoids that.
 
 The algorithm is borrowed from the sister analyzer's Erlang spec lifter
 (per AGENTS.md) but adapted to consume erly's already-parsed
@@ -147,13 +147,14 @@ OTP-26+ semantics. `record/0` (the OTP-29 native-records predefined
 type) is recognised and lowered to the `tuple()` approximation: every
 record value is a tagged tuple, so `tuple()` is a sound supertype that
 participates correctly in subtyping. A dedicated record lattice variant
-is out of scope until a caller surfaces that needs to distinguish a
-record from an arbitrary tagged tuple at the lattice level.
+is out of scope. A dedicated record lattice variant is speculative
+ergonomics: no caller needs to distinguish a record from an arbitrary
+tagged tuple at the lattice level yet.
 
 ### `when`-constraints and parametric polymorphism
 
 A `when V :: B` constraint's bound `B` is substituted into the signature,
-so the constrained structure survives -- EXCEPT when `B` is the top type
+so the constrained structure survives, EXCEPT when `B` is the top type
 (`term()` / `any()`): then `V` is a genuine universally-quantified type
 variable and stays a free `Param` rather than collapsing to `any()`. This
 preserves the declared polymorphism of OTP's higher-order specs:
@@ -181,33 +182,39 @@ as a fresh `Param`, so the linkage survives just like a
 - **The stdlib corpus + its generator.** `erly-types-stdlib` owns the
   OTP signature corpus and the `gen-types-stdlib` xtask; it *uses* this
   crate's lowering.
-- **Elixir / Gleam lowering at v0.1.** Elixir compiles `@spec`/`@type` to
-  the same Erlang absform (so `erly-elixir-spec` produces the same
-  `SpecDb` shape and this lowering applies), but Elixir/Gleam-specific
-  lowering wrinkles are deferred (see below).
+- **Elixir / Gleam-specific parsing.** Elixir compiles `@spec`/`@type`
+  to Erlang absform; this crate lowers that shared shape.
+  Language-specific parsing (`erly-elixir-spec`) is a sibling crate's
+  concern.
 
 ### Deferred (with engineering reason)
 
-- **Elixir/Gleam-specific lowering nuances.** The Erlang absform path
-  covers Elixir specs structurally (shared grammar). Elixir struct types,
-  protocol types, and Gleam HM-imported types may need dedicated handling.
-  Trigger: an Elixir/Gleam analysis caller in active work. Erlang is the
-  canonical reference (AGENTS.md); asymmetric depth is by design.
 - **Precise tagged-tuple record lowering.** `record/1` lowers to
   `tuple()` (any-arity tuple) rather than the concrete tagged tuple
   `{RecordName, Field1, ..., FieldN}`. The engineering blocker: a
   record's field *list* (declaration order + arity) lives in the
   `-record` attribute (`Form::Record`), not in the type form, and
-  `erly-spec`'s `SpecDb` carries no record table -- there is nothing to
+  `erly-spec`'s `SpecDb` carries no record table: there is nothing to
   thread the ordered fields from. Emitting a fixed tuple from the field
   *overrides* alone would place fields at hash-random positions (a
   soundness hazard the sister analyzer guards against by widening to
   `any()` when the table is absent); `tuple()` is the sound
-  approximation (a concrete tagged tuple is a subtype of it). Trigger: a
-  caller threads a record table (a `BTreeMap<TypeRef, Vec<Atom>>`
-  field-order map) into the lowering entry points, at which point
-  `record/1` can lower to the precise tagged tuple with overrides applied
-  by position and unoverridden fields defaulting to `any()`.
+  approximation (a concrete tagged tuple is a subtype of it). Unblocks
+  when `erly-spec` exposes a record table (a `BTreeMap<TypeRef,
+  Vec<Atom>>` field-order map) that the lowering entry points accept, at
+  which point `record/1` can lower to the precise tagged tuple with
+  overrides applied by position and unoverridden fields defaulting to
+  `any()`.
+
+### Deferred (speculative ergonomics)
+
+- **Elixir/Gleam-specific lowering nuances.** The Erlang absform path
+  covers Elixir specs structurally (shared grammar). Elixir struct types,
+  protocol types, and Gleam HM-imported types *may* need dedicated
+  handling, but no concrete caller has surfaced a type shape that the
+  shared absform path lowers incorrectly. Erlang is the canonical
+  reference (AGENTS.md); asymmetric depth is by design. Waits for a
+  consumer that hits a real lowering gap.
 
 ## Definition of done for v0.1
 
@@ -220,7 +227,7 @@ as a fresh `Param`, so the linkage survives just like a
 - Type variables and `when` constraints bind to `ParamId`s correctly and
   round-trip through the lattice's `substitute_params`.
 - Tests over real committed fixtures (lower the specs of a real `.beam`'s
-  Dbgi and assert the resulting lattice types via subtyping -- see
+  Dbgi and assert the resulting lattice types via subtyping; see
   `tests/realfixture.rs`, which drives the OTP `gen_server.beam` end to
   end). Scope doc matches the shipped API; layer registered at tier 4;
   `just preflight` green.
