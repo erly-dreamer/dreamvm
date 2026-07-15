@@ -1443,12 +1443,9 @@ impl Scheduler {
                     native_imports: Some(Arc::clone(&self.env.native_imports)),
                     running_slot: Some(running_slot),
                     scheduler_info: Some(SchedulerInfo {
-                        // R5: the scheduler count is sourced from the runtime
-                        // `Environment::scheduler_count` (=1 at v0.6) rather than a
-                        // literal, so the R6 N>1 flip changes `system_info(schedulers)`
-                        // in ONE place. The id is sourced from self.id
-                        // (SchedulerId::FIRST == 1 at N=1) so it tracks the real
-                        // per-scheduler identity.
+                        // The scheduler count comes from the shared environment,
+                        // so every worker reports the same configured total. The
+                        // id comes from this scheduler's one-based identity.
                         scheduler_count,
                         // The mutable online count `erlang:system_flag(
                         // schedulers_online, N)` stores on `VmRegistries`.

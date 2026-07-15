@@ -1657,17 +1657,12 @@ pub struct ProcessTable {
     /// `try_spawn_link`.
     max_processes: u32,
 
-    /// Cross-scheduler outbox (multi-scheduler R2).
+    /// Cross-scheduler outbox.
     ///
-    /// `None` at N=1 (today): the VM constructs exactly one scheduler, so every
-    /// local-node pid is owned by *this* table and there is no other scheduler
-    /// to route to. With the outbox absent, [`Self::home_is_local`] is the pure
-    /// node check it was at R1 and the cross-scheduler send arm in `route_send`
-    /// is unreachable -- behaviour is byte-identical.
+    /// `None` in a one-scheduler runtime, where every local-node pid belongs to
+    /// this table and [`Self::home_is_local`] only needs the node check.
     ///
-    /// `Some` only when the VM runs N>1 schedulers (R6) or when a constructed
-    /// test stands up two tables to exercise the routing seam (the R2 DoD test).
-    /// When present, [`Self::home_is_local`] consults it so a pid homed on a
+    /// When present, [`Self::home_is_local`] consults it so a pid resident on a
     /// sibling scheduler reports `false`, and [`Self::try_route_cross_sched`]
     /// enqueues a [`CrossSchedSignal`] onto that sibling's inbox `Sender`.
     cross_sched: Option<CrossSchedOutbox>,
@@ -1684,8 +1679,7 @@ pub struct ProcessTable {
     receive_trace_hook: Option<ReceiveTraceHook>,
 }
 
-/// The per-scheduler cross-scheduler outbox: how *this* table reaches the
-/// inboxes of sibling schedulers (multi-scheduler R2).
+/// How this process table reaches sibling scheduler inboxes.
 ///
 /// A [`ProcessTable`] is per-scheduler. A send/signal whose target pid is owned
 /// by a *different* scheduler cannot touch that scheduler's table directly
@@ -1695,13 +1689,10 @@ pub struct ProcessTable {
 /// inbox; that sibling drains it at its next slot boundary
 /// (`drain_scheduler_inbox`) and applies it under its own `&mut`.
 ///
-/// At N=1 no outbox is installed (the field is `None`); the home resolver and
-/// the sender vector only have work to do once a second scheduler exists. The
-/// resolver is held as a boxed `Fn` so the home-from-pid encoding (a
-/// `dreamvm-process` pid-layout change reserved for R6) and the layer-7
-/// `SchedulerId` numbering stay out of this layer: the outbox speaks in flat
-/// home indices (`0..senders.len()`), and the installer (the scheduler, L7)
-/// supplies both the resolver and the sender vector.
+/// A one-scheduler runtime installs no outbox. The resolver is held as a boxed
+/// function so placement policy, migration overrides, and layer-7 scheduler
+/// identities stay out of this crate. The outbox speaks in flat home indices
+/// (`0..senders.len()`), and the scheduler supplies the resolver and senders.
 pub struct CrossSchedOutbox {
     /// This table's own home index (`0`-based). A target whose resolved home
     /// equals `home` is self-owned and stays on the local fast path.
@@ -1710,9 +1701,8 @@ pub struct CrossSchedOutbox {
     /// this scheduler's own inbox (never used by the routing fast path -- a
     /// self-owned target never enqueues).
     senders: Vec<CrossSchedSender>,
-    /// Resolve a target pid to its home scheduler index. At R6 this reads the
-    /// home-from-pid encoding (+ the migration override); in the R2 test it is
-    /// an explicit closure the test supplies.
+    /// Resolve a target pid to its current scheduler index, including any
+    /// migration override.
     home_of: Box<dyn Fn(&ErlPid) -> usize + Send + Sync>,
     /// Wake the scheduler at the given home index after a signal is routed onto
     /// its inbox (multi-scheduler R6 wakeup). Type-erased so this layer holds no
@@ -3183,7 +3173,7 @@ impl ProcessTable {
         }
     }
 
-    /// Install the cross-scheduler outbox (multi-scheduler R2 / R6).
+    /// Install the cross-scheduler outbox.
     ///
     /// `home` is this table's `0`-based home index; `senders` holds one inbox
     /// `CrossSchedSender` per scheduler (so `senders[home]` is this
@@ -3191,9 +3181,8 @@ impl ProcessTable {
     /// index. After install, [`Self::home_is_local`] consults the outbox and
     /// [`Self::try_route_cross_sched`] can enqueue onto a sibling's inbox.
     ///
-    /// At N=1 the VM never installs an outbox (there is no sibling to route to),
-    /// so the behaviour is byte-identical. This is the seam the N>1 flip (R6)
-    /// wires; the R2 DoD test drives it directly with two tables.
+    /// A one-scheduler VM never installs an outbox because there is no sibling
+    /// to route to.
     pub fn install_cross_sched_outbox(
         &mut self,
         home: usize,

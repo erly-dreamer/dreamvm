@@ -1417,10 +1417,9 @@ impl Scheduler {
 
     /// Set the runtime BEAM-scheduler count (`+S`) that
     /// `erlang:system_info(schedulers / schedulers_online)` reports
-    /// (multi-scheduler R5). At v0.6 R5 the count is fixed at 1; the R6 N>1 flip
-    /// calls this once when spawning the scheduler-thread pool, and every
-    /// `system_info` reply across all schedulers follows the new value. Takes
-    /// `&self` (interior atomic) for the shared `Arc<Environment>`.
+    /// across the VM. The scheduler set calls this when it builds the worker
+    /// pool, and every `system_info` reply reads the shared value. Takes `&self`
+    /// through the environment's interior atomics.
     pub fn set_scheduler_count(&self, n: u32) {
         self.set_scheduler_counts(n, n);
     }
@@ -2189,7 +2188,7 @@ impl Scheduler {
         self.kernel.substrate_query_sender()
     }
 
-    /// Clone this scheduler's cross-scheduler inbox sender (multi-scheduler R2).
+    /// Clone this scheduler's cross-scheduler inbox sender.
     ///
     /// A *sibling* scheduler holds the clone and pushes a
     /// [`dreamvm_resources::cross_sched::CrossSchedSignal`] onto it whenever one
@@ -2198,11 +2197,9 @@ impl Scheduler {
     /// its `&mut ProcessTable` -- the H4 keystone transport (ADR 0014), mirroring
     /// [`Self::dist_inbox_sender`] for cross-*node* events.
     ///
-    /// The N>1 flip (R6) wires every scheduler's `ProcessTable` outbox to the
-    /// full vector of sibling senders collected via this accessor
-    /// (`ProcessTable::install_cross_sched_outbox`). At N=1 nothing clones it: the
-    /// single scheduler owns every pid, so the inbox stays empty and the drain is
-    /// a no-op.
+    /// `SchedulerSet` collects these senders and wires every process-table
+    /// outbox to the full sibling vector. A one-scheduler runtime installs no
+    /// outbox, so this inbox remains empty.
     pub fn cross_sched_inbox_sender(
         &self,
     ) -> dreamvm_resources::cross_sched::Sender<dreamvm_resources::cross_sched::CrossSchedSignal>

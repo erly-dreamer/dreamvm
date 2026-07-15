@@ -92,17 +92,15 @@ pub enum StagedToken {
 
 /// A signal destined for a process owned by a (possibly different) scheduler.
 ///
-/// At N=1 every target is self-owned, so no `CrossSchedSignal` is ever enqueued
-/// in production today (the routing fast path keeps every send on the direct
-/// `self.table.send` path). The enum exists so the cross-scheduler transport
-/// (R2's per-scheduler inbox) and its loom harness can be built and model-checked
-/// before the N>1 flip (R6).
+/// A one-scheduler VM keeps every local delivery on the direct process-table
+/// path. With sibling schedulers, the residency resolver sends this envelope
+/// to the current owner and wakes that scheduler's inbox drain.
 ///
 /// The variant set mirrors the signal surface the design enumerates as crossing
 /// schedulers ("link/unlink, monitor DOWN, exit, group-leader, port-data, timer
 /// fire targeting a remote-scheduler pid", `multi-scheduler-runtime.md` H4). It
 /// is the same logical surface `dreamvm_process::Signal` carries within one
-/// scheduler; `CrossSchedSignal` is the *transport envelope* that carries it to
+/// scheduler; `CrossSchedSignal` is the transport envelope that carries it to
 /// the owning scheduler, where it is applied into the local
 /// `Process.signal_queue` / mailbox under that scheduler's `&mut`.
 ///
