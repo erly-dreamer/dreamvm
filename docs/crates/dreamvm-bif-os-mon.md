@@ -19,10 +19,9 @@ level and serves them from a native backend that reads the host `/proc`
 pseudo-files directly. The `cpu_sup`/`memsup`/`disksup` gen_servers need
 not boot.
 
-The full architecture decision (intercept-not-emulate, the rejected
-alternatives, the per-call OTP-source citations, the scheduler-blocking
-analysis, and the chunk sequence) lives in `docs/design/os-mon.md`.
-This scope doc is the per-crate ADR-0005 gate for the implementation.
+The current runtime contract, native-interception rationale, semantic
+constraints, and maintainer map live in `docs/design/os-mon.md`. This scope doc
+defines the crate boundary required by ADR 0005.
 
 ## Why this is in scope
 
@@ -267,16 +266,8 @@ anti-pattern). Two tiers:
 ### Out of domain
 
 - **Emulating the os_mon C port programs** (`cpu_sup`/`memsup`
-  executables, the `sh -s disksup`/`df` text protocol). Rejected in
-  `docs/design/os-mon.md` Decision 1: it rebuilds the C<->Erlang IPC
-  wire format the no-C-NIF-ABI strategy exists to delete.
+  executables, the `sh -s disksup`/`df` text protocol). The rationale for
+  intercepting public MFAs instead is in `docs/design/os-mon.md`.
 - **`{disk_almost_full, MntOn}` alarm_handler alarms.** The read API
   (the dashboard path) does not depend on alarms; replicated only
   if/when alarm_handler is wired.
-
-### Pending (later wave, with chunk numbers)
-
-- None. O-1..O-6 landed; os_mon is CLOSED. The only residual -- a full
-  Phoenix LiveDashboard *web boot* rendering the OS-data page over HTTP --
-  is an acceptance-harness item (`docs/process/backlog.md`, Observability),
-  not an os_mon-backend gap.
