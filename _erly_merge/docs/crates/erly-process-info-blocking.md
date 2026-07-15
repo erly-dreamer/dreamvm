@@ -34,7 +34,7 @@ owns the connection-driving wrapper:
   layer 7, this crate is layer 5);
   `Node::start_process_info_blocking` borrows a real local pid
   from the Node's `ProcessRegistry`, wires this client to the
-  Node-owned adapter, and returns `(ProcessInfoClient, Pid)` so
+  Node-owned adapter, and returns `(ProcessInfoClient, Pid, Mailbox)` so
   the caller can `recv` on the mailbox. See
   *Identity sources* below.
 - Three typed methods (`info`, `info_items`, `list_processes`)
@@ -54,7 +54,8 @@ the I/O stack compose against `erly-process-info` directly;
 the cluster-toolkit `erly-cluster::process` (chunk 2 of
 cluster consolidation) is the canonical sans-io caller.
 
-Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl`.
+Reference: `erts/preloaded/src/erlang.erl:5573-5601, 8684`
+(`process_info/1` at 5573, `processes/0` at 5598, `process_info/2` at 8684).
 
 ## Identity sources
 
@@ -70,8 +71,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   peer, serves only as the originator-slot value the wire
   format demands, and inherits the `block_call` Gleader
   divergence (see `docs/by-design.md`). Mode-A initiator-only
-  callers with no `erly-node-blocking` use this path. This is the
-  only constructor shipping today.
+  callers with no `erly-node-blocking` use this path.
 
 - **Node-bound** (`Node::start_process_info_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025 -- the representative
@@ -79,13 +79,11 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   When a caller is running a `erly_node_blocking::Node`, the
   Node-bound constructor borrows a real local pid from the
   Node's `ProcessRegistry`, binds this client to it, and
-  returns the pid to the caller so they can `recv` on the
-  mailbox. Reply routing lands in a real mailbox;
+  returns `(ProcessInfoClient, Pid, Mailbox)` so the caller
+  can `recv` on the mailbox. Reply routing lands in a real mailbox;
   `group_leader: self_pid` becomes meaningful (IO arrives as
   messages, not silent drops); peer-side
-  `process_info(Pid, ...)` sees a real live pid. Lands when
-  the first Node-hosted caller materialises (likely Wave-4
-  alongside `erly-node-blocking`'s buildout).
+  `process_info(Pid, ...)` sees a real live pid.
 
 The two constructors share the rest of the public surface; the
 typed BIF methods and the error type are identical on either
@@ -129,9 +127,11 @@ What this crate adds on top of the codec:
 
 - **Streaming `list_processes`.** Cluster-of-thousands
   workloads may want sharded enumeration via
-  `erlang:processes_iterator/0`. *Engineering reason:* no
-  caller profile yet; the all-at-once form is fine for
-  small / medium nodes.
+  `erlang:processes_iterator/0`. *Engineering reason:*
+  `processes_iterator/0` was introduced in OTP 28.0; the
+  supported peer-OTP floor is 26+. Calling a BIF absent on the
+  peer surfaces as a `badrpc` shape that varies by OTP version.
+  Unblocks when the peer floor moves to 28+.
 
 ## Definition of done for v0.1
 
@@ -180,9 +180,7 @@ across threads by wrapping in a `Mutex`).
 
 ## Open questions
 
-1. **Connection re-use across `-blocking` families.** Same pattern
-   as the rest of the live-node blocking family: not earned at
-   v0.1.
+None at v0.1.
 
 ## Cross-references
 
