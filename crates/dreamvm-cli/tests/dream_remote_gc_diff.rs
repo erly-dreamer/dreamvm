@@ -7,8 +7,10 @@
 //! This distinction matters in DREAM: a native `/1` intercept used to set the
 //! target's deferred-GC flag and return `true` immediately. A target parked in
 //! `receive` might never reach the slot boundary that consumed the flag. The
-//! probe below checks that `/1` is not a builtin and that its target collection
-//! is reflected in VM accounting before the call returns.
+//! probe below checks that `/1` is an exported, non-builtin preloaded wrapper
+//! and that its target collection is reflected in VM accounting before the
+//! call returns. The export row also guards native BIFs, an ordinary loaded
+//! module, and missing functions and modules.
 
 mod support;
 
@@ -17,9 +19,14 @@ use support::{otp_root, result_lines, run_dream_escript, run_otp_escript, tempfi
 const PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
-    io:format("builtin|~p~n", [
-        erlang:is_builtin(erlang, garbage_collect, 1)
-    ]),
+    io:format("exports|~p~n", [{
+        erlang:function_exported(erlang, garbage_collect, 1),
+        erlang:is_builtin(erlang, garbage_collect, 1),
+        erlang:function_exported(erlang, dream_missing_function, 0),
+        erlang:function_exported(dream_missing_module, run, 0),
+        erlang:function_exported(erlang, phash2, 1),
+        erlang:function_exported(?MODULE, main, 1)
+    }]),
     Parent = self(),
     Target = spawn(fun() ->
         %% Keep enough live data to make this a real target-owned collection,
@@ -50,7 +57,11 @@ fn remote_gc_waits_for_the_parked_targets_collection_like_otp() {
     let otp = result_lines(&otp_output);
     assert_eq!(
         otp,
-        ["builtin|false", "remote_gc|{true,true}", "dead_gc|false",],
+        [
+            "exports|{true,false,false,false,true,true}",
+            "remote_gc|{true,true}",
+            "dead_gc|false",
+        ],
         "unexpected pinned-OTP contract:\n{otp_output}"
     );
 

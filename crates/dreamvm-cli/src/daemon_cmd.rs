@@ -4473,15 +4473,15 @@ fn configure_code_path(
     //
     // The erts ebin (`erts-*/ebin`) is the source for ERTS preloaded modules
     // (`erlang`, `init`, `prim_file`, `prim_inet`, ...). OTP reports them via
-    // `code:is_loaded/1` as `{file, preloaded}` and via `code:all_loaded/0`
-    // as `{M, preloaded}`. DREAM dispatches their BIFs natively without loading
-    // a `.beam`, so they are not registered in the code-server. Registering them
-    // via `register_preloaded` lets `is_loaded` and `all_loaded` match OTP.
+    // `code:is_loaded/1` as `{file, preloaded}` and makes their export tables
+    // visible before the code server starts. DREAM serves BIFs natively and
+    // lowers Erlang wrapper bodies lazily, but it still registers the decoded
+    // export metadata here so `function_exported/3` sees the same current code.
     //
     // OTP source: `lib/kernel/src/code_server.erl::init/3` (stick loop) +
     // `erts/preloaded/src/` (the 22 preloaded modules as of OTP 29).
     if let Some(otp_lib_ebins) = discovered_otp_lib_ebins {
-        init_otp_sticky_and_preloaded(scheduler, &otp_lib_ebins, embedded_otp.as_ref());
+        init_otp_sticky_and_preloaded(scheduler, &otp_lib_ebins, embedded_otp.as_ref())?;
     }
 
     Ok(())
@@ -4515,8 +4515,7 @@ fn init_otp_sticky_and_preloaded(
     scheduler: &mut dreamvm_sched::Scheduler,
     otp_lib_ebins: &[PathBuf],
     embedded: Option<&dreamvm_code_server::EmbeddedArchive>,
-) {
-    let mut cs = scheduler.code_server();
+) -> Result<(), DaemonError> {
     for ebin_dir in otp_lib_ebins {
         // Identify the erts ebin by its parent directory name (`erts-<vsn>`).
         let is_erts = ebin_dir
@@ -4553,15 +4552,45 @@ fn init_otp_sticky_and_preloaded(
             };
             // Every module in an OTP lib dir is sticky (OTP sticks all lib
             // dirs at code_server init).
-            cs.stick_module(atom.clone());
-            // Erts preloaded modules also get a preloaded registration so
-            // `code:is_loaded/1` and `code:all_loaded/0` match OTP's
-            // `{file, preloaded}` / `{M, preloaded}` contract.
+            scheduler.code_server().stick_module(atom.clone());
+            // ERTS preloaded modules also publish their decoded export table.
+            // This changes metadata visibility only; executable wrappers still
+            // lower on first dispatch.
             if is_erts {
-                cs.register_preloaded(atom);
+                let bytes = match embedded {
+                    Some(archive) if archive.owns(ebin_dir) => {
+                        archive.read_module_bytes(ebin_dir, &stem).ok_or_else(|| {
+                            DaemonError::load(format!(
+                                "embedded OTP is missing preloaded module {stem}.beam"
+                            ))
+                        })?
+                    }
+                    _ => {
+                        let path = ebin_dir.join(format!("{stem}.beam"));
+                        std::fs::read(&path).map_err(|error| {
+                            DaemonError::load(format!(
+                                "failed to read preloaded module {}: {error}",
+                                path.display()
+                            ))
+                        })?
+                    }
+                };
+                let module = dreamvm_loader::parse_beam(&bytes).map_err(|error| {
+                    DaemonError::load(format!(
+                        "failed to parse preloaded module {stem}.beam: {error}"
+                    ))
+                })?;
+                if module.name != atom {
+                    return Err(DaemonError::load(format!(
+                        "preloaded file {stem}.beam declares module {}",
+                        module.name.as_str()
+                    )));
+                }
+                scheduler.register_preloaded_module_metadata(&module);
             }
         }
     }
+    Ok(())
 }
 
 /// True when `path` is an ebin dir of the named OTP application, i.e.

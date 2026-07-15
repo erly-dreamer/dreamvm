@@ -1528,6 +1528,29 @@ impl Scheduler {
         self.env.code_server.lock().unwrap()
     }
 
+    /// Register one ERTS preloaded module's loaded-state and export metadata.
+    ///
+    /// OTP makes preloaded modules current before the code server starts, so
+    /// `code:is_loaded/1`, `code:all_loaded/0`, and
+    /// `erlang:function_exported/3` must observe them before their first call.
+    /// DREAM still lowers executable Erlang wrapper bytecode lazily; this
+    /// startup method does not add the module to the dispatch table.
+    pub fn register_preloaded_module_metadata(
+        &mut self,
+        module: &dreamvm_loader::ModuleRepr,
+    ) {
+        self.env
+            .code_server
+            .lock()
+            .unwrap()
+            .register_preloaded(module.name.clone());
+        self.env
+            .modules
+            .read()
+            .unwrap()
+            .register_preloaded_metadata(module);
+    }
+
     /// This scheduler's identity (`1..=N`; `SchedulerId::FIRST` today).
     ///
     /// The source of truth for `erlang:system_info(scheduler_id)` and the

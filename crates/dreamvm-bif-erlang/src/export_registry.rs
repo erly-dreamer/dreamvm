@@ -90,6 +90,30 @@ impl ExportRegistry {
         }
     }
 
+    /// Register exports and local functions from decoded BEAM metadata.
+    ///
+    /// DREAM uses this for ERTS preloaded modules. Those modules are current
+    /// before the code server starts, so `erlang:function_exported/3` must see
+    /// their export tables immediately even though DREAM defers lowering an
+    /// Erlang wrapper body until its first call. This method updates only the
+    /// export and tracing views; it does not make the module dispatchable.
+    pub fn register_module_metadata(&self, module: &dreamvm_loader::ModuleRepr) {
+        let module_name = module.name.as_str();
+        let exports: Vec<(&str, u32)> = module
+            .exports
+            .iter()
+            .map(|export| (export.name.as_str(), export.arity))
+            .collect();
+        self.register_module_exports(module_name, &exports);
+
+        let functions: Vec<(&str, u32)> = module
+            .functions
+            .iter()
+            .map(|function| (function.name.as_str(), function.arity))
+            .collect();
+        self.register_module_functions_str(module_name, &functions);
+    }
+
     /// Register the COMPLETE function set (exported + local) for a loaded
     /// module, the `&str` analogue of the trait method below. Called from the
     /// scheduler's preload path, which works in `&str`s.
@@ -260,5 +284,19 @@ mod tests {
         assert!(!reg.is_exported(&atom("a"), &atom("helper"), 1));
         reg.register_module_exports("a", &[("helper", 1)]);
         assert!(reg.is_exported(&atom("a"), &atom("helper"), 1));
+    }
+
+    #[test]
+    fn decoded_metadata_registers_only_the_modules_real_exports() {
+        let module = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+            .expect("factorial fixture must parse");
+        let registry = ExportRegistry::new();
+
+        registry.register_module_metadata(&module);
+
+        assert!(registry.is_exported(&atom("factorial"), &atom("fact"), 1));
+        assert!(!registry.is_exported(&atom("factorial"), &atom("fact"), 2));
+        assert!(!registry.is_exported(&atom("factorial"), &atom("missing"), 0));
+        assert!(!registry.is_exported(&atom("missing_module"), &atom("fact"), 1));
     }
 }

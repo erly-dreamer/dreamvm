@@ -61,6 +61,12 @@ is `CodeServerError::NoFile`, corresponding to OTP's `{error, nofile}`. Boot and
 direct `code:ensure_loaded/1` use this synchronous path. Hot scheduler paths can
 use `async_loader::load_beam_file` and commit the result separately.
 
+ERTS preloaded modules are current before OTP starts the code server. DREAM
+registers their loaded-state and decoded export metadata during runtime setup,
+so `code:is_loaded/1`, `code:all_loaded/0`, and `function_exported/3` see them
+immediately. Executable Erlang wrapper bodies remain lazily lowered on first
+dispatch; native BIFs do not need those bodies.
+
 ## Purge and `on_load`
 
 This crate owns the generation transitions, not the process-aware decision:

@@ -17,17 +17,18 @@
 //!   BIF reads through `&mut ProcessTable` without having to reach the
 //!   dispatch table directly.
 //!
-//! The two are always populated together (`register_module` registers
-//! both; `preload_embedded_modules` registers both) and conceptually
-//! form the "modules known to this Scheduler" subsystem. Bundling them
-//! is the first step of the `Scheduler` god-object decomposition (see
-//! `docs/design/sched-decomposition.md`).
+//! Ordinary loads populate both tables together (`register_module` registers
+//! both; `preload_embedded_modules` registers both). ERTS preloaded modules are
+//! the exception: their export metadata is visible at startup, while DREAM
+//! lowers an Erlang wrapper body lazily when it is first dispatched. Together
+//! these tables form the "modules known to this Scheduler" subsystem.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_bif_erlang::ExportRegistry;
 use dreamvm_ir::DreamModule;
+use dreamvm_loader::ModuleRepr;
 use dreamvm_term::AtomIndex;
 
 /// The per-`Scheduler` module + export view.
@@ -72,6 +73,16 @@ impl ModuleRegistry {
     /// `ProcessTable::export_lookup` install path).
     pub fn export_registry(&self) -> Arc<ExportRegistry> {
         Arc::clone(&self.export_registry)
+    }
+
+    /// Add a preloaded module's decoded export metadata without installing a
+    /// dispatchable module.
+    ///
+    /// ERTS preloaded modules are already current when OTP starts its code
+    /// server. DREAM mirrors that visibility here while retaining lazy lowering
+    /// for wrapper bytecode that is not called during boot.
+    pub fn register_preloaded_metadata(&self, module: &ModuleRepr) {
+        self.export_registry.register_module_metadata(module);
     }
 
     /// `true` if the named module is currently dispatchable.

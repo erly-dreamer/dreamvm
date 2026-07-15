@@ -390,10 +390,11 @@ pub struct CodeServer {
     /// embedded in the VM, not loaded from disk).
     ///
     /// OTP: `code:is_loaded/1` returns `{file, preloaded}` for these modules
-    /// (`code_server.erl:55`). In DREAM, these are modules whose BIFs are
-    /// dispatched natively without loading a `.beam` file, so they are never
-    /// registered via `load_module/2`. The `preloaded_set` lets
-    /// `is_loaded/1` and `all_loaded/0` faithfully report them.
+    /// (`code_server.erl:55`). In DREAM, their BIFs are dispatched natively and
+    /// their Erlang wrapper bytecode is lowered lazily, so they are not
+    /// initially registered via `load_module/2`. The `preloaded_set` lets
+    /// `is_loaded/1` and `all_loaded/0` faithfully report them; the scheduler
+    /// separately seeds their decoded exports for `function_exported/3`.
     ///
     /// Populated at startup by `Scheduler` when OTP root is discovered
     /// (the erts preloaded module list is fixed at compile time per OTP version).

@@ -180,13 +180,6 @@ Current quality-of-life candidates:
   was requested. Thread the capture context into the model and differential the
   header for a crash on a non-default scheduler; never present synthetic
   scheduler identity as observed state.
-- **FIX-NOW: preloaded Erlang exports are invisible before first dispatch.**
-  On a fresh `dreamvm escript` VM,
-  `erlang:function_exported(erlang, garbage_collect, 1)` returns `false`; the
-  pinned OTP returns `true`. Calling the wrapper once makes it dispatchable,
-  which points to DREAM lazily loading `erlang.beam` without seeding its
-  exports into the scheduler registry at boot. Audit all preloaded modules so
-  `function_exported/3` observes their exports before their first call.
 - **Language-launcher parity.** The namespaced and multi-call help surfaces
   track the pinned OTP and Elixir option inventories without requiring host
   language binaries. Known high-level launcher gaps fail explicitly instead
