@@ -396,45 +396,32 @@ call `parse_segment` on them.
   I/O to find `Name.1`, `Name.2`, ..., `Name.idx`,
   `Name.siz` is caller territory. The crate parses each
   file given its bytes; callers compose. A blocking
-  adapter (`erly-disk-log-blocking`) lands when a caller
-  asks.
+  adapter that wraps the parsers with directory I/O is a
+  separate crate concern, not part of this sans-io format
+  crate.
 - **Continuation cookies.** OTP's `chunk/2` returns a
   `Continuation` opaque value the next call passes back. The
   Rust iterator API is the natural shape; callers wanting
   to pause iteration save the byte offset themselves.
+  `DiskLogEntry.offset` provides the resume position.
 - **DoS hardening.** Per stewardship trust model; format
   crates fail clean on corrupt input but are not tuned to
-  defeat attackers.
+  defeat attackers. The bad-byte scanner is O(remaining-
+  bytes) worst case (one check per byte, matching OTP);
+  a consecutive-bad-bytes cap would be a DoS mitigation,
+  not a correctness improvement.
 - **Salsa, async.** ADRs 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not
   log.
 
 ### Deferred (with engineering reason)
 
-- **Byte-walk performance on adversarial inputs.** A
-  pathological segment file (random bytes inside a valid
-  header) can drive the bad-byte scanner through every
-  remaining byte. Each failed magic check advances exactly
-  one byte (O(1) per check), but with no valid marker ahead
-  the scanner performs one check per remaining byte, so the
-  total work is O(remaining-bytes) in the worst case. v0.1
-  walks one byte at a time matching OTP's behaviour.
-  *Engineering reason:* the only callers we know of feed
-  this crate well-formed disk_log output from a real OTP
-  node; the worst-case linear scan is acceptable. A bounded
-  scan (`max_consecutive_bad_bytes` cap) lands when a
-  forensic caller's input shape demands it.
-- **Continuation token API.** A `Continuation` opaque value
-  matching OTP's `chunk_continuation()` shape (so callers
-  porting from `disk_log:chunk/2` keep their state machine)
-  is in domain. *Engineering reason:* the Rust iterator
-  shape covers every workload we know of. If a caller
-  needs explicit suspend / resume across iterator drops,
-  expose the `iter_at_offset(offset: u64)` constructor.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern. *Engineering reason:* disk_log reads are a cold
   path in the consuming tools (forensic snapshot once per
-  case, mnesia migration once per upgrade).
+  case, mnesia migration once per upgrade). The
+  "don't be embarrassing" budget below is conservative and
+  named; benchmarks verify the claim for a cold path.
 
 ## Definition of done for v0.1
 
@@ -550,9 +537,9 @@ Sans-io per ADR 0002. Pure data + parser. No salsa
    because OTP itself defaults to accepting `Opened` files
    in read-only mode (`disk_log_1.erl:384-387`); the strict
    variant would only mirror an explicit `dets`-style
-   `repair => force` pattern that disk_log lacks. If a
-   future caller wants "fail at parse on uncleanly
-   closed", a `parse_segment_strict` lands as a follow-on.
+   `repair => force` pattern that disk_log lacks. A
+   `parse_segment_strict` follow-on is reversible if a
+   caller wants fail-at-parse on uncleanly closed.
 2. **Mnesia commit-tuple decoding helper.** A `.DCL`
    caller always wants the leading `#log_header{}` and
    the per-entry `{{Tab, Key}, Value, Op}` shape. v0.1
@@ -565,8 +552,8 @@ Sans-io per ADR 0002. Pure data + parser. No salsa
    rest is missing). v0.1 treats a non-zero-leading-byte
    `.idx` as v0 per OTP's `print_index_file/1` fallback;
    the parser is tolerant rather than strict, matching OTP.
-   A caller surfacing a corpus where strict detection
-   matters lands a strict-mode follow-on.
+   A strict-mode variant is reversible if a caller's corpus
+   makes the detection ambiguity material.
 
 ## Notes on design choices
 
