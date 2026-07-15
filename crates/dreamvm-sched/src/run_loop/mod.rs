@@ -923,6 +923,7 @@ impl Scheduler {
                 // poll: a connect trap that arms its socket's default `{active, true}`
                 // delivery (`gen_tcp:connect` with no explicit `{active, _}`) calls
                 // Registries are set once before the loop by VmGlobalGuard.
+                self.enforce_fiber_queue_limits();
                 self.resume_completed_traps();
 
                 // Drain the persistent DistInbox and apply every queued event to the
@@ -1203,7 +1204,7 @@ impl Scheduler {
                         proc.status = ProcessStatus::Running;
                     }
                     if sig_cap > 0 {
-                        signal_queue_len = proc.inbox.signal_len();
+                        signal_queue_len = proc.pending_signal_len();
                         sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
                     }
                     running_slot.pending_introspect = !proc.pending_introspect_is_empty();
@@ -1948,14 +1949,14 @@ impl Scheduler {
                 .load(std::sync::atomic::Ordering::Relaxed);
             let mailbox_over_cap = cap > 0
                 && self.kernel.table.get(&erl_pid).is_some_and(|proc| {
-                    (proc.inbox.message_len() as u64) >= cap
+                    (proc.pending_message_len() as u64) >= cap
                         && !matches!(proc.status, ProcessStatus::Exiting(_))
                 });
             if mailbox_over_cap {
                 let mq_len = self
                     .kernel.table
                     .get(&erl_pid)
-                    .map(|p| p.inbox.message_len())
+                    .map(|p| p.pending_message_len())
                     .unwrap_or(0);
                 tracing::warn!(
                     pid = %erl_pid,

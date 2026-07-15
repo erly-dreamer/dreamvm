@@ -1,5 +1,6 @@
 //! The synchronous callback implemented by a Rust-backed DREAM process.
 
+use dreamvm_process::PendingMessageTracker;
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -36,6 +37,19 @@ use dreamvm_term::Term;
 /// driver. Higher-level process homes provide async waits, timers, links,
 /// monitors, and typed messaging through a context object.
 pub trait RustProcess: Send + Sync + 'static {
+    /// Generation-local accounting for messages this implementation forwards
+    /// to another execution home.
+    ///
+    /// Synchronous implementations use the default `None`: receiving in
+    /// `handle_message` completes the work. Channel-backed bridges return a
+    /// tracker and wrap each forwarded value with its pending envelope so VM
+    /// queue limits and introspection continue to see the message until the
+    /// body receives it.
+    #[doc(hidden)]
+    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
+        None
+    }
+
     /// Called once per message delivered to this process's mailbox.
     ///
     /// `msg` is the arriving term. The return value is a (possibly empty)

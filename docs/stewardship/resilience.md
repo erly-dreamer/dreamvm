@@ -59,8 +59,9 @@ not as performance targets:
 
 - Max heap size per process: terminates the process with a
   `system_limit` exit reason, matching OTP.
-- Max message queue length: terminates the process under the same
-  rule.
+- Max pending-message and pending-signal counts: terminate the owner with
+  `{message_queue_overflow, N}` or `{signal_queue_overflow, N}`. Pending counts
+  include cross-scheduler staging and native process-home bridges.
 - Max atom table size: matches the OTP default (and is configurable
   per the atom-table design).
 

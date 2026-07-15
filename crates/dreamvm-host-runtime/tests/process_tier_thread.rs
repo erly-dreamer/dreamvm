@@ -57,6 +57,43 @@ struct RustPanic {
 }
 
 #[test]
+fn process_summary_keeps_forwarded_thread_messages_pending_until_receive() {
+    let vm = vm_with_ceiling(4);
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            ctx.ready();
+            release_rx.recv().expect("test releases process body");
+            assert!(ctx.recv::<i64>().is_some());
+            assert!(ctx.recv::<i64>().is_some());
+            Ok(())
+        }))
+        .expect("spawn thread process");
+
+    process.send_blocking(1_i64).expect("send first message");
+    process.send_blocking(2_i64).expect("send second message");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let summary = process
+            .summary_blocking()
+            .expect("scheduler answers")
+            .expect("process remains alive");
+        if summary.pending_message_count == 2 && summary.message_queue_len == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "forwarded messages never became visible as pending: {summary:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    release_tx.send(()).expect("release process body");
+}
+
+#[test]
 fn thread_tier_serves_a_call_through_its_context_with_blocking_recv() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();

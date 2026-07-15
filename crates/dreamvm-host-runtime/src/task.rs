@@ -433,6 +433,12 @@ async fn service_command(
             let pg = scope_mut(scopes, scope, &mut sub);
             let _ = pg.handle_peer_message(&mut sub, &term);
         }
+        HostCommand::TrackedPeerMessage { scope, term } => {
+            let term = term.into_inner();
+            let mut sub = node.substrate().await;
+            let pg = scope_mut(scopes, scope, &mut sub);
+            let _ = pg.handle_peer_message(&mut sub, &term);
+        }
         HostCommand::MemberDown { pid } => {
             // A local member process exited. OTP's scope gen_server monitors
             // every member and, on its `{'DOWN', ...}`, removes the pid from

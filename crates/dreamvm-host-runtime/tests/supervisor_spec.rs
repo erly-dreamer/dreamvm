@@ -526,6 +526,93 @@ fn supervised_restart_reuses_capacity_at_the_process_limit() {
     assert_eq!(starts.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn supervised_restart_starts_with_fresh_pending_message_accounting() {
+    let vm = SchedulerRuntime::spawn(scheduler());
+    let starts = Arc::new(AtomicUsize::new(0));
+    let release_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let factory_starts = Arc::clone(&starts);
+    let factory_release = Arc::clone(&release_first);
+
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new().intensity(3, 5).child(
+                Child::process(atom("pending_child"), move || {
+                    let starts = Arc::clone(&factory_starts);
+                    let release_first = Arc::clone(&factory_release);
+                    ProcessSpec::async_task(move |mut ctx| async move {
+                        let generation = starts.fetch_add(1, Ordering::SeqCst);
+                        ctx.ready();
+                        if generation == 0 {
+                            while !release_first.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Err(ExitReason::shutdown("restart probe".to_owned()))
+                        } else {
+                            std::future::pending::<Result<(), ExitReason>>().await
+                        }
+                    })
+                })
+                .restart(RestartType::Permanent),
+            ),
+        )
+        .expect("supervisor starts its first child");
+
+    let first = match &supervisor
+        .children_blocking()
+        .expect("read initial child snapshot")[0]
+        .status
+    {
+        SupervisorChildStatus::Running(process) => process.clone(),
+        status => panic!("initial child is not running: {status:?}"),
+    };
+    first
+        .send_blocking(42_i64)
+        .expect("queue a message in the first generation's native bridge");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let summary = first
+            .summary_blocking()
+            .expect("scheduler answers")
+            .expect("first generation remains alive");
+        if summary.pending_message_count == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first generation never retained its forwarded message: {summary:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    release_first.store(true, Ordering::SeqCst);
+    wait_for_starts(&starts, 2, "pending-accounting child");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let children = supervisor
+            .children_blocking()
+            .expect("read replacement child snapshot");
+        if let SupervisorChildStatus::Running(replacement) = &children[0].status
+            && replacement.pid() != first.pid()
+        {
+            let summary = replacement
+                .summary_blocking()
+                .expect("scheduler answers")
+                .expect("replacement remains alive");
+            assert_eq!(summary.pending_message_count, 0);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replacement did not become observable before the deadline"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 // Tree settings preserve OTP values.
 
 #[test]

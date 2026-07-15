@@ -27,6 +27,14 @@ pub struct ProcessSummary {
     pub status: &'static str,
     /// The current mailbox depth (`process_info(P, message_queue_len)`).
     pub message_queue_len: usize,
+    /// Messages admitted to the process but not yet received by its body.
+    ///
+    /// For a BEAM or fiber process this is the mailbox plus cross-scheduler
+    /// staging. For an async, thread, or hosted process it also includes work
+    /// already forwarded into the native execution-home bridge.
+    pub pending_message_count: usize,
+    /// Process signals admitted but not yet folded or handled.
+    pub pending_signal_count: usize,
     /// VM-tracked heap words (young + old).
     ///
     /// This does not include Rust heap allocations owned by a native process.

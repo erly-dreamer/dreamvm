@@ -29,6 +29,8 @@ fn node_reads_process_and_memory_state_without_raw_terms() {
         .expect("process is alive");
     assert_eq!(summary.pid, pid);
     assert_eq!(summary.message_queue_len, 0);
+    assert_eq!(summary.pending_message_count, 0);
+    assert_eq!(summary.pending_signal_count, 0);
 
     let memory = vm
         .node()

@@ -56,9 +56,10 @@ In scope:
 
 Out of scope:
 
-- **Resource limits per process.** Memory caps, reduction quotas,
-  and message-rate limits are not in scope. The operator sizes the
-  workload.
+- **Host-resource quotas per process.** Rust-owned memory caps, native
+  scheduling budgets, and message-rate quotas have no trustworthy attribution
+  or preemption contract yet. Queue-count backstops are in scope as resilience
+  bounds, not as hostile-tenant isolation.
 - **Sandbox primitives.** Module-loading capabilities, BIF
   filtering, and ETS quotas are not in scope.
 - **DoS resistance against adversarial reduction-cost gaming.**

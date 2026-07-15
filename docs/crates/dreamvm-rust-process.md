@@ -38,6 +38,12 @@ scheduler drives each registered host, charges one reduction for each message
 removed from that mailbox, and owns the complete exit cleanup across process,
 port, ETS, native-route, and resource-owner state.
 
+Channel-backed implementations publish a generation-local pending-message
+tracker when they are spawned. Each forwarded envelope retains that count
+until the receiving body takes it or teardown drops it. This keeps queue limits
+and Rust introspection truthful after the scheduler-owned mailbox has drained;
+a supervised replacement starts with a fresh tracker.
+
 `RustProcess::handle_message` runs synchronously on its driver. It must not
 block a scheduler thread. Application work that waits on I/O or performs
 blocking calls belongs in the async, thread, or fiber process homes exposed by

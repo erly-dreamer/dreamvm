@@ -557,6 +557,10 @@ pub struct InboxProducer {
     /// guard, and it mirrors [`crate::inbox_directory::InboxDirectory::len`]'s
     /// `is_empty` fast path exactly.
     staged_len: AtomicUsize,
+    /// Staged messages awaiting the owning scheduler's next fold.
+    staged_messages: AtomicUsize,
+    /// Staged signals awaiting the owning scheduler's next fold.
+    staged_signals: AtomicUsize,
 }
 
 impl InboxProducer {
@@ -565,6 +569,8 @@ impl InboxProducer {
         Arc::new(Self {
             staged: Mutex::new(Vec::new()),
             staged_len: AtomicUsize::new(0),
+            staged_messages: AtomicUsize::new(0),
+            staged_signals: AtomicUsize::new(0),
         })
     }
 
@@ -628,6 +634,7 @@ impl InboxProducer {
             token: StagedMsgToken::detach(token),
             priority,
         });
+        self.staged_messages.fetch_add(1, Ordering::Release);
         // Published under the lock so a lock-free `take_staged` reader that
         // observes a non-zero count is guaranteed to see the entry once it
         // acquires the lock.
@@ -645,6 +652,7 @@ impl InboxProducer {
     pub(crate) fn stage_detached_signal(&self, signal: StagedSignal) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
         guard.push(StagedEntry::Signal(Box::new(signal)));
+        self.staged_signals.fetch_add(1, Ordering::Release);
         self.staged_len.store(guard.len(), Ordering::Release);
     }
 
@@ -666,7 +674,21 @@ impl InboxProducer {
         }
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
         self.staged_len.store(0, Ordering::Release);
+        self.staged_messages.store(0, Ordering::Release);
+        self.staged_signals.store(0, Ordering::Release);
         std::mem::take(&mut *guard)
+    }
+
+    /// Number of messages admitted to the process but not folded into its
+    /// scheduler-owned inbox yet.
+    fn message_len(&self) -> usize {
+        self.staged_messages.load(Ordering::Acquire)
+    }
+
+    /// Number of signals admitted to the process but not folded into its
+    /// scheduler-owned inbox yet.
+    fn signal_len(&self) -> usize {
+        self.staged_signals.load(Ordering::Acquire)
     }
 }
 
@@ -1014,6 +1036,16 @@ impl Inbox {
     /// Number of queued messages (excludes signals).
     pub fn message_len(&self) -> usize {
         self.message_count
+    }
+
+    /// Messages admitted to this process across both the scheduler-owned
+    /// inbox and its cross-scheduler staging buffer.
+    pub fn pending_message_len(&self) -> usize {
+        self.message_count
+            + self
+                .producer
+                .get()
+                .map_or(0, |producer| producer.message_len())
     }
 
     /// Whether the inbox holds no messages (signals may still be queued).
@@ -1624,6 +1656,16 @@ impl Inbox {
     pub fn signal_len(&self) -> usize {
         debug_assert_eq!(self.signal_count, self.scan_signal_len());
         self.signal_count
+    }
+
+    /// Signals admitted to this process across both the scheduler-owned inbox
+    /// and its cross-scheduler staging buffer.
+    pub fn pending_signal_len(&self) -> usize {
+        self.signal_count
+            + self
+                .producer
+                .get()
+                .map_or(0, |producer| producer.signal_len())
     }
 
     /// Test-only: the arrival-ordered kinds of the inner deque entries (`'m'`
@@ -2527,6 +2569,32 @@ mod tests {
         producer.stage_message(int(1), None);
         ib.ingest();
         assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(1)));
+    }
+
+    #[test]
+    fn pending_lengths_include_cross_scheduler_staging() {
+        let mut ib = Inbox::new();
+        let producer = ib.producer();
+
+        producer.stage_message(int(1), None);
+        producer.stage_signal(exit_sig(ExitReason::Normal, false));
+
+        assert_eq!(
+            ib.message_len(),
+            0,
+            "staged work is not BEAM mailbox data yet"
+        );
+        assert_eq!(
+            ib.signal_len(),
+            0,
+            "staged work is not in the inner signal queue yet"
+        );
+        assert_eq!(ib.pending_message_len(), 1);
+        assert_eq!(ib.pending_signal_len(), 1);
+
+        ib.ingest();
+        assert_eq!(ib.pending_message_len(), 1, "folding must not double count");
+        assert_eq!(ib.pending_signal_len(), 1, "folding must not double count");
     }
 
     #[test]

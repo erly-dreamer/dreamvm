@@ -95,7 +95,14 @@ pub fn spawn_rust_process<T: RustProcess>(
     table: &mut ProcessTable,
 ) -> Result<(ErlPid, RustProcessHost<T>), SpawnLimitError> {
     opts.message_queue_data_off_heap = Some(true);
+    let pending_messages = impl_value.pending_message_tracker();
     let pid = table.try_spawn(opts)?;
+    if let Some(tracker) = pending_messages {
+        table
+            .get_mut(&pid)
+            .expect("a newly spawned native process is resident")
+            .install_pending_message_tracker(tracker);
+    }
     // Wrap the impl in a Resource<T> so the GC can fire the drop hook when the
     // process exits.
     let resource = Resource::new_unregistered(impl_value);

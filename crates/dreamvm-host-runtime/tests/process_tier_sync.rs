@@ -49,6 +49,59 @@ fn booted_vm() -> SchedulerRuntime {
     SchedulerRuntime::spawn(sched)
 }
 
+fn vm_with_message_cap(cap: u64) -> SchedulerRuntime {
+    #[cfg(feature = "beam")]
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let sched = Scheduler::new();
+    sched.set_max_message_queue_len(cap);
+    SchedulerRuntime::spawn(sched)
+}
+
+#[test]
+fn fiber_pending_limit_exits_owner_with_typed_reason() {
+    let vm = vm_with_message_cap(2);
+    let node = vm.node().clone();
+    let target = node
+        .spawn_process_blocking(ProcessSpec::fiber(|fiber| {
+            let _ = fiber.try_recv::<i64>();
+            fiber.sleep(30_000);
+            Ok(())
+        }))
+        .expect("spawn capped fiber");
+
+    let target_pid = target.pid().clone();
+    let (armed_tx, armed_rx) = channel();
+    let (reason_tx, reason_rx) = channel();
+    node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+        let _monitor = ctx.monitor(target_pid).await.expect("monitor capped fiber");
+        ctx.ready();
+        armed_tx.send(()).expect("report monitor armed");
+        while let Some(delivery) = ctx.recv::<i64>().await {
+            if let Delivery::Down { reason, .. } = delivery {
+                reason_tx
+                    .send(reason.decode::<(Atom, i64)>())
+                    .expect("report overflow reason");
+                break;
+            }
+        }
+        Ok(())
+    }))
+    .expect("spawn observer");
+    armed_rx.recv().expect("monitor is armed");
+
+    target.send_blocking(1_i64).expect("send first message");
+    target.send_blocking(2_i64).expect("send second message");
+
+    assert_eq!(
+        reason_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("queue overflow terminates fiber")
+            .expect("decode overflow reason"),
+        (atom("message_queue_overflow"), 2)
+    );
+}
+
 #[cfg(feature = "beam")]
 struct TableLowerer<'a>(&'a AtomTable);
 

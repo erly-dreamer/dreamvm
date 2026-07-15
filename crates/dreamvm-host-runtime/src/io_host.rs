@@ -15,7 +15,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender};
-use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
@@ -70,7 +70,8 @@ impl IoSink for BoxedSink {
 pub struct SupervisedIoHost {
     /// The inbound bridge to the drive task: each mailbox message (an
     /// `{io_request, ...}` term) is forwarded here.
-    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
+    inbound_tx: UnboundedSender<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    pending: PendingMessageTracker,
 }
 
 /// The receiver half of the inbound bridge, returned by
@@ -80,7 +81,7 @@ pub struct SupervisedIoHost {
 /// [`SupervisedIoHost`] into the process table) so the drive task can be
 /// launched once the supervisor pid is known.
 pub struct IoHostInbound {
-    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
 }
 
 impl SupervisedIoHost {
@@ -93,8 +94,14 @@ impl SupervisedIoHost {
     /// the drive task.
     #[must_use]
     pub fn new() -> (Self, IoHostInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
-        (Self { inbound_tx }, IoHostInbound { rx })
+        let (inbound_tx, rx) = unbounded_channel();
+        (
+            Self {
+                inbound_tx,
+                pending: PendingMessageTracker::new(),
+            },
+            IoHostInbound { rx },
+        )
     }
 
     /// Register `group_leader -> supervisor_pid` and launch the drive task.
@@ -164,6 +171,10 @@ impl Drop for SupervisedIoHost {
 }
 
 impl dreamvm_rust_process::RustProcess for SupervisedIoHost {
+    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
+        Some(self.pending.clone())
+    }
+
     /// Forward an inbound `{io_request, ...}` term to the drive task.
     ///
     /// We do NOT decode here: decoding + the etf conversion belong on the tokio
@@ -174,7 +185,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedIoHost {
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
-            .send(dreamvm_term::OffHeapTerm::detach(&msg));
+            .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
         Vec::new()
     }
 }
@@ -232,7 +243,7 @@ pub fn install_io_host(
 /// the host's own `register("group_leader", _)` (the duplicate registration
 /// that loses to the supervisor's earlier one -- see the module doc).
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -251,6 +262,7 @@ async fn drive(
     };
 
     while let Some(dream_term) = inbound_rx.recv().await {
+        let dream_term = dream_term.into_inner();
         // Convert the DREAM mailbox term to erly's etf::Term. A term that does
         // not convert is dropped (a non-io_request info message gets no reply).
         let Ok(etf_term) = dream_to_etf(dream_term.as_term(), &atom_table) else {

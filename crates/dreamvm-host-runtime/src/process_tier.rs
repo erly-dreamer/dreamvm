@@ -38,7 +38,7 @@ use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
 use dreamvm_node_substrate::{
     HostMonitorTarget, HostOp, HostOpSender, ProcessEffectAck, ProcessEffectOutcome, SendDest,
 };
-use dreamvm_process::{ExitReason, SpawnOpts};
+use dreamvm_process::{ExitReason, PendingMessage, PendingMessageTracker, SpawnOpts};
 use dreamvm_resources::ResourceOwner;
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
@@ -190,24 +190,36 @@ impl AckLatch {
 /// `std::sync::mpsc::Sender` is only `Send`, so it rides a `Mutex` to
 /// satisfy the `RustProcess: Sync` bound (the send is a low-frequency mailbox
 /// forward, not a hot path).
-enum TaskBridge {
-    Async(UnboundedSender<OffHeapTerm>),
-    Thread(Mutex<StdSender<OffHeapTerm>>),
+enum TaskBridgeHome {
+    Async(UnboundedSender<PendingMessage<OffHeapTerm>>),
+    Thread(Mutex<StdSender<PendingMessage<OffHeapTerm>>>),
+}
+
+struct TaskBridge {
+    home: TaskBridgeHome,
+    pending: PendingMessageTracker,
 }
 
 impl RustProcess for TaskBridge {
+    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
+        Some(self.pending.clone())
+    }
+
     fn handle_message(&mut self, msg: Term) -> Vec<Term> {
         let msg = OffHeapTerm::detach(&msg);
         // A send failure means the task/thread already ended; drop the message
         // (the same fail-quiet the gen_server bridge uses).
-        match self {
-            TaskBridge::Async(tx) => {
-                let _ = tx.send(msg);
+        match &mut self.home {
+            TaskBridgeHome::Async(tx) => {
+                let _ = tx.send(self.pending.track(msg));
             }
-            TaskBridge::Thread(tx) => {
+            TaskBridgeHome::Thread(tx) => {
                 // `handle_message` holds `&mut self`, so reach the sender through
                 // the mutable borrow without locking.
-                let _ = tx.get_mut().expect("thread bridge poisoned").send(msg);
+                let _ = tx
+                    .get_mut()
+                    .expect("thread bridge poisoned")
+                    .send(self.pending.track(msg));
             }
         }
         Vec::new()
@@ -307,7 +319,7 @@ fn reply_from_process_home(
 /// Receiving awaits a Tokio channel rather than suspending through a VM `Env`.
 pub struct AsyncCtx {
     pid: ErlPid,
-    inbound: UnboundedReceiver<OffHeapTerm>,
+    inbound: UnboundedReceiver<PendingMessage<OffHeapTerm>>,
     ack: AckLatch,
     host_op_tx: HostOpSender,
     kernel_mask: KernelMask,
@@ -558,7 +570,7 @@ impl AsyncCtx {
     /// composes [`ThreadCtx::recv_timeout`]).
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
-        let raw = self.inbound.recv().await?;
+        let raw = self.inbound.recv().await?.into_inner();
         Some(classify_with_kernel_scoped::<T>(
             OwnedTerm::from_off_heap(raw),
             self.kernel_mask,
@@ -576,7 +588,7 @@ impl AsyncCtx {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
             Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
-                OwnedTerm::from_off_heap(raw),
+                OwnedTerm::from_off_heap(raw.into_inner()),
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
             )),
@@ -641,7 +653,7 @@ impl std::error::Error for TryRecvError {}
 /// through a VM `Env`.
 pub struct ThreadCtx {
     pid: ErlPid,
-    inbound: StdReceiver<OffHeapTerm>,
+    inbound: StdReceiver<PendingMessage<OffHeapTerm>>,
     ack: AckLatch,
     host_op_tx: HostOpSender,
     kernel_mask: KernelMask,
@@ -897,7 +909,7 @@ impl ThreadCtx {
     /// promptly.
     pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
-        let raw = self.inbound.recv().ok()?;
+        let raw = self.inbound.recv().ok()?.into_inner();
         Some(classify_with_kernel_scoped::<T>(
             OwnedTerm::from_off_heap(raw),
             self.kernel_mask,
@@ -915,7 +927,7 @@ impl ThreadCtx {
         self.ack.fire(InitAck::Ready);
         match self.inbound.try_recv() {
             Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
-                OwnedTerm::from_off_heap(raw),
+                OwnedTerm::from_off_heap(raw.into_inner()),
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
             )),
@@ -935,7 +947,7 @@ impl ThreadCtx {
         self.ack.fire(InitAck::Ready);
         match self.inbound.recv_timeout(timeout) {
             Ok(raw) => Ok(classify_with_kernel_scoped::<T>(
-                OwnedTerm::from_off_heap(raw),
+                OwnedTerm::from_off_heap(raw.into_inner()),
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
             )),
@@ -1367,10 +1379,14 @@ pub(crate) fn async_spawn_factory(
 ) -> SpawnChildFactory {
     Box::new(
         move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
-            let (inbound_tx, inbound_rx) = unbounded_channel::<OffHeapTerm>();
+            let pending = PendingMessageTracker::new();
+            let (inbound_tx, inbound_rx) = unbounded_channel::<PendingMessage<OffHeapTerm>>();
             let (pid, host_op_tx) = install_tier_bridge(
                 sched,
-                TaskBridge::Async(inbound_tx),
+                TaskBridge {
+                    home: TaskBridgeHome::Async(inbound_tx),
+                    pending,
+                },
                 &registration,
                 &link_to_parent,
                 trap_exit,
@@ -1470,10 +1486,15 @@ pub(crate) fn thread_spawn_factory(
 ) -> SpawnChildFactory {
     Box::new(
         move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
-            let (inbound_tx, inbound_rx) = std::sync::mpsc::channel::<OffHeapTerm>();
+            let pending = PendingMessageTracker::new();
+            let (inbound_tx, inbound_rx) =
+                std::sync::mpsc::channel::<PendingMessage<OffHeapTerm>>();
             let (pid, host_op_tx) = install_tier_bridge(
                 sched,
-                TaskBridge::Thread(Mutex::new(inbound_tx)),
+                TaskBridge {
+                    home: TaskBridgeHome::Thread(Mutex::new(inbound_tx)),
+                    pending,
+                },
                 &registration,
                 &link_to_parent,
                 trap_exit,

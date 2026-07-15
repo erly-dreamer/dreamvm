@@ -116,6 +116,11 @@ pub struct ProcessKernel {
     external_ingress_notify: Arc<tokio::sync::Notify>,
     reply_scope: ReplyScope,
     resource_owner_registry: Arc<ResourceOwnerRegistry>,
+    /// Native-only pending-message backstop. The BEAM scheduler keeps the
+    /// corresponding VM setting in its shared environment.
+    max_message_queue_len: AtomicU64,
+    /// Native-only pending-signal backstop.
+    max_signal_queue_len: AtomicU64,
     /// VM-wide collection totals used by BEAM-visible system GC requests.
     ///
     /// Native-only kernels cannot receive `erts_internal` system tasks. In a
@@ -224,6 +229,8 @@ impl ProcessKernel {
             external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
             reply_scope,
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
+            max_message_queue_len: AtomicU64::new(0),
+            max_signal_queue_len: AtomicU64::new(0),
             #[cfg(feature = "beam")]
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
         }
@@ -777,7 +784,9 @@ impl ProcessKernel {
         progressed |= self.drain_host_ops();
         progressed |= self.drain_queries();
         progressed |= self.drain_spawn_requests();
+        progressed |= self.enforce_pending_signal_limit();
         progressed |= self.drain_native_signals();
+        progressed |= self.enforce_pending_message_limit();
         progressed |= self.drive_hosts();
         progressed |= self.drive_fibers();
         self.finish_quiescence_fences();
@@ -786,6 +795,73 @@ impl ProcessKernel {
         } else {
             RunResult::Drained
         }
+    }
+
+    /// Set the native-only per-process pending-message backstop. Zero disables
+    /// the limit. A process at or above the limit exits through the ordinary
+    /// cascade with `{message_queue_overflow, Limit}`.
+    pub fn set_max_message_queue_len(&self, cap: u64) {
+        self.max_message_queue_len.store(cap, Ordering::Relaxed);
+    }
+
+    /// Current native-only pending-message backstop.
+    pub fn max_message_queue_len(&self) -> u64 {
+        self.max_message_queue_len.load(Ordering::Relaxed)
+    }
+
+    /// Set the native-only per-process pending-signal backstop. Zero disables
+    /// the limit. A process at or above the limit exits through the ordinary
+    /// cascade with `{signal_queue_overflow, Limit}`.
+    pub fn set_max_signal_queue_len(&self, cap: u64) {
+        self.max_signal_queue_len.store(cap, Ordering::Relaxed);
+    }
+
+    /// Current native-only pending-signal backstop.
+    pub fn max_signal_queue_len(&self) -> u64 {
+        self.max_signal_queue_len.load(Ordering::Relaxed)
+    }
+
+    fn enforce_pending_signal_limit(&mut self) -> bool {
+        let cap = self.max_signal_queue_len();
+        self.enforce_pending_limit(cap, true)
+    }
+
+    fn enforce_pending_message_limit(&mut self) -> bool {
+        let cap = self.max_message_queue_len();
+        self.enforce_pending_limit(cap, false)
+    }
+
+    fn enforce_pending_limit(&mut self, cap: u64, signals: bool) -> bool {
+        if cap == 0 {
+            return false;
+        }
+        let overloaded: Vec<_> = self
+            .table
+            .iter_pids()
+            .filter(|pid| {
+                self.table.get(pid).is_some_and(|process| {
+                    let pending = if signals {
+                        process.pending_signal_len()
+                    } else {
+                        process.pending_message_len()
+                    };
+                    pending as u64 >= cap
+                })
+            })
+            .collect();
+        let reason_atom = if signals {
+            "signal_queue_overflow"
+        } else {
+            "message_queue_overflow"
+        };
+        for pid in &overloaded {
+            let reason = Term::tuple2(
+                Term::atom(erly_symbols::Atom::known(reason_atom)),
+                Term::int(cap as i64),
+            );
+            self.terminate_process(pid, ExitReason::Abnormal(reason));
+        }
+        !overloaded.is_empty()
     }
 
     /// Park briefly while waiting for local ingress.
@@ -2265,6 +2341,49 @@ mod tests {
             0,
             "a cancelled monitor must not deliver a stale DOWN"
         );
+    }
+
+    #[test]
+    fn native_signal_limit_uses_typed_overflow_reason() {
+        let mut kernel = ProcessKernel::new();
+        kernel.set_max_signal_queue_len(1);
+        let observer = kernel.table.spawn(SpawnOpts::default());
+        let target = kernel.table.spawn(SpawnOpts::default());
+        let monitor_ref = ErlRef::new(kernel.table.local_node().clone(), 0, &[2])
+            .expect("valid local monitor reference");
+        kernel
+            .table
+            .monitor(&observer, &target, monitor_ref)
+            .expect("both processes are alive");
+        kernel
+            .table
+            .get_mut(&target)
+            .expect("target remains alive")
+            .push_signal(Signal::Link {
+                from: DreamPid::new(observer.clone()),
+            });
+
+        assert!(kernel.enforce_pending_signal_limit());
+        assert!(!kernel.table.is_alive(&target));
+        let (_, signal) = kernel
+            .table
+            .get_mut(&observer)
+            .expect("observer remains alive")
+            .inbox
+            .take_next_queued_signal()
+            .expect("monitor receives DOWN");
+        let Signal::Down { reason, .. } = signal else {
+            panic!("expected monitor DOWN");
+        };
+        let ReprView::Tuple(parts) = reason.view() else {
+            panic!("expected tuple overflow reason: {reason:?}");
+        };
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(
+            parts[0].view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "signal_queue_overflow"
+        ));
+        assert!(matches!(parts[1].view(), ReprView::Int(1)));
     }
 
     #[test]

@@ -36,6 +36,59 @@ use super::helpers::{
 use crate::{NoprocReply, Priority, Scheduler, Task};
 
 impl Scheduler {
+    /// Enforce queue backstops for fiber process homes before their poller can
+    /// consume a delivery. Fibers do not pass through the ordinary bytecode
+    /// slot epilogue or the Rust-host registry, so this is their corresponding
+    /// scheduler boundary.
+    pub(super) fn enforce_fiber_queue_limits(&mut self) {
+        let signal_cap = self
+            .env
+            .max_signal_queue_len
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let message_cap = self
+            .env
+            .max_message_queue_len
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if signal_cap == 0 && message_cap == 0 {
+            return;
+        }
+
+        let fibers: Vec<_> = self
+            .kernel
+            .table
+            .iter_pids()
+            .filter(|pid| {
+                self.kernel
+                    .table
+                    .get(pid)
+                    .is_some_and(|process| process.flags.is_fiber)
+            })
+            .collect();
+        for pid in fibers {
+            let overflow = self.kernel.table.get(&pid).and_then(|process| {
+                if signal_cap > 0 && process.pending_signal_len() as u64 >= signal_cap {
+                    Some(("signal_queue_overflow", signal_cap))
+                } else if message_cap > 0
+                    && process.pending_message_len() as u64 >= message_cap
+                {
+                    Some(("message_queue_overflow", message_cap))
+                } else {
+                    None
+                }
+            });
+            let Some((reason_name, cap)) = overflow else {
+                continue;
+            };
+            let atom = self
+                .env
+                .atom_table
+                .intern(reason_name)
+                .expect("atom table cap");
+            let reason = Term::tuple(vec![Term::atom_indexed(atom), Term::int(cap as i64)]);
+            self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
+        }
+    }
+
     /// Total wedge-sentinel detections on THIS scheduler (debug builds only).
     ///
     /// A nonzero value means some producer flipped a process `Runnable` without
@@ -2253,7 +2306,78 @@ impl Scheduler {
         if self.kernel.rust_hosts_is_empty() {
             return;
         }
+
+        // A native host has no interpreter slot where the ordinary queue-cap
+        // checks can run. Enforce the same owner-termination policy around its
+        // signal fold and mailbox drive, using the process-owned pending counts
+        // so work already handed to an async/thread/service bridge remains
+        // visible. No individual message or signal is dropped.
+        let signal_cap = self
+            .env
+            .max_signal_queue_len
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if signal_cap > 0 {
+            let overloaded: Vec<_> = self
+                .kernel
+                .rust_host_pids()
+                .into_iter()
+                .filter(|pid| {
+                    self.kernel.table.get(pid).is_some_and(|process| {
+                        process.pending_signal_len() as u64 >= signal_cap
+                    })
+                })
+                .collect();
+            for pid in overloaded {
+                let atom = self
+                    .env
+                    .atom_table
+                    .intern("signal_queue_overflow")
+                    .expect("atom table cap");
+                let reason = Term::tuple(vec![
+                    Term::atom_indexed(atom),
+                    Term::int(signal_cap as i64),
+                ]);
+                self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
+            }
+        }
+
+        if self.kernel.rust_hosts_is_empty() {
+            return;
+        }
         self.drain_rust_host_signals();
+
+        let message_cap = self
+            .env
+            .max_message_queue_len
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if message_cap > 0 {
+            let overloaded: Vec<_> = self
+                .kernel
+                .rust_host_pids()
+                .into_iter()
+                .filter(|pid| {
+                    self.kernel.table.get(pid).is_some_and(|process| {
+                        process.pending_message_len() as u64 >= message_cap
+                    })
+                })
+                .collect();
+            for pid in overloaded {
+                let atom = self
+                    .env
+                    .atom_table
+                    .intern("message_queue_overflow")
+                    .expect("atom table cap");
+                let reason = Term::tuple(vec![
+                    Term::atom_indexed(atom),
+                    Term::int(message_cap as i64),
+                ]);
+                self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
+            }
+        }
+
+        if self.kernel.rust_hosts_is_empty() {
+            return;
+        }
         let pass_start = std::time::Instant::now();
         let ledger = &mut self.drive_ledger;
         let (_progressed, fatal_exits) = self

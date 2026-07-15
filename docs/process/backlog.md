@@ -247,19 +247,16 @@ Current quality-of-life candidates:
   continues.
 - **Per-process resource policy.** Close this in coherent layers:
 
-  - The VM-wide message- and signal-queue caps currently apply at BEAM process
-    slots. Native-only `VmConfig` does not expose them, and native async,
-    thread, and hosted-service bridges can move messages into unbounded Rust
-    channels that `ProcessSummary` does not count.
-  - First make pending-message and pending-signal accounting follow work across
-    the VM inbox and native bridge until the body receives it. Enforce and
-    introspect those counts in both feature modes. A process-specific limit may
-    tighten but not disable the VM backstop. Supervised restart must reapply the
-    policy, and overflow retains the existing typed exit reasons.
+  - Pending-message and pending-signal accounting now follows admitted work
+    through cross-scheduler staging and every mailbox-backed native bridge
+    until the process body receives it. `ProcessSummary` exposes those counts
+    separately from BEAM's `message_queue_len`, and both scheduler engines
+    enforce the existing typed overflow exits against the complete count.
   - Replace the queue-specific `VmConfig` builders with that narrow typed
-    process-limit configuration once the shared accounting exists. Keep the
-    thread-home ceiling as separate VM admission instead of collecting
-    unrelated settings in one policy object.
+    process-limit configuration. A process-specific limit may tighten but not
+    disable the VM backstop; supervised replacements must receive the same
+    policy. Keep the thread-home ceiling as separate VM admission instead of
+    collecting unrelated settings in one policy object.
   - Leave Rust-owned memory and scheduling budgets out until each process home
     has real attribution and preemption semantics; a BEAM heap or reduction
     count is not a Tokio or OS-thread budget. Defaults remain OTP-compatible,

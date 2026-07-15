@@ -16,7 +16,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, SubstrateError};
-use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
 #[cfg(feature = "beam")]
@@ -51,6 +51,7 @@ use crate::hibernate::{Hibernate, HibernateAfter};
 pub struct SupervisedGenServer {
     /// The inbound bridge to the drive task.
     inbound_tx: UnboundedSender<GenServerInboundEvent>,
+    pending: PendingMessageTracker,
 }
 
 /// The receiver half of the inbound bridge, handed to the drive task.
@@ -61,14 +62,20 @@ struct GenServerInbound {
 /// Scheduler-to-task events. A terminal event carries the exact reason while
 /// ordinary sender closure remains the fallback for VM-wide shutdown.
 enum GenServerInboundEvent {
-    Message(dreamvm_term::OffHeapTerm),
+    Message(PendingMessage<dreamvm_term::OffHeapTerm>),
     Exit(dreamvm_term::OffHeapTerm),
 }
 
 impl SupervisedGenServer {
     fn new() -> (Self, GenServerInbound) {
         let (inbound_tx, rx) = unbounded_channel::<GenServerInboundEvent>();
-        (Self { inbound_tx }, GenServerInbound { rx })
+        (
+            Self {
+                inbound_tx,
+                pending: PendingMessageTracker::new(),
+            },
+            GenServerInbound { rx },
+        )
     }
 }
 
@@ -80,15 +87,18 @@ impl Drop for SupervisedGenServer {
 }
 
 impl RustProcess for SupervisedGenServer {
+    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
+        Some(self.pending.clone())
+    }
+
     /// Forward an inbound mailbox term to the drive task. No decode here: the
     /// etf conversion + protocol decode belong on the tokio task, next to the
     /// server, so the scheduler thread does the least work. A send failure means
     /// the drive task already ended; drop the message. The reply path is the
     /// `HostOp` channel, so no inline replies are returned.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self.inbound_tx.send(GenServerInboundEvent::Message(
-            dreamvm_term::OffHeapTerm::detach(&msg),
-        ));
+        let msg = self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg));
+        let _ = self.inbound_tx.send(GenServerInboundEvent::Message(msg));
         Vec::new()
     }
 
@@ -96,6 +106,38 @@ impl RustProcess for SupervisedGenServer {
         let _ = self.inbound_tx.send(GenServerInboundEvent::Exit(
             dreamvm_term::OffHeapTerm::detach(&reason),
         ));
+    }
+}
+
+#[cfg(test)]
+mod bridge_accounting_tests {
+    use dreamvm_rust_process::RustProcess;
+    use dreamvm_term::Term;
+
+    use super::{GenServerInboundEvent, SupervisedGenServer};
+
+    #[test]
+    fn forwarded_message_stays_pending_until_drive_task_receives_it() {
+        let (mut host, mut inbound) = SupervisedGenServer::new();
+        let tracker = host
+            .pending_message_tracker()
+            .expect("channel-backed host publishes its tracker");
+
+        host.handle_message(Term::int(1));
+        assert_eq!(tracker.len(), 1);
+
+        let GenServerInboundEvent::Message(message) = inbound
+            .rx
+            .try_recv()
+            .expect("drive task receives forwarded message")
+        else {
+            panic!("expected a message event");
+        };
+        assert_eq!(
+            message.into_inner(),
+            dreamvm_term::OffHeapTerm::detach(&Term::int(1))
+        );
+        assert!(tracker.is_empty());
     }
 }
 
@@ -885,6 +927,7 @@ async fn drive<D: HostedDriver>(
     while let Some(event) = inbound_rx.recv().await {
         match event {
             GenServerInboundEvent::Message(dream_term) => {
+                let dream_term = dream_term.into_inner();
                 let Some(term) =
                     timer.intercept(&mut tx, &pid, &atom_table, dream_term.into_term())
                 else {
@@ -1018,6 +1061,7 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
         let Some(event) = next else { break };
         match event {
             GenServerInboundEvent::Message(dream_term) => {
+                let dream_term = dream_term.into_inner();
                 let Some(term) =
                     timer.intercept(&mut tx, &pid, &atom_table, dream_term.into_term())
                 else {

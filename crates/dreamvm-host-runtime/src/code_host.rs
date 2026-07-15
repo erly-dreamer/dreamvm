@@ -127,7 +127,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender};
-use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
@@ -153,7 +153,8 @@ use crate::SubstrateWiring;
 pub struct SupervisedCodeHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope or a `{code_call, ...}` term) is forwarded here.
-    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
+    inbound_tx: UnboundedSender<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    pending: PendingMessageTracker,
 }
 
 /// The receiver half of the inbound bridge, returned by
@@ -163,7 +164,7 @@ pub struct SupervisedCodeHost {
 /// [`SupervisedCodeHost`] into the process table) so the drive task can be
 /// launched once the supervisor pid is known.
 pub struct CodeHostInbound {
-    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
 }
 
 impl SupervisedCodeHost {
@@ -176,8 +177,14 @@ impl SupervisedCodeHost {
     /// the drive task.
     #[must_use]
     pub fn new() -> (Self, CodeHostInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
-        (Self { inbound_tx }, CodeHostInbound { rx })
+        let (inbound_tx, rx) = unbounded_channel();
+        (
+            Self {
+                inbound_tx,
+                pending: PendingMessageTracker::new(),
+            },
+            CodeHostInbound { rx },
+        )
     }
 
     /// Register `code_server -> supervisor_pid` and launch the drive task.
@@ -247,6 +254,10 @@ impl Drop for SupervisedCodeHost {
 }
 
 impl dreamvm_rust_process::RustProcess for SupervisedCodeHost {
+    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
+        Some(self.pending.clone())
+    }
+
     /// Forward an inbound `'$gen_call'` / `{code_call, ...}` term to the drive
     /// task.
     ///
@@ -260,7 +271,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedCodeHost {
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
-            .send(dreamvm_term::OffHeapTerm::detach(&msg));
+            .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
         Vec::new()
     }
 }
@@ -346,7 +357,7 @@ pub fn install_code_host(
 /// loses to the supervisor's -- see the module doc) and sets `trap_exit: true`
 /// (OTP `code_server.erl:92-93`).
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -364,6 +375,7 @@ async fn drive(
     };
 
     while let Some(dream_term) = inbound_rx.recv().await {
+        let dream_term = dream_term.into_inner();
         // Convert the DREAM mailbox term to erly's etf::Term. A term that does
         // not convert is dropped (the host's gen_server default clause: an
         // undecodable info message gets no reply).

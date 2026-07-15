@@ -36,6 +36,15 @@ fn booted_vm() -> SchedulerRuntime {
     SchedulerRuntime::spawn(sched)
 }
 
+fn vm_with_message_cap(cap: u64) -> SchedulerRuntime {
+    #[cfg(feature = "beam")]
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let sched = Scheduler::new();
+    sched.set_max_message_queue_len(cap);
+    SchedulerRuntime::spawn(sched)
+}
+
 fn vm_with_process_limit(limit: u32) -> SchedulerRuntime {
     #[cfg(feature = "beam")]
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
@@ -83,6 +92,105 @@ fn process_limit_rejects_native_spawn_then_recovers_after_exit() {
             Err(error) => panic!("process limit did not recover after exit: {error:?}"),
         }
     }
+}
+
+#[test]
+fn process_summary_keeps_forwarded_async_messages_pending_until_receive() {
+    let vm = booted_vm();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+            ctx.ready();
+            let _ = release_rx.await;
+            assert!(ctx.recv::<i64>().await.is_some());
+            assert!(ctx.recv::<i64>().await.is_some());
+            Ok(())
+        }))
+        .expect("spawn async process");
+
+    process.send_blocking(1_i64).expect("send first message");
+    process.send_blocking(2_i64).expect("send second message");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let summary = process
+            .summary_blocking()
+            .expect("scheduler answers")
+            .expect("process remains alive");
+        if summary.pending_message_count == 2 && summary.message_queue_len == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "forwarded messages never became visible as pending: {summary:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    release_tx.send(()).expect("release process body");
+}
+
+#[test]
+fn async_process_pending_limit_exits_owner_with_typed_reason() {
+    let vm = vm_with_message_cap(2);
+    let node = vm.node().clone();
+    let target = node
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+            ctx.ready();
+            std::future::pending::<()>().await;
+            Ok(())
+        }))
+        .expect("spawn capped process");
+
+    let target_pid = target.pid().clone();
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+    let (reason_tx, reason_rx) = std::sync::mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+        let _monitor = ctx
+            .monitor(target_pid)
+            .await
+            .expect("monitor capped process");
+        ctx.ready();
+        armed_tx.send(()).expect("report monitor armed");
+        while let Some(delivery) = ctx.recv::<i64>().await {
+            if let Delivery::Down { reason, .. } = delivery {
+                reason_tx
+                    .send(reason.decode::<(Atom, i64)>())
+                    .expect("report overflow reason");
+                break;
+            }
+        }
+        Ok(())
+    }))
+    .expect("spawn observer");
+    armed_rx.recv().expect("monitor is armed");
+
+    target.send_blocking(1_i64).expect("send first message");
+    let forwarded_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let summary = target
+            .summary_blocking()
+            .expect("scheduler answers")
+            .expect("target remains live below the cap");
+        if summary.pending_message_count == 1 && summary.message_queue_len == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < forwarded_deadline,
+            "first message was not forwarded below the cap: {summary:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    target.send_blocking(2_i64).expect("send second message");
+
+    assert_eq!(
+        reason_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("queue overflow terminates owner")
+            .expect("decode overflow reason"),
+        (atom("message_queue_overflow"), 2)
+    );
 }
 
 /// `{A, B}` -> `A + B`. The codec `#[term(tuple)]` tagged form `{add_req, A, B}`,

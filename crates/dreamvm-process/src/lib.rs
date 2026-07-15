@@ -56,6 +56,7 @@ pub mod inbox;
 pub mod inbox_directory;
 pub mod live_set;
 pub mod name_registry;
+mod pending;
 mod pid_gen;
 mod process;
 pub mod process_bif;
@@ -72,6 +73,8 @@ pub use dreamvm_bif_traits::KernelMask;
 pub use inbox::{Inbox, InboxEntry, StagedEntry, StagedMsgToken, StagedSignal, TakeMatching};
 pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
+#[doc(hidden)]
+pub use pending::{PendingMessage, PendingMessageTracker};
 pub use pid_gen::PidGenerator;
 pub use process::{
     CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver, FiberPark,

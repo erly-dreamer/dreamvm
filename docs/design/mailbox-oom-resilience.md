@@ -48,8 +48,8 @@ max_message_queue_len = 100_000
 ```
 
 An absent value or `0` disables the cap. Any positive value `N` arms it. When
-the mailbox of a BEAM process reaches `N`, DREAM terminates that
-process at its next scheduler boundary with the trappable reason
+a process's pending-message count reaches `N`, DREAM terminates that process
+at its next scheduler boundary with the trappable reason
 `{message_queue_overflow, N}`. Normal process teardown handles links,
 monitors, ports, ETS tables, and other owned resources.
 
@@ -69,12 +69,13 @@ yet expose a per-process override. Per-process and workload-class resource
 policy is tracked in the interop backlog rather than disguised as an OTP
 `process_flag` that stock BEAM does not recognize.
 
-The current check runs at BEAM process slots. Native process homes
-and hosted services forward VM inbox entries into separate Rust channels; the
-cap and `ProcessSummary::message_queue_len` do not include that forwarded
-backlog. Native-only `VmConfig` therefore does not expose this setting. A
-native process limit needs one count that follows a delivery across both stores
-instead of applying this check to only one of them.
+`ProcessSummary::message_queue_len` retains BEAM's meaning: messages currently
+in the inner mailbox. `pending_message_count` is the resilience view. It also
+includes cross-scheduler staging and messages forwarded to async, thread,
+gen_server, supervisor, and runtime-host channels until the receiving body
+takes them. `pending_signal_count` applies the same rule before signals are
+folded or handled. Both the BEAM scheduler and native-only process kernel
+enforce their caps against these complete counts.
 
 A message-count cap is useful for both on-heap and off-heap queues, but it is
 not a byte limit. On-heap byte growth is covered by `max_heap_size`; an
@@ -84,12 +85,16 @@ protocol concern, matching OTP's normal `!` semantics.
 
 ## Verification
 
-The scheduler integration suite covers three behaviors:
+The scheduler integration suite covers these behaviors:
 
 - a configured cap terminates the owner with
   `{message_queue_overflow, N}`;
 - a disabled cap matches the pinned OTP result for the same flood;
-- a queue below the cap preserves FIFO and selective-receive behavior.
+- a queue below the cap preserves FIFO and selective-receive behavior;
+- async and thread bridges remain visible after the VM inbox has drained;
+- a supervised replacement starts with fresh generation-local accounting;
+- the same typed overflow reason is observed in BEAM-capable and native-only
+  feature modes.
 
 The process-model fixtures separately cover on-heap `max_heap_size` accounting
 and the off-heap exclusion. Configuration tests verify that absent and zero

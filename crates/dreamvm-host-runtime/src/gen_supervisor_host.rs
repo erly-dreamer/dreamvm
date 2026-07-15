@@ -34,7 +34,7 @@ use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{
     DreamSubstrateTx, HostExitControl, HostMailbox, HostOp, HostOpSender, SubstrateError,
 };
-use dreamvm_process::{ExitReason, PidGenerator, SpawnOpts};
+use dreamvm_process::{ExitReason, PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildLease, SpawnChildRequest};
 use dreamvm_term::Term as DreamTerm;
@@ -388,23 +388,25 @@ pub struct SupervisedChildSpec {
 /// [`Self::handle_message`], which forwards each to the drive task. On exit
 /// `Drop` closes the inbound channel and the drive loop ends.
 pub struct SupervisedSupervisor {
-    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
+    inbound_tx: UnboundedSender<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    pending: PendingMessageTracker,
     _cancel_tx: tokio::sync::watch::Sender<()>,
 }
 
 /// The receiver half of the inbound bridge, handed to the drive task.
 struct SupervisorInbound {
-    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     cancel_rx: tokio::sync::watch::Receiver<()>,
 }
 
 impl SupervisedSupervisor {
     fn new() -> (Self, SupervisorInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
+        let (inbound_tx, rx) = unbounded_channel();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(());
         (
             Self {
                 inbound_tx,
+                pending: PendingMessageTracker::new(),
                 _cancel_tx: cancel_tx,
             },
             SupervisorInbound { rx, cancel_rx },
@@ -420,10 +422,14 @@ impl Drop for SupervisedSupervisor {
 }
 
 impl RustProcess for SupervisedSupervisor {
+    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
+        Some(self.pending.clone())
+    }
+
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
-            .send(dreamvm_term::OffHeapTerm::detach(&msg));
+            .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
         Vec::new()
     }
 }
@@ -1066,7 +1072,7 @@ fn exit_atom(name: &'static str) -> DreamTerm {
 /// controlled-exit route provides the same no-orphan boundary explicitly.
 async fn terminate_surviving_children(
     sup: &SupervisorHost<HostMailbox>,
-    inbound_rx: &mut UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    inbound_rx: &mut UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     nested_exit_rx: &mut UnboundedReceiver<EtfTerm>,
     tx: &mut DreamSubstrateTx,
     atom_table: &AtomTable,
@@ -1112,7 +1118,7 @@ async fn terminate_surviving_children(
             }
             let input = match deadline {
                 Some(deadline) => tokio::select! {
-                    term = inbound_rx.recv() => WaitInput::Mailbox(term),
+                    term = inbound_rx.recv() => WaitInput::Mailbox(term.map(PendingMessage::into_inner)),
                     request = nested_exit_rx.recv() => match request {
                         Some(reason) => WaitInput::NestedExit(reason),
                         None => continue,
@@ -1120,7 +1126,7 @@ async fn terminate_surviving_children(
                     _ = tokio::time::sleep_until(deadline) => WaitInput::Timeout,
                 },
                 None => tokio::select! {
-                    term = inbound_rx.recv() => WaitInput::Mailbox(term),
+                    term = inbound_rx.recv() => WaitInput::Mailbox(term.map(PendingMessage::into_inner)),
                     request = nested_exit_rx.recv() => match request {
                         Some(reason) => WaitInput::NestedExit(reason),
                         None => continue,
@@ -1205,7 +1211,7 @@ fn decode_supervisor_event(etf: &EtfTerm) -> Option<SubstrateEvent> {
 /// core's `handle_event` + the spawn-seam (re)start drain.
 #[allow(clippy::too_many_arguments)]
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     cancel_rx: tokio::sync::watch::Receiver<()>,
     host_op_tx: HostOpSender,
     spawn_child_tx: StdSender<SpawnChildRequest>,
@@ -1319,7 +1325,7 @@ async fn drive(
                     }
                 };
                 tokio::select! {
-                    term = inbound_rx.recv() => DriveInput::Mailbox(term),
+                    term = inbound_rx.recv() => DriveInput::Mailbox(term.map(PendingMessage::into_inner)),
                     request = nested_exit_rx.recv() => DriveInput::NestedExit(
                         request.expect("supervisor keeps its nested-exit sender alive")
                     ),
@@ -1329,7 +1335,7 @@ async fn drive(
             _ => {
                 shutdown_deadline = None;
                 tokio::select! {
-                    term = inbound_rx.recv() => DriveInput::Mailbox(term),
+                    term = inbound_rx.recv() => DriveInput::Mailbox(term.map(PendingMessage::into_inner)),
                     request = nested_exit_rx.recv() => DriveInput::NestedExit(
                         request.expect("supervisor keeps its nested-exit sender alive")
                     ),

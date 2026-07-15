@@ -76,7 +76,7 @@ use std::sync::mpsc::Sender as StdSender;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender, SubstrateQuery};
-use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
@@ -106,13 +106,14 @@ const GLOBAL_NAME_SERVER: &[u8] = b"global_name_server";
 pub struct SupervisedGlobalHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope, as a DREAM term) is forwarded here.
-    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
+    inbound_tx: UnboundedSender<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    pending: PendingMessageTracker,
 }
 
 /// The receiver half of the inbound bridge, returned by
 /// [`SupervisedGlobalHost::new`] and consumed by [`SupervisedGlobalHost::start`].
 pub struct GlobalHostInbound {
-    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
 }
 
 impl SupervisedGlobalHost {
@@ -125,8 +126,14 @@ impl SupervisedGlobalHost {
     /// launch the drive task.
     #[must_use]
     pub fn new() -> (Self, GlobalHostInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
-        (Self { inbound_tx }, GlobalHostInbound { rx })
+        let (inbound_tx, rx) = unbounded_channel();
+        (
+            Self {
+                inbound_tx,
+                pending: PendingMessageTracker::new(),
+            },
+            GlobalHostInbound { rx },
+        )
     }
 
     /// Register `global_name_server -> supervisor_pid` and launch the drive task.
@@ -194,6 +201,10 @@ impl Drop for SupervisedGlobalHost {
 }
 
 impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
+    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
+        Some(self.pending.clone())
+    }
+
     /// Forward an inbound `'$gen_call'` envelope to the drive task.
     ///
     /// We do NOT decode here: decoding + the etf conversion + the registry op
@@ -205,7 +216,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
-            .send(dreamvm_term::OffHeapTerm::detach(&msg));
+            .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
         Vec::new()
     }
 }
@@ -324,7 +335,7 @@ impl GlobalRequest {
 /// (`GlobalHost::new()`), so there is no `with_substrate` self-registration --
 /// the supervisor's `HostOp::Register` (in `start`) is the sole name binding.
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     host_op_tx: HostOpSender,
     query_tx: Option<StdSender<SubstrateQuery>>,
     pid_gen: Arc<PidGenerator>,
@@ -341,6 +352,7 @@ async fn drive(
     let mut host = GlobalHost::new();
 
     while let Some(dream_term) = inbound_rx.recv().await {
+        let dream_term = dream_term.into_inner();
         // Convert the DREAM mailbox term to erly's etf::Term, then decode the
         // '$gen_call' envelope. A term that does not convert, or is not a
         // gen_call shape, is dropped (a non-call info message gets no reply).

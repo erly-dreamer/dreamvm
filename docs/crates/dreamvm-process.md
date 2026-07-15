@@ -146,6 +146,12 @@ installed only for a scheduler set that needs cross-scheduler addressing. A
 process that never publishes a producer avoids the allocation; an allocated but
 empty producer avoids its staging lock.
 
+`Inbox::pending_message_len` and `pending_signal_len` include entries still in
+that outer staging buffer. A native process may also attach a generation-local
+bridge tracker to its rare state. `Process::pending_*_len` combines these stores
+for scheduler limits and typed introspection, while `Inbox::message_len`
+remains the BEAM-visible inner mailbox depth.
+
 Same-scheduler delivery must ingest older staged entries before appending a new
 direct entry. This prevents migration from reordering two sends from the same
 sender merely because the first crossed a scheduler boundary and the second no

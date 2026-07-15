@@ -136,7 +136,9 @@ use std::sync::mpsc::{
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender};
-use dreamvm_process::{PidGenerator, Process, ProcessTable, SpawnOpts};
+use dreamvm_process::{
+    PendingMessage, PendingMessageTracker, PidGenerator, Process, ProcessTable, SpawnOpts,
+};
 use dreamvm_rust_process::{DriveRustProcess, spawn_rust_process, take_native_message};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
@@ -165,7 +167,8 @@ use tokio::sync::mpsc::{
 pub struct SupervisedFileHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope, as a DREAM term) is forwarded here.
-    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
+    inbound_tx: UnboundedSender<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    pending: PendingMessageTracker,
 }
 
 /// The receiver half of the inbound bridge, returned by
@@ -175,7 +178,7 @@ pub struct SupervisedFileHost {
 /// [`SupervisedFileHost`] into the process table) so the drive task can be
 /// launched once the supervisor pid is known.
 pub struct FileHostInbound {
-    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
 }
 
 /// The scheduler-side wiring a [`SupervisedFileHost`] needs to talk to the
@@ -217,8 +220,14 @@ impl SupervisedFileHost {
     /// launch the drive task.
     #[must_use]
     pub fn new() -> (Self, FileHostInbound) {
-        let (inbound_tx, rx) = tokio_unbounded_channel::<dreamvm_term::OffHeapTerm>();
-        (Self { inbound_tx }, FileHostInbound { rx })
+        let (inbound_tx, rx) = tokio_unbounded_channel();
+        (
+            Self {
+                inbound_tx,
+                pending: PendingMessageTracker::new(),
+            },
+            FileHostInbound { rx },
+        )
     }
 
     /// Register `file_server_2 -> supervisor_pid`, launch the drive task, and
@@ -391,6 +400,10 @@ impl Drop for SupervisedFileHost {
 }
 
 impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
+    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
+        Some(self.pending.clone())
+    }
+
     /// Forward an inbound `'$gen_call'` envelope to the drive task.
     ///
     /// `msg` is the raw mailbox term a DREAM caller's `gen_server:call`
@@ -404,7 +417,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
-            .send(dreamvm_term::OffHeapTerm::detach(&msg));
+            .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
         Vec::new()
     }
 }
@@ -740,7 +753,7 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
 ///   device teardown's `terminate_local` is observed).
 #[allow(clippy::too_many_arguments)]
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     mut device_msg_rx: UnboundedReceiver<(ErlPid, dreamvm_term::OffHeapTerm)>,
     lifecycle_tx: StdSender<DeviceLifecycle>,
     host_op_tx: HostOpSender,
@@ -775,6 +788,7 @@ async fn drive(
                     // which marks the FileDeviceDriver closed on its next slot.
                     return;
                 };
+                let dream_term = dream_term.into_inner();
                 serve_gen_call(
                     &mut host,
                     &mut tx,

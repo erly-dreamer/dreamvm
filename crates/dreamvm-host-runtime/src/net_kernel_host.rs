@@ -102,7 +102,7 @@ use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{
     DreamSubstrateTx, HostOp, HostOpSender, NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL,
 };
-use dreamvm_process::{PidGenerator, SpawnOpts};
+use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_resources::connect_queue::{ConnectReq, ConnectState};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
@@ -134,14 +134,15 @@ const NET_KERNEL: &[u8] = b"net_kernel";
 pub struct SupervisedNetKernelHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope or a node-event sentinel) is forwarded here.
-    inbound_tx: UnboundedSender<dreamvm_term::OffHeapTerm>,
+    inbound_tx: UnboundedSender<PendingMessage<dreamvm_term::OffHeapTerm>>,
+    pending: PendingMessageTracker,
 }
 
 /// The receiver half of the inbound bridge, returned by
 /// [`SupervisedNetKernelHost::new`] and consumed by
 /// [`SupervisedNetKernelHost::start`].
 pub struct NetKernelHostInbound {
-    rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     connect_state: Arc<ConnectState>,
 }
 
@@ -156,9 +157,12 @@ impl SupervisedNetKernelHost {
     /// will own the host; the inbound half carries it into the async task.
     #[must_use]
     pub fn new(connect_state: Arc<ConnectState>) -> (Self, NetKernelHostInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<dreamvm_term::OffHeapTerm>();
+        let (inbound_tx, rx) = unbounded_channel();
         (
-            Self { inbound_tx },
+            Self {
+                inbound_tx,
+                pending: PendingMessageTracker::new(),
+            },
             NetKernelHostInbound { rx, connect_state },
         )
     }
@@ -246,6 +250,10 @@ impl Drop for SupervisedNetKernelHost {
 }
 
 impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
+    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
+        Some(self.pending.clone())
+    }
+
     /// Forward an inbound term (a `'$gen_call'` envelope or a node-event
     /// sentinel) to the drive task.
     ///
@@ -257,7 +265,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
-            .send(dreamvm_term::OffHeapTerm::detach(&msg));
+            .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
         Vec::new()
     }
 }
@@ -362,7 +370,7 @@ impl NetKernelState {
 /// to a [`SubstrateEvent`] and applied), a `'$gen_call'` (served + replied), or
 /// anything else (dropped without reply, like any non-protocol info message).
 async fn drive(
-    mut inbound_rx: UnboundedReceiver<dreamvm_term::OffHeapTerm>,
+    mut inbound_rx: UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
@@ -377,6 +385,7 @@ async fn drive(
     let mut state = NetKernelState::new();
 
     while let Some(dream_term) = inbound_rx.recv().await {
+        let dream_term = dream_term.into_inner();
         // Convert the DREAM mailbox term to erly's etf::Term, then route it. A
         // term that does not convert is dropped (a non-protocol info message
         // gets no reply).

@@ -7286,6 +7286,8 @@ impl ProcessTable {
             registered_name: self.registered_name(pid),
             status: process_status_atom_name(&proc.status),
             message_queue_len: proc.inbox.message_len(),
+            pending_message_count: proc.pending_message_len(),
+            pending_signal_count: proc.pending_signal_len(),
             heap_words: proc.heap.young_len() + proc.heap.old_len(),
             reductions: proc.reductions,
             initial_call: proc

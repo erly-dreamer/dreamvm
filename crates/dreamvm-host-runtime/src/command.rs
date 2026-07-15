@@ -18,6 +18,7 @@
 //! the term-conversion seam. `dreamvm-bif-pg` (C7) converts to / from DREAM
 //! terms on each side.
 
+use dreamvm_process::PendingMessage;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::oneshot;
@@ -184,6 +185,15 @@ pub enum HostCommand {
         scope: Atom,
         /// The decoded protocol term (`{discover, Peer, Version}` etc.).
         term: EtfTerm,
+    },
+    /// Internal accounted form of [`PeerMessage`](Self::PeerMessage) used by
+    /// the supervised DREAM process bridge.
+    #[doc(hidden)]
+    TrackedPeerMessage {
+        /// The addressed pg scope.
+        scope: Atom,
+        /// Accounted protocol term from the process bridge.
+        term: PendingMessage<EtfTerm>,
     },
     /// A local member process exited: remove it from every group in every
     /// scope and notify subscribers, exactly as OTP's scope `gen_server` does

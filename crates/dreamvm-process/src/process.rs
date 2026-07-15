@@ -36,6 +36,7 @@ use erly_symbols::Port as ErlPort;
 use erly_symbols::Ref as ErlRef;
 
 use crate::inbox::Inbox;
+use crate::pending::PendingMessageTracker;
 use crate::signal_queue::Signal;
 
 // ---------------------------------------------------------------------------
@@ -2447,6 +2448,9 @@ impl SpawnIntent {
 /// cluster rather than silently re-inflating the hot record.
 #[derive(Default)]
 pub struct ProcessRareState {
+    /// Messages already forwarded out of the VM inbox but not yet received by
+    /// this native process body's async or thread execution home.
+    pub native_pending_messages: Option<PendingMessageTracker>,
     /// The bidirectional link set: pids this process is linked to. Empty for
     /// the common (unlinked) process; materialised on the first `link/1` /
     /// `spawn_link` and walked on exit to propagate exit signals.
@@ -3197,6 +3201,31 @@ impl Process {
     #[inline]
     pub fn rare_opt(&self) -> Option<&ProcessRareState> {
         self.rare.as_deref()
+    }
+
+    /// Attach the generation-local counter used by a channel-backed native
+    /// process home. A supervised restart constructs a fresh process and a
+    /// fresh tracker, so abandoned work from the old generation cannot affect
+    /// its replacement.
+    pub fn install_pending_message_tracker(&mut self, tracker: PendingMessageTracker) {
+        self.rare_mut().native_pending_messages = Some(tracker);
+    }
+
+    /// Messages admitted to this process but not yet received by its body.
+    ///
+    /// This includes cross-scheduler staging and native process-home bridges.
+    /// [`Inbox::message_len`] remains the BEAM-compatible mailbox depth.
+    pub fn pending_message_len(&self) -> usize {
+        self.inbox.pending_message_len()
+            + self
+                .rare_opt()
+                .and_then(|rare| rare.native_pending_messages.as_ref())
+                .map_or(0, PendingMessageTracker::len)
+    }
+
+    /// Signals admitted to this process but not yet folded or handled.
+    pub fn pending_signal_len(&self) -> usize {
+        self.inbox.pending_signal_len()
     }
 
     /// Non-materialising mutable access to the cold-state cluster.
