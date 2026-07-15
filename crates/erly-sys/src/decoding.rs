@@ -6,6 +6,8 @@
 //! - [`parse_log_reply`]: decodes `ok` or `{ok, [system_event()]}`.
 //! - [`parse_statistics_reply`]: decodes `ok`, `{ok, no_statistics}`, or
 //!   `{ok, [StatTuple]}`.
+//! - [`parse_suspend_reply`]: decodes the bare `ok` from `sys:suspend/1`.
+//! - [`parse_resume_reply`]: decodes the bare `ok` from `sys:resume/1`.
 //! - [`decode_datetime`]: decodes an OTP `calendar:datetime()` term.
 
 use erly_etf::{

@@ -72,7 +72,7 @@ pub struct SysStatus {
     /// The behaviour module that implements the sys-message contract
     /// (`gen_server`, `gen_statem`, `gen_event`, `supervisor`, or a bare
     /// module that exports `system_continue/3` + `system_terminate/4`).
-    /// This is NOT the user's callback module -- a `gen_server` started
+    /// This is not the user's callback module -- a `gen_server` started
     /// from `my_worker` reports `module = gen_server`, not `my_worker`.
     /// The callback module sits inside `Misc` after `format_status/2`
     /// runs, if the callback exports it. Source: `sys.erl:299`
