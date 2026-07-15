@@ -117,7 +117,7 @@ pub struct ChildSpec {
 
     /// Whether this child is *significant* for the supervisor's
     /// [`AutoShutdown`](crate::AutoShutdown) policy (OTP 24+'s `significant`
-    /// child-spec flag, `supervisor.erl:464`). Defaults to `false`.
+    /// child-spec flag, `supervisor.erl:461`). Defaults to `false`.
     ///
     /// A significant child contributes to automatic self-shutdown: under
     /// `AnySignificant` the supervisor stops when any significant child

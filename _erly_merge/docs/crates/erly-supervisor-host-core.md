@@ -47,9 +47,9 @@ seam is load-bearing"; for the supervisor host it is, for two reasons:
    is identical across runtimes. The only per-runtime differences are how the
    `start_fn` is called (sync vs async) and how the shutdown deadline clock
    is owned; both belong in the bridges, not here.
-2. **a BYO-substrate runtime consumes `-core` directly.** A BYO cooperative scheduler that
-   implements `NodeSubstrate` links this crate directly, without pulling in
-   `erly-node-blocking` or `erly-node-tokio`.
+2. **A BYO-substrate runtime consumes `-core` directly.** A cooperative
+   scheduler that implements `NodeSubstrate` links this crate directly,
+   without pulling in `erly-node-blocking` or `erly-node-tokio`.
 
 ## Runtime stance
 
@@ -341,21 +341,36 @@ enforcement (`docs/stewardship/resilience.md`).
   `apply_start_result`. Closure ownership is a bridge concern, not a
   substrate-generic concern.
 - **Propagating `substrate.exit` failures from `pump_next` /
-  `escalate_in_flight`.** OTP's `exit/2` is fire-and-forget by contract
-  (`erlang.erl exit_signal/2`); the discard is OTP-faithful for "target
-  gone." Both shipped substrates (`erly-node-blocking`, `erly-node-tokio`)
-  are infallible at this op. Foreign substrates (e.g., a BYO-substrate runtime) wanting to
-  break out of a stuck `drive_pending` own their own recovery path (they
-  control the substrate; if their `exit` can fail meaningfully, they observe
-  via their own poll). Surfacing a `SupervisorHostError::Substrate(E)` variant
-  for an in-flight bookkeeping case that is not reachable in production is
-  unwarranted widening.
+   `escalate_in_flight`.** OTP's `exit/2` is fire-and-forget by contract
+   (`erlang.erl exit_signal/2`); the discard is OTP-faithful for "target
+   gone." Both shipped substrates (`erly-node-blocking`, `erly-node-tokio`)
+   are infallible at this op. Foreign substrates (e.g., a BYO-substrate runtime) wanting to
+   break out of a stuck `drive_pending` own their own recovery path (they
+   control the substrate; if their `exit` can fail meaningfully, they observe
+   via their own poll). Surfacing a `SupervisorHostError::Substrate(E)` variant
+   for an in-flight bookkeeping case that is not reachable in production is
+   unwarranted widening.
+- **No `sys:` message handling.** The `sys` module's message protocol
+  (`get_status`, `get_state`, `suspend`, `resume`, `change_code`,
+  `terminate`) is a `gen_server` convention for exposing process internals
+  via the mailbox. This core is substrate-generic and method-call-driven,
+  not message-driven; the equivalent observability is available via direct
+  methods (`which_children`, `count_children`, `take_events`,
+  `pending_await`). Sys-message dispatch belongs in the genserver host or
+  the bridge mailbox loop, not the core state machine.
 
-#### Deferred (with engineering reason)
+### Known gaps
 
-- **No `sys:` message handling** at the supervisor level. Requires a
-  dedicated sys-message handler or the genserver path. No caller need has
-  materialised; deferred until a caller drives the design.
+- **`restart_child` and `delete_child` are not exposed.** OTP's supervisor
+  provides `restart_child/2` (manually restart a stopped child whose spec
+  was retained) and `delete_child/2` (permanently remove a child spec,
+  including non-temporary). The core retains specs for non-temporary
+  children after `request_terminate_child` (mirroring OTP's `del_child`
+  retain path) but does not expose the matching manual restart or spec
+  removal. Both are standard supervisor operations a tool builder
+  managing dynamic trees would expect. The internal `queue_single_restart`
+  and `remove_child_at` helpers already carry the machinery; what is
+  missing is public API surface plus bridge pass-through.
 
 ---
 
