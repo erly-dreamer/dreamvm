@@ -146,6 +146,11 @@ pub fn raw_native_gen_server_init<G: erly_genserver_core::GenServer>(
             });
             NativeChildStartError::new(OffHeapTerm::detach(&reason))
         }
+        erly_genserver_core::GenServerError::Substrate(
+            dreamvm_node_substrate::SubstrateError::ProcessLimitReached,
+        ) => NativeChildStartError::new(OffHeapTerm::detach(&DreamTerm::atom(Atom::known(
+            "system_limit",
+        )))),
         erly_genserver_core::GenServerError::Substrate(error) => {
             text_start_error(format!("gen_server substrate error: {error}"))
         }

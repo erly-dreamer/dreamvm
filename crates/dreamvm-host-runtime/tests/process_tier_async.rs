@@ -36,6 +36,55 @@ fn booted_vm() -> SchedulerRuntime {
     SchedulerRuntime::spawn(sched)
 }
 
+fn vm_with_process_limit(limit: u32) -> SchedulerRuntime {
+    #[cfg(feature = "beam")]
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let mut sched = Scheduler::new();
+    let baseline = u32::try_from(sched.process_table().len()).expect("test process count fits u32");
+    sched
+        .process_table_mut()
+        .set_max_processes(baseline + limit);
+    SchedulerRuntime::spawn(sched)
+}
+
+#[test]
+fn process_limit_rejects_native_spawn_then_recovers_after_exit() {
+    let vm = vm_with_process_limit(1);
+    let node = vm.node().clone();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+    node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+        ctx.ready();
+        let _ = release_rx.await;
+        Ok(())
+    }))
+    .expect("first process fits");
+
+    let error = node
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            Ok(())
+        }))
+        .expect_err("the second process exceeds the VM limit");
+    assert!(matches!(error, SpawnError::ProcessLimitReached));
+
+    release_tx.send(()).expect("release first process");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match node.spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            Ok(())
+        })) {
+            Ok(_) => break,
+            Err(SpawnError::ProcessLimitReached) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("process limit did not recover after exit: {error:?}"),
+        }
+    }
+}
+
 /// `{A, B}` -> `A + B`. The codec `#[term(tuple)]` tagged form `{add_req, A, B}`,
 /// so a native `.call()` and an Elixir `gen_server:call` would both land in the
 /// server's one match arm.

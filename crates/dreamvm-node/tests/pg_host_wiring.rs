@@ -101,7 +101,8 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
         supervised,
         dreamvm_process::SpawnOpts::default(),
         &mut table,
-    );
+    )
+    .expect("test process capacity");
 
     let scope_idx = atom_table.intern(SCOPE).expect("intern scope name");
     table

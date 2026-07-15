@@ -220,10 +220,17 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
 /// happens to be running through OTP's own gen_server.
 ///
 /// Follows the same 4-step pattern as the other host installers.
-pub fn install_global_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
+///
+/// # Errors
+///
+/// Returns a process-limit error when the VM has no slot for the host.
+pub fn install_global_host(
+    sched: &mut Scheduler,
+    runtime: &Handle,
+) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedGlobalHost::new();
     let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
 
     SupervisedGlobalHost::start(
         supervisor_pid.clone(),
@@ -240,7 +247,7 @@ pub fn install_global_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
     );
 
     sched.install_rust_host(Box::new(host), "global");
-    supervisor_pid
+    Ok(supervisor_pid)
 }
 
 /// A decoded `global_name_server` registry request (the subset of OTP's

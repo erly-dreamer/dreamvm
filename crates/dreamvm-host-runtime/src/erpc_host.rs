@@ -264,10 +264,17 @@ impl dreamvm_rust_process::RustProcess for SupervisedErpcHost {
 /// `runtime` is the tokio handle the drive task runs on; it must outlive the
 /// scheduler and be multi-threaded so the host task makes progress concurrently
 /// with the synchronous `run_one` driver.
-pub fn install_erpc_host(sched: &mut Scheduler, runtime: &Handle) -> (ErlPid, ErpcHostHandle) {
+///
+/// # Errors
+///
+/// Returns a process-limit error when the VM has no slot for the host.
+pub fn install_erpc_host(
+    sched: &mut Scheduler,
+    runtime: &Handle,
+) -> Result<(ErlPid, ErpcHostHandle), dreamvm_process::SpawnLimitError> {
     let (supervised, inbound, handle) = SupervisedErpcHost::new();
     let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
 
     // The inert handler: nothing forwards inbound spawn requests onto the
     // handle, so this is never invoked. It returns an `undef`-shaped erpc error
@@ -292,7 +299,7 @@ pub fn install_erpc_host(sched: &mut Scheduler, runtime: &Handle) -> (ErlPid, Er
     );
 
     sched.install_rust_host(Box::new(host), "erpc");
-    (supervisor_pid, handle)
+    Ok((supervisor_pid, handle))
 }
 
 /// The tokio drive loop: owns the erly `ErpcHost` + the `DreamSubstrateTx`,

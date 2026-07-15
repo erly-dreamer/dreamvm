@@ -65,7 +65,8 @@ fn scheduler_with_hosts() -> (Scheduler, Vec<ErlPid>) {
     let mut sched = fresh_scheduler();
     let mut pids = Vec::with_capacity(N_HOSTS);
     for _ in 0..N_HOSTS {
-        let (pid, host) = spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut());
+        let (pid, host) = spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut())
+            .expect("benchmark process capacity");
         sched.install_rust_host(Box::new(host), "bench");
         pids.push(pid);
     }

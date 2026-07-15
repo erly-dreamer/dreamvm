@@ -152,6 +152,9 @@ pub enum NamedNodeBootError {
     /// Another process already owns the VM-local `net_kernel` name.
     #[error("cannot install named-node service because net_kernel is already registered")]
     NetKernelAlreadyRegistered,
+    /// The VM has no process slot available for the `net_kernel` host.
+    #[error("cannot install named-node service because the VM process limit has been reached")]
+    ProcessLimit(#[from] dreamvm_process::SpawnLimitError),
     /// EPMD could not be acquired according to the configured strategy.
     #[error("could not acquire EPMD: {0}")]
     Epmd(#[from] EpmdStartError),
@@ -240,7 +243,7 @@ fn build_named_node(
             net_ticktime,
             config.longnames,
             runtime,
-        );
+        )?;
         // Settle the host's registration before an application callback can
         // resolve `whereis(net_kernel)`.
         let _ = scheduler.run_one();

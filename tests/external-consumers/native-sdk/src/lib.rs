@@ -75,6 +75,7 @@ pub fn classify_spawn_error(error: &SpawnError) -> &'static str {
         SpawnError::InitTimeout { .. } => "init_timeout",
         SpawnError::AcknowledgementLost => "acknowledgement_lost",
         SpawnError::ThreadPoolSaturated { .. } => "thread_pool_saturated",
+        SpawnError::ProcessLimitReached => "process_limit_reached",
         SpawnError::ThreadCreation { .. } => "thread_creation",
         SpawnError::FiberStackAllocation { .. } => "fiber_stack_allocation",
         SpawnError::FactoryPanicked { .. } => "factory_panicked",

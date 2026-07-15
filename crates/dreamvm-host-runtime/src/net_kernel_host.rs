@@ -283,16 +283,20 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
 /// function. The daemon's `install_native_net_kernel_host` performs that guard.
 ///
 /// Follows the same 4-step pattern as the other host installers.
+///
+/// # Errors
+///
+/// Returns a process-limit error when the VM has no slot for the host.
 pub fn install_net_kernel_host(
     sched: &mut Scheduler,
     node_name: Atom,
     net_ticktime: i32,
     longnames: bool,
     runtime: &Handle,
-) -> ErlPid {
+) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
 
     SupervisedNetKernelHost::start(
         supervisor_pid.clone(),
@@ -312,7 +316,7 @@ pub fn install_net_kernel_host(
     );
 
     sched.install_rust_host(Box::new(host), "net_kernel");
-    supervisor_pid
+    Ok(supervisor_pid)
 }
 
 /// The static net_kernel configuration the host answers state queries from.

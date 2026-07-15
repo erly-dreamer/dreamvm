@@ -1326,7 +1326,9 @@ fn install_tier_bridge(
     trap_exit: bool,
     native_type: &'static str,
 ) -> Result<(ErlPid, HostOpSender), ChildSpawnError> {
-    let (pid, host) = spawn_rust_process(bridge, SpawnOpts::default(), sched.process_table_mut());
+    let (pid, host) =
+        spawn_rust_process(bridge, SpawnOpts::default(), sched.process_table_mut())
+            .map_err(|_| -> ChildSpawnError { Box::new(SpawnError::ProcessLimitReached) })?;
     if let Some(name) = registration {
         let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
         if sched

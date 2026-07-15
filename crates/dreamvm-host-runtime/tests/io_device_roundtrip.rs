@@ -80,7 +80,8 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
     //     to (the device pid).
     let (supervised, inbound) = SupervisedIoHost::new();
     let (device_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
+            .expect("test process capacity");
 
     // (2) Register group_leader -> device_pid and launch the drive task with the
     //     capturing sink as the device backend.

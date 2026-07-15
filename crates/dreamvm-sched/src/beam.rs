@@ -3725,7 +3725,8 @@ mod tests {
             PanickingRustHost,
             SpawnOpts::default(),
             sched.process_table_mut(),
-        );
+        )
+        .expect("test process capacity");
         sched.install_rust_host(Box::new(host), "panic_probe");
         let owner = sched
             .capture_resource_owner(&pid)
@@ -7525,7 +7526,8 @@ mod tests {
             },
             SpawnOpts::default(),
             sched.process_table_mut(),
-        );
+        )
+        .expect("test process capacity");
         sched.install_rust_host(Box::new(host), "test");
 
         // Enqueue two messages into the host's mailbox (what a caller's send
@@ -7587,7 +7589,8 @@ mod tests {
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let (host_pid, host) =
-            spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut());
+            spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut())
+                .expect("test process capacity");
         sched.install_rust_host(Box::new(host), "test");
 
         for n in 0..3 {
@@ -7650,9 +7653,11 @@ mod tests {
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let (alpha_pid, alpha) =
-            spawn_rust_process(Alpha, SpawnOpts::default(), sched.process_table_mut());
+            spawn_rust_process(Alpha, SpawnOpts::default(), sched.process_table_mut())
+                .expect("test process capacity");
         let (beta_pid, beta) =
-            spawn_rust_process(Beta, SpawnOpts::default(), sched.process_table_mut());
+            spawn_rust_process(Beta, SpawnOpts::default(), sched.process_table_mut())
+                .expect("test process capacity");
         sched.install_rust_host(Box::new(alpha), "test");
         sched.install_rust_host(Box::new(beta), "test");
 

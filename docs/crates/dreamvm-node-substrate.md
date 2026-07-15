@@ -166,6 +166,8 @@ available to native BIF code and is cleared at the end of the slot.
 - A closed trusted-effect channel is reported as `SubstrateError::ChannelClosed`
   or `HostOpSendError`; infallible trait teardown becomes a no-op during VM
   shutdown.
+- Native host admission reports `SubstrateError::ProcessLimitReached`. This is
+  distinct from a callback returning an ordinary `system_limit` term.
 - ETF conversion fails before an effect is queued, so the scheduler never sees
   a partially converted request.
 - A reply sender is deposited before its eval or callback op becomes visible.

@@ -12,8 +12,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    AutoShutdown, Child, ProcessSpec, RestartType, SchedulerRuntime, Shutdown, SpawnError,
-    SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+    AutoShutdown, Child, ExitReasonExt, ProcessSpec, RestartType, SchedulerRuntime, Shutdown,
+    SpawnError, SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
     SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
 };
 use dreamvm_messaging::Request;
@@ -71,8 +71,13 @@ struct FailingWorker;
 impl GenServer for FailingWorker {
     type State = ();
 
-    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        Err(EtfTerm::Atom(atom("bad_configuration")))
+    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        match args {
+            EtfTerm::Atom(reason) if reason.as_str() == "system_limit" => {
+                Err(EtfTerm::Atom(reason))
+            }
+            _ => Err(EtfTerm::Atom(atom("bad_configuration"))),
+        }
     }
 
     fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
@@ -190,6 +195,55 @@ fn node_start_preserves_the_gen_server_init_error_source() {
     ));
 
     drop(vm);
+}
+
+#[test]
+fn user_system_limit_init_reason_is_not_process_admission() {
+    let vm = SchedulerRuntime::spawn(scheduler());
+    let error = vm
+        .node()
+        .spawn_gen_server_blocking::<FailingWorker>(EtfTerm::Atom(atom("system_limit")))
+        .expect_err("the callback deliberately rejects initialization");
+
+    assert!(matches!(
+        error,
+        SpawnError::InitFailed { reason }
+            if reason.decode::<Atom>() == Ok(atom("system_limit"))
+    ));
+}
+
+#[test]
+fn supervisor_start_reports_process_limit_and_releases_its_own_slot() {
+    let mut sched = scheduler();
+    let baseline = u32::try_from(sched.process_table().len()).expect("test process count fits u32");
+    sched.process_table_mut().set_max_processes(baseline + 1);
+    let vm = SchedulerRuntime::spawn(sched);
+    let error = vm
+        .node()
+        .spawn_supervisor_blocking(SupervisorSpec::new().child(Child::gen_server::<Worker>(
+            atom("capacity_worker"),
+            EtfTerm::Nil,
+        )))
+        .expect_err("the supervisor consumes the only process slot");
+
+    assert!(matches!(
+        error,
+        SpecError::StartFailed {
+            source: SupervisorStartError::InitialChild {
+                source: SupervisorChildStartError::Spawn {
+                    source: SpawnError::ProcessLimitReached,
+                },
+                ..
+            },
+        }
+    ));
+
+    vm.node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            Ok(())
+        }))
+        .expect("failed supervisor startup releases its process slot");
 }
 
 #[test]
@@ -436,6 +490,40 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
     assert_eq!(TOP_WORKER_STARTS.load(Ordering::SeqCst), 2);
 
     drop(vm);
+}
+
+#[test]
+fn supervised_restart_reuses_capacity_at_the_process_limit() {
+    let mut sched = scheduler();
+    let baseline = u32::try_from(sched.process_table().len()).expect("test process count fits u32");
+    sched.process_table_mut().set_max_processes(baseline + 2);
+    let vm = SchedulerRuntime::spawn(sched);
+    let starts = Arc::new(AtomicUsize::new(0));
+    let factory_starts = Arc::clone(&starts);
+
+    vm.node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new().intensity(3, 5).child(
+                Child::process(atom("capacity_child"), move || {
+                    let body_starts = Arc::clone(&factory_starts);
+                    ProcessSpec::async_task(move |mut ctx| async move {
+                        let generation = body_starts.fetch_add(1, Ordering::SeqCst);
+                        ctx.ready();
+                        if generation == 0 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Err(ExitReason::shutdown("restart probe".to_owned()))
+                        } else {
+                            std::future::pending::<Result<(), ExitReason>>().await
+                        }
+                    })
+                })
+                .restart(RestartType::Permanent),
+            ),
+        )
+        .expect("supervisor and first child exactly fill the process limit");
+
+    wait_for_starts(&starts, 2, "capacity-limited child");
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
 }
 
 // Tree settings preserve OTP values.

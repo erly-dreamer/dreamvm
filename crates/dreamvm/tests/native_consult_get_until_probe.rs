@@ -225,7 +225,8 @@ fn drive_get_until(mod_a: &str, func_a: &str, xtra: DreamTerm) -> Option<DreamTe
         FileRoot::new(dir.path().to_path_buf()),
         FileHostConfig::default(),
         rt.handle(),
-    );
+    )
+    .expect("test process capacity");
     let _ = sched.run_one(); // drain HostOp::Register so file_server_2 resolves
     assert_eq!(
         sched

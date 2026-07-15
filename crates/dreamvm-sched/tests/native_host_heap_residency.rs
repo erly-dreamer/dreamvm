@@ -59,7 +59,8 @@ fn structured_message(n: i64) -> Term {
 #[test]
 fn a_native_hosts_heap_does_not_grow_with_message_traffic() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let (pid, host) = spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut());
+    let (pid, host) = spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut())
+        .expect("test process capacity");
     sched.install_rust_host(Box::new(host), "gen_server");
 
     let mut heap_per_round = Vec::new();
@@ -95,7 +96,8 @@ fn a_native_hosts_heap_does_not_grow_with_message_traffic() {
 #[test]
 fn spawn_rust_process_forces_off_heap_message_residency() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let (pid, _host) = spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut());
+    let (pid, _host) = spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut())
+        .expect("test process capacity");
     assert!(
         sched
             .process_table()

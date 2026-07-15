@@ -88,7 +88,8 @@ fn open_returns_device_pid_then_get_line_reads_content() {
         FileRoot::new(dir.path().to_path_buf()),
         FileHostConfig::default(),
         rt.handle(),
-    );
+    )
+    .expect("test process capacity");
 
     // Drain the HostOp::Register so file_server_2 resolves.
     let _ = sched.run_one();

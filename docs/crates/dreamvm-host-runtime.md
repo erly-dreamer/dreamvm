@@ -375,7 +375,10 @@ uses `SpawnError`: name collisions retain the existing pid or port,
 initialization failures retain an `OwnedTerm`, and thread or fiber allocation
 failures retain their `io::Error` source. Thread homes report
 `ThreadPoolSaturated { ceiling }` when full rather than queueing an unbounded
-number of OS threads. Supervisors wrap this same error for child startup.
+number of OS threads. `ProcessLimitReached` reports that the VM's shared
+process table has no free slot; rejected starts do not leave a pid,
+registration, resource owner, or thread permit behind. Supervisors wrap this
+same error for child startup and reapply the limit to replacements.
 
 ### BEAM runtime plumbing
 

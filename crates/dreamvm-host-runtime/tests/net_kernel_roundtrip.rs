@@ -198,7 +198,8 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     // Spawn the supervisor RustProcess to get the pid net_kernel resolves to.
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
+            .expect("test process capacity");
 
     SupervisedNetKernelHost::start(
         supervisor_pid.clone(),
@@ -295,7 +296,8 @@ fn state_queries_and_idempotent_ticktime_sync_round_trip() {
 
     let (supervised, inbound) = SupervisedNetKernelHost::new(sched.connect_state());
     let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
+            .expect("test process capacity");
     SupervisedNetKernelHost::start(
         supervisor_pid.clone(),
         inbound,

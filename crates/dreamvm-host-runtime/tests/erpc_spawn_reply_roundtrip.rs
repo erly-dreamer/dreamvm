@@ -103,7 +103,8 @@ fn erpc_spawn_reply_routes_to_the_real_requester_not_the_sentinel() {
     // drive task's lifecycle hangs off of.
     let (supervised, inbound, handle) = SupervisedErpcHost::new();
     let (supervisor_pid, _host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
+            .expect("test process capacity");
 
     // The handler: return a fixed atom result. (The result is delivered as an
     // exit signal to the monitored work pid; this test asserts the SPAWN_REPLY

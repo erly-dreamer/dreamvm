@@ -81,6 +81,10 @@ pub const NODEDOWN_FORWARD_SENTINEL: &str = "$nodedown";
 /// an ETF value has no corresponding DREAM term representation.
 #[derive(Debug, thiserror::Error)]
 pub enum SubstrateError {
+    /// The VM process table rejected creation of a native host process.
+    #[error("VM process limit reached")]
+    ProcessLimitReached,
+
     /// The scheduler-side `HostOp` receiver was dropped; the effect is
     /// undeliverable.
     #[error("scheduler HostOp channel closed; effect dropped")]

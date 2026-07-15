@@ -144,7 +144,8 @@ impl MeshPgNode {
         // REG_SENDs from peers route to it via `apply_events_to_table`.
         let supervised = SupervisedPgHost::new(pg.clone(), Arc::clone(&atoms));
         let (host_pid, host_drive) =
-            spawn_rust_process(supervised, SpawnOpts::default(), &mut proc_table);
+            spawn_rust_process(supervised, SpawnOpts::default(), &mut proc_table)
+                .expect("test process capacity");
         let scope_idx = atoms.intern(SCOPE).expect("intern scope name");
         proc_table
             .register_name(scope_idx, host_pid)

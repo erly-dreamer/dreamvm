@@ -138,7 +138,8 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
         supervised,
         dreamvm_process::SpawnOpts::default(),
         &mut table,
-    );
+    )
+    .expect("test process capacity");
     let scope_idx = atom_table.intern(SCOPE).expect("intern scope");
     table
         .register_name(scope_idx, host_pid)

@@ -264,7 +264,8 @@ fn send_trace_fires_when_the_target_is_a_native_process() {
     // The native host: a real pid in the same table, installed as a
     // scheduler-driven native process.
     let (native_pid, native_host) =
-        spawn_rust_process(Echo, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(Echo, SpawnOpts::default(), sched.process_table_mut())
+            .expect("test process capacity");
     sched.install_rust_host(Box::new(native_host), "test");
     let native_term = Term::pid(dreamvm_term::Pid::new(native_pid.clone()));
 
@@ -431,7 +432,8 @@ fn recv_trace_event_emitted_for_native_process() {
         Recorder(Arc::clone(&seen)),
         SpawnOpts::default(),
         sched.process_table_mut(),
-    );
+    )
+    .expect("test process capacity");
     sched.install_rust_host(Box::new(host), "trace-recorder");
     let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
     {
@@ -488,7 +490,8 @@ fn native_receive_installs_and_resets_seq_trace_token() {
 
     let (mut sched, _module) = build_sched_with_trace_events();
     let (native_pid, host) =
-        spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut())
+            .expect("test process capacity");
     sched.install_rust_host(Box::new(host), "seq-trace-sink");
     let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
     let vm = sched.vm_registries();

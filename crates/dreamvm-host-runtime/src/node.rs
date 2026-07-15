@@ -3048,6 +3048,8 @@ pub enum SpawnError {
         /// The configured maximum number of concurrent thread-home processes.
         ceiling: usize,
     },
+    /// The VM has reached its configured process-count limit.
+    ProcessLimitReached,
     /// The OS rejected creation of a process-home thread.
     ThreadCreation {
         /// The original operating-system error.
@@ -3092,6 +3094,9 @@ pub(crate) fn map_spawn_error(error: ChildSpawnError) -> SpawnError {
                     reason: OwnedTerm::from_raw(&reason),
                 }
             }
+            GenServerError::Substrate(
+                dreamvm_node_substrate::SubstrateError::ProcessLimitReached,
+            ) => SpawnError::ProcessLimitReached,
             other => SpawnError::Other {
                 source: Box::new(other),
             },
@@ -3138,6 +3143,7 @@ impl std::fmt::Display for SpawnError {
             Self::ThreadPoolSaturated { ceiling } => {
                 write!(f, "the thread process pool is full (ceiling {ceiling})")
             }
+            Self::ProcessLimitReached => write!(f, "the VM process limit has been reached"),
             Self::ThreadCreation { source } => {
                 write!(f, "the process thread could not be created: {source}")
             }
@@ -3163,6 +3169,7 @@ impl std::error::Error for SpawnError {
             | Self::InitTimeout { .. }
             | Self::AcknowledgementLost
             | Self::ThreadPoolSaturated { .. }
+            | Self::ProcessLimitReached
             | Self::FactoryPanicked { .. } => None,
         }
     }

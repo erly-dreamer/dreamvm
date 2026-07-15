@@ -498,7 +498,8 @@ pub(crate) fn spawn_supervisor_initializing(
     });
     let nested_exit: Arc<dyn HostExitControl> = Arc::new(NestedExitSender(nested_exit_tx.clone()));
     let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
+            .map_err(|_| GenServerError::Substrate(SubstrateError::ProcessLimitReached))?;
 
     // OTP supervisors set process_flag(trap_exit, true): a linked child's exit
     // arrives as a signal the supervisor decides on, not a kill.

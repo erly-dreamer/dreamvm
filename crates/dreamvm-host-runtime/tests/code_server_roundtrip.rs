@@ -70,7 +70,8 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     // Spawn the supervisor RustProcess to get the pid code_server resolves to.
     let (supervised, inbound) = SupervisedCodeHost::new();
     let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
+            .expect("test process capacity");
 
     // Register code_server -> supervisor_pid and launch the drive task with
     // the committed module snapshot.
@@ -193,7 +194,8 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
 
     let (supervised, inbound) = SupervisedCodeHost::new();
     let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
+            .expect("test process capacity");
 
     SupervisedCodeHost::start(
         supervisor_pid.clone(),

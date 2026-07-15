@@ -46,7 +46,8 @@ fn install_erpc_host_is_a_live_inert_presence() {
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let (supervisor_pid, _handle) = install_erpc_host(&mut sched, rt.handle());
+    let (supervisor_pid, _handle) =
+        install_erpc_host(&mut sched, rt.handle()).expect("test process capacity");
 
     // Settle the RustProcess spawn.
     let _ = sched.run_one();

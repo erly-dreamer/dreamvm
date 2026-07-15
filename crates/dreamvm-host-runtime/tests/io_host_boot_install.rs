@@ -52,7 +52,7 @@ fn install_io_host_registers_group_leader_additively() {
     let rt = runtime();
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let supervisor_pid = install_io_host(&mut sched, rt.handle());
+    let supervisor_pid = install_io_host(&mut sched, rt.handle()).expect("test process capacity");
 
     // Drain the HostOp::Register so the name resolves.
     let _ = sched.run_one();

@@ -81,7 +81,8 @@ fn install_file_server_2_serves_read_file_under_run_one() {
         FileRoot::new(dir.path().to_path_buf()),
         FileHostConfig::default(),
         rt.handle(),
-    );
+    )
+    .expect("test process capacity");
 
     // Drain the HostOp::Register so the name resolves.
     let _ = sched.run_one();

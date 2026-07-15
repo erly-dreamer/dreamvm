@@ -770,7 +770,8 @@ fn supervised_host_lifecycle_owns_the_task() {
     // task; an outstanding handle clone does not keep it running.
     let bif_handle = supervised.handle();
 
-    let (pid, host) = spawn_rust_process(supervised, SpawnOpts::default(), &mut table);
+    let (pid, host) = spawn_rust_process(supervised, SpawnOpts::default(), &mut table)
+        .expect("test process capacity");
     assert!(table.get(&pid).is_some(), "host process is in the table");
 
     // While the process lives, the host serves queries through the BIF handle.

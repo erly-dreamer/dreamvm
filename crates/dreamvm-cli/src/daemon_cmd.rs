@@ -8094,12 +8094,15 @@ fn install_native_file_server_2(scheduler: &mut Scheduler) {
     // so a `dreamvm` run that reaches it (without booting kernel) has a live
     // server instead of a `noproc`.
     let runtime = tokio::runtime::Handle::current();
-    let supervisor_pid = install_file_server_2(
+    let Ok(supervisor_pid) = install_file_server_2(
         scheduler,
         FileRoot::new(std::path::PathBuf::from("/")),
         FileHostConfig { read_only: false },
         &runtime,
-    );
+    ) else {
+        tracing::warn!("native file_server_2 host skipped: VM process limit reached");
+        return;
+    };
 
     // Drain the HostOp::Register so the name resolves on the very next caller
     // (run_start_apps' BootExecutor has already returned, so nothing else will
@@ -8135,7 +8138,10 @@ fn install_native_erpc_host(scheduler: &mut Scheduler) {
     use dreamvm_host_runtime::install_erpc_host;
 
     let runtime = tokio::runtime::Handle::current();
-    let (supervisor_pid, _handle) = install_erpc_host(scheduler, &runtime);
+    let Ok((supervisor_pid, _handle)) = install_erpc_host(scheduler, &runtime) else {
+        tracing::warn!("native erpc host skipped: VM process limit reached");
+        return;
+    };
 
     // Settle the RustProcess spawn so the supervisor is live in the table.
     let _ = scheduler.run_one();
@@ -8168,7 +8174,10 @@ fn install_native_io_host(scheduler: &mut Scheduler) {
     use dreamvm_host_runtime::install_io_host;
 
     let runtime = tokio::runtime::Handle::current();
-    let supervisor_pid = install_io_host(scheduler, &runtime);
+    let Ok(supervisor_pid) = install_io_host(scheduler, &runtime) else {
+        tracing::warn!("native io host skipped: VM process limit reached");
+        return;
+    };
 
     // Drain the HostOp::Register so `group_leader` resolves to the supervisor.
     let _ = scheduler.run_one();
@@ -8222,7 +8231,10 @@ fn install_native_code_host(scheduler: &mut Scheduler) {
     }
 
     let runtime = tokio::runtime::Handle::current();
-    let supervisor_pid = install_code_host(scheduler, &runtime);
+    let Ok(supervisor_pid) = install_code_host(scheduler, &runtime) else {
+        tracing::warn!("native code host skipped: VM process limit reached");
+        return;
+    };
 
     // Drain the HostOp::Register so `code_server` resolves to the supervisor.
     let _ = scheduler.run_one();
@@ -8276,7 +8288,10 @@ fn install_native_global_host(scheduler: &mut Scheduler) {
     }
 
     let runtime = tokio::runtime::Handle::current();
-    let supervisor_pid = install_global_host(scheduler, &runtime);
+    let Ok(supervisor_pid) = install_global_host(scheduler, &runtime) else {
+        tracing::warn!("native global host skipped: VM process limit reached");
+        return;
+    };
 
     // Drain the HostOp::Register so `global_name_server` resolves to the supervisor.
     let _ = scheduler.run_one();
@@ -8350,8 +8365,12 @@ fn install_native_net_kernel_host(scheduler: &mut Scheduler, node_name_str: &str
     let net_ticktime: i32 = 60;
 
     let runtime = tokio::runtime::Handle::current();
-    let supervisor_pid =
-        install_net_kernel_host(scheduler, node_name_atom, net_ticktime, longnames, &runtime);
+    let Ok(supervisor_pid) =
+        install_net_kernel_host(scheduler, node_name_atom, net_ticktime, longnames, &runtime)
+    else {
+        tracing::warn!("native net_kernel host skipped: VM process limit reached");
+        return;
+    };
 
     // Drain the HostOp::Register so `net_kernel` resolves to the supervisor.
     let _ = scheduler.run_one();
@@ -9866,7 +9885,8 @@ async fn bring_up_on_demand_dist(
     // pid is the {ok, Pid}). Drain HostOp::Register so whereis resolves now.
     let name_atom = Atom::from_utf8(node_name.as_bytes())
         .map_err(|_| format!("node name '{node_name}' is not a valid atom"))?;
-    let supervisor_pid = install_net_kernel_host(scheduler, name_atom, 60, req.longnames, handle);
+    let supervisor_pid = install_net_kernel_host(scheduler, name_atom, 60, req.longnames, handle)
+        .map_err(|error| format!("net_kernel host install failed: {error}"))?;
     let _ = scheduler.run_one();
 
     daemon_note!(

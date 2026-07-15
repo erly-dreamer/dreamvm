@@ -125,7 +125,8 @@ fn global_register_whereis_roundtrip_with_authoritative_liveness() {
     // Spawn the supervisor RustProcess to get the pid global_name_server resolves to.
     let (supervised, inbound) = SupervisedGlobalHost::new();
     let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
+            .expect("test process capacity");
 
     // Start the host WITH the authoritative-read query channel (the global host
     // needs it -- its register/whereis logic gates on real-table liveness).

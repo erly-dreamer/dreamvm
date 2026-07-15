@@ -8,7 +8,7 @@ use dreamvm_process::{ProcessStatus, ProcessTable, Signal, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Ref as ErlRef;
 
-use crate::{RustProcess, spawn_rust_process};
+use crate::{RustProcess, RustProcessHost, spawn_rust_process as try_spawn_rust_process};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -17,6 +17,14 @@ use crate::{RustProcess, spawn_rust_process};
 fn make_table() -> ProcessTable {
     let atom_table = Arc::new(AtomTable::new(64));
     ProcessTable::new(atom_table)
+}
+
+fn spawn_rust_process<T: RustProcess>(
+    process: T,
+    opts: SpawnOpts,
+    table: &mut ProcessTable,
+) -> (erly_symbols::Pid, RustProcessHost<T>) {
+    try_spawn_rust_process(process, opts, table).expect("test process capacity")
 }
 
 // ---------------------------------------------------------------------------
@@ -91,6 +99,24 @@ fn spawn_registers_pid_in_table() {
         table.contains(&pid),
         "spawned pid must appear in the process table"
     );
+}
+
+#[test]
+fn spawn_limit_rejects_without_leaking_and_recovers_after_exit() {
+    let mut table = make_table();
+    table.set_max_processes(1);
+
+    let (pid, host) =
+        try_spawn_rust_process(Echo, SpawnOpts::default(), &mut table).expect("first process fits");
+    assert_eq!(table.len(), 1);
+    assert!(try_spawn_rust_process(Echo, SpawnOpts::default(), &mut table).is_err());
+    assert_eq!(table.len(), 1, "a rejected spawn must not allocate a slot");
+
+    host.exit(&mut table);
+    let (replacement, _host) = try_spawn_rust_process(Echo, SpawnOpts::default(), &mut table)
+        .expect("exiting the first process frees its slot");
+    assert_ne!(replacement, pid);
+    assert_eq!(table.len(), 1);
 }
 
 #[test]

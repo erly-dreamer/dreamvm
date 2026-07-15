@@ -137,11 +137,35 @@ impl InitFailureReason for OffHeapTerm {
     }
 }
 
+enum GenServerBootError<R> {
+    Init(R),
+    ProcessLimitReached,
+}
+
+fn standard_boot_error(error: GenServerBootError<EtfTerm>) -> GenServerError<SubstrateError> {
+    match error {
+        GenServerBootError::Init(reason) => GenServerError::InitFailed { reason },
+        GenServerBootError::ProcessLimitReached => {
+            GenServerError::Substrate(SubstrateError::ProcessLimitReached)
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+fn owned_boot_error(error: GenServerBootError<OffHeapTerm>) -> OffHeapTerm {
+    match error {
+        GenServerBootError::Init(reason) => reason,
+        GenServerBootError::ProcessLimitReached => {
+            <OffHeapTerm as InitFailureReason>::from_etf(EtfTerm::Atom(Atom::known("system_limit")))
+        }
+    }
+}
+
 fn boot_gen_server<G, F, R>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
     init: F,
-) -> Result<GenServerBoot<G::State>, R>
+) -> Result<GenServerBoot<G::State>, GenServerBootError<R>>
 where
     G: GenServer,
     F: FnOnce() -> Result<G::State, R>,
@@ -150,7 +174,7 @@ where
     // This hook is user code. Run it before allocating a process so a panic
     // cannot leave an unreachable slot behind.
     let trap_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit))
-        .map_err(|payload| R::from_etf(startup_panic_reason(payload)))?;
+        .map_err(|payload| GenServerBootError::Init(R::from_etf(startup_panic_reason(payload))))?;
 
     // A Rust-supplied registration name is already a canonical atom, but it
     // still has to be admitted by this VM. Distribution performs read-only
@@ -162,7 +186,9 @@ where
         Some(name) => match sched.process_table().atom_table().intern(name.as_str()) {
             Ok(name) => Some(name),
             Err(_) => {
-                return Err(R::from_etf(EtfTerm::Atom(Atom::known("system_limit"))));
+                return Err(GenServerBootError::Init(R::from_etf(EtfTerm::Atom(
+                    Atom::known("system_limit"),
+                ))));
             }
         },
         None => None,
@@ -170,7 +196,8 @@ where
 
     let (supervised, inbound) = SupervisedGenServer::new();
     let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
+            .map_err(|_| GenServerBootError::ProcessLimitReached)?;
 
     // Honour the callback's exit policy. OTP's ordinary gen_server process
     // does not trap exits by default; callbacks that need linked exits as
@@ -192,10 +219,12 @@ where
                 _ => erly_etf::Term::Atom(Atom::known("undefined")),
             };
             sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
-            return Err(R::from_etf(erly_etf::Term::Tuple(vec![
-                erly_etf::Term::Atom(Atom::known("already_started")),
-                holder,
-            ])));
+            return Err(GenServerBootError::Init(R::from_etf(
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(Atom::known("already_started")),
+                    holder,
+                ]),
+            )));
         }
     }
 
@@ -221,7 +250,7 @@ where
                 sched.process_table_mut().unregister_name(name_idx);
             }
             sched.terminate_process(&supervisor_pid, dreamvm_process::ExitReason::Normal);
-            return Err(reason);
+            return Err(GenServerBootError::Init(reason));
         }
     };
 
@@ -416,7 +445,7 @@ fn spawn_gen_server_with_init_reason<G, F, R>(
     registration: Option<Atom>,
     runtime: &Handle,
     init: F,
-) -> Result<ErlPid, R>
+) -> Result<ErlPid, GenServerBootError<R>>
 where
     G: GenServer,
     F: FnOnce() -> Result<G::State, R>,
@@ -435,7 +464,7 @@ fn spawn_gen_server_with_init_reason_driver<G, D, F, R>(
     registration: Option<Atom>,
     runtime: &Handle,
     init: F,
-) -> Result<ErlPid, R>
+) -> Result<ErlPid, GenServerBootError<R>>
 where
     G: GenServer<State = D::State>,
     D: HostedDriver,
@@ -481,7 +510,7 @@ where
     F: FnOnce() -> Result<D::State, EtfTerm>,
 {
     spawn_gen_server_with_init_reason_driver::<G, D, _, EtfTerm>(sched, registration, runtime, init)
-        .map_err(|reason| GenServerError::InitFailed { reason })
+        .map_err(standard_boot_error)
 }
 
 pub(crate) fn spawn_gen_server_with_init<G, F>(
@@ -495,7 +524,7 @@ where
     F: FnOnce() -> Result<G::State, EtfTerm>,
 {
     spawn_gen_server_with_init_reason::<G, _, EtfTerm>(sched, registration, runtime, init)
-        .map_err(|reason| GenServerError::InitFailed { reason })
+        .map_err(standard_boot_error)
 }
 
 #[cfg(feature = "beam")]
@@ -516,6 +545,7 @@ where
         runtime,
         init,
     )
+    .map_err(owned_boot_error)
 }
 
 /// Scheduler-level assembly seam for a named hibernating Rust gen_server.
@@ -604,8 +634,8 @@ where
     D: HostedHibernateDriver,
     F: FnOnce() -> Result<D::State, EtfTerm>,
 {
-    let mut boot = boot_gen_server::<G, _, EtfTerm>(sched, registration, init)
-        .map_err(|reason| GenServerError::InitFailed { reason })?;
+    let mut boot =
+        boot_gen_server::<G, _, EtfTerm>(sched, registration, init).map_err(standard_boot_error)?;
     D::bind_pid(&mut boot.state, &boot.pid);
     let pid = boot.pid.clone();
     let exit_route = Some(crate::supervise::HostExitRoute {

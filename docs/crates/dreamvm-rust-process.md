@@ -8,7 +8,9 @@ Lets a Rust value participate in DREAM's process model. A
 `RustProcess` receives messages from a normal process-table mailbox and exits
 through the same lifecycle path that propagates linked exits and monitor
 `DOWN`s. `RustProcessHost` wraps the value in a resource so teardown closes the
-Rust state deterministically.
+Rust state deterministically. `spawn_rust_process` uses the guarded process
+table admission path and returns `SpawnLimitError` without allocating a pid or
+host resource when the configured process-count limit is full.
 
 The default `beam` feature emits the ordinary BEAM receive and sequential-trace
 events while consuming a native mailbox entry. A `native-processes` build keeps
@@ -28,9 +30,8 @@ Per plan.md B2: Rust-as-process; first real consumer of
   `handle_exit(&mut self, reason: Term)` lifecycle callback for the exact
   fatal VM-side exit reason.
 - Spawn integration: a `RustProcess` impl is spawned via
-  `spawn_rust_process`, receiving a `Pid` and appearing in the process
-  table (full `Scheduler` run-queue integration deferred -- see
-  *Runtime stance*).
+  `spawn_rust_process`, receiving a `Pid` and appearing in the process table.
+  Admission respects the same configured process-count limit as BEAM spawn.
 - `Resource<T>` wrapping of process state: GC drop hook fires on
   process exit.
 - Mailbox integration: messages sent to the process's `Pid` arrive via
@@ -128,7 +129,7 @@ payload is logged so the fault is not lost behind the reason atom.
 ## Open questions
 
 - **Process identity.** *(resolved at B2)* `spawn_rust_process` calls
-  `ProcessTable::spawn()`, which uses the same `PidGenerator` as BEAM
+  `ProcessTable::try_spawn()`, which uses the same `PidGenerator` as BEAM
   processes. `RustProcess` PIDs share the same monotonic counter and
   address space as bytecode-process PIDs. This is consistent with BEAM's
   model: NIF-scheduled processes also share the PID space with normal

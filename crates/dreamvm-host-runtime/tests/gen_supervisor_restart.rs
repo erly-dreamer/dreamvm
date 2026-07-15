@@ -583,7 +583,8 @@ fn auto_shutdown_terminates_surviving_children() {
         },
         dreamvm_process::SpawnOpts::default(),
         sched.process_table_mut(),
-    );
+    )
+    .expect("test process capacity");
     sched.install_rust_host(Box::new(observer_host), "supervisor-shutdown-monitor");
     for (n, child) in [
         (101, &stable_pid),

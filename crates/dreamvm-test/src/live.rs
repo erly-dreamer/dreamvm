@@ -170,7 +170,8 @@ impl LiveVm {
             MessageSink { tx: sink_tx },
             SpawnOpts::default(),
             scheduler.process_table_mut(),
-        );
+        )
+        .expect("live test VM process capacity");
         let sink_name = SINK_NAME.parse::<Atom>().expect("valid atom");
         let _ = scheduler
             .process_table_mut()
@@ -520,7 +521,8 @@ mod tests {
             },
             SpawnOpts::default(),
             scheduler.process_table_mut(),
-        );
+        )
+        .expect("test process capacity");
         scheduler.install_rust_host(Box::new(slow_host), "test_slow");
 
         let vm = LiveVm::start_scheduler(scheduler);

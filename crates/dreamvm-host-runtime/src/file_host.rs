@@ -344,15 +344,19 @@ impl SupervisedFileHost {
 /// Returns the supervisor pid `file_server_2` is registered to. The caller must
 /// run at least one scheduler slot after this for the `HostOp::Register` to
 /// drain and the name to resolve via `whereis_name`.
+///
+/// # Errors
+///
+/// Returns a process-limit error when the VM has no slot for the host.
 pub fn install_file_server_2(
     sched: &mut Scheduler,
     root: FileRoot,
     config: FileHostConfig,
     runtime: &Handle,
-) -> ErlPid {
+) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedFileHost::new();
     let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
 
     let device_driver = SupervisedFileHost::start(
         supervisor_pid.clone(),
@@ -373,7 +377,7 @@ pub fn install_file_server_2(
     // The device driver runs each slot alongside the supervisor: it owns the
     // device-pid mailbox creation + io_request routing the streaming path needs.
     sched.install_rust_host(Box::new(device_driver), "device_driver");
-    supervisor_pid
+    Ok(supervisor_pid)
 }
 
 impl Drop for SupervisedFileHost {

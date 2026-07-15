@@ -86,7 +86,8 @@ fn local_gen_call_to_file_server_2_round_trips() {
     //     the identity file_server_2 will resolve to.
     let (supervised, inbound) = SupervisedFileHost::new();
     let (supervisor_pid, mut host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
+            .expect("test process capacity");
 
     // (2) Register file_server_2 -> supervisor_pid and launch the drive task.
     //     The Tx mints host self-pids from the SAME generator the table spawns

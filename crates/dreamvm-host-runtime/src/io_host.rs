@@ -192,10 +192,17 @@ impl dreamvm_rust_process::RustProcess for SupervisedIoHost {
 /// `runtime` is the tokio handle the drive task runs on; it must outlive the
 /// scheduler and be multi-threaded so the host task makes progress concurrently
 /// with the synchronous `run_one` driver.
-pub fn install_io_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
+///
+/// # Errors
+///
+/// Returns a process-limit error when the VM has no slot for the host.
+pub fn install_io_host(
+    sched: &mut Scheduler,
+    runtime: &Handle,
+) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
     let (supervised, inbound) = SupervisedIoHost::new();
     let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
 
     SupervisedIoHost::start(
         supervisor_pid.clone(),
@@ -212,7 +219,7 @@ pub fn install_io_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
     );
 
     sched.install_rust_host(Box::new(host), "io_server");
-    supervisor_pid
+    Ok(supervisor_pid)
 }
 
 /// The tokio drive loop: owns the erly `IoHost` + the `DreamSubstrateTx`,

@@ -281,7 +281,14 @@ impl dreamvm_rust_process::RustProcess for SupervisedCodeHost {
 ///
 /// It uses the same construction order as the other runtime hosts: create the
 /// bridge, spawn its process, start the task, then let the scheduler settle.
-pub fn install_code_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
+///
+/// # Errors
+///
+/// Returns a process-limit error when the VM has no slot for the host.
+pub fn install_code_host(
+    sched: &mut Scheduler,
+    runtime: &Handle,
+) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
     use dreamvm_code_server::LoadedFilename;
     use std::path::PathBuf;
 
@@ -309,7 +316,7 @@ pub fn install_code_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
 
     let (supervised, inbound) = SupervisedCodeHost::new();
     let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
+        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())?;
 
     SupervisedCodeHost::start(
         supervisor_pid.clone(),
@@ -327,7 +334,7 @@ pub fn install_code_host(sched: &mut Scheduler, runtime: &Handle) -> ErlPid {
     );
 
     sched.install_rust_host(Box::new(host), "code_server");
-    supervisor_pid
+    Ok(supervisor_pid)
 }
 
 /// The tokio drive loop: owns the erly `CodeHost` + the `DreamSubstrateTx`,
