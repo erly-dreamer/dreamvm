@@ -332,6 +332,11 @@ growing the VM atom table.
 Decoding an arbitrary `Atom` clones the identity already present in the term;
 it does not create an atom from a string or binary.
 
+For construction, use `Atom::known("tag")` when the name is fixed in the
+program. A host task creates a runtime-selected name with
+`Node::intern_atom`; a `#[bif]` body uses `EnvOps::intern_atom`. Both dynamic
+paths apply the owning VM's atom limit.
+
 ## Where to go next
 
 - [Messaging](04-messaging.md) adds typed requests, replies, and open-mailbox

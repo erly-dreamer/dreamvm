@@ -353,6 +353,7 @@ impl SchedulerRuntime {
             scheduler.eval_handle(),
             dreamvm_node_substrate::QueryHandle::new(scheduler.substrate_query_sender()),
             scheduler.spawn_child_sender(),
+            scheduler.arc_atom_table(),
             ThreadTierPool::new(thread_ceiling),
         );
 

@@ -87,6 +87,8 @@ pub trait EnvOps {
         app: &'static str,
         key: &'static str,
     ) -> Result<Option<Term>, AppEnvLookupError>;
+    /// See [`Env::intern_atom`].
+    fn intern_atom(&mut self, name: &str) -> Result<Term, Exception>;
     /// See [`Env::register`].
     fn register(&mut self, name: &Atom, pid: &Pid) -> Result<(), RegisterError>;
     /// See [`Env::whereis`].
@@ -205,6 +207,10 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
         key: &'static str,
     ) -> Result<Option<Term>, AppEnvLookupError> {
         Env::application_env(self, app, key)
+    }
+    #[inline]
+    fn intern_atom(&mut self, name: &str) -> Result<Term, Exception> {
+        Env::intern_atom(self, name)
     }
     #[inline]
     fn register(&mut self, name: &Atom, pid: &Pid) -> Result<(), RegisterError> {

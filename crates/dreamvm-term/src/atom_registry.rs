@@ -6,9 +6,8 @@
 //!
 //! # Guarantees
 //!
-//! - A name has one process-wide index. Repeated calls to
-//!   [`intern`](crate::atom_registry::intern) or
-//!   [`AtomRegistry::intern_atom`] return the same identity.
+//! - A name has one process-wide index. Repeated calls through the fixed-name
+//!   or fallible dynamic paths return the same identity.
 //! - Indices are monotonic and never recycled. Atom entries live for the rest
 //!   of the process, so references returned by
 //!   [`resolve`](crate::atom_registry::resolve) remain valid.
@@ -23,15 +22,48 @@
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
-use erly_symbols::Atom;
+use erly_symbols::{Atom, AtomError};
 
 use crate::AtomIndex;
 
 /// The 24-bit index ceiling (`(1 << 24) - 1`), matching [`AtomIndex`]'s
 /// `INDEX_BITS` and `dreamvm-atom-table`'s hard index ceiling. A monotonic,
-/// never-recycled registry that reaches this bound is a `system_limit`
-/// condition; see [`AtomRegistry::intern_atom`].
+/// never-recycled registry that fills this space reports
+/// [`AtomRegistryError::CapacityExceeded`] on the fallible path.
 const INDEX_CEILING: usize = (1 << 24) - 1;
+const INDEX_CAPACITY: usize = INDEX_CEILING + 1;
+
+/// Why a dynamic atom could not be added to an [`AtomRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomRegistryError {
+    /// The name violates the canonical atom representation's constraints.
+    InvalidName(AtomError),
+    /// Every representable immediate-atom index has been assigned.
+    CapacityExceeded {
+        /// The number of distinct names the registry can represent.
+        capacity: usize,
+    },
+}
+
+impl std::fmt::Display for AtomRegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName(error) => error.fmt(f),
+            Self::CapacityExceeded { capacity } => {
+                write!(f, "atom registry capacity exceeded ({capacity} atoms)")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AtomRegistryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidName(error) => Some(error),
+            Self::CapacityExceeded { .. } => None,
+        }
+    }
+}
 
 /// Capacity of segment 0. Later segments double, so segment `s` holds
 /// `FIRST_SEGMENT_LEN << s` slots. 64 keeps the first few dozen atoms in one
@@ -179,6 +211,9 @@ pub struct AtomRegistry {
     /// The intern (write) path: name -> index assignment. Read-locked for an
     /// already-present name, write-locked to mint a new one.
     interns: RwLock<Interns>,
+    /// Maximum number of entries. The process singleton uses the full 24-bit
+    /// immediate-atom space; tests use smaller registries to cover exhaustion.
+    capacity: usize,
 }
 
 static REGISTRY: OnceLock<AtomRegistry> = OnceLock::new();
@@ -197,12 +232,28 @@ pub fn intern(name: &str) -> AtomIndex {
     global().intern(name)
 }
 
+/// Fallibly intern a dynamic `name` into the global registry.
+///
+/// VM-owned atom tables use this path so process-wide immediate-term capacity
+/// exhaustion remains a typed error. Fixed protocol atoms may keep using the
+/// infallible constructor because an invalid fixed name is a programming error.
+#[inline]
+pub fn try_intern(name: &str) -> Result<AtomIndex, AtomRegistryError> {
+    global().try_intern(name)
+}
+
 /// Intern `atom` into the global registry, returning its canonical [`AtomIndex`].
 ///
 /// Convenience wrapper over [`global`] + [`AtomRegistry::intern_atom`].
 #[inline]
 pub fn intern_atom(atom: &Atom) -> AtomIndex {
     global().intern_atom(atom)
+}
+
+/// Fallibly intern a dynamic canonical atom into the global registry.
+#[inline]
+pub fn try_intern_atom(atom: &Atom) -> Result<AtomIndex, AtomRegistryError> {
+    global().try_intern_atom(atom)
 }
 
 /// Recover the immortal entry for a canonical registry index, or `None` if the
@@ -217,11 +268,17 @@ impl AtomRegistry {
     /// standalone instance exists only for tests (isolation from the singleton's
     /// accumulated state).
     fn new() -> Self {
+        Self::with_capacity(INDEX_CAPACITY)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        assert!(capacity <= INDEX_CAPACITY, "registry capacity fits 24 bits");
         Self {
             entries: Segments::new(),
             interns: RwLock::new(Interns {
                 by_name: HashMap::new(),
             }),
+            capacity,
         }
     }
 
@@ -229,14 +286,20 @@ impl AtomRegistry {
     ///
     /// # Panics
     ///
-    /// Panics if `name` is not a valid atom name or if the registry has reached
-    /// its 24-bit index ceiling. Code accepting dynamic names should apply the
-    /// VM's atom-table policy before reaching this low-level registry.
+    /// Panics if `name` is invalid or the registry is full. Use a VM atom table
+    /// for dynamic names; it applies VM policy and uses the fallible registry
+    /// path internally.
     pub fn intern(&self, name: &str) -> AtomIndex {
+        self.try_intern(name)
+            .expect("atom_registry::intern requires a valid fixed atom within registry capacity")
+    }
+
+    /// Intern a dynamic name without panicking on invalid input or exhaustion.
+    pub fn try_intern(&self, name: &str) -> Result<AtomIndex, AtomRegistryError> {
         let atom = name
             .parse::<Atom>()
-            .expect("atom_registry::intern called with a name that is not a valid atom");
-        self.intern_atom(&atom)
+            .map_err(AtomRegistryError::InvalidName)?;
+        self.try_intern_atom(&atom)
     }
 
     /// Intern `atom`, returning its canonical [`AtomIndex`] (interning if absent).
@@ -247,11 +310,16 @@ impl AtomRegistry {
     ///
     /// # Panics
     ///
-    /// Panics if the registry would exceed its 24-bit index ceiling. The
-    /// per-VM atom table applies OTP's smaller configured limit and returns a
-    /// typed error for dynamic atom creation. Callers of this low-level API are
-    /// responsible for applying that policy before interning untrusted names.
+    /// Panics if the registry is full. This constructor is for fixed atoms and
+    /// identities already admitted by a VM. Dynamic names enter through the
+    /// VM atom table, which returns a typed error.
     pub fn intern_atom(&self, atom: &Atom) -> AtomIndex {
+        self.try_intern_atom(atom)
+            .expect("atom_registry::intern_atom requires registry capacity for a fixed atom")
+    }
+
+    /// Intern a dynamic canonical atom without panicking on exhaustion.
+    pub fn try_intern_atom(&self, atom: &Atom) -> Result<AtomIndex, AtomRegistryError> {
         let name = atom.as_str();
 
         // Fast path: read lock, atom already present. The index -> entry read is
@@ -260,12 +328,12 @@ impl AtomRegistry {
             let interns = self.interns.read().expect("atom registry lock poisoned");
             if let Some(&index) = interns.by_name.get(name) {
                 drop(interns);
-                return self
+                return Ok(self
                     .entries
                     .get(index)
                     .expect("interned index resolves")
                     .atom_index()
-                    .clone();
+                    .clone());
             }
         }
 
@@ -273,20 +341,20 @@ impl AtomRegistry {
         // beaten us between the read and the write).
         let mut interns = self.interns.write().expect("atom registry lock poisoned");
         if let Some(&index) = interns.by_name.get(name) {
-            return self
+            return Ok(self
                 .entries
                 .get(index)
                 .expect("interned index resolves")
                 .atom_index()
-                .clone();
+                .clone());
         }
 
         let index_usize = interns.by_name.len();
-        assert!(
-            index_usize <= INDEX_CEILING,
-            "atom registry exceeded the 24-bit index ceiling ({INDEX_CEILING} atoms): \
-             system_limit -- the tabled path caps at OTP `+t` (default 1M) well before this"
-        );
+        if index_usize >= self.capacity {
+            return Err(AtomRegistryError::CapacityExceeded {
+                capacity: self.capacity,
+            });
+        }
         let index = index_usize as u32;
 
         let entry: &'static AtomEntry = Box::leak(Box::new(AtomEntry {
@@ -300,7 +368,7 @@ impl AtomRegistry {
         self.entries.publish(index, entry);
         interns.by_name.insert(Box::from(name), index);
 
-        entry.atom_index().clone()
+        Ok(entry.atom_index().clone())
     }
 
     /// Recover the immortal entry for `index`, or `None` if `index` was never
@@ -418,6 +486,33 @@ mod tests {
         assert_eq!(b.index(), 1);
         assert_eq!(c.index(), 2);
         assert_ne!(a.index(), b.index());
+    }
+
+    #[test]
+    fn dynamic_intern_reports_capacity_without_panicking_or_mutating() {
+        let reg = AtomRegistry::with_capacity(2);
+        reg.try_intern("first").unwrap();
+        reg.try_intern("second").unwrap();
+
+        assert_eq!(
+            reg.try_intern("third"),
+            Err(AtomRegistryError::CapacityExceeded { capacity: 2 })
+        );
+        assert_eq!(reg.len(), 2);
+        assert!(reg.resolve(2).is_none());
+        assert_eq!(reg.try_intern("first").unwrap().index(), 0);
+    }
+
+    #[test]
+    fn dynamic_intern_preserves_atom_validation_error() {
+        let reg = AtomRegistry::with_capacity(1);
+        let too_long = "a".repeat(256);
+
+        assert_eq!(
+            reg.try_intern(&too_long),
+            Err(AtomRegistryError::InvalidName(AtomError::TooLong))
+        );
+        assert!(reg.is_empty());
     }
 
     #[test]

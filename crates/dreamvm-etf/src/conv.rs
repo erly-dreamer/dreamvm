@@ -67,7 +67,9 @@ fn intern_into(atom_table: &AtomTable) -> impl Fn(&ErlAtom) -> Result<AtomIndex,
             // close the connection rather than silently dropping the message.
             // OTP source: `external.c` `erts_atom_put` -- returns THE_NON_VALUE
             // when the atom table is full; dist controller tears down connection.
-            AtomTableError::CapExceeded { .. } => EtfError::AtomTableCapExceeded,
+            AtomTableError::CapExceeded { .. } | AtomTableError::ProcessCapacityExceeded { .. } => {
+                EtfError::AtomTableCapExceeded
+            }
             _ => EtfError::UnsupportedTermShape {
                 reason: "atom table error during ETF->DREAM conversion",
             },

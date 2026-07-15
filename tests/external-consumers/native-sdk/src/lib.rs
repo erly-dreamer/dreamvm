@@ -60,6 +60,14 @@ pub fn current_process_from_named_env(env: &mut dyn sdk::env::EnvOps) -> Pid {
     env.self_pid()
 }
 
+/// A BIF body uses the executing VM's quota for names selected at runtime.
+pub fn dynamic_atom_from_env(
+    env: &mut dyn sdk::env::EnvOps,
+    name: &str,
+) -> Result<Term, Exception> {
+    env.intern_atom(name)
+}
+
 #[bif(
     module = "Elixir.NativeSdkConsumer.Nif",
     name = "byte_count",
@@ -569,6 +577,23 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "the blocking caller must not wait past its deadline"
         );
+        assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn dynamic_atoms_enter_through_the_vm_owned_node() {
+        let dream = Dream::start_blocking(DreamConfig::new()).expect("start external consumer VM");
+        let atom = dream
+            .node()
+            .intern_atom("runtime_selected_name")
+            .expect("intern dynamic atom");
+        assert_eq!(atom.as_str(), "runtime_selected_name");
+
+        let too_long = "a".repeat(256);
+        assert!(matches!(
+            dream.node().intern_atom(&too_long),
+            Err(AtomTableError::NameTooLong { len: 256, max: 255 })
+        ));
         assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
     }
 

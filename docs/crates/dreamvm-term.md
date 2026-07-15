@@ -171,9 +171,11 @@ facade.
 
 ## Current limitations
 
-- Low-level atom constructors intern into a process-wide registry and do not
-  enforce a VM's configured atom limit. Dynamic or untrusted atom names must go
-  through the VM atom-table API, which can return `system_limit`.
+- Low-level `Term` atom constructors do not know which VM owns a value. Reserve
+  them for fixed protocol atoms and identities already admitted by a VM.
+  Application code creates names selected at runtime with
+  `dreamvm_native::process::Node::intern_atom`, which applies the owning VM's
+  quota and reports both VM-local and process-wide capacity exhaustion.
 - Raw `Term` values are deliberately `!Send + !Sync`. Cross-thread APIs use
   `OffHeapTerm` (or the public NIF facade's `OwnedTerm`), whose constructors
   detach the value from process-owned regions before transfer.

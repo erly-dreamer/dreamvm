@@ -42,12 +42,17 @@ pub enum Priority {
 
 /// Why [`Env::register`] rejected a name registration.
 ///
-/// The typed native mirror of the BEAM-observable `register/2` badarg causes
-/// (`dreamvm_process::NameRegError` plus the BIF-layer `undefined` guard).
+/// The typed native mirror of the BEAM-observable `register/2` badarg causes,
+/// plus failure to admit a Rust-supplied atom into this VM.
 /// OTP source: `erts/emulator/beam/register.c::erts_register_name` (the
 /// `fvalue` causes) + `bif.c::register_2` (the `name == am_undefined` reject).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterError {
+    /// The VM could not admit a dynamically supplied atom name.
+    ///
+    /// Fixed protocol names should be constructed with `Atom::known`; names
+    /// selected at runtime should normally enter through the VM's `Node`.
+    AtomLimit,
     /// The name is already registered by some other process or port
     /// (`cause => none` on the BEAM side).
     NameTaken,
@@ -311,6 +316,20 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         key: &'static str,
     ) -> Result<Option<Term>, AppEnvLookupError> {
         self.proc.application_env(&mut *self.ctx, app, key)
+    }
+
+    /// Construct an atom term from a name selected at runtime.
+    ///
+    /// This applies the executing VM's atom quota. Use `Atom::known` with
+    /// `Term::atom` for fixed protocol names.
+    ///
+    /// # Errors
+    ///
+    /// Returns `system_limit` when the name exceeds BEAM's atom-name limit or
+    /// the VM or process atom capacity is exhausted.
+    #[inline]
+    pub fn intern_atom(&mut self, name: &str) -> Result<Term, Exception> {
+        self.proc.intern_atom(&mut *self.ctx, name)
     }
 
     // --- local name registry (C6) ----------------------------------------

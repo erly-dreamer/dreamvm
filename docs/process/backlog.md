@@ -183,10 +183,6 @@ Current quality-of-life candidates:
   `info/0` charge their operation-observed entry count; point operations keep
   the baseline. Process-dictionary source review found no proportional OTP
   charge, so its current baseline-only contract is intentional.
-- **Atom construction policy.** Low-level `Term::atom` and `AtomRegistry`
-  calls can bypass the per-VM atom limit and reach a process-wide panic instead
-  of a typed `system_limit` result. Keep static known-atom construction cheap,
-  but require dynamic names to enter through a VM-owned fallible API.
 - **GC boxed-word accounting residual.** `GcStats`, reduction charging, and
   `statistics(garbage_collection)` now use machine words in both collectors;
   arena cons cells count as two words and major forwarding marks retain exact

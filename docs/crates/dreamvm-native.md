@@ -109,6 +109,9 @@ envelopes, or system messages; it still starts through
 - A `ProcessHandle` stays attached to the VM that created it. Its canonical pid
   still encodes as an ordinary BEAM pid, but another VM's `Node` rejects the
   handle before delivery.
+- Fixed atom names use `Atom::known`. Names selected at runtime use
+  `Node::intern_atom`, so construction participates in the owning VM's atom
+  quota and returns `AtomTableError` instead of bypassing the VM boundary.
 - `Dream::start` can create several independent VMs in one process. With the
   default `beam` feature, `DreamConfig::named_node` gives each VM its own named
   distribution service without connecting peers implicitly. `LocalCluster`

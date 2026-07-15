@@ -66,6 +66,7 @@ fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
+        sched.arc_atom_table(),
         ThreadTierPool::new(1),
     )
 }
@@ -75,6 +76,7 @@ fn node_without_runtime(sched: &Scheduler) -> Node {
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
+        sched.arc_atom_table(),
         ThreadTierPool::new(1),
     )
 }
@@ -211,6 +213,7 @@ fn eval_blocking_timeout_reclaims_the_alias_and_runner() {
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
+        sched.arc_atom_table(),
         ThreadTierPool::new(1),
     );
     let caller = std::thread::spawn(move || {
@@ -264,6 +267,7 @@ fn compile_blocking_applies_its_deadline_to_the_first_stage() {
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
+        sched.arc_atom_table(),
         ThreadTierPool::new(1),
     );
 

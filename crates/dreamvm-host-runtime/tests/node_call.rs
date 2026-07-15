@@ -86,6 +86,7 @@ fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
+        sched.arc_atom_table(),
         ThreadTierPool::new(1),
     )
 }
@@ -211,6 +212,7 @@ fn call_blocking_timeout_reclaims_the_reply_alias() {
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
+        sched.arc_atom_table(),
         ThreadTierPool::new(1),
     );
     let caller = std::thread::spawn(move || {

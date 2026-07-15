@@ -76,6 +76,13 @@ prevents equal pid values from independent local VMs being routed through the
 wrong process table. `Node::bind_pid` is an explicit assertion of VM ownership,
 not a liveness check.
 
+Dynamic atom names use the same ownership boundary. `Node::intern_atom`
+admits a runtime-selected name through that VM's atom table and returns the
+canonical `erly_symbols::Atom`. Fixed protocol names continue to use
+`Atom::known`. The dynamic path reports the 255-character limit, the VM's
+configured quota, and aggregate process-wide immediate-atom exhaustion as
+typed errors.
+
 ### Hosted Rust services
 
 ```text

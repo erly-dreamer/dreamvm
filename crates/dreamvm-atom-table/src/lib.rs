@@ -1,13 +1,10 @@
 //! `dreamvm-atom-table`: in-VM atom table for DREAM.
 //!
-//! Owns the `AtomTable` struct (sharded hash + segmented array layout),
-//! the `intern` / `by_index` / `by_name` lookup paths, an index-recycling
-//! allocator with 16-bit generation counter for ABA prevention, and an
-//! atom GC root walker API for the GC subsystem (wired at v0.2+). Also
-//! owns the atom-creation rate limiter (configurable cap; default matches
-//! OTP's `+t` 1M-atom limit) and the `TenantId` newtype hook for per-tenant
-//! partitioning (tenant=0 sentinel at v0.1; full multi-tenant machinery lands
-//! v0.5+).
+//! Owns the VM-local observed set, name and index lookups, generation-tagged
+//! slots, and the configurable atom-creation limit. The default limit matches
+//! OTP's one-million-atom table. Newly admitted names also reserve their
+//! process-wide immediate-term identity through `dreamvm-term`; both limits
+//! are fallible on this VM-owned path.
 //!
 //! Sits at layer 5, above `dreamvm-term` (layer 4), which owns the
 //! `AtomIndex` packed in-VM shape; this crate allocates index values but
@@ -37,7 +34,8 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHasher;
 
-use dreamvm_term::AtomIndex;
+use dreamvm_term::atom_registry::AtomRegistryError;
+use dreamvm_term::{AtomIndex, atom_registry};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -61,8 +59,8 @@ const DEFAULT_CAP: u32 = 1_048_576;
 
 /// Per-tenant partitioning identifier.
 ///
-/// v0.1 always uses `TenantId(0)`; multi-tenant primitives ship at v0.5+.
-/// The parameter is accepted in the API now to reserve the surface.
+/// The current table uses `TenantId(0)`. The type is retained by the existing
+/// low-level API, but the table does not partition atoms by tenant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TenantId(pub u32);
 
@@ -85,6 +83,16 @@ pub enum AtomTableError {
         /// The configured cap that was reached.
         cap: u32,
     },
+    /// The process-wide immediate-atom representation is full.
+    ///
+    /// Each VM applies its smaller configured cap first. This additional hard
+    /// bound matters when many VMs in one Rust process create disjoint atoms:
+    /// their immediate terms share one 24-bit registry. Dynamic construction
+    /// returns this error instead of aborting the process.
+    ProcessCapacityExceeded {
+        /// The number of distinct immediate atom names the process can hold.
+        capacity: usize,
+    },
     /// The atom name exceeds the BEAM maximum of 255 characters.
     ///
     /// OTP's cap is `MAX_ATOM_CHARACTERS = 255` *Unicode codepoints*, not
@@ -106,6 +114,9 @@ impl std::fmt::Display for AtomTableError {
         match self {
             Self::CapExceeded { cap } => {
                 write!(f, "atom table cap exceeded ({cap} atoms)")
+            }
+            Self::ProcessCapacityExceeded { capacity } => {
+                write!(f, "process atom capacity exceeded ({capacity} atoms)")
             }
             Self::NameTooLong { len, max } => {
                 write!(f, "atom name too long ({len} characters; max {max})")
@@ -238,10 +249,8 @@ impl AtomTable {
 
     /// Per-tenant intern.
     ///
-    /// v0.1: `tenant` must be `TenantId(0)`. The parameter is accepted now
-    /// to reserve the API surface for v0.5+ multi-tenant dispatch. The tenant
-    /// value is NOT stored on the entry at v0.1; full per-tenant storage lands
-    /// with the multi-tenant machinery at v0.5+.
+    /// `tenant` must be `TenantId(0)`. The current table does not store or
+    /// partition entries by tenant.
     ///
     /// Returns `Err(CapExceeded)` if the table is at its cap and `name` is new.
     pub fn intern_in_tenant(
@@ -308,6 +317,24 @@ impl AtomTable {
             self.total_count.fetch_sub(1, Ordering::Relaxed);
             let entry = &state.entries[local_idx as usize];
             return Ok(pack_index(shard_id, local_idx, entry.generation, name));
+        }
+
+        // Reserve the process-wide immediate-term identity before publishing
+        // the VM-local entry. `Term::atom_indexed` can then only find an
+        // existing identity and cannot turn aggregate multi-VM exhaustion into
+        // a process-wide panic. Nothing in the VM table has been mutated yet;
+        // on failure, release the count slot claimed above.
+        if let Err(error) = atom_registry::try_intern(name) {
+            self.total_count.fetch_sub(1, Ordering::Relaxed);
+            return Err(match error {
+                AtomRegistryError::CapacityExceeded { capacity } => {
+                    AtomTableError::ProcessCapacityExceeded { capacity }
+                }
+                AtomRegistryError::InvalidName(_) => AtomTableError::NameTooLong {
+                    len: name.chars().count(),
+                    max: 255,
+                },
+            });
         }
 
         // Allocate an Arc<str> once; share it between by_name and the entry.
@@ -515,18 +542,17 @@ impl AtomTable {
 
     /// GC root walker.
     ///
-    /// v0.2+ implements live-atom marking; at v0.1 this is a no-op (no GC
-    /// pressure -- `dreamvm-gc` does not yet exist).
+    /// This reserved hook is currently a no-op. Production atom entries are
+    /// append-only; only tests exercise slot recycling.
     pub fn walk_roots<F: FnMut(AtomIndex)>(&self, _f: F) {
-        // v0.1: no-op. The API is defined and compiles; the GC caller wires
-        // it at v0.2 when `dreamvm-gc` ships.
+        // Reserved for a future atom-liveness policy.
     }
 
     /// Returns the current atom count across all shards.
     ///
-    /// The count is maintained atomically and may be momentarily inconsistent
-    /// under high concurrent write pressure, but is always a conservative
-    /// lower bound (never overcounts beyond the actual live set).
+    /// The count is maintained atomically. A concurrent insertion claims its
+    /// capacity slot before publishing the entry, so a reader may briefly
+    /// observe that in-flight claim.
     pub fn len(&self) -> u32 {
         self.total_count.load(Ordering::Relaxed)
     }
@@ -537,7 +563,7 @@ impl AtomTable {
     }
 
     /// Test-only hook: free the slot for `idx`, making it available for
-    /// recycling. This simulates what the GC would do at v0.2+.
+    /// recycling.
     ///
     /// After calling this, `by_index(idx)` returns `None` (the entry is
     /// removed from the name map, its generation is bumped to invalidate
@@ -549,7 +575,7 @@ impl AtomTable {
     /// Bumping on free (rather than only on re-use) is the correct
     /// invariant: a freed slot is stale the moment it is freed, not only
     /// after it is reused. The production GC walker will follow the same
-    /// discipline at v0.2+.
+    /// discipline if production recycling is added.
     #[cfg(test)]
     pub(crate) fn free_for_test(&self, idx: AtomIndex) {
         let packed = idx.index();
@@ -665,6 +691,20 @@ mod tests {
         let b = table.intern("foo").unwrap();
         // AtomIndex equality is on the canonical Atom, not packed bits.
         assert_eq!(a, b, "same name must produce equal AtomIndex");
+    }
+
+    #[test]
+    fn intern_reserves_the_process_wide_term_identity() {
+        let table = AtomTable::default();
+        let local = table.intern("vm_owned_dynamic_atom").unwrap();
+        let immediate = atom_registry::try_intern("vm_owned_dynamic_atom").unwrap();
+
+        assert_eq!(local.atom(), immediate.atom());
+        assert!(matches!(
+            dreamvm_term::Term::atom_indexed(local).view(),
+            dreamvm_term::ReprView::Atom(atom)
+                if atom.atom().as_str() == "vm_owned_dynamic_atom"
+        ));
     }
 
     #[test]

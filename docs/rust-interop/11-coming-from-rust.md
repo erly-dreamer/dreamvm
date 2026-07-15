@@ -101,8 +101,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Use `Atom::known` for fixed names written in the program. For a name supplied
-at runtime, use `name.parse::<Atom>()` and return the `AtomError` instead of
-panicking.
+at runtime, use `dream.node().intern_atom(name)`. That constructor applies this
+VM's atom quota and returns `AtomTableError` when the name cannot be admitted.
+Inside a `#[bif]` body, use `env.intern_atom(name)`; capacity failures become
+the BEAM `system_limit` exception.
 
 The [complete example](../../examples/native-counter/src/main.rs) adds a
 second request that reads the state. Its manifest enables only the

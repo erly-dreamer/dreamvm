@@ -339,6 +339,17 @@ pub trait BifProcess {
         Ok(None)
     }
 
+    /// Construct a dynamic atom term through the executing VM's atom policy.
+    ///
+    /// The default keeps lightweight test processes usable and enforces the
+    /// canonical name limit. A real runtime overrides this method with its
+    /// VM-owned atom table, including VM and process capacity checks.
+    fn intern_atom(&mut self, _ctx: &mut Self::Ctx<'_>, name: &str) -> Result<Term, Exception> {
+        name.parse::<Atom>()
+            .map(Term::atom)
+            .map_err(|_| Exception::system_limit_no_interner())
+    }
+
     /// Register `name` for `pid` in the node-global name registry (the
     /// substrate op backing [`Env::register`]). Default `Ok(())` for stubs
     /// with no registry; `ProcessImpl<P>` routes to `ProcessTable`, enforcing

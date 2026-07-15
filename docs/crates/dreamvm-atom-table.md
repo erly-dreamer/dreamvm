@@ -1,9 +1,5 @@
 # dreamvm-atom-table
 
-Status: ready
-Milestone: v0.1; post-v0.4 audit (>255-char NameTooLong guard was a panic, ord0
-  collation formula corrected, ADR-0004 AtomId->Atom doc fix); round-2 audit
-  (scope doc realigned to shipped API; NameTooLong reports codepoints, not bytes)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -31,8 +27,7 @@ in-VM shape; the split resolves the circular dep that would arise if
     read path is deferred to v0.2 per the progression below).
   - `cap: u32` -- maximum distinct atoms across all shards.
   - `total_count: AtomicU32` -- live atom count across all shards
-    (maintained atomically; a conservative lower bound under
-    concurrent write pressure).
+    plus any capacity slots claimed by in-flight insertions.
 - **`ShardState`** (private) -- per-shard mutable state behind the
   `RwLock`:
   - `by_name: HashMap<Arc<str>, u32>` -- name to *shard-local* index
@@ -65,12 +60,14 @@ in-VM shape; the split resolves the circular dep that would arise if
 - **`pub fn intern(name: &str) -> Result<AtomIndex, AtomTableError>`**
   -- the public intern path; equivalent to `intern_in_tenant(name,
   TenantId(0))`. Hash name; check the shard's `by_name`; if found,
-  return the existing `AtomIndex`. If not found: enforce the cap with
-  an atomic compare-exchange, pop a recycled shard-local index from
-  the freelist (or allocate a fresh one), insert into `by_name` +
-  `entries`, and return the new `AtomIndex`. Cap exceeded surfaces as
-  `AtomTableError::CapExceeded`; a name over the 255-character limit
-  surfaces as `AtomTableError::NameTooLong`.
+  return the existing `AtomIndex`. If not found: enforce the VM cap with
+  an atomic compare-exchange, reserve the process-wide immediate-term
+  identity, pop a recycled shard-local index from the freelist (or allocate a
+  fresh one), insert into `by_name` and `entries`, and return the new
+  `AtomIndex`. No VM-local entry is published if the process-wide reservation
+  fails. `CapExceeded` reports the VM quota, `ProcessCapacityExceeded` reports
+  aggregate exhaustion across co-resident VMs, and `NameTooLong` reports the
+  255-character BEAM limit.
 - **`pub fn intern_in_tenant(name: &str, tenant: TenantId) -> Result<
   AtomIndex, AtomTableError>`** -- the per-tenant intern path that
   `intern` delegates to. `tenant` must be `TenantId(0)` (per-tenant
@@ -95,8 +92,8 @@ in-VM shape; the split resolves the circular dep that would arise if
 - **`pub fn by_name(name: &str) -> Option<AtomIndex>`** -- name-to-
   index lookup. Returns `None` if atom is not interned.
 - **`pub fn len(&self) -> u32`** / **`pub fn is_empty(&self) -> bool`**
-  -- current live atom count across all shards (the atomic
-  `total_count`; a conservative lower bound under concurrent writes).
+  -- current atomic count across all shards. It can briefly include a slot
+  claimed by an insertion that has not published its entry yet.
 - **Index-recycling allocator with 16-bit generation counter** -- on
   GC recycle the freed `AtomEntry`'s `generation` is incremented;
   the new `AtomIndex` carries the incremented generation. A stale
@@ -133,6 +130,13 @@ in-VM shape; the split resolves the circular dep that would arise if
   Unicode codepoints, not bytes): returns `AtomTableError::NameTooLong`
   rather than `CapExceeded` to distinguish per-atom rejection from
   table-level resource exhaustion.
+- **Process-wide immediate-term reservation** -- every newly admitted VM atom
+  is also reserved through `dreamvm-term`'s fallible registry path before the
+  VM entry becomes visible. This is necessary because atom `Term` words carry
+  a compact process-wide index even though admission policy belongs to one VM.
+  A process hosting many VMs can therefore receive
+  `AtomTableError::ProcessCapacityExceeded` after their disjoint atom sets fill
+  that representation. The error is typed and the VM table remains unchanged.
 - **Latin-1 and UTF-8 hashing path** -- `intern` accepts `&str`
   (UTF-8). A separate `intern_latin1(bytes: &[u8])` path handles
   OTP-compat Latin-1 atoms (encoded as 0xC2/0xC3-led 2-byte UTF-8
@@ -281,7 +285,8 @@ tier (layers 4-5).
 
 ## Dependencies
 
-- `dreamvm-term` (workspace dep). `AtomIndex` type.
+- `dreamvm-term` (workspace dep). `AtomIndex` and the process-wide immediate
+  atom registry.
 - `erly-symbols` (workspace dep). Canonical `AtomId` re-exports.
 
 ## Open questions

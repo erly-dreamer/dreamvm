@@ -8938,6 +8938,13 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         application_env_value(ctx.atom_table, ets_registry, self.pid.inner(), app, key)
     }
 
+    fn intern_atom(&mut self, ctx: &mut ProcessBifCtx<'_>, name: &str) -> Result<Term, Exception> {
+        ctx.atom_table
+            .intern(name)
+            .map(Term::atom_indexed)
+            .map_err(|_| Exception::system_limit_no_interner())
+    }
+
     fn register_name(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,
@@ -8950,7 +8957,10 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         if name.as_str() == "undefined" {
             return Err(dreamvm_bif_traits::RegisterError::ReservedName);
         }
-        let name_idx = dreamvm_term::atom_registry::intern_atom(name);
+        let name_idx = ctx
+            .atom_table
+            .intern(name.as_str())
+            .map_err(|_| dreamvm_bif_traits::RegisterError::AtomLimit)?;
         ctx.table
             .register_name(name_idx, pid.clone())
             .map_err(|e| match e {
@@ -8971,7 +8981,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         ctx: &mut ProcessBifCtx<'_>,
         name: &erly_symbols::Atom,
     ) -> Option<erly_symbols::Pid> {
-        let name_idx = dreamvm_term::atom_registry::intern_atom(name);
+        let name_idx = ctx.atom_table.existing(name.as_str())?;
         // A port registration reports `None`: the native registry surface
         // addresses processes (BEAM-side `whereis` still returns the port).
         match ctx.table.whereis_name(&name_idx) {
@@ -8982,8 +8992,9 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     }
 
     fn unregister_name(&mut self, ctx: &mut ProcessBifCtx<'_>, name: &erly_symbols::Atom) -> bool {
-        let name_idx = dreamvm_term::atom_registry::intern_atom(name);
-        ctx.table.unregister_name(&name_idx)
+        ctx.atom_table
+            .existing(name.as_str())
+            .is_some_and(|name_idx| ctx.table.unregister_name(&name_idx))
     }
 
     fn set_trap_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, on: bool) -> bool {
@@ -38641,6 +38652,22 @@ mod tests {
         ctx.persistent_term_table = Some(Arc::clone(&pterm));
 
         let name = erly_symbols::Atom::from_utf8(b"my_worker").unwrap();
+
+        let dynamic = BifProcess::intern_atom(&mut process, &mut ctx, "runtime_selected").unwrap();
+        assert!(matches!(
+            dynamic.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "runtime_selected"
+        ));
+        assert!(
+            atom_table.existing("runtime_selected").is_some(),
+            "Env atom construction must admit the name through the VM table"
+        );
+        let too_long = "a".repeat(256);
+        let error = BifProcess::intern_atom(&mut process, &mut ctx, &too_long).unwrap_err();
+        assert!(matches!(
+            error.value.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "system_limit"
+        ));
 
         // --- name registry ---------------------------------------------------
         assert_eq!(

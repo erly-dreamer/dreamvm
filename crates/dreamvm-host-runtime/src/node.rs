@@ -25,6 +25,8 @@
 //!   `NodeDestError::NeedsAsyncResolver` there.
 //! - [`Node::spawn_gen_server`] launches a native gen_server and returns a
 //!   VM-scoped [`ProcessHandle`].
+//! - [`Node::intern_atom`] admits a runtime-selected atom name through this
+//!   VM's atom policy. Fixed protocol names use [`Atom::known`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -273,6 +275,7 @@ pub struct Node {
     eval: EvalHandle,
     query: QueryHandle,
     spawn_child: StdSender<SpawnChildRequest>,
+    atom_table: Arc<dreamvm_atom_table::AtomTable>,
     thread_pool: Arc<ThreadTierPool>,
 }
 
@@ -721,14 +724,34 @@ impl Node {
         eval: EvalHandle,
         query: QueryHandle,
         spawn_child: StdSender<SpawnChildRequest>,
+        atom_table: Arc<dreamvm_atom_table::AtomTable>,
         thread_pool: Arc<ThreadTierPool>,
     ) -> Self {
         Self {
             eval,
             query,
             spawn_child,
+            atom_table,
             thread_pool,
         }
+    }
+
+    /// Create or look up a dynamic atom in this VM.
+    ///
+    /// Use [`Atom::known`] for fixed protocol names. This method is for names
+    /// discovered at runtime: it applies this VM's atom limit and reserves the
+    /// process-wide immediate-term identity before returning the canonical
+    /// atom.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_atom_table::AtomTableError`] when the name exceeds
+    /// BEAM's 255-character limit, this VM has reached its configured atom
+    /// limit, or all process-wide immediate atom identities are occupied.
+    pub fn intern_atom(&self, name: &str) -> Result<Atom, dreamvm_atom_table::AtomTableError> {
+        self.atom_table
+            .intern(name)
+            .map(|index| index.atom().clone())
     }
 
     /// Read one process's current BEAM-visible state.

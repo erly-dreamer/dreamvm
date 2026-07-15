@@ -211,6 +211,7 @@ pub fn spawn_native_fiber<F: NativeFiber>(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
+        sched.arc_atom_table(),
         crate::ThreadTierPool::new(crate::DEFAULT_THREAD_CEILING),
     );
 

@@ -133,9 +133,9 @@ fn binary_bytes(binary: &Term) -> Option<Vec<u8>> {
 /// an over-length name is `system_limit` too (OTP `ATOM_MAX_CHARS_ERROR`).
 fn intern_error_to_exception(err: AtomTableError) -> Exception {
     match err {
-        AtomTableError::CapExceeded { .. } | AtomTableError::NameTooLong { .. } => {
-            Exception::system_limit_no_interner()
-        }
+        AtomTableError::CapExceeded { .. }
+        | AtomTableError::ProcessCapacityExceeded { .. }
+        | AtomTableError::NameTooLong { .. } => Exception::system_limit_no_interner(),
     }
 }
 
@@ -418,6 +418,16 @@ mod tests {
         let table = AtomTable::default();
         let err = dispatch_list_to_atom(&[charlist(&"a".repeat(256))], &table).unwrap_err();
         assert_eq!(reason(&err).as_deref(), Some("system_limit"));
+    }
+
+    #[test]
+    fn list_to_atom_vm_cap_is_a_process_system_limit() {
+        let table = AtomTable::new(1);
+        table.intern("already_full").unwrap();
+
+        let err = dispatch_list_to_atom(&[charlist("one_too_many")], &table).unwrap_err();
+        assert_eq!(reason(&err).as_deref(), Some("system_limit"));
+        assert!(table.existing("one_too_many").is_none());
     }
 
     #[test]
