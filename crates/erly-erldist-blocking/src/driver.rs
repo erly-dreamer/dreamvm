@@ -153,9 +153,9 @@ impl From<DriverError> for DistBlockingError {
 /// Shared post-handshake state for blocking distribution adapters.
 ///
 /// Holds every field that the driver loop needs except the transport itself.
-/// The transport is kept outside so `DistConnection` (plaintext) and the
-/// future `TlsDistConnection` (TLS) can own their transport-specific type
-/// while delegating all I/O-loop logic here.
+/// The transport is kept outside so `DistConnection` (plaintext) and
+/// `TlsDistConnection` (TLS, in the `erly-erldist-tls-blocking` sibling) can
+/// own their transport-specific type while delegating all I/O-loop logic here.
 ///
 /// `pub` so the TLS adapter can hold a `BlockingDistState` field directly
 /// and call the driver functions.

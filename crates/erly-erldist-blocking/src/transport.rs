@@ -10,7 +10,7 @@ use std::time::Duration;
 /// the TLS adapter uses `rustls::StreamOwned<_, TcpStream>`.
 ///
 /// The driver is generic over `T: BlockingTransport` and is monomorphised
-/// at compile time -- no vtable overhead on the hot read/write path.
+/// at compile time, with no vtable overhead on the hot read/write path.
 pub trait BlockingTransport: io::Read + io::Write {
     /// Set the underlying socket's read timeout. `None` clears the timeout.
     fn set_read_timeout(&mut self, t: Option<Duration>) -> io::Result<()>;

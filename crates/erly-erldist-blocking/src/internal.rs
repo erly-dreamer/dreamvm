@@ -292,12 +292,10 @@ mod frame_wire_tests {
 mod frame_roundtrip_tests {
     //! Round-trip tests for the encode-side of each handshake frame.
     //!
-    //! Per ADR 0008 (and the carve-out for adapter crates in ADR 0016 / the
-    //! `-blocking` adapter posture), the framing pairs are exercised
-    //! end-to-end through `tests/unit.rs` against the `erly-erldist`
-    //! `Handshake` state machine on the decode side. These tests assert
-    //! that re-parsing the bytes our encoders produce yields the original
-    //! field values across the boundary cases:
+    //! The framing pairs are exercised end-to-end through `tests/unit.rs`
+    //! against the `erly-erldist` `Handshake` state machine on the decode
+    //! side. These tests assert that re-parsing the bytes our encoders
+    //! produce yields the original field values across the boundary cases:
     //!
     //!   - name length: 0, 1, 255, 256, then 1024 (well under the u16 cap)
     //!   - flags / challenge / creation: zeros, all-ones, mid-pattern
