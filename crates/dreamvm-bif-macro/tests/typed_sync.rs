@@ -10,6 +10,19 @@ fn typed_add(left: u64, right: u64) -> u64 {
     left + right
 }
 
+#[bif(module = "typed_sync_test", name = "noop", arity = 0, cost = 1)]
+fn typed_noop() {}
+
+#[bif(
+    module = "typed_sync_test",
+    name = "fallible_noop",
+    arity = 0,
+    cost = 1
+)]
+fn typed_fallible_noop() -> Result<(), Exception> {
+    Ok(())
+}
+
 #[bif(module = "typed_sync_test", name = "describe", arity = 1, cost = 1)]
 fn typed_describe(value: &str) -> Result<(String, u64), Exception> {
     Ok((value.to_owned(), value.len() as u64))
@@ -88,6 +101,11 @@ fn shim_decodes_owned_and_borrowed_arguments_and_encodes_returns() {
     let fields = result.as_tuple().expect("typed tuple return");
     assert_eq!(fields[0].as_binary().expect("string binary"), b"hello");
     assert_eq!(fields[1].as_int(), Some(5));
+
+    let unit = returned(typed_noop_shim(&[]));
+    assert_eq!(unit.as_tuple(), Some([].as_slice()));
+    let fallible_unit = returned(typed_fallible_noop_shim(&[]));
+    assert_eq!(fallible_unit.as_tuple(), Some([].as_slice()));
 }
 
 #[test]
@@ -150,5 +168,7 @@ fn generated_descriptors_match_the_shared_inventory() {
         .copied()
         .collect();
     assert!(linked.contains(&TYPED_ADD_BIF));
+    assert!(linked.contains(&TYPED_FALLIBLE_NOOP_BIF));
+    assert!(linked.contains(&TYPED_NOOP_BIF));
     assert!(linked.contains(&TYPED_WITH_ENV_BIF));
 }

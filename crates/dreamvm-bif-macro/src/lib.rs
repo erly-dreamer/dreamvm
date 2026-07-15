@@ -17,7 +17,8 @@
 //!
 //! Synchronous arguments use `Decode` for owned values and `DecodeRef` for
 //! immutable borrows such as `&str` and `&[u8]`. Owned returns use `Encode`.
-//! Conversion failures become `error:badarg` before the body runs.
+//! An omitted return type encodes Rust's unit value as the empty BEAM tuple
+//! `{}`. Conversion failures become `error:badarg` before the body runs.
 //!
 //! Use `Term` to clone a raw argument, `&Term` to borrow one for the call, or
 //! `Term` as the return type to bypass typed encoding.
@@ -29,7 +30,8 @@
 //! - `wants_process = true` takes `&Pid`, the BEAM arguments, and a final
 //!   concrete process-table borrow.
 //! - `schedule = "dirty_cpu"` or `"dirty_io"` takes owned arguments plus a
-//!   trailing `CancelToken`, and returns `Term` or `Result<Term, Exception>`.
+//!   trailing `CancelToken`, and returns an owned `Encode` value or
+//!   `Result<T, Exception>`.
 //! - `Result<NativeOutcome, Exception>` is the full trapping or higher-order
 //!   form.
 //!
@@ -131,8 +133,8 @@ use cost::CostExpr;
 ///
 /// Synchronous arguments may be owned codec values, immutable codec borrows,
 /// `Term`, or `&Term`. Owned returns are encoded automatically; `Term` remains
-/// the raw return form. Dirty arguments must be owned and dirty returns remain
-/// raw terms. Conversion failures become `error:badarg`.
+/// the raw return form. Dirty arguments and typed returns must be owned.
+/// Conversion failures become `error:badarg`.
 ///
 /// ## Consumer requirements
 ///
@@ -674,15 +676,15 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // `Result<NativeOutcome, Exception>`. In that case the shim must not wrap
     // the success value again: it is already the complete return/trap outcome.
     let is_native_outcome = is_native_outcome_result(&user_fn.sig.output);
-    // Synchronous BIFs may expose codec values directly. Raw `Term` remains
-    // the explicit escape hatch. Dirty BIFs keep their separate owned-argument,
-    // raw-return contract because their body crosses a thread boundary.
-    let typed_sync_return = !args.schedule.is_dirty()
-        && !is_native_outcome
-        && return_value_type(&user_fn.sig.output).is_some_and(|ty| !is_raw_term_type(ty));
-    if typed_sync_return
-        && let Some(ty @ Type::Reference(_)) = return_value_type(&user_fn.sig.output)
-    {
+    // BIFs may expose codec values directly. Raw `Term` remains the explicit
+    // escape hatch. Dirty bodies encode their owned result on the blocking
+    // worker before detaching the term for the scheduler handoff.
+    let typed_return = !is_native_outcome
+        && match return_value_type(&user_fn.sig.output) {
+            Some(ty) => !is_raw_term_type(ty),
+            None => true,
+        };
+    if typed_return && let Some(ty @ Type::Reference(_)) = return_value_type(&user_fn.sig.output) {
         return Err(syn::Error::new_spanned(
             ty,
             "a typed BIF return value must be owned and implement `Encode`; return `String` or `Bytes` instead of a borrowed value",
@@ -727,7 +729,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             table_type,
             args.arity,
             is_result,
-            typed_sync_return,
+            typed_return,
         )
     } else {
         build_wrapper_fn(
@@ -738,7 +740,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             &erlang_param_types,
             args.arity,
             is_result,
-            typed_sync_return,
+            typed_return,
         )
     };
 
@@ -802,7 +804,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             args.arity,
             is_result,
             is_native_outcome,
-            typed_sync_return,
+            typed_return,
         )
     } else if args.schedule.is_dirty() {
         build_dirty_shim_fn(
@@ -812,7 +814,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             &erlang_param_types,
             token_name.as_ref().expect("dirty guarantees a token param"),
             args.arity,
-            is_result,
+            DirtyReturnMode::new(is_result, typed_return),
         )
     } else {
         build_shim_fn(
@@ -828,7 +830,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             args.arity,
             is_result,
             is_native_outcome,
-            typed_sync_return,
+            typed_return,
         )
     };
 
@@ -1277,6 +1279,25 @@ fn build_env_shim_fn(
 // Dirty-scheduler shim (`schedule = "dirty_cpu" | "dirty_io"`)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum DirtyReturnMode {
+    Raw,
+    RawResult,
+    Typed,
+    TypedResult,
+}
+
+impl DirtyReturnMode {
+    fn new(is_result: bool, typed: bool) -> Self {
+        match (is_result, typed) {
+            (false, false) => Self::Raw,
+            (true, false) => Self::RawResult,
+            (false, true) => Self::Typed,
+            (true, true) => Self::TypedResult,
+        }
+    }
+}
+
 /// Build the registry shim for a dirty BIF.
 ///
 /// A dirty BIF offloads its body to the tokio blocking pool behind a
@@ -1300,11 +1321,12 @@ fn build_env_shim_fn(
 /// 3. Off the scheduler (unit tests): runs the inner function synchronously with
 ///    a never-cancelled token and returns its result directly.
 ///
-/// The inner function is `fn(<owned args...>, token: CancelToken) -> R` where
-/// `R` is `Term` or `Result<Term, Exception>`. The consumer crate must depend on
-/// `dreamvm-nif`, `dreamvm-resources`, `dreamvm-error`, and `tokio` (the shim
-/// references them by absolute path, macro-generated, so a source grep will not
-/// surface the need).
+/// The inner function is `fn(<owned args...>, token: CancelToken) -> R`, where
+/// `R` is an owned `Encode` value, raw `Term`, or either form wrapped in
+/// `Result<_, Exception>`. Typed values are encoded on the blocking worker,
+/// then the resulting term is detached for the scheduler handoff. The consumer
+/// crate must depend on `dreamvm-nif`, `dreamvm-resources`, `dreamvm-error`, and
+/// `tokio` (the shim references them by absolute paths generated here).
 fn build_dirty_shim_fn(
     shim_name: &Ident,
     inner_name: &Ident,
@@ -1312,7 +1334,7 @@ fn build_dirty_shim_fn(
     erlang_param_types: &[&Type],
     token_name: &Ident,
     arity: u32,
-    is_result: bool,
+    return_mode: DirtyReturnMode,
 ) -> TokenStream2 {
     // Typed-arg decode, on the scheduler thread. The `#ty` annotation drives
     // impl selection; `ConvError` folds to `error:badarg` via
@@ -1354,30 +1376,56 @@ fn build_dirty_shim_fn(
     // The inner call in the spawn_blocking closure, normalised to an owned,
     // transferable result. Raw `Term` and `Exception` are process-local and
     // must not become the blocking task's `Send` output.
-    let spawn_call = if is_result {
-        quote! { #inner_name( #( #erlang_param_names, )* __closure_token ) }
-    } else {
-        quote! {
+    let spawn_call = match return_mode {
+        DirtyReturnMode::TypedResult => quote! {
+                #inner_name( #( #erlang_param_names, )* __closure_token )
+                    .map(::dreamvm_nif::encode_owned_to_term)
+        },
+        DirtyReturnMode::RawResult => {
+            quote! { #inner_name( #( #erlang_param_names, )* __closure_token ) }
+        }
+        DirtyReturnMode::Typed => quote! {
+            ::std::result::Result::<::dreamvm_term::Term, ::dreamvm_error::Exception>::Ok(
+                ::dreamvm_nif::encode_owned_to_term(
+                    #inner_name( #( #erlang_param_names, )* __closure_token )
+                )
+            )
+        },
+        DirtyReturnMode::Raw => quote! {
             ::std::result::Result::<::dreamvm_term::Term, ::dreamvm_error::Exception>::Ok(
                 #inner_name( #( #erlang_param_names, )* __closure_token )
             )
-        }
+        },
     };
 
     // The synchronous (off-scheduler) inner call, folded to `NativeOutcome`.
-    let sync_outcome = if is_result {
-        quote! {
+    let sync_outcome = match return_mode {
+        DirtyReturnMode::TypedResult => quote! {
             match #inner_name( #( #erlang_param_names, )* #token_name ) {
-                ::std::result::Result::Ok(__t) => ::dreamvm_error::NativeOutcome::Return(__t),
+                ::std::result::Result::Ok(__value) => ::dreamvm_error::NativeOutcome::Return(
+                    ::dreamvm_nif::encode_owned_to_term(__value),
+                ),
                 ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
             }
-        }
-    } else {
-        quote! {
+        },
+        DirtyReturnMode::RawResult => quote! {
+            match #inner_name( #( #erlang_param_names, )* #token_name ) {
+                ::std::result::Result::Ok(__term) => ::dreamvm_error::NativeOutcome::Return(__term),
+                ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+            }
+        },
+        DirtyReturnMode::Typed => quote! {
+            ::dreamvm_error::NativeOutcome::Return(
+                ::dreamvm_nif::encode_owned_to_term(
+                    #inner_name( #( #erlang_param_names, )* #token_name )
+                )
+            )
+        },
+        DirtyReturnMode::Raw => quote! {
             ::dreamvm_error::NativeOutcome::Return(
                 #inner_name( #( #erlang_param_names, )* #token_name )
             )
-        }
+        },
     };
 
     // `error:rust_panic` for a panicking dirty closure (surfaced via JoinError),
@@ -1843,8 +1891,7 @@ fn build_process_wrapper_fn(
 /// Return the value produced on the success path.
 ///
 /// For `Result<T, E>` this is `T`; for a bare return it is that type. An
-/// omitted return type keeps the legacy compile-time mismatch instead of
-/// silently assigning a BEAM representation to Rust's unit value.
+/// omitted return type is `None` and uses the unit codec.
 fn return_value_type(ret: &ReturnType) -> Option<&Type> {
     let ReturnType::Type(_, ty) = ret else {
         return None;

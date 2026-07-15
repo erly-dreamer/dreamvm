@@ -1,7 +1,7 @@
 //! Public ownership and ordering contracts for arbitrary BEAM terms.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
 
@@ -60,6 +60,18 @@ fn owned_term_exposes_exact_and_arithmetic_order_separately() {
 
     assert_eq!(integer.cmp(&float), Ordering::Less);
     assert_eq!(integer.cmp_arith(&float), Ordering::Equal);
+}
+
+#[test]
+fn owned_term_hashes_with_its_exact_equality() {
+    let integer = OwnedTerm::encode(&1_i64);
+    let same_integer = OwnedTerm::encode(&1_i64);
+    let float = OwnedTerm::encode(&1.0_f64);
+
+    let terms = HashSet::from([integer.clone(), same_integer, float.clone()]);
+    assert_eq!(terms.len(), 2);
+    assert!(terms.contains(&integer));
+    assert!(terms.contains(&float));
 }
 
 #[test]

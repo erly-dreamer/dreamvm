@@ -53,8 +53,10 @@ parameters implement `Decode`; immutable borrowed parameters implement
 `DecodeRef`. Common borrowed forms include `&str` and `&[u8]`.
 
 Successful returns may be an owned `Encode` value or
-`Result<T, Exception>`. Borrowed returns are rejected because the value must
-outlive argument decoding long enough to be encoded.
+`Result<T, Exception>`. An omitted return type is Rust's unit value and encodes
+as the empty BEAM tuple `{}`, matching Rustler. It is not the atom `nil` or
+`:ok`. Borrowed returns are rejected because the value must outlive argument
+decoding long enough to be encoded.
 
 `Term` and `&Term` are deliberate raw escapes:
 
@@ -106,13 +108,18 @@ concrete process table or participates in existing low-level runtime plumbing.
 ### Dirty BIFs
 
 A dirty BIF has one owned `Decode` parameter per BEAM argument and a trailing
-`CancelToken`. It returns `Term` or `Result<Term, Exception>`:
+`CancelToken`. Like a synchronous BIF, it may return an owned `Encode` value,
+raw `Term`, or either form wrapped in `Result<_, Exception>`:
 
 ```text
-fn name(<owned arguments>, cancel: CancelToken) -> Result<Term, Exception>
+fn name(<owned arguments>, cancel: CancelToken) -> Result<T, Exception>
 ```
 
 Borrowed arguments are rejected because the body may cross a thread boundary.
+Borrowed returns are rejected for the same reason. A typed result is encoded on
+the blocking worker, then its term is detached before the scheduler receives
+it. This preserves the owned buffer handoff and keeps VM heap borrows out of
+the cross-thread path.
 On a multithreaded Tokio runtime under an attributed scheduler slot, the shim
 runs the body with `spawn_blocking` and returns `NativeOutcome::Trap`. Dropping
 the trap cancels the token. In drive modes without a usable blocking pool, the

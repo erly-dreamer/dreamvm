@@ -11,6 +11,7 @@ defmodule PortedNif.Native do
   end
 
   def checksum(_binary), do: :erlang.nif_error(:nif_not_loaded)
+  def noop(), do: :erlang.nif_error(:nif_not_loaded)
   def scale(_values, _factor), do: :erlang.nif_error(:nif_not_loaded)
   def tag(_label, _number), do: :erlang.nif_error(:nif_not_loaded)
 end

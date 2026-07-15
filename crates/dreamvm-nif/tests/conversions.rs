@@ -209,6 +209,17 @@ fn borrowing_set_round_trips() {
 }
 
 #[test]
+fn rust_unit_is_the_empty_beam_tuple() {
+    let empty_tuple = ().to_term();
+    assert_eq!(empty_tuple.as_tuple(), Some([].as_slice()));
+    assert_eq!(<()>::decode(TermRef::new(&empty_tuple)), Ok(()));
+    assert_eq!(<()>::decode_ref(TermRef::new(&empty_tuple)), Ok(()));
+
+    let nil = Term::atom(erly_symbols::Atom::known("nil"));
+    assert!(<()>::decode(TermRef::new(&nil)).is_err());
+}
+
+#[test]
 fn str_decode_rejects_invalid_utf8() {
     let bin = Bytes::from([0xffu8, 0xfe].to_vec()).to_term();
     assert_eq!(

@@ -7,7 +7,7 @@ register_nif_interception! {
     package: "ported_nif",
     modules: ["Elixir.PortedNif.Native"],
     library: "libported_nif",
-    functions: [CHECKSUM_BIF, SCALE_BIF, TAG_BIF],
+    functions: [CHECKSUM_BIF, NOOP_BIF, SCALE_BIF, TAG_BIF],
     load: already_loaded,
     verified: {
         min: "0.1.0",
@@ -15,6 +15,9 @@ register_nif_interception! {
         provenance: "ported-nif example 0.1.0",
     },
 }
+
+#[bif(module = "Elixir.PortedNif.Native", name = "noop", arity = 0, cost = 1)]
+fn noop() {}
 
 #[bif(
     module = "Elixir.PortedNif.Native",

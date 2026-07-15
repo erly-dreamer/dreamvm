@@ -96,19 +96,21 @@ surface:
     cost = 10,
     schedule = "dirty_cpu"
 )]
-fn compress(data: Bytes, cancel: CancelToken) -> Result<Term, Exception> {
+fn compress(data: Bytes, cancel: CancelToken) -> Result<Bytes, Exception> {
     if cancel.is_cancelled() {
         return Err(Exception::error(Term::atom(Atom::known("cancelled"))));
     }
 
     let compressed = compress_owned(data.as_ref(), &cancel)
         .map_err(|_| Exception::badarg_no_interner())?;
-    Ok(Term::binary(compressed))
+    Ok(Bytes::from(compressed))
 }
 ```
 
 Dirty BIF arguments must be owned. The macro rejects borrowed parameters such
-as `&[u8]` because the closure may move to the blocking pool. Cancellation is
+as `&[u8]` because the closure may move to the blocking pool. Returns use the
+same owned `Encode` types as synchronous BIFs; DREAM encodes them on the worker
+before handing the detached term back to the scheduler. Cancellation is
 cooperative: long operations should check the supplied `CancelToken` at useful
 boundaries.
 

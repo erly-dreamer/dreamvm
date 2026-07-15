@@ -186,7 +186,7 @@ impl std::fmt::Debug for TermRef<'_> {
 /// a borrow. Use [`OwnedTerm::encode`] to build one from a Rust value,
 /// [`OwnedTerm::borrow`] to inspect or decode it, and [`TermRef::to_owned`] to
 /// detach an existing borrowed term. The VM's bare term word remains private.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OwnedTerm(OffHeapTerm);
 
 impl OwnedTerm {
@@ -425,8 +425,33 @@ impl<T: Encode + ?Sized> EncodeExt for T {}
 /// [`From<ConvError>`] for [`dreamvm_error::Exception`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvError {
-    path: Option<String>,
+    path: Option<Box<ConvErrorPath>>,
     kind: ConvErrorKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConvErrorPath {
+    display: String,
+    segments: Vec<ConvErrorPathSegment>,
+}
+
+/// One typed step on the path to a failed nested conversion.
+///
+/// [`ConvError::path`] provides the complete path as display text.
+/// [`ConvError::path_segments`] keeps the same information matchable for code
+/// that needs to distinguish a struct field from a collection index or map
+/// entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConvErrorPathSegment {
+    /// A derived struct field or enum payload field, named by its BEAM wire
+    /// name after applying `#[term(rename = "...")]`.
+    Field(&'static str),
+    /// A zero-based list or tuple position.
+    Index(usize),
+    /// The key side of a collection map entry.
+    MapKey,
+    /// The value side of a collection map entry.
+    MapValue,
 }
 
 /// The concrete reason a [`ConvError`] occurred.
@@ -546,7 +571,17 @@ impl ConvError {
     /// Map field names use their BEAM wire names after `#[term(rename = ...)]`.
     /// Container indexes are zero-based.
     pub fn path(&self) -> Option<&str> {
-        self.path.as_deref()
+        self.path.as_deref().map(|path| path.display.as_str())
+    }
+
+    /// The typed field, index, and map-entry steps to the failing value.
+    ///
+    /// Segments run from the outermost value toward the failure. A root-level
+    /// failure has an empty slice.
+    pub fn path_segments(&self) -> &[ConvErrorPathSegment] {
+        self.path
+            .as_deref()
+            .map_or(&[], |path| path.segments.as_slice())
     }
 
     /// The concrete conversion failure without its surrounding path.
@@ -557,32 +592,48 @@ impl ConvError {
     /// Add an outer map field or enum variant to this error's path.
     #[doc(hidden)]
     pub fn at_field(self, field: &'static str) -> Self {
-        self.at_segment(field.to_owned())
+        self.at_segment(ConvErrorPathSegment::Field(field))
     }
 
     /// Add an outer tuple or list index to this error's path.
     #[doc(hidden)]
     pub fn at_index(self, index: usize) -> Self {
-        self.at_segment(format!("[{index}]"))
+        self.at_segment(ConvErrorPathSegment::Index(index))
     }
 
     /// Mark the failing value as a collection map key.
     #[doc(hidden)]
     pub fn at_map_key(self) -> Self {
-        self.at_segment("[key]".to_owned())
+        self.at_segment(ConvErrorPathSegment::MapKey)
     }
 
     /// Mark the failing value as a collection map value.
     #[doc(hidden)]
     pub fn at_map_value(self) -> Self {
-        self.at_segment("[value]".to_owned())
+        self.at_segment(ConvErrorPathSegment::MapValue)
     }
 
-    fn at_segment(mut self, segment: String) -> Self {
+    fn at_segment(mut self, segment: ConvErrorPathSegment) -> Self {
+        let display = match segment {
+            ConvErrorPathSegment::Field(field) => field.to_owned(),
+            ConvErrorPathSegment::Index(index) => format!("[{index}]"),
+            ConvErrorPathSegment::MapKey => "[key]".to_owned(),
+            ConvErrorPathSegment::MapValue => "[value]".to_owned(),
+        };
         self.path = Some(match self.path.take() {
-            None => segment,
-            Some(path) if path.starts_with('[') => format!("{segment}{path}"),
-            Some(path) => format!("{segment}.{path}"),
+            None => Box::new(ConvErrorPath {
+                display,
+                segments: vec![segment],
+            }),
+            Some(mut path) => {
+                path.display = if path.display.starts_with('[') {
+                    format!("{display}{}", path.display)
+                } else {
+                    format!("{display}.{}", path.display)
+                };
+                path.segments.insert(0, segment);
+                path
+            }
         });
         self
     }
@@ -591,7 +642,7 @@ impl ConvError {
 impl std::fmt::Display for ConvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(path) = &self.path {
-            write!(f, "at {path}: ")?;
+            write!(f, "at {}: ", path.display)?;
         }
         match &self.kind {
             ConvErrorKind::WrongType { expected, got } => {
@@ -1139,6 +1190,31 @@ impl<T: Encode> Encode for Vec<T> {
             list = Term::cons(encode_owned_to_term(elem), list);
         }
         b.produce(list)
+    }
+}
+
+/// Rust's unit value `()` <-> the empty BEAM tuple `{}`.
+///
+/// This matches Rustler's unit codec. It is distinct from the atom `nil`,
+/// which is the wire representation for [`Option::None`].
+impl Decode for () {
+    fn decode(t: TermRef<'_>) -> Result<Self, ConvError> {
+        match t.raw().as_tuple() {
+            Some([]) => Ok(()),
+            _ => Err(ConvError::wrong_type("tuple with 0 elements", t)),
+        }
+    }
+}
+
+impl DecodeRef<'_> for () {
+    fn decode_ref(t: TermRef<'_>) -> Result<Self, ConvError> {
+        <Self as Decode>::decode(t)
+    }
+}
+
+impl Encode for () {
+    fn encode(&self, b: &mut TermBuilder) {
+        b.produce(Term::tuple(Vec::new()));
     }
 }
 

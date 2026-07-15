@@ -210,8 +210,8 @@ pub mod codec {
     //! `'$redacted'`.
     pub use dreamvm_nif::traits::{Decode, DecodeRef, Encode, Inspect};
     pub use dreamvm_nif::{
-        BeamException, BigInt, Bytes, ConvError, ConvErrorKind, ExceptionClass, IoData, OwnedTerm,
-        TermBuilder, TermRef,
+        BeamException, BigInt, Bytes, ConvError, ConvErrorKind, ConvErrorPathSegment,
+        ExceptionClass, IoData, OwnedTerm, TermBuilder, TermRef,
     };
     pub use dreamvm_nif_derive::{
         NativeDecode as Decode, NativeDecodeRef as DecodeRef, NativeEncode as Encode,

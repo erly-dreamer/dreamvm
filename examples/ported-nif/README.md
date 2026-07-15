@@ -3,7 +3,8 @@
 This example runs one Elixir NIF wrapper in two places. Stock BEAM loads a
 small Rustler library. DREAM keeps the same wrapper and dispatches its functions
 to Rust code linked into the application executable. A shared corpus checks
-binaries, signed lists, UTF-8 strings, tuples, and integers on both paths.
+binaries, signed lists, UTF-8 strings, unit and non-empty tuples, and integers
+on both paths.
 
 The DREAM crate depends only on `dreamvm-native`. Start with these files:
 

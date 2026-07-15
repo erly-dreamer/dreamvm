@@ -1,6 +1,8 @@
 use sdk::prelude::*;
 use sdk::bif::{CancelToken, EnvOps, Exception, Term, bif};
-use sdk::codec::{BeamException, ConvError, Inspect, IoData, TermBuilder};
+use sdk::codec::{
+    BeamException, ConvError, ConvErrorPathSegment, Inspect, IoData, TermBuilder,
+};
 use sdk::config::{AppEnvError, AppEnvLookupError, app_env};
 use sdk::embed::{
     ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError, BootError,
@@ -149,6 +151,19 @@ fn byte_count(bytes: Bytes, cancel: CancelToken) -> Term {
     }
 }
 
+/// Dirty functions keep typed returns through the renamed one-dependency
+/// facade; only the arguments need to be owned before the worker handoff.
+#[bif(
+    module = "native_sdk_typed_dirty",
+    name = "byte_count",
+    arity = 1,
+    cost = 10,
+    schedule = "dirty_cpu"
+)]
+fn typed_dirty_byte_count(bytes: Bytes, _cancel: CancelToken) -> u64 {
+    bytes.len() as u64
+}
+
 /// Configure an application archive using only the one-dependency SDK facade.
 /// The bytes are the canonical archive emitted by DREAM's assembly tooling.
 pub fn configure_application_bundle(
@@ -253,6 +268,13 @@ pub fn own_protocol_term(value: &Pong) -> Result<Pong, ConvError> {
     OwnedTerm::encode(value).decode()
 }
 
+/// Detached terms use their exact BEAM equality as ordinary Rust hash keys.
+pub fn unique_terms(
+    values: impl IntoIterator<Item = OwnedTerm>,
+) -> std::collections::HashSet<OwnedTerm> {
+    values.into_iter().collect()
+}
+
 /// Detached work can answer only through the VM that received the call.
 pub fn reply_from_detached_work(
     node: &Node,
@@ -271,6 +293,23 @@ pub struct BorrowedLabel<'a> {
 #[derive(Debug, Decode, Encode)]
 pub struct Envelope<T> {
     pub value: T,
+}
+
+#[derive(Debug, Decode)]
+pub struct NestedNumbers {
+    pub rows: Vec<std::collections::HashMap<String, u64>>,
+}
+
+/// Match a structured conversion path without parsing its display string.
+pub fn is_first_row_value(path: &[ConvErrorPathSegment]) -> bool {
+    matches!(
+        path,
+        [
+            ConvErrorPathSegment::Field("rows"),
+            ConvErrorPathSegment::Index(0),
+            ConvErrorPathSegment::MapValue,
+        ]
+    )
 }
 
 /// A borrowed view may expose fields with distinct output lifetimes.
@@ -733,7 +772,9 @@ mod tests {
     use std::error::Error;
     use std::time::Duration;
 
-    use crate::{Ping, Pong, binary_wrapper_contract};
+    use crate::{
+        NestedNumbers, Ping, Pong, binary_wrapper_contract, is_first_row_value, unique_terms,
+    };
     use sdk::prelude::*;
     use sdk::bif::Term;
     use sdk::codec::ConvError;
@@ -764,6 +805,33 @@ mod tests {
         assert_eq!(borrowed, source);
         assert_eq!(binary, source);
         assert_eq!(iodata, source);
+    }
+
+    #[test]
+    fn detached_terms_are_hash_keys_and_decode_paths_are_matchable() {
+        let integer = OwnedTerm::encode(&1_i64);
+        let same_integer = OwnedTerm::encode(&1_i64);
+        let float = OwnedTerm::encode(&1.0_f64);
+        let unique = unique_terms([integer.clone(), same_integer, float.clone()]);
+        assert_eq!(unique.len(), 2);
+        assert!(unique.contains(&integer));
+        assert!(unique.contains(&float));
+
+        #[derive(Encode)]
+        struct WrongNumbers {
+            rows: Vec<std::collections::HashMap<String, Bytes>>,
+        }
+
+        let rows = vec![std::collections::HashMap::from([(
+            "count".to_owned(),
+            Bytes::copy_from_slice(b"many"),
+        )])];
+        let term = OwnedTerm::encode_owned(WrongNumbers { rows });
+        let error = term
+            .decode::<NestedNumbers>()
+            .expect_err("binary is not an integer");
+        assert_eq!(error.path(), Some("rows[0][value]"));
+        assert!(is_first_row_value(error.path_segments()));
     }
 
     #[test]

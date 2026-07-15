@@ -32,7 +32,8 @@ cannot depend on the SDK facade.
 - `DecodeRef<'a>` borrows data such as `&'a str` or `&'a [u8]` without copying.
 - `ConvError` retains the nested field or element path, while `ConvErrorKind`
   provides the structured expected and received shapes for callers that need
-  to inspect a failure.
+  to inspect a failure. `ConvErrorPathSegment` makes each field, index, map-key,
+  and map-value step matchable without parsing display text.
 - `Inspect` produces the developer-facing state view used by native process
   inspection.
 - `#[derive(Encode, Decode, DecodeRef, Inspect)]` implements those traits for
@@ -60,7 +61,8 @@ storage. It is deliberately neither `Send` nor `Sync`.
 The VM's packed `dreamvm_term::Term` type must not appear in author-facing
 signatures. `OwnedTerm` is the detached representation for values that cross a
 thread boundary or survive suspension. It can be built from any `Encode` value,
-borrowed as `TermRef`, and decoded later.
+borrowed as `TermRef`, and decoded later. Its exact BEAM equality, ordering,
+and hashing make it usable as a Rust collection key.
 
 Encoding uses DREAM's ambient term arena. Native callbacks and scheduler
 threads already have the required arena. Tests may encode on ordinary threads;
@@ -79,6 +81,7 @@ The derives use these default shapes:
 | `Vec<T>` | proper list |
 | `Bytes` | binary |
 | `String` | UTF-8 binary |
+| `()` | empty tuple `{}` |
 | `Option<T>` | value or `nil` |
 | `HashMap` / `BTreeMap` | map |
 | Rust tuple | tuple |

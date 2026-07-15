@@ -122,6 +122,7 @@ returns `ConvErrorKind::UnknownVariant`.
 | `String` | UTF-8 binary |
 | `Bytes` | binary |
 | `Vec<T>` | proper list |
+| `()` | empty tuple `{}` |
 | `(A, ...)` | tuple, for arities 1 through 8 |
 | `Option<T>` | `T` or the atom `nil` |
 | `HashMap<K, V>`, `BTreeMap<K, V>` | map |
@@ -135,6 +136,10 @@ A bare `Option<T>` uses the `nil` atom. An optional field in a derived map is
 different: `None` means that the key is absent. `Some(atom("nil"))` and
 `None` have the same bare wire shape, so avoid that combination when the
 difference matters.
+
+Rust's unit value `()` uses the empty tuple `{}`, matching Rustler. It is not
+the atom `nil` and does not stand for an application-level `:ok`; use a fixed
+atom or protocol enum when that is the intended reply.
 
 `Vec<T>` accepts only proper lists. Decoding `[a | b]` returns
 `ConvErrorKind::ImproperList` instead of silently dropping the tail. Its error
@@ -230,9 +235,10 @@ resource backing can remain reference-counted rather than copying the payload
 bytes or Rust state. `OwnedTerm::borrow()` returns a `TermRef` for inspection or
 borrowed decoding.
 
-`OwnedTerm` ordering follows BEAM's exact total term order. Integer `1` sorts
-before float `1.0`; use `cmp_arith` when those values should compare as
-numerically equal.
+`OwnedTerm` equality, ordering, and hashing follow BEAM's exact term semantics,
+so it can be a `HashMap`, `HashSet`, or `BTreeMap` key. Integer `1` sorts before
+float `1.0` and hashes differently; use `cmp_arith` when those values should
+compare as numerically equal.
 
 ## Accept iodata
 
@@ -307,10 +313,11 @@ fn open_session_from_bif() -> Result<Resource<Session>, ResourceOwnerError> {
 `ResourceOwner` carries both the pid and its VM scope. Capture it in a
 synchronous BIF or intercepted native call, then move it into async work if
 construction finishes later. Capture fails outside an interpreter process
-slot. Native async, thread, and fiber process homes do not currently expose
-this capability. Registration fails if the process exits or its VM stops after
-capture. None of these cases silently creates an untracked resource. Use
-`track_owner(&new_owner)` for an explicit ownership handoff.
+slot. Native async, thread, and fiber bodies instead clone the capability from
+`ctx.resource_owner()` or `fiber.resource_owner()`. Registration fails if the
+process exits or its VM stops after capture. None of these cases silently
+creates an untracked resource. Use `track_owner(&new_owner)` for an explicit
+ownership handoff.
 
 Use `with_value` or `with_value_mut` to access the state. They hold the
 resource's mutex while the closure runs, so do not block or re-enter the same
@@ -338,8 +345,10 @@ at profile.age: expected integer, got binary (3 bytes)
 ```
 
 Derived structs, enums, lists, tuples, and maps retain field or element context
-as decoding descends. `error.path()` returns that complete path. Use
-`error.kind()` when code needs to distinguish the failure rather than show it:
+as decoding descends. `error.path()` returns display text such as
+`profile.rows[2][value]`. Code can match `error.path_segments()` as a slice of
+`ConvErrorPathSegment::Field`, `Index`, `MapKey`, and `MapValue` values without
+parsing that string. Use `error.kind()` to distinguish the reason:
 
 - `WrongType` carries the expected and received term shapes.
 - `IntRange` names the Rust integer type that could not hold the value.
@@ -349,12 +358,18 @@ as decoding descends. `error.path()` returns that complete path. Use
 - `NonAtomKey` describes the offending key in a derived map shape.
 - `ImproperList` describes the non-list tail.
 
-Match `ConvErrorKind` in protocol tests when the distinction matters:
+Match the kind and path in protocol tests when the distinction matters:
 
 ```rust
 assert!(matches!(
     result.as_ref().map_err(ConvError::kind),
     Err(ConvErrorKind::MissingKey { key: "display_name" })
+));
+
+assert!(matches!(
+    result.as_ref().map_err(ConvError::path_segments),
+    Err([ConvErrorPathSegment::Field("profile"),
+         ConvErrorPathSegment::Field("display_name")])
 ));
 ```
 

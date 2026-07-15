@@ -10,6 +10,9 @@ fn checksum(binary: Binary<'_>) -> u64 {
 }
 
 #[rustler::nif]
+fn noop() {}
+
+#[rustler::nif]
 fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
     values
         .into_iter()

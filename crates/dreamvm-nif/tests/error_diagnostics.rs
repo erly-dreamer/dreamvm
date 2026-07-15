@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use dreamvm_nif::{Bytes, ConvErrorKind, Decode, EncodeExt, TermRef};
+use dreamvm_nif::{Bytes, ConvErrorKind, ConvErrorPathSegment, Decode, EncodeExt, TermRef};
 use dreamvm_term::Term;
 
 fn atom(name: &str) -> Term {
@@ -38,6 +38,13 @@ fn nested_derive_error_names_the_complete_field_path_and_term_shape() {
 
     assert_eq!(error.path(), Some("age.years"));
     assert_eq!(
+        error.path_segments(),
+        &[
+            ConvErrorPathSegment::Field("age"),
+            ConvErrorPathSegment::Field("years"),
+        ]
+    );
+    assert_eq!(
         error.kind(),
         &ConvErrorKind::WrongType {
             expected: "integer".to_owned(),
@@ -62,6 +69,13 @@ fn list_and_tuple_errors_name_the_failing_indexes() {
         .expect_err("the second row has an integer where text is required");
 
     assert_eq!(error.path(), Some("[1][1]"));
+    assert_eq!(
+        error.path_segments(),
+        &[
+            ConvErrorPathSegment::Index(1),
+            ConvErrorPathSegment::Index(1),
+        ]
+    );
     assert_eq!(error.to_string(), "at [1][1]: expected binary, got integer");
 }
 
@@ -103,6 +117,10 @@ fn improper_list_and_struct_key_errors_report_the_offending_shape() {
     let list_error = Vec::<i64>::decode(TermRef::new(&improper))
         .expect_err("an atom tail makes an improper list");
     assert_eq!(list_error.path(), Some("[1]"));
+    assert_eq!(
+        list_error.path_segments(),
+        &[ConvErrorPathSegment::Index(1)]
+    );
     assert_eq!(
         list_error.to_string(),
         "at [1]: expected proper list, got improper tail atom \"tail\""
