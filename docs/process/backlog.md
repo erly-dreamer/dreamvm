@@ -580,6 +580,14 @@ erly FIRST when authorized.
 
 ## 4. v0.8: parity residual
 
+- **[GC/IR]** Preserve and enforce BEAM heap-need checks. `allocate_heap`
+  currently lowers to `Allocate` and drops its heap-need operand;
+  `TestHeap` retains `heap_need`, but the interpreter records only the live
+  X-register extent. Carry the requested words through the IR and make the
+  collector ensure that capacity at the instruction boundary, with real
+  allocation-pressure fixtures and OTP differential coverage. The current
+  slot-boundary collector is not a substitute for this bytecode contract.
+  See `docs/crates/dreamvm-ir.md` and `docs/crates/dreamvm-gc.md`.
 - **[Crypto]** Finish the intentional `notsup` audit against the pinned OTP
   build. The optional OpenSSL backend now covers SRP-3/6/6a, X448, RSA X9.31
   signatures, DSS, Ed448, and the brainpool/binary-curve families. SRP has an

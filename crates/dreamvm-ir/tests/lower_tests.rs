@@ -2,8 +2,8 @@
 //!
 //! Covers:
 //!   - Constructed-input tests: per-operand and per-opcode lowering.
-//!   - Real-fixture tests: all five `.beam` fixtures lower without error;
-//!     factorial-specific structural assertions.
+//!   - Real-fixture tests over the committed `.beam` corpus, with focused
+//!     structural assertions.
 //!   - OTP system module lowering: user_drv.beam (opcode 139 bs_skip_utf8).
 //!   - Golden snapshot: factorial IR matches `tests/fixtures/factorial_ir.snap`.
 
@@ -791,7 +791,7 @@ fn is_atom_lowers_correctly() {
 }
 
 // ---------------------------------------------------------------------------
-// Opcode: allocate / deallocate
+// Opcode: allocate / allocate_heap / deallocate
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -844,6 +844,127 @@ fn allocate_and_deallocate_lower_correctly() {
         .unwrap();
     if let Instruction::Deallocate { n } = dealloc {
         assert_eq!(*n, 2);
+    }
+}
+
+#[test]
+fn allocate_heap_validates_the_discarded_heap_need() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("allocate_heap", 13, 3),
+                vec![
+                    DisasmOperand::U(2),
+                    DisasmOperand::Atom(Some(Atom::from_str("invalid_heap_need").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let err = lower(&module, &lowerer, &make_bif_table())
+        .expect_err("allocate_heap heap_need must have a valid allocation shape");
+    assert!(
+        matches!(
+            err,
+            IrError::OperandMismatch { ref reason, .. } if reason.contains("heap_need")
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn discarded_operands_are_still_shape_checked() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let cases = [
+        (
+            opcode("put_map_assoc", 154, 5),
+            vec![
+                DisasmOperand::Label(0),
+                DisasmOperand::Atom(None),
+                DisasmOperand::XReg(0),
+                DisasmOperand::Atom(Some(Atom::from_str("invalid_live").unwrap())),
+                DisasmOperand::List(vec![]),
+            ],
+            "live",
+        ),
+        (
+            opcode("put_map_exact", 155, 5),
+            vec![
+                DisasmOperand::Label(0),
+                DisasmOperand::Atom(None),
+                DisasmOperand::XReg(0),
+                DisasmOperand::Atom(Some(Atom::from_str("invalid_live").unwrap())),
+                DisasmOperand::List(vec![]),
+            ],
+            "live",
+        ),
+        (
+            opcode("update_record", 181, 5),
+            vec![
+                DisasmOperand::U(0),
+                DisasmOperand::U(0),
+                DisasmOperand::Atom(None),
+                DisasmOperand::XReg(0),
+                DisasmOperand::List(vec![]),
+            ],
+            "hint",
+        ),
+    ];
+
+    for (target_opcode, args, field) in cases {
+        let module = one_function_module(
+            "m",
+            "f",
+            0,
+            2,
+            vec![
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+                instr(
+                    opcode("func_info", 2, 3),
+                    vec![
+                        DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                        DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                        DisasmOperand::U(0),
+                    ],
+                ),
+                instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+                instr(target_opcode, args),
+                instr(opcode("return", 19, 0), vec![]),
+            ],
+        );
+
+        let err = lower(&module, &lowerer, &make_bif_table())
+            .expect_err("discarded operands must still be validated");
+        assert!(
+            matches!(
+                err,
+                IrError::OperandMismatch { ref reason, .. } if reason.contains(field)
+            ),
+            "unexpected error for {field}: {err:?}"
+        );
     }
 }
 
@@ -3190,18 +3311,14 @@ fn function_at_ip_uses_funcinfo_operand_at_function_boundary() {
 }
 
 // ---------------------------------------------------------------------------
-// OTP-29 native-record opcode stubs (opcodes 187, 188, 190, 191)
+// OTP-29 native-record opcodes (187, 188, 190, 191)
 //
-// Native records are an experimental OTP 29 surface that the mise-pinned
-// 29.0.1 compiler does not emit under default compilation, so no real
-// fixture exercises these opcodes yet. Constructed-input tests verify the
-// IR lowering arm and the always-branch semantics without relying on the
-// experimental surface being enabled; a real .beam fixture should be added
-// once native records compile by default.
+// These constructed inputs isolate operand lowering. Interpreter tests own
+// the record operations' runtime semantics.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn is_native_record_lowers_as_always_branch_stub() {
+fn is_native_record_lowers_typed_operands() {
     use std::str::FromStr;
     let table = make_table();
     let lowerer = make_lowerer(&table);
@@ -3250,7 +3367,7 @@ fn is_native_record_lowers_as_always_branch_stub() {
 }
 
 #[test]
-fn get_record_elements_lowers_as_always_branch_stub() {
+fn get_record_elements_lowers_typed_operands() {
     use std::str::FromStr;
     let table = make_table();
     let lowerer = make_lowerer(&table);
@@ -3298,7 +3415,7 @@ fn get_record_elements_lowers_as_always_branch_stub() {
 }
 
 #[test]
-fn is_record_accessible_lowers_as_always_branch_stub() {
+fn is_record_accessible_lowers_typed_operands() {
     use std::str::FromStr;
     let table = make_table();
     let lowerer = make_lowerer(&table);
@@ -3346,7 +3463,7 @@ fn is_record_accessible_lowers_as_always_branch_stub() {
 }
 
 #[test]
-fn get_record_field_lowers_as_always_branch_stub() {
+fn get_record_field_lowers_typed_operands() {
     use std::str::FromStr;
     let table = make_table();
     let lowerer = make_lowerer(&table);
@@ -3399,14 +3516,8 @@ fn get_record_field_lowers_as_always_branch_stub() {
 // ---------------------------------------------------------------------------
 // put_record/6 -- OTP-29 native-record construction/update (opcode 189)
 //
-// Tests that the lowering stub:
-//   1. Accepts put_record with Src=nil (fresh creation) and with Src=X register
-//      (copy-update), preserving the fail label, id, src, dst, and updates list.
-//   2. Rejects a put_record where the updates list has an odd element count.
-//
-// The stub does NOT implement native records; it always raises
-// `error:{badrecord, Id}` at runtime. The tests here verify the shape of the
-// lowered IR, not runtime behaviour.
+// These tests cover fresh creation, copy-update, and malformed operand shapes.
+// Interpreter tests own record definitions, visibility, defaults, and errors.
 //
 // OTP source: `lib/compiler/src/genop.tab` opcode 189.
 // ---------------------------------------------------------------------------
@@ -3582,6 +3693,54 @@ fn put_record_odd_updates_list_is_rejected() {
     assert!(
         lower(&module, &lowerer, &make_bif_table()).is_err(),
         "odd-length updates list must produce a lowering error"
+    );
+}
+
+#[test]
+fn put_record_non_integer_live_operand_is_rejected() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("put_record", 189, 6),
+                vec![
+                    DisasmOperand::Label(0),
+                    DisasmOperand::Atom(Some(Atom::from_str("point").unwrap())),
+                    DisasmOperand::Atom(None),
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::Atom(Some(Atom::from_str("not_live").unwrap())),
+                    DisasmOperand::List(vec![]),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let err = lower(&module, &lowerer, &make_bif_table())
+        .expect_err("put_record live operand must be an unsigned integer");
+    assert!(
+        matches!(
+            err,
+            IrError::OperandMismatch { ref reason, .. } if reason.contains("live")
+        ),
+        "unexpected error: {err:?}"
     );
 }
 

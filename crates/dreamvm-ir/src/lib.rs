@@ -113,7 +113,7 @@ impl Label {
 /// `LabelOffsets` resolves a label with a single bounds-checked array index
 /// (`dense[label.0]`) -- no hashing, cache-friendly, O(1). The mapping is
 /// fixed once the module is lowered, so the dense table is built once and
-/// read-only thereafter. This is the dispatch-loop "A3" optimization.
+/// read-only thereafter.
 ///
 /// # Layout
 ///
@@ -422,11 +422,9 @@ pub struct MakeFun3Args {
 /// Rust fields. There is no secondary dispatch on an operand list; the
 /// interpreter's match arms see the final typed values directly.
 ///
-/// The handled opcode set started with the v0.1 five-fixture seed
-/// (factorial, arith, compare, guards, exceptions) and has since grown to
-/// cover the process model, exception/stacktrace, binary match/construction,
-/// and float-arithmetic surfaces. Opcodes the lowerer does not yet handle
-/// surface as [`IrError::UnsupportedOpcode`] at lowering time.
+/// Opcodes the lowerer does not yet handle surface as
+/// [`IrError::UnsupportedOpcode`] at lowering time. They are never accepted as
+/// silent no-ops merely to let a module load.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Instruction {
     /// `func_info {module, function, arity}` -- function header marker.
@@ -448,7 +446,10 @@ pub enum Instruction {
         n: u32,
     },
 
-    /// `line {index}` -- source location hint. Carried raw; no effect at v0.1.
+    /// `line {index}` -- source location marker.
+    ///
+    /// The raw marker remains in the stream, while [`DreamModule::line_map`]
+    /// holds its resolved file and line for stacktrace attribution.
     Line {
         /// Raw index into the module's line table.
         index: u32,
@@ -496,20 +497,12 @@ pub enum Instruction {
         arity: u32,
     },
 
-    /// `on_load/0` -- marker emitted by the OTP compiler at the head of a
-    /// function declared `-on_load(F/0).`. In C BEAM the loader records
-    /// the address and `code_server:finish_loading/1` runs the function
-    /// after the module is loaded so it can do one-time setup
-    /// (`crypto:on_load/0` loads the NIF stub; `re:on_load/0`,
-    /// `prim_file:on_load/0`, etc.). DREAM does not run on_load callbacks
-    /// yet (`finish_after_on_load/2` is a stub returning `ok`), and the
-    /// affected modules' user-visible BIFs are intercepted natively at
-    /// the dispatch layer, so the on_load body's side effects are
-    /// supplied elsewhere. Treating the marker as a no-op lets the
-    /// loader accept these modules without lowering an unsupported
-    /// opcode. OTP opcode 149. Cross-ref: `dreamvm-interp` intercepts
-    /// `erlang:prepare_loading/{1,2}` (`prepare_on_load`),
-    /// `erlang:finish_after_on_load/2`.
+    /// `on_load/0` -- marker emitted by the OTP compiler in a function named by
+    /// `-on_load(F/0)`.
+    ///
+    /// The code server records the containing function and the scheduler runs
+    /// it while the module is staged, before making the generation visible.
+    /// The marker itself has no execution effect. OTP opcode 149.
     OnLoad,
 
     /// `move {src, dst}` -- copy `src` into destination register `dst`.
@@ -675,9 +668,8 @@ pub enum Instruction {
     ///
     /// OTP opcode 152. Symmetric with `gc_bif1`/`gc_bif2`; the third operand
     /// extends the BIF surface to the small number of 3-argument arithmetic /
-    /// indexing primitives the compiler emits inside a guard
-    /// (`binary_part/3`, `element/3` in some shapes). Surfaced by
-    /// `Elixir.Logger.Formatter.beam` at Phase 4 iter 51.
+    /// indexing primitives the compiler emits inside a guard, such as
+    /// `binary_part/3` and some `element/3` shapes.
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab i_gc_bif3` and
     /// `genop.tab:152`.
@@ -807,9 +799,9 @@ pub enum Instruction {
 
     /// `get_tuple_element {src, index, dst}` -- extract a tuple element.
     ///
-    /// Copies `src[index]` (0-based) into `dst`. The interpreter does not
-    /// bounds-check at v0.2; out-of-bounds access panics (fail-fast per
-    /// resilience policy).
+    /// Copies `src[index]` (0-based) into `dst`. Loaded bytecode is expected to
+    /// have passed validation; a malformed source or index still produces a
+    /// defined interpreter error rather than an unchecked access.
     GetTupleElement {
         /// Source tuple register.
         src: Operand,
@@ -868,20 +860,15 @@ pub enum Instruction {
     /// `is_any_native_record {fail, src}` -- OTP-29 native-record type-test
     /// guard (opcode 186).
     ///
-    /// In the OTP-29 JIT, this succeeds if and only if `src` is a native
-    /// record (i.e. a term tagged with the new `RECORD_EXT` tag introduced by
-    /// the typed-records feature). DREAM does not implement native records; no
-    /// DREAM term can satisfy the test, so this instruction **always branches to
-    /// `fail`**. That faithfully degrades: code guarded by `is_any_native_record`
-    /// simply takes the else-branch (the pattern-match arm that handles ordinary
-    /// tuples or non-record terms), which is always the OTP-compatible path.
+    /// Succeeds only when `src` is a native-record term; otherwise branches to
+    /// `fail`.
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab` `is_any_native_record`,
     /// `lib/compiler/src/genop.tab` opcode 186.
     IsAnyNativeRecord {
-        /// Branch target on failure (always taken in DREAM).
+        /// Branch target on failure.
         fail: Label,
-        /// The value to test (evaluated but always fails the check).
+        /// The value to test.
         src: Operand,
     },
 
@@ -889,20 +876,17 @@ pub enum Instruction {
     /// type-test guard (opcode 187).
     ///
     /// Checks whether `rec` is the specific native record `name` defined in
-    /// `module`. DREAM has no native-record representation; no term can satisfy
-    /// the test, so this instruction **always branches to `fail`**. The
-    /// degradation is identical to `is_any_native_record`: the else-branch
-    /// (the ordinary-tuple or non-record arm) is always taken.
+    /// `module`.
     ///
     /// OTP source: `lib/compiler/src/genop.tab` opcode 187.
     IsNativeRecord {
-        /// Branch target on failure (always taken in DREAM).
+        /// Branch target on failure.
         fail: Label,
-        /// The term to test (evaluated but always fails the check).
+        /// The term to test.
         rec: Operand,
-        /// The module atom the record must be defined in (unused in DREAM).
+        /// The module atom the record must be defined in.
         module: Operand,
-        /// The record name atom (unused in DREAM).
+        /// The record name atom.
         name: Operand,
     },
 
@@ -910,11 +894,8 @@ pub enum Instruction {
     /// field extraction (opcode 188).
     ///
     /// Extracts the values of named fields from a native record into registers.
-    /// DREAM has no native-record representation; this instruction **always
-    /// branches to `fail`**. In well-compiled OTP-29 code, `get_record_elements`
-    /// is only reachable past a successful `is_native_record` guard, which
-    /// DREAM never passes -- so the always-branch is unreachable in practice,
-    /// but the variant is required so modules with these opcodes load cleanly.
+    /// If any field is absent, the operation branches without writing a partial
+    /// result.
     ///
     /// OTP source: `lib/compiler/src/genop.tab` opcode 188.
     GetRecordElements {
@@ -932,16 +913,15 @@ pub enum Instruction {
     /// visibility guard (opcode 190).
     ///
     /// Checks whether the fields of `rec` are accessible from the current
-    /// module (export-visibility guard). DREAM has no native-record
-    /// representation; this instruction **always branches to `fail`**.
+    /// module under the supplied scope.
     ///
     /// OTP source: `lib/compiler/src/genop.tab` opcode 190.
     IsRecordAccessible {
-        /// Branch target on failure (always taken in DREAM).
+        /// Branch target on failure.
         fail: Label,
-        /// The native record term (evaluated but always fails the check).
+        /// The native record term.
         rec: Operand,
-        /// The scope atom (`external` or `auto_local`; unused in DREAM).
+        /// The scope atom (`external` or the local/wildcard scope).
         scope: Operand,
     },
 
@@ -949,11 +929,8 @@ pub enum Instruction {
     /// native-record read (opcode 191).
     ///
     /// Extracts a single named field from a native record by field name and
-    /// record identity. DREAM has no native-record representation; this
-    /// instruction **always branches to `fail`** (or, if `fail` is `NO_FAIL`,
-    /// branches to `fail` which surfaces as `GuardFailedNoBranch`). In
-    /// well-compiled OTP-29 code this is only reachable past a successful
-    /// `is_native_record` guard.
+    /// record identity. Guard contexts branch on a mismatch; a no-fail context
+    /// raises the appropriate `badrecord` or `badfield` exception.
     ///
     /// OTP source: `lib/compiler/src/genop.tab` opcode 191.
     GetRecordField {
@@ -980,17 +957,10 @@ pub enum Instruction {
     /// `[field_atom, value, ...]` pairs that set individual fields; missing
     /// fields take their default values from the record definition.
     ///
-    /// DREAM has no native-record representation.  This instruction **raises
-    /// `error:badrecord`** if actually reached.  In well-compiled OTP-29 code
-    /// every `put_record` is dominated by an `is_native_record` guard, which
-    /// DREAM always branches away from, so the body arm is unreachable in
-    /// practice.  The variant exists so that modules containing `put_record`
-    /// opcodes load cleanly without an `UnsupportedOpcode` error.
-    ///
-    /// Full implementation requires a new `Repr::NativeRecord` variant in
-    /// `dreamvm-term`, a per-VM record definition table analogous to the ETS
-    /// table map, and module-load-time registration -- a multi-crate effort
-    /// tracked in the opcode coverage audit under opcode 189.
+    /// Creation consults the defining module's lowered [`RecordDef`] for field
+    /// order, defaults, export visibility, and mandatory-field handling.
+    /// Updates copy the existing self-describing record before applying the
+    /// supplied values.
     ///
     /// OTP source: `erts/emulator/beam/erl_record.c`
     ///   `erl_create_local_native_record` / `erl_update_native_record`;
@@ -1019,11 +989,12 @@ pub enum Instruction {
         b: Register,
     },
 
-    /// `test_heap {heap_need, live}` -- heap allocation hint; no-op at IR level.
+    /// `test_heap {heap_need, live}` -- heap allocation and root-liveness hint.
     ///
-    /// BEAM uses this to pre-allocate heap space before tuple/list construction.
-    /// At DREAM v0.2 the GC is stop-the-world; no pre-allocation is needed and
-    /// this instruction is a no-op in the interpreter.
+    /// BEAM uses this to ensure space before tuple or list construction. DREAM
+    /// currently records `live` for the next collection but does not use
+    /// `heap_need` to trigger or size one; that compatibility gap is tracked in
+    /// `docs/process/backlog.md`.
     TestHeap {
         /// Words of heap required.
         heap_need: u32,
@@ -1093,10 +1064,6 @@ pub enum Instruction {
     /// message is delivered (via `ProcessTable::send`) the process is woken
     /// and jumps to `start` (the top of the receive loop).
     ///
-    /// At v0.2 `Wait` returns `InterpError::WaitingForMessage { resume: start }`
-    /// from the dispatch loop so the scheduler can park the process and resume
-    /// it at the correct instruction offset.
-    ///
     /// OTP reference: `msg_instrs.tab` `wait/1`.
     Wait {
         /// Jump target when a message arrives (the `LoopRec` instruction).
@@ -1104,7 +1071,7 @@ pub enum Instruction {
     },
 
     // -----------------------------------------------------------------------
-    // v0.4 A1a opcodes
+    // Control flow, exceptions, and receive timers
     // -----------------------------------------------------------------------
     /// `jump {label}` -- unconditional branch.
     ///
@@ -1286,7 +1253,8 @@ pub enum Instruction {
     Trim {
         /// Number of Y-register slots to discard.
         words: u16,
-        /// Remaining live Y-register count (GC hint; unused at v0.4).
+        /// Remaining live Y-register count. The current interpreter carries
+        /// this field but does not consult it when trimming.
         remaining: u16,
     },
 
@@ -1296,8 +1264,8 @@ pub enum Instruction {
     /// then overwrites the fields at the given 1-based `offsets` with the
     /// corresponding values. The result is stored in `dst`.
     ///
-    /// `hint` is the compiler's copy-vs-reuse hint (`copy` or `reuse`); DREAM
-    /// always copies (GC handles the allocation; no in-place mutation at v0.4).
+    /// `hint` is the compiler's copy-vs-reuse hint (`copy` or `reuse`); the
+    /// current lowering discards it and the interpreter always copies.
     ///
     /// OTP source: `erts/emulator/beam/emu/instrs.tab`
     /// `i_update_record_copy/5` and `i_update_record_in_place/5`.
@@ -1319,11 +1287,10 @@ pub enum Instruction {
     /// the `timeout` opcode that follows fires and execution continues past
     /// the receive block.
     ///
-    /// At v0.4 the timer-wheel is not yet wired. DREAM returns
-    /// `InterpError::WaitingForMessage` if the mailbox is empty (same as
-    /// `wait`); the actual timeout path fires when the scheduler eventually
-    /// delivers a tick. The `timeout` opcode that follows is handled as a
-    /// no-op (fall-through) once execution resumes.
+    /// Zero falls through immediately, `infinity` parks without a timer, and a
+    /// positive value asks the scheduler to arm a receive-after deadline. The
+    /// scheduler resumes at `start` for a message or at the following
+    /// [`Instruction::Timeout`] when the deadline expires.
     ///
     /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
     /// `wait_timeout_unlocked_int/2`, `wait_timeout_locked_src/2`.
@@ -1346,7 +1313,7 @@ pub enum Instruction {
     Timeout,
 
     // -----------------------------------------------------------------------
-    // v0.4 A1b opcodes
+    // Additional guards and data operations
     // -----------------------------------------------------------------------
     /// `is_nonempty_list {fail, src}` -- type-test guard for non-empty lists.
     ///
@@ -1466,7 +1433,7 @@ pub enum Instruction {
     },
 
     // -----------------------------------------------------------------------
-    // v0.4 A1c opcodes
+    // Funs and dynamic calls
     // -----------------------------------------------------------------------
     /// `make_fun3 {lambda, dst, {list, env_operands}}` -- construct a closure.
     ///
@@ -1574,7 +1541,7 @@ pub enum Instruction {
     },
 
     // -----------------------------------------------------------------------
-    // v0.4 A1d opcodes
+    // Tuple guards and receive markers
     // -----------------------------------------------------------------------
     /// `test_arity {fail, src, arity}` -- tuple arity test guard.
     ///
@@ -1599,9 +1566,9 @@ pub enum Instruction {
     /// opaque handle in `dst`. The marker is used by the selective-receive
     /// optimisation to avoid re-scanning already-seen messages.
     ///
-    /// At v0.4 DREAM does not implement the marker optimisation; this
-    /// instruction writes nil into `dst` and is otherwise a no-op.  The
-    /// receive loop still works correctly via `loop_rec`/`wait`.
+    /// DREAM does not yet implement the marker optimization. Its interpreter
+    /// writes OTP's `undefined` no-marker sentinel to `dst`; ordinary
+    /// `loop_rec`/`wait` scanning remains correct.
     ///
     /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
     /// `recv_marker_reserve(Dst)`.
@@ -1617,7 +1584,7 @@ pub enum Instruction {
     /// message-queue save-pointer at the slot that was reserved before the
     /// reference was created.
     ///
-    /// At v0.4 this is a no-op.
+    /// This is currently a no-op because DREAM has no receive-marker cursor.
     ///
     /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
     /// `recv_marker_bind(Marker, Reference)`.
@@ -1633,7 +1600,7 @@ pub enum Instruction {
     /// Clears the receive marker associated with the reference in `ref`,
     /// allowing the slot to be reclaimed.
     ///
-    /// At v0.4 this is a no-op.
+    /// This is currently a no-op because DREAM has no receive-marker cursor.
     ///
     /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
     /// `recv_marker_clear(Reference)`.
@@ -1649,7 +1616,8 @@ pub enum Instruction {
     /// makes the next `loop_rec` start scanning from that position, skipping
     /// messages that arrived before the reference and cannot match `{ref, _}`.
     ///
-    /// At v0.4 this is a no-op (full queue scan at every `loop_rec`).
+    /// This is currently a no-op, so the next `loop_rec` scans from the
+    /// ordinary save position.
     ///
     /// OTP source: `erts/emulator/beam/emu/msg_instrs.tab`
     /// `recv_marker_use(Reference)`.
@@ -1668,15 +1636,11 @@ pub enum Instruction {
     /// - `no_fail`: the compiler guarantees `src` is a binary; no branch.
     /// - `resume`: reuse the existing match context (nop if context == dst).
     ///
-    /// At v0.4 binary match contexts are not yet implemented in
-    /// `dreamvm-term`; the dispatch arm returns
-    /// `InterpError::UnsupportedInstruction`.
-    ///
     /// OTP source: `erts/emulator/beam/emu/ops.tab` `bs_start_match4`.
     BsStartMatch4 {
         /// Failure label (or `Label::NO_FAIL` for `no_fail`/`resume` hints).
         fail: Label,
-        /// Number of live X-registers (GC hint; unused at v0.4).
+        /// Number of live X-registers for collection at this point.
         live: u32,
         /// Source operand (the binary or existing match context).
         src: Operand,
@@ -1689,9 +1653,6 @@ pub enum Instruction {
     /// Constructs a binary from the unconsumed bytes of the match context
     /// in `src` and stores it in `dst`.  `live` is a GC live-register hint.
     ///
-    /// At v0.4 binary match contexts are not yet implemented; the dispatch
-    /// arm returns `InterpError::UnsupportedInstruction`.
-    ///
     /// OTP source: `erts/emulator/beam/emu/bs_instrs.tab`
     /// `i_bs_get_tail.execute(Dst)`.
     BsGetTail {
@@ -1699,7 +1660,7 @@ pub enum Instruction {
         src: Operand,
         /// Destination register for the tail binary.
         dst: Register,
-        /// Live X-register count (GC hint; unused at v0.4).
+        /// Live X-register count for collection at this point.
         live: u32,
     },
 
@@ -2009,7 +1970,7 @@ pub enum Instruction {
     /// The OTP UTF segment matcher (`<<C/utf8, _/binary>>`). `bs_match`
     /// (OTP 25+) folds most binary matches into a command list, but the UTF
     /// segments are still emitted as standalone `bs_get_utf{8,16,32}`
-    /// opcodes (`unicode.beam` is the surface that drove iter 24).
+    /// opcodes.
     ///
     /// The genop is `bs_get_utf8 {Fail, Ms, Live, Flags, Dst}` (arity 5);
     /// the loader rewrites it to `i_bs_get_utf8 Ms Fail Dst` per
@@ -2193,7 +2154,7 @@ pub enum Instruction {
     BsInitWritable,
 
     // -----------------------------------------------------------------------
-    // v0.5 A3: float-arithmetic opcode family
+    // Float-arithmetic opcode family
     //
     // BEAM evaluates float expressions in a separate float-register bank. The
     // compiler emits `fconv`/`fmove` to load operands into float registers,
@@ -2338,7 +2299,7 @@ pub enum Instruction {
     },
 
     // -----------------------------------------------------------------------
-    // v0.4 G1 opcodes: missing type-tests + error raises needed by OTP stdlib
+    // Additional type tests and exception operations
     // -----------------------------------------------------------------------
     /// `is_ne_exact {fail, a, b}` -- not-equal-exact guard (BEAM `=/=`).
     ///
@@ -2509,7 +2470,8 @@ pub enum Instruction {
     /// Takes the saved raw stacktrace from `X[0]` and builds a proper
     /// `[{Mod,Fun,Arity,Loc}]` list from it.
     ///
-    /// At v0.4, returns nil `[]` (no real stacktrace support).
+    /// The interpreter materializes caught stacktraces at the exception
+    /// boundary, so this marker preserves the value already in `X[0]`.
     ///
     /// OTP source: opcode 153.
     BuildStacktrace,
@@ -2519,8 +2481,7 @@ pub enum Instruction {
     ///
     /// `is_bitstring {fail, src}` -- bitstring (binary or sub-binary) test.
     ///
-    /// Branches to `fail` if `src` is not a bitstring. At v0.4, treated as
-    /// equivalent to `is_binary` (no sub-binary support).
+    /// Branches to `fail` if `src` is neither a binary nor a sub-binary.
     ///
     /// OTP source: opcode 122.
     IsBitstring {
@@ -2936,11 +2897,10 @@ pub struct DreamModule {
     /// Sparse `(instruction offset, operand role) -> proven type fact`, built
     /// from the `.beam`'s `Type` chunk during lowering. Empty when the module
     /// carries no JIT-actionable typed operands (`+no_type_opt`, hand-synthesised
-    /// modules, or operands the compiler could not narrow). A PURE OVERLAY: the
-    /// lowered instruction stream is byte-identical whether or not this table is
-    /// populated. Read by the type-specialising JIT (Step 2) to elide tag guards,
-    /// overflow tests, and `is_integer` checks the compiler already proved. See
-    /// [`OperandTypeFacts`] and `docs/perf/ideal/type-chunk-plumbing.md`.
+    /// modules, or operands the compiler could not narrow). This is a side
+    /// table: populating it does not change the lowered instruction stream.
+    /// The JIT may use trusted facts to omit checks that the compiler already
+    /// proved. See [`OperandTypeFacts`].
     pub operand_type_facts: OperandTypeFacts,
     /// Lazily-built `(name, arity) -> entry_ip` resolution map.
     ///
@@ -3475,7 +3435,7 @@ impl DreamModule {
     ///   bytecode; signals a lowering bug).
     ///
     /// Used by the stacktrace capture path in `dreamvm-interp` at exception
-    /// raise time (G2-main post-mortem #I).
+    /// raise time.
     ///
     /// OTP equivalent: `erts_lookup_function_info` in
     /// `erts/emulator/beam/beam_common.c` which walks the code index to map a
@@ -3711,8 +3671,8 @@ pub use dreamvm_term::BifResolver;
 /// Errors produced during IR lowering.
 #[derive(Debug, thiserror::Error)]
 pub enum IrError {
-    /// An opcode not supported in v0.1 was encountered.
-    #[error("unsupported opcode in v0.1: {0:?}")]
+    /// An opcode with no complete DREAM lowering was encountered.
+    #[error("unsupported opcode: {0:?}")]
     UnsupportedOpcode(erly_beam_disasm::Opcode),
 
     /// An operand had the wrong shape for its opcode.
@@ -3956,7 +3916,8 @@ mod tests {
     // LabelOffsets is the dense-array replacement for the prior
     // `HashMap<Label, usize>`. These pin the API surface every interpreter
     // call site relies on (get/contains_key/iter/insert/from_iter) so the
-    // swap is behaviour-preserving (A3 dispatch optimization).
+    // The dense representation must preserve the map-like API every dispatch
+    // site relies on.
 
     #[test]
     fn insert_then_get_returns_offset() {

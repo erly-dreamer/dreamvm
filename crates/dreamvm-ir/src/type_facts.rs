@@ -1,34 +1,27 @@
 //! Compiler-proven operand types, carried from the BEAM `Type` chunk to the
 //! JIT as a sparse per-module side table.
 //!
-//! OTP 25+ `.beam` files carry a `Type` chunk: the compiler's proven per-operand
-//! types (primary kind + numeric range), which `beam_validator` checks at
-//! compile time and BeamAsm then TRUSTS to elide tag guards and overflow tests.
-//! `erly-beam-disasm` decodes those into [`erly_beam_disasm::BeamType`] on the
-//! `z=5` typed-register operands; `dreamvm-ir` lowering STRIPS the annotation
-//! from the produced [`crate::Operand`] stream (keeping it byte-identical) and
-//! deposits a reduced, JIT-actionable projection HERE instead.
+//! OTP `.beam` files can carry a `Type` chunk with compiler-proven operand kinds
+//! and numeric ranges. `erly-beam-disasm` exposes those annotations on typed
+//! register operands. DREAM keeps its ordinary [`crate::Operand`] stream
+//! unchanged and stores the useful projection in this sparse side table.
 //!
-//! This is the side table from Step 1 of the type-chunk plumbing
-//! (`docs/perf/ideal/type-chunk-plumbing.md`): a populated, tested table keyed
-//! by `(ip, role)`. Step 2 added the version-TRUST gate (the table is populated
-//! in `lower` only for Type-chunk versions DREAM trusts -- see
-//! `lower::type_chunk_version_trusted`) and its first consumer, the JIT
-//! `IsInteger` elision (`compiler.rs`, plumbing Step 2a). The tag-guard and
-//! overflow-check consumers (Step 2b/2c) are DEFERRED: they measured a null on
-//! every admitted workload because DREAM's unboxed lattice already elides those
-//! guards on the hot integer paths (`docs/perf/runs/type-chunk-step2-2026-07-11.md`).
+//! Lowering populates the table only for Type-chunk versions whose semantics
+//! DREAM recognizes. The JIT currently consumes integer facts to avoid a
+//! redundant `is_integer` check. Other possible uses should be added only with
+//! a concrete consumer and measurement.
 //!
 //! ## Trust posture
 //!
-//! The facts the JIT will consume are all VALUE-affecting, never
+//! The facts the JIT consumes are value-affecting, never
 //! memory-safety-affecting (eliding a fixnum tag guard turns into an in-bounds
 //! `sshr`, a wrong VALUE if the fact lied, never an out-of-bounds access). Under
 //! DREAM's single-tenant per-crate-tier trust model the `.beam` came from the
 //! user's own `erlc` (which ran `beam_validator`), so the facts are trusted
-//! exactly as OTP's own loader trusts them. erly already performs OTP's
-//! STRUCTURAL load-time validation (unknown-version rejection, entry-0-ANY
-//! sentinel for v3/v4). See section 3 of the design doc.
+//! exactly as OTP's own loader trusts them. Erly performs the corresponding
+//! structural load-time validation before this projection is built. An absent
+//! or unrecognized version produces an empty table and leaves runtime guards in
+//! place.
 
 use erly_beam_disasm::{BeamType, BeamTypeBound, BeamTypeKind};
 use rustc_hash::FxHashMap;
@@ -53,7 +46,7 @@ pub enum OperandRole {
     Dst,
 }
 
-/// One end of a proven numeric range, preserved INDEPENDENTLY of the other.
+/// One end of a proven numeric range, preserved independently of the other.
 ///
 /// The BEAM `Type` chunk expresses half-open ranges (`1..`, `..=255`) which the
 /// JIT consumes asymmetrically: the LOW bound alone seeds the unboxed lattice
@@ -73,11 +66,8 @@ pub enum FactBound {
 
 /// The JIT-actionable projection of a proven operand type's primary kind.
 ///
-/// Deliberately reduced to the categories a JIT consumer acts on today; the
-/// full [`BeamType::kinds`] set (tuple / map / atom / ...) is not carried
-/// because no Step-1/Step-2 consumer reads it (single-kind non-numeric
-/// type-test elision -- `is_tuple` / `is_atom` -- is a documented future lever,
-/// added to [`project_fact`] when its consumer lands).
+/// Deliberately reduced to the categories a current JIT consumer acts on. The
+/// full [`BeamType::kinds`] set is not copied into the IR without a consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TypeFactKind {
     /// Proven integer whose numeric range is finite AND fully inside the fixnum
@@ -107,9 +97,8 @@ pub struct OperandTypeFact {
 }
 
 impl OperandTypeFact {
-    /// Whether this operand is a PROVEN integer (small or wide). Statically
-    /// satisfies `is_integer`, so a JIT `IsInteger` test on it is redundant --
-    /// the elision Step 2a performs, mirroring the compile-time `Literal` arm.
+    /// Whether this operand is proven to be an integer, small or wide.
+    /// A JIT `IsInteger` test on such an operand is redundant.
     #[inline]
     pub fn proves_integer(&self) -> bool {
         matches!(
@@ -134,8 +123,8 @@ pub struct OperandFactKey {
 /// Mirrors [`crate::LineMap`]: built during the single forward lowering pass,
 /// keyed by instruction offset, empty when the module carries no JIT-actionable
 /// typed operands (hand-synthesised modules, `+no_type_opt` builds, or `.beam`s
-/// whose operands the compiler could not narrow). A future JIT consumer looks a
-/// fact up by `(ip, role)` while iterating the instruction stream.
+/// whose operands the compiler could not narrow). A JIT consumer looks a fact
+/// up by `(ip, role)` while iterating the instruction stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OperandTypeFacts {
     facts: FxHashMap<OperandFactKey, OperandTypeFact>,
@@ -158,9 +147,8 @@ impl OperandTypeFacts {
 
     /// Look up the proven type fact for the operand at `(ip, role)`.
     ///
-    /// The consumer-facing entry point (what Step 2's JIT calls): `ip` is the
-    /// absolute offset into [`crate::DreamModule::instructions`] the emitter
-    /// already holds.
+    /// `ip` is the absolute offset into
+    /// [`crate::DreamModule::instructions`] already held by the emitter.
     #[inline]
     pub fn get(&self, ip: usize, role: OperandRole) -> Option<OperandTypeFact> {
         self.facts
@@ -183,14 +171,12 @@ impl OperandTypeFacts {
 }
 
 /// Project an `erly` [`BeamType`] onto a JIT-actionable [`OperandTypeFact`], or
-/// `None` when the type is not something a Step-1/Step-2 consumer acts on.
+/// `None` when no current JIT path acts on the type.
 ///
 /// Only a SINGLE-kind numeric type is actionable: a union (`integer | float`,
 /// i.e. OTP's `t_number`) cannot be assumed fixnum NOR float by the JIT's
 /// specialised paths, and the multi-kind "any" sentinel is never actionable.
-/// Non-numeric single kinds (tuple / atom / map / ...) are a documented future
-/// lever (single-kind type-test elision) with no Step-1 consumer, so they
-/// project to `None` today.
+/// Non-numeric single kinds have no current consumer and project to `None`.
 pub fn project_fact(typ: &BeamType) -> Option<OperandTypeFact> {
     // Actionable iff exactly one primary kind. `[kind]` binds only a 1-element
     // slice.

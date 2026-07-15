@@ -32,8 +32,8 @@ use crate::{
 /// [`IrError::UnknownBif`]. The canonical implementor is
 /// `dreamvm_bif_erlang::BifTable`.
 ///
-/// Returns [`IrError::UnsupportedOpcode`] for any opcode outside the v0.1
-/// set. Returns [`IrError::OperandMismatch`] when an opcode's operand list
+/// Returns [`IrError::UnsupportedOpcode`] for an opcode with no complete
+/// DREAM lowering. Returns [`IrError::OperandMismatch`] when an operand list
 /// has the wrong shape (wrong count, wrong tag, out-of-range value).
 /// Returns [`IrError::LabelOutOfRange`] if any instruction refers to a
 /// label that was not defined in the module.
@@ -42,18 +42,16 @@ pub fn lower(
     atom_table: &impl AtomLowerer,
     bif_resolver: &impl BifResolver,
 ) -> Result<DreamModule, IrError> {
-    // C4 copying-collector flip (design section 5): a module's literal cons
-    // chains are owned by the `DreamModule` (a long-lived Rust structure no
-    // process GC traces), so they MUST be the immortal off-heap `Box`-RAII form,
-    // NOT a process's collectable young `Region`. Lowering can run INSIDE a
+    // A module's literal cons chains are owned by the `DreamModule`, which no
+    // process collector traces, so they must use the off-heap RAII form rather
+    // than a process's collectable young region. Lowering can run inside a
     // process slot (an autoload triggered mid-execution -- code_server's
     // `code:load_binary` runs in the code_server process), which installs that
     // process's arena as `current_arena`; without this guard a literal `[X|Y]`
     // would bump the running process's region and be reclaimed by its next
-    // collection, leaving the module's literal table dangling (the boot /
-    // beam_lib / code-loading differential UAF). The scope forces every
-    // `Term::cons` below into the immortal form and restores the prior arena on
-    // return. Inert with the flip OFF (the arena is not consulted).
+    // collection, leaving the module's literal table dangling. The scope forces
+    // every `Term::cons` below into the off-heap form and restores the prior
+    // arena on return. It is inert when the arena feature is disabled.
     let _off_heap = dreamvm_term::OffHeapScope::enter();
 
     let name: AtomIndex = atom_table.try_lower_atom(&module.name)?;
@@ -290,13 +288,12 @@ pub fn lower(
     let (select_val_index_slots, select_val_indices) =
         crate::build_select_val_indices(&instructions);
 
-    // Version-trust gate (`docs/perf/ideal/type-chunk-plumbing.md` section 3):
-    // the JIT TRUSTS these compiler-proven operand types to elide runtime tag /
+    // The JIT trusts these compiler-proven operand types to elide runtime tag /
     // overflow guards, so DREAM keeps facts only from Type-chunk versions whose
     // semantics it knows. OTP structurally validates and trusts v3/v4 but
     // discards v2 wholesale (`init_fallback_type_table`); an unknown/absent
     // version -- or the `DREAM_JIT_NO_TYPE_FACTS` kill-switch -- degrades to an
-    // EMPTY table. Gating here, at the table's sole producer, makes "trusted"
+    // empty table. Gating here, at the table's sole producer, makes "trusted"
     // a structural invariant: every downstream JIT consumer sees only facts it
     // may trust, with no per-consumer version check, and an untrusted module is
     // byte-identical to one with no `Type` chunk (guards do their job).
@@ -326,7 +323,7 @@ pub fn lower(
 }
 
 /// Whether the compiler-proven operand types decoded from a `Type` chunk of
-/// this `version` may be TRUSTED for JIT guard/overflow elision.
+/// this `version` may be used for JIT guard and overflow elision.
 ///
 /// Mirrors OTP's own posture: OTP structurally validates and trusts the v3
 /// (OTP 27/28) and v4 (OTP 29) chunk formats, but discards the older v2 (OTP
@@ -338,9 +335,8 @@ pub fn lower(
 /// wrong elision.
 ///
 /// `DREAM_JIT_NO_TYPE_FACTS` (any value) forces the untrusted path regardless
-/// of version -- a kill-switch for this trust-based optimization, and the A/B
-/// lever the Step 2 measurement runs use to isolate the facts' effect on one
-/// binary. Read once per module load (a cold path), not per operand.
+/// of version. This provides a diagnostic and measurement control. It is read
+/// once per module load, not per operand.
 fn type_chunk_version_trusted(version: Option<u32>) -> bool {
     if std::env::var_os("DREAM_JIT_NO_TYPE_FACTS").is_some() {
         return false;
@@ -705,12 +701,13 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
-        // allocate_heap/3 -- treat as Allocate; ignore heap_need (arg 1)
+        // allocate_heap/3 -- currently represented as Allocate. Validate the
+        // heap-need operand even though the IR does not yet retain it.
         // ------------------------------------------------------------------
         "allocate_heap" => {
             expect_arg_count(op, args, 3)?;
             let stack_need = require_u_as_u16(op, args, 0, "stack_need")?;
-            // arg 1 is heap_need; irrelevant at IR level (GC handles it).
+            let _heap_need = require_u_or_alloc_words(op, args, 1, "heap_need")?;
             let live = require_u_as_u16(op, args, 2, "live")?;
             out.push(Instruction::Allocate { stack_need, live });
         }
@@ -991,7 +988,7 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
-        // Float-arithmetic family (v0.5 A3).
+        // Float-arithmetic family.
         //
         // OTP genop: fmove/2 (96), fconv/2 (97), fadd/4 (98), fsub/4 (99),
         // fmul/4 (100), fdiv/4 (101), fnegate/3 (102).
@@ -1196,10 +1193,7 @@ fn lower_instruction_into(
         // ------------------------------------------------------------------
         // is_any_native_record/2 -- OTP-29 native-record guard (opcode 186).
         //
-        // Checks whether `src` is a native record. DREAM has no native
-        // records so this always fails (branches to `fail`). The arm is
-        // needed so that modules compiled with OTP 29+ (e.g. io_lib.beam,
-        // logger_formatter.beam) can be loaded without a lowering error.
+        // Checks whether `src` is a native record.
         // ------------------------------------------------------------------
         "is_any_native_record" => {
             expect_arg_count(op, args, 2)?;
@@ -1212,7 +1206,6 @@ fn lower_instruction_into(
         // is_native_record/4 -- OTP-29 named native-record type-test (opcode 187).
         //
         // Checks whether `rec` is the native record `name` from `module`.
-        // DREAM has no native records so this always branches to `fail`.
         // Operands: Lbl Rec Module Name
         // ------------------------------------------------------------------
         "is_native_record" => {
@@ -1281,7 +1274,6 @@ fn lower_instruction_into(
         // (opcode 190).
         //
         // Checks export visibility of a native record's fields.
-        // DREAM has no native records so this always branches to `fail`.
         // Operands: Lbl Rec Scope
         // ------------------------------------------------------------------
         "is_record_accessible" => {
@@ -1330,19 +1322,9 @@ fn lower_instruction_into(
         //         for externally-exported records.
         // Src  -- nil for fresh creation; X/Y register for update-copy.
         // Dst  -- destination X/Y register for the resulting record.
-        // Live -- number of live X-registers (consumed for shape; DREAM's GC
-        //         does not use it because `put_record` never executes).
+        // Live -- number of live X-registers (validated for bytecode shape;
+        //         the current IR does not retain it).
         // list -- alternating [field_atom, value, ...] pairs in field order.
-        //
-        // DREAM has no native-record representation.  The lowered instruction
-        // raises `error:badrecord` if reached (unreachable in practice because
-        // every `put_record` is guarded by `is_native_record`, which DREAM
-        // always branches away from).  The arm exists solely so that OTP-29+
-        // compiled modules load without an `UnsupportedOpcode` error.
-        //
-        // Full implementation: per-VM `ErtsRecordEntry` table + new
-        // `Repr::NativeRecord` in dreamvm-term + module-load registration.
-        // Tracked in the opcode coverage audit (opcode 189, P3).
         //
         // OTP source: `lib/compiler/src/genop.tab` opcode 189;
         //   `erts/emulator/beam/erl_record.c`.
@@ -1353,9 +1335,8 @@ fn lower_instruction_into(
             let id = lower_operand(op, args, 1, "id", atom_table)?;
             let src = lower_operand(op, args, 2, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 3, "dst")?;
-            // arg 4: U(live) -- number of live X-registers for GC; consumed
-            // for shape validation; not stored (DREAM never executes this).
-            let _ = args.get(4);
+            // arg 4: U(live) -- validated but not retained by the current IR.
+            let _live = require_u(op, args, 4, "live")?;
             // arg 5: {list, [field_atom, val, field_atom, val, ...]}
             let raw_list = get_arg(op, args, 5, "updates")?;
             let items = match raw_list {
@@ -1406,15 +1387,15 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
-        // test_heap/2 -- heap pre-allocation hint; no-op at IR level.
+        // test_heap/2 -- heap pre-allocation and live-root hint.
         //
         // Operands: heap_need, live
         //
         // In OTP 28+ the first operand may be an AllocList instead of a
         // plain U(n). An AllocList encodes typed allocations (words, floats,
-        // funs). For our no-op implementation, sum all word-kind entries to
-        // get the total heap_need; DREAM's GC does not pre-allocate so the
-        // value is informational only.
+        // funs). Sum all word-kind entries to get the total heap_need. The IR
+        // retains both fields; the current interpreter uses `live` but does not
+        // yet enforce `heap_need`.
         // ------------------------------------------------------------------
         "test_heap" => {
             expect_arg_count(op, args, 2)?;
@@ -1542,7 +1523,7 @@ fn lower_instruction_into(
         }
 
         // ==================================================================
-        // v0.4 A1a opcodes
+        // Control flow, exceptions, and receive timers
         // ==================================================================
 
         // ------------------------------------------------------------------
@@ -1697,7 +1678,7 @@ fn lower_instruction_into(
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 2, "dst")?;
-            // arg 3 is `live` (GC hint; unused at v0.4)
+            let _live = require_u(op, args, 3, "live")?;
             let pairs = lower_map_pair_list(op, args, 4, atom_table)?;
             out.push(Instruction::PutMapAssoc {
                 fail,
@@ -1724,7 +1705,7 @@ fn lower_instruction_into(
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 2, "dst")?;
-            // arg 3 is `live` (GC hint; unused at v0.4)
+            let _live = require_u(op, args, 3, "live")?;
             let pairs = lower_map_pair_list(op, args, 4, atom_table)?;
             out.push(Instruction::PutMapExact {
                 fail,
@@ -1855,7 +1836,9 @@ fn lower_instruction_into(
                     reason: format!("expected 5 operands for update_record, got {}", args.len()),
                 });
             }
-            // arg 0: hint atom (copy | reuse) -- ignored at v0.4, always copy.
+            // The current runtime always copies, but the bytecode operand must
+            // still have the compiler's atom shape (`copy` or `reuse`).
+            let _hint = require_atom(op, args, 0, "hint")?;
             let size = require_u(op, args, 1, "size")?;
             let src = lower_operand(op, args, 2, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 3, "dst")?;
@@ -1923,7 +1906,7 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
-        // timeout/0 -- receive-timeout expiry marker; no-op at v0.4.
+        // timeout/0 -- receive-timeout expiry marker.
         //
         // OTP source: erts/emulator/beam/emu/msg_instrs.tab timeout/0.
         // ------------------------------------------------------------------
@@ -1933,7 +1916,7 @@ fn lower_instruction_into(
         }
 
         // ==================================================================
-        // v0.4 A1b opcodes
+        // Additional guards and data operations
         // ==================================================================
 
         // ------------------------------------------------------------------
@@ -2189,7 +2172,7 @@ fn lower_instruction_into(
         }
 
         // ==================================================================
-        // v0.4 A1d opcodes
+        // Tuple guards and receive markers
         // ==================================================================
 
         // ------------------------------------------------------------------
@@ -2218,8 +2201,8 @@ fn lower_instruction_into(
         // OTP source: erts/emulator/beam/emu/msg_instrs.tab
         // recv_marker_reserve(Dst) { $Dst = erts_msgq_recv_marker_insert(c_p); }
         //
-        // At v0.4 the marker optimisation is not implemented; this is a no-op
-        // that writes nil into Dst so the slot is initialised.
+        // The marker optimization is not implemented. The interpreter stores
+        // OTP's `undefined` no-marker sentinel in Dst.
         // ------------------------------------------------------------------
         "recv_marker_reserve" => {
             expect_arg_count(op, args, 1)?;
@@ -2235,7 +2218,7 @@ fn lower_instruction_into(
         // OTP source: erts/emulator/beam/emu/msg_instrs.tab
         // recv_marker_bind(Marker, Reference) { erts_msgq_recv_marker_bind(...); }
         //
-        // At v0.4 this is a no-op.
+        // Currently a no-op because DREAM has no receive-marker cursor.
         // ------------------------------------------------------------------
         "recv_marker_bind" => {
             expect_arg_count(op, args, 2)?;
@@ -2252,7 +2235,7 @@ fn lower_instruction_into(
         // OTP source: erts/emulator/beam/emu/msg_instrs.tab
         // recv_marker_clear(Reference) { erts_msgq_recv_marker_clear(...); }
         //
-        // At v0.4 this is a no-op.
+        // Currently a no-op because DREAM has no receive-marker cursor.
         // ------------------------------------------------------------------
         "recv_marker_clear" => {
             expect_arg_count(op, args, 1)?;
@@ -2268,7 +2251,7 @@ fn lower_instruction_into(
         // OTP source: erts/emulator/beam/emu/msg_instrs.tab
         // recv_marker_use(Reference) { erts_msgq_recv_marker_set_save(...); }
         //
-        // At v0.4 this is a no-op.
+        // Currently a no-op because DREAM has no receive-marker cursor.
         // ------------------------------------------------------------------
         "recv_marker_use" => {
             expect_arg_count(op, args, 1)?;
@@ -2780,7 +2763,7 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
-        // G1 opcodes: type-test extensions needed by OTP stdlib modules.
+        // Additional type tests and exception operations.
         // ------------------------------------------------------------------
 
         // is_ne_exact/3 -- branches to fail if a =:= b.
@@ -2887,7 +2870,6 @@ fn lower_instruction_into(
         }
 
         // is_bitstring/2 -- bitstring (binary or sub-binary).
-        // At v0.4, treated as equivalent to is_binary.
         // OTP source: opcode 122 (compiler-level name), opcode 129 (genop name
         // `is_bitstr` -- the older raw genop spelling still present in
         // `genop.tab`; emitted by some Elixir modules including
@@ -2922,22 +2904,18 @@ fn lower_instruction_into(
         }
 
         // nif_start/0 -- compile-time marker for functions whose body is a
-        // NIF stub. DREAM doesn't load NIFs and the affected modules
-        // (`prim_file`, `prim_tty`, ...) are intercepted at the BIF level, so
-        // the marker is a no-op at runtime. OTP opcode 179.
+        // NIF stub. The post-pass rewrites this marker when the function has a
+        // registered native BIF; otherwise the compiler stub remains active.
+        // OTP opcode 179.
         "nif_start" => {
             expect_arg_count(op, args, 0)?;
             out.push(Instruction::NifStart);
         }
 
         // on_load/0 -- compile-time marker for the `-on_load(F/0).` callback.
-        // C BEAM records the function so `code_server` can call it after the
-        // module loads (one-time setup like loading a NIF stub or seeding a
-        // persistent_term). DREAM's `finish_after_on_load/2` is a stub
-        // returning `ok`, and the affected modules' user-visible surface is
-        // intercepted natively at the BIF layer (`crypto:supports/0` etc.),
-        // so the on_load body's side effects are supplied elsewhere. The
-        // marker is a no-op at runtime. OTP opcode 149.
+        // The code server records the containing function and the scheduler
+        // runs it while the module is staged. The marker itself has no dispatch
+        // effect. OTP opcode 149.
         "on_load" => {
             expect_arg_count(op, args, 0)?;
             out.push(Instruction::OnLoad);
