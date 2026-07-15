@@ -33,14 +33,14 @@ this without prompting.
 References:
 
 - `~/github/erlang/rebar3/`:
-  - `apps/rebar/src/rebar_config.erl` -- canonical
+  - `apps/rebar/src/rebar_config.erl`: canonical
     consume_lock_file shape (the Erlang side reads its own
     output)
   - rebar.lock format documented in rebar3 docs:
     `{LockVsn :: string(), [DepEntry]}` plus optional
     `[{pkg_hash, [...]}, {pkg_hash_ext, [...]}]` second term
 - `~/github/elixir-lang/elixir/`:
-  - `lib/mix/lib/mix/dep/lock.ex` -- canonical write_lock
+  - `lib/mix/lib/mix/dep/lock.ex`: canonical write_lock
     shape (the Elixir side reads its own output)
   - mix.lock is an Elixir map literal using keyword-list
     syntax: `%{ "name": Tuple, ... }` (note `:` separator, not
@@ -59,7 +59,7 @@ References:
 ### Crate-wide shape
 
 ```text
-// Two entry points -- one per format. Both produce a Lockfile.
+// Two entry points, one per format. Both produce a Lockfile.
 pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError>;
 pub fn parse_mix_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError>;
 
@@ -123,7 +123,7 @@ pub enum PackageSource {
         reference: String,
         /// Optional sub-directory within the cloned repo
         /// (rebar3 `git_subdir`; mix has no analogue at
-        /// v0.1 -- subdirectories surface as None).
+        /// v0.1: subdirectories surface as None).
         sub_dir: Option<String>,
     },
     /// A source kind we recognise the tag of but do not
@@ -217,7 +217,7 @@ pub enum LockfileError {
 ### Out of domain
 
 - **Resolving deps to disk paths.** `_build/` resolution,
-  hex cache lookup, git checkout location -- all subprocess /
+  hex cache lookup, git checkout location. All subprocess /
   filesystem work outside this crate's mandate.
 - **Checksum verification.** Cryptographic verification
   against downloaded artefacts is a separate concern;
@@ -235,8 +235,9 @@ pub enum LockfileError {
   mix.lock surface as `Unrecognised { tag: "path", .. }`
   at v0.1. *Engineering reason:* relative-path
   resolution against the lockfile's parent directory is
-  filesystem work; the typed `Path { absolute: PathBuf }`
-  variant lands when a caller needs it.
+  filesystem work; the path string is preserved in the
+  `payload` field. A typed `Path` variant earns its place
+  when a caller needs structured access to the path.
 - **Mix `:hex` build-tools shape.** The `[:mix]` /
   `[:rebar3]` build-tools list in mix entries is parsed
   and stored in `PackageSource::Hex::build_tools` as a
@@ -312,7 +313,7 @@ never panics).
   with hand-constructed source bytes; per-error-variant tests.
 - **`tests/mix_lock.rs`** (17 tests): per-shape decode tests
   with hand-constructed source bytes; per-error-variant tests.
-- **`tests/realfixture.rs`** (5 tests): four committed lock
+- **`tests/realfixture.rs`** (5 tests): committed lock
   files, parsed and asserted per the DoD.
 - **No oracle.** Per ADR 0010, this crate is a typed
   projection over `erly-erl-term` / `erly-source`
