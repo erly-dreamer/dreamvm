@@ -96,8 +96,10 @@ loop.
   `Exit` (OTP's kill signal is the same `{'EXIT', From, Reason}` 3-tuple);
   peer lifecycle is delivered on the separate `NodeEvent` stream, not the
   mailbox, so there are no `NodeUp` / `NodeDown` arms.
-- `Node::monitor(from, target)`: allocates ref; remote wire-send
-  remains deferred to the monitor-registry work.
+- `Node::monitor(from, target)`: allocates ref, sends `MonitorP`
+  to the remote peer for a remote pid target, and records in the
+  monitor registry. Name targets resolve locally; an unresolvable
+  name fires an immediate `noproc` DOWN.
 - `Node::take_pending_events()` -- drain caller-facing lifecycle
   events (`PeerConnected`, `PeerDisconnected`,
   `InboundHandshakeFailed`).
@@ -158,8 +160,9 @@ intake and `AsyncAdapter::poll().await`.
 
 **Out-of-domain**:
 
-- TLS distribution (deferred until `erly-erldist-tls-tokio` adds
-  a production-grade async acceptor path).
+- TLS distribution. A different protocol on top of the plaintext
+  dist handshake; the TLS path composes `erly-erldist-tls-tokio`
+  and belongs in a TLS-aware node, not this crate.
 - Node-hosted capability clients (`Node::start_X`, ADR 0025) --
   these land in the genserver-tokio / supervisor-host-tokio
   buildout (Wave 7).
@@ -386,7 +389,7 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 - **Workload.** Long-running async node with steady-state
   inbound + outbound peers and continuous dist-protocol traffic.
   Tool-builder profile: a hosted BEAM cluster service, a
-  substrate under `erly-erpc-host-tokio`, or a a custom BEAM VM node
+  substrate under `erly-erpc-host-tokio`, or a custom BEAM VM node
   driving many peer tasks concurrently. Not a high-throughput
   message bus.
 - **Cold path.** `Node::start` involves a tokio-async EPMD
@@ -417,7 +420,7 @@ node's contract test at `crates/erly-node-blocking/tests/substrate.rs`.
 - **Benchmarks.** Deferred-with-trigger per ADR 0015.
   Trigger: a caller workload where per-message dispatch
   latency or per-peer task scheduling overhead becomes
-  visible (e.g. a a BYO-substrate runtime node driving tens of peers with
+  visible (  e.g. a BYO-substrate runtime node driving tens of peers with
   thousands of messages per second, or a
   `erly-erpc-host-tokio` deployment where latency measurements
   under load surface a bottleneck in the tokio drive path).
