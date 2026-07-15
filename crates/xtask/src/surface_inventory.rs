@@ -431,28 +431,7 @@ fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
         {
             continue;
         }
-        let name = m.ident.to_string();
-        let tier = doc_tier(&m.attrs).ok_or_else(|| {
-            format!(
-                "{}: SDK module `{name}` has no `Stability:` tier in its header.\n\
-                 Every author-facing module carries a tier (acceptance gate 4). Tiers: {}.",
-                path.display(),
-                TIERS.join(" | ")
-            )
-        })?;
-        let exported: Vec<RustItem> = mod_reexports(m)
-            .into_iter()
-            .map(|(origin, name)| RustItem {
-                name,
-                origin: sdk_origin(origin),
-            })
-            .collect();
-        // A trait and its derive macro intentionally share one author-facing
-        // name. The inventory counts names, not Rust namespaces; retain the
-        // runtime subsystem as owner when both are present.
-        let mut items = deduplicate_sdk_items(exported);
-        items.sort();
-        modules.push(SdkModule { name, tier, items });
+        collect_sdk_modules(m, &m.ident.to_string(), &path, &mut modules)?;
     }
 
     if modules.is_empty() {
@@ -464,6 +443,50 @@ fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
     enforce_prelude_is_owned(&modules, &prelude)?;
     enforce_no_internal_env_markers(&modules)?;
     Ok(SdkSurface { modules, prelude })
+}
+
+fn collect_sdk_modules(
+    module: &syn::ItemMod,
+    name: &str,
+    source: &Path,
+    modules: &mut Vec<SdkModule>,
+) -> Result<(), String> {
+    let tier = doc_tier(&module.attrs).ok_or_else(|| {
+        format!(
+            "{}: SDK module `{name}` has no `Stability:` tier in its header.\n\
+             Every author-facing module carries a tier (acceptance gate 4). Tiers: {}.",
+            source.display(),
+            TIERS.join(" | ")
+        )
+    })?;
+    let exported: Vec<RustItem> = mod_reexports(module)
+        .into_iter()
+        .map(|(origin, name)| RustItem {
+            name,
+            origin: sdk_origin(origin),
+        })
+        .collect();
+    let mut items = deduplicate_sdk_items(exported);
+    items.sort();
+    modules.push(SdkModule {
+        name: name.to_owned(),
+        tier,
+        items,
+    });
+
+    let Some((_, children)) = &module.content else {
+        return Ok(());
+    };
+    for child in children {
+        let syn::Item::Mod(child) = child else {
+            continue;
+        };
+        if !matches!(child.vis, syn::Visibility::Public(_)) || is_doc_hidden(&child.attrs) {
+            continue;
+        }
+        collect_sdk_modules(child, &format!("{name}::{}", child.ident), source, modules)?;
+    }
+    Ok(())
 }
 
 fn enforce_no_internal_env_markers(modules: &[SdkModule]) -> Result<(), String> {

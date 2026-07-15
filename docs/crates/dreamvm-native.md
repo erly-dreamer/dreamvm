@@ -187,13 +187,16 @@ resumes the working state before dispatch. Raw `Hibernate` services use
 `ServiceSpec::hibernating_gen_server`.
 
 Use `ProcessSpec` instead when the process is better expressed as an async,
-blocking-thread, or scheduler-fiber receive loop. Implement `GenServer` from
-the same `process` module when a service needs raw ETF terms, gen-call
-envelopes, or system messages; start it with `ServiceSpec::gen_server`.
+blocking-thread, or scheduler-fiber receive loop. Implement
+`process::raw::GenServer` when a service needs raw ETF terms or system
+messages; start it with `ServiceSpec::gen_server`. Raw calls carry a consuming,
+VM-bound `ReplyTo`, so delayed replies can move to another task without
+exposing OTP's reply-tag representation. Immediate and delayed replies both
+preserve the complete tag used by `gen_server:multi_call/4`.
 Registration is an explicit `.registered(name)` builder on `ProcessSpec`,
 `ServiceSpec`, or `ServiceStart`.
 When BEAM code must start that raw service through `dreamvm:spawn_native/2,3`,
-`register_native_gen_server!` adds its type to the executable's link-time
+`process::raw::register_native_gen_server!` adds its type to the executable's link-time
 registry. This is the raw counterpart to
 `register_native_typed_gen_server!`; ordinary Rust-started services do not
 need either registration macro.

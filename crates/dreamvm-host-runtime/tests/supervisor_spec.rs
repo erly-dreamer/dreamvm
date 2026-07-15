@@ -11,6 +11,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{
     AutoShutdown, Child, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec,
     RestartType, SchedulerRuntime, ServiceSpec, Shutdown, SpawnError, SpecError,
@@ -22,8 +23,6 @@ use dreamvm_nif::{Encode, TermBuilder};
 use dreamvm_process::ExitReason;
 use dreamvm_sched::Scheduler;
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::Atom;
 
 #[cfg(feature = "beam")]
@@ -62,11 +61,8 @@ impl GenServer for Worker {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        CallReply::Reply {
-            reply_term: EtfTerm::Atom(atom("alive")),
-            state,
-        }
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        call.reply(EtfTerm::Atom(atom("alive")), state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -92,11 +88,8 @@ impl GenServer for FailingWorker {
         }
     }
 
-    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        CallReply::Reply {
-            reply_term: EtfTerm::Nil,
-            state,
-        }
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        call.reply(EtfTerm::Nil, state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -129,18 +122,15 @@ impl GenServer for RestartWorker {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        if matches!(&envelope.request, EtfTerm::Atom(name) if name.as_str() == "stop") {
-            CallReply::Stop {
-                reply_term: EtfTerm::Atom(atom("ok")),
-                reason: EtfTerm::Atom(atom("normal")),
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        if matches!(&call.request, EtfTerm::Atom(name) if name.as_str() == "stop") {
+            call.stop(
+                EtfTerm::Atom(atom("ok")),
+                EtfTerm::Atom(atom("normal")),
                 state,
-            }
+            )
         } else {
-            CallReply::Reply {
-                reply_term: EtfTerm::Atom(atom("unknown_request")),
-                state,
-            }
+            call.reply(EtfTerm::Atom(atom("unknown_request")), state)
         }
     }
 

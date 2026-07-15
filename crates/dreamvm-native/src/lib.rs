@@ -504,8 +504,8 @@ pub mod process {
     //! reports a structured `native_init_decode_error` tuple when the argument
     //! does not decode as the constructor's input type.
     //!
-    //! A raw [`GenServer`] can opt into the same BEAM-started path with
-    //! [`register_native_gen_server!`]. Its ordinary [`GenServer::init`]
+    //! A raw [`raw::GenServer`] can opt into the same BEAM-started path with
+    //! [`raw::register_native_gen_server!`]. Its ordinary [`raw::GenServer::init`]
     //! callback receives the `InitArgs` term and controls the raw ETF reply
     //! protocol. Link-time registration is unnecessary when Rust starts the
     //! service through [`ServiceSpec::gen_server`].
@@ -515,14 +515,17 @@ pub mod process {
     //! program and [`Node::intern_atom`] for a name selected at runtime.
     //! [`AtomError`] and [`MfaParseError`] report fallible dynamic construction.
     //!
-    //! Implement [`GenServer`] when the callback must inspect raw ETF terms,
-    //! gen-call envelopes, or system messages, then use
-    //! [`ServiceSpec::gen_server`]. Implement [`Hibernate`] and use
+    //! Implement [`raw::GenServer`] when the callback must inspect raw ETF
+    //! terms or system messages, then use
+    //! [`ServiceSpec::gen_server`]. Implement [`raw::Hibernate`] and use
     //! [`ServiceSpec::hibernating_gen_server`] when its Rust state can be
     //! compacted while idle. Scheduler-level spawn functions are runtime
     //! implementation details and are not part of this SDK.
     pub use crate::fixed_atom::atom;
     pub use dreamvm_host_runtime::AtomTableError;
+    pub use dreamvm_host_runtime::HibernateAfter;
+    #[cfg(feature = "beam")]
+    pub use dreamvm_host_runtime::register_native_typed_gen_server;
     pub use dreamvm_host_runtime::{
         AsyncCtx, AutoShutdown, CallError, Child, ChildType, DetachedReplyError, ExitReason,
         ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node,
@@ -535,12 +538,7 @@ pub mod process {
         TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
     };
     #[cfg(feature = "beam")]
-    pub use dreamvm_host_runtime::{
-        CompileError, EvalError, NativeFiber, ResolveError, register_native_fiber,
-    };
-    pub use dreamvm_host_runtime::{Hibernate, HibernateAfter};
-    #[cfg(feature = "beam")]
-    pub use dreamvm_host_runtime::{register_native_gen_server, register_native_typed_gen_server};
+    pub use dreamvm_host_runtime::{CompileError, EvalError, ResolveError};
     // The fiber timeout is re-exported under a distinct name. The thread
     // context's channel-backed timeout also carries `Closed`, while a fiber
     // mailbox does not close.
@@ -548,12 +546,28 @@ pub mod process {
         CallError as FiberCallError, Deadline, EvalError as FiberEvalError, Fiber,
         RecvTimeout as FiberRecvTimeout, UnroutableDest as FiberUnroutableDest,
     };
-    pub use erly_etf::Term as EtfTerm;
-    pub use erly_genserver_core::{
-        CallReply, CastReply, ContinueReply, GenServer, InfoReply, SysReply, SystemMessage, Timeout,
-    };
-    pub use erly_node_substrate::GenCallEnvelope;
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
+
+    /// ETF-level services and native callback escape hatches.
+    ///
+    /// **Stability: experimental.**
+    ///
+    /// Prefer [`TypedGenServer`] for application protocols. This module is for
+    /// services that intentionally inspect raw BEAM terms or implement an open
+    /// wire protocol. [`raw::Call`] carries a consuming [`raw::ReplyTo`]
+    /// capability, so delayed replies do not expose OTP's reply-tag
+    /// representation.
+    pub mod raw {
+        pub use dreamvm_host_runtime::raw_gen_server::{
+            Call, CallReply, CastReply, ContinueReply, GenServer, Hibernate, InfoReply, ReplyError,
+            ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,
+        };
+        #[cfg(feature = "beam")]
+        pub use dreamvm_host_runtime::{
+            NativeFiber, register_native_fiber, register_native_gen_server,
+        };
+        pub use erly_etf::Term as EtfTerm;
+    }
 }
 
 #[cfg(feature = "beam")]

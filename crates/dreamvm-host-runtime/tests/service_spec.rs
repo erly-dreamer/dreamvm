@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
+#[cfg(feature = "beam")]
+use dreamvm_host_runtime::CallError;
+use dreamvm_host_runtime::raw_gen_server::{
+    Call, CallReply, CastReply, GenServer, Hibernate, InfoReply,
+};
 use dreamvm_host_runtime::{
     Child, HandleCall, HibernateAfter, NoMessage, PendingWorkLimit, PendingWorkLimits, RestartType,
     SchedulerRuntime, ServiceSpec, ServiceStart, SpawnError, SpecError, SupervisorChildStartError,
@@ -15,11 +20,11 @@ use dreamvm_host_runtime::{
     TypedHibernate, calls,
 };
 use dreamvm_messaging::Request;
+#[cfg(feature = "beam")]
+use dreamvm_nif::{Bytes, Resource, resource};
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::Atom;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -59,21 +64,31 @@ impl TypedGenServer for IdleService {
 
 struct RawService;
 
-impl GenServer for RawService {
-    type State = i64;
+#[cfg(feature = "beam")]
+struct UnadmittedReply;
 
-    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
-        match args {
-            EtfTerm::Integer(value) => Ok(i64::from(value)),
-            other => Err(other),
-        }
+#[cfg(feature = "beam")]
+#[resource(name = "raw_request_conversion_probe")]
+struct RequestResource;
+
+#[cfg(feature = "beam")]
+#[derive(Clone, Encode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+struct ResourceRequest {
+    resource: Resource<RequestResource>,
+}
+
+#[cfg(feature = "beam")]
+impl GenServer for UnadmittedReply {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
     }
 
-    fn handle_call(state: Self::State, _call: GenCallEnvelope) -> CallReply<Self::State> {
-        CallReply::Reply {
-            reply_term: EtfTerm::Integer(i32::try_from(state).expect("test state fits")),
-            state,
-        }
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        call.reply(EtfTerm::Atom(atom("reply_atom_beyond_cap")), state)
     }
 
     fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
@@ -85,7 +100,33 @@ impl GenServer for RawService {
     }
 }
 
-impl dreamvm_host_runtime::Hibernate for RawService {
+impl GenServer for RawService {
+    type State = i64;
+
+    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        match args {
+            EtfTerm::Integer(value) => Ok(i64::from(value)),
+            other => Err(other),
+        }
+    }
+
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        call.reply(
+            EtfTerm::Integer(i32::try_from(state).expect("test state fits")),
+            state,
+        )
+    }
+
+    fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _message: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+impl Hibernate for RawService {
     type Dormant = i64;
 
     fn hibernate(state: Self::State) -> Self::Dormant {
@@ -107,6 +148,68 @@ fn assert_init_reason(error: SpawnError, expected: &InitReason) {
         }
         other => panic!("expected InitFailed, got {other:?}"),
     }
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn raw_immediate_reply_atom_cap_exits_with_system_limit() {
+    const CAP: u32 = 5_000;
+    let scheduler = Scheduler::new(AtomTable::new(CAP), BifTable::new());
+    let mut suffix = 0u32;
+    while scheduler.atom_table().len() < CAP - 1 {
+        scheduler
+            .atom_table()
+            .intern(&format!("reply_cap_filler_{suffix}"))
+            .expect("fill atom table to its last slot");
+        suffix += 1;
+    }
+    let vm = SchedulerRuntime::spawn(scheduler);
+    let service = vm
+        .node()
+        .spawn_service_blocking(
+            ServiceSpec::gen_server::<UnadmittedReply>(EtfTerm::Nil)
+                .registered(atom("only_admitted_atom")),
+        )
+        .expect("the registration consumes the one atom-table slot");
+
+    let error = service
+        .call_blocking(Generation, TIMEOUT)
+        .expect_err("the unadmitted reply atom must stop the service");
+    let CallError::ServerDown(reason) = error else {
+        panic!("expected a visible server exit, got {error:?}");
+    };
+    assert_eq!(
+        reason.decode::<Atom>().expect("atom exit reason").as_str(),
+        "system_limit"
+    );
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn raw_unrepresentable_call_request_exits_instead_of_reaching_handle_info() {
+    let vm = runtime();
+    let service = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<RawService>(EtfTerm::Integer(0)))
+        .expect("start raw service");
+
+    let error = service
+        .call_blocking(
+            ResourceRequest {
+                resource: Resource::new(RequestResource),
+            },
+            TIMEOUT,
+        )
+        .expect_err("resources cannot cross the raw ETF callback boundary");
+    let CallError::ServerDown(reason) = error else {
+        panic!("expected a visible server exit, got {error:?}");
+    };
+    let (tag, detail): (Atom, Bytes) = reason.decode().expect("structured conversion reason");
+    assert_eq!(tag.as_str(), "raw_call_conversion_error");
+    assert!(
+        String::from_utf8_lossy(detail.as_ref())
+            .contains("Resource terms are not ETF-serialisable")
+    );
 }
 
 #[test]
@@ -241,13 +344,13 @@ impl TypedGenServer for RestartingService {
 }
 
 impl HandleCall<Generation> for RestartingService {
-    fn handle_call(&mut self, _request: Generation) -> TypedCallReply<u64> {
+    fn handle_call(&mut self, _call: Generation) -> TypedCallReply<u64> {
         TypedCallReply::Reply(self.generation)
     }
 }
 
 impl HandleCall<Restart> for RestartingService {
-    fn handle_call(&mut self, _request: Restart) -> TypedCallReply<bool> {
+    fn handle_call(&mut self, _call: Restart) -> TypedCallReply<bool> {
         TypedCallReply::stop(true, atom("restart_requested"))
     }
 }

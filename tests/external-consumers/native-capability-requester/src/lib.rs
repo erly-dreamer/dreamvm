@@ -84,11 +84,11 @@ mod tests {
 
     use sdk::codec::TermBuilder;
     use sdk::process::{
-        CallError, CallReply, CastReply, Child, EtfTerm, GenCallEnvelope, GenServer, Hibernate,
-        HibernateAfter, InfoReply, NodeDestError, RegisteredNameOwner, SpawnError, SpecError,
+        CallError, Child, HibernateAfter, NodeDestError, RegisteredNameOwner, SpawnError, SpecError,
         SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle, SupervisorSpec,
         SupervisorStartError, TypedHibernate,
     };
+    use sdk::process::raw::{Call, CallReply, CastReply, EtfTerm, GenServer, Hibernate, InfoReply};
 
     use super::*;
 
@@ -113,13 +113,13 @@ mod tests {
     }
 
     impl HandleCall<Generation> for RestartingEcho {
-        fn handle_call(&mut self, _request: Generation) -> TypedCallReply<u64> {
+        fn handle_call(&mut self, _call: Generation) -> TypedCallReply<u64> {
             TypedCallReply::Reply(self.generation)
         }
     }
 
     impl HandleCall<Restart> for RestartingEcho {
-        fn handle_call(&mut self, _request: Restart) -> TypedCallReply<bool> {
+        fn handle_call(&mut self, _call: Restart) -> TypedCallReply<bool> {
             TypedCallReply::stop(true, atom("restart_requested"))
         }
     }
@@ -186,13 +186,10 @@ mod tests {
 
         fn handle_call(
             state: Self::State,
-            _request: GenCallEnvelope,
+            call: Call,
         ) -> CallReply<Self::State> {
             let next = state + 1;
-            CallReply::Reply {
-                reply_term: EtfTerm::Integer(i32::try_from(next).expect("test value fits in ETF")),
-                state: next,
-            }
+            call.reply(EtfTerm::Integer(i32::try_from(next).expect("test value fits in ETF")), next)
         }
 
         fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {

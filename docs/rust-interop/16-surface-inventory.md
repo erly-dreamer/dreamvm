@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (170 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (173 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -180,7 +180,7 @@ requires every prelude item to have a tiered named-module owner.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` -- tier `experimental` (85 items)
+### `dreamvm_native::process` -- tier `experimental` (71 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -190,15 +190,11 @@ requires every prelude item to have a tiered named-module owner.
 | `AtomTableError` | `dreamvm-host-runtime` |
 | `AutoShutdown` | `dreamvm-host-runtime` |
 | `CallError` | `dreamvm-host-runtime` |
-| `CallReply` | `erly-genserver-core` |
-| `CastReply` | `erly-genserver-core` |
 | `Child` | `dreamvm-host-runtime` |
 | `ChildType` | `dreamvm-host-runtime` |
 | `CompileError` | `dreamvm-host-runtime` |
-| `ContinueReply` | `erly-genserver-core` |
 | `Deadline` | `dreamvm-fiber` |
 | `DetachedReplyError` | `dreamvm-host-runtime` |
-| `EtfTerm` | `erly-etf` |
 | `EvalError` | `dreamvm-host-runtime` |
 | `ExitReason` | `dreamvm-host-runtime` |
 | `ExitReasonExt` | `dreamvm-host-runtime` |
@@ -207,18 +203,13 @@ requires every prelude item to have a tiered named-module owner.
 | `FiberEvalError` | `dreamvm-fiber` |
 | `FiberRecvTimeout` | `dreamvm-fiber` |
 | `FiberUnroutableDest` | `dreamvm-fiber` |
-| `GenCallEnvelope` | `erly-node-substrate` |
-| `GenServer` | `erly-genserver-core` |
 | `HandleCall` | `dreamvm-host-runtime` |
-| `Hibernate` | `dreamvm-host-runtime` |
 | `HibernateAfter` | `dreamvm-host-runtime` |
-| `InfoReply` | `erly-genserver-core` |
 | `IntoNodeDest` | `dreamvm-host-runtime` |
 | `Mfa` | `erly-symbols` |
 | `MfaParseError` | `erly-symbols` |
 | `Modules` | `dreamvm-host-runtime` |
 | `MultiCallOutcome` | `dreamvm-host-runtime` |
-| `NativeFiber` | `dreamvm-host-runtime` |
 | `NoMessage` | `dreamvm-host-runtime` |
 | `Node` | `dreamvm-host-runtime` |
 | `NodeDest` | `dreamvm-host-runtime` |
@@ -253,10 +244,7 @@ requires every prelude item to have a tiered named-module owner.
 | `SupervisorSpec` | `dreamvm-host-runtime` |
 | `SupervisorStartError` | `dreamvm-host-runtime` |
 | `SupervisorStrategy` | `dreamvm-host-runtime` |
-| `SysReply` | `erly-genserver-core` |
-| `SystemMessage` | `erly-genserver-core` |
 | `ThreadCtx` | `dreamvm-host-runtime` |
-| `Timeout` | `erly-genserver-core` |
 | `TryRecvError` | `dreamvm-host-runtime` |
 | `TypedAction` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |
@@ -266,9 +254,29 @@ requires every prelude item to have a tiered named-module owner.
 | `WaitError` | `dreamvm-host-runtime` |
 | `atom` | `dreamvm-native` |
 | `calls` | `dreamvm-host-runtime` |
+| `register_native_typed_gen_server` | `dreamvm-host-runtime` |
+
+### `dreamvm_native::process::raw` -- tier `experimental` (17 items)
+
+| Item | Owning subsystem |
+| --- | --- |
+| `Call` | `dreamvm-host-runtime` |
+| `CallReply` | `dreamvm-host-runtime` |
+| `CastReply` | `dreamvm-host-runtime` |
+| `ContinueReply` | `dreamvm-host-runtime` |
+| `EtfTerm` | `erly-etf` |
+| `GenServer` | `dreamvm-host-runtime` |
+| `Hibernate` | `dreamvm-host-runtime` |
+| `InfoReply` | `dreamvm-host-runtime` |
+| `NativeFiber` | `dreamvm-host-runtime` |
+| `ReplyError` | `dreamvm-host-runtime` |
+| `ReplyTo` | `dreamvm-host-runtime` |
+| `SysReply` | `dreamvm-host-runtime` |
+| `SystemMessage` | `dreamvm-host-runtime` |
+| `TermConversionError` | `dreamvm-host-runtime` |
+| `Timeout` | `dreamvm-host-runtime` |
 | `register_native_fiber` | `dreamvm-host-runtime` |
 | `register_native_gen_server` | `dreamvm-host-runtime` |
-| `register_native_typed_gen_server` | `dreamvm-host-runtime` |
 
 ### `dreamvm_native::imports` -- tier `experimental` (3 items)
 

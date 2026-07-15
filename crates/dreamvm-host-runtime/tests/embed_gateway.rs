@@ -11,12 +11,11 @@
 //! running scheduler thread, both runtime-ownership modes serve calls, and
 //! concurrent starts produce independent VMs.
 
+use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{ProcessSpec, ServiceSpec, ShutdownOutcome, SpawnError, Vm, VmConfig};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::Atom;
 
 fn serial_embed_test() -> std::sync::MutexGuard<'static, ()> {
@@ -53,21 +52,16 @@ impl GenServer for Sum {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        match &envelope.request {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        match &call.request {
             EtfTerm::Tuple(els)
                 if els.len() == 3
                     && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "sum_req") =>
             {
-                CallReply::Reply {
-                    reply_term: EtfTerm::Integer((int_of(&els[1]) + int_of(&els[2])) as i32),
-                    state,
-                }
+                let reply = EtfTerm::Integer((int_of(&els[1]) + int_of(&els[2])) as i32);
+                call.reply(reply, state)
             }
-            _ => CallReply::Reply {
-                reply_term: EtfTerm::Atom(atom("bad_request")),
-                state,
-            },
+            _ => call.reply(EtfTerm::Atom(atom("bad_request")), state),
         }
     }
 

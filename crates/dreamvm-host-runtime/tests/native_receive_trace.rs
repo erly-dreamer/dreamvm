@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{ProcessHandle, ProcessSpec, SchedulerRuntime, spawn_gen_server};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::{Delivery, Request};
@@ -22,8 +23,6 @@ use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::Atom;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -141,16 +140,14 @@ fn assert_receive_events(
         assert!(matches!(top[1].view(), ReprView::Pid(p) if p.inner() == target.pid()));
         assert!(matches!(top[2].view(), ReprView::Atom(a) if a.atom().as_str() == "receive"));
 
-        let envelope = top[3].as_tuple().unwrap_or_else(|| {
-            panic!("traced message must be the gen_call envelope: {:?}", top[3])
-        });
-        assert_eq!(envelope.len(), 3);
-        assert!(
-            matches!(envelope[0].view(), ReprView::Atom(a) if a.atom().as_str() == "$gen_call")
-        );
-        let request = envelope[2]
+        let call = top[3]
             .as_tuple()
-            .unwrap_or_else(|| panic!("request must be tagged tuple: {:?}", envelope[2]));
+            .unwrap_or_else(|| panic!("traced message must be the gen_call call: {:?}", top[3]));
+        assert_eq!(call.len(), 3);
+        assert!(matches!(call[0].view(), ReprView::Atom(a) if a.atom().as_str() == "$gen_call"));
+        let request = call[2]
+            .as_tuple()
+            .unwrap_or_else(|| panic!("request must be tagged tuple: {:?}", call[2]));
         assert_eq!(request.len(), 2);
         assert!(matches!(request[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace_req"));
         assert!(matches!(request[1].view(), ReprView::Int(n) if n == *expected));
@@ -298,8 +295,8 @@ impl GenServer for EchoGenServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        let EtfTerm::Tuple(request) = envelope.request else {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        let EtfTerm::Tuple(ref request) = call.request else {
             panic!("expected tagged TraceReq")
         };
         let sequence = match &request[1] {
@@ -307,10 +304,7 @@ impl GenServer for EchoGenServer {
             EtfTerm::Integer(value) => i64::from(*value),
             other => panic!("expected request integer, got {other:?}"),
         };
-        CallReply::Reply {
-            reply_term: EtfTerm::Integer(sequence as i32),
-            state,
-        }
+        call.reply(EtfTerm::Integer(sequence as i32), state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {

@@ -606,9 +606,8 @@ fn default_child_spec(id: Atom, child_type: ChildType) -> ChildSpec {
 
 #[cfg(test)]
 mod tests {
+    use crate::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
     use erly_etf::Term as EtfTerm;
-    use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-    use erly_node_substrate::GenCallEnvelope;
 
     use super::*;
 
@@ -621,7 +620,7 @@ mod tests {
             Ok(())
         }
 
-        fn handle_call(state: Self::State, _call: GenCallEnvelope) -> CallReply<Self::State> {
+        fn handle_call(state: Self::State, _call: Call) -> CallReply<Self::State> {
             CallReply::StopNoReply {
                 reason: EtfTerm::Atom(Atom::known("normal")),
                 state,

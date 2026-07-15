@@ -43,11 +43,12 @@ use tokio::runtime::Handle;
 
 use dreamvm_sched::Scheduler;
 
+use crate::HibernateAfter;
 use crate::gen_server_host::{
     ContinueControl, HostedDriver, HostedHibernateDriver, ReceiveTimeout, Served,
     exit_term_or_reclaim,
 };
-use crate::{Hibernate, HibernateAfter};
+use crate::hibernate::Hibernate;
 
 // The cast / info reply enums are shared verbatim with the raw home -- a cast or
 // info callback answers no caller, so there is no reply term to type and nothing

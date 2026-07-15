@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{
     NativeFiber, NoMessage, SchedulerRuntime, TypedGenServer, install_native_spawner,
     register_native_fiber, register_native_gen_server, register_native_typed_gen_server,
@@ -28,8 +29,6 @@ use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
@@ -62,12 +61,12 @@ impl GenServer for Planner {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        let reply_term = match &envelope.request {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        let reply_term = match &call.request {
             EtfTerm::Atom(a) if a.as_str() == "ping" => EtfTerm::Atom(atom("pong")),
             _ => EtfTerm::Atom(atom("bad_request")),
         };
-        CallReply::Reply { reply_term, state }
+        call.reply(reply_term, state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -412,7 +411,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
         .status = ProcessStatus::Waiting;
     let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("ref");
 
-    let envelope = DreamTerm::tuple(vec![
+    let call = DreamTerm::tuple(vec![
         DreamTerm::atom(atom("$gen_call")),
         DreamTerm::tuple(vec![
             DreamTerm::pid(dreamvm_term::Pid::new(client.clone())),
@@ -421,7 +420,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_gen_server() {
         DreamTerm::atom(atom("ping")),
     ]);
     assert!(
-        sched.process_table_mut().send(&pid, envelope),
+        sched.process_table_mut().send(&pid, call),
         "the service takes a gen_call"
     );
 
@@ -723,7 +722,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
         .expect("client alive")
         .status = ProcessStatus::Waiting;
     let mref = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("ref");
-    let envelope = DreamTerm::tuple(vec![
+    let call = DreamTerm::tuple(vec![
         DreamTerm::atom(atom("$gen_call")),
         DreamTerm::tuple(vec![
             DreamTerm::pid(dreamvm_term::Pid::new(client.clone())),
@@ -732,7 +731,7 @@ fn spawn_native_seam_starts_a_registered_linked_callable_rust_fiber() {
         DreamTerm::atom(atom("ping")),
     ]);
     assert!(
-        sched.process_table_mut().deliver_routed(&pid, envelope),
+        sched.process_table_mut().deliver_routed(&pid, call),
         "the fiber takes a gen_call"
     );
 

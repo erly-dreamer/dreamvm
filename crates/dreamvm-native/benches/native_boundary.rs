@@ -33,9 +33,7 @@ use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, Throughput};
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::{
-    CallReply, CastReply, EtfTerm, GenCallEnvelope, GenServer, InfoReply,
-};
+use dreamvm_native::process::raw::{Call, CallReply, CastReply, EtfTerm, GenServer, InfoReply};
 use tokio::runtime::Runtime;
 use tokio::task::JoinSet;
 
@@ -152,14 +150,11 @@ impl GenServer for RawEchoService {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
         // BoundaryCall and BoundaryReply intentionally have the same wire
         // shape. Returning the request by value is the least-work raw ETF echo
         // and leaves the host boundary conversions visible in this row.
-        CallReply::Reply {
-            reply_term: envelope.request,
-            state,
-        }
+        call.echo(state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {

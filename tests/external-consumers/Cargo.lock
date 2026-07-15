@@ -1717,8 +1717,6 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "erly-etf",
- "erly-genserver-core",
- "erly-node-substrate",
  "erly-symbols",
  "inventory",
  "tokio",

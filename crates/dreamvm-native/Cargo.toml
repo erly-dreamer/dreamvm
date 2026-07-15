@@ -49,9 +49,7 @@ dreamvm-fiber = { path = "../dreamvm-fiber" }
 # exposes only the declaration macro; lookup and load policy stay in the VM.
 dreamvm-code-server = { path = "../dreamvm-code-server", optional = true }
 # The raw ETF GenServer authoring vocabulary.
-erly-genserver-core = { workspace = true }
 # GenCallEnvelope is part of the raw callback signature.
-erly-node-substrate = { workspace = true }
 # The term used by raw ETF callbacks.
 erly-etf = { workspace = true }
 # The identity types the host API speaks (Atom / Pid).

@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{
     ChildFactory, StartedChild, SupervisedChildSpec, spawn_gen_server, spawn_supervisor,
 };
@@ -34,8 +35,6 @@ use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartType, Shutdown,
 };
@@ -66,11 +65,8 @@ impl GenServer for Worker {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        CallReply::Reply {
-            reply_term: EtfTerm::Atom(atom("alive")),
-            state,
-        }
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        call.reply(EtfTerm::Atom(atom("alive")), state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {

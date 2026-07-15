@@ -6,12 +6,12 @@ use dreamvm_nif::{Encode, OwnedTerm};
 use dreamvm_process::PendingWorkLimits;
 use dreamvm_sched::{ChildSpawnError, Scheduler};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::GenServer;
 use erly_symbols::{Atom, Pid};
 use tokio::runtime::Handle;
 
 use crate::gen_server_host::GenServerBootError;
-use crate::{Hibernate, HibernateAfter, SpawnError, TypedGenServer, TypedHibernate};
+use crate::raw_gen_server::{GenServer, Hibernate};
+use crate::{HibernateAfter, SpawnError, TypedGenServer, TypedHibernate};
 
 type ServiceSource = Arc<
     dyn Fn(&mut Scheduler, &Handle, Option<Atom>, PendingWorkLimits) -> Result<Pid, ChildSpawnError>
@@ -140,7 +140,7 @@ impl ServiceSpec {
         G: GenServer,
     {
         let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
-            crate::gen_server_host::spawn_gen_server_with_limits::<G>(
+            crate::gen_server_host::spawn_raw_gen_server_with_limits::<G>(
                 sched,
                 registration,
                 init_args.clone(),
@@ -158,7 +158,7 @@ impl ServiceSpec {
         G: Hibernate,
     {
         let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
-            crate::gen_server_host::spawn_hibernating_gen_server_with_limits::<G>(
+            crate::gen_server_host::spawn_raw_hibernating_gen_server_with_limits::<G>(
                 sched,
                 registration,
                 init_args.clone(),

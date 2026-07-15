@@ -32,10 +32,13 @@ mod author_surface {
     use dreamvm_native::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
     use dreamvm_native::messaging::{Dest, DestError, IntoDest, ReplyError, ReplyTo};
     use dreamvm_native::prelude::*;
+    use dreamvm_native::process::raw::{
+        Call, CallReply, CastReply, ContinueReply, EtfTerm, GenServer, InfoReply, SysReply,
+        SystemMessage, Timeout,
+    };
     use dreamvm_native::process::{
-        AsyncCtx, CallReply, CastReply, ContinueReply, Deadline, EtfTerm, Fiber, FiberRecvTimeout,
-        GenCallEnvelope, GenServer, InfoReply, RecvTimeout, SpawnError, SysReply, SystemMessage,
-        ThreadCtx, Timeout, TypedDeferredReply,
+        AsyncCtx, Deadline, Fiber, FiberRecvTimeout, RecvTimeout, SpawnError, ThreadCtx,
+        TypedDeferredReply,
     };
     use dreamvm_native::resources::{
         OnOwnerDown, Resource, ResourceOwner, ResourceOwnerError, resource,
@@ -117,7 +120,7 @@ mod author_surface {
     type NamesSysReply<S> = SysReply<S>;
     type NamesSystemMessage = SystemMessage;
     type NamesTimeout = Timeout;
-    type NamesGenCallEnvelope = GenCallEnvelope;
+    type NamesCall = Call;
     type NamesEtfTerm = EtfTerm;
     type NamesAtom = Atom;
     type NamesPid = Pid;
@@ -195,10 +198,8 @@ mod end_to_end {
     // Typed callbacks use the prelude. The raw ETF callback opts into the
     // lower-level process vocabulary explicitly.
     use dreamvm_native::prelude::*;
-    use dreamvm_native::process::{
-        CallError, CallReply, CastReply, EtfTerm, GenCallEnvelope, GenServer, InfoReply,
-        IntoNodeDest, NodeDest, NodeDestError,
-    };
+    use dreamvm_native::process::raw::{Call, CallReply, CastReply, EtfTerm, GenServer, InfoReply};
+    use dreamvm_native::process::{CallError, IntoNodeDest, NodeDest, NodeDestError};
 
     const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -213,18 +214,15 @@ mod end_to_end {
             Ok(0)
         }
 
-        fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
             // Requests arrive as the codec tagged-tuple shapes the `Get` / `Add`
             // Request types encode to: `{get}` and `{add, N}`.
-            match &envelope.request {
+            match &call.request {
                 EtfTerm::Tuple(els)
                     if els.len() == 1
                         && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "get") =>
                 {
-                    CallReply::Reply {
-                        reply_term: EtfTerm::Integer(state as i32),
-                        state,
-                    }
+                    call.reply(EtfTerm::Integer(state as i32), state)
                 }
                 EtfTerm::Tuple(els)
                     if els.len() == 2
@@ -236,15 +234,12 @@ mod end_to_end {
                         _ => 0,
                     };
                     let next = state + n;
-                    CallReply::Reply {
-                        reply_term: EtfTerm::Integer(next as i32),
-                        state: next,
-                    }
+                    call.reply(EtfTerm::Integer(next as i32), next)
                 }
-                _ => CallReply::Reply {
-                    reply_term: EtfTerm::Atom(Atom::from_utf8(b"bad_request").unwrap()),
+                _ => call.reply(
+                    EtfTerm::Atom(Atom::from_utf8(b"bad_request").unwrap()),
                     state,
-                },
+                ),
             }
         }
 

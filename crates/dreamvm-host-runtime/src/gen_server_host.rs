@@ -38,6 +38,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::SubstrateWiring;
 use crate::hibernate::{Hibernate, HibernateAfter};
+use crate::raw_gen_server::{self as raw, GenServer as RawGenServer};
 
 /// The `RustProcess` that supervises a hosted gen_server's drive task.
 ///
@@ -393,10 +394,237 @@ pub(crate) trait HostedHibernateDriver: HostedDriver {
     fn resume(dormant: Self::Dormant) -> Result<Self::State, DreamTerm>;
 }
 
-struct RawDriver<G>(PhantomData<G>);
+struct FacadeState<G: RawGenServer> {
+    inner: G::State,
+    reply_router: raw::ReplyRouter,
+}
 
-impl<G: GenServer> HostedDriver for RawDriver<G> {
-    type State = G::State;
+struct FacadeDormant<G: raw::Hibernate> {
+    inner: G::Dormant,
+    reply_router: raw::ReplyRouter,
+}
+
+struct FacadeAdapter<G>(PhantomData<G>);
+
+fn map_continue_reply<G: RawGenServer>(
+    reply: raw::ContinueReply<G::State>,
+    reply_router: raw::ReplyRouter,
+) -> erly_genserver_core::ContinueReply<FacadeState<G>> {
+    use erly_genserver_core::ContinueReply;
+    match reply {
+        ContinueReply::NoReply { state } => ContinueReply::NoReply {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+        ContinueReply::NoReplyTimeout { state, after_ms } => ContinueReply::NoReplyTimeout {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+            after_ms,
+        },
+        ContinueReply::Hibernate { state } => ContinueReply::Hibernate {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+        ContinueReply::Continue { state, cont } => ContinueReply::Continue {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+            cont,
+        },
+        ContinueReply::Stop { reason, state } => ContinueReply::Stop {
+            reason,
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+    }
+}
+
+fn map_cast_reply<G: RawGenServer>(
+    reply: raw::CastReply<G::State>,
+    reply_router: raw::ReplyRouter,
+) -> erly_genserver_core::CastReply<FacadeState<G>> {
+    use erly_genserver_core::CastReply;
+    match reply {
+        CastReply::Continue { state } => CastReply::Continue {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+        CastReply::ContinueTimeout { state, after_ms } => CastReply::ContinueTimeout {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+            after_ms,
+        },
+        CastReply::Hibernate { state } => CastReply::Hibernate {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+        CastReply::Stop { reason, state } => CastReply::Stop {
+            reason,
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+    }
+}
+
+fn map_info_reply<G: RawGenServer>(
+    reply: raw::InfoReply<G::State>,
+    reply_router: raw::ReplyRouter,
+) -> erly_genserver_core::InfoReply<FacadeState<G>> {
+    use erly_genserver_core::InfoReply;
+    match reply {
+        InfoReply::Continue { state } => InfoReply::Continue {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+        InfoReply::ContinueTimeout { state, after_ms } => InfoReply::ContinueTimeout {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+            after_ms,
+        },
+        InfoReply::Hibernate { state } => InfoReply::Hibernate {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+        InfoReply::Stop { reason, state } => InfoReply::Stop {
+            reason,
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+    }
+}
+
+fn map_sys_reply<G: RawGenServer>(
+    reply: raw::SysReply<G::State>,
+    reply_router: raw::ReplyRouter,
+) -> erly_genserver_core::SysReply<FacadeState<G>> {
+    use erly_genserver_core::SysReply;
+    match reply {
+        SysReply::Reply { reply_term, state } => SysReply::Reply {
+            reply_term,
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+        SysReply::Ignore { state } => SysReply::Ignore {
+            state: FacadeState {
+                inner: state,
+                reply_router,
+            },
+        },
+    }
+}
+
+impl<G: RawGenServer> GenServer for FacadeAdapter<G> {
+    type State = FacadeState<G>;
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        unreachable!("facade initialization is supplied by the DREAM host")
+    }
+
+    fn init_timeout(state: &Self::State) -> Timeout {
+        G::init_timeout(&state.inner)
+    }
+
+    fn init_continue(state: &Self::State) -> Option<EtfTerm> {
+        G::init_continue(&state.inner)
+    }
+
+    fn handle_continue(
+        state: Self::State,
+        msg: EtfTerm,
+    ) -> erly_genserver_core::ContinueReply<Self::State> {
+        map_continue_reply(G::handle_continue(state.inner, msg), state.reply_router)
+    }
+
+    fn handle_call(
+        _state: Self::State,
+        _envelope: GenCallEnvelope,
+    ) -> erly_genserver_core::CallReply<Self::State> {
+        unreachable!("facade calls are decoded before the erly adapter")
+    }
+
+    fn handle_cast(
+        state: Self::State,
+        msg: EtfTerm,
+    ) -> erly_genserver_core::CastReply<Self::State> {
+        map_cast_reply(G::handle_cast(state.inner, msg), state.reply_router)
+    }
+
+    fn handle_info(
+        state: Self::State,
+        msg: EtfTerm,
+    ) -> erly_genserver_core::InfoReply<Self::State> {
+        map_info_reply(G::handle_info(state.inner, msg), state.reply_router)
+    }
+
+    fn handle_sys(
+        state: Self::State,
+        message: erly_genserver_core::SystemMessage,
+    ) -> erly_genserver_core::SysReply<Self::State> {
+        map_sys_reply(G::handle_sys(state.inner, message), state.reply_router)
+    }
+
+    fn trap_exit() -> bool {
+        G::trap_exit()
+    }
+
+    fn terminate(reason: EtfTerm, state: Self::State) {
+        G::terminate(reason, state.inner);
+    }
+}
+
+impl<G: raw::Hibernate> Hibernate for FacadeAdapter<G> {
+    type Dormant = FacadeDormant<G>;
+
+    fn hibernate(state: Self::State) -> Self::Dormant {
+        FacadeDormant {
+            inner: G::hibernate(state.inner),
+            reply_router: state.reply_router,
+        }
+    }
+
+    fn resume(dormant: Self::Dormant) -> Result<Self::State, EtfTerm> {
+        G::resume(dormant.inner).map(|inner| FacadeState {
+            inner,
+            reply_router: dormant.reply_router,
+        })
+    }
+}
+
+struct FacadeDriver<G>(PhantomData<G>);
+
+impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
+    type State = FacadeState<G>;
+
+    fn bind_pid(state: &mut Self::State, pid: &ErlPid) {
+        state.reply_router.bind_pid(pid);
+    }
 
     fn run_continue(
         tx: &mut DreamSubstrateTx,
@@ -405,7 +633,7 @@ impl<G: GenServer> HostedDriver for RawDriver<G> {
         state: Self::State,
         cont: EtfTerm,
     ) -> ContinueControl<Self::State> {
-        run_continue_chain::<G>(tx, timer, pid, state, cont)
+        run_continue_chain::<FacadeAdapter<G>>(tx, timer, pid, state, cont)
     }
 
     fn serve_one(
@@ -416,32 +644,34 @@ impl<G: GenServer> HostedDriver for RawDriver<G> {
         state: Self::State,
         term: DreamTerm,
     ) -> Served<Self::State> {
-        serve_one_raw::<G>(tx, timer, pid, atom_table, state, term)
+        serve_one_facade::<G>(tx, timer, pid, atom_table, state, term)
     }
 
     fn stop_continue(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm, state: Self::State) {
-        G::terminate(reason.clone(), state);
+        G::terminate(reason.clone(), state.inner);
         exit_self_or_reclaim(tx, pid, reason);
     }
 
     fn terminate_from_vm_exit(atom_table: &AtomTable, reason: DreamTerm, state: Self::State) {
-        terminate_raw_from_vm_exit::<G>(atom_table, reason, state);
+        let reason = dream_to_etf(&reason, atom_table)
+            .unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
+        G::terminate(reason, state.inner);
     }
 
     fn shutdown(state: Self::State) {
-        shutdown_raw::<G>(state);
+        G::terminate(EtfTerm::Atom(Atom::known("shutdown")), state.inner);
     }
 }
 
-impl<G: Hibernate> HostedHibernateDriver for RawDriver<G> {
-    type Dormant = G::Dormant;
+impl<G: raw::Hibernate> HostedHibernateDriver for FacadeDriver<G> {
+    type Dormant = FacadeDormant<G>;
 
     fn hibernate(state: Self::State) -> Self::Dormant {
-        G::hibernate(state)
+        <FacadeAdapter<G> as Hibernate>::hibernate(state)
     }
 
     fn resume(dormant: Self::Dormant) -> Result<Self::State, DreamTerm> {
-        G::resume(dormant).map_err(|reason| {
+        <FacadeAdapter<G> as Hibernate>::resume(dormant).map_err(|reason| {
             dreamvm_etf::etf_to_dream_unindexed(&reason)
                 .unwrap_or_else(|_| DreamTerm::atom(Atom::known("shutdown")))
         })
@@ -453,28 +683,40 @@ impl<G: Hibernate> HostedHibernateDriver for RawDriver<G> {
 /// Application code uses [`ServiceSpec::gen_server`](crate::ServiceSpec::gen_server)
 /// and [`Node::spawn_service`](crate::Node::spawn_service).
 #[doc(hidden)]
-pub fn spawn_gen_server<G: GenServer>(
+pub fn spawn_gen_server<G: RawGenServer>(
     sched: &mut Scheduler,
     name: Atom,
     init_args: EtfTerm,
     runtime: &Handle,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_gen_server_with_init::<G, _>(sched, Some(name), runtime, || G::init(init_args))
+    spawn_raw_gen_server_with_limits::<G>(
+        sched,
+        Some(name),
+        init_args,
+        runtime,
+        PendingWorkLimits::new(),
+    )
 }
 
-pub(crate) fn spawn_gen_server_with_limits<G: GenServer>(
+pub(crate) fn spawn_raw_gen_server_with_limits<G: RawGenServer>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
     init_args: EtfTerm,
     runtime: &Handle,
     pending_work_limits: PendingWorkLimits,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_gen_server_with_init_reason::<G, _, EtfTerm>(
+    let reply_router = raw::ReplyRouter::from_scheduler(sched);
+    spawn_gen_server_with_init_reason_driver::<FacadeAdapter<G>, FacadeDriver<G>, _, EtfTerm>(
         sched,
         registration,
         runtime,
         pending_work_limits,
-        || G::init(init_args),
+        || {
+            G::init(init_args).map(|inner| FacadeState {
+                inner,
+                reply_router,
+            })
+        },
     )
     .map_err(standard_boot_error)
 }
@@ -496,27 +738,6 @@ where
 ///
 /// The constructor runs after the pid is named, matching the raw host's init
 /// ordering. A returned error or panic removes the name and process slot.
-fn spawn_gen_server_with_init_reason<G, F, R>(
-    sched: &mut Scheduler,
-    registration: Option<Atom>,
-    runtime: &Handle,
-    pending_work_limits: PendingWorkLimits,
-    init: F,
-) -> Result<ErlPid, GenServerBootError<R>>
-where
-    G: GenServer,
-    F: FnOnce() -> Result<G::State, R>,
-    R: InitFailureReason,
-{
-    spawn_gen_server_with_init_reason_driver::<G, RawDriver<G>, F, R>(
-        sched,
-        registration,
-        runtime,
-        pending_work_limits,
-        init,
-    )
-}
-
 pub(crate) fn spawn_gen_server_with_init_reason_driver<G, D, F, R>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
@@ -578,26 +799,6 @@ where
     .map_err(standard_boot_error)
 }
 
-pub(crate) fn spawn_gen_server_with_init<G, F>(
-    sched: &mut Scheduler,
-    registration: Option<Atom>,
-    runtime: &Handle,
-    init: F,
-) -> Result<ErlPid, GenServerError<SubstrateError>>
-where
-    G: GenServer,
-    F: FnOnce() -> Result<G::State, EtfTerm>,
-{
-    spawn_gen_server_with_init_reason::<G, _, EtfTerm>(
-        sched,
-        registration,
-        runtime,
-        PendingWorkLimits::new(),
-        init,
-    )
-    .map_err(standard_boot_error)
-}
-
 #[cfg(feature = "beam")]
 pub(crate) fn spawn_gen_server_with_owned_init_driver<G, D, F>(
     sched: &mut Scheduler,
@@ -625,23 +826,24 @@ where
 /// Rust application code uses
 /// [`ServiceSpec::hibernating_gen_server`](crate::ServiceSpec::hibernating_gen_server).
 #[doc(hidden)]
-pub fn spawn_hibernating_gen_server<G: Hibernate>(
+pub fn spawn_hibernating_gen_server<G: raw::Hibernate>(
     sched: &mut Scheduler,
     name: Atom,
     init_args: EtfTerm,
     runtime: &Handle,
     hibernate_after: HibernateAfter,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_hibernating_gen_server_with_init::<G, _>(
+    spawn_raw_hibernating_gen_server_with_limits::<G>(
         sched,
         Some(name),
+        init_args,
         runtime,
         hibernate_after,
-        || G::init(init_args),
+        PendingWorkLimits::new(),
     )
 }
 
-pub(crate) fn spawn_hibernating_gen_server_with_limits<G: Hibernate>(
+pub(crate) fn spawn_raw_hibernating_gen_server_with_limits<G: raw::Hibernate>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
     init_args: EtfTerm,
@@ -649,56 +851,24 @@ pub(crate) fn spawn_hibernating_gen_server_with_limits<G: Hibernate>(
     hibernate_after: HibernateAfter,
     pending_work_limits: PendingWorkLimits,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_hibernating_gen_server_with_init_reason_driver::<G, RawDriver<G>, _, EtfTerm>(
+    let reply_router = raw::ReplyRouter::from_scheduler(sched);
+    spawn_hibernating_gen_server_with_init_reason_driver::<
+        FacadeAdapter<G>,
+        FacadeDriver<G>,
+        _,
+        EtfTerm,
+    >(
         sched,
         registration,
         runtime,
         hibernate_after,
         pending_work_limits,
-        || G::init(init_args),
-    )
-    .map_err(standard_boot_error)
-}
-
-fn spawn_hibernating_gen_server_with_init<G, F>(
-    sched: &mut Scheduler,
-    registration: Option<Atom>,
-    runtime: &Handle,
-    hibernate_after: HibernateAfter,
-    init: F,
-) -> Result<ErlPid, GenServerError<SubstrateError>>
-where
-    G: Hibernate,
-    F: FnOnce() -> Result<G::State, EtfTerm>,
-{
-    spawn_hibernating_gen_server_with_init_driver::<G, RawDriver<G>, F>(
-        sched,
-        registration,
-        runtime,
-        hibernate_after,
-        init,
-    )
-}
-
-fn spawn_hibernating_gen_server_with_init_driver<G, D, F>(
-    sched: &mut Scheduler,
-    registration: Option<Atom>,
-    runtime: &Handle,
-    hibernate_after: HibernateAfter,
-    init: F,
-) -> Result<ErlPid, GenServerError<SubstrateError>>
-where
-    G: Hibernate<State = D::State>,
-    D: HostedHibernateDriver,
-    F: FnOnce() -> Result<D::State, EtfTerm>,
-{
-    spawn_hibernating_gen_server_with_init_reason_driver::<G, D, _, EtfTerm>(
-        sched,
-        registration,
-        runtime,
-        hibernate_after,
-        PendingWorkLimits::new(),
-        init,
+        || {
+            G::init(init_args).map(|inner| FacadeState {
+                inner,
+                reply_router,
+            })
+        },
     )
     .map_err(standard_boot_error)
 }
@@ -1187,6 +1357,196 @@ pub(crate) fn serve_one_raw<G: GenServer>(
     }
 }
 
+fn serve_one_facade<G: RawGenServer>(
+    tx: &mut DreamSubstrateTx,
+    timer: &mut ReceiveTimeout,
+    pid: &ErlPid,
+    atom_table: &AtomTable,
+    state: FacadeState<G>,
+    dream_term: DreamTerm,
+) -> Served<FacadeState<G>> {
+    let (caller, request, reply_to) = match decode_facade_call(&dream_term, atom_table) {
+        Ok(Some(decoded)) => decoded,
+        Ok(None) => {
+            return serve_one_raw::<FacadeAdapter<G>>(
+                tx, timer, pid, atom_table, state, dream_term,
+            );
+        }
+        Err(error) => {
+            return stop_for_term_conversion::<G>(
+                tx,
+                pid,
+                "raw_call_conversion_error",
+                error,
+                state.inner,
+            );
+        }
+    };
+
+    let call = raw::Call {
+        caller,
+        request,
+        reply_to: raw::ReplyTo::new(&state.reply_router, reply_to),
+    };
+    let reply_router = state.reply_router;
+    match G::handle_call(state.inner, call) {
+        raw::CallReply::Reply(reply) => {
+            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
+            {
+                return stop_for_term_conversion::<G>(
+                    tx,
+                    pid,
+                    "raw_reply_conversion_error",
+                    error,
+                    reply.state,
+                );
+            }
+            Served::Continue(FacadeState {
+                inner: reply.state,
+                reply_router,
+            })
+        }
+        raw::CallReply::ReplyTimeout(reply) => {
+            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
+            {
+                return stop_for_term_conversion::<G>(
+                    tx,
+                    pid,
+                    "raw_reply_conversion_error",
+                    error,
+                    reply.state,
+                );
+            }
+            timer.arm(tx, pid, Duration::from_millis(reply.after_ms));
+            Served::Continue(FacadeState {
+                inner: reply.state,
+                reply_router,
+            })
+        }
+        raw::CallReply::ReplyHibernate(reply) => {
+            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
+            {
+                return stop_for_term_conversion::<G>(
+                    tx,
+                    pid,
+                    "raw_reply_conversion_error",
+                    error,
+                    reply.state,
+                );
+            }
+            Served::Hibernate(FacadeState {
+                inner: reply.state,
+                reply_router,
+            })
+        }
+        raw::CallReply::Defer { state } => Served::Continue(FacadeState {
+            inner: state,
+            reply_router,
+        }),
+        raw::CallReply::DeferTimeout { state, after_ms } => {
+            timer.arm(tx, pid, Duration::from_millis(after_ms));
+            Served::Continue(FacadeState {
+                inner: state,
+                reply_router,
+            })
+        }
+        raw::CallReply::DeferHibernate { state } => Served::Hibernate(FacadeState {
+            inner: state,
+            reply_router,
+        }),
+        raw::CallReply::Stop(reply) => {
+            G::terminate(reply.reason.clone(), reply.state);
+            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
+            {
+                tracing::error!(
+                    service_pid = ?pid,
+                    error = %error,
+                    "raw gen_server stop reply could not be converted; callback stop reason wins"
+                );
+            }
+            exit_self_or_reclaim(tx, pid, reply.reason);
+            Served::Stopped
+        }
+        raw::CallReply::StopNoReply { reason, state } => {
+            G::terminate(reason.clone(), state);
+            exit_self_or_reclaim(tx, pid, reason);
+            Served::Stopped
+        }
+    }
+}
+
+fn decode_facade_call(
+    term: &DreamTerm,
+    atom_table: &AtomTable,
+) -> Result<Option<(ErlPid, EtfTerm, dreamvm_messaging::ReplyTo)>, dreamvm_etf::EtfError> {
+    let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
+        return Ok(None);
+    };
+    if elements.len() != 3
+        || elements[0].as_atom().map(|atom| atom.atom().as_str()) != Some("$gen_call")
+    {
+        return Ok(None);
+    }
+    let dreamvm_term::ReprView::Tuple(from) = elements[1].view() else {
+        return Ok(None);
+    };
+    if from.len() != 2 {
+        return Ok(None);
+    }
+    let Some(caller) = from[0].as_pid().map(|pid| pid.inner().clone()) else {
+        return Ok(None);
+    };
+    let Some(reply_to) = dreamvm_messaging::runtime::reply_to_from_wire(&elements[1]) else {
+        return Ok(None);
+    };
+    let request = dream_to_etf(&elements[2], atom_table)?;
+    Ok(Some((caller, request, reply_to)))
+}
+
+fn queue_facade_reply(
+    tx: &mut DreamSubstrateTx,
+    reply_to: raw::ReplyTo,
+    reply: EtfTerm,
+    atom_table: &AtomTable,
+) -> Result<(), dreamvm_etf::EtfError> {
+    let reply = dreamvm_etf::etf_to_dream(&reply, atom_table)?;
+    match tx.reply_term(reply_to.into_inner(), reply) {
+        Ok(()) | Err(SubstrateError::ChannelClosed) => Ok(()),
+        Err(error) => panic!("valid raw reply capability was rejected: {error}"),
+    }
+}
+
+fn stop_for_term_conversion<G: RawGenServer>(
+    tx: &mut DreamSubstrateTx,
+    pid: &ErlPid,
+    reason_tag: &'static str,
+    error: dreamvm_etf::EtfError,
+    state: G::State,
+) -> Served<FacadeState<G>> {
+    let (callback_reason, vm_reason) = match error {
+        dreamvm_etf::EtfError::AtomTableCapExceeded => (
+            EtfTerm::Atom(Atom::known("system_limit")),
+            DreamTerm::atom(Atom::known("system_limit")),
+        ),
+        error => {
+            let message = error.to_string().into_bytes();
+            (
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(Atom::known(reason_tag)),
+                    EtfTerm::Binary(message.clone()),
+                ]),
+                DreamTerm::tuple2(
+                    DreamTerm::atom(Atom::known(reason_tag)),
+                    DreamTerm::binary(message),
+                ),
+            )
+        }
+    };
+    G::terminate(callback_reason, state);
+    exit_term_or_reclaim(tx, pid, vm_reason);
+    Served::Stopped
+}
+
 /// Exit a hosted process with its callback-owned reason, or at least reclaim
 /// the backing pid if that ETF value cannot cross the DREAM term boundary.
 ///
@@ -1203,23 +1563,4 @@ pub(crate) fn exit_term_or_reclaim(tx: &mut DreamSubstrateTx, pid: &ErlPid, reas
     if tx.exit_term(pid.clone(), reason).is_err() {
         tx.terminate_local(pid);
     }
-}
-
-/// Deliver the exact reason captured before the VM tears the native process
-/// down. Conversion belongs here on the tokio task, beside ordinary inbound
-/// message conversion.
-fn terminate_raw_from_vm_exit<G: GenServer>(
-    atom_table: &AtomTable,
-    reason: DreamTerm,
-    state: G::State,
-) {
-    let reason = dream_to_etf(&reason, atom_table)
-        .unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
-    G::terminate(reason, state);
-}
-
-/// The inbound channel closed without a VM exit event. This is the ordinary
-/// VM/scheduler teardown fallback and retains the existing `shutdown` reason.
-fn shutdown_raw<G: GenServer>(state: G::State) {
-    G::terminate(EtfTerm::Atom(Atom::known("shutdown")), state);
 }

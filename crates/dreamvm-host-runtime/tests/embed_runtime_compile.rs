@@ -9,12 +9,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use dreamvm_host_runtime::raw_gen_server::{
+    Call, CallReply, CastReply, GenServer, InfoReply, ReplyTo,
+};
 use dreamvm_host_runtime::{CompileError, Node, ServiceSpec, Vm, VmConfig};
 use dreamvm_nif::{ImportError, OwnedTerm, beam_module};
 use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::Atom;
 
 #[beam_module("strict_config_import_probe")]
@@ -41,8 +42,8 @@ impl GenServer for Adder {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        match &envelope.request {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        match &call.request {
             EtfTerm::Tuple(els)
                 if els.len() == 3 && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "add") =>
             {
@@ -51,16 +52,45 @@ impl GenServer for Adder {
                     EtfTerm::Integer(n) => i64::from(*n),
                     other => panic!("not an integer: {other:?}"),
                 };
-                CallReply::Reply {
-                    reply_term: EtfTerm::Integer((n(&els[1]) + n(&els[2])) as i32),
-                    state,
-                }
+                let reply = EtfTerm::Integer((n(&els[1]) + n(&els[2])) as i32);
+                call.reply(reply, state)
             }
-            _ => CallReply::Reply {
-                reply_term: EtfTerm::Atom("bad_request".parse().unwrap()),
-                state,
-            },
+            _ => call.reply(EtfTerm::Atom("bad_request".parse().unwrap()), state),
         }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+static DEFERRED_REPLY: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::mpsc::Sender<ReplyTo>>>,
+> = std::sync::OnceLock::new();
+
+struct DeferredAdder;
+
+impl GenServer for DeferredAdder {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        DEFERRED_REPLY
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .expect("deferred reply sender lock")
+            .as_ref()
+            .expect("test installed deferred reply sender")
+            .send(call.reply_to)
+            .expect("test worker receives reply capability");
+        CallReply::Defer { state }
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -212,12 +242,19 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
         ServiceSpec::gen_server::<Adder>(EtfTerm::Nil).registered("adder".parse().unwrap()),
     )
     .expect("spawn the native gen_server");
+    node.spawn_service_blocking(
+        ServiceSpec::gen_server::<DeferredAdder>(EtfTerm::Nil)
+            .registered("deferred_adder".parse().unwrap()),
+    )
+    .expect("spawn the deferred native gen_server");
 
     let module = define_erlang_module(
         node,
         "-module(bridge).\n\
-         -export([add/2]).\n\
-         add(A, B) -> gen_server:call(adder, {add, A, B}).\n",
+         -export([add/2, multi_add/0, multi_deferred/0]).\n\
+         add(A, B) -> gen_server:call(adder, {add, A, B}).\n\
+         multi_add() -> gen_server:multi_call([node()], adder, {add, 20, 22}).\n\
+         multi_deferred() -> gen_server:multi_call([node()], deferred_adder, go).\n",
     );
     assert_eq!(module, "bridge");
 
@@ -225,6 +262,43 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
         .eval_blocking("bridge", "add", &[2i64, 40i64], Duration::from_secs(2))
         .expect("bridge:add/2 -> gen_server:call(adder, ..) -> the Rust server");
     assert_eq!(sum, 42);
+
+    let (replies, bad_nodes): (Vec<(Atom, i64)>, Vec<Atom>) = node
+        .eval_blocking("bridge", "multi_add", &[] as &[i64], Duration::from_secs(2))
+        .expect("multi_call preserves its nested reply tag");
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1, 42);
+    assert!(bad_nodes.is_empty());
+
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    *DEFERRED_REPLY
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .expect("deferred reply sender lock") = Some(reply_tx);
+    let worker = std::thread::spawn(move || {
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive deferred multi_call capability")
+            .reply(EtfTerm::Integer(42))
+            .expect("queue deferred multi_call reply");
+    });
+    let (replies, bad_nodes): (Vec<(Atom, i64)>, Vec<Atom>) = node
+        .eval_blocking(
+            "bridge",
+            "multi_deferred",
+            &[] as &[i64],
+            Duration::from_secs(2),
+        )
+        .expect("deferred multi_call preserves its nested reply tag");
+    worker.join().expect("deferred reply worker");
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1, 42);
+    assert!(bad_nodes.is_empty());
+    *DEFERRED_REPLY
+        .get()
+        .expect("deferred sender initialized")
+        .lock()
+        .expect("deferred reply sender lock") = None;
 
     vm.stop_blocking();
 }

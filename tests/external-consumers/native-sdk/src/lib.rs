@@ -18,15 +18,16 @@ use sdk::messaging::{
     Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo,
 };
 use sdk::process::{
-    AtomError, AtomTableError, CallError, CallReply, CastReply, Child, CompileError,
-    DetachedReplyError, EtfTerm, EvalError, Fiber, FiberCallError, FiberEvalError,
-    FiberRecvTimeout,
-    FiberUnroutableDest, GenCallEnvelope, GenServer, InfoReply, IntoNodeDest, Mfa, MfaParseError,
-    MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError, ProcessMonitor,
-    RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart, SpawnError,
-    SpecError, SupervisorChildStartError, SupervisorOperationError, SupervisorStartError,
-    TryRecvError, WaitError, atom, register_native_fiber, register_native_gen_server,
-    register_native_typed_gen_server,
+    AtomError, AtomTableError, CallError, Child, CompileError, DetachedReplyError, EvalError, Fiber,
+    FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
+    MfaParseError, MultiCallOutcome, NodeDest, NodeDestError, Port, ProcessEffectError,
+    ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart,
+    SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
+    SupervisorStartError, TryRecvError, WaitError, atom, register_native_typed_gen_server,
+};
+use sdk::process::raw::{
+    Call, CallReply, CastReply, EtfTerm, GenServer, InfoReply, NativeFiber,
+    register_native_fiber, register_native_gen_server,
 };
 use sdk::resources::{
     NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
@@ -875,7 +876,7 @@ impl HandleCall<Ping> for Counter {
 }
 
 /// A typed callback can hand asynchronous work to the VM runtime without
-/// exposing a raw gen_call envelope.
+/// exposing a raw gen_call call.
 pub fn deferred_pong(sequence: u64) -> TypedCallReply<Pong> {
     TypedCallReply::defer(async move { Pong { sequence } })
 }
@@ -910,46 +911,28 @@ impl GenServer for RawPlanner {
         }
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        let EtfTerm::Tuple(elements) = envelope.request else {
-            return CallReply::Reply {
-                reply_term: EtfTerm::Atom(atom("bad_request")),
-                state,
-            };
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        let EtfTerm::Tuple(elements) = &call.request else {
+            return call.reply(EtfTerm::Atom(atom("bad_request")), state);
         };
         let [EtfTerm::Atom(tag), value] = elements.as_slice() else {
-            return CallReply::Reply {
-                reply_term: EtfTerm::Atom(atom("bad_request")),
-                state,
-            };
+            return call.reply(EtfTerm::Atom(atom("bad_request")), state);
         };
         if tag.as_str() != "raw_add" {
-            return CallReply::Reply {
-                reply_term: EtfTerm::Atom(atom("bad_request")),
-                state,
-            };
+            return call.reply(EtfTerm::Atom(atom("bad_request")), state);
         }
         let value = match value {
             EtfTerm::SmallInteger(value) => i64::from(*value),
             EtfTerm::Integer(value) => i64::from(*value),
             _ => {
-                return CallReply::Reply {
-                    reply_term: EtfTerm::Atom(atom("bad_request")),
-                    state,
-                };
+                return call.reply(EtfTerm::Atom(atom("bad_request")), state);
             }
         };
         let next = state + value;
         let Ok(reply) = i32::try_from(next) else {
-            return CallReply::Reply {
-                reply_term: EtfTerm::Atom(atom("out_of_range")),
-                state,
-            };
+            return call.reply(EtfTerm::Atom(atom("out_of_range")), state);
         };
-        CallReply::Reply {
-            reply_term: EtfTerm::Integer(reply),
-            state: next,
-        }
+        call.reply(EtfTerm::Integer(reply), next)
     }
 
     fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {

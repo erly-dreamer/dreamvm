@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{
     CallError, IntoNodeDest, MultiCallOutcome, Node, NodeDest, RegisteredNameOwner,
     SchedulerRuntime, ServiceSpec, SpawnError, ThreadTierPool, runtime_assembly, spawn_gen_server,
@@ -22,8 +23,6 @@ use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, Term};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::{Atom, Port};
 use tokio::runtime::Runtime;
 
@@ -138,24 +137,19 @@ impl GenServer for Sum {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
         // The codec's `#[term(tuple)]` for a named-field struct is the TAGGED
         // form `{sum_req, A, B}` (tag = snake(TypeName)), so the server matches
         // that shape -- exactly what a hand-written Erlang record clause reads.
-        match &envelope.request {
+        match &call.request {
             EtfTerm::Tuple(els)
                 if els.len() == 3
                     && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "sum_req") =>
             {
-                CallReply::Reply {
-                    reply_term: EtfTerm::Integer((int_of(&els[1]) + int_of(&els[2])) as i32),
-                    state,
-                }
+                let reply = EtfTerm::Integer((int_of(&els[1]) + int_of(&els[2])) as i32);
+                call.reply(reply, state)
             }
-            _ => CallReply::Reply {
-                reply_term: EtfTerm::Atom(atom("bad_request")),
-                state,
-            },
+            _ => call.reply(EtfTerm::Atom(atom("bad_request")), state),
         }
     }
 
@@ -179,11 +173,8 @@ impl GenServer for WrongReply {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        CallReply::Reply {
-            reply_term: EtfTerm::Atom(atom("not_an_integer")),
-            state,
-        }
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        call.reply(EtfTerm::Atom(atom("not_an_integer")), state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -207,11 +198,8 @@ impl GenServer for FailsInit {
         ]))
     }
 
-    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        CallReply::Reply {
-            reply_term: EtfTerm::Atom(atom("unreachable")),
-            state,
-        }
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        call.reply(EtfTerm::Atom(atom("unreachable")), state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -464,21 +452,15 @@ impl GenServer for InfoCounter {
         Ok(0)
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        match &envelope.request {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        match &call.request {
             EtfTerm::Tuple(els)
                 if els.len() == 1
                     && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "count") =>
             {
-                CallReply::Reply {
-                    reply_term: EtfTerm::Integer(state as i32),
-                    state,
-                }
+                call.reply(EtfTerm::Integer(state as i32), state)
             }
-            _ => CallReply::Reply {
-                reply_term: EtfTerm::Atom(atom("bad_request")),
-                state,
-            },
+            _ => call.reply(EtfTerm::Atom(atom("bad_request")), state),
         }
     }
 

@@ -125,7 +125,7 @@ inventory::collect!(NativeChildType);
 /// Convert the detached native-spawn argument at the boundary of a callback
 /// whose public contract uses `erly_etf::Term`.
 #[doc(hidden)]
-pub fn raw_native_gen_server_init<G: erly_genserver_core::GenServer>(
+pub fn raw_native_gen_server_init<G: crate::raw_gen_server::GenServer>(
     sched: &mut Scheduler,
     name: Atom,
     init_args: OffHeapTerm,
@@ -136,7 +136,14 @@ pub fn raw_native_gen_server_init<G: erly_genserver_core::GenServer>(
             "gen_server init argument cannot be represented as ETF: {error}"
         ))
     })?;
-    crate::spawn_gen_server::<G>(sched, name, init_args, runtime).map_err(|error| match error {
+    crate::gen_server_host::spawn_raw_gen_server_with_limits::<G>(
+        sched,
+        Some(name),
+        init_args,
+        runtime,
+        dreamvm_process::PendingWorkLimits::new(),
+    )
+    .map_err(|error| match error {
         erly_genserver_core::GenServerError::InitFailed { reason } => {
             let reason = dreamvm_etf::etf_to_dream_unindexed(&reason).unwrap_or_else(|error| {
                 DreamTerm::binary(
@@ -157,7 +164,7 @@ pub fn raw_native_gen_server_init<G: erly_genserver_core::GenServer>(
     })
 }
 
-/// Let BEAM code start a raw [`GenServer`](erly_genserver_core::GenServer).
+/// Let BEAM code start a raw [`GenServer`](crate::raw_gen_server::GenServer).
 ///
 /// `$name` is the type atom passed to `dreamvm:spawn_native/2,3`; `$ty` is the
 /// Rust service type. The macro adds the service to the executable's link-time

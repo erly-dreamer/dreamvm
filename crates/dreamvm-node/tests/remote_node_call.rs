@@ -4,13 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{CallError, Node, ProcessSpec, ServiceSpec, ShutdownOutcome, VmConfig};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_node::{LocalCluster, LocalClusterConfig};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::{Atom, Pid};
 
 const ALPHA: &str = "call_alpha@127.0.0.1";
@@ -76,8 +75,8 @@ impl GenServer for ProbeServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        let action = match &envelope.request {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        let action = match &call.request {
             EtfTerm::Tuple(fields)
                 if fields.len() == 2
                     && matches!(&fields[0], EtfTerm::Atom(tag) if tag.as_str() == "probe_request") =>
@@ -90,13 +89,10 @@ impl GenServer for ProbeServer {
             _ => "bad_request",
         };
         match action {
-            "reply" => CallReply::Reply {
-                reply_term: EtfTerm::Integer(42),
-                state,
-            },
+            "reply" => call.reply(EtfTerm::Integer(42), state),
             "hold" => {
                 HELD_CALLS.fetch_add(1, Ordering::SeqCst);
-                CallReply::Defer { envelope, state }
+                CallReply::Defer { state }
             }
             "stop" => CallReply::StopNoReply {
                 reason: EtfTerm::Tuple(vec![
@@ -105,10 +101,7 @@ impl GenServer for ProbeServer {
                 ]),
                 state,
             },
-            _ => CallReply::Reply {
-                reply_term: EtfTerm::Integer(-1),
-                state,
-            },
+            _ => call.reply(EtfTerm::Integer(-1), state),
         }
     }
 

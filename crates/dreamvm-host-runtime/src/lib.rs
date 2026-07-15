@@ -77,6 +77,7 @@ mod native_validation;
 mod net_kernel_host;
 mod node;
 mod process_tier;
+pub mod raw_gen_server;
 #[doc(hidden)]
 pub mod runtime_assembly;
 mod scheduler_runtime;
@@ -150,7 +151,7 @@ pub struct SubstrateWiring {
 // runtime integration tests.
 #[doc(hidden)]
 pub use gen_server_host::{SupervisedGenServer, spawn_gen_server, spawn_hibernating_gen_server};
-pub use hibernate::{Hibernate, HibernateAfter};
+pub use hibernate::HibernateAfter;
 // Native child registration reached by `dreamvm:spawn_native/2,3`.
 #[cfg(feature = "beam")]
 pub use native_spawn_host::{

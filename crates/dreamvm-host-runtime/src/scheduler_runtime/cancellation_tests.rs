@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply, ReplyTo};
 #[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
@@ -13,13 +14,10 @@ use dreamvm_messaging::Request;
 #[cfg(feature = "beam")]
 use dreamvm_nif::OwnedTerm;
 use dreamvm_nif::{Decode, Encode};
-use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_sched::Scheduler;
 #[cfg(feature = "beam")]
 use dreamvm_term::AtomIndex;
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::{GenCallEnvelope, NodeSubstrate};
 use erly_symbols::Atom;
 
 use super::{RuntimeCancellationState, SchedulerRuntime};
@@ -93,7 +91,7 @@ async fn dropping_pending_owned_term_eval_reclaims_its_alias_and_runner() {
     drop(vm);
 }
 
-static DEFERRED_CALL: OnceLock<Mutex<Option<std::sync::mpsc::SyncSender<GenCallEnvelope>>>> =
+static DEFERRED_CALL: OnceLock<Mutex<Option<std::sync::mpsc::SyncSender<ReplyTo>>>> =
     OnceLock::new();
 
 struct DeferredServer;
@@ -105,16 +103,16 @@ impl GenServer for DeferredServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
         DEFERRED_CALL
             .get_or_init(|| Mutex::new(None))
             .lock()
             .expect("deferred-call sender poisoned")
             .as_ref()
             .expect("test installed deferred-call sender")
-            .send(envelope.clone())
-            .expect("test receives deferred envelope");
-        CallReply::Defer { envelope, state }
+            .send(call.reply_to)
+            .expect("test receives deferred reply capability");
+        CallReply::Defer { state }
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -131,15 +129,14 @@ impl GenServer for DeferredServer {
 #[reply(i64)]
 struct Hold;
 
-static BLOCKING_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCallEnvelope>>>> =
+static BLOCKING_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<ReplyTo>>>> =
     OnceLock::new();
-static SHUTDOWN_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCallEnvelope>>>> =
-    OnceLock::new();
-static ORDERED_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCallEnvelope>>>> =
+static ORDERED_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<ReplyTo>>>> =
     OnceLock::new();
 static ORDERED_IMMEDIATE: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
-static SHUTDOWN_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCallEnvelope>>>> =
+static SHUTDOWN_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<ReplyTo>>>> =
     OnceLock::new();
+static SHUTDOWN_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<ReplyTo>>>> = OnceLock::new();
 
 struct BlockingDeferredServer;
 
@@ -150,16 +147,16 @@ impl GenServer for BlockingDeferredServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
         BLOCKING_MULTI_CALL
             .get_or_init(|| Mutex::new(None))
             .lock()
             .expect("blocking multi-call sender poisoned")
             .as_ref()
             .expect("test installed blocking multi-call sender")
-            .send(envelope.clone())
-            .expect("test receives blocking multi-call envelope");
-        CallReply::Defer { envelope, state }
+            .send(call.reply_to)
+            .expect("test receives blocking multi-call reply capability");
+        CallReply::Defer { state }
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -180,16 +177,16 @@ impl GenServer for ShutdownDeferredServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
         SHUTDOWN_CALL
             .get_or_init(|| Mutex::new(None))
             .lock()
             .expect("shutdown-call sender poisoned")
             .as_ref()
             .expect("test installed shutdown-call sender")
-            .send(envelope.clone())
-            .expect("test receives shutdown-call envelope");
-        CallReply::Defer { envelope, state }
+            .send(call.reply_to)
+            .expect("test receives shutdown-call reply capability");
+        CallReply::Defer { state }
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -210,16 +207,16 @@ impl GenServer for OrderedDeferredServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
         ORDERED_MULTI_CALL
             .get_or_init(|| Mutex::new(None))
             .lock()
             .expect("ordered multi-call sender poisoned")
             .as_ref()
             .expect("test installed ordered multi-call sender")
-            .send(envelope.clone())
-            .expect("test receives ordered deferred envelope");
-        CallReply::Defer { envelope, state }
+            .send(call.reply_to)
+            .expect("test receives ordered deferred reply capability");
+        CallReply::Defer { state }
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -240,7 +237,7 @@ impl GenServer for OrderedImmediateServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
         ORDERED_IMMEDIATE
             .get_or_init(|| Mutex::new(None))
             .lock()
@@ -249,10 +246,7 @@ impl GenServer for OrderedImmediateServer {
             .expect("test installed ordered immediate sender")
             .send(())
             .expect("test observes immediate completion");
-        CallReply::Reply {
-            reply_term: EtfTerm::Integer(7),
-            state,
-        }
+        call.reply(EtfTerm::Integer(7), state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -273,16 +267,16 @@ impl GenServer for ShutdownMultiCallServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
         SHUTDOWN_MULTI_CALL
             .get_or_init(|| Mutex::new(None))
             .lock()
             .expect("shutdown multi-call sender poisoned")
             .as_ref()
             .expect("test installed shutdown multi-call sender")
-            .send(envelope.clone())
-            .expect("test receives shutdown multi-call envelope");
-        CallReply::Defer { envelope, state }
+            .send(call.reply_to)
+            .expect("test receives shutdown multi-call reply capability");
+        CallReply::Defer { state }
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -303,11 +297,8 @@ impl GenServer for ImmediateServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        CallReply::Reply {
-            reply_term: EtfTerm::Integer(7),
-            state,
-        }
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        call.reply(EtfTerm::Integer(7), state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -328,7 +319,7 @@ impl GenServer for ExitWithoutReply {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, _call: Call) -> CallReply<Self::State> {
         CallReply::StopNoReply {
             reason: EtfTerm::Tuple(vec![
                 EtfTerm::Atom(atom("server_crash")),
@@ -356,12 +347,8 @@ impl GenServer for ReplyThenExit {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        CallReply::Stop {
-            reply_term: EtfTerm::Integer(7),
-            reason: EtfTerm::Atom(atom("normal")),
-            state,
-        }
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        call.stop(EtfTerm::Integer(7), EtfTerm::Atom(atom("normal")), state)
     }
 
     fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
@@ -581,11 +568,6 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn immediate server");
-    let mut late_reply = DreamSubstrateTx::new(
-        scheduler.host_op_sender(),
-        scheduler.arc_pid_gen(),
-        scheduler.arc_atom_table(),
-    );
     let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
     let baseline = vm.quiesce_state().expect("scheduler running");
     let node = vm.node().clone();
@@ -613,7 +595,7 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
     );
     assert!(matches!(outcomes[1].result(), Ok(reply) if *reply == 7));
 
-    let envelope = envelope_rx
+    let reply_to = envelope_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("deferred server observed the call");
     assert_eq!(
@@ -622,8 +604,8 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
         "timeout must reclaim the pending sender and registered reply alias"
     );
 
-    late_reply
-        .reply_gen_call(&envelope, EtfTerm::Integer(42))
+    reply_to
+        .reply(EtfTerm::Integer(42))
         .expect("queue deliberately late reply");
     assert!(vm.quiesce(), "scheduler accepts the late reply fence");
     assert_eq!(
@@ -671,11 +653,6 @@ async fn blocking_multi_call_preserves_input_order_after_out_of_order_replies() 
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn ordered immediate server");
-    let mut reply = DreamSubstrateTx::new(
-        scheduler.host_op_sender(),
-        scheduler.arc_pid_gen(),
-        scheduler.arc_atom_table(),
-    );
     let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
     let node = vm.node().clone();
 
@@ -689,14 +666,14 @@ async fn blocking_multi_call_preserves_input_order_after_out_of_order_replies() 
             Duration::from_secs(5),
         )
     });
-    let envelope = deferred_rx
+    let reply_to = deferred_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("deferred call reaches its server");
     immediate_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("second input completes before the first replies");
-    reply
-        .reply_gen_call(&envelope, EtfTerm::Integer(42))
+    reply_to
+        .reply(EtfTerm::Integer(42))
         .expect("release the first input after the second completed");
 
     let outcomes = calls.await.expect("blocking multi-call task");
@@ -779,11 +756,6 @@ async fn dropping_pending_call_reclaims_alias_and_drops_a_late_reply() {
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn deferred server");
-    let mut late_reply = DreamSubstrateTx::new(
-        scheduler.host_op_sender(),
-        scheduler.arc_pid_gen(),
-        scheduler.arc_atom_table(),
-    );
     let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
     let node = vm.node().clone();
     let baseline = vm.quiesce_state().expect("scheduler running");
@@ -793,7 +765,7 @@ async fn dropping_pending_call_reclaims_alias_and_drops_a_late_reply() {
         futures_util::poll!(call.as_mut()).is_pending(),
         "the deferred real gen_call must leave Node::call pending"
     );
-    let envelope = envelope_rx
+    let reply_to = envelope_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("real gen_server observed the call");
     assert_eq!(
@@ -813,8 +785,8 @@ async fn dropping_pending_call_reclaims_alias_and_drops_a_late_reply() {
         "dropping the future must queue observable call-alias cleanup"
     );
 
-    late_reply
-        .reply_gen_call(&envelope, EtfTerm::Integer(42))
+    reply_to
+        .reply(EtfTerm::Integer(42))
         .expect("queue deliberately late reply");
     assert!(vm.quiesce(), "scheduler accepts the late reply fence");
     assert_eq!(

@@ -22,8 +22,11 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::raw_gen_server::{
+    Call, CallReply, CastReply, GenServer, Hibernate, InfoReply,
+};
 use dreamvm_host_runtime::{
-    CallError, HandleCall, Hibernate, HibernateAfter, NoMessage, SchedulerRuntime, ServiceSpec,
+    CallError, HandleCall, HibernateAfter, NoMessage, SchedulerRuntime, ServiceSpec,
     TypedCallReply, TypedGenServer, TypedHibernate, spawn_hibernating_gen_server,
 };
 use dreamvm_messaging::Request;
@@ -32,8 +35,6 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
-use erly_node_substrate::GenCallEnvelope;
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
@@ -110,22 +111,16 @@ impl GenServer for Cached {
         })
     }
 
-    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
-        match &envelope.request {
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        match &call.request {
             EtfTerm::Atom(a) if a.as_str() == "bump" => {
                 let next = Working {
                     count: state.count + 1,
                     _cache: state._cache,
                 };
-                CallReply::Reply {
-                    reply_term: EtfTerm::Integer(next.count as i32),
-                    state: next,
-                }
+                call.reply(EtfTerm::Integer(next.count as i32), next)
             }
-            _ => CallReply::Reply {
-                reply_term: EtfTerm::Atom(Atom::known("badreq")),
-                state,
-            },
+            _ => call.reply(EtfTerm::Atom(Atom::known("badreq")), state),
         }
     }
 
@@ -171,7 +166,7 @@ fn send_gen_call(
     mref: &ErlRef,
     request: DreamTerm,
 ) {
-    let envelope = DreamTerm::tuple(vec![
+    let call = DreamTerm::tuple(vec![
         DreamTerm::atom_indexed(AtomIndex::pack(atom("$gen_call"), 0, 0)),
         DreamTerm::tuple(vec![
             DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
@@ -180,8 +175,8 @@ fn send_gen_call(
         request,
     ]);
     assert!(
-        sched.process_table_mut().send(server, envelope),
-        "the gen_call envelope must enqueue into the server's mailbox"
+        sched.process_table_mut().send(server, call),
+        "the gen_call call must enqueue into the server's mailbox"
     );
 }
 
