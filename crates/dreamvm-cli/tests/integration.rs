@@ -1071,7 +1071,7 @@ fn copied_application_help_uses_its_own_command_name() {
 }
 
 #[test]
-fn namespaced_erl_help_covers_common_runtime_controls() {
+fn namespaced_erl_help_covers_common_runtime_controls_and_remote_shells() {
     let output = dreamvm_cli()
         .args(["erl", "--help"])
         .output()
@@ -1089,6 +1089,14 @@ fn namespaced_erl_help_covers_common_runtime_controls() {
         );
     }
     assert!(help.contains("configure DREAM's runtime"));
+    assert!(
+        help.contains("-remsh NAME"),
+        "missing Erlang remote-shell flag"
+    );
+    assert!(
+        help.contains("or -sname to name the local shell node"),
+        "remote-shell help must explain DREAM's local-node requirement"
+    );
 }
 
 #[test]

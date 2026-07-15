@@ -162,6 +162,8 @@ use the usual Erlang spelling, including:
 
   -name NAME, -sname NAME      Start a distributed node
   -setcookie COOKIE            Set its distribution cookie
+  -remsh NAME                  Connect this shell to a remote node; use -name
+                               or -sname to name the local shell node
   -pa DIR, -pz DIR             Add a directory to the code path
   -boot FILE                   Use an OTP boot script
   -boot_var VAR VALUE          Bind a variable used by the boot script
