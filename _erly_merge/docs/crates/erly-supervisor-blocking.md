@@ -12,10 +12,10 @@ The blocking client half of ADR 0017's sans-io / -blocking pair for the OTP
 `supervisor` module. Pairs with `erly-supervisor` (the sans-io codec,
 layer 4); this crate owns the connection-driving wrapper:
 
-- `SupervisorClient<A: Adapter>` -- a connection-owning client generic
+- `SupervisorClient<A: Adapter>`: a connection-owning client generic
   over the `erly-erldist::Adapter` trait (re-exported via
   `erly-erldist-blocking`).
-- `SupervisorClient::connect(local, peer, cookie, options)` -- performs
+- `SupervisorClient::connect(local, peer, cookie, options)`: performs
   the EPMD lookup + dist handshake + local-caller synthesis, returning
   a ready-to-use client. The **standalone** constructor per ADR 0022;
   fabricates a `self_pid`.
@@ -28,13 +28,13 @@ layer 4); this crate owns the connection-driving wrapper:
   client to the Node-owned adapter, and returns
   `(SupervisorClient, Pid)` so the caller can `recv` on the
   mailbox. See *Identity sources* below.
-- One typed method per BIF -- the read-only queries `which_children`,
+- One typed method per BIF: the read-only queries `which_children`,
   `count_children`, `get_childspec`, and `get_callback_module` (the last
   takes a `pid()`, not a `sup_ref`), plus the destructive verbs
   `restart_child`, `terminate_child`, `delete_child`, and `start_child`.
   Each encodes its arguments via the sans-io sibling's encoder, drives the
   RPC round trip, and decodes the reply via the sibling's decoder.
-- `SupervisorClientError` -- the blocking error type, with eleven variants
+- `SupervisorClientError`: the blocking error type, with eleven variants
   covering both codec-side failures (re-surfaced via
   `From<SupervisorError>`: `BadRpc`, `UnexpectedReply`, `DecodeChild`,
   `MissingCountKey`, `MalformedCountValue`, `ChildMutationFailed`) and
@@ -53,7 +53,7 @@ Reference: `lib/stdlib/src/supervisor.erl`.
 ## Identity sources
 
 Per ADR 0022, every client-style crate that synthesises caller
-identity exposes two constructors -- one for the **standalone**
+identity exposes two constructors: one for the **standalone**
 shape (no `erly-node-blocking` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `erly-node-blocking`'s
 `ProcessRegistry` is the source of truth for the local pid).
@@ -86,7 +86,7 @@ was used.
 ## Scope
 
 This crate adds nothing to the BIF family that `erly-supervisor` does
-not already cover -- it is the I/O adapter for the codec, no more. The
+not already cover: it is the I/O adapter for the codec, no more. The
 full BIF coverage, behavioural guarantees, type rationale, performance
 budget, test strategy, and design notes live in
 `docs/crates/erly-supervisor.md`. The shared content is deliberately
@@ -202,9 +202,11 @@ of the live-node blocking family.
 
 Per-call overhead dominated by the underlying RPC round trip
 (sub-millisecond on loopback, tens of milliseconds on a typical LAN).
-Crate-local work -- envelope construction (sans-io sibling) + decode
-(sans-io sibling) + drive loop (this crate) -- is microseconds.
-Benchmarks not earned (deferred-with-trigger per ADR 0015).
+Crate-local work (envelope construction via the sans-io sibling,
+decode via the sans-io sibling, drive loop in this crate) is
+microseconds.
+Benchmarks not shipped at v0.1 (per ADR 0015, a measurement gate
+waits for a caller that surfaces a perf-sensitive workload).
 
 ## Test strategy
 
@@ -242,8 +244,9 @@ the rest of the live-node blocking family.
 1. **Connection re-use across multiple `-blocking` families.** A tool
    builder driving cluster-style queries across multiple BIF families
    currently builds one client per family. A shared-connection
-   abstraction earns its place when a caller surfaces multi-wrapper
-   composition; not earned at v0.1.
+   abstraction is speculative ergonomics: no caller has surfaced
+   multi-wrapper composition. Waits for a consumer per
+   `simplicity.md`.
 2. **Supervision tree walk at the live tier.** Recursive traversal
    (call `which_children`, extract child supervisor pids, recurse)
    is a live-tier composition that tool builders would use. A typed
