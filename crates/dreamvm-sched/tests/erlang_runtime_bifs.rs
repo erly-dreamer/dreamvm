@@ -769,9 +769,9 @@ fn erlang_system_info_v06_keys_have_correct_shapes() {
         ReprView::Int(n) => assert!(n >= 0, "ets_count must be >= 0, got {n}"),
         other => panic!("ets_count must be int, got {other:?}"),
     }
-    // ets_limit: positive integer
+    // ets_limit: pinned OTP 29 default
     match elems[3].view() {
-        ReprView::Int(n) => assert!(n > 0, "ets_limit must be > 0, got {n}"),
+        ReprView::Int(n) => assert_eq!(n, 8_192, "ets_limit must match OTP 29"),
         other => panic!("ets_limit must be int, got {other:?}"),
     }
     // port_count: non-negative integer

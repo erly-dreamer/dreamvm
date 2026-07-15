@@ -566,8 +566,9 @@ pub struct SchedulerConfig {
 
     /// `+e <N>` -- maximum number of ETS tables.
     ///
-    /// OTP default: 32 768. Values below the compiled-in minimum are accepted
-    /// (useful in test setups). Wired into `EtsRegistry::set_max_tables`.
+    /// OTP 29 defaults to 8 192. Smaller values are accepted by the argument
+    /// parser and clamped to that minimum when ETS is configured, matching
+    /// `erl`. Wired into `EtsRegistry::set_max_tables`.
     pub max_ets_tables: Option<u32>,
 
     /// `+S <N>` / `+S <N>:<M>` -- scheduler thread count (total).
@@ -1005,10 +1006,8 @@ pub struct VmFlags {
     /// `+e <N>` -- maximum number of ETS tables.
     ///
     /// OTP default: 8 192 (`DB_DEF_MAX_TABS` in `erts/emulator/beam/erl_db.h`).
-    /// The flag accepts any non-negative integer; values below the default are
-    /// accepted (OTP allows this; small limits are useful in test setups).
-    /// DREAM exposes 1 400 as the `+e`-less default to match the older
-    /// OTP documentation figure; operators can raise it with `+e`.
+    /// The argument parser accepts any non-negative integer. ETS clamps values
+    /// below the default back to 8 192 during initialization, as OTP does.
     pub max_tables: Option<u32>,
 
     /// `+zdbbl <N>` -- distribution buffer busy limit (KB).

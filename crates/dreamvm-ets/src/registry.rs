@@ -200,10 +200,8 @@ pub struct EtsRegistry {
     next_id: u64,
     /// Maximum number of simultaneously existing tables (`+e`).
     ///
-    /// OTP default (DREAM): 1 400, matching the documented OTP `+e` default
-    /// in the `erl` man page. The actual C BEAM default in
-    /// `erts/emulator/beam/erl_db.h` is `DB_DEF_MAX_TABS = 8 192`;
-    /// DREAM uses the older documented figure as a more conservative default.
+    /// OTP 29 defaults to 8 192 (`DB_DEF_MAX_TABS` in `erl_db.h`) and clamps a
+    /// smaller `+e` value back to that default during ETS initialization.
     /// When the table count reaches this limit, `new_table` returns
     /// `Err(EtsError::SystemLimit)`.
     ///
@@ -213,8 +211,8 @@ pub struct EtsRegistry {
 }
 
 impl EtsRegistry {
-    /// The default `+e` limit. DREAM uses 1 400 (the older documented default).
-    pub const DEFAULT_MAX_TABLES: u32 = 1_400;
+    /// The pinned OTP default `+e` limit.
+    pub const DEFAULT_MAX_TABLES: u32 = 8_192;
 
     /// Create an empty registry with the default table limit.
     pub fn new() -> Self {
@@ -229,9 +227,11 @@ impl EtsRegistry {
         }
     }
 
-    /// Set the maximum table count (from `+e` / `configure_vm_flags`).
+    /// Set the maximum table count from `+e` / runtime configuration.
+    ///
+    /// OTP clamps values below [`Self::DEFAULT_MAX_TABLES`] to the default.
     pub fn set_max_tables(&mut self, limit: u32) {
-        self.max_tables = limit;
+        self.max_tables = limit.max(Self::DEFAULT_MAX_TABLES);
     }
 
     /// The configured table limit.
@@ -5194,7 +5194,9 @@ mod tests {
     #[test]
     fn new_table_enforces_max_tables_limit() {
         let mut reg = EtsRegistry::new();
-        reg.set_max_tables(2);
+        // Use a deliberately tiny internal cap to exercise the boundary;
+        // public `+e` configuration follows OTP's 8,192 minimum.
+        reg.max_tables = 2;
         let owner = make_pid(1);
 
         // Two tables -- at the limit: both should succeed.
@@ -5214,7 +5216,7 @@ mod tests {
     #[test]
     fn new_table_just_below_limit_succeeds() {
         let mut reg = EtsRegistry::new();
-        reg.set_max_tables(3);
+        reg.max_tables = 3;
         let owner = make_pid(1);
 
         for i in 0..3u32 {
@@ -5248,15 +5250,17 @@ mod tests {
         }
     }
 
-    /// `set_max_tables` / `max_tables` round-trip; default is 1400.
+    /// `set_max_tables` / `max_tables` follow OTP's 8,192 minimum.
     #[test]
     fn max_tables_default_and_setter() {
         let mut reg = EtsRegistry::new();
         assert_eq!(
             reg.max_tables(),
             EtsRegistry::DEFAULT_MAX_TABLES,
-            "default must be 1400"
+            "default must match pinned OTP"
         );
+        reg.set_max_tables(2);
+        assert_eq!(reg.max_tables(), EtsRegistry::DEFAULT_MAX_TABLES);
         reg.set_max_tables(9999);
         assert_eq!(reg.max_tables(), 9999);
     }
