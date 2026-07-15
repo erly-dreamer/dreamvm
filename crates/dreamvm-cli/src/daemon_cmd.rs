@@ -638,6 +638,51 @@ fn expand_args_file_in_erl_flags(tokens: Vec<String>) -> Result<Vec<String>, Dae
     Ok(out)
 }
 
+/// Apply erlexec's `-env NAME VALUE` front-end option to the VM environment.
+///
+/// The real launcher consumes this option before starting the emulator; it is
+/// not visible through `init:get_arguments/0`. Preserve every other token and
+/// stop interpreting options at `-extra`, where values belong to the program.
+fn extract_erl_environment_flags(
+    tokens: Vec<String>,
+) -> Result<(Vec<String>, Vec<String>), DaemonError> {
+    let mut flags = Vec::with_capacity(tokens.len());
+    let mut assignments = Vec::new();
+    let mut i = 0;
+
+    while i < tokens.len() {
+        if tokens[i] == "-extra" {
+            flags.extend(tokens[i..].iter().cloned());
+            break;
+        }
+        if tokens[i] == "-env" {
+            let Some(name) = tokens.get(i + 1) else {
+                return Err(DaemonError::usage("-env requires NAME and VALUE"));
+            };
+            let Some(value) = tokens.get(i + 2) else {
+                return Err(DaemonError::usage("-env requires NAME and VALUE"));
+            };
+            if name.is_empty() || name.contains('=') || name.contains('\0') {
+                return Err(DaemonError::usage(
+                    "-env requires a non-empty environment name without '=' or NUL",
+                ));
+            }
+            if value.contains('\0') {
+                return Err(DaemonError::usage("-env value cannot contain a NUL byte"));
+            }
+            assignments.push(format!("{name}={value}"));
+            i += 3;
+            continue;
+        }
+
+        let end = (i + 1 + erlexec_value_skip(&tokens, i)).min(tokens.len());
+        flags.extend(tokens[i..end].iter().cloned());
+        i = end;
+    }
+
+    Ok((flags, assignments))
+}
+
 fn is_erl_flag_token(t: &str) -> bool {
     t.starts_with('-') || t.starts_with('+')
 }
@@ -883,7 +928,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-user" | "-extra" | "-s" | "-run" | "-eval" | "-name" | "-sname" | "-setcookie"
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
-        | "-heart"
+        | "-heart" | "-env"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
         // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
         // emulator effect), `-nohup`/`-no_epmd` (erlexec.c:788-793 -- forwarded
@@ -904,8 +949,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
 
         // Recognised erlexec/front-end flags whose OTP behaviour DREAM does
         // not yet reproduce. Failing loud is the CB-4f discovery discipline.
-        "-env"
-        | "-configfd"
+        "-configfd"
         | "-emu_type"
         | "-emu_flavor"
         | "-epmd"
@@ -1190,13 +1234,11 @@ fn run_inner(
     //    (projected_vm_args, collect_vm_args_flags, configure_init_args, ...).
     //    The OTP-tool launcher already expands before building DaemonArgs, so
     //    the re-scan here is a no-op for that path.
-    let mut args = {
-        let expanded = expand_args_file_in_erl_flags(args.erl_flags)?;
-        DaemonArgs {
-            erl_flags: expanded,
-            ..args
-        }
-    };
+    let mut args = args;
+    let expanded = expand_args_file_in_erl_flags(std::mem::take(&mut args.erl_flags))?;
+    let (erl_flags, environment) = extract_erl_environment_flags(expanded)?;
+    args.erl_flags = erl_flags;
+    args.beam_env_set.extend(environment);
 
     // 0b. Publish the shell-mode flag before any banner or progress line so
     //    `daemon_note!`/`daemon_enote!` route correctly from the first print.
@@ -12656,11 +12698,34 @@ mod tests {
     // CB-4f: compat flag support classes.
 
     #[test]
-    fn compat_support_raises_recognised_unsupported_flag() {
-        let err = check_compat_flag_support("erl", &flags(&["-env", "FOO", "bar"]))
-            .expect_err("-env is recognised but not yet supported");
-        assert_eq!(err.code, EXIT_USAGE);
-        assert_eq!(err.message, "dream: erl: flag '-env' not yet supported");
+    fn compat_support_accepts_environment_flag() {
+        check_compat_flag_support("erl", &flags(&["-env", "FOO", "bar", "-noshell"]))
+            .expect("-env is implemented by the launcher");
+    }
+
+    #[test]
+    fn erl_environment_flags_are_consumed_before_extra() {
+        let (remaining, environment) = extract_erl_environment_flags(flags(&[
+            "-env", "MODE", "first", "-noshell", "-env", "MODE", "second", "-extra", "-env",
+            "PLAIN", "value",
+        ]))
+        .expect("valid environment flags");
+
+        assert_eq!(environment, ["MODE=first", "MODE=second"]);
+        assert_eq!(
+            remaining,
+            flags(&["-noshell", "-extra", "-env", "PLAIN", "value"])
+        );
+    }
+
+    #[test]
+    fn erl_environment_flag_requires_two_values() {
+        assert!(extract_erl_environment_flags(flags(&["-env", "MODE"])).is_err());
+        assert_eq!(
+            extract_erl_environment_flags(flags(&["-env", "MODE", "--"]))
+                .expect("erlexec accepts a dash-looking positional value"),
+            (Vec::new(), flags(&["MODE=--"]))
+        );
     }
 
     #[test]

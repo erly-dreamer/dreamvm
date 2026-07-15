@@ -166,7 +166,7 @@ Current quality-of-life candidates:
 - **Language-launcher parity.** The namespaced and multi-call help surfaces
   track the pinned OTP and Elixir option inventories without requiring host
   language binaries. Known high-level launcher gaps fail explicitly instead
-  of being ignored. They include `erl`'s `-env`, `-configfd`,
+  of being ignored. They include `erl`'s `-configfd`,
   `-emu_type`, `-emu_flavor`, `-epmd`, `-start_epmd`, `-make`, `-compile`,
   `-man`, and `-master`, plus Elixir and IEx's detached `--pipe-to` mode.
   Close these as launcher-compatibility work; do not paper over them with host

@@ -168,6 +168,7 @@ use the usual Erlang spelling, including:
   -boot FILE                   Use an OTP boot script
   -boot_var VAR VALUE          Bind a variable used by the boot script
   -config FILE                 Load an OTP sys.config file
+  -env NAME VALUE              Set an environment variable before boot
   -args_file FILE              Read more emulator arguments from a file
   -eval EXPR                   Evaluate Erlang source during boot
   -run MOD FUN [ARGS...]       Call an exported Erlang function during boot
@@ -192,8 +193,8 @@ command's help covers persistent configuration, releases, logging, and service
 lifecycle.
 
 Recognized OTP launcher modes that DREAM does not provide yet fail with status
-2 instead of being ignored. These include -env, -configfd, -emu_type,
--emu_flavor, -epmd, -start_epmd, -make, -compile, -man, and -master.
+2 instead of being ignored. These include -configfd, -emu_type, -emu_flavor,
+-epmd, -start_epmd, -make, -compile, -man, and -master.
 
 The compatibility basename `erl` keeps OTP's launcher rules; OTP itself does
 not define a standalone `erl --help` command."#;

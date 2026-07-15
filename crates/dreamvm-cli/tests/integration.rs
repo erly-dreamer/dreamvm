@@ -3093,45 +3093,41 @@ fn erl_symlink_otp_compat_dispatch_accepts_plus_b_noshell() {
     );
 }
 
-/// CB-4f: recognised-but-unsupported OTP launcher flags fail loud instead of
-/// silently diverging. `-env` is an erlexec flag that sets an OS environment
-/// variable before boot; DREAM does not implement that yet, so the compat shim
-/// must report the gap precisely and record it when DREAM_COMPAT_REPORT is set.
+/// `-env NAME VALUE` is consumed by erlexec before boot. DREAM applies it to
+/// the VM-owned environment without leaking it into the host process.
 #[cfg(unix)]
 #[test]
-fn erl_symlink_unsupported_recognised_flag_raises_and_records() {
+fn erl_symlink_env_flag_is_visible_to_beam() {
     use std::os::unix::fs::symlink;
     use std::process::Command;
     use tempfile::TempDir;
 
     let tmp = TempDir::new().expect("create tempdir");
     let erl_path = tmp.path().join("erl");
-    let report = tmp.path().join("compat.report");
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     symlink(&bin, &erl_path).expect("create erl symlink");
 
     let out = Command::new(&erl_path)
-        .args(["-env", "FOO", "bar"])
-        .env("DREAM_COMPAT_REPORT", &report)
+        .args([
+            "-env",
+            "DREAM_ENV_PROBE",
+            "from-erl-flag",
+            "-noshell",
+            "-eval",
+            "io:format(\"~s~n\", [os:getenv(\"DREAM_ENV_PROBE\")]), halt(0).",
+        ])
+        .env_remove("DREAM_ENV_PROBE")
+        .env("HOME", tmp.path())
         .output()
         .expect("spawn erl");
 
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "unsupported flag is a usage error"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("dream: erl: flag '-env' not yet supported"),
-        "stderr must name the unsupported compat flag, got:\n{stderr}"
+        out.status.success(),
+        "erl -env failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
-
-    let report_text = std::fs::read_to_string(&report).expect("compat report must be written");
-    assert!(
-        report_text.contains("tool=erl\tflag=-env\tsupport=raise-not-yet"),
-        "compat report must record the missing flag, got:\n{report_text}"
-    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "from-erl-flag\n");
 }
 
 /// CB-4f (Elixir follow-up): a recognised-but-unimplemented Elixir CLI flag

@@ -275,6 +275,10 @@ follows DREAM's private tool directory. This keeps nested language tools
 available without accidentally exposing the host's programs or user-level
 package caches.
 
+The `erl` compatibility launcher also accepts OTP's `-env NAME VALUE` form.
+Like `--beam-env-set`, it updates the VM-owned environment without mutating the
+host process environment; options after `-extra` remain application arguments.
+
 The private path contains DREAM's compatibility entry points, not arbitrary
 host programs. Mix aliases that call tools such as `git`, `make`, or a custom
 port executable retain those runtime dependencies unless the application
