@@ -1,247 +1,199 @@
 # dreamvm-node-substrate
 
-Status: in progress (ADR 0015). C1-C8 + C10 + C11 landed: the push-only
-  `DreamSubstrateTx` (the `NodeSubstrate` impl) + the `HostOp` wire enum +
-  `reply_gen_call` term construction (C1); the scheduler `drain_host_ops`
-  (C2); the file-host drive task + `file_server_2` (C3); the real-`.beam`
-  round-trip (C4); the shared `Arc<PidGenerator>` (C6); the io host's
-  `HostOp::Send { from }` widening (C8). **C5 (the conformance hook)
-  landed:** `tests/conformance.rs` runs `DreamSubstrateTx` against erly's
-  `erly-node-substrate-conformance` battery end to end (a real `Scheduler` +
-  Tx, every op round-tripping through the real `drain_host_ops`, read-back
-  from the authoritative `ProcessTable`, and a signal pump mirroring the
-  interpreter's `drain_signals`). **C10 (the global host) landed the
-  `SubstrateQuery` authoritative-read hatch** -- a request/reply channel
-  (`SubstrateQuery::{IsProcessAlive, Whereis}` + a `std::mpsc` one-shot
-  reply) the scheduler answers under `&mut ProcessTable` in a new
-  `drain_substrate_queries` step; `DreamSubstrateTx::with_query` wires it so
-  `is_process_alive` / `whereis` round-trip the authoritative table instead of
-  the push-only snapshot (proven by `tests/substrate_query.rs`, which returns
-  liveness/whereis the snapshot would get wrong). Both C5 gaps are now
-  RESOLVED (creation-blind `is_local_pid` earlier; name-target monitor DOWN
-  object + noproc by C10's `monitor_by_name` /
-  `deliver_immediate_named_down`); the conformance battery's two name-target
-  scenarios are re-enabled. `dreamvm-sched` + `erly-node-substrate-conformance`
-  are dev-dependencies (the consumer-side `sched` edge is dev-only,
-  check-layers-exempt, exactly as C3's host-runtime -> sched dev edge).
-  **C11 (net_kernel) landed the nodeup/nodedown forwarding seam:** the shared
-  sentinel-tag contract `NODEUP_FORWARD_SENTINEL` / `NODEDOWN_FORWARD_SENTINEL`
-  lives here (both the scheduler producer and the host consumer depend on this
-  crate, so the tags cannot drift); the scheduler's dist `NodeUp`/`NodeDown`
-  drain forwards a `{'$nodeup', Node}` / `{'$nodedown', Node, Reason}` sentinel
-  into the registered `net_kernel` host mailbox, additive to the existing
-  emulator `monitor_nodes` fan-out.
-  **C12 (supervisor/gen_server) LANDED as a convergence-VALIDATION chunk, not a
-  host on this seam:** the scope determination is that `supervisor`/`gen_server`
-  are pure-Erlang OTP *behaviours* that already run as loaded `.beam` on DREAM's
-  interpreter (via spawn_link / monitor / link / trap_exit), so the seam is for
-  the SERVICE hosts (file / code / io / global / net_kernel / erpc), NOT these
-  user-facing behaviours. The payoff is the real-`.beam` proof that DREAM runs
-  them faithfully -- `c12_sup_gen_server_driver` (supervisor + child gen_server,
-  start -> call -> kill -> restart -> call, green vs OTP 29.0.1; the
-  `c12_supervisor_gen_server_convergence_end_to_end` test in
-  `crates/dreamvm/src/lib.rs`). A future Rust-native supervised service would
-  link erly's `erly-supervisor-host-core` / `erly-genserver-core` onto
-  `DreamSubstrateTx` with no new seam capability, consumer-gated. C9 (erpc)
-  LANDED -- the C-series closer: `HostOp::SpawnReply` widened with `requester`,
-  `reply_spawn_request` is the 3-arg form (erly `reply_spawn_request(requester)`
-  merge), the C2 drain routes to the real requester (sentinel deleted), and
-  `dreamvm-host-runtime::SupervisedErpcHost` drives erly's `ErpcHost`.
-  **v0.7 native-callback-into-BEAM:** `HostOp::ApplyMfaNative { token, module,
-  function, args }` -- the native sibling of the KA-3 `HostOp::ApplyMfa`. A
-  native Rust op (rustls TLS hook, dist coordinator's custom `epmd_module`
-  dispatch, socket resolver) applies an Erlang fun/MFA on the VM and resumes
-  with the ETF outcome via a one-shot channel (the scheduler-side sink +
-  `NativeCallbackHandle` live in `dreamvm-sched`). It carries a `token`, not a
-  device pid, because a one-shot sender cannot ride this `Clone + Eq` wire enum.
-  See `docs/design/native-callback-into-beam.md`.
-Layer: 7 (finalized against the `layer_map`). It is the process-substrate
-  adapter, pinned alongside `dreamvm-rust-process` by placement; its Cargo
-  deps top out at `dreamvm-process` (6) downward, so it does NOT name
-  `dreamvm-sched` (7) -- the scheduler DRAINS its `HostOp` channel (the
-  consumer-side edge, the same way `dreamvm-host-runtime` avoids a
-  `dreamvm-sched` edge by exposing a receiver the scheduler holds).
+`dreamvm-node-substrate` connects native host code to the VM-owned process
+runtime. It implements erly's synchronous `NodeSubstrate` trait without giving
+an off-VM task direct access to the scheduler or its `ProcessTable`.
 
-Off-VM eval and call requests use the bounded external ingress lane, while
-their cancel-on-drop guards queue `CancelEval` on the same VM's trusted host-op
-lane. A destructor therefore never waits for bounded capacity and cannot lose
-cleanup when request ingress is saturated; the scheduler remains the sole
-owner that unregisters the alias and kills an eval runner.
+The crate also owns the typed messages and handles that cross this boundary.
+The scheduler consumes those messages; `dreamvm-host-runtime`, the public SDK,
+and native BIF implementations produce them.
 
-Trusted host effects use `HostOpSender`: an ordered `std::sync::mpsc` sender
-paired with the VM's coalescing idle notify. A Tokio host may finish a callback
-after the scheduler parks; the notify makes that reply visible within the next
-loop trip rather than at the park timeout. Bare synchronous test drivers may
-construct `DreamSubstrateTx` from a raw sender because they do not park.
+## Responsibilities
 
-`HostOp::Exit` carries the host's actual sender pid. Composite native processes
-may also register a private controlled-exit route. The Rust supervisor bridge
-uses it for nested trees: even an untrappable `kill` first disposes the owned
-subtree, then publishes the nested supervisor's `killed` DOWN. Ordinary process
-exits continue through the normal signal path.
+- Implement `erly_node_substrate::NodeSubstrate` as `DreamSubstrateTx`.
+- Define `HostOp`, the ordered effects that native hosts and public process
+  handles ask the scheduler to apply.
+- Define `SubstrateQuery` and `QueryHandle` for authoritative reads that must
+  run on the scheduler thread.
+- Define `EvalHandle`, including bounded request ingress, channel-alias reply
+  routes, and cancel-on-drop cleanup.
+- Define `NativeCallbackHandle`, which lets native Rust work apply a BEAM MFA
+  or fun and await its result away from the scheduler thread.
+- Share the node-up and node-down forwarding tags between their scheduler
+  producer and native `net_kernel` consumer.
+- Carry acknowledgement and quiescence primitives used by public process
+  handles and VM shutdown.
 
-## What this crate is (and why it is documented now, not built now)
+This crate does not own process state. It describes requests and translates
+erly's substrate operations into those requests.
 
-The DREAM-side implementation of erly's `NodeSubstrate` trait: DREAM's
-scheduler + process-table presented to erly's OTP-service host crates
-(`erly-supervisor-host`, `erly-genserver`, `erly-code-host`, `erly-io-host`,
-`erly-net-kernel-host`, `erly-global-host`, `erly-pg-host`, `erly-app-control`)
-as the process substrate they run their logic against.
+## Ownership and data flow
 
-This is the **keystone seam** of the post-v0.5 north star (ADR 0011,
-`docs/design/02-roadmap.md`, `docs/stewardship/erly-boundary.md`): the pure-Rust
-single-binary DREAM = **erly's OTP-service hosts (on `NodeSubstrate`) + DREAM's
-VM substrate.** When this seam exists and the erly hosts target it, the
-Rust-native OTP services (supervisor / gen_server / `application_controller`
-logic) live in erly and DREAM's bespoke `dreamvm-application` converges away
-(it is temporary-pending-convergence, not a permanent fork).
+`ProcessTable` belongs to the scheduler. A Tokio task driving a native host
+cannot borrow it, and moving it behind a shared lock would weaken the runtime's
+ownership model. The boundary therefore has two directions:
 
-It is documented now -- ahead of the crate -- because the *design* is settled
-and the seam must be threaded into erly's anticipated host scope docs from day
-one (the anti-relapse obligation: erly's hosts are written generic over
-`NodeSubstrate` from the start, never bound to a concrete erly node, so there is
-no fleet to retrofit). DREAM's half is the trait *impl*; capturing the what/why
-here lets the eventual implementer build against a known shape. Per ADR 0005,
-the scope doc precedes the dependents; this doc is that precedence.
+```text
+native host or SDK handle
+    -- HostOp --> scheduler drain --> ProcessTable, timer wheel, or distribution
+    <-- reply --- SubstrateQuery <-- scheduler-owned authoritative read
+```
 
-## The problem the seam solves
+`DreamSubstrateTx` performs work that is safe off-thread, such as allocating a
+pid or reference and converting ETF values. State-changing operations become
+`HostOp` values. The scheduler drains them at the start of a run-loop turn and
+applies ordinary process-table, signal, send, timer, and distribution rules.
+Local deliveries use the same mailbox and wake paths as BEAM sends, including
+cross-scheduler delivery.
 
-erly's OTP-service host crates are (today) specified against a **concrete
-`&mut Node`** -- erly's `erly-node-blocking`, whose `NodeCore` is
-`Rc<RefCell<…>>` / `!Send`. That binds the host logic to one runtime and breaks
-erly's own bring-your-own-runtime promise at the host tier: DREAM, which brings
-its own scheduler and process model, cannot consume hosts bound to a concrete
-erly node.
+The `NodeSubstrate::Mailbox` associated type is `HostMailbox`, an opaque marker.
+Actual mailboxes and process slots live in `ProcessTable`; the host runtime
+installs native process drivers and forwards their messages. Hosts that create
+additional native processes, such as file devices, pair the substrate's pid
+allocation with the corresponding host-runtime lifecycle wiring.
 
-The decision (canonical brief §3, an erly ADR amending erly's host-tier ADR) is
-that **erly's host logic becomes generic over a `NodeSubstrate` trait, not bound
-to concrete `erly-node`.** Both `erly-node-{blocking,tokio}` and DREAM's
-scheduler implement the trait; the host logic targets the trait.
+## Host effects
 
-## Shape (the design, for the implementer)
+`HostOpSender` is the trusted, ordered lane for compiled-in host work. Its
+unbounded `std::sync::mpsc` channel is paired with the VM's idle notification,
+so an effect queued after the scheduler parks wakes it promptly. The
+`without_wake` constructor is for synchronous drivers and tests that never
+park; background schedulers must use the wake-aware constructor.
 
-- **Sans-io applied to the *process* substrate.** The trait exposes only
-  **non-blocking operations** (state mutations); **all *waiting* is
-  driver-supplied.** The consumer polls and feeds mailbox events in -- exactly
-  how erly's host scope docs already spec `handle_mailbox_event` /
-  `drive_retries` + `node.poll(timeout)`. erly-node-blocking's driver blocks on
-  recv; erly-node-tokio's awaits; **DREAM's yields to its cooperative scheduler
-  (the K1 trap/resume convention) and feeds events when they land.** The trait
-  itself never blocks or awaits, so one sync trait serves all three runtimes.
+The `HostOp` surface covers:
 
-- **Operation surface (sketch; the implementer reads the real `erly-node` API to
-  finalize):** `self` / pid alloc; `spawn_local` / `spawn_local_named`; `send` /
-  `send_reg`; `monitor` / `demonitor`; `link` / `unlink`; `exit`; `register` /
-  `unregister` / `whereis`; `start_timer` / `cancel_timer`; `reply_gen_call`;
-  and the `MailboxEvent` delivery model (driver-supplied, not a blocking `recv`
-  baked into the trait).
+- local, registered-name, alias, remote-pid, and remote-name sends;
+- `gen_call` replies and distributed spawn replies;
+- registration, process teardown, monitors, links, exits, and node monitors;
+- native timers;
+- BEAM applies requested by a native device or callback;
+- off-VM eval and direct `gen_call` requests; and
+- ordered quiescence fences.
 
-- **DREAM's impl additions.** DREAM maps "charge reductions / yield" onto its
-  scheduler in its `NodeSubstrate` impl (the K1 reduction-accounting + trap
-  hooks); erly-node's impl is a no-op there. The mailbox-event delivery folds
-  into the scheduler's per-slot drain (the same place A7's socket delivery and
-  ERLY-4's pg outbound already drain), and waiting maps to parking the process
-  (the A4 idle-park / unpark contract).
+Effects carry canonical `erly-symbols` identities and detached DREAM terms.
+Send, reply, and exit effects retain the native process's real pid as their
+origin. Alias-tagged `gen_call` replies go through alias resolution instead of
+shortcutting to a local mailbox; this preserves OTP's late-reply cleanup.
 
-- **Performance: effectively nil.** The trait covers coarse-grained
-  per-message / per-lifecycle operations, NOT the VM hot path (instruction
-  dispatch / reduction loop, which stays DREAM-owned and untouched). Built as
-  generics it monomorphizes to zero dispatch overhead; called single-threaded on
-  the owning thread (matches both erly-node's `!Send` model and DREAM's
-  single-scheduler model), so no forced locking.
+`HostOp::TerminateLocal` reclaims a process slot and publishes its exit to links
+and monitors. It is different from `HostOp::Exit`, which sends an exit signal
+that a trapping process may handle. Composite native processes can register a
+`HostExitControl` route so they dispose of owned children before their own
+`DOWN` becomes visible.
 
-## Scope (when built)
+## Authoritative reads
 
-- Implement erly's `NodeSubstrate` trait for DREAM's scheduler/process-table:
-  the operation surface above, mapping each op onto the existing process-table /
-  registry / timer / signal primitives DREAM already owns.
-- Map waiting onto the scheduler: a host that "waits for a mailbox event" parks
-  the hosting process (A4 contract) and is unparked when the scheduler drains
-  the event into it (A7 / ERLY-4 drain shape).
-- Map reduction charging + yield onto the host operations so an erly host driven
-  on DREAM participates in DREAM's fairness model.
-- Provide the wiring for an erly host (starting with the supervisor / gen_server
-  hosts) to run unmodified on DREAM's substrate -- the de-risk spike (brief §3):
-  one unmodified host loop driven from both erly-node-blocking and DREAM's
-  scheduler proves the abstraction. (C5 landed the executable form of this
-  proof: erly's `erly-node-substrate-conformance` battery -- the same one the
-  erly nodes run -- runs against `DreamSubstrateTx` + the real scheduler drain
-  in `tests/conformance.rs`.)
+Some erly host operations are synchronous even though their answer lives in
+the scheduler. `DreamSubstrateTx::with_query` uses `SubstrateQuery` to send a
+request and wait on a one-shot reply from the scheduler's next drain pass. This
+path serves global name and liveness checks as well as registered-name,
+connected-node, process-summary, and memory reads. `QueryHandle` exposes the
+fallible process-summary and memory subset to off-VM SDK consumers.
 
-## Out of scope
+The waiting side must not be the scheduler thread. Production callers use a
+separate host or application thread, leaving the scheduler free to answer.
+Most host-facing trait reads degrade conservatively during shutdown: liveness
+assumes alive, an unresolved name becomes `None`, and collection reads become
+empty. `QueryHandle` instead returns `QueryError::SchedulerStopped`. Break-menu
+queries use a finite wait so a stuck scheduler cannot strand the terminal.
 
-### Out of domain
+`DreamSubstrateTx::new` has no authoritative query channel. It can resolve
+names registered through that same transmitter, while arbitrary liveness is a
+conservative `true`. Use this push-only form only for hosts whose behavior does
+not depend on wider process-table reads.
 
-- **The trait definition itself.** `NodeSubstrate` is defined in erly (its
-  host-tier crate); DREAM implements it. Identity types stay canonical in
-  `erly-symbols` (ADR 0004).
-- **The host logic.** supervisor / gen_server / `application_controller`
-  semantics live in erly's host crates; this crate only supplies the substrate
-  they run against.
+## Eval, calls, and native callbacks
 
-### Sequenced-later (the pure-Rust variants)
+External eval and direct-call requests use a bounded Tokio channel. Awaiting
+methods apply backpressure; `try_*` methods report `EvalDispatchError::Full`.
+Each request has a fresh local channel alias that is both its reply route and
+its cancellation key. The reply distinguishes a returned value from a raised
+class, reason, and stacktrace, so a value shaped like `{'EXIT', Reason}` remains
+an ordinary return.
 
-These are documented-but-deliberately-deferred, with enough what/why to pick up
-later -- not omissions:
+Cancellation uses the trusted `HostOp` lane rather than the bounded request
+lane. `EvalCancellationGuard` can therefore queue alias cleanup from `Drop`
+without blocking or losing cleanup merely because request ingress is full.
+The scheduler unregisters the alias and, for eval, terminates the transient
+runner. A late reply to a spent alias is dropped by normal alias semantics.
 
-- **Rust-native OTP services on this seam.** Once erly's hosts target
-  `NodeSubstrate` and DREAM impls it, the Rust supervisor / gen_server /
-  `application_controller` run on DREAM via erly's hosts. This is what lets
-  `dreamvm-application` converge away. Sequenced after the v0.5 headline (which
-  boots on the OTP path, ADR 0011) -- the headline does not need the seam.
-- **Pure-Rust single-binary DREAM.** The Cargo-feature build that excludes the
-  OTP-interp boot path (ADR 0011) and runs only the Rust-native controller on
-  this seam. The single-binary distribution shape; sequenced post-convergence.
-- **M:N vs 1:1 selectable process models.** The `rust-first-class` vision (pure-
-  Rust + hybrid apps; native Rust processes getting the full BEAM treatment
-  alongside interpreted BEAM processes). This seam is the substrate that makes a
-  Rust OTP service a first-class scheduled DREAM process.
+`NativeCallbackHandle` deposits a one-shot sender in a shared token registry,
+then queues an MFA or fun apply. The scheduler runs the callback as a real BEAM
+process and returns its ETF-encoded `catch` result. Callers await that result on
+their own task. A slot-scoped thread-local makes the correct VM's handle
+available to native BIF code and is cleared at the end of the slot.
 
-## Why v0.6
+## Failure and ordering contracts
 
-v0.5 boots on the **OTP path** (the real `application_controller.erl` via the
-`.boot` executor, ADR 0011), which needs no `NodeSubstrate` seam -- it runs
-interpreted BEAM. The seam is the convergence mechanism for the *Rust* path.
-Building it is a coordinated erly + DREAM effort: erly's `erly-node-substrate`
-seam now exists and host logic is generic over it; DREAM's impl is the
-remaining gap. This is a v0.6 deliverable. The pre-1.0 no-backcompat posture
-means it can land cleanly when sequenced rather than retrofitted.
+- A closed trusted-effect channel is reported as `SubstrateError::ChannelClosed`
+  or `HostOpSendError`; infallible trait teardown becomes a no-op during VM
+  shutdown.
+- ETF conversion fails before an effect is queued, so the scheduler never sees
+  a partially converted request.
+- A reply sender is deposited before its eval or callback op becomes visible.
+  Failed dispatch reclaims the sender.
+- Host effects retain their channel order. Effects and queries use separate
+  channels, so they do not provide a cross-lane total order; a caller must not
+  use a query as a fence for an effect queued concurrently with the drain.
+- Every production sender wakes an idle scheduler after successful enqueue.
+- No callback or query may block a scheduler thread. Genuine asynchronous work
+  returns to a native task or a scheduled BEAM process.
+- Pids, references, atoms, and node names use the canonical `erly-symbols`
+  identity types. Pid locality compares both node name and creation.
 
-## Dependencies (C1, concrete)
+## Layering and boundaries
 
-The two-half split (ADR 0015) keeps the impl half (`DreamSubstrateTx`) off
-`dreamvm-sched`: the scheduler is the `HostOp` channel's consumer, not a
-dependency. The C1 Cargo deps are:
+This is a layer-7 crate. Its production dependencies stop below the scheduler
+layer. `dreamvm-sched` depends on this crate to consume `HostOp` and
+`SubstrateQuery`; this crate never depends on `dreamvm-sched` in production.
+Scheduler integration appears only in dev-dependencies for end-to-end tests.
 
-- `dreamvm-process` (layer 6) -- the `PidGenerator` that backs `local_pid`
-  and the `is_local_pid` node comparison.
-- `dreamvm-etf` (layer 5) -- the `etf_to_dream` term conversion for reply /
-  message payloads across the `erly_etf` <-> `dreamvm_term` boundary.
-- `dreamvm-atom-table` (layer 5) -- the shared node `AtomTable` the
-  conversion interns atoms into.
-- `dreamvm-term` (layer 4) -- the in-VM `Term` / `Ref` / `Repr` the reply
-  shapes are built from.
-- `erly-node-substrate` -- the `NodeSubstrate` trait being implemented plus
-  its value types (`GenCallEnvelope`, `SendTarget`, `SpawnResponse`, ...).
-- `erly-symbols` -- canonical identity (`Pid` / `Ref` / `Atom`; ADR 0004).
-- `erly-etf` -- the `erly_etf::Term` the trait ops speak.
+The following concerns live elsewhere:
 
-The scheduler-side `HostOp` drain (C2) lives in `dreamvm-sched` (layer 7),
-which depends *downward* on this crate to name the `HostOp` enum; the host
-supervision (C3) lives in `dreamvm-host-runtime` (layer 8). Neither edge is
-a dependency *of* this crate.
+- erly defines `NodeSubstrate` and the host behavior built on it;
+- `dreamvm-process` owns process-table, signal, alias, and timer semantics;
+- `dreamvm-sched` owns drain ordering, cross-scheduler routing, and BEAM apply
+  execution;
+- `dreamvm-host-runtime` owns native task supervision, mailbox forwarding, and
+  process-driver lifecycle; and
+- `dreamvm-node` owns distribution coordination and transport.
 
-## Open questions
+Pure Erlang `supervisor` and `gen_server` modules run as BEAM code. Rust-native
+supervisors and services may use this boundary, but their behavior and
+lifecycle policy do not belong in the substrate adapter.
 
-- ~~The exact `NodeSubstrate` operation surface.~~ Resolved in C1: the
-  full trait is implemented against `erly-node-substrate`'s real surface
-  (the `local_pid` / `local_ref` / `spawn_local{,_named}` / `terminate_local`
-  / `send` / `monitor` / `demonitor` / `link` / `unlink` / `exit` /
-  `register` / `unregister` / `whereis` / `is_process_alive` /
-  `is_local_pid` / `reply_gen_call` / `reply_spawn_request` ops). No erly
-  trait-surface gap surfaced.
-- Whether DREAM's `MailboxEvent` delivery can reuse the existing per-slot drain
-  registries (A7 socket delivery / ERLY-4 pg outbound) wholesale or needs a
-  dedicated host-event channel -- decide against the spike.
-- Reduction-charging granularity for host operations vs the K1 per-BIF declared
-  cost model -- align with `docs/design/03-concurrency-run-loop.md` when built.
+## Current limitations
+
+- Authoritative process queries read the scheduler that drains the request.
+  They do not yet route a pid query to its home scheduler. Callers that depend
+  on cross-scheduler process-table reads need that routing before the contract
+  is complete for multi-scheduler nodes.
+- The erly host-timer adapter currently supports the consumer shape where the
+  timer owner is also its destination. Cancellation is queued asynchronously
+  and returns no remaining-time value. A consumer that needs a distinct owner
+  or synchronous remaining time requires a wider effect/reply contract.
+
+These are implementation limits, not reasons to weaken BEAM-visible behavior.
+
+## Validation
+
+- `src/tests.rs` checks term construction, identity, routing, sender identity,
+  registration, teardown, and closed-channel behavior.
+- `tests/conformance.rs` runs erly's shared substrate conformance suite through
+  a real scheduler drain and checks mailbox wake behavior.
+- `tests/substrate_query.rs` proves that query-backed reads see authoritative
+  state that a transmitter-local snapshot cannot see.
+- `eval.rs`, `host_op.rs`, and `native_callback.rs` contain focused ownership,
+  cancellation, acknowledgement, and token-isolation tests.
+- `dreamvm-sched` tests the drain's mapping onto real process, signal, timer,
+  apply, alias, and distribution paths.
+- `dreamvm-host-runtime` integration tests exercise the boundary with the file,
+  code, I/O, global, network-kernel, erpc, and Rust supervisor hosts.
+
+Run the focused crate suite with:
+
+```bash
+cargo test -p dreamvm-node-substrate
+```
+
+Repository-wide layer and documentation checks run as part of `just gate`.
