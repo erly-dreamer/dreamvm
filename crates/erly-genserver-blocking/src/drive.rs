@@ -30,45 +30,52 @@ use erly_genserver_core::{
 /// neither I/O nor the mailbox starves the other.
 const POLL_SLICE: Duration = Duration::from_millis(10);
 
-/// Drive a gen_server mailbox loop to completion on a concrete `Node`.
+/// Drive a gen_server mailbox loop to completion on a blocking [`Node`].
 ///
-/// The **blocking convenience driver**: it owns the wait. Each iteration:
+/// The blocking drive loop: it owns the wait. Each iteration:
 ///
 /// 1. Calls `node.poll(POLL_SLICE)` to drive I/O and dispatch any peer
-///    connect/disconnect events through the gen_server callbacks.
+///    connect or disconnect events through the gen_server callbacks.
 /// 2. Calls `mailbox.recv(POLL_SLICE)` for the next inbound message.
 ///
-/// Without the `poll` step, no I/O is driven: remote peer messages never
-/// arrive at the mailbox, and `SubstrateEvent::NodeUp` / `NodeDown` dispatch
-/// arms are unreachable through this driver.
+/// Without the `poll` step no I/O is driven: remote peer messages never
+/// reach the mailbox, and the `SubstrateEvent::NodeUp` / `NodeDown`
+/// dispatch arms stay unreachable through this driver.
 ///
-/// Internally it converts each concrete `MailboxEvent` into a
-/// [`SubstrateEvent`] and threads it through the substrate-neutral
-/// [`dispatch_event`] + [`apply_outcome`]. A foreign substrate (DREAM) writes
-/// its own loop over those two generic functions -- producing
-/// `SubstrateEvent`s by yielding on its own scheduler rather than blocking on
-/// `Mailbox::recv` -- and reuses the gen_server callback model unchanged.
+/// Each concrete `MailboxEvent` is converted into a [`SubstrateEvent`] and
+/// threaded through the substrate-neutral [`dispatch_event`] and
+/// [`apply_outcome`]. A custom substrate reuses the same two functions and
+/// writes its own loop, producing `SubstrateEvent`s from its own scheduler
+/// rather than blocking on `Mailbox::recv`.
 ///
-/// - `node`: the concrete `Node` used to drive I/O and send gen_call / sys
-///   replies. Must be on the same thread as the `Node` owner.
-/// - `pid`: the hosted pid from [`spawn_genserver`](crate::spawn_genserver) --
-///   the receive-timeout is armed to (and cancelled by) this pid.
+/// # Parameters
+///
+/// - `node`: the [`Node`] used to drive I/O and send `gen_call` and `sys`
+///   replies. Must live on the same thread as the `Node` owner.
+/// - `pid`: the hosted pid from
+///   [`spawn_genserver`](crate::spawn_genserver). The receive-timeout is
+///   armed to, and cancelled by, this pid.
 /// - `mailbox`: the hosted pid's mailbox.
 /// - `state`: the initial state produced by the caller's `G::init`.
-/// - `init_timeout`: the timeout from [`GenServer::init_timeout`] (OTP's `{ok,
-///   State, Timeout}`), armed before the first mailbox wait.
+/// - `init_timeout`: the timeout from [`GenServer::init_timeout`] (OTP's
+///   `{ok, State, Timeout}`), armed before the first mailbox wait.
 ///
 /// # Receive-timeout
 ///
 /// Each inbound mailbox event is threaded through
 /// [`TimeoutTimer::intercept`](erly_genserver_core::TimeoutTimer) before
-/// dispatch (recognising this server's own timer fire, dropping a stale one, and
-/// cancelling a pending timeout on any other message), and the applied outcome's
-/// [`ApplyResult::ContinueTimeout`] arms the next one. **`erly-node-blocking`'s
-/// `Node` hosts no timer engine**, so any timeout return (init or callback)
-/// panics loud at the arm rather than being silently dropped -- the
-/// receive-timeout leg is usable only on a timer-hosting substrate (DREAM's
-/// wheel), which drives its own loop over the same core primitives.
+/// dispatch: a stale timer fire is dropped, this server's own live fire
+/// becomes the synthesised `timeout` info message, and any other message
+/// cancels a pending timeout. The applied outcome's
+/// [`ApplyResult::ContinueTimeout`] arms the next one.
+///
+/// # Panics
+///
+/// [`Node`] hosts no timer engine. If `init` or any callback returns a
+/// timeout, arming it panics rather than silently dropping the requested
+/// timeout. The receive-timeout leg is usable only on a substrate that
+/// hosts a timer wheel; such a substrate drives its own loop over the same
+/// core primitives.
 ///
 /// Returns when a `Stop` callback variant fires or the mailbox is killed.
 pub fn run_drive_loop<G: GenServer>(
@@ -183,24 +190,30 @@ pub fn run_drive_loop<G: GenServer>(
 
 /// Feed one [`NodeEvent`] (from [`Node::poll`]) through the gen_server
 /// callbacks, routing peer lifecycle onto `SubstrateEvent::NodeUp` /
-/// `NodeDown`.
+/// `SubstrateEvent::NodeDown`.
 ///
-/// Maps the blocking node's peer-connect/disconnect events -- which arrive in
-/// the `Vec<NodeEvent>` returned by [`Node::poll`], NOT the mailbox -- onto
-/// the substrate-neutral peer lifecycle that `dispatch_event` drives:
+/// The blocking node surfaces peer-connect and peer-disconnect events in
+/// the `Vec<NodeEvent>` returned by [`Node::poll`], not in the mailbox.
+/// This helper maps them onto the substrate-neutral peer lifecycle that
+/// [`dispatch_event`] drives:
 ///
-/// - [`NodeEvent::PeerConnected`] -> [`SubstrateEvent::NodeUp`]
-/// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`] with the
-///   typed [`erly_node_blocking::NodeDownCause`] lowered to its OTP `nodedown_reason` atom term.
-/// - All other [`NodeEvent`] variants are silently ignored (`ApplyResult::Continue`).
+/// - [`NodeEvent::PeerConnected`] becomes [`SubstrateEvent::NodeUp`].
+/// - [`NodeEvent::PeerDisconnected`] becomes [`SubstrateEvent::NodeDown`],
+///   with the typed [`erly_node_blocking::NodeDownCause`] lowered to its
+///   OTP `nodedown_reason` atom term.
+/// - All other [`NodeEvent`] variants are silently ignored
+///   (`ApplyResult::Continue`).
 ///
-/// Use this from a BYO drive loop alongside the mailbox drain:
+/// Use this from a custom drive loop alongside the mailbox drain:
 ///
 /// ```ignore
 /// for ev in node.poll(timeout) {
 ///     match handle_node_event::<MyServer>(&mut node, state, ev) {
 ///         ApplyResult::Continue(next) => state = next,
-///         ApplyResult::Stop { reason, state } => { MyServer::terminate(reason, state); break; }
+///         ApplyResult::Stop { reason, state } => {
+///             MyServer::terminate(reason, state);
+///             break;
+///         }
 ///     }
 /// }
 /// while let Ok(Some(ev)) = mailbox.recv(timeout) {
@@ -208,8 +221,8 @@ pub fn run_drive_loop<G: GenServer>(
 /// }
 /// ```
 ///
-/// The `node` reference is needed by [`apply_outcome`] to send gen_call / sys
-/// replies triggered by the gen_server callback.
+/// The `node` reference is needed by [`apply_outcome`] to send `gen_call`
+/// and `sys` replies triggered by the gen_server callback.
 pub fn handle_node_event<G: GenServer>(
     node: &mut Node,
     state: G::State,
