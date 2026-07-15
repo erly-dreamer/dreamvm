@@ -22,7 +22,6 @@ type ServiceSource = Arc<
             &Handle,
             Option<Atom>,
             PendingWorkLimits,
-            Option<Duration>,
         ) -> Result<StartedChild, ChildSpawnError>
         + Send
         + Sync,
@@ -87,7 +86,6 @@ where
 pub struct ServiceSpec {
     registration: Option<Atom>,
     pending_work_limits: PendingWorkLimits,
-    init_timeout: Option<Duration>,
     source: ServiceSource,
 }
 
@@ -102,7 +100,7 @@ impl ServiceSpec {
         F: Fn() -> O + Send + Sync + 'static,
         O: IntoServiceInit<T>,
     {
-        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits, _| {
+        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
             crate::typed_gen_server::spawn_typed_gen_server_with_init::<T, _>(
                 sched,
                 registration,
@@ -126,7 +124,8 @@ impl ServiceSpec {
     /// and mailbox bridge exist. It runs fresh for the initial service and each
     /// supervised replacement. A fallible future may return `Result<T, E>` for
     /// any `E: Encode`; the exact encoded error becomes
-    /// [`SpawnError::InitFailed`].
+    /// [`SpawnError::InitFailed`]. Initialization waits without a deadline;
+    /// use [`Self::typed_async_with_init_timeout`] to set one.
     pub fn typed_async<T, F, Fut, O>(factory: F) -> Self
     where
         T: TypedGenServer,
@@ -134,25 +133,49 @@ impl ServiceSpec {
         Fut: Future<Output = O> + Send + 'static,
         O: IntoServiceInit<T>,
     {
+        Self::typed_async_configured(factory, None)
+    }
+
+    /// Build a typed service with a finite asynchronous initialization deadline.
+    ///
+    /// The timeout begins after DREAM reserves the pid, optional name, and
+    /// mailbox. Expiry drops the factory future, reaps the provisional process,
+    /// and returns [`SpawnError::InitTimeout`].
+    pub fn typed_async_with_init_timeout<T, F, Fut, O>(factory: F, timeout: Duration) -> Self
+    where
+        T: TypedGenServer,
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: IntoServiceInit<T>,
+    {
+        Self::typed_async_configured(factory, Some(timeout))
+    }
+
+    fn typed_async_configured<T, F, Fut, O>(factory: F, init_timeout: Option<Duration>) -> Self
+    where
+        T: TypedGenServer,
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: IntoServiceInit<T>,
+    {
         let factory = Arc::new(factory);
-        let source: ServiceSource =
-            Arc::new(move |sched, runtime, registration, limits, init_timeout| {
-                let factory = Arc::clone(&factory);
-                crate::typed_gen_server::spawn_typed_gen_server_with_async_init::<T, _, _>(
-                    sched,
-                    registration,
-                    runtime,
-                    limits,
-                    init_timeout,
-                    move || async move {
-                        factory()
-                            .await
-                            .into_service_init()
-                            .map_err(OwnedTerm::into_off_heap)
-                    },
-                )
-                .map_err(map_typed_boot_error)
-            });
+        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
+            let factory = Arc::clone(&factory);
+            crate::typed_gen_server::spawn_typed_gen_server_with_async_init::<T, _, _>(
+                sched,
+                registration,
+                runtime,
+                limits,
+                init_timeout,
+                move || async move {
+                    factory()
+                        .await
+                        .into_service_init()
+                        .map_err(OwnedTerm::into_off_heap)
+                },
+            )
+            .map_err(map_typed_boot_error)
+        });
         Self::new(source)
     }
 
@@ -163,7 +186,7 @@ impl ServiceSpec {
         F: Fn() -> O + Send + Sync + 'static,
         O: IntoServiceInit<T>,
     {
-        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits, _| {
+        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
             crate::typed_gen_server::spawn_hibernating_typed_gen_server_with_init::<T, _>(
                 sched,
                 registration,
@@ -183,6 +206,9 @@ impl ServiceSpec {
     }
 
     /// Build a hibernating typed service with asynchronous initialization.
+    ///
+    /// Initialization waits without a deadline; use
+    /// [`Self::hibernating_typed_async_with_init_timeout`] to set one.
     pub fn hibernating_typed_async<T, F, Fut, O>(
         factory: F,
         hibernate_after: HibernateAfter,
@@ -193,30 +219,58 @@ impl ServiceSpec {
         Fut: Future<Output = O> + Send + 'static,
         O: IntoServiceInit<T>,
     {
+        Self::hibernating_typed_async_configured(factory, hibernate_after, None)
+    }
+
+    /// Build a hibernating typed service with a finite async init deadline.
+    ///
+    /// Pid and mailbox reservation, expiry, and provisional-process cleanup
+    /// match [`Self::typed_async_with_init_timeout`]. The hibernation policy
+    /// begins only after initialization is ready.
+    pub fn hibernating_typed_async_with_init_timeout<T, F, Fut, O>(
+        factory: F,
+        hibernate_after: HibernateAfter,
+        timeout: Duration,
+    ) -> Self
+    where
+        T: TypedHibernate,
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: IntoServiceInit<T>,
+    {
+        Self::hibernating_typed_async_configured(factory, hibernate_after, Some(timeout))
+    }
+
+    fn hibernating_typed_async_configured<T, F, Fut, O>(
+        factory: F,
+        hibernate_after: HibernateAfter,
+        init_timeout: Option<Duration>,
+    ) -> Self
+    where
+        T: TypedHibernate,
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = O> + Send + 'static,
+        O: IntoServiceInit<T>,
+    {
         let factory = Arc::new(factory);
-        let source: ServiceSource =
-            Arc::new(move |sched, runtime, registration, limits, init_timeout| {
-                let factory = Arc::clone(&factory);
-                crate::typed_gen_server::spawn_hibernating_typed_gen_server_with_async_init::<
-                    T,
-                    _,
-                    _,
-                >(
-                    sched,
-                    registration,
-                    runtime,
-                    hibernate_after,
-                    limits,
-                    init_timeout,
-                    move || async move {
-                        factory()
-                            .await
-                            .into_service_init()
-                            .map_err(OwnedTerm::into_off_heap)
-                    },
-                )
-                .map_err(map_typed_boot_error)
-            });
+        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
+            let factory = Arc::clone(&factory);
+            crate::typed_gen_server::spawn_hibernating_typed_gen_server_with_async_init::<T, _, _>(
+                sched,
+                registration,
+                runtime,
+                hibernate_after,
+                limits,
+                init_timeout,
+                move || async move {
+                    factory()
+                        .await
+                        .into_service_init()
+                        .map_err(OwnedTerm::into_off_heap)
+                },
+            )
+            .map_err(map_typed_boot_error)
+        });
         Self::new(source)
     }
 
@@ -225,7 +279,7 @@ impl ServiceSpec {
     where
         G: GenServer,
     {
-        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits, _| {
+        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
             crate::gen_server_host::spawn_raw_gen_server_with_limits::<G>(
                 sched,
                 registration,
@@ -244,7 +298,7 @@ impl ServiceSpec {
     where
         G: Hibernate,
     {
-        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits, _| {
+        let source: ServiceSource = Arc::new(move |sched, runtime, registration, limits| {
             crate::gen_server_host::spawn_raw_hibernating_gen_server_with_limits::<G>(
                 sched,
                 registration,
@@ -273,23 +327,10 @@ impl ServiceSpec {
         self
     }
 
-    /// Bound asynchronous typed initialization. The default is infinity.
-    ///
-    /// This timeout starts after pid/name reservation and covers the factory
-    /// future. Synchronous typed factories and raw `GenServer::init` callbacks
-    /// still run on the scheduler thread and cannot be preempted by this
-    /// builder.
-    #[must_use]
-    pub fn init_timeout(mut self, timeout: Duration) -> Self {
-        self.init_timeout = Some(timeout);
-        self
-    }
-
     fn new(source: ServiceSource) -> Self {
         Self {
             registration: None,
             pending_work_limits: PendingWorkLimits::new(),
-            init_timeout: None,
             source,
         }
     }
@@ -309,7 +350,6 @@ impl ServiceSpec {
             runtime,
             self.registration.clone(),
             self.pending_work_limits,
-            self.init_timeout,
         )
     }
 }

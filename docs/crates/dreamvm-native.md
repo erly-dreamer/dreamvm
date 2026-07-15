@@ -164,9 +164,10 @@ Use `typed_async` when that fresh state needs async setup. Its future runs on
 the VM-owned Tokio runtime after DREAM reserves the pid, optional name, and
 mailbox, so the scheduler remains available and early messages wait in order.
 `hibernating_typed_async` combines that setup with a hibernation policy.
-`.init_timeout(duration)` bounds only asynchronous initialization and defaults
-to infinity; synchronous factories and raw `GenServer::init` callbacks remain
-short scheduler-thread work.
+Both wait without a deadline by default. Use `typed_async_with_init_timeout`
+or `hibernating_typed_async_with_init_timeout` when startup needs a finite
+deadline. Synchronous factories and raw `GenServer::init` callbacks remain
+short scheduler-thread work and do not expose that option.
 
 When the Rust value already exists or cannot be reconstructed, use
 `ServiceStart::typed(value)` and `Node::spawn_service_once`. `ServiceStart` is

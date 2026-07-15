@@ -922,12 +922,14 @@ fn async_init_timeout_drops_the_future_and_releases_the_name() {
     let error = vm
         .node()
         .spawn_service_blocking(
-            ServiceSpec::typed_async(move || PendingInit {
-                started: Arc::clone(&future_started),
-                dropped: Arc::clone(&future_dropped),
-            })
-            .registered(name.clone())
-            .init_timeout(timeout),
+            ServiceSpec::typed_async_with_init_timeout(
+                move || PendingInit {
+                    started: Arc::clone(&future_started),
+                    dropped: Arc::clone(&future_dropped),
+                },
+                timeout,
+            )
+            .registered(name.clone()),
         )
         .expect_err("pending init must time out");
     assert!(matches!(error, SpawnError::InitTimeout { timeout: got } if got == timeout));
@@ -961,7 +963,7 @@ fn supervised_hibernating_async_service_restarts_with_fresh_state() {
     let factory_starts = Arc::clone(&starts);
     let factory_hibernations = Arc::clone(&hibernations);
     let name = atom("async_restartable_service");
-    let service = ServiceSpec::hibernating_typed_async(
+    let service = ServiceSpec::hibernating_typed_async_with_init_timeout(
         move || {
             let generation = factory_starts.fetch_add(1, Ordering::SeqCst) as u64 + 1;
             let hibernations = Arc::clone(&factory_hibernations);
@@ -973,6 +975,7 @@ fn supervised_hibernating_async_service_restarts_with_fresh_state() {
             }
         },
         HibernateAfter::After(Duration::from_millis(20)),
+        TIMEOUT,
     )
     .registered(name.clone());
     let supervisor = vm

@@ -271,10 +271,11 @@ retaining the `OwnedTerm` returned by the service constructor. Use
 `typed_async` when construction needs to await I/O or other Tokio work. DREAM
 reserves the process identity and mailbox before polling the future, so other
 scheduler work keeps moving and messages sent to a registered service wait in
-order until its state is ready. `.init_timeout(duration)` bounds this async
-phase; the default is infinity. Dropping the start future, stopping its
-supervisor, or shutting down the VM drops the initialization future and removes
-the provisional process.
+order until its state is ready. The default constructors wait without a
+deadline, while `typed_async_with_init_timeout` and
+`hibernating_typed_async_with_init_timeout` set a finite one. Dropping the
+start future, stopping its supervisor, or shutting down the VM drops the
+initialization future and removes the provisional process.
 
 ## Links, monitors, and supervisors
 
@@ -294,8 +295,9 @@ Rust-authored trees use `Child::service` and `Node::spawn_supervisor`.
 `ServiceSpec::typed` owns an `Fn() -> Service`, while `typed_async` owns an
 `Fn() -> Future<Output = Service>`. In both cases the initial process and every
 replacement receive fresh state. The hibernating constructors have the same
-sync and async split. Registration, initialization timeout, and hibernation
-policy stay on that same specification. `Child::process` similarly asks for a fresh
+sync and async split. Registration and hibernation policy stay on that same
+specification; a finite async initialization deadline is selected by its
+constructor. `Child::process` similarly asks for a fresh
 `ProcessSpec` because every process-home restart needs a new `FnOnce` body. Raw
 services use `ServiceSpec::gen_server` or `hibernating_gen_server`; `G::init`
 runs again for each replacement.
