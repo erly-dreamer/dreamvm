@@ -90,6 +90,16 @@ The latest dedicated native-boundary record is
 resident service, and cross-runtime comparison rules are described in
 [Performance at the Rust and BEAM boundary](../rust-interop/15-performance.md).
 
+## Application compiler workload
+
+The current self-hosting baseline and its latest ownership improvement are in
+[Elixir compiler closure ownership](runs/elixir-compiler-closure-borrow-2026-07-15.md).
+The EEx-200 median is 3.982 s on DREAM; compiling Plug.Debugger takes 15.85 s,
+compared with 0.79 s on the pinned reference runtime. Borrowing ordinary
+closures through the wire-fun resolver removes 1.34% of EEx instructions and
+0.58% of Plug.Debugger instructions. This is useful progress, but compiler
+throughput remains an open release concern rather than a performance claim.
+
 ## Open performance work
 
 The current measured gaps are:

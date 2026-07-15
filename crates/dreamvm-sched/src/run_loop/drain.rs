@@ -2786,8 +2786,6 @@ impl Scheduler {
             self.deliver_apply_outcome(route, undef);
             return;
         };
-        let closure = closure.clone();
-
         // Autoload the defining module BEFORE resolving the wire-decoded fun:
         // resolution needs the lambda's `MakeFun3` in the loaded module. Embedded
         // mode keeps the no-autoload contract (caller pre-loads).
@@ -2802,7 +2800,7 @@ impl Scheduler {
         // applier has no home module, so resolution consults the module table.
         let module_table = self.module_table();
         let closure =
-            dreamvm_interp::resolve_wire_decoded_local_fun(&closure, None, Some(&module_table));
+            dreamvm_interp::resolve_wire_decoded_local_fun(closure, None, Some(&module_table));
 
         // Enter the lambda function `[args.., env..]`: spawn_apply_trampoline
         // resolves `(function, N + M)` to the lambda, spawns the transient

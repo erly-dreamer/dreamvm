@@ -18,6 +18,7 @@
 //! See `docs/crates/dreamvm-interp.md` for the maintainer guide and verification
 //! map.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -9131,7 +9132,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Option<()>, Exception> {
         let closure = match fun_term.view() {
-            ReprView::Fun(f) => f.clone(),
+            ReprView::Fun(f) => f,
             _ => {
                 return Err(dreamvm_error::Exception::badfun_no_interner(
                     fun_term.clone(),
@@ -9144,7 +9145,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // dispatch below treats it as a regular closure (the `erpc:call(Peer,
         // Fun)` fix). No-op for external funs and locally-minted closures.
         let closure = resolve_wire_decoded_local_fun(
-            &closure,
+            closure,
             self.module.as_ref(),
             self.module_table.as_ref(),
         );
@@ -9378,7 +9379,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         mut ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Term, Exception> {
         let closure = match fun_term.view() {
-            ReprView::Fun(f) => f.clone(),
+            ReprView::Fun(f) => f,
             _ => {
                 return Err(dreamvm_error::Exception::badfun_no_interner(
                     fun_term.clone(),
@@ -9391,7 +9392,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // regular-closure dispatch below runs it (the `erpc:call(Peer, Fun)`
         // fix). No-op for external funs and locally-minted closures.
         let closure = resolve_wire_decoded_local_fun(
-            &closure,
+            closure,
             self.module.as_ref(),
             self.module_table.as_ref(),
         );
@@ -10564,8 +10565,10 @@ enum Apply2Setup {
 /// the already-loaded modules (the caller's home module, then the module
 /// table) and recovers the lambda's real `(function, fun_label)` from the
 /// loaded `MakeFun3` instructions ([`DreamModule::resolve_lambda`]). The
-/// returned closure carries the captured `env` unchanged and a real label, so
-/// the existing regular-closure dispatch runs it.
+/// resolved closure carries the captured `env` unchanged and a real label, so
+/// the existing regular-closure dispatch runs it. The ordinary path returns a
+/// borrowed closure; allocation and the `env` clone happen only when a
+/// wire-decoded local fun actually needs its function and label repaired.
 ///
 /// Returns the input closure UNCHANGED when:
 /// - it is not a wire-decoded local fun (already has a real label, or is an
@@ -10582,16 +10585,16 @@ enum Apply2Setup {
 /// transient applier, which must recover the real `(function, fun_label)` before
 /// it can enter the closure body -- the exact same resolution the in-process
 /// `apply/2` and `apply_fun` paths do.
-pub fn resolve_wire_decoded_local_fun(
-    closure: &FunClosure,
+pub fn resolve_wire_decoded_local_fun<'a>(
+    closure: &'a FunClosure,
     home_module: Option<&Arc<DreamModule>>,
     module_table: Option<&Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,
-) -> FunClosure {
+) -> Cow<'a, FunClosure> {
     // Only wire-decoded LOCAL funs need resolution. An external `fun M:F/A`
     // also carries `fun_label == u32::MAX` but dispatches by MFA; a locally-
     // minted closure carries a real label already.
     if closure.fun_label != u32::MAX || closure.kind != dreamvm_term::FunKind::Local {
-        return closure.clone();
+        return Cow::Borrowed(closure);
     }
 
     // Find the defining module among the already-loaded modules. We do NOT
@@ -10602,19 +10605,19 @@ pub fn resolve_wire_decoded_local_fun(
         _ => module_table.and_then(|mt| mt.get(&closure.module)),
     };
     let Some(module) = module else {
-        return closure.clone();
+        return Cow::Borrowed(closure);
     };
 
     // Recover the lambda's real function atom + entry label by FunT index.
     let Some((function, fun_label)) = module.resolve_lambda(closure.index, closure.arity) else {
-        return closure.clone();
+        return Cow::Borrowed(closure);
     };
 
-    FunClosure {
+    Cow::Owned(FunClosure {
         function,
         fun_label,
         ..closure.clone()
-    }
+    })
 }
 
 /// Validate and prepare the dispatch for an `erlang:apply(Fun, Args)`
@@ -10650,7 +10653,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     let apply_a = process.x_regs[1].clone();
 
     let closure = match apply_fun.view() {
-        ReprView::Fun(f) => f.clone(),
+        ReprView::Fun(f) => f,
         _ => return Err(dreamvm_error::Exception::badfun_no_interner(apply_fun)),
     };
     // A wire-decoded local closure (NEW_FUN_EXT off distribution /
@@ -10659,7 +10662,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     // dispatch below runs it (the `erpc:call(Peer, Fun)` fix). No-op for
     // external funs and locally-minted closures.
     let closure =
-        resolve_wire_decoded_local_fun(&closure, Some(cur_module), process.module_table.as_ref());
+        resolve_wire_decoded_local_fun(closure, Some(cur_module), process.module_table.as_ref());
 
     // Expand the args list; a non-proper list is badarg.
     let mut expanded: Vec<Term> = Vec::new();
@@ -10805,7 +10808,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
             .label_offsets
             .get(&Label(closure.fun_label))
             .copied()
-            .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(apply_fun))?;
+            .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(apply_fun.clone()))?;
         (target_mod, entry_ip)
     };
 
@@ -25188,7 +25191,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let arity_usize = arity as usize;
         let closure = match fun_term.view() {
-            ReprView::Fun(f) => f.clone(),
+            ReprView::Fun(f) => f,
             _ => {
                 let exc = dreamvm_error::Exception::badfun_no_interner(fun_term);
                 return Err(InterpError::Exception(exc));
@@ -25202,7 +25205,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // module table is the process's own (the same one the regular-closure
         // arm and autoload path consult).
         let closure = resolve_wire_decoded_local_fun(
-            &closure,
+            closure,
             Some(&self.cur_module),
             self.process.module_table.as_ref(),
         );
@@ -32144,6 +32147,66 @@ mod tests {
             kind: dreamvm_term::FunKind::External,
             creator: None,
         })
+    }
+
+    #[test]
+    fn closure_resolution_borrows_the_ordinary_fun_path() {
+        let atom_table = make_atom_table();
+        let fun = external_fun(&atom_table, "erlang", "length", 1);
+        let ReprView::Fun(closure) = fun.view() else {
+            panic!("test fixture must be a fun");
+        };
+
+        let resolved = resolve_wire_decoded_local_fun(closure, None, None);
+
+        assert!(
+            matches!(resolved, Cow::Borrowed(_)),
+            "an already-dispatchable fun must not clone its captured environment"
+        );
+    }
+
+    #[test]
+    fn closure_resolution_owns_only_a_repaired_wire_fun() {
+        let atom_table = make_atom_table();
+        let module_atom = atom_table.intern("wire_fun_owner").unwrap();
+        let placeholder = atom_table.intern("wire_fun_placeholder").unwrap();
+        let function = atom_table.intern("-run/1-fun-0-").unwrap();
+        let module = Arc::new(DreamModule::with_defaults(
+            module_atom.clone(),
+            Vec::new(),
+            vec![Instruction::MakeFun3(Box::new(dreamvm_ir::MakeFun3Args {
+                module: module_atom.clone(),
+                function: function.clone(),
+                arity: 1,
+                fun_label: 17,
+                num_free: 0,
+                dst: Register::X(1),
+                env: Vec::new(),
+                index: 4,
+                old_uniq: 0,
+            }))],
+            dreamvm_ir::LabelOffsets::new(),
+        ));
+        let closure = FunClosure {
+            module: module_atom,
+            function: placeholder,
+            arity: 1,
+            fun_label: u32::MAX,
+            env: Vec::new(),
+            index: 4,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: dreamvm_term::FunKind::Local,
+            creator: None,
+        };
+
+        let resolved = resolve_wire_decoded_local_fun(&closure, Some(&module), None);
+
+        let Cow::Owned(resolved) = resolved else {
+            panic!("a loaded wire-decoded local fun must be repaired");
+        };
+        assert_eq!(resolved.function, function);
+        assert_eq!(resolved.fun_label, 17);
     }
 
     #[test]
