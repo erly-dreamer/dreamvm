@@ -95,8 +95,7 @@ For each `dbgi.specs` / `dbgi.types` / `dbgi.callbacks` entry:
 `ElixirSpecError` -- fail loud on shapes the reused parser rejects or
 on Elixir-specific decode failures. Never substitute a fabricated type
 (`any()` / `nil`) for an unrecognised form -- that is the
-"infallible-by-design" brittleness the resilience discipline rejects. Variants (provisional;
-finalised during pickup):
+"infallible-by-design" brittleness the resilience discipline rejects. Variants:
 
 ```text
 pub enum ElixirSpecError {
@@ -111,7 +110,7 @@ pub enum ElixirSpecError {
 
 `TermDescription` is `erly_etf::TermDescription` (`pub use`).
 
-### Behavioural guarantees (provisional)
+### Behavioural guarantees
 
 1. **No grammar reimplementation.** All type-expression parsing routes
    through `erly-erl-ast`; a grammar feature the Erlang parser gains is
@@ -142,10 +141,10 @@ pub enum ElixirSpecError {
 - **Elixir-flavored type shapes (the ~5%).** If real fixtures surface a
   type form Elixir emits that the Erlang parser does not handle as-is
   (candidates: struct types, `dynamic()` lowering), handle it here as a
-  documented adapter delta with a test. None confirmed yet; the
-  expectation from the prior-art survey is that the grammar is fully
-  shared. The buildout probes real Elixir-compiled spec forms to
-  confirm.
+  documented adapter delta with a test. None confirmed: the
+  cross-language oracle (Elixir `@spec` vs equivalent Erlang `-spec`)
+  validates that the grammar is fully shared across all tested forms.
+  Recorded as a known possibility, not an open gap.
 
 ## Definition of done for v0.1
 
@@ -202,15 +201,15 @@ toolchain (the Dbgi chunk). Decode errors surface as typed
 
 ## Open questions
 
-1. **Output-type reuse vs a thin local wrapper.** *Default decided:*
-   reuse `erly_spec::SpecDb` directly (public fields, constructible),
-   so Erlang and Elixir typed specs share one representation -- the
-   maximal-reuse, minimal-duplication choice. Revisit only if an Elixir
-   spec carries information `SpecDb` cannot hold without distortion
-   (none expected).
-2. **Does `parse` take `&ElixirDbgi` or the individual
-   `specs`/`types`/`callbacks` slices?** *Leaning `&ElixirDbgi`* (it
-   carries the module ref the `SpecDb` needs). Finalise at pickup.
+1. **Output-type reuse vs a thin local wrapper.** *Decided:* reuse
+   `erly_spec::SpecDb` directly (public fields, constructible), so
+   Erlang and Elixir typed specs share one representation. No
+   Elixir-specific information has surfaced that `SpecDb` cannot hold
+   without distortion.
+2. **`parse` signature: `&ElixirDbgi` or individual slices?**
+   *Decided:* `parse(dbgi: &ElixirDbgi)`. The `ElixirDbgi` carries the
+   module ref the `SpecDb` needs; the single-argument shape is the
+   narrowest correct surface.
 
 ## Notes on design choices
 
