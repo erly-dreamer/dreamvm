@@ -35,9 +35,9 @@ connection-driving wrapper:
 - `GlobalClientError` -- the live error type, with seven variants
   covering both codec-side failures (re-surfaced via
   `From<GlobalError>`) and live-only failures (`Connect`,
-  `Adapter`, `RpcTimeout`, `NodeDown`). Includes `BadRpc` lifted
-  from the codec so remote crash envelopes are visible at the top
-  level.
+  `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`). Includes
+  `BadRpc` lifted from the codec so remote crash envelopes are
+  visible at the top level.
 
 Per ADR 0017, the sans-io codec is `erly-global`. Tool builders
 that want only the encoders / decoders without the I/O stack
@@ -57,10 +57,9 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   synthesises a fabricated `self_pid` against the supplied
   `LocalCaller`. The pid is never registered with any peer,
   serves only as the originator-slot value the wire format
-  demands, and inherits the `block_call` Gleader divergence
+  demands, and inherits the   `block_call` Gleader divergence
   (see `docs/by-design.md`). Mode-A initiator-only callers
-  with no `erly-node-blocking` use this path. This is the only
-  constructor shipping today.
+  with no `erly-node-blocking` use this path.
 
 - **Node-bound** (`Node::start_global_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025). When
@@ -123,21 +122,26 @@ definition.
 - **Wire-format hardening / DoS resistance.** Per the trust
   model: this crate trusts its peer is cookie-authenticated.
   Adversarial-input handling is not a goal.
+- **Async drive loop.** The tokio sibling (`erly-global-tokio`)
+  owns the async shape; this crate is the blocking half per
+  ADR 0017's sans-io / -blocking / -tokio three-crate split.
 
-### Deferred (with engineering reason)
+### Speculative ergonomics (ship when a caller anchors the shape)
 
-- **Async drive loop.** The `Adapter` trait is generic over
-  blocking-vs-async; a future async backend would land as a
-  sibling adapter. *Engineering reason:* a caller profile
-  that needs non-blocking I/O has not surfaced. The blocking
-  shape is sufficient for the cluster-toolkit callers.
+These are sugar layered on an already-complete per-call surface,
+not domain-completeness gaps. Per `scope-and-completeness.md`,
+"no caller yet" is a valid reason to wait for speculative
+ergonomics: the functional surface is complete without them.
+
 - **Batched `whereis_many`.** A helper that overlaps multiple
-  `whereis_name` calls through a single adapter would
-  amortise RPC round-trip cost for tools that look up dozens
-  of names. *Engineering reason:* OTP exposes no batched BIF;
-  the blocking-tier composition is straightforward but adds
-  surface that no caller currently wants. Lands when one
-  does.
+  `whereis_name` calls through a single adapter would amortise
+  RPC round-trip cost for tools that look up dozens of names.
+  OTP exposes no batched `global` BIF, so the composition is
+  client-side convenience layered on the complete per-call
+  surface. Its exact shape (how to order results against the
+  input list, how to surface partial failures when one name's
+  reply times out or nodedowns) is unanchored until a caller
+  surfaces a concrete lookup-heavy workload.
 
 ## Definition of done for v0.1
 
