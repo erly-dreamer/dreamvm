@@ -2138,6 +2138,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-sched",
  "dreamvm-term",
+ "dreamvm-timer",
  "erly-etf",
  "erly-node-substrate",
  "erly-node-substrate-conformance",

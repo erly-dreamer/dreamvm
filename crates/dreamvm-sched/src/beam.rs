@@ -2057,6 +2057,23 @@ impl Scheduler {
         self.kernel.host_op_sender()
     }
 
+    pub(crate) fn raw_host_op_sender(
+        &self,
+    ) -> std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp> {
+        self.kernel.raw_host_op_sender()
+    }
+
+    pub(crate) fn install_host_op_router(
+        &mut self,
+        home: usize,
+        senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>>,
+        notifies: Vec<Arc<tokio::sync::Notify>>,
+        home_of: Arc<dyn Fn(&erly_symbols::Pid) -> usize + Send + Sync>,
+    ) {
+        self.kernel
+            .install_host_op_router(home, senders, notifies, home_of);
+    }
+
     /// Clone the runtime child-spawn request sender.
     ///
     /// A tokio-hosted supervisor's start / restart closure builds a

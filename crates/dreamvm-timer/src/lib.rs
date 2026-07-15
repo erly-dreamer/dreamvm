@@ -470,20 +470,15 @@ impl TimerWheel {
     /// Register a one-shot timer at `now + delay_ms` keyed by a **caller-supplied**
     /// `ErlRef`, rather than a freshly-minted one.
     ///
-    /// The push-only substrate seam ([`arm_native_timer_with_ref`] ->
-    /// `dreamvm_process::ProcessTable`) needs this: a tokio host task's
-    /// `NodeSubstrate::start_timer` must return the timer ref **synchronously**
-    /// (the erly gen_server receive-timeout stores it to match the fire and to
-    /// cancel on the next message), but the actual arming happens later, on the
-    /// scheduler thread, at the `HostOp` drain. So the substrate mints the ref
-    /// (the creation-0 local shape `local_ref` uses) and hands it here for the
-    /// drain to arm the wheel with -- the ref the host already returned is the
-    /// wheel key, so a subsequent [`cancel`](Self::cancel) by that ref matches.
+    /// Rust process homes and fibers sometimes mint a ref before yielding their
+    /// arm request to the scheduler. They hand that ref here so the later wheel
+    /// entry uses the value retained by the caller. The erly substrate timer
+    /// path instead waits for the owning scheduler to mint a wheel-routable ref
+    /// through [`start`](Self::start).
     ///
     /// `r` must be unique (the substrate mints it from the global ref counter, so
     /// it is); re-using a live ref would overwrite the earlier entry.
     ///
-    /// [`arm_native_timer_with_ref`]: dreamvm-process (`ProcessTable`)
     pub fn start_with_ref(
         &mut self,
         r: ErlRef,

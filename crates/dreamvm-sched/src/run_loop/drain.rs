@@ -2343,6 +2343,9 @@ impl Scheduler {
     /// flat `match` over the wire enum. Every arm is a thin adapter onto an
     /// existing primitive -- no new node-state machinery lives here.
     fn apply_host_op(&mut self, op: HostOp) {
+        let Some(op) = self.kernel.route_substrate_timer_op(op) else {
+            return;
+        };
         match op {
             HostOp::Reply { from, to, msg } => {
                 self.apply_host_send(from, SendDest::LocalPid(to), msg.into_term());
@@ -2574,6 +2577,30 @@ impl Scheduler {
                 }
             }
 
+            HostOp::ArmSubstrateTimer {
+                owner: _,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                ack,
+            } => {
+                let dest = Term::pid(dreamvm_term::Pid::new(dest));
+                match self.kernel.table.arm_native_timer(
+                    &dest,
+                    after_ms,
+                    msg.into_term(),
+                    wrapped,
+                ) {
+                    Ok(ref_) => ack.complete(
+                        dreamvm_node_substrate::SubstrateTimerOutcome::Armed(ref_),
+                    ),
+                    Err(_) => ack.complete(
+                        dreamvm_node_substrate::SubstrateTimerOutcome::Rejected,
+                    ),
+                }
+            }
+
             // Cancel a timer under its caller-minted ref. The push-only
             // substrate bridge omits `ack`; process homes return the remaining
             // duration to their caller.
@@ -2582,6 +2609,18 @@ impl Scheduler {
                 if let Some(ack) = ack {
                     ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
                 }
+            }
+
+
+            HostOp::CancelSubstrateTimer {
+                owner: _,
+                ref_,
+                ack,
+            } => {
+                let remaining = self.kernel.table.access_native_timer(&ref_, true);
+                ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Cancelled(
+                    remaining,
+                ));
             }
 
             HostOp::ReadNativeTimer { ref_, ack } => {

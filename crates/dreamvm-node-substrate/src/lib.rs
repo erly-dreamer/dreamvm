@@ -43,7 +43,8 @@ pub use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 pub use eval::{EvalDispatchError, EvalHandle, EvalPending};
 pub use host_op::{
     HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, ProcessEffectAck,
-    ProcessEffectOutcome, QuiescenceAck, SendDest, SpawnReplyResponse,
+    ProcessEffectOutcome, QuiescenceAck, SendDest, SpawnReplyResponse, SubstrateTimerAck,
+    SubstrateTimerOutcome,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,
@@ -86,6 +87,14 @@ pub enum SubstrateError {
     /// boundary (a shape with no DREAM analogue).
     #[error("term conversion across the etf boundary failed: {0}")]
     TermConversion(String),
+
+    /// A timer owner did not belong to this VM.
+    #[error("timer owner is not a local pid")]
+    InvalidTimerOwner,
+
+    /// A timer destination did not belong to this VM.
+    #[error("timer destination is not a local pid")]
+    InvalidTimerDestination,
 }
 
 /// Exit control for a composite native process.
@@ -258,6 +267,25 @@ impl DreamSubstrateTx {
     /// [`SubstrateError::ChannelClosed`].
     fn push(&self, op: HostOp) -> Result<(), SubstrateError> {
         self.tx.send(op).map_err(|_| SubstrateError::ChannelClosed)
+    }
+
+    fn wait_for_timer(
+        reply: std::sync::mpsc::Receiver<SubstrateTimerOutcome>,
+    ) -> Result<SubstrateTimerOutcome, SubstrateError> {
+        let receive = || reply.recv().map_err(|_| SubstrateError::ChannelClosed);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                // NodeSubstrate is synchronous, but its erly hosts normally run
+                // in Tokio tasks. Tell the multithreaded executor this task is
+                // blocking so another worker can continue polling host work.
+                tokio::task::block_in_place(receive)
+            }
+            // A plain host thread blocks here directly. A borrowed current-thread
+            // Tokio runtime cannot use block_in_place, but the scheduler that
+            // completes this reply runs on a separate OS thread and needs no
+            // Tokio progress, so the acknowledgement cannot deadlock.
+            _ => receive(),
+        }
     }
 
     /// Convert an `erly_etf::Term` into a `dreamvm_term::Term`, interning atoms
@@ -708,31 +736,34 @@ impl NodeSubstrate for DreamSubstrateTx {
         msg: EtfTerm,
         wrapped: bool,
     ) -> Result<Ref, TimerError<Self::Error>> {
-        // `owner` is unused: DREAM's wheel arms in the draining scheduler, and
-        // every current consumer (the erly gen_server `{noreply, State,
-        // Timeout}` receive-timeout) arms to self, so `owner == dest` and no
-        // owner routing is needed. A future consumer with `owner != dest` will
-        // need that owner carried explicitly.
-        let _ = owner;
-        // Mint the ref synchronously (the creation-0 local shape `local_ref` /
-        // `monitor` use) so the caller has it immediately. The gen_server stores
-        // it to match the fire and cancel on the next message, while the actual
-        // wheel arm is queued for the scheduler drain.
+        if !self.is_local_pid(&owner) {
+            return Err(TimerError::Substrate(SubstrateError::InvalidTimerOwner));
+        }
+        if !self.is_local_pid(&dest) {
+            return Err(TimerError::Substrate(
+                SubstrateError::InvalidTimerDestination,
+            ));
+        }
         let msg = self.to_dream(&msg).map_err(TimerError::Substrate)?;
-        let counter = next_ref_counter();
-        let (lo, hi) = ref_counter_words(counter);
-        let ref_ = Ref::new(self.pid_gen.node().clone(), 0, &[lo, hi, 0])
-            .expect("3-word timer ref is always constructible");
-        self.push(HostOp::ArmNativeTimer {
-            ref_: ref_.clone(),
-            dest: OffHeapTerm::detach(&DreamTerm::pid(dreamvm_term::Pid::new(dest))),
+        let (ack, reply) = SubstrateTimerAck::channel();
+        self.push(HostOp::ArmSubstrateTimer {
+            owner,
+            dest,
             after_ms,
             msg: OffHeapTerm::detach(&msg),
             wrapped,
-            ack: None,
+            ack,
         })
         .map_err(TimerError::Substrate)?;
-        Ok(ref_)
+        match Self::wait_for_timer(reply).map_err(TimerError::Substrate)? {
+            SubstrateTimerOutcome::Armed(ref_) => Ok(ref_),
+            SubstrateTimerOutcome::Cancelled(_) => {
+                unreachable!("timer arm acknowledgement carried cancellation result")
+            }
+            SubstrateTimerOutcome::Rejected => Err(TimerError::Substrate(
+                SubstrateError::InvalidTimerDestination,
+            )),
+        }
     }
 
     fn cancel_timer(
@@ -740,19 +771,25 @@ impl NodeSubstrate for DreamSubstrateTx {
         owner: Pid,
         r: &Ref,
     ) -> Result<Option<u64>, TimerError<Self::Error>> {
-        // Push-only: the Tx never touches the wheel, so the remaining-ms is not
-        // knowable synchronously. Queue the real cancel for the drain and return
-        // `None` -- OTP's `cancel_timer` `false` shape (already-fired / unknown).
-        // The current consumer, gen_server `TimeoutTimer::cancel`, ignores the
-        // read-back and drops a stale fire by ref. `owner` is unused for the
-        // same reason as `start_timer`.
-        let _ = owner;
-        self.push(HostOp::CancelNativeTimer {
+        if !self.is_local_pid(&owner) {
+            return Err(TimerError::Substrate(SubstrateError::InvalidTimerOwner));
+        }
+        let (ack, reply) = SubstrateTimerAck::channel();
+        self.push(HostOp::CancelSubstrateTimer {
+            owner,
             ref_: r.clone(),
-            ack: None,
+            ack,
         })
         .map_err(TimerError::Substrate)?;
-        Ok(None)
+        match Self::wait_for_timer(reply).map_err(TimerError::Substrate)? {
+            SubstrateTimerOutcome::Cancelled(remaining) => Ok(remaining),
+            SubstrateTimerOutcome::Armed(_) => {
+                unreachable!("timer cancellation acknowledgement carried armed ref")
+            }
+            SubstrateTimerOutcome::Rejected => {
+                unreachable!("timer cancellation acknowledgement was rejected")
+            }
+        }
     }
 }
 

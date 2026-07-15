@@ -110,6 +110,20 @@ stopped, the request is dropped rather than answered from the wrong table.
 Break-menu queries use a finite wait so a stuck scheduler cannot strand the
 terminal.
 
+The same rule applies to the synchronous erly timer methods. Arming and
+cancellation carry a one-shot acknowledgement through the ordered host-effect
+lane. The owning scheduler mints the timer reference, so the reference names
+the correct wheel in a multi-scheduler VM, and cancellation returns the
+remaining milliseconds from that wheel. The caller waits on its host thread;
+the scheduler only applies the operation and completes the acknowledgement.
+On a multithreaded Tokio runtime the wait uses `block_in_place`, allowing Tokio
+to keep polling other host work. A borrowed current-thread runtime pauses while
+the synchronous trait call waits, but cannot deadlock the timer operation: the
+scheduler runs on its own OS thread and completes the standard-library channel
+without requiring that Tokio worker. Calling either method on the scheduler
+thread itself remains invalid because that would prevent the drain that answers
+it.
+
 `DreamSubstrateTx::new` has no authoritative query channel. It can resolve
 names registered through that same transmitter, while arbitrary liveness is a
 conservative `true`. Use this push-only form only for hosts whose behavior does
@@ -191,11 +205,6 @@ lifecycle policy do not belong in the substrate adapter.
   shared node registry, and `Nodes` reads shared connection state. The remaining
   variants need explicit aggregation; routing them all to the primary scheduler
   would still miss sibling state.
-- The erly host-timer adapter currently supports the consumer shape where the
-  timer owner is also its destination. Cancellation is queued asynchronously
-  and returns no remaining-time value. A consumer that needs a distinct owner
-  or synchronous remaining time requires a wider effect/reply contract.
-
 These are implementation limits, not reasons to weaken BEAM-visible behavior.
 
 ## Validation
@@ -206,6 +215,10 @@ These are implementation limits, not reasons to weaken BEAM-visible behavior.
   a real scheduler drain and checks mailbox wake behavior.
 - `tests/substrate_query.rs` proves that query-backed reads see authoritative
   state that a transmitter-local snapshot cannot see.
+- `tests/native_timer_contract.rs` drives two real schedulers to prove
+  owner-routed arming, sibling-destination delivery, and active, fired, and
+  unknown cancellation results. It also migrates the owner between arm and
+  cancellation and covers a borrowed current-thread Tokio runtime.
 - `eval.rs`, `host_op.rs`, and `native_callback.rs` contain focused ownership,
   cancellation, acknowledgement, and token-isolation tests.
 - `dreamvm-sched` tests the drain's mapping onto real process, signal, timer,

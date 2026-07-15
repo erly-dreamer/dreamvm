@@ -192,6 +192,73 @@ pub enum ProcessEffectOutcome {
     NodeSnapshot(Vec<NodeName>),
 }
 
+/// The result of a synchronous erly substrate timer operation.
+///
+/// `NodeSubstrate` exposes timer arm and cancellation as synchronous methods,
+/// while DREAM's timer wheels remain scheduler-owned. This value crosses the
+/// acknowledgement channel after the scheduler has applied the operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubstrateTimerOutcome {
+    /// The scheduler armed a timer and minted its wheel-routable reference.
+    Armed(Ref),
+    /// The scheduler cancelled a timer, returning its remaining milliseconds.
+    Cancelled(Option<u64>),
+    /// The scheduler rejected the destination before arming a timer.
+    Rejected,
+}
+
+type SubstrateTimerSender = std::sync::mpsc::Sender<SubstrateTimerOutcome>;
+
+/// Scheduler acknowledgement for a synchronous erly substrate timer call.
+///
+/// Equality is identity equality. Clones share the same one-shot sender, which
+/// lets [`HostOp`] remain cloneable without treating a channel as a value.
+pub struct SubstrateTimerAck(std::sync::Arc<std::sync::Mutex<Option<SubstrateTimerSender>>>);
+
+impl SubstrateTimerAck {
+    pub(crate) fn channel() -> (Self, std::sync::mpsc::Receiver<SubstrateTimerOutcome>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            Self(std::sync::Arc::new(std::sync::Mutex::new(Some(tx)))),
+            rx,
+        )
+    }
+
+    /// Complete the timer operation. Repeated completion is a no-op.
+    pub fn complete(&self, outcome: SubstrateTimerOutcome) {
+        if let Some(tx) = self
+            .0
+            .lock()
+            .expect("substrate timer acknowledgement mutex poisoned")
+            .take()
+        {
+            let _ = tx.send(outcome);
+        }
+    }
+}
+
+impl Clone for SubstrateTimerAck {
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl std::fmt::Debug for SubstrateTimerAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SubstrateTimerAck")
+            .field(&std::sync::Arc::as_ptr(&self.0))
+            .finish()
+    }
+}
+
+impl PartialEq for SubstrateTimerAck {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SubstrateTimerAck {}
+
 type ProcessEffectResult = Result<ProcessEffectOutcome, ProcessEffectError>;
 type ProcessEffectSender = tokio::sync::oneshot::Sender<ProcessEffectResult>;
 
@@ -564,19 +631,12 @@ pub enum HostOp {
         args: Vec<OffHeapTerm>,
     },
 
-    /// Arm a native one-shot timer in the draining scheduler's wheel, keyed by
-    /// `ref_`, delivering `msg` to `dest` after `after_ms` ms
-    /// (`ProcessTable::arm_native_timer_with_ref`).
+    /// Arm a Rust process-home timer under a caller-minted reference.
     ///
-    /// The drain-side of the push-only substrate timer op: a tokio host task's
-    /// [`NodeSubstrate::start_timer`](erly_node_substrate::NodeSubstrate::start_timer)
-    /// mints `ref_` (the creation-0 `local_ref` shape) so it can return it
-    /// synchronously to the erly gen_server receive-timeout, and queues the
-    /// actual wheel arm here. `wrapped` selects the fire shape: `{timeout, Ref,
-    /// Msg}` (`true`, `start_timer`) or the bare `Msg` (`false`, `send_after`).
-    /// A fired timer is an ordinary message (no new drain path). `owner == dest`
-    /// for every current caller (the gen_server arms to self), so this effect
-    /// does not carry a separate owner.
+    /// The async and blocking process-home APIs acknowledge the scheduler arm
+    /// before returning `ref_`. `wrapped` selects `{timeout, Ref, Msg}` or the
+    /// bare message. The synchronous erly substrate contract uses
+    /// [`Self::ArmSubstrateTimer`] because its scheduler must mint the ref.
     ArmNativeTimer {
         /// The host-minted timer ref the wheel is keyed by (the ref the host
         /// already returned to its caller, so [`Self::CancelNativeTimer`] by the
@@ -594,21 +654,48 @@ pub enum HostOp {
         ack: Option<ProcessEffectAck>,
     },
 
+    /// Arm an erly `NodeSubstrate` timer on `owner`'s scheduler.
+    ///
+    /// The owning scheduler mints the reference only after accepting the arm,
+    /// so multi-scheduler refs identify the wheel that holds the timer. `dest`
+    /// may belong to a different scheduler; expiry uses ordinary routed
+    /// message delivery.
+    ArmSubstrateTimer {
+        /// Process whose scheduler owns the timer wheel entry.
+        owner: Pid,
+        /// Local pid that receives the fired message.
+        dest: Pid,
+        /// Milliseconds until the timer fires.
+        after_ms: u64,
+        /// Already-DREAM-converted message payload.
+        msg: OffHeapTerm,
+        /// `true` -> `{timeout, Ref, Msg}`; `false` -> bare `Msg`.
+        wrapped: bool,
+        /// Synchronous acknowledgement carrying the scheduler-minted ref.
+        ack: SubstrateTimerAck,
+    },
+
     /// Cancel the native timer keyed by `ref_` in the draining scheduler's wheel
     /// (`ProcessTable::access_native_timer(ref_, cancel = true)`).
     ///
-    /// The drain-side of the push-only substrate
-    /// [`NodeSubstrate::cancel_timer`](erly_node_substrate::NodeSubstrate::cancel_timer):
-    /// the host cannot read the remaining time synchronously because it never
-    /// touches the wheel, so its `cancel_timer` returns `None` and queues the
-    /// cancellation without an acknowledgement. Public process handles may
-    /// attach an acknowledgement and receive the scheduler's remaining-time
-    /// result.
+    /// Rust process homes attach an acknowledgement and receive the scheduler's
+    /// remaining-time result. The synchronous erly substrate contract uses
+    /// [`Self::CancelSubstrateTimer`].
     CancelNativeTimer {
         /// The timer ref to cancel (the one [`Self::ArmNativeTimer`] armed).
         ref_: Ref,
         /// Optional result channel for a public process-home call.
         ack: Option<ProcessEffectAck>,
+    },
+
+    /// Cancel an erly `NodeSubstrate` timer and return its real remaining time.
+    CancelSubstrateTimer {
+        /// Process that owns the timer.
+        owner: Pid,
+        /// Timer reference returned by [`Self::ArmSubstrateTimer`].
+        ref_: Ref,
+        /// Synchronous acknowledgement carrying the remaining milliseconds.
+        ack: SubstrateTimerAck,
     },
 
     /// Read the time remaining on a native timer without cancelling it.

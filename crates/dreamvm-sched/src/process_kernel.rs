@@ -52,6 +52,13 @@ struct NativeFiber {
     park: NativeFiberPark,
 }
 
+struct HostOpRouter {
+    home: usize,
+    senders: Vec<std::sync::mpsc::Sender<HostOp>>,
+    notifies: Vec<Arc<tokio::sync::Notify>>,
+    home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+}
+
 enum NativeFiberPark {
     Ready,
     Sleep(u64),
@@ -79,6 +86,7 @@ pub struct ProcessKernel {
     atom_table: Arc<AtomTable>,
     host_op_tx: std::sync::mpsc::Sender<HostOp>,
     host_op_rx: std::sync::mpsc::Receiver<HostOp>,
+    host_op_router: Option<HostOpRouter>,
     bounded_tx: tokio::sync::mpsc::Sender<HostOp>,
     bounded_rx: tokio::sync::mpsc::Receiver<HostOp>,
     external_ingress_active: AtomicBool,
@@ -177,6 +185,7 @@ impl ProcessKernel {
             atom_table,
             host_op_tx,
             host_op_rx,
+            host_op_router: None,
             bounded_tx,
             bounded_rx,
             external_ingress_active: AtomicBool::new(false),
@@ -233,6 +242,56 @@ impl ProcessKernel {
             Arc::clone(&self.external_ingress_notify),
             self.reply_scope.clone(),
         )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn raw_host_op_sender(&self) -> std::sync::mpsc::Sender<HostOp> {
+        self.host_op_tx.clone()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn install_host_op_router(
+        &mut self,
+        home: usize,
+        senders: Vec<std::sync::mpsc::Sender<HostOp>>,
+        notifies: Vec<Arc<tokio::sync::Notify>>,
+        home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
+    ) {
+        self.host_op_router = Some(HostOpRouter {
+            home,
+            senders,
+            notifies,
+            home_of,
+        });
+    }
+
+    /// Forward a substrate timer operation to the scheduler that owns its
+    /// wheel. Returns `None` after a successful forward and the original value
+    /// when this scheduler should apply it locally.
+    pub(crate) fn route_substrate_timer_op(&self, op: HostOp) -> Option<HostOp> {
+        let Some(router) = &self.host_op_router else {
+            return Some(op);
+        };
+        let requested_home = match &op {
+            HostOp::ArmSubstrateTimer { owner, .. } => Some((router.home_of)(owner)),
+            HostOp::CancelSubstrateTimer { owner, ref_, .. } => {
+                dreamvm_timer::arming_home_of_ref(ref_).or_else(|| Some((router.home_of)(owner)))
+            }
+            _ => return Some(op),
+        };
+        let Some(home) = requested_home.filter(|home| *home != router.home) else {
+            return Some(op);
+        };
+        let Some(sender) = router.senders.get(home) else {
+            return Some(op);
+        };
+        if sender.send(op).is_err() {
+            return None;
+        }
+        if let Some(notify) = router.notifies.get(home) {
+            notify.notify_one();
+        }
+        None
     }
 
     /// Clone the bounded off-VM ingress sender.
@@ -558,6 +617,9 @@ impl ProcessKernel {
     }
 
     fn apply_host_op(&mut self, op: HostOp) {
+        let Some(op) = self.route_substrate_timer_op(op) else {
+            return;
+        };
         match op {
             HostOp::Reply { from, to, msg } => {
                 self.send(from, SendDest::LocalPid(to), msg.into_term())
@@ -696,11 +758,40 @@ impl ProcessKernel {
                     ack.complete(outcome);
                 }
             }
+            HostOp::ArmSubstrateTimer {
+                owner: _,
+                dest,
+                after_ms,
+                msg,
+                wrapped,
+                ack,
+            } => {
+                let dest = Term::pid(DreamPid::new(dest));
+                match self
+                    .table
+                    .arm_native_timer(&dest, after_ms, msg.into_term(), wrapped)
+                {
+                    Ok(ref_) => {
+                        ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Armed(ref_))
+                    }
+                    Err(_) => ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Rejected),
+                }
+            }
             HostOp::CancelNativeTimer { ref_, ack } => {
                 let remaining = self.table.access_native_timer(&ref_, true);
                 if let Some(ack) = ack {
                     ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
                 }
+            }
+            HostOp::CancelSubstrateTimer {
+                owner: _,
+                ref_,
+                ack,
+            } => {
+                let remaining = self.table.access_native_timer(&ref_, true);
+                ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Cancelled(
+                    remaining,
+                ));
             }
             HostOp::ReadNativeTimer { ref_, ack } => {
                 let remaining = self.table.access_native_timer(&ref_, false);

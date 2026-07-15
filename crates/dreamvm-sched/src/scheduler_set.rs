@@ -441,6 +441,10 @@ fn wire_scheduler_refs(
         .map(|scheduler| scheduler.substrate_query_sender())
         .collect();
     let stealers: Vec<StealHandles> = scheds.iter().map(|s| s.pool_stealers()).collect();
+    let host_op_senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>> = scheds
+        .iter()
+        .map(|s| s.raw_host_op_sender())
+        .collect();
 
     // Install the cross-scheduler outbox on every scheduler's table at N>1.
     // Each scheduler's own home index is its 0-based position; the shared
@@ -458,6 +462,12 @@ fn wire_scheduler_refs(
     if scheds.len() > 1 {
         for (i, sched) in scheds.iter_mut().enumerate() {
             sched.install_substrate_query_router(i, query_senders.clone(), notifies.clone());
+            sched.install_host_op_router(
+                i,
+                host_op_senders.clone(),
+                notifies.clone(),
+                Arc::clone(home_of),
+            );
             let senders_for_i = senders.clone();
             let resolver = Arc::clone(home_of);
             sched.install_cross_sched_outbox(
