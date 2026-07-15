@@ -1,13 +1,11 @@
 //! Parse OTP eprof analysis text into typed per-process and aggregate
 //! timing rows.
 //!
-//! `eprof` is Erlang/OTP's call-time profiler. It instruments the
-//! runtime with `erlang:trace_pattern(_, _, [call_time])` and
-//! accumulates per-function call counts and accrued time. The
-//! `eprof:analyze/1,2` API formats the accumulated data as a text
-//! table (one block per process, or a single aggregated block) to
-//! stdout or to a log file opened with `eprof:log/1`. This crate
-//! reads that text back into typed rows.
+//! `eprof` is Erlang/OTP's call-time profiler. The `eprof:analyze/1,2`
+//! API formats the accumulated per-function call counts and accrued
+//! time as a text table (one block per process, or a single aggregated
+//! block) to stdout or to a log file opened with `eprof:log/1`. This
+//! crate reads that text back into typed rows.
 //!
 //! ## Quick start
 //!
@@ -111,10 +109,9 @@ use std::path::Path;
 /// The check is bounded: it reads only as far as the first non-blank
 /// line and makes no heap allocations for the structural check.
 ///
-/// False positives are treated as bugs. False negatives on edge inputs
-/// (such as a truncated file with no column header yet) are acceptable.
-///
-/// This function never panics, even on empty input.
+/// False negatives on edge inputs (such as a truncated file with no
+/// column header yet) are acceptable. This function never panics, even
+/// on empty input.
 pub fn probe(bytes: &[u8]) -> bool {
     // Reject non-UTF-8 immediately -- eprof always writes UTF-8.
     let Ok(text) = std::str::from_utf8(bytes) else {

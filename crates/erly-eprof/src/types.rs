@@ -161,7 +161,7 @@ pub use erly_symbols::Mfa as EprofMfa;
 
 /// Pid as eprof prints it: `<NodeIndex.Id.Serial>` via `~w`.
 /// eprof's text loses the node atom (only the local node index
-/// appears -- always 0 for non-distributed runs). The raw triple
+/// appears, always 0 for non-distributed runs). The raw triple
 /// is surfaced; callers that know the local node atom can
 /// assemble a [`erly_symbols::Pid`] via [`EprofPid::with_node`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
