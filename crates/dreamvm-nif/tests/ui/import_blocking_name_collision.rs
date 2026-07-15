@@ -6,7 +6,7 @@ mod api {
     fn fetch() -> i64;
 
     #[import(inline)]
-    fn fetch_async() -> i64;
+    fn fetch_blocking() -> i64;
 }
 
 fn main() {}

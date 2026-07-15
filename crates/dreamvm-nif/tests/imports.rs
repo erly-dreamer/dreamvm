@@ -7,7 +7,7 @@
 //!
 //! - the generated typed wrapper encodes args, invokes, and decodes the reply
 //!   into the declared Rust type
-//!   (`arith::add(&host, 2, 3, timeout) -> Ok(5)`);
+//!   (`arith::add_blocking(&host, 2, 3, timeout) -> Ok(5)`);
 //! - `#[import]` registrations reach the `inventory` set boot/reload validation
 //!   walks (both `add/2` and `double/1` are collected);
 //! - `validate_registered_imports` over the REAL inventory flags a missing
@@ -123,21 +123,21 @@ impl BlockingImportHost for UndefHost {
 }
 
 #[test]
-fn typed_import_round_trips_through_the_host() {
+fn blocking_import_round_trips_through_the_host() {
     let host = MockHost;
     // The generated wrapper encodes 2 and 3, invokes, and decodes the i64 reply.
     assert_eq!(
-        arith::add(&host, 2, 3, std::time::Duration::from_secs(1)).unwrap(),
+        arith::add_blocking(&host, 2, 3, std::time::Duration::from_secs(1)).unwrap(),
         5
     );
     assert_eq!(arith::double(&InlineHost, 21).unwrap(), 42);
 }
 
 #[test]
-fn eval_import_generates_an_async_wrapper_with_a_timeout() {
+fn eval_import_uses_the_short_name_for_its_async_wrapper() {
     fn assert_result_future(_: impl Future<Output = Result<i64, ImportError>> + Send) {}
 
-    assert_result_future(arith::add_async(
+    assert_result_future(arith::add(
         &MockHost,
         2,
         3,
@@ -157,7 +157,7 @@ fn eval_import_generates_a_fiber_wrapper_with_a_timeout() {
 #[test]
 fn a_missing_target_surfaces_as_undef() {
     let host = UndefHost;
-    match arith::add(&host, 1, 1, std::time::Duration::from_secs(1)) {
+    match arith::add_blocking(&host, 1, 1, std::time::Duration::from_secs(1)) {
         Err(ImportError::Undef {
             function, arity, ..
         }) => {

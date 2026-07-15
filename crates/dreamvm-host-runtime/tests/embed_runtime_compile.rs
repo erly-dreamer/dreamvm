@@ -341,7 +341,8 @@ fn vm_config_controls_breaking_import_reloads() {
         .compile_and_load_blocking(good, Duration::from_secs(10))
         .expect("initial import target loads");
     assert_eq!(
-        strict_import::value(strict.node(), Duration::from_secs(2)).expect("initial import works"),
+        strict_import::value_blocking(strict.node(), Duration::from_secs(2))
+            .expect("initial import works"),
         1
     );
     let rejection = strict
@@ -353,7 +354,7 @@ fn vm_config_controls_breaking_import_reloads() {
         "the rejection should name the import policy: {rejection}"
     );
     assert_eq!(
-        strict_import::value(strict.node(), Duration::from_secs(2))
+        strict_import::value_blocking(strict.node(), Duration::from_secs(2))
             .expect("the previous generation stays active"),
         1
     );
@@ -370,7 +371,7 @@ fn vm_config_controls_breaking_import_reloads() {
         .compile_and_load_blocking(breaking, Duration::from_secs(10))
         .expect("permissive mode accepts a breaking reload");
     assert!(matches!(
-        strict_import::value(permissive.node(), Duration::from_secs(2)),
+        strict_import::value_blocking(permissive.node(), Duration::from_secs(2)),
         Err(ImportError::Undef { .. })
     ));
     permissive.stop_blocking();

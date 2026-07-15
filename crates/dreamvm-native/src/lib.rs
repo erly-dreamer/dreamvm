@@ -537,8 +537,9 @@ pub mod imports {
     //!
     //! [`macro@beam_module`] over a `mod` of `#[import]` / `#[import(inline)]`
     //! signatures turns each into a typed call into a BEAM MFA. Plain
-    //! `#[import]` generates a blocking wrapper plus an `_async` wrapper with a
-    //! timeout; both use an isolated BEAM process through
+    //! `#[import]` generates an async wrapper with the declared name plus
+    //! explicit `_blocking` and `_fiber` wrappers. Each takes a timeout and
+    //! uses an isolated BEAM process through
     //! [`Node`](crate::process::Node). `#[import(inline)]` generates only the
     //! immediate wrapper and requires [`EnvImportHost`], constructed from a BIF
     //! body's `&mut dyn `[`EnvOps`](crate::env::EnvOps). Every wrapper returns

@@ -1521,7 +1521,7 @@ fn check_import_signature(f: &ForeignItemFn) -> syn::Result<()> {
         return Err(syn::Error::new_spanned(
             a,
             "import declarations cannot be `async`: declare the BEAM success \
-             type normally and call the generated `<name>_async` wrapper",
+             type normally; the generated function is already asynchronous",
         ));
     }
     if let Some(rcv) = sig.receiver() {
@@ -1568,10 +1568,10 @@ fn import_return_type(ret: &ReturnType) -> syn::Result<TokenStream2> {
 
 /// Generate typed Rust calls for a BEAM module.
 ///
-/// Each plain `#[import]` declaration generates a blocking function with the
-/// declared name, an asynchronous `<name>_async` function, and a
-/// `<name>_fiber` function. All three take a timeout and run on an isolated
-/// BEAM process through their respective host context.
+/// Each plain `#[import]` declaration generates an asynchronous function with
+/// the declared name, a `<name>_blocking` function, and a `<name>_fiber`
+/// function. All three take a timeout and run on an isolated BEAM process
+/// through their respective host context.
 /// An `#[import(inline)]` declaration generates only the declared function and
 /// requires an `EnvImportHost`, so it can run on the calling BEAM process.
 /// Every generated function returns `Result<DeclaredType, ImportError>`.
@@ -1637,10 +1637,10 @@ fn expand_beam_module(
         check_import_signature(f)?;
 
         let fn_name = &f.sig.ident;
-        let async_fn_name = format_ident!("{}_async", fn_name);
+        let blocking_fn_name = format_ident!("{}_blocking", fn_name);
         let fiber_fn_name = format_ident!("{}_fiber", fn_name);
         if !inline {
-            for generated_name in [&async_fn_name, &fiber_fn_name] {
+            for generated_name in [&blocking_fn_name, &fiber_fn_name] {
                 if declared_names.contains(&generated_name.to_string()) {
                     return Err(syn::Error::new_spanned(
                         fn_name,
@@ -1712,39 +1712,22 @@ fn expand_beam_module(
                 }
             }
         } else {
-            let async_arg_decls = arg_decls.clone();
-            let async_arg_encodes = arg_encodes.clone();
+            let blocking_arg_decls = arg_decls.clone();
+            let blocking_arg_encodes = arg_encodes.clone();
             let fiber_arg_decls = arg_decls.clone();
             let fiber_arg_encodes = arg_encodes.clone();
             quote! {
                 #(#fn_docs)*
-                #fn_vis fn #fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
+                #[doc = ""]
+                #[doc = "The timeout bounds VM execution and the reply wait. Dropping the future cancels the isolated helper process."]
+                #fn_vis async fn #fn_name<__H: dreamvm_nif::imports::AsyncImportHost>(
                     host: &__H,
                     #(#arg_decls,)*
                     __timeout: ::core::time::Duration,
                 ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args: [dreamvm_nif::__private::Term; #arity_usize] =
-                        [ #(#arg_encodes),* ];
-                    dreamvm_nif::imports::invoke_and_decode(
-                        host,
-                        &#reg_name,
-                        &__args,
-                        __timeout,
-                    )
-                }
-
-                #[doc = concat!("Asynchronously call [`", stringify!(#fn_name),
-                    "`] on an isolated BEAM process.")]
-                #[doc = ""]
-                #[doc = "The timeout bounds VM execution and the reply wait. Dropping the future cancels the helper process."]
-                #fn_vis async fn #async_fn_name<__H: dreamvm_nif::imports::AsyncImportHost>(
-                    host: &__H,
-                    #(#async_arg_decls,)*
-                    __timeout: ::core::time::Duration,
-                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
                     let __args: ::std::vec::Vec<dreamvm_nif::OwnedTerm> =
                         ::std::vec![ #(
-                            dreamvm_nif::OwnedTerm::from_raw(&#async_arg_encodes)
+                            dreamvm_nif::OwnedTerm::from_raw(&#arg_encodes)
                         ),* ];
                     dreamvm_nif::imports::invoke_and_decode_async(
                         host,
@@ -1752,6 +1735,25 @@ fn expand_beam_module(
                         __args,
                         __timeout,
                     ).await
+                }
+
+                #[doc = concat!("Call [`", stringify!(#fn_name),
+                    "`] from a blocking OS thread.")]
+                #[doc = ""]
+                #[doc = "The timeout bounds VM execution and the reply wait. Do not call this function from a Tokio worker or DREAM scheduler thread."]
+                #fn_vis fn #blocking_fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
+                    host: &__H,
+                    #(#blocking_arg_decls,)*
+                    __timeout: ::core::time::Duration,
+                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
+                    let __args: [dreamvm_nif::__private::Term; #arity_usize] =
+                        [ #(#blocking_arg_encodes),* ];
+                    dreamvm_nif::imports::invoke_and_decode(
+                        host,
+                        &#reg_name,
+                        &__args,
+                        __timeout,
+                    )
                 }
 
                 #[doc = concat!("Call [`", stringify!(#fn_name),

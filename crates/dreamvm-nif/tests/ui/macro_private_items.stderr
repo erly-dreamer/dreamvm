@@ -1,10 +1,10 @@
-error[E0603]: function `hidden` is private
+error[E0603]: function `hidden_blocking` is private
   --> tests/ui/macro_private_items.rs:38:23
    |
-38 |     let _ = beam_api::hidden(&Host, std::time::Duration::from_secs(1));
-   |                       ^^^^^^ private function
+38 |     let _ = beam_api::hidden_blocking(&Host, std::time::Duration::from_secs(1));
+   |                       ^^^^^^^^^^^^^^^ private function
    |
-note: the function `hidden` is defined here
+note: the function `hidden_blocking` is defined here
   --> tests/ui/macro_private_items.rs:6:1
    |
  6 | #[beam_module("macro_private_items")]

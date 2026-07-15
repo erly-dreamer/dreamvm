@@ -1,5 +1,0 @@
-error: cannot generate `fetch_async` for `fetch` because the module already declares that name
- --> tests/ui/import_async_name_collision.rs:6:8
-  |
-6 |     fn fetch() -> i64;
-  |        ^^^^^

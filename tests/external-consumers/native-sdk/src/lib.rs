@@ -275,7 +275,16 @@ pub async fn beam_length(
     values: Vec<u64>,
     timeout: std::time::Duration,
 ) -> Result<u64, ImportError> {
-    beam::length_async(node, values, timeout).await
+    beam::length(node, values, timeout).await
+}
+
+/// Call the same generated import from an ordinary OS thread.
+pub fn beam_length_blocking(
+    node: &Node,
+    values: Vec<u64>,
+    timeout: std::time::Duration,
+) -> Result<u64, ImportError> {
+    beam::length_blocking(node, values, timeout)
 }
 
 /// Call the same generated import while parking a scheduler fiber.

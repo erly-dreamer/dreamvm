@@ -32,11 +32,11 @@ mod pricing {
 }
 ```
 
-In async application code, call the generated `_async` function with a `Node`,
-the declared arguments, and a timeout:
+In async application code, call the generated function with a `Node`, the
+declared arguments, and a timeout:
 
 ```rust
-let quote = pricing::quote_async(
+let quote = pricing::quote(
     &node,
     "ABC-123".to_owned(),
     2,
@@ -58,10 +58,11 @@ the arity.
 
 Every item inside the module needs `#[import]` or `#[import(inline)]`. The
 body-less declarations cannot be async, take `self`, or be generic. Plain
-imports generate `quote`, `quote_async`, and `quote_fiber`; the declaration
-remains an ordinary function signature because the macro owns all three
-implementations. Visibility and rustdoc comments on the module and functions
-are preserved.
+imports generate the async `quote` function plus `quote_blocking` and
+`quote_fiber`. The declaration remains an ordinary function signature because
+the macro owns all three implementations. Inline imports are synchronous and
+generate only their declared name. Visibility and rustdoc comments on the
+module and functions are preserved.
 
 The checked [embedded-rules example](../../examples/embedded-rules/) uses this
 declaration against an Erlang module compiled into a live DREAM VM. That module
@@ -197,11 +198,11 @@ mismatch returns without parking.
 
 ### Await a typed import from async application code
 
-The generated `_async` wrapper uses the same isolated runner, timeout, and
-cancellation behavior as `Node::eval`:
+The generated function uses the same isolated runner, timeout, and cancellation
+behavior as `Node::eval`:
 
 ```rust
-let quote = pricing::quote_async(
+let quote = pricing::quote(
     &node,
     sku,
     quantity,
@@ -238,10 +239,10 @@ MFA is dynamic or its argument shapes are not worth declaring as an import.
 
 ### Call from synchronous host code
 
-The wrapper without the `_async` suffix uses the blocking isolated runner:
+The explicit `_blocking` wrapper uses the blocking isolated runner:
 
 ```rust
-let quote = pricing::quote(
+let quote = pricing::quote_blocking(
     &node,
     sku,
     quantity,
@@ -289,8 +290,9 @@ fn convert(
 They do not accept `Node`, and plain imports do not accept `EnvImportHost`.
 Those mismatches fail to compile. This keeps the declaration's execution mode
 consistent at every call site instead of silently substituting another mode.
-Inline imports do not generate an `_async` wrapper because they complete on the
-current scheduler turn or fail with `InlineSuspended`.
+Inline imports do not generate `_blocking` or `_fiber` siblings. Their declared
+function is synchronous because it completes on the current scheduler turn or
+fails with `InlineSuspended`.
 
 ## Handle import errors
 
@@ -304,7 +306,7 @@ match pricing::quote(
     sku,
     quantity,
     std::time::Duration::from_secs(2),
-) {
+).await {
     Ok(quote) => use_quote(quote),
     Err(ImportError::Undef {
         module,
@@ -334,9 +336,9 @@ The variants are:
 - `Closed`: the VM stopped before replying; and
 - `InvalidReply`: the runtime returned an invalid transport envelope.
 
-`Timeout` is returned by blocking, `_async`, and `_fiber` wrappers when their
-supplied deadline elapses. Inline wrappers have no timeout because they must
-finish in the current scheduler turn or return `InlineSuspended`.
+`Timeout` is returned by the async, `_blocking`, and `_fiber` wrappers when
+their supplied deadline elapses. Inline wrappers have no timeout because they
+must finish in the current scheduler turn or return `InlineSuspended`.
 
 An `undef` raised deeper inside an existing import is `Raised`, not `Undef`.
 DREAM checks that the first stack frame names the declared target before using

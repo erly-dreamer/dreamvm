@@ -77,7 +77,7 @@ fn run() -> Result<Quote, Box<dyn std::error::Error>> {
 
     // build.rs compiled and packed the Erlang application. The generated
     // import gives its stable MFA an ordinary Rust signature.
-    let quote = order_rules::quote(node, 120, 20, Duration::from_secs(2))?;
+    let quote = order_rules::quote_blocking(node, 120, 20, Duration::from_secs(2))?;
 
     let shutdown = vm.stop_blocking();
     if shutdown != ShutdownOutcome::Drained {

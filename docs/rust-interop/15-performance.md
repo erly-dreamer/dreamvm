@@ -148,8 +148,9 @@ debug-build smoke timings as measurements.
 `Node::eval` runs the target MFA in a fresh BEAM helper process. The helper owns
 its reductions, mailbox, and failure boundary. Generated typed imports invoked
 through an application-facing `Node` use the same isolated model and add
-generated argument and result conversion. Plain imports provide blocking and
-timeout-bounded async wrappers.
+generated argument and result conversion. Plain imports use the declared name
+for the timeout-bounded async wrapper and add an explicit `_blocking` wrapper
+for ordinary OS threads.
 
 This means two things for performance work:
 

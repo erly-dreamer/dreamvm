@@ -35,6 +35,6 @@ impl AppEnvHost for Host {
 }
 
 fn main() {
-    let _ = beam_api::hidden(&Host, std::time::Duration::from_secs(1));
+    let _ = beam_api::hidden_blocking(&Host, std::time::Duration::from_secs(1));
     let _ = config::hidden(&Host);
 }

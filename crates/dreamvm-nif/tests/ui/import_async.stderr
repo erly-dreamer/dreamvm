@@ -1,4 +1,4 @@
-error: import declarations cannot be `async`: declare the BEAM success type normally and call the generated `<name>_async` wrapper
+error: import declarations cannot be `async`: declare the BEAM success type normally; the generated function is already asynchronous
  --> tests/ui/import_async.rs:7:5
   |
 7 |     async fn f(x: i64) -> i64;

@@ -46,7 +46,8 @@ impl AppEnvHost for Host {
 #[test]
 fn documented_public_items_remain_public_and_callable() -> Result<(), AppEnvError> {
     assert_eq!(
-        beam_api::increment(&Host, 41, std::time::Duration::from_secs(1)).expect("import succeeds"),
+        beam_api::increment_blocking(&Host, 41, std::time::Duration::from_secs(1))
+            .expect("import succeeds"),
         42
     );
     assert_eq!(config::workers(&Host)?, 4);

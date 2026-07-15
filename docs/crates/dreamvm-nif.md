@@ -107,8 +107,9 @@ link time. Runtime hosts implement separate doc-hidden seams for blocking
 isolated calls, asynchronous isolated calls, inline apply, and component-level
 application environment reads. Through `dreamvm-native`, generated application
 environment accessors instead accept the same `&mut dyn EnvOps` as an
-environment-aware BIF. Generated plain imports provide blocking, `_async`, and
-`_fiber` wrappers. Each isolated wrapper requires an explicit timeout;
+environment-aware BIF. A generated plain import uses its declared name for the
+async wrapper and adds explicit `_blocking` and `_fiber` wrappers. Each
+isolated wrapper requires an explicit timeout;
 generated inline imports accept only an in-scheduler host and must finish in
 the current scheduler turn.
 The immutable import inventory is process-wide; every VM owns a separate
