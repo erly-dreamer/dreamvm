@@ -124,9 +124,10 @@ before 1.0.
 ## Upgrades and acceptance
 
 Same-ERTS release handling and code change paths are implemented. Replacing the
-emulator across ERTS versions is not supported. The complete three-node
-Tokenboard rolling native-code upgrade is also not yet one strict,
-uninterrupted release test; see [Rust interop acceptance](rust-interop/09-acceptance.md).
+emulator across ERTS versions is not supported. The strict three-node
+Tokenboard scenario covers an abrupt node loss and replacement with a newly
+assembled native component; see
+[Rust interop acceptance](rust-interop/09-acceptance.md).
 
 `just preflight` fails before the suite when the pinned toolchains,
 `cargo-nextest`, or Unix PTY support are unavailable. A few network acceptance
