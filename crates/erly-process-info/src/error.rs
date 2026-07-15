@@ -52,7 +52,7 @@ pub enum ProcessInfoError {
         term: Box<Term>,
     },
 
-    /// Per-item decoder rejected the value -- the proplist arrived but a
+    /// Per-item decoder rejected the value: the proplist arrived but a
     /// specific item's value did not match its declared shape.
     #[error("decode failed for item {item:?} in {call}: {got}")]
     DecodeItem {

@@ -71,10 +71,10 @@ pub enum MessageQueueData {
 // ---------------------------------------------------------------------------
 
 /// A `{Module, Function, Arity}` triple. Re-exported from
-/// `erly-symbols`. `arity` is `u32` (canonical type); OTP's enforced
-/// bound is 0..=255, but the wire decoder accepts any value that fits
-/// in `u32` and stores it as-is -- a non-OTP peer or corrupt data
-/// producing an out-of-range arity is not rejected at this layer.
+/// `erly-symbols`. `arity` is `u32`; OTP's enforced bound is 0..=255,
+/// but the wire decoder accepts any value that fits in `u32` and stores
+/// it as-is. A non-OTP peer or corrupt data producing an out-of-range
+/// arity is not rejected at this layer.
 ///
 /// Used by `current_function`, `initial_call`, `last_calls` frames, and
 /// `current_stacktrace` MFA portions.
@@ -186,12 +186,13 @@ pub enum MonitorTarget {
         /// Node name atom.
         node: Atom,
     },
-    /// Monitoring the system clock offset via `erlang:monitor(time_offset, clock_service)`.
+    /// Monitoring the system clock offset via
+    /// `erlang:monitor(time_offset, clock_service)`.
     ///
     /// Wire shape: `{time_offset, Atom}` where the atom is `clock_service` in
     /// current OTP (`erl_bif_info.c:1830-1838`, `ERTS_MON_TYPE_TIME_OFFSET`).
-    /// The atom payload is captured rather than hard-coded so that future
-    /// OTP-introduced sub-types are preserved faithfully.
+    /// The atom payload is captured as-is rather than matched literally, so a
+    /// future OTP-introduced sub-type surfaces unchanged.
     TimeOffset(Atom),
 }
 
@@ -265,7 +266,7 @@ pub struct MaxHeapSize {
 
 /// A reference-counted binary entry from the `binary` process-info key.
 ///
-/// Each entry is `{Id, Size, RefCount}` -- all non-negative integers.
+/// Each entry is `{Id, Size, RefCount}`; all three are non-negative integers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryRef {
     /// Internal binary identifier.

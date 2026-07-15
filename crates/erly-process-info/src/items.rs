@@ -13,7 +13,7 @@ use erly_etf::Term;
 /// Which OTP arity produced a `process_info` reply.
 ///
 /// The two arities have different empty-list semantics, and the reply alone
-/// cannot tell them apart -- both can arrive as a bare `[]` (`Term::Nil`):
+/// cannot tell them apart. Both can arrive as a bare `[]` (`Term::Nil`):
 ///
 /// - [`QueryForm::Default`] (`erlang:process_info/1`) is spec'd
 ///   `[InfoTuple] | undefined` (`erts/preloaded/src/erlang.erl:5573-5576`).
@@ -31,10 +31,10 @@ use erly_etf::Term;
 /// [`ProcessInfoError::UnexpectedReply`]: crate::ProcessInfoError::UnexpectedReply
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryForm {
-    /// `erlang:process_info(Pid)` -- the default-item form. A bare `[]` reply
+    /// `erlang:process_info(Pid)`, the default-item form. A bare `[]` reply
     /// is rejected as `UnexpectedReply`.
     Default,
-    /// `erlang:process_info(Pid, ItemList)` -- the explicit list form. A bare
+    /// `erlang:process_info(Pid, ItemList)`, the explicit list form. A bare
     /// `[]` reply (from an empty item list) is a legitimate empty result.
     ItemList,
 }
@@ -49,86 +49,86 @@ pub enum QueryForm {
 /// declaration order.
 ///
 /// Most variants are unit variants encoded as a bare atom on the wire.
-/// `DictionaryKey(Term)` is the one parameterized variant -- it encodes as
+/// `DictionaryKey(Term)` is the one parameterized variant. It encodes as
 /// the tuple `{dictionary, Key}` and is used to query a single key from
 /// the process dictionary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
-    /// `registered_name` -- `atom() | []` (unregistered processes).
+    /// `registered_name`: `atom() | []` (unregistered processes).
     RegisteredName,
-    /// `current_function` -- `{M, F, A} | undefined`.
+    /// `current_function`: `{M, F, A} | undefined`.
     CurrentFunction,
-    /// `initial_call` -- `{M, F, A}`.
+    /// `initial_call`: `{M, F, A}`.
     InitialCall,
-    /// `status` -- `exiting | garbage_collecting | waiting | running | runnable | suspended`.
+    /// `status`: `exiting | garbage_collecting | waiting | running | runnable | suspended`.
     Status,
-    /// `messages` -- `[Term]` (mailbox snapshot; potentially expensive).
+    /// `messages`: `[Term]` (mailbox snapshot; potentially expensive).
     Messages,
-    /// `message_queue_len` -- `non_neg_integer()`.
+    /// `message_queue_len`: `non_neg_integer()`.
     MessageQueueLen,
-    /// `links` -- `[Pid | Port]`.
+    /// `links`: `[Pid | Port]`.
     Links,
-    /// `monitors` -- `[{process | port, Pid | {Name, Node}}]`.
+    /// `monitors`: `[{process | port, Pid | {Name, Node}}]`.
     Monitors,
-    /// `monitored_by` -- `[Pid | Port | NifResource]`.
+    /// `monitored_by`: `[Pid | Port | NifResource]`.
     MonitoredBy,
-    /// `dictionary` -- `[{Term, Term}]` (process dictionary; potentially expensive).
+    /// `dictionary`: `[{Term, Term}]` (process dictionary; potentially expensive).
     Dictionary,
-    /// `trap_exit` -- `boolean()`.
+    /// `trap_exit`: `boolean()`.
     TrapExit,
-    /// `error_handler` -- `atom()` (module name).
+    /// `error_handler`: `atom()` (module name).
     ErrorHandler,
-    /// `heap_size` -- `non_neg_integer()` (words).
+    /// `heap_size`: `non_neg_integer()` (words).
     HeapSize,
-    /// `stack_size` -- `non_neg_integer()` (words).
+    /// `stack_size`: `non_neg_integer()` (words).
     StackSize,
-    /// `memory` -- `non_neg_integer()` (bytes).
+    /// `memory`: `non_neg_integer()` (bytes).
     Memory,
-    /// `garbage_collection` -- `[{atom(), Term}]`.
+    /// `garbage_collection`: `[{atom(), Term}]`.
     GarbageCollection,
-    /// `group_leader` -- `Pid`.
+    /// `group_leader`: `Pid`.
     GroupLeader,
-    /// `reductions` -- `non_neg_integer()`.
+    /// `reductions`: `non_neg_integer()`.
     Reductions,
-    /// `priority` -- `low | normal | high | max`.
+    /// `priority`: `low | normal | high | max`.
     Priority,
-    /// `trace` -- `non_neg_integer()` (internal trace flag bitmask).
+    /// `trace`: `non_neg_integer()` (internal trace flag bitmask).
     Trace,
-    /// `binary` -- `[{Id, Size, RefCount}]` (potentially expensive).
+    /// `binary`: `[{Id, Size, RefCount}]` (potentially expensive).
     Binary,
-    /// `sequential_trace_token` -- `[] | token()`.
+    /// `sequential_trace_token`: `[] | token()`.
     SequentialTraceToken,
-    /// `catchlevel` -- `non_neg_integer()` (internal).
+    /// `catchlevel`: `non_neg_integer()` (internal).
     Catchlevel,
-    /// `backtrace` -- `binary()` (raw call stack; potentially expensive).
+    /// `backtrace`: `binary()` (raw call stack; potentially expensive).
     Backtrace,
-    /// `last_calls` -- `false | [send | receive | timeout | {M, F, A}]`.
+    /// `last_calls`: `false | [send | receive | timeout | {M, F, A}]`.
     LastCalls,
-    /// `total_heap_size` -- `non_neg_integer()` (words; includes off-heap).
+    /// `total_heap_size`: `non_neg_integer()` (words; includes off-heap).
     TotalHeapSize,
-    /// `suspending` -- `[{Pid, ActiveCount, OutstandingCount}]`.
+    /// `suspending`: `[{Pid, ActiveCount, OutstandingCount}]`.
     Suspending,
-    /// `min_heap_size` -- `non_neg_integer()` (words).
+    /// `min_heap_size`: `non_neg_integer()` (words).
     MinHeapSize,
-    /// `min_bin_vheap_size` -- `non_neg_integer()` (words).
+    /// `min_bin_vheap_size`: `non_neg_integer()` (words).
     MinBinVheapSize,
-    /// `max_heap_size` -- `#{size, kill, error_logger, include_shared_binaries}`.
+    /// `max_heap_size`: `#{size, kill, error_logger, include_shared_binaries}`.
     MaxHeapSize,
-    /// `current_location` -- `{M, F, A, [{file, F}, {line, L}]}`.
+    /// `current_location`: `{M, F, A, [{file, F}, {line, L}]}`.
     CurrentLocation,
-    /// `current_stacktrace` -- `[{M, F, A, [{file, F}, {line, L}]}]`.
+    /// `current_stacktrace`: `[{M, F, A, [{file, F}, {line, L}]}]`.
     CurrentStacktrace,
-    /// `message_queue_data` -- `off_heap | on_heap`.
+    /// `message_queue_data`: `off_heap | on_heap`.
     MessageQueueData,
-    /// `garbage_collection_info` -- proplist (raw `Term`).
+    /// `garbage_collection_info`, proplist (raw `Term`).
     GarbageCollectionInfo,
-    /// `magic_ref` -- `[{Val, OrigSize, RefC}]` (list of 3-tuples).
+    /// `magic_ref`: `[{Val, OrigSize, RefC}]` (list of 3-tuples).
     MagicRef,
-    /// `fullsweep_after` -- `non_neg_integer()`.
+    /// `fullsweep_after`: `non_neg_integer()`.
     FullsweepAfter,
-    /// `parent` -- `Pid | undefined` (OTP 25+).
+    /// `parent`: `Pid | undefined` (OTP 25+).
     Parent,
-    /// `async_dist` -- `boolean()` (OTP 25.3+).
+    /// `async_dist`: `boolean()` (OTP 25.3+).
     AsyncDist,
     /// Per-key process-dictionary query.
     ///
@@ -137,9 +137,9 @@ pub enum Item {
     /// if the key is absent. Multiple `DictionaryKey` items in one `info_items`
     /// call each deposit one `DictionaryEntry` into `ProcessInfo::dictionary_keys`.
     DictionaryKey(Term),
-    /// `label` -- `Term | undefined` (OTP 27.2+).
+    /// `label`: `Term | undefined` (OTP 27.2+).
     Label,
-    /// `priority_messages` -- `boolean()` (OTP 28+).
+    /// `priority_messages`: `boolean()` (OTP 28+).
     PriorityMessages,
 }
 
@@ -273,8 +273,8 @@ mod tests {
     /// `match item` below becomes non-exhaustive and this test fails to
     /// compile, forcing the maintainer to update both the variant list
     /// here AND the slice returned by [`Item::all_unit_variants`]. The
-    /// match arms are the load-bearing guarantee; the loop just walks
-    /// the slice so the exhaustiveness check sees every variant.
+    /// match arms enforce exhaustiveness; the loop just walks the slice
+    /// so the exhaustiveness check sees every variant.
     #[test]
     fn all_unit_variants_is_exhaustive() {
         for item in Item::all_unit_variants() {

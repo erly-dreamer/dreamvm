@@ -2,11 +2,11 @@
 //! RPC envelopes.
 //!
 //! Three entry points:
-//! - [`encode_process_info_call`]: `erlang:process_info(Pid)` -- no item list
+//! - [`encode_process_info_call`]: `erlang:process_info(Pid)`, no item list
 //!   (returns the BIF's default 17-item proplist).
-//! - [`encode_process_info_items_call`]: `erlang:process_info(Pid, [Items])`
-//!   -- explicit item list.
-//! - [`encode_processes_call`]: `erlang:processes()` -- enumerate all pids.
+//! - [`encode_process_info_items_call`]: `erlang:process_info(Pid, [Items])`,
+//!   explicit item list.
+//! - [`encode_processes_call`]: `erlang:processes()`, enumerate all pids.
 //!
 //! All three return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
 
@@ -25,7 +25,7 @@ pub use erly_rpc::RpcEnvelope;
 ///
 /// The BIF returns its default proplist. The decoder reads the
 /// atom keys from each `{Key, Value}` entry and dispatches to per-item
-/// decoders -- no client-side knowledge of the default-item set is required.
+/// decoders; no client-side knowledge of the default-item set is required.
 pub fn encode_process_info_call(pid: &Pid) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("erlang"),
@@ -39,9 +39,9 @@ pub fn encode_process_info_call(pid: &Pid) -> RpcEnvelope {
 ///
 /// Each `Item` is converted to its wire form (bare atom or
 /// `{dictionary, Key}` tuple). The items list is always sent as a list,
-/// even when it has a single element -- this avoids the
-/// single-item `registered_name` quirk where the BIF returns a bare atom
-/// or `[]` instead of `{registered_name, Value}`.
+/// even when it has a single element. This avoids the single-item
+/// `registered_name` quirk where the BIF returns a bare atom or `[]`
+/// instead of `{registered_name, Value}`.
 pub fn encode_process_info_items_call(pid: &Pid, items: &[Item]) -> RpcEnvelope {
     let item_terms: Vec<Term> = items.iter().map(Item::to_term).collect();
     let item_list = list(item_terms);

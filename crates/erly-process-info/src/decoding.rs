@@ -428,10 +428,10 @@ fn decode_registered_name(t: &Term, call: &'static str) -> Result<Option<Atom>, 
 
 /// `{M, F, A}` basic MFA triple.
 ///
-/// OTP's arity bound is 0..=255 (`u8`); the canonical `Mfa` carries `u32`.
-/// Values in range decode without loss. An out-of-range value (> 255) would
-/// indicate a non-OTP peer or corrupt data; it is accepted here (the
-/// canonical type does not truncate) and noted in the arity field as-is.
+/// OTP's arity bound is 0..=255 (`u8`); `Mfa` carries `u32`. Values in
+/// range decode without loss. An out-of-range value (> 255) would
+/// indicate a non-OTP peer or corrupt data; it is accepted here (`Mfa`
+/// does not truncate) and noted in the arity field as-is.
 fn decode_mfa(t: &Term, item: Item, call: &'static str) -> Result<Mfa, ProcessInfoError> {
     let elems = expect_tuple(t, 3, item.clone(), call)?;
     let module = expect_atom(&elems[0], item.clone(), call)?;
@@ -882,7 +882,7 @@ pub(crate) fn expect_nonneg_integer(
 /// Expect a non-negative integer that fits in `u32`. Surfaces a typed
 /// decode error if the value exceeds `u32::MAX`, never silently truncates.
 ///
-/// Reimplemented on the canonical `expect_nonneg_integer` + `u32::try_from`.
+/// Built on top of `expect_nonneg_integer` and `u32::try_from`.
 fn expect_nonneg_u32(t: &Term, item: Item, call: &'static str) -> Result<u32, ProcessInfoError> {
     let v = expect_nonneg_integer(t, item.clone(), call)?;
     u32::try_from(v).map_err(|_| decode_error(item, t, call))
