@@ -14,8 +14,7 @@ a typed `SysConfig` or `VmArgs` value that callers (release
 managers, deployment tools, validators, hot-config-reload
 inspectors) work with directly.
 
-This is the first crate of phase 9's config-handling slice. The
-forcing function is the toolbox-grade test: anyone writing a
+The forcing function is the toolbox-grade test: anyone writing a
 release validator, an OTP-release diff tool, or a config-aware
 deployment system reaches for a typed, lossless parser as their
 first hour of work. The OTP-side path is `application_controller`
