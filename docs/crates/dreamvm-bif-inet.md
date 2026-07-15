@@ -105,9 +105,11 @@ The native `prim_socket` host supports IPv4 and IPv6 stream and datagram
 sockets: open, bind, connect, listen, accept, send, receive, sendto, recvfrom,
 shutdown, close, endpoint queries, live-socket metadata, and a small option
 surface. `socket:info/1` reports the socket's identity, owner, lifecycle state,
-and successful I/O counters. `accept`, `connect`, and `recv` implement the
-select-handle protocol needed by blocking, deadline, and `nowait` calls in
-`socket.erl`.
+and successful I/O counters. `socket:supports/0,1,2` and
+`socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
+actual smaller host surface: IPv6, IP/TCP/UDP, and the three socket options the
+host gets or sets. `accept`, `connect`, and `recv` implement the select-handle
+protocol needed by blocking, deadline, and `nowait` calls in `socket.erl`.
 
 ## Compatibility gaps
 
@@ -161,14 +163,14 @@ claims that the behavior is permanently out of scope.
 
 ### Modern `socket`
 
-- `socket:info/0`, `socket:supports/0,1,2`, and the related support queries
-  reach unimplemented NIF leaves and fail with `notsup` on DREAM, while the
-  standard OTP build returns data. `socket:info/1` works for live DREAM sockets,
-  including successful byte, packet, and accept counters. A socket reference
-  is removed from DREAM's registry on close, so querying that still-held closed
-  handle raises `badarg` instead of returning OTP's final closed-state map.
-  Async waiter counts, selected-state flags, and failure/partial-I/O counter
-  details are not yet claimed to match under concurrent operations.
+- `socket:info/0` reaches an unimplemented NIF leaf and falls back to a map that
+  only contains `load_nif_result`; standard OTP returns global host and socket
+  counters as well. `socket:info/1` works for live DREAM sockets, including
+  successful byte, packet, and accept counters. A socket reference is removed
+  from DREAM's registry on close, so querying that still-held closed handle
+  raises `badarg` instead of returning OTP's final closed-state map. Async
+  waiter counts, selected-state flags, and failure/partial-I/O counter details
+  are not yet claimed to match under concurrent operations.
 - Native sockets are not registered with OTP's `socket_registry`. As a result,
   `socket:which_sockets/0,1` omits live DREAM sockets. `socket:monitor/1` can
   immediately deliver a `DOWN` message with reason `nosock`, before the socket
@@ -181,7 +183,8 @@ claims that the behavior is permanently out of scope.
 - `setopt` applies only `{socket, reuseaddr}`. Other atom-pair options can
   return `ok` without changing the host socket. `getopt` supports only
   `{otp, domain}`, `{socket, type}`, and `{socket, protocol}`. A successful
-  `setopt` followed by `getopt` can therefore expose the mismatch.
+  `setopt` followed by `getopt` can therefore expose the mismatch. Capability
+  queries do not advertise these accepted-but-unmodeled options.
 - Only `accept`, `connect`, and `recv` implement the select protocol.
   `send`, `sendto`, `recvfrom`, and `shutdown` trap to completion and do not
   honor all select/completion handle modes. Cancellation does not cancel

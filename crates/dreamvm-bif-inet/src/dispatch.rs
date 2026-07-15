@@ -32,9 +32,11 @@ use crate::resolve::{
 use crate::socket_nif::{
     bif_ps_accept_2_shim, bif_ps_bind_2_shim, bif_ps_cancel_3_shim, bif_ps_close_1_shim,
     bif_ps_connect_1_shim, bif_ps_connect_3_shim, bif_ps_finalize_close_1_shim,
-    bif_ps_getopt_2_shim, bif_ps_info_1_shim, bif_ps_listen_2_shim, bif_ps_open_4_shim,
-    bif_ps_peername_1_shim, bif_ps_recv_4_shim, bif_ps_recvfrom_4_shim, bif_ps_send_4_shim,
-    bif_ps_sendto_5_shim, bif_ps_setopt_3_shim, bif_ps_shutdown_2_shim, bif_ps_sockname_1_shim,
+    bif_ps_getopt_2_shim, bif_ps_info_1_shim, bif_ps_is_supported_1_shim,
+    bif_ps_is_supported_2_shim, bif_ps_listen_2_shim, bif_ps_open_4_shim, bif_ps_peername_1_shim,
+    bif_ps_recv_4_shim, bif_ps_recvfrom_4_shim, bif_ps_send_4_shim, bif_ps_sendto_5_shim,
+    bif_ps_setopt_3_shim, bif_ps_shutdown_2_shim, bif_ps_sockname_1_shim, bif_ps_supports_0_shim,
+    bif_ps_supports_1_shim, bif_ps_supports_2_shim,
 };
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
@@ -795,6 +797,41 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 5,
         func: bif_ps_info_1_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "supports",
+        arity: 0,
+        cost: 3,
+        func: bif_ps_supports_0_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "supports",
+        arity: 1,
+        cost: 3,
+        func: bif_ps_supports_1_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "supports",
+        arity: 2,
+        cost: 3,
+        func: bif_ps_supports_2_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "is_supported",
+        arity: 1,
+        cost: 2,
+        func: bif_ps_is_supported_1_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "is_supported",
+        arity: 2,
+        cost: 2,
+        func: bif_ps_is_supported_2_shim,
     },
     BifEntry {
         module: "prim_socket",

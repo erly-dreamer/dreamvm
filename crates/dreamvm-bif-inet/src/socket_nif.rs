@@ -39,13 +39,13 @@
 //!   `nowait` select/completion contract.
 //!
 //! Non-waiting ops (`open`, `bind`, `listen`, `close`, `setopt`, `getopt`,
-//! `sockname`, `peername`) stay synchronous.
+//! `sockname`, `peername`, `info`, and capability queries) stay synchronous.
 //!
-//! This is a partial host. Global `socket:info`, `supports`, registry-backed
-//! monitor and enumeration behavior, closed-handle metadata, most socket
-//! options, message-vector and ancillary I/O, local/raw/SCTP sockets, and
-//! several cancellation paths still differ from standard OTP. The crate scope
-//! document tracks the precise boundary.
+//! This is a partial host. Global `socket:info`, registry-backed monitor and
+//! enumeration behavior, closed-handle metadata, most socket options,
+//! message-vector and ancillary I/O, local/raw/SCTP sockets, and several
+//! cancellation paths still differ from standard OTP. The crate scope document
+//! tracks the precise boundary.
 //!
 //! ## Socket handle
 //!
@@ -1680,6 +1680,129 @@ pub fn bif_ps_peername_1(sref: Term) -> Result<Term, Exception> {
         SockState::Closed => Ok(err_atom("closed")),
         _ => Ok(err_atom("enotconn")),
     }
+}
+
+// ---------------------------------------------------------------------------
+// prim_socket capability queries
+// ---------------------------------------------------------------------------
+
+fn term_list(terms: impl IntoIterator<Item = Term>) -> Term {
+    let mut terms: Vec<Term> = terms.into_iter().collect();
+    terms
+        .drain(..)
+        .rev()
+        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
+}
+
+fn capability(name: Term, supported: bool) -> Term {
+    Term::tuple2(name, atom(if supported { "true" } else { "false" }))
+}
+
+fn named_capabilities(names: &[&str]) -> Term {
+    term_list(names.iter().map(|name| capability(atom(name), true)))
+}
+
+fn socket_option(name: &str) -> Term {
+    Term::tuple2(atom("socket"), atom(name))
+}
+
+const SUPPORTED_PROTOCOLS: &[&str] = &["ip", "tcp", "udp"];
+const SUPPORTED_SOCKET_OPTIONS: &[&str] = &["reuseaddr", "type", "protocol"];
+
+fn supported_options() -> Term {
+    term_list(
+        SUPPORTED_SOCKET_OPTIONS
+            .iter()
+            .map(|name| capability(socket_option(name), true)),
+    )
+}
+
+/// `prim_socket:supports() -> [{Feature, boolean()}]`
+///
+/// Report the five platform features named by OTP. These values describe
+/// DREAM's host, not every facility available in the operating system: IPv6
+/// stream/datagram sockets work, while SCTP, local sockets, network namespace
+/// opens, and socket sendfile are not hosted yet.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]
+pub fn bif_ps_supports_0() -> Result<Term, Exception> {
+    Ok(term_list([
+        capability(atom("sctp"), false),
+        capability(atom("ipv6"), true),
+        capability(atom("local"), false),
+        capability(atom("netns"), false),
+        capability(atom("sendfile"), false),
+    ]))
+}
+
+/// `prim_socket:supports(Key) -> [{Capability, boolean()}]`
+///
+/// Preserve OTP's list-of-pairs shape while listing only operations the native
+/// host actually implements. In particular, ignored message flags and lenient
+/// socket-option parsing do not become capability claims.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 1, cost = 3)]
+pub fn bif_ps_supports_1(key: Term) -> Result<Term, Exception> {
+    Ok(match atom_name(&key) {
+        Some("protocols") => named_capabilities(SUPPORTED_PROTOCOLS),
+        Some("options") => supported_options(),
+        Some("msg_flags" | "ioctl_requests" | "ioctl_flags") | None => Term::nil(),
+        Some(_) => Term::nil(),
+    })
+}
+
+/// `prim_socket:supports(options, Level) -> [{Option, boolean()}]`.
+/// Other keys and levels return `[]`, matching `prim_socket.erl`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 2, cost = 3)]
+pub fn bif_ps_supports_2(key: Term, level: Term) -> Result<Term, Exception> {
+    if atom_name(&key) == Some("options") && atom_name(&level) == Some("socket") {
+        Ok(named_capabilities(SUPPORTED_SOCKET_OPTIONS))
+    } else {
+        Ok(Term::nil())
+    }
+}
+
+fn is_supported_feature(name: &str) -> bool {
+    match name {
+        // OTP treats these as supported query categories. An empty category
+        // list means DREAM currently supports no members of that category.
+        "ioctl_requests" | "ioctl_flags" | "options" | "msg_flags" | "protocols" => true,
+        "ipv6" => true,
+        "sctp" | "local" | "netns" | "sendfile" => false,
+        _ => false,
+    }
+}
+
+/// `prim_socket:is_supported(Key) -> boolean()`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 1, cost = 2)]
+pub fn bif_ps_is_supported_1(key: Term) -> Result<Term, Exception> {
+    Ok(atom(if atom_name(&key).is_some_and(is_supported_feature) {
+        "true"
+    } else {
+        "false"
+    }))
+}
+
+fn is_supported_option(option: &Term) -> bool {
+    match option.view() {
+        ReprView::Tuple(elements) if elements.len() == 2 => {
+            atom_name(&elements[0]) == Some("socket")
+                && atom_name(&elements[1])
+                    .is_some_and(|name| SUPPORTED_SOCKET_OPTIONS.contains(&name))
+        }
+        _ => false,
+    }
+}
+
+/// `prim_socket:is_supported(Key, Capability) -> boolean()`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 2, cost = 2)]
+pub fn bif_ps_is_supported_2(key: Term, capability_term: Term) -> Result<Term, Exception> {
+    let supported = match atom_name(&key) {
+        Some("protocols") => {
+            atom_name(&capability_term).is_some_and(|name| SUPPORTED_PROTOCOLS.contains(&name))
+        }
+        Some("options") => is_supported_option(&capability_term),
+        _ => false,
+    };
+    Ok(atom(if supported { "true" } else { "false" }))
 }
 
 // ---------------------------------------------------------------------------

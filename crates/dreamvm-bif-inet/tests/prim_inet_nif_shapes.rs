@@ -191,6 +191,18 @@ fn socket_module_functions_are_not_registered_intercept_is_prim_socket() {
         t.lookup("prim_socket", "info", 1).is_some(),
         "prim_socket:info/1 must be registered"
     );
+    for (func, arity) in [
+        ("supports", 0u32),
+        ("supports", 1),
+        ("supports", 2),
+        ("is_supported", 1),
+        ("is_supported", 2),
+    ] {
+        assert!(
+            t.lookup("prim_socket", func, arity).is_some(),
+            "prim_socket:{func}/{arity} must be registered"
+        );
+    }
 }
 
 /// The native `prim_net` host registers the public `prim_net` API that

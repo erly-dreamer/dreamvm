@@ -199,6 +199,58 @@ main(_) ->
     halt(0).
 "#;
 
+/// Public capability queries. The `common` line contains the stable part that
+/// must match OTP exactly; `dream_contract` describes DREAM's deliberately
+/// smaller positive set so capability discovery never promises an unhosted
+/// transport, flag, ioctl, or option.
+const SUPPORTS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    PairList = fun(L) ->
+        is_list(L) andalso
+            lists:all(fun({_, B}) when is_boolean(B) -> true;
+                         (_) -> false
+                      end, L)
+    end,
+    S0 = socket:supports(),
+    Common =
+        {lists:sort([K || {K, _} <- S0]),
+         lists:all(fun({_, V}) -> is_boolean(V) orelse is_list(V);
+                      (_) -> false
+                   end, S0),
+         PairList(socket:supports(protocols)),
+         PairList(socket:supports(options)),
+         PairList(socket:supports(options, socket)),
+         socket:supports(unknown),
+         socket:supports(options, unknown),
+         socket:is_supported(ipv6),
+         socket:is_supported(sctp),
+         socket:is_supported(protocols),
+         socket:is_supported(protocols, tcp),
+         socket:is_supported(protocols, udp),
+         socket:is_supported(protocols, unknown),
+         socket:is_supported(options, {socket, reuseaddr}),
+         socket:is_supported(options, {otp, domain}),
+         socket:is_supported(msg_flags, unknown)},
+    io:format("supports_common=~0p~n", [Common]),
+    True = fun(L) -> lists:sort([K || {K, true} <- L]) end,
+    DreamContract =
+        {{socket:is_supported(ipv6), socket:is_supported(local),
+          socket:is_supported(netns), socket:is_supported(sendfile)},
+         True(socket:supports(protocols)),
+         True(socket:supports(options)),
+         True(socket:supports(options, socket)),
+         socket:supports(msg_flags),
+         socket:supports(ioctl_requests),
+         socket:supports(ioctl_flags),
+         socket:is_supported(protocols, sctp),
+         socket:is_supported(options, {socket, keepalive}),
+         socket:is_supported(msg_flags, peek),
+         socket:is_supported(ioctl_requests, nread)},
+    io:format("dream_contract=~0p~n", [DreamContract]),
+    halt(0).
+"#;
+
 fn write_probe(name: &str, body: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
@@ -373,5 +425,38 @@ fn dream_socket_info_tracks_live_state_and_io_like_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:info/1 diverged from OTP 29.0.1:\n  dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// The query surface keeps OTP's public shapes and common answers while
+/// reporting DREAM's actual smaller capability set. In particular, entries
+/// that the host merely parses or ignores must not be advertised as usable.
+#[test]
+fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-supports", SUPPORTS_PROBE);
+    let otp = otp_line(&otp_root, &script, "supports_common=");
+    let dream = dream_line(&script, "supports_common=");
+    let dream_contract = dream_line(&script, "dream_contract=");
+    let _ = std::fs::remove_file(&script);
+
+    let common = otp.as_deref().expect("OTP must print capability contract");
+    assert!(
+        common.contains(",true,false,true,true,true,false,true,false,false}"),
+        "sanity: OTP representative capability answers changed: {common}"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket capability query shapes/common answers diverged from OTP 29.0.1:\n  dream={dream:?}\n  otp={otp:?}"
+    );
+    assert_eq!(
+        dream_contract.as_deref(),
+        Some(
+            "dream_contract={{true,false,false,false},[ip,tcp,udp],[{socket,protocol},{socket,reuseaddr},{socket,type}],[protocol,reuseaddr,type],[],[],[],false,false,false,false}"
+        ),
+        "DREAM must advertise only capabilities backed by its modern socket host"
     );
 }
