@@ -267,11 +267,8 @@ pub struct Rpc {
     /// Synthesised once at `Rpc::new` time; reused for every call (one
     /// `Rpc` models one caller process, which keeps one pid for its
     /// lifetime). The id/serial are drawn from [`NEXT_RPC_INSTANCE`] so
-    /// each `Rpc` has a *distinct* pid -- like distinct spawned processes
-    /// on a real node. (Previously this was fixed at `<node.0.0>` for
-    /// every `Rpc`; that collided across the per-peer `Rpc`s a `Pool`
-    /// fan-out creates, diverging from OTP's per-incarnation pid
-    /// uniqueness.)
+    /// each `Rpc` has a distinct pid, like distinct spawned processes on
+    /// a real node.
     self_pid: Pid,
     /// Atom identifying the local node, derived from `LocalCaller::node`.
     /// Reused for synthesised `Pid` and `Ref` values.
@@ -359,9 +356,7 @@ pub struct Rpc {
     /// `eprof:start/0` -> the eprof gen_server) inherits the rex
     /// worker's GL = `self_pid` and any subsequent `io:format/2` on
     /// the gen_server blocks forever waiting for an `io_reply` from
-    /// our dead synthesised pid. See `docs/upstream-footguns.md`
-    /// "GL inheritance through `rpc:call` Gleader" for the full
-    /// mechanism.
+    /// our dead synthesised pid.
     ///
     /// Mutated via [`Rpc::set_default_gleader`].
     gleader_override: Option<Pid>,
