@@ -139,12 +139,14 @@ API in `docs/crates/erly-node-blocking.md`):
     a host needs to route a `send`; OTP's `node(Pid) =:= node()` (an implementor
     may additionally compare creation to reject a stale incarnation).
 
-- **Timers** -- *deferred, not in the v1 trait* (Resolved question 3).
-  `start_timer` / `cancel_timer` surface the gen_server-timeout and
-  supervisor `try_again_restart` back-off needs, but are not on the
-  blocking Node surface yet and no host needs them at v1. They land
-  together (Node API extension + trait method) with the first host that
-  needs them; pre-1.0, adding a trait method is free.
+- **Timers** -- *landed as default-unsupported ops* (Resolved
+  question 3). `start_timer` / `cancel_timer` surface the
+  gen_server-timeout and supervisor `try_again_restart` back-off needs.
+  Both are default-implemented to `TimerError::Unsupported`, so a
+  substrate with no wheel inherits them unchanged; a substrate that
+  hosts a wheel overrides them. Signed below in the spawn-request-reply
+  op group; the contract and delivery model are in the
+  [timer design note](#timers-two-ops-no-event-variant-default-unsupported).
 
 - **gen_call reply** (non-blocking):
   - `reply_gen_call(&mut self, envelope: &GenCallEnvelope, reply: Term)
@@ -166,7 +168,7 @@ API in `docs/crates/erly-node-blocking.md`):
     host already holds as `request.from`: OTP's reply control frame is
     `{DOP_SPAWN_REPLY, Ref, To, Flags, From}` (`erts/emulator/beam/dist.c`
     `erts_dsig_send_spawn_reply`, `To` sourced from `parent_id` in
-    `erl_process.c` `erts_send_local_spawn_reply`), and `To` -- the requester the
+    `erl_process.c` `erl_create_process`), and `To` -- the requester the
     reply routes back to -- is **not** recoverable from `request_ref` alone. A
     stash-free substrate (a foreign scheduler that surfaces the event without an
     out-of-band slot keyed by ref) needs it to build the frame, or the
@@ -584,7 +586,7 @@ implementors and the de-risking spike (ADR 0034):
   `NodeSubstrate` impl with a process table, a recorded op log, and a
   target-pid -> monitor-ref map (`monitor_ref`, so a foreign-driver test can
   feed a ref-precise `MonitorDown` for a child whose ref the host allocated
-  internally) -- the a BYO-substrate runtime shape in miniature, lives in
+  internally) -- a BYO-substrate runtime shape in miniature, lives in
   `erly-node-substrate-conformance` as the canonical "BYO-runtime" reference impl. One trivial gen_server host
   (`EchoHost`) driven by both that stub and `erly-node-blocking`'s real
   impl, unchanged, proves the abstraction
@@ -595,9 +597,8 @@ implementors and the de-risking spike (ADR 0034):
   `NodeSubstrateGuard` through the same surface
   (`erly-node-tokio/tests/substrate.rs`).
 - **Compile-time guarantees**: a doc-test on `NodeSubstrate` pins the trait
-  shape (the synchronous signatures, the `Send + Sync` reply-handle bound)
-  so a future edit that sneaks a `recv` / `async fn` onto the trait fails
-  the doc-test, not just review.
+  shape (the synchronous signatures) so a future edit that sneaks a `recv` /
+  `async fn` onto the trait fails the doc-test, not just review.
 - **Inline `decode_gen_call_tag` tests** (`src/value_types.rs`, 5 tests):
   `GenCallTag` bare mref and alias cons-cell encoding shapes;
   non-matching atom, wrong-arity tuple, and improper-list rejection.
@@ -612,7 +613,7 @@ implementors and the de-risking spike (ADR 0034):
 
 The OTP process rules (exit / link / monitor / `trap_exit`) are implemented
 independently by every `NodeSubstrate` implementor and are deliberately NOT
-shared -- extracting an effects-core was researched against the real a custom BEAM VM
+shared -- extracting an effects-core was researched against a custom BEAM VM
 and declined (the rules are inseparable from each substrate's representation;
 see `docs/by-design.md` "Why isn't the OTP process semantics shared between
 `erly-node-blocking` and `erly-node-tokio`"). Because the rules cannot be
@@ -655,13 +656,15 @@ de-risking spike (since graduated to `erly-node-substrate-conformance`):
    `SubstrateEvent`s into the host's event handler. The trait owns no
    `recv`. The spike's `EchoHost::handle_event(&mut S, SubstrateEvent)`
    confirmed this composes naturally over both `Node` and the stub.
-3. **Timer-op placement.** *Resolved: deferred, not in the v1 trait.*
-   `start_timer` / `cancel_timer` are not on the blocking Node surface yet,
-   and no host in the spike needed them. They land with the first host that
-   does (gen_server `timeout` / supervisor `try_again_restart` back-off),
-   as a Node API extension and a trait addition at that point -- pre-1.0,
-   adding a trait method is free. Keeping them out of v1 keeps the trait to
-   the operations a real implementor exists for today.
+3. **Timer-op placement.** *Resolved: landed as default-unsupported ops.*
+   `start_timer` / `cancel_timer` ship on the trait with default
+   implementations returning `TimerError::Unsupported`, so every existing
+   substrate (`erly-node-blocking`, `erly-node-tokio`, the conformance stub)
+   inherits them unchanged. A substrate that hosts a timer engine overrides
+   the two ops; the caller-side wiring (gen_server `timeout` / supervisor
+   `try_again_restart` back-off) landed in `erly-genserver-core`. See the
+   [timer design note](#timers-two-ops-no-event-variant-default-unsupported)
+   for the contract and delivery model.
 
 The spike additionally settled the one thing it was built to surface:
 **no host operation resisted the non-blocking-trait shape.** The

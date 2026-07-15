@@ -180,7 +180,7 @@ pub trait NodeSubstrate {
     /// [`SpawnRequest`](crate::SpawnRequest). OTP's reply control frame is
     /// `{DOP_SPAWN_REPLY, Ref, To, Flags, From}`
     /// (`erts/emulator/beam/dist.c` `erts_dsig_send_spawn_reply`, sourced from
-    /// `parent_id` in `erl_process.c`'s `erts_send_local_spawn_reply`), where
+    /// `parent_id` in `erl_process.c`'s `erl_create_process`), where
     /// `To` is the requester pid the reply must be routed back to. That `To`
     /// is not recoverable from `request_ref` alone, so the host threads it
     /// here: a stash-free substrate (one that surfaces the event without
