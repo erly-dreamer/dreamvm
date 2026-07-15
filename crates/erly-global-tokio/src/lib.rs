@@ -1,10 +1,78 @@
-//! Async tokio client for the `global` BIF family.
+//! Async tokio client for OTP `global` name-registry queries.
 //!
 //! The async counterpart of `erly-global-blocking`. Wraps the same
-//! sans-io codec (`erly-global`) via `AsyncClient` from `erly-rpc-tokio`.
+//! sans-io codec ([`erly_global`]) and exposes the same typed API,
+//! but each method is `async fn` driven over a tokio dist adapter.
 //!
-//! The primary entry point is [`GlobalClient`]. See the crate's scope doc
-//! at `docs/crates/erly-global-tokio.md`.
+//! ## Quick start
+//!
+//! ```no_run
+//! use erly_global_tokio::{
+//!     ConnectOptions, DFlags, GlobalClient, HandshakeIdentity, HandshakeRole,
+//! };
+//! use erly_etf::Term;
+//! use erly_symbols::{Atom, NodeName};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
+//! let mut client = GlobalClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).await?;
+//!
+//! let names = client.registered_names().await?;
+//! for name in &names {
+//!     eprintln!("name: {name:?}");
+//! }
+//!
+//! let name = Term::Atom(Atom::known("my_server"));
+//! if let Some(pid) = client.whereis_name(name).await? {
+//!     eprintln!("pid: {pid:?}");
+//! }
+//!
+//! client.close().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! This crate mirrors `erly-global-blocking` method-for-method.
+//! The difference is runtime: the blocking client owns a thread and
+//! blocks on each call; this client drives the same codec over a tokio
+//! task and awaits each call. Use this when your application is already
+//! tokio-based and you want non-blocking `global` introspection.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call/4` from inside a GenServer, where the caller's process is
+//! free to handle other messages while the RPC is in flight.
+//!
+//! ## Main entry points
+//!
+//! - [`GlobalClient`] - the async client handle. Construct via
+//!   [`GlobalClient::connect`] (standalone) or
+//!   [`GlobalClient::with_adapter`] (pre-existing transport).
+//! - **Query methods** (all `async`): `registered_names`, `whereis_name`.
+//! - `close` - async shutdown.
+//!
+//! ## Related crates
+//!
+//! - `erly-global-blocking` - blocking sibling with the same API.
+//! - `erly-global` - the sans-io codec shared by both clients.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public
+//! async methods are cancellation-safe: dropping the future leaves the
+//! client state consistent, though a cancellation mid-call may leave
+//! the peer-side `global` registry with an in-flight request that will
+//! eventually time out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -19,3 +87,8 @@ pub use error::GlobalClientError;
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+
+// Re-export dist / connection types consumers compose with, matching the
+// blocking sibling's pattern.
+pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
+pub use erly_erldist_tokio::ConnectOptions;
