@@ -1148,8 +1148,8 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 ///
 /// Approximations and unrepresented values are documented with the OTP line
 /// that drives the reference value.
-/// Returns `undefined` for an unknown key (OTP: `THE_NON_VALUE` path at
-/// `erl_bif_info.c` line 3895).
+/// Raises `badarg` for an unknown key. OTP's `THE_NON_VALUE` result from
+/// `erts_bld_port_info` becomes `ERTS_PORT_OP_BADARG` in `erts_port_info`.
 /// Returns `undefined` if the port is not open (dead port).
 ///
 /// OTP: `erts/preloaded/src/erlang.erl` line 12315;
@@ -1278,9 +1278,10 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
         // always returns `port_level` (the default for non-driver-level ports).
         "locking" => atom_term("port_level"),
 
-        // Unknown key: OTP returns THE_NON_VALUE which becomes `undefined`.
-        // OTP: `erl_bif_info.c` line 3895.
-        _ => return Ok(atom_term("undefined")),
+        // Unknown key: `erts_bld_port_info` returns `THE_NON_VALUE`, which
+        // `erts_port_info` maps to `ERTS_PORT_OP_BADARG`.
+        // OTP: `erl_bif_info.c` `erts_bld_port_info`; `io.c` `erts_port_info`.
+        _ => return Err(badarg()),
     };
 
     // `registered_name` is the one item that is NOT wrapped in an
@@ -1399,8 +1400,7 @@ pub enum BangOpResult {
         old_owner: ErlPid,
     },
 
-    /// `{Pid, {command, Data}}` -- data written to port stdin (or dropped if
-    /// sender is not the owner -- badsig per OTP, silently dropped here).
+    /// `{Pid, {command, Data}}` -- data written to port stdin.
     CommandWritten,
 
     /// `{Pid, close}` -- port close initiated.
@@ -2920,14 +2920,13 @@ mod tests {
     }
 
     #[test]
-    fn port_info_2_unknown_item_returns_undefined() {
+    fn port_info_2_unknown_item_raises_badarg() {
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
 
         let result = port_info_2(port_term, atom_term("unknown_item"), &table);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), atom_term("undefined"));
+        assert!(result.is_err());
     }
 
     #[test]

@@ -295,6 +295,115 @@ fn port_info_1_returns_proplist_for_open_port() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An unknown `port_info/2` item raises `badarg`, while an unresolved
+/// registered name returns `undefined`. Verified against the pinned OTP 29.0.1
+/// runtime and `erl_bif_port.c::erts_internal_port_info_1/2`.
+#[test]
+fn port_info_distinguishes_unknown_item_from_missing_name() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    if !Path::new("/bin/cat").exists() {
+        eprintln!("skipping: /bin/cat not found");
+        return;
+    }
+
+    let dir = unique_tmpdir("port-info-unknown");
+    compile(
+        &erlc,
+        &dir,
+        "port_info_unknown_test",
+        "-module(port_info_unknown_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             P = erlang:open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+             Unknown = try erlang:port_info(P, definitely_unknown) of\n\
+                 Value -> {unexpected, Value}\n\
+             catch\n\
+                 error:badarg -> badarg\n\
+             end,\n\
+             Missing1 = erlang:port_info(definitely_missing_port),\n\
+             Missing2 = erlang:port_info(definitely_missing_port, id),\n\
+             RawBadarg = erts_internal:port_info(P, definitely_unknown),\n\
+             RawBadtype = erts_internal:port_info(42, id),\n\
+             true = erlang:port_close(P),\n\
+             case {Unknown, Missing1, Missing2, RawBadarg, RawBadtype} of\n\
+                 {badarg, undefined, undefined, badarg, badtype} -> ok;\n\
+                 Other -> Other\n\
+             end.\n",
+    );
+
+    let value = drive_with_tokio(&dir, "port_info_unknown_test");
+    match value.view() {
+        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "ok"),
+        other => panic!("port_info error taxonomy must match OTP, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Successful port-info calls pay OTP's port-operation reduction charge.
+///
+/// The two loops have the same recursive shape. The first performs a live
+/// `port_info/2`; the second performs the zero-cost `is_port/1` guard. OTP's
+/// `ERTS_PORT_REDS_INFO` is `CONTEXT_REDS / 100`, or 40 reductions per
+/// successful call. The lower bound leaves room for measurement bookkeeping
+/// while still detecting a missing intercept charge.
+#[test]
+fn port_info_2_charges_the_port_operation_reductions() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    if !Path::new("/bin/cat").exists() {
+        eprintln!("skipping: /bin/cat not found");
+        return;
+    }
+
+    let dir = unique_tmpdir("port-info-reductions");
+    compile(
+        &erlc,
+        &dir,
+        "port_info_reductions_test",
+        "-module(port_info_reductions_test).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             P = erlang:open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+             N = 100,\n\
+             {reductions, R0} = erlang:process_info(self(), reductions),\n\
+             ok = info_loop(N, P),\n\
+             {reductions, R1} = erlang:process_info(self(), reductions),\n\
+             ok = baseline_loop(N, P),\n\
+             {reductions, R2} = erlang:process_info(self(), reductions),\n\
+             true = erlang:port_close(P),\n\
+             {R1 - R0, R2 - R1}.\n\
+         info_loop(0, _P) -> ok;\n\
+         info_loop(N, P) ->\n\
+             {id, _} = erlang:port_info(P, id),\n\
+             info_loop(N - 1, P).\n\
+         baseline_loop(0, _P) -> ok;\n\
+         baseline_loop(N, P) ->\n\
+             true = erlang:is_port(P),\n\
+             baseline_loop(N - 1, P).\n",
+    );
+
+    let value = drive_with_tokio(&dir, "port_info_reductions_test");
+    let ReprView::Tuple(parts) = value.view() else {
+        panic!("expected {{InfoReductions, BaselineReductions}}, got {value:?}");
+    };
+    let (ReprView::Int(info), ReprView::Int(baseline)) = (parts[0].view(), parts[1].view()) else {
+        panic!("reduction deltas must be integers, got {value:?}");
+    };
+    assert!(
+        info - baseline >= 3_500,
+        "100 successful port_info calls must carry the 40-reduction OTP slope: \
+         info={info}, baseline={baseline}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `erlang:send(Port, {self(), {command, Data}})` reaches the port (does NOT
 /// raise `badarg`) -- the BIF send path is wired for ports, identical to the
 /// `Port ! {self(), {command, Data}}` operator.

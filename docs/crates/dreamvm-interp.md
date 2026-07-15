@@ -139,9 +139,17 @@ body-computed extra reductions before returning the outcome.
 
 The send family has an explicit split cost matching OTP: the Send instruction
 or external call costs one reduction, and a successful `do_send` costs four
-more. Errors and `noconnect` returns do not pay the success-only charge. The
-specialised operator, registered process BIFs, and port intercept all use that
-same contract.
+more. Errors and `noconnect` returns do not pay the success-only charge. A send
+to a port also pays the port operation it performs: 40 reductions for a
+command or close and 20 for connect or `badsig`. The specialised operator,
+registered process BIFs, and port intercept share this contract.
+
+Direct port intercepts follow the constants in OTP's `erl_port.h`. Successful
+command, control, close, and info operations add 40 raw reductions; a
+successful connect adds 20. `open_port/2`, `port_get_data/1`, and
+`port_set_data/2` stay at the ordinary call baseline because their OTP bodies
+do not add a matching charge. Failed lookups, invalid requests, and a busy
+`nosuspend` command do not pay a successful operation's cost.
 
 Old-code frame scans also carry their own work charge. A
 `check_process_code` request pays for OTP's module lookup and each

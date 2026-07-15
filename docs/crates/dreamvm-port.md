@@ -189,7 +189,9 @@ descriptors and create no child, so they do not carry an environment handle.
   `input`, `output`, and `os_pid` entries, prefixed with `registered_name` when
   the port is registered. `name` is a charlist (OTP `buf_to_intlist`), not a
   binary; the link, owner, and byte counters are live values.
-- `port_info/2`: returns `{Item, Value}` or `undefined`. Items: `connected`,
+- `port_info/2`: returns `{Item, Value}` for a live port and `undefined` for a
+  closed port or unresolved registered name; an unknown item raises `badarg`.
+  Items: `connected`,
   `id`, `name` (charlist), `os_pid`, `links`, plus the `input`/`output`/`memory`/
   `queue_size`/`monitors`/`monitored_by`/`registered_name`/`parallelism`/
   `locking` keys. Registered names come from the node-global process registry;

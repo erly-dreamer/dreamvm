@@ -200,10 +200,14 @@ Current quality-of-life candidates:
   applicable. The old-code live-frame scan is complete: self queries charge the
   caller, while cross-process and purge requests charge the target that performs
   the scan; both charge OTP's probes as they are reached, plus one reduction per
-  32 logical stack words before the continuation scan. The remaining audit is
-  two runtime-state continuation gaps, the code metadata/loading and high-level
-  `code:*` adapters outside the live-frame scan, and the port
-  open/command/control/info family. The completed runtime-state source audit
+  32 logical stack words before the continuation scan. The port family is also
+  complete: direct command, control, close, and info operations charge OTP's
+  40-reduction port-operation cost; connect and `badsig` charge 20; port sends
+  combine that work with the ordinary send charge; and operations whose OTP
+  bodies do not bump reductions remain at the call baseline. The remaining
+  audit is two runtime-state continuation gaps plus code metadata/loading and
+  high-level `code:*` adapters outside the live-frame scan. The completed
+  runtime-state source audit
   keeps C-backed atom conversion, direct `system_info`, match-spec test, and
   synchronous `statistics` arms at the OTP call baseline: their OTP 29 bodies
   neither bump reductions nor yield. The Erlang

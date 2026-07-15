@@ -17704,8 +17704,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             dreamvm_bif_erlang::SEND_COST
         };
-        self.process.charge_raw_reductions(send_cost);
-        self.dispatch_port_bang_op(port_id, msg_term);
+        let port_cost = self.dispatch_port_bang_op(port_id, msg_term);
+        self.process
+            .charge_raw_reductions(send_cost.saturating_add(port_cost));
         Some(self.finish_intercept_value(ret_term, is_tail))
     }
 
@@ -17830,9 +17831,63 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.finish_intercept_value(ret, is_tail))
     }
 
-    /// OTP: `erlang.erl` line 7986 (`open_port`), 11949/12008 (`port_command`),
-    /// 12065 (`port_connect`), 12109 (`port_close`), 12261/12315 (`port_info`);
-    /// `erts/preloaded/src/erts_internal.erl` lines 183-277 (NIF stubs).
+    /// OTP's `CONTEXT_REDS / 100` cost for command, control, close, and info.
+    const PORT_OPERATION_REDUCTIONS: u32 = 40;
+    /// OTP's `CONTEXT_REDS / 200` cost for connect and `badsig`.
+    const PORT_CONNECT_REDUCTIONS: u32 = 20;
+
+    /// Additional reductions charged by OTP after a successful immediate port
+    /// operation. `CONTEXT_REDS` is 4,000; `erl_port.h` assigns one percent to
+    /// command, control, close, and info, and one half-percent to connect.
+    /// Failed lookups, rejected busy writes, and invalid requests do not reach
+    /// the corresponding `BUMP_REDS` call.
+    fn port_operation_reductions(
+        func_name: &str,
+        target_was_open: bool,
+        result: &Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception>,
+    ) -> u32 {
+        if !target_was_open {
+            return 0;
+        }
+
+        let returned_atom = |expected: &str| {
+            matches!(
+                result,
+                Ok(dreamvm_error::NativeOutcome::Return(term))
+                    if matches!(term.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected)
+            )
+        };
+
+        match func_name {
+            "port_command"
+                if returned_atom("true")
+                    || matches!(result, Ok(dreamvm_error::NativeOutcome::Trap(_))) =>
+            {
+                Self::PORT_OPERATION_REDUCTIONS
+            }
+            "port_control"
+                if matches!(result, Ok(dreamvm_error::NativeOutcome::Return(term))
+                    if !matches!(term.view(), ReprView::Atom(atom) if atom.atom().as_str() == "badarg")) =>
+            {
+                Self::PORT_OPERATION_REDUCTIONS
+            }
+            "port_close" if returned_atom("true") => Self::PORT_OPERATION_REDUCTIONS,
+            "port_connect" if returned_atom("true") => Self::PORT_CONNECT_REDUCTIONS,
+            "port_info"
+                if matches!(result, Ok(dreamvm_error::NativeOutcome::Return(term))
+                    if !matches!(term.view(), ReprView::Atom(atom)
+                        if matches!(atom.atom().as_str(), "undefined" | "badarg" | "badtype"))) =>
+            {
+                Self::PORT_OPERATION_REDUCTIONS
+            }
+            _ => 0,
+        }
+    }
+
+    /// Parse and dispatch the public and internal port-command forms.
+    ///
+    /// OTP: `erlang.erl` `port_command/2,3` and
+    /// `erts_internal:port_command/3` in `erl_bif_port.c`.
     fn dispatch_port_command(
         module_name: &str,
         args: &[Term],
@@ -17975,6 +18030,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let ctx = self.proc_ctx.as_mut()?;
         let port_table = ctx.port_table.as_mut()?;
+
+        let target_was_open = match args.first().map(Term::view) {
+            Some(ReprView::Port(port)) => port_table
+                .port_erl_ids()
+                .any(|candidate| candidate.id() == port.inner().id()),
+            _ => false,
+        };
 
         // Retrieve the tokio handle from the current scheduler context.
         // The scheduler runs inside a tokio runtime, so Handle::current() is
@@ -18120,43 +18182,84 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 //
                 // OTP: `erlang.erl:12261` -> `erts_internal:port_info/1` (NIF).
                 // `erts_internal.erl:234`.
-                ("port_info", 1) => dreamvm_port::ops::port_info_1(args[0].clone(), port_table)
-                    .map(|info| {
-                        let info = match (&registered_port_name, info.view()) {
-                            (Some(name), ReprView::Cons(_, _) | ReprView::Nil) => {
-                                let key = Term::atom(
-                                    erly_symbols::Atom::from_utf8(b"registered_name")
-                                        .expect("static registered_name atom"),
-                                );
-                                Term::cons(Term::tuple(vec![key, name.clone()]), info)
+                ("port_info", 1) => {
+                    if matches!(args[0].view(), ReprView::Atom(_)) {
+                        Ok(dreamvm_error::NativeOutcome::Return(Term::atom(
+                            erly_symbols::Atom::from_utf8(b"undefined")
+                                .expect("static undefined atom"),
+                        )))
+                    } else {
+                        match dreamvm_port::ops::port_info_1(args[0].clone(), port_table) {
+                            Ok(info) => {
+                                let info = match (&registered_port_name, info.view()) {
+                                    (Some(name), ReprView::Cons(_, _) | ReprView::Nil) => {
+                                        let key = Term::atom(
+                                            erly_symbols::Atom::from_utf8(b"registered_name")
+                                                .expect("static registered_name atom"),
+                                        );
+                                        Term::cons(Term::tuple(vec![key, name.clone()]), info)
+                                    }
+                                    _ => info,
+                                };
+                                Ok(dreamvm_error::NativeOutcome::Return(info))
                             }
-                            _ => info,
-                        };
-                        dreamvm_error::NativeOutcome::Return(info)
-                    }),
+                            Err(_) if module_name == "erts_internal" => {
+                                Ok(dreamvm_error::NativeOutcome::Return(Term::atom(
+                                    erly_symbols::Atom::from_utf8(b"badarg")
+                                        .expect("static badarg atom"),
+                                )))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
                 // port_info/2 -- both erlang: and erts_internal: forms.
                 //
                 // OTP: `erlang.erl:12315` -> `erts_internal:port_info/2` (NIF).
                 // `erts_internal.erl:271`.
                 ("port_info", 2) => {
-                    dreamvm_port::ops::port_info_2(args[0].clone(), args[1].clone(), port_table)
-                        .map(|info| {
-                            let asks_for_registered_name = matches!(
-                                args[1].view(),
-                                ReprView::Atom(key) if key.atom().as_str() == "registered_name"
-                            );
-                            let info = match (
-                                asks_for_registered_name,
-                                &registered_port_name,
-                                info.view(),
-                            ) {
-                                (true, Some(name), ReprView::Nil) => {
-                                    Term::tuple(vec![args[1].clone(), name.clone()])
-                                }
-                                _ => info,
-                            };
-                            dreamvm_error::NativeOutcome::Return(info)
-                        })
+                    if matches!(args[0].view(), ReprView::Atom(_)) {
+                        Ok(dreamvm_error::NativeOutcome::Return(Term::atom(
+                            erly_symbols::Atom::from_utf8(b"undefined")
+                                .expect("static undefined atom"),
+                        )))
+                    } else {
+                        match dreamvm_port::ops::port_info_2(
+                            args[0].clone(),
+                            args[1].clone(),
+                            port_table,
+                        ) {
+                            Ok(info) => {
+                                let asks_for_registered_name = matches!(
+                                    args[1].view(),
+                                    ReprView::Atom(key) if key.atom().as_str() == "registered_name"
+                                );
+                                let info = match (
+                                    asks_for_registered_name,
+                                    &registered_port_name,
+                                    info.view(),
+                                ) {
+                                    (true, Some(name), ReprView::Nil) => {
+                                        Term::tuple(vec![args[1].clone(), name.clone()])
+                                    }
+                                    _ => info,
+                                };
+                                Ok(dreamvm_error::NativeOutcome::Return(info))
+                            }
+                            Err(_) if module_name == "erts_internal" => {
+                                let reason = if matches!(args[0].view(), ReprView::Port(_)) {
+                                    b"badarg".as_slice()
+                                } else {
+                                    b"badtype".as_slice()
+                                };
+                                Ok(dreamvm_error::NativeOutcome::Return(Term::atom(
+                                    erly_symbols::Atom::from_utf8(reason)
+                                        .expect("static port-info error atom"),
+                                )))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                 }
                 // port_set_data/2 + port_get_data/1 -- the per-port opaque data
                 // slot. Both `erlang:` and `erts_internal:` surfaces accept
@@ -18176,6 +18279,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 _ => return None,
             };
+
+        let extra_reductions = Self::port_operation_reductions(func_name, target_was_open, &result);
+        self.process.charge_raw_reductions(extra_reductions);
 
         // Port-close link-exit delivery. The `port_table` borrow of `ctx` has
         // ended (its last use was inside the match), so we can reborrow
@@ -23974,14 +24080,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// are identical. A no-op when `port_table` is absent (the table is wired
     /// only when the scheduler runs ports).
     ///
+    /// Returns the additional raw reductions charged by the port operation:
+    /// 40 for command/close, 20 for connect/`badsig`, and zero when the target
+    /// disappeared before any port work ran. The caller adds the ordinary send
+    /// charge separately.
+    ///
     /// OTP: `bif.c:2541-2593` (`do_send` port branch) + `io.c::erts_port_command`.
-    fn dispatch_port_bang_op(&mut self, port_id: u64, msg_term: Term) {
+    fn dispatch_port_bang_op(&mut self, port_id: u64, msg_term: Term) -> u32 {
         let caller_pid = self.process.pid.inner().clone();
         let Some(ctx) = self.proc_ctx.as_mut() else {
-            return;
+            return 0;
         };
         let Some(port_table) = ctx.port_table.as_mut() else {
-            return;
+            return 0;
         };
         let handle = tokio::runtime::Handle::current();
         let result =
@@ -24000,6 +24111,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 {
                     ctx.wakeups.push(Wake::plain(target));
                 }
+                Self::PORT_CONNECT_REDUCTIONS
             }
             BangOpResult::PortClosed { port, owner } => {
                 ctx.table.unregister_port(&port);
@@ -24012,6 +24124,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 {
                     ctx.wakeups.push(Wake::plain(target));
                 }
+                Self::PORT_OPERATION_REDUCTIONS
             }
             // Badsig: a malformed / non-owner bang-op message delivers a
             // `badsig` exit signal to the port's owner. OTP: `io.c::send_badsig`
@@ -24019,10 +24132,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // kill.
             BangOpResult::Badsig { port, owner } => {
                 ctx.table.deliver_port_badsig(&port, &owner, &caller_pid);
+                Self::PORT_CONNECT_REDUCTIONS
             }
             // CommandWritten: port stdin write succeeded; no message to deliver.
             // Dropped: dead port, silent per OTP.
-            BangOpResult::CommandWritten | BangOpResult::Dropped => {}
+            BangOpResult::CommandWritten => Self::PORT_OPERATION_REDUCTIONS,
+            BangOpResult::Dropped => 0,
         }
     }
 
@@ -24088,9 +24203,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let _ = ctx;
             if let ReprView::Port(p) = to_term.view() {
                 let port_id = p.inner().id();
-                self.dispatch_port_bang_op(port_id, msg_term.clone());
+                let port_cost = self.dispatch_port_bang_op(port_id, msg_term.clone());
                 self.process
-                    .charge_raw_reductions(dreamvm_bif_erlang::SEND_COST);
+                    .charge_raw_reductions(dreamvm_bif_erlang::SEND_COST.saturating_add(port_cost));
                 // Return msg per BEAM `!` semantics.
                 self.process.x_regs[0] = msg_term;
                 self.process.ip += 1;
@@ -30285,6 +30400,66 @@ mod tests {
 
     fn off(term: Term) -> dreamvm_term::OffHeapTerm {
         dreamvm_term::OffHeapTerm::detach(&term)
+    }
+
+    #[test]
+    fn port_operation_costs_only_charge_completed_live_work() {
+        let atom = |name: &str| {
+            Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test atom"))
+        };
+        let returned = |term| Ok(NativeOutcome::Return(term));
+
+        let command_ok = returned(atom("true"));
+        assert_eq!(
+            Dispatcher::<LatencyPolicy>::port_operation_reductions(
+                "port_command",
+                true,
+                &command_ok,
+            ),
+            40,
+        );
+
+        let command_busy = returned(atom("false"));
+        assert_eq!(
+            Dispatcher::<LatencyPolicy>::port_operation_reductions(
+                "port_command",
+                true,
+                &command_busy,
+            ),
+            0,
+        );
+
+        let info = returned(Term::tuple(vec![atom("id"), Term::int(1)]));
+        assert_eq!(
+            Dispatcher::<LatencyPolicy>::port_operation_reductions("port_info", true, &info),
+            40,
+        );
+
+        let closed = returned(atom("undefined"));
+        assert_eq!(
+            Dispatcher::<LatencyPolicy>::port_operation_reductions("port_info", false, &closed,),
+            0,
+        );
+
+        let invalid_item = returned(atom("badarg"));
+        assert_eq!(
+            Dispatcher::<LatencyPolicy>::port_operation_reductions(
+                "port_info",
+                true,
+                &invalid_item,
+            ),
+            0,
+        );
+
+        let connected = returned(atom("true"));
+        assert_eq!(
+            Dispatcher::<LatencyPolicy>::port_operation_reductions(
+                "port_connect",
+                true,
+                &connected,
+            ),
+            20,
+        );
     }
 
     #[test]

@@ -126,6 +126,8 @@ the operation reports the work it can observe.
 Examples include:
 
 - old-code frame scans, charged to the process whose frames are inspected;
+- successful port command, control, close, and info operations, charged at
+  OTP's 40-reduction port-operation cost, with connect and `badsig` at 20;
 - `dreamvm:native_info/0` and its continuation, charged per process-table entry
   visited;
 - native-info point lookups, charged for dangling-import and NIF-interception
