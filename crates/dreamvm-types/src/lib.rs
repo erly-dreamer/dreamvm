@@ -1,22 +1,21 @@
-//! `dreamvm-types`: flat `Copy` `Type` lattice for DREAM JIT type guards.
+//! A flat, copyable type lattice for DREAM's JIT guards.
 //!
 //! ## What this crate is
 //!
-//! A flat, `Copy` type lattice bridging `dreamvm-term`'s runtime `Repr`
-//! variants to the static type information consumed by `dreamvm-jit-cranelift`
-//! (v0.4 C1). Exports four operations:
+//! The lattice bridges `dreamvm-term`'s runtime representations to the type
+//! information consumed by `dreamvm-jit-cranelift`. It exports four operations:
 //!
 //! - [`classify`] -- maps a runtime `Term` to its most precise [`Type`].
 //! - [`meet`] -- type intersection (narrows to the more specific).
 //! - [`join`] -- type union (widens to the smallest covering type).
 //! - [`satisfies`] -- membership test: does a `Term` inhabit a `Type`?
 //!
-//! The type lattice is flat and `Copy`-friendly by design: a JIT guard
+//! The type lattice is flat and [`Copy`]-friendly by design: a JIT guard
 //! table stores [`Type`] entries directly and compares them without an
 //! arena. This is the key difference from erly-types' BDD-based lattice
 //! (which uses an arena index): erly-types is right for a full
 //! set-theoretic type inference pass; this crate is right for per-call
-//! JIT specialisation guards. The crate does NOT depend on erly-types at
+//! JIT specialization guards. The crate does not depend on erly-types at
 //! runtime.
 //!
 //! ## Lattice summary
@@ -92,13 +91,13 @@ pub enum Type {
     BigInt,
     /// An IEEE 754 double. BEAM's `Repr::Float`.
     Float,
-    /// An atom, with an optional specific atom table index.
+    /// An atom, with an optional process-wide registry index.
     ///
     /// `Atom { specific: None }` means "any atom".
-    /// `Atom { specific: Some(idx) }` means exactly the atom at that VM
-    /// table index.
+    /// `Atom { specific: Some(idx) }` means exactly the immediate atom at that
+    /// append-only registry index.
     Atom {
-        /// `Some(index)` for a specific atom; `None` for any atom.
+        /// `Some(registry_index)` for a specific atom; `None` for any atom.
         specific: Option<u32>,
     },
     /// A tuple. `arity` is known when `Some`.
@@ -187,10 +186,8 @@ pub fn classify(term: &Term) -> Type {
         ReprView::Int(n) => Type::Integer { min: n, max: n },
         ReprView::BigInt(_) => Type::BigInt,
         ReprView::Float(_) => Type::Float,
-        // Every atom carries a canonical process-global registry index (task
-        // #40 immediate-atom flip): distinct names always get distinct indices,
-        // so pinning the index is a sound atom identity for a JIT type guard --
-        // no untabled/tabled distinction and no slot-0 collision anymore.
+        // Every immediate atom carries a canonical process-wide registry index.
+        // The registry is append-only, so pinning the index is a sound guard.
         ReprView::Atom(a) => Type::Atom {
             specific: Some(a.index()),
         },
@@ -452,8 +449,8 @@ pub fn satisfies(term: &Term, ty: &Type) -> bool {
         Type::Atom { specific } => match term.view() {
             ReprView::Atom(a) => match specific {
                 None => true,
-                // The canonical registry index IS the atom's identity (task #40
-                // flip), so a specific-index guard matches exactly that atom.
+                // Immediate atom terms use the append-only canonical registry,
+                // so a specific-index guard matches exactly that atom.
                 Some(idx) => a.index() == *idx,
             },
             _ => false,
@@ -820,7 +817,7 @@ mod tests {
         let bigint_term = Term::bigint(BigInt::parse_bytes(b"99999999999999999999", 10).unwrap());
         let float_term = Term::from(1.5_f64);
 
-        // Untabled atom: classify -> Atom { specific: None }.
+        // Atom construction interns into the process-wide immediate registry.
         let atom_term = Term::atom("ok".parse().expect("valid atom"));
 
         // Ref
