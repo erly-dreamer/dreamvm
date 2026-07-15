@@ -176,7 +176,7 @@ impl LineMap {
 
 /// Rowan SyntaxKind. The numeric tag is caller-opaque; callers
 /// rely on the `kind_strings` field of `ParsedSource` for grammar-
-/// level classification. The kind values are stable within a
+/// level classification. The kind values are stable within an
 /// erly-source release but not across releases (treat as opaque).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SyntaxKind(pub u16);
@@ -229,29 +229,31 @@ the crate does not arm).
   and callers.
 - **LSP framing.** A caller pulls in `lsp-server` directly.
 
-### Deferred (with engineering reason)
+### Deferred (speculative ergonomics)
 
 - **Per-language `kind` enums.** Rather than the caller-opaque
   `SyntaxKind(u16)`, an Erlang caller might want
   `ErlangSyntaxKind::Module`, `ErlangSyntaxKind::Function`, etc.
-  v0.1 ships the raw `kind_strings` for explicit string matches;
-  generated typed enums per language would be ergonomic but
-  require generation machinery (build.rs walking each grammar's
-  `node-types.json`). Engineering reason: build.rs adds workspace
-  build complexity; v0.1's string-comparison surface is enough
-  for tool builders to ship.
+  The `kind_strings` field already provides grammar-level
+  classification via string match; typed enums are sugar on that
+  complete surface. Generation would require a build.rs walking
+  each grammar's `node-types.json`, adding workspace build
+  complexity for a convenience layer with no domain-completeness
+  basis. Waits for a consumer per `simplicity.md`.
 - **Incremental re-parse helper.** `parse_with_options` accepts
-  a previous tree, but doesn't ship a higher-level "apply edit
-  to source and re-parse" helper. Callers wire that up
-  themselves. Engineering reason: the edit-application model
-  varies per caller (LSP textDocument/didChange, rope buffer,
-  raw byte offsets); shipping one shape would constrain the
-  others.
+  a previous tree, providing the incremental re-parse capability.
+  A higher-level "apply edit to source and re-parse" helper is
+  sugar on that surface. The edit-application model varies per
+  caller (LSP textDocument/didChange, rope buffer, raw byte
+  offsets); picking one shape would constrain the others without
+  a domain-completeness basis. Waits for a consumer per
+  `simplicity.md`.
 - **Span queries by node-name.** A `find_first_node(syntax: &SyntaxNode,
   name: &str)` helper would reduce boilerplate for callers
-  walking the tree to find named productions. v0.1 expects
-  callers to use rowan's standard traversal API; the helper
-  earns its place when the boilerplate becomes load-bearing.
+  walking the tree to find named productions. Rowan's standard
+  traversal API (`descendants_with`, `children_with`) already
+  covers the capability; the helper is sugar. Waits for a
+  consumer per `simplicity.md`.
 
 ## Definition of done for v0.1
 
@@ -332,8 +334,8 @@ hardening per ADR's foundation-tier trust posture.
   upstream grammar produces. A real-fixture corpus + structural
   assertion is the discipline.
 - **No fuzz target at v0.1.** Tree-sitter fuzzes its own parsers
-  upstream. Adding a libfuzzer target on top earns its place
-  when a real-world corpus exposes a parser issue we cannot
+  upstream. A libfuzzer target on top is speculative ergonomics:
+  no real-world corpus has exposed a parser issue we cannot
   reproduce by hand.
 
 ## Runtime stance
@@ -349,13 +351,16 @@ across versions used here). Std-only plus `tree-sitter`,
 1. **Language detection ambiguities.** `.escript` files are
    Erlang but with a shebang prefix; `.exs` files are Elixir
    scripts. Detection is by extension only at v0.1; content-
-   sniffing helpers (e.g. recognise a `#!` line) earn their
-   place when a caller surfaces the need.
+   sniffing helpers (e.g. recognise a `#!` line) are speculative
+   ergonomics: extension detection covers the common case, and
+   no caller has needed content sniffing.
 2. **Incremental re-parse ergonomics.** v0.1 ships
    `parse_with_options(previous_tree)` but no edit-application
-   helper. Whether to ship a `Source::apply_edit(edit) -> Self`
-   shape or expect the caller to drive `tree_sitter::Tree::edit`
-   directly is decided when the first LSP-shaped caller asks.
+   helper (speculative ergonomics; see Deferred above). Whether
+   to ship a `Source::apply_edit(edit) -> Self` shape or expect
+   the caller to drive `tree_sitter::Tree::edit` directly has
+   no single right answer without a concrete caller's edit
+   model to anchor the shape.
 3. **Tree-sitter grammar version pinning.** v0.1 pins specific
    versions of the three grammar crates in `Cargo.toml`.
    Bumping is deliberate (regenerate fixtures, re-verify
