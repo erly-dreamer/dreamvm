@@ -2606,7 +2606,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(
             dir.path().join("Cargo.toml"),
-            "[package]\nname = \"artifact-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"dreamvm\"\npath = \"src/main.rs\"\n",
+            "[workspace]\n\n[package]\nname = \"artifact-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"dreamvm\"\npath = \"src/main.rs\"\n",
         )
         .unwrap();
         std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
