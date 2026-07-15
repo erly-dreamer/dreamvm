@@ -156,6 +156,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {
+                sched.park_for_io_public(10);
                 consecutive_drains += 1;
                 if consecutive_drains > 100 {
                     return Err("scheduler drained repeatedly: the encrypted-debug-info \

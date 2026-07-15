@@ -133,14 +133,19 @@ fn drive(dir: &Path, name: &str, max_slots: usize) -> Term {
         SpawnOpts::default(),
     );
 
+    let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => return value,
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("json battery process raised: {err:?}")
             }
-            RunResult::Drained => panic!("json battery run queue drained with no exit"),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
         }
     }
     panic!("json battery did not exit within {max_slots} slots");

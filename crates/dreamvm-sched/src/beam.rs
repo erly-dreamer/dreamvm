@@ -8081,7 +8081,7 @@ mod tests {
     /// full 2000 ms -- the assertion fails. The bound is generous-but-sub-cap, so
     /// any prompt wakeup passes and only a full-cap sleep (the bug) fails -- not a
     /// wall-clock-exact flaky assertion.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn park_for_io_wakes_when_registry_waker_fires() {
         use dreamvm_resources::socket_delivery::{ActiveMode, SocketKind};
         use std::time::{Duration, Instant};
@@ -8101,8 +8101,10 @@ mod tests {
         registry.arm(id, ActiveMode::Once, owner, Some(rx));
 
         let waker = registry.waker();
+        let runtime = tokio::runtime::Handle::current();
         let start = Instant::now();
         let park = tokio::task::spawn_blocking(move || {
+            let _runtime_guard = runtime.enter();
             sched.park_for_io(2000);
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -8116,6 +8118,25 @@ mod tests {
             "park_for_io returned after {elapsed:?}; the registry waker must poke \
              socket_delivery_notify and wake the park, NOT sleep the full cap"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn park_for_io_is_safe_inside_a_multithread_runtime() {
+        use dreamvm_resources::socket_delivery::SocketKind;
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom");
+        let owner = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 8, 0, 0));
+        let socket_term =
+            dreamvm_term::Term::atom(erly_symbols::Atom::from_utf8(b"sock").expect("atom"));
+        sched
+            .socket_delivery_registry()
+            .register(owner, socket_term, SocketKind::Tcp);
+
+        // `Handle::block_on` panics when called directly from an entered Tokio
+        // runtime. The scheduler park must yield that worker before awaiting
+        // its notify/timer select.
+        sched.park_for_io(1);
     }
 
     /// The TIMER-park path (`park_until_next_timer`) also wakes promptly when a

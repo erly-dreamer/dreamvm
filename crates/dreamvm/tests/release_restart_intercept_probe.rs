@@ -98,6 +98,7 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModul
 /// exception. None of this probe's fixture functions block on a receive or
 /// spawn helper processes, so a handful of slots is generous headroom.
 fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
+    let mut idle_parks = 0;
     for _ in 0..1_000 {
         match sched.run_one() {
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
@@ -110,9 +111,13 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
                 return Err(format!("driver raised: {exc:?}"));
             }
             RunResult::Drained => {
-                return Err("scheduler drained before the driver reached a terminal state".into());
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                if idle_parks > 500 {
+                    return Err("scheduler stayed idle for five seconds".into());
+                }
             }
-            _ => {}
+            _ => idle_parks = 0,
         }
     }
     Err("driver did not reach a terminal state in 1000 slots".into())

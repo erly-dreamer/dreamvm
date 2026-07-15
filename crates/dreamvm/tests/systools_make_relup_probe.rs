@@ -159,8 +159,9 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
                 return Err(format!("driver raised: {exc:?}"));
             }
             RunResult::Drained => {
+                sched.park_for_io_public(10);
                 consecutive_drains += 1;
-                if consecutive_drains > 50 {
+                if consecutive_drains > 500 {
                     return Err("scheduler drained repeatedly: systools:make_relup \
                                 deadlocked (a file read never completed)"
                         .into());

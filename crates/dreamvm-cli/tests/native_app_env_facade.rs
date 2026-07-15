@@ -75,14 +75,19 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
 }
 
 fn drive_entry(scheduler: &mut Scheduler, entry: &erly_symbols::Pid) -> dreamvm_term::Term {
+    let mut idle_parks = 0;
     for _ in 0..2_000_000 {
         match scheduler.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return value,
             RunResult::Exception(pid, exception) if &pid == entry => {
                 panic!("native app-env probe raised an exception: {exception:?}")
             }
-            RunResult::Drained => panic!("scheduler drained before the probe exited"),
-            _ => {}
+            RunResult::Drained => {
+                scheduler.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
         }
     }
     panic!("native app-env probe did not finish within the slot budget")

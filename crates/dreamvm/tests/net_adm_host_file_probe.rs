@@ -152,8 +152,9 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
             RunResult::Exited(pid, _, value) if &pid == entry => return Ok(value),
             RunResult::Exception(pid, exc) if &pid == entry => return Err(format!("{exc:?}")),
             RunResult::Drained => {
+                sched.park_for_io_public(10);
                 consecutive_drains += 1;
-                if consecutive_drains > 10 {
+                if consecutive_drains > 500 {
                     return Err("scheduler drained repeatedly: probe not done (deadlock)".into());
                 }
             }

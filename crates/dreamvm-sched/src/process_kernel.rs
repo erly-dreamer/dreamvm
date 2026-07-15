@@ -921,13 +921,16 @@ impl ProcessKernel {
     pub fn park_for_io_public(&mut self, max_wait_ms: u64) {
         if self.external_ingress_active.load(Ordering::Relaxed)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         {
             let ingress = Arc::clone(&self.external_ingress_notify);
-            handle.block_on(async move {
-                tokio::select! {
-                    () = ingress.notified() => {}
-                    () = tokio::time::sleep(Duration::from_millis(max_wait_ms)) => {}
-                }
+            tokio::task::block_in_place(|| {
+                handle.block_on(async move {
+                    tokio::select! {
+                        () = ingress.notified() => {}
+                        () = tokio::time::sleep(Duration::from_millis(max_wait_ms)) => {}
+                    }
+                });
             });
         } else {
             std::thread::sleep(Duration::from_millis(max_wait_ms));

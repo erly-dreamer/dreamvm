@@ -183,6 +183,7 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
         SpawnOpts::default(),
     );
 
+    let mut idle_parks = 0;
     for _ in 0..500_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
@@ -191,14 +192,15 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("cfg_reload_driver raised: {err:?}");
             }
-            RunResult::Drained => panic!(
-                "run queue drained before cfg_reload_driver exited\n{}",
-                sched.render_process_snapshot()
-            ),
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
             RunResult::NodeTerminated(reason) => {
                 panic!("node terminated: {reason:?}")
             }
-            _ => {}
+            _ => idle_parks = 0,
         }
     }
     panic!("cfg_reload_driver did not finish within 500_000 scheduler slots");
@@ -308,6 +310,7 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
         SpawnOpts::default(),
     );
 
+    let mut idle_parks = 0;
     for _ in 0..500_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
@@ -316,14 +319,15 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("cfg_reload_driver_v2 raised: {err:?}");
             }
-            RunResult::Drained => panic!(
-                "run queue drained before cfg_reload_driver_v2 exited\n{}",
-                sched.render_process_snapshot()
-            ),
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
             RunResult::NodeTerminated(reason) => {
                 panic!("node terminated: {reason:?}")
             }
-            _ => {}
+            _ => idle_parks = 0,
         }
     }
     panic!("cfg_reload_driver_v2 did not finish within 500_000 scheduler slots");

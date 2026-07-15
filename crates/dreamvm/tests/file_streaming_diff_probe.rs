@@ -155,6 +155,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {
+                sched.park_for_io_public(10);
                 let has_trap_waiting = sched.process_table().iter_pids().any(|pid| {
                     sched
                         .process_table()
@@ -178,8 +179,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
                 } else {
                     // Nothing pending: a real round-trip deadlocked.
                     consecutive_idle_drains += 1;
-                    if consecutive_idle_drains > 10 {
-                        return Err("scheduler drained 10+ times consecutively with no \
+                    if consecutive_idle_drains > 500 {
+                        return Err("scheduler drained 500+ times consecutively with no \
                                     pending trap: deadlock, entry not done"
                             .into());
                     }

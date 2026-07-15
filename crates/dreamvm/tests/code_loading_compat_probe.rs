@@ -120,14 +120,22 @@ fn run_arm_result(
         SpawnOpts::default(),
     );
 
+    let mut idle_parks = 0;
     for _ in 0..100_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => return value,
             RunResult::Exception(pid, exc) if pid == entry => {
                 panic!("arm {arm} raised unhandled exception: {exc:?}")
             }
-            RunResult::Drained => panic!("arm {arm}: scheduler drained without exit"),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(
+                    idle_parks <= 500,
+                    "arm {arm}: scheduler stayed idle for five seconds"
+                );
+            }
+            _ => idle_parks = 0,
         }
     }
     panic!("arm {arm} did not reach a terminal state")
@@ -346,6 +354,7 @@ fn load_file_forces_reload_of_already_loaded_module() {
     );
 
     let mut result = None;
+    let mut idle_parks = 0;
     for _ in 0..100_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
@@ -355,8 +364,12 @@ fn load_file_forces_reload_of_already_loaded_module() {
             RunResult::Exception(pid, exc) if pid == entry => {
                 panic!("load_file_forces_reload: unexpected exception {exc:?}")
             }
-            RunResult::Drained => panic!("load_file_forces_reload: scheduler drained"),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
         }
     }
     let result = result.expect("process did not exit within budget");

@@ -109,14 +109,19 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
 }
 
 fn drive_entry(sched: &mut Scheduler, entry: &erly_symbols::Pid, max_slots: usize) -> Term {
+    let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return value,
             RunResult::Exception(pid, exc) if &pid == entry => {
                 panic!("probe process raised an exception: {exc:?}")
             }
-            RunResult::Drained => panic!("scheduler drained without probe process exiting"),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
         }
     }
     panic!("probe process did not reach a terminal state in {max_slots} slots")

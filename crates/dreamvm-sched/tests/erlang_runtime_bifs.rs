@@ -84,14 +84,19 @@ fn drive_caller_with_args(dir: &Path, caller: &str, args: Vec<Term>) -> Term {
         },
         SpawnOpts::default(),
     );
+    let mut idle_parks = 0;
     for _ in 0..2_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => return value,
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
-            RunResult::Drained => panic!("scheduler drained with no exit"),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
         }
     }
     panic!("entry did not reach a terminal state in 2000 slots")
@@ -120,12 +125,17 @@ fn drive_function(sched: &mut Scheduler, module: DreamModule, function: &str) ->
         },
         SpawnOpts::default(),
     );
+    let mut idle_parks = 0;
     for _ in 0..5_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => return value,
             RunResult::Exception(pid, err) if pid == entry => panic!("entry raised: {err:?}"),
-            RunResult::Drained => panic!("scheduler drained with no exit"),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
         }
     }
     panic!("entry did not reach a terminal state in 5000 slots")
@@ -170,14 +180,19 @@ fn drive_caller_with_max_processes(dir: &Path, caller: &str, max_processes: u32)
         },
         SpawnOpts::default(),
     );
+    let mut idle_parks = 0;
     for _ in 0..50_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => return value,
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
-            RunResult::Drained => panic!("scheduler drained with no exit"),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
         }
     }
     panic!("entry did not reach a terminal state in 50000 slots")
@@ -209,14 +224,19 @@ fn drive_caller_with_scheduler_count(dir: &Path, caller: &str, n: u32) -> Term {
         },
         SpawnOpts::default(),
     );
+    let mut idle_parks = 0;
     for _ in 0..2_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => return value,
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
-            RunResult::Drained => panic!("scheduler drained with no exit"),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
         }
     }
     panic!("entry did not reach a terminal state in 2000 slots")
@@ -2691,6 +2711,7 @@ fn system_info_creation_distributed_returns_seeded_value() {
 
     let value = {
         let mut result = None;
+        let mut idle_parks = 0;
         for _ in 0..2_000 {
             match sched.run_one() {
                 RunResult::Exited(pid, _, v) if pid == entry => {
@@ -2700,8 +2721,12 @@ fn system_info_creation_distributed_returns_seeded_value() {
                 RunResult::Exception(pid, err) if pid == entry => {
                     panic!("entry raised: {err:?}")
                 }
-                RunResult::Drained => panic!("scheduler drained with no exit"),
-                _ => {}
+                RunResult::Drained => {
+                    sched.park_for_io_public(10);
+                    idle_parks += 1;
+                    assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+                }
+                _ => idle_parks = 0,
             }
         }
         result.expect("entry did not reach a terminal state in 2000 slots")

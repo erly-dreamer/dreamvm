@@ -108,14 +108,19 @@ fn run_reload_scenario(driver_dir: &Path, v1_dir: &Path, new_bin: Vec<u8>) -> Te
         SpawnOpts::default(),
     );
 
+    let mut idle_parks = 0;
     for _ in 0..200_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => return value,
             RunResult::Exception(pid, exc) if pid == entry => {
                 panic!("reload driver raised: {exc:?}")
             }
-            RunResult::Drained => panic!("reload driver: scheduler drained without exit"),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
         }
     }
     panic!("reload driver did not reach a terminal state")

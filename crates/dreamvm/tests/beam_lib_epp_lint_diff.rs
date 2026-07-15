@@ -168,6 +168,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Term {
                 panic!("entry process raised exception: {exc:?}")
             }
             RunResult::Drained => {
+                sched.park_for_io_public(10);
                 drains += 1;
                 if drains > 50 {
                     panic!("scheduler drained 50+ times without entry exiting (deadlock)");

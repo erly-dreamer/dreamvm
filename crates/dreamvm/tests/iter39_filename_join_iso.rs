@@ -75,6 +75,7 @@ fn charlist(s: &str) -> Term {
 
 /// Drive a scheduler until the entry process exits or the run queue drains.
 fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Option<Term> {
+    let mut idle_parks = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return Some(value),
@@ -83,10 +84,14 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Option<Ter
                 return None;
             }
             RunResult::Drained => {
-                eprintln!("[iter39] run queue drained without entry exiting");
-                return None;
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                if idle_parks > 500 {
+                    eprintln!("[iter39] scheduler stayed idle for five seconds");
+                    return None;
+                }
             }
-            _ => {}
+            _ => idle_parks = 0,
         }
     }
     panic!("[iter39] entry process did not reach a terminal state in 2M slots");

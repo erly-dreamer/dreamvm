@@ -186,6 +186,7 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
         SpawnOpts::default(),
     );
 
+    let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
@@ -194,8 +195,14 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
             RunResult::Exception(pid, err) if pid == entry => {
                 return Outcome::Raised(format!("{err:?}"));
             }
-            RunResult::Drained => return Outcome::Drained,
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                if idle_parks > 500 {
+                    return Outcome::Drained;
+                }
+            }
+            _ => idle_parks = 0,
         }
     }
     Outcome::Drained

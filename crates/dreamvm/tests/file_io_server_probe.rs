@@ -180,10 +180,11 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {
+                sched.park_for_io_public(10);
                 consecutive_drains += 1;
-                if consecutive_drains > 10 {
-                    // 10 consecutive drains without any process making progress:
-                    // true deadlock. All processes are permanently parked.
+                if consecutive_drains > 500 {
+                    // Five seconds without a wake is a real deadlock rather
+                    // than ordinary off-thread module or I/O latency.
                     return Err(format!(
                         "scheduler drained {consecutive_drains} times consecutively: \
                          all processes parked, entry not done (true deadlock)"

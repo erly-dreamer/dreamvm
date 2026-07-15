@@ -119,14 +119,19 @@ impl AtomLowerer for TableLowerer<'_> {
 
 /// Spin the scheduler until the entry process exits; return its exit value.
 fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Term {
+    let mut idle_parks = 0;
     for _ in 0..30_000 {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return value,
             RunResult::Exception(pid, exc) if &pid == entry => {
                 panic!("entry process raised: {exc:?}")
             }
-            RunResult::Drained => panic!("scheduler drained without entry process exiting"),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
+            }
+            _ => idle_parks = 0,
         }
     }
     panic!("entry process did not reach a terminal state in 30000 slots")
@@ -495,7 +500,7 @@ fn compile_file_produces_beam_file() {
     );
 
     // Drive with many slots and drain tolerance (file I/O parks processes).
-    let result = drive_with_drains(&mut sched, &entry, 2_000_000, 100);
+    let result = drive_with_drains(&mut sched, &entry, 2_000_000, 500);
 
     eprintln!("compile_file probe result: {result:?}");
 
@@ -562,6 +567,7 @@ fn drive_with_drains(
                 panic!("entry raised exception: {exc:?}")
             }
             RunResult::Drained => {
+                sched.park_for_io_public(10);
                 consecutive_drains += 1;
                 if consecutive_drains > max_drains {
                     panic!(

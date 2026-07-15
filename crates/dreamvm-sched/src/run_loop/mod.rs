@@ -4132,15 +4132,17 @@ impl Scheduler {
                 let port_notify = Arc::clone(self.io.port_table.data_notify());
                 let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
                 let socket_notify = Arc::clone(&self.io.socket_delivery_notify);
-                handle.block_on(async move {
-                    let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
-                    tokio::pin!(sleep);
-                    tokio::select! {
-                        _ = port_notify.notified() => {}
-                        _ = inbox_notify.notified() => {}
-                        _ = socket_notify.notified() => {}
-                        _ = &mut sleep => {}
-                    }
+                tokio::task::block_in_place(|| {
+                    handle.block_on(async move {
+                        let sleep = tokio::time::sleep(std::time::Duration::from_millis(wait_ms));
+                        tokio::pin!(sleep);
+                        tokio::select! {
+                            _ = port_notify.notified() => {}
+                            _ = inbox_notify.notified() => {}
+                            _ = socket_notify.notified() => {}
+                            _ = &mut sleep => {}
+                        }
+                    });
                 });
                 return true;
             }
@@ -4250,16 +4252,18 @@ impl Scheduler {
             let inbox_notify = Arc::clone(&self.io.sched_inbox_notify);
             let socket_notify = Arc::clone(&self.io.socket_delivery_notify);
             let ingress_notify = self.kernel.external_ingress_notify();
-            handle.block_on(async move {
-                let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
-                tokio::pin!(sleep);
-                tokio::select! {
-                    _ = port_notify.notified() => {}
-                    _ = inbox_notify.notified() => {}
-                    _ = socket_notify.notified() => {}
-                    _ = ingress_notify.notified() => {}
-                    _ = &mut sleep => {}
-                }
+            tokio::task::block_in_place(|| {
+                handle.block_on(async move {
+                    let sleep = tokio::time::sleep(std::time::Duration::from_millis(max_wait_ms));
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        _ = port_notify.notified() => {}
+                        _ = inbox_notify.notified() => {}
+                        _ = socket_notify.notified() => {}
+                        _ = ingress_notify.notified() => {}
+                        _ = &mut sleep => {}
+                    }
+                });
             });
             return;
         }

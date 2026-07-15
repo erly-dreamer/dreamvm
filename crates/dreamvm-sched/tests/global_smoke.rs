@@ -206,6 +206,7 @@ fn drive(
         SpawnOpts::default(),
     );
 
+    let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
@@ -214,8 +215,14 @@ fn drive(
             RunResult::Exception(pid, err) if pid == entry => {
                 return Err(format!("{err:?}"));
             }
-            RunResult::Drained => return Err("run queue drained with no exit".to_string()),
-            _ => {}
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                idle_parks += 1;
+                if idle_parks > 500 {
+                    return Err("scheduler stayed idle for five seconds".into());
+                }
+            }
+            _ => idle_parks = 0,
         }
     }
     Err(format!("did not finish within {max_slots} slots"))

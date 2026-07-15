@@ -72,7 +72,8 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) -> DreamModul
 /// after the deadline (wall-clock `now_ms`), so on a `Drained` slot we must let
 /// real time reach the nearest pending timer rather than spin-failing: park on
 /// `next_timer_deadline` (bounded) and retry. Only a persistent `Drained` with
-/// NO pending timer is a genuine deadlock (a process never answered a request).
+/// With no pending timer, park briefly for off-thread module preparation before
+/// treating a sustained idle period as a genuine round-trip deadlock.
 fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
     let mut consecutive_idle_drains = 0;
     for _ in 0..2_000_000 {
@@ -87,6 +88,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
                 return Err(format!("driver raised: {exc:?}"));
             }
             RunResult::Drained => {
+                sched.park_for_io_public(10);
                 match sched.process_table_mut().next_timer_deadline() {
                     Some(_deadline) => {
                         // A timer is pending: a process is parked on `receive
@@ -101,7 +103,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Ter
                         // No timer pending and the run queue is empty: a real
                         // round-trip deadlocked.
                         consecutive_idle_drains += 1;
-                        if consecutive_idle_drains > 50 {
+                        if consecutive_idle_drains > 500 {
                             return Err("scheduler drained repeatedly with no \
                                         pending timer: a round-trip deadlocked \
                                         (a process never answered a request)"
