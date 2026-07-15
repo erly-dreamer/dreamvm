@@ -1,5 +1,4 @@
-//! Native-record definition decoding -- the `"Recs"` chunk (OTP 29 typed
-//! records, opcodes 186-191).
+//! Native-record definition decoding for the OTP 29 `"Recs"` chunk.
 //!
 //! # What this is
 //!
@@ -23,18 +22,19 @@
 //! The compact-term operand encoding is `pub(crate)` inside
 //! `erly-beam-disasm` (its `Cursor::decode_operand`), so it cannot be reused
 //! from here. Rather than reach across the erly repo boundary, this module
-//! mirrors the *minimal* subset of the compact-term reader the `"Recs"` chunk
+//! mirrors the subset of the compact-term reader the `"Recs"` chunk
 //! actually uses: the `u`/`i`/`a` primary tags plus the `z=1` (list) and `z=4`
-//! (literal) extended tags. It is deliberately tiny and self-contained; the
-//! authoritative decoder for the `Code` chunk stays in `erly-beam-disasm`.
+//! (literal) extended tags. The authoritative decoder for the `Code` chunk
+//! stays in `erly-beam-disasm`.
 //!
-//! The decoded defaults are returned as raw `erly_etf::Term` literals; the
-//! `erly_etf::Term -> dreamvm_term::Term` conversion (and the registry
-//! registration) happens one layer up in `dreamvm-ir`, which already owns that
-//! conversion for the literal table.
+//! Decoded defaults remain raw `erly_etf::Term` values. `dreamvm-ir` already
+//! owns conversion to runtime terms for the literal table and records.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
+
+const RECORD_CHUNK_VERSION: u32 = 0;
+const RECORD_DEFINITION_OPCODE: u8 = 5;
 
 /// A decoded native-record definition from the `"Recs"` chunk.
 #[derive(Debug, Clone)]
@@ -64,6 +64,12 @@ pub enum RecordChunkError {
     /// The chunk ended before a complete structure could be read.
     #[error("truncated Recs chunk at offset {0}")]
     Truncated(usize),
+    /// The chunk uses a format version this loader does not understand.
+    #[error("Recs chunk version {0} is not supported")]
+    UnsupportedVersion(u32),
+    /// A compact integer does not fit the integer type required by the format.
+    #[error("Recs chunk integer is out of range at offset {0}")]
+    IntegerOutOfRange(usize),
     /// An atom operand referenced an index outside the atom table.
     #[error("Recs chunk atom index {0} out of range")]
     AtomOutOfRange(u64),
@@ -78,6 +84,25 @@ pub enum RecordChunkError {
         /// Byte offset into the chunk where the tag was read.
         offset: usize,
     },
+    /// A record definition did not start with the opcode used by OTP.
+    #[error("Recs chunk: expected opcode 5, found {opcode} at offset {offset}")]
+    UnexpectedOpcode {
+        /// The opcode byte found in the chunk.
+        opcode: u8,
+        /// Byte offset into the chunk where the opcode was read.
+        offset: usize,
+    },
+    /// The decoded definitions disagree with the header's field count.
+    #[error("Recs chunk declares {declared} fields but contains {decoded} decoded fields")]
+    FieldCountMismatch {
+        /// Total field count declared by the chunk header.
+        declared: u32,
+        /// Total field count found in the decoded definitions.
+        decoded: usize,
+    },
+    /// Bytes remain after all definitions declared by the header.
+    #[error("Recs chunk has trailing data at offset {0}")]
+    TrailingData(usize),
     /// The record-defining instruction was not the expected shape.
     #[error("Recs chunk: malformed record definition at offset {0}")]
     Malformed(usize),
@@ -85,8 +110,8 @@ pub enum RecordChunkError {
 
 /// One decoded compact-term operand -- only the shapes the `"Recs"` chunk uses.
 ///
-/// A field default is emitted by the compiler as `{literal, Val}`; beam_asm
-/// then INLINES an immediate `Val` (a small integer -> `i`-tag, an atom ->
+/// A field default is emitted by the compiler as `{literal, Val}`; `beam_asm`
+/// then inlines an immediate `Val` (an integer -> `i`-tag, an atom ->
 /// `a`-tag) and only spills a compound `Val` (list / tuple / map / float) to a
 /// `z=4` literal-table reference. A mandatory field (no default) is a bare `0`,
 /// which beam_asm encodes as a `u`-tag `0` -- the one shape that is NOT a value.
@@ -94,7 +119,7 @@ enum Op {
     /// An `a`-tag atom (resolved), or the nil atom (index 0).
     Atom(Option<Atom>),
     /// An `i`-tag inline integer default value.
-    Int(i64),
+    Int(Term),
     /// A `z=4` literal-table default value (resolved).
     Literal(Term),
     /// A `z=1` list of operands.
@@ -113,6 +138,10 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     fn next_byte(&mut self) -> Result<u8, RecordChunkError> {
         let b = *self
             .bytes
@@ -144,6 +173,14 @@ impl<'a> Cursor<'a> {
     /// `erly-beam-disasm`'s `decode_int` (only the unsigned/`u64`-fitting range
     /// -- record field counts and table indices never spill past `u64`).
     fn decode_int(&mut self, b: u8) -> Result<u64, RecordChunkError> {
+        self.decode_int_inner(b, true)
+    }
+
+    fn decode_int_inner(
+        &mut self,
+        b: u8,
+        allow_extended_length: bool,
+    ) -> Result<u64, RecordChunkError> {
         if b & 0x08 == 0 {
             // 4-bit value in the high nibble.
             return Ok((b >> 4) as u64);
@@ -159,6 +196,9 @@ impl<'a> Cursor<'a> {
             n + 2
         } else {
             let start = self.pos;
+            if !allow_extended_length {
+                return Err(RecordChunkError::IntegerOutOfRange(start));
+            }
             let lb = self.next_byte()?;
             if lb & 0b111 != 0 {
                 return Err(RecordChunkError::UnexpectedTag {
@@ -166,23 +206,29 @@ impl<'a> Cursor<'a> {
                     offset: start,
                 });
             }
-            (self.decode_int(lb)? as usize)
+            usize::try_from(self.decode_int_inner(lb, false)?)
+                .map_err(|_| RecordChunkError::IntegerOutOfRange(start))?
                 .checked_add(9)
-                .ok_or(RecordChunkError::Truncated(self.pos))?
+                .ok_or(RecordChunkError::IntegerOutOfRange(start))?
         };
         let value_bytes = self.take(byte_len)?;
+        let significant = value_bytes.iter().skip_while(|&&byte| byte == 0);
+        if significant.clone().count() > std::mem::size_of::<u64>() {
+            return Err(RecordChunkError::IntegerOutOfRange(self.pos));
+        }
         let mut acc: u64 = 0;
-        for &byte in value_bytes {
-            acc = acc
-                .checked_shl(8)
-                .and_then(|v| v.checked_add(byte as u64))
-                .ok_or(RecordChunkError::Truncated(self.pos))?;
+        for &byte in significant {
+            acc = (acc << 8) | u64::from(byte);
         }
         Ok(acc)
     }
 
     /// Decode one compact-term operand.
     fn decode_operand(&mut self) -> Result<Op, RecordChunkError> {
+        self.decode_operand_allowing_list(true)
+    }
+
+    fn decode_operand_allowing_list(&mut self, allow_list: bool) -> Result<Op, RecordChunkError> {
         let start = self.pos;
         let b = self.next_byte()?;
         let tag = b & 0b111;
@@ -196,19 +242,39 @@ impl<'a> Cursor<'a> {
                 match sub {
                     // z=1: list -- nested `u` count then that many operands.
                     1 => {
-                        let count = self.decode_nested_u()?;
-                        let mut items = Vec::with_capacity(count.min(1024) as usize);
+                        if !allow_list {
+                            return Err(RecordChunkError::UnexpectedTag {
+                                tag: sub,
+                                offset: start,
+                            });
+                        }
+                        let count_offset = self.pos;
+                        let count = usize::try_from(self.decode_nested_u()?)
+                            .map_err(|_| RecordChunkError::IntegerOutOfRange(count_offset))?;
+                        // Every operand consumes at least one byte. Checking the
+                        // count before reserving keeps malformed input from
+                        // turning a tiny chunk into an enormous allocation.
+                        if count > self.remaining() {
+                            return Err(RecordChunkError::Truncated(self.pos));
+                        }
+                        let mut items = Vec::with_capacity(count);
                         for _ in 0..count {
-                            items.push(self.decode_operand()?);
+                            // The Recs grammar has exactly one list: the flat
+                            // field/default sequence. Compound defaults live
+                            // in LitT, so rejecting nested lists also bounds
+                            // parser recursion on malformed input.
+                            items.push(self.decode_operand_allowing_list(false)?);
                         }
                         Ok(Op::List(items))
                     }
                     // z=4: literal index resolved against the LitT table.
                     4 => {
                         let index = self.decode_nested_u()?;
+                        let table_index = usize::try_from(index)
+                            .map_err(|_| RecordChunkError::LiteralOutOfRange(index))?;
                         let term = self
                             .literals
-                            .get(index as usize)
+                            .get(table_index)
                             .cloned()
                             .ok_or(RecordChunkError::LiteralOutOfRange(index))?;
                         Ok(Op::Literal(term))
@@ -227,18 +293,24 @@ impl<'a> Cursor<'a> {
                 }
                 let atom = self
                     .atoms
-                    .get((index - 1) as usize)
+                    .get(
+                        usize::try_from(index - 1)
+                            .map_err(|_| RecordChunkError::AtomOutOfRange(index))?,
+                    )
                     .cloned()
                     .ok_or(RecordChunkError::AtomOutOfRange(index))?;
                 Ok(Op::Atom(Some(atom)))
             }
             // u (0): the `Absent` (mandatory-field) marker.
             0 => {
-                self.decode_int(b)?;
-                Ok(Op::Absent)
+                if self.decode_int(b)? == 0 {
+                    Ok(Op::Absent)
+                } else {
+                    Err(RecordChunkError::Malformed(start))
+                }
             }
             // i (1): an inline signed integer default value.
-            1 => Ok(Op::Int(self.decode_signed_int(b)?)),
+            1 => Ok(Op::Int(self.decode_signed_term(b)?)),
             // x / y / f / h: never appear in a `"Recs"` chunk operand position.
             other => Err(RecordChunkError::UnexpectedTag {
                 tag: other,
@@ -247,17 +319,18 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Decode an `i`-tag signed integer magnitude. The 4-bit and 11-bit inline
-    /// forms are always non-negative; a multi-byte magnitude is two's-complement
-    /// (the high bit of the first value byte is the sign), mirroring
-    /// `erly-beam-disasm`'s `decode_int` `i`-tag handling.
-    fn decode_signed_int(&mut self, b: u8) -> Result<i64, RecordChunkError> {
+    /// Decode an `i`-tag signed integer as ETF. The 4-bit and 11-bit forms are
+    /// always non-negative; a multi-byte value is two's-complement. Values
+    /// wider than `i64` remain arbitrary-precision ETF integers.
+    fn decode_signed_term(&mut self, b: u8) -> Result<Term, RecordChunkError> {
         if b & 0x08 == 0 {
-            return Ok((b >> 4) as i64);
+            return Ok(int_to_etf((b >> 4) as i64));
         }
         if b & 0x10 == 0 {
             let next = self.next_byte()?;
-            return Ok(((((b & 0xE0) as u64) << 3) | next as u64) as i64);
+            return Ok(int_to_etf(
+                ((((b & 0xE0) as u64) << 3) | next as u64) as i64,
+            ));
         }
         // Multi-byte, two's-complement.
         let n = (b >> 5) as usize;
@@ -272,17 +345,34 @@ impl<'a> Cursor<'a> {
                     offset: start,
                 });
             }
-            (self.decode_int(lb)? as usize)
+            usize::try_from(self.decode_int(lb)?)
+                .map_err(|_| RecordChunkError::IntegerOutOfRange(start))?
                 .checked_add(9)
-                .ok_or(RecordChunkError::Truncated(self.pos))?
+                .ok_or(RecordChunkError::IntegerOutOfRange(start))?
         };
         let bytes = self.take(byte_len)?;
         let negative = (bytes[0] & 0x80) != 0;
-        let mut acc: i128 = if negative { -1 } else { 0 };
-        for &byte in bytes {
-            acc = (acc << 8) | byte as i128;
+        let magnitude = if negative {
+            twos_complement_magnitude_be(bytes)
+        } else {
+            bytes.to_vec()
+        };
+        if let Some(value) = be_magnitude_to_u64(&magnitude) {
+            if !negative && value <= i64::MAX as u64 {
+                return Ok(int_to_etf(value as i64));
+            }
+            if negative && value <= i64::MIN.unsigned_abs() {
+                return Ok(int_to_etf((value as i64).wrapping_neg()));
+            }
         }
-        i64::try_from(acc).map_err(|_| RecordChunkError::Truncated(self.pos))
+        Ok(Term::BigInt(erly_etf::BigInt {
+            sign: if negative {
+                erly_etf::Sign::Negative
+            } else {
+                erly_etf::Sign::Positive
+            },
+            digits: be_magnitude_to_le_digits(&magnitude),
+        }))
     }
 
     /// Decode a nested `u`-tagged count (used by the list / literal extended
@@ -324,11 +414,52 @@ fn int_to_etf(n: i64) -> Term {
     }
 }
 
+fn be_magnitude_to_u64(bytes: &[u8]) -> Option<u64> {
+    let first = bytes
+        .iter()
+        .position(|&byte| byte != 0)
+        .unwrap_or(bytes.len());
+    let significant = &bytes[first..];
+    if significant.len() > std::mem::size_of::<u64>() {
+        return None;
+    }
+    Some(
+        significant
+            .iter()
+            .fold(0, |value, &byte| (value << 8) | u64::from(byte)),
+    )
+}
+
+fn be_magnitude_to_le_digits(bytes: &[u8]) -> Vec<u8> {
+    let mut digits: Vec<_> = bytes.iter().rev().copied().collect();
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    digits
+}
+
+fn twos_complement_magnitude_be(bytes: &[u8]) -> Vec<u8> {
+    let mut magnitude: Vec<_> = bytes.iter().map(|byte| !byte).collect();
+    for byte in magnitude.iter_mut().rev() {
+        let (next, carry) = byte.overflowing_add(1);
+        *byte = next;
+        if !carry {
+            break;
+        }
+    }
+    magnitude
+}
+
 /// Decode the `"Recs"` chunk into native-record definitions.
 ///
 /// `atoms` is the module atom table (0-based; wire index `i` -> `atoms[i-1]`)
 /// and `literals` is the `LitT` literal table (0-based). Returns the decoded
 /// definitions in chunk order.
+///
+/// # Errors
+///
+/// Returns [`RecordChunkError`] when the header, instruction shape, operand
+/// encoding, table references, declared counts, or chunk length are invalid.
 pub fn decode_recs_chunk(
     bytes: &[u8],
     atoms: &[Atom],
@@ -341,24 +472,42 @@ pub fn decode_recs_chunk(
         literals,
     };
 
-    // Header: version, record count, field count (each big-endian u32). The
-    // version and field-count words are informational for the decoder.
-    let _version = cur.read_u32()?;
+    // Header: version, record count, field count (each big-endian u32).
+    let version = cur.read_u32()?;
+    if version != RECORD_CHUNK_VERSION {
+        return Err(RecordChunkError::UnsupportedVersion(version));
+    }
     let num_items = cur.read_u32()?;
-    let _num_fields = cur.read_u32()?;
+    let num_fields = cur.read_u32()?;
 
-    let mut defs = Vec::with_capacity(num_items as usize);
+    let num_items =
+        usize::try_from(num_items).map_err(|_| RecordChunkError::IntegerOutOfRange(cur.pos))?;
+    // An encoded definition contains an opcode and three operands, so four
+    // bytes is a conservative lower bound. Validate before reserving.
+    if num_items > cur.remaining() / 4 {
+        return Err(RecordChunkError::Truncated(cur.pos));
+    }
+
+    let mut defs = Vec::with_capacity(num_items);
+    let mut decoded_fields = 0usize;
     for _ in 0..num_items {
         let start = cur.pos;
         // Each record is one beam-encoded `call_last/3` instruction: a single
         // opcode byte then three operands (Name, IsExported, field list).
-        let _opcode = cur.next_byte()?;
+        let opcode = cur.next_byte()?;
+        if opcode != RECORD_DEFINITION_OPCODE {
+            return Err(RecordChunkError::UnexpectedOpcode {
+                opcode,
+                offset: start,
+            });
+        }
         let name = match cur.decode_operand()? {
             Op::Atom(Some(a)) => a,
             _ => return Err(RecordChunkError::Malformed(start)),
         };
         let is_exported = match cur.decode_operand()? {
-            Op::Atom(Some(a)) => a.as_str() == "true",
+            Op::Atom(Some(a)) if a.as_str() == "true" => true,
+            Op::Atom(Some(a)) if a.as_str() == "false" => false,
             _ => return Err(RecordChunkError::Malformed(start)),
         };
         let items = match cur.decode_operand()? {
@@ -381,7 +530,7 @@ pub fn decode_recs_chunk(
                 // A compound default spilled to the literal table.
                 Op::Literal(term) => Some(term),
                 // An inline integer default (`{literal, N}` with N a small int).
-                Op::Int(n) => Some(int_to_etf(n)),
+                Op::Int(term) => Some(term),
                 // An inline atom default (`{literal, some_atom}`).
                 Op::Atom(Some(a)) => Some(Term::Atom(a)),
                 // The nil atom (a-tag 0) is the empty list `[]`.
@@ -396,6 +545,10 @@ pub fn decode_recs_chunk(
             });
         }
 
+        decoded_fields = decoded_fields
+            .checked_add(fields.len())
+            .ok_or(RecordChunkError::IntegerOutOfRange(start))?;
+
         defs.push(RawRecordDef {
             name,
             is_exported,
@@ -403,5 +556,185 @@ pub fn decode_recs_chunk(
         });
     }
 
+    if decoded_fields != num_fields as usize {
+        return Err(RecordChunkError::FieldCountMismatch {
+            declared: num_fields,
+            decoded: decoded_fields,
+        });
+    }
+    if cur.remaining() != 0 {
+        return Err(RecordChunkError::TrailingData(cur.pos));
+    }
+
     Ok(defs)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr as _;
+
+    use super::*;
+
+    fn atoms() -> Vec<Atom> {
+        ["sample", "false", "maybe", "field"]
+            .into_iter()
+            .map(|name| Atom::from_str(name).expect("test atom is valid"))
+            .collect()
+    }
+
+    fn chunk_header(version: u32, records: u32, fields: u32) -> Vec<u8> {
+        [version, records, fields]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect()
+    }
+
+    fn one_empty_record() -> Vec<u8> {
+        let mut bytes = chunk_header(RECORD_CHUNK_VERSION, 1, 0);
+        // call_last/3, sample, false, []
+        bytes.extend([RECORD_DEFINITION_OPCODE, 0x12, 0x22, 0x17, 0x00]);
+        bytes
+    }
+
+    #[test]
+    fn decodes_the_minimal_otp_record_shape() {
+        let defs = decode_recs_chunk(&one_empty_record(), &atoms(), &[])
+            .expect("well-formed chunk must decode");
+
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name.as_str(), "sample");
+        assert!(!defs[0].is_exported);
+        assert!(defs[0].fields.is_empty());
+    }
+
+    #[test]
+    fn rejects_record_count_that_cannot_fit_in_the_chunk() {
+        let bytes = chunk_header(RECORD_CHUNK_VERSION, u32::MAX, 0);
+        let error = decode_recs_chunk(&bytes, &atoms(), &[])
+            .expect_err("impossible count must fail before allocation");
+
+        assert!(matches!(error, RecordChunkError::Truncated(12)));
+    }
+
+    #[test]
+    fn rejects_unknown_version_and_opcode() {
+        let version_error = decode_recs_chunk(&chunk_header(1, 0, 0), &atoms(), &[])
+            .expect_err("unknown version must fail");
+        assert!(matches!(
+            version_error,
+            RecordChunkError::UnsupportedVersion(1)
+        ));
+
+        let mut bytes = one_empty_record();
+        bytes[12] = 6;
+        let opcode_error =
+            decode_recs_chunk(&bytes, &atoms(), &[]).expect_err("unexpected opcode must fail");
+        assert!(matches!(
+            opcode_error,
+            RecordChunkError::UnexpectedOpcode {
+                opcode: 6,
+                offset: 12
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_non_boolean_export_marker() {
+        let mut bytes = one_empty_record();
+        bytes[14] = 0x32; // atom-table index 3: maybe
+        let error = decode_recs_chunk(&bytes, &atoms(), &[])
+            .expect_err("export marker must be true or false");
+
+        assert!(matches!(error, RecordChunkError::Malformed(12)));
+    }
+
+    #[test]
+    fn rejects_nonzero_unsigned_field_marker() {
+        let mut bytes = chunk_header(RECORD_CHUNK_VERSION, 1, 1);
+        // call_last/3, sample, false, [field, u-tagged 1]
+        bytes.extend([RECORD_DEFINITION_OPCODE, 0x12, 0x22, 0x17, 0x20, 0x42, 0x10]);
+        let error = decode_recs_chunk(&bytes, &atoms(), &[])
+            .expect_err("only u-tagged zero denotes an absent default");
+
+        assert!(matches!(error, RecordChunkError::Malformed(_)));
+    }
+
+    #[test]
+    fn decodes_inline_integer_defaults_wider_than_i64() {
+        let mut bytes = chunk_header(RECORD_CHUNK_VERSION, 1, 1);
+        // call_last/3, sample, false, [field, 2^64]. OTP keeps integer
+        // defaults below 2^128 in the compact i-tag rather than LitT.
+        bytes.extend([
+            RECORD_DEFINITION_OPCODE,
+            0x12,
+            0x22,
+            0x17,
+            0x20,
+            0x42,
+            0xf9,
+            0x00,
+            0x01,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ]);
+        let defs = decode_recs_chunk(&bytes, &atoms(), &[])
+            .expect("large inline integer default must decode");
+
+        let Some(Term::BigInt(value)) = &defs[0].fields[0].default else {
+            panic!("2^64 default must remain a BigInt");
+        };
+        assert_eq!(value.sign, erly_etf::Sign::Positive);
+        assert_eq!(value.digits, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn rejects_nested_lists_without_recursing() {
+        let mut bytes = chunk_header(RECORD_CHUNK_VERSION, 1, 1);
+        // call_last/3, sample, false, [field, []]. Compound defaults are LitT
+        // references; a nested compact list is not part of the Recs grammar.
+        bytes.extend([
+            RECORD_DEFINITION_OPCODE,
+            0x12,
+            0x22,
+            0x17,
+            0x20,
+            0x42,
+            0x17,
+            0x00,
+        ]);
+        let error = decode_recs_chunk(&bytes, &atoms(), &[])
+            .expect_err("nested compact lists must be rejected");
+
+        assert!(matches!(
+            error,
+            RecordChunkError::UnexpectedTag { tag: 1, offset: 18 }
+        ));
+    }
+
+    #[test]
+    fn verifies_header_field_count_and_end_of_chunk() {
+        let mut wrong_fields = one_empty_record();
+        wrong_fields[11] = 1;
+        let field_error = decode_recs_chunk(&wrong_fields, &atoms(), &[])
+            .expect_err("field count mismatch must fail");
+        assert!(matches!(
+            field_error,
+            RecordChunkError::FieldCountMismatch {
+                declared: 1,
+                decoded: 0
+            }
+        ));
+
+        let mut trailing = one_empty_record();
+        trailing.push(0);
+        let trailing_error =
+            decode_recs_chunk(&trailing, &atoms(), &[]).expect_err("trailing data must fail");
+        assert!(matches!(trailing_error, RecordChunkError::TrailingData(17)));
+    }
 }

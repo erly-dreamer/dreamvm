@@ -674,6 +674,12 @@ means isolation is incomplete).
 
 ## 6. Test-suite work
 
+- **[BEAM-compat]** Add the `dreamvm-loader` differential oracle required by
+  ADR 0008: generate a stable, reviewable projection of
+  `beam_disasm:file/1` for curated real fixtures with the pinned OTP, then
+  compare DREAM's `ModuleRepr` projection entry by entry. The loader currently
+  has real-fixture, malformed-input, and fuzz coverage, but no dedicated OTP
+  oracle or generator.
 - **[BEAM-compat]** Differential-coverage fixtures for the perf-lane
   seams: real fixtures for ring send/receive, gen_server ping-pong,
   alias reply then demonitor, DOWN before alias reply, timeout

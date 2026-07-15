@@ -1,33 +1,17 @@
-//! `dreamvm-loader`: load `.beam` files into in-memory `ModuleRepr`; module registry.
+//! Parse BEAM modules for DREAM.
 //!
-//! # What this crate is
+//! [`parse_beam`] turns an in-memory `.beam` file into a [`ModuleRepr`].
+//! [`load_beam`] is the convenience entry point for files on disk. Container
+//! and structural-chunk decoding comes from `erly-beam-format`; instruction
+//! decoding comes from `erly-beam-disasm`. The resulting representation is
+//! ready for `dreamvm-ir` to lower.
 //!
-//! The `.beam` file reader for DREAM. Accepts a path (or bytes) for a `.beam`
-//! file, drives [`erly_beam_format::ParsedBeam`] to parse the IFF container and
-//! decode structural chunks, drives [`erly_beam_disasm::disassemble`] to decode
-//! the `Code` chunk into typed functions, then assembles a [`ModuleRepr`] ready
-//! for `dreamvm-ir` to lower into DREAM IR.
+//! This crate does not own code-path lookup, module lifetime, IR lowering, or
+//! execution. Those responsibilities live in the code server and runtime
+//! layers.
 //!
-//! Also owns a [`ModuleRegistry`] that maps module-name atoms to their loaded
-//! [`ModuleRepr`], covering the access pattern the interpreter needs
-//! (`lookup by atom -> reference to instructions`).
-//!
-//! # What this crate does not own
-//!
-//! - Bytecode interpretation (`dreamvm-interp`).
-//! - IR lowering (`dreamvm-ir`).
-//! - Code-path management (`dreamvm-code-server`, v0.3+).
-//! - ETF encode / decode (`erly-etf`).
-//!
-//! # Layer
-//!
-//! Layer 4 (foundation). Depends only on erly crates. No DREAM crate
-//! dependencies. Sans-io per ADR 0002: `load_beam` performs one synchronous
-//! `std::fs::read` then pure in-memory transformation.
-
-mod registry;
-
-pub use registry::ModuleRegistry;
+//! `dreamvm-loader` is a layer-4 foundation crate. Parsing is synchronous and
+//! independent of an async runtime.
 
 mod records;
 pub use records::{RawRecordDef, RawRecordField, RecordChunkError};
@@ -50,10 +34,7 @@ pub use erly_beam_disasm::{Instruction, Opcode, Operand, SourceLocation};
 
 /// In-memory representation of a loaded BEAM module.
 ///
-/// Produced by [`load_beam`] or [`parse_beam`]. Carries the chunks that
-/// `dreamvm-ir` and `dreamvm-interp` consume, including `CInf` (surfaced
-/// as [`ModuleRepr::compile_info`]); deferred chunks (`Dbgi`, `FunT`,
-/// `Docs`) are documented in the scope doc.
+/// Produced by [`load_beam`] or [`parse_beam`] and consumed by `dreamvm-ir`.
 #[derive(Debug, Clone)]
 pub struct ModuleRepr {
     /// The module's name (atom-table index 1 per OTP convention).
@@ -75,9 +56,8 @@ pub struct ModuleRepr {
     pub functions: Vec<Function>,
     /// The `Type` chunk's format version, or `None` when the module carries no
     /// `Type` chunk. Passed verbatim from `erly-beam-disasm`; `dreamvm-ir`
-    /// consults it to decide whether to TRUST the compiler-proven operand types
-    /// for JIT guard/overflow elision (OTP trusts v3/v4, discards v2 wholesale).
-    /// An unknown/absent version degrades to no facts, never to wrong elision.
+    /// uses it when deciding whether compiler-proven operand types are safe to
+    /// consume. An absent version contributes no type facts.
     pub type_chunk_version: Option<u32>,
     /// Literal table from `LitT`; empty when the module has no literals.
     pub literals: Vec<Term>,
@@ -88,20 +68,8 @@ pub struct ModuleRepr {
     pub attributes: Option<Term>,
     /// Compile info from the `CInf` chunk; `None` when stripped.
     ///
-    /// Carries the OTP compile-time proplist (source, options, version,
-    /// time) that the compiler emits for every module. Consumed by
-    /// `erlang:get_module_info(M, compile)` -- the auto-generated
-    /// `module_info/{0,1}` bodies route there. The shape is the raw
-    /// `erly_etf::Term` from the chunk; `dreamvm-ir` lowering converts
-    /// it to `dreamvm_term::Term` at load time so the runtime can
-    /// return it verbatim without re-walking ETF on each call.
-    ///
-    /// Lifted from `ParsedBeam::compile_info()` (formerly deferred per
-    /// the loader scope doc) once a runtime consumer landed: BEAM-
-    /// compat for the compile key in `get_module_info` requires the
-    /// real chunk value, since an empty list is a possible-but-rare
-    /// real OTP answer and our empty-list placeholder was a silent
-    /// divergence on every other module.
+    /// This is the raw ETF term emitted by the compiler. IR lowering converts
+    /// it to the runtime term used by `erlang:get_module_info/2`.
     pub compile_info: Option<Term>,
     /// Module identity digest per `beam_lib:md5/1`.
     ///
@@ -153,10 +121,8 @@ pub enum LoaderError {
     /// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE`, which `beam_load.c` turns into
     /// the `PLEASE_RECOMPILE` load error. DREAM matches that rejection so
     /// the loader's accept/reject behaviour is identical to C BEAM's.
-    /// Reference: `erts/emulator/beam/beam_file.c` (`beamfile_read`,
-    /// lines ~1650-1656) and `erts/emulator/beam/beam_load.c`
-    /// (`BEAMFILE_READ_OBSOLETE_ATOM_TABLE` -> `PLEASE_RECOMPILE`, lines
-    /// ~52 and ~149-150), confirmed against the pinned OTP.
+    /// See `beamfile_read` in `erts/emulator/beam/beam_file.c` and the
+    /// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE` handling in `beam_load.c`.
     #[error(
         "please re-compile this module with a modern Erlang/OTP compiler \
          or update your Erlang/OTP version (obsolete latin-1 atom table; \
@@ -176,8 +142,12 @@ pub enum LoaderError {
 /// Load a `.beam` file from disk and produce a [`ModuleRepr`].
 ///
 /// Performs one synchronous `std::fs::read` then delegates to
-/// [`parse_beam`] for all further processing. Sans-io beyond the
-/// single read call.
+/// [`parse_beam`] for parsing.
+///
+/// # Errors
+///
+/// Returns [`LoaderError::Io`] when the file cannot be read. Parsing and
+/// validation errors are returned by [`parse_beam`].
 pub fn load_beam(path: impl AsRef<Path>) -> Result<ModuleRepr, LoaderError> {
     let bytes = std::fs::read(path)?;
     parse_beam(&bytes)
@@ -185,15 +155,19 @@ pub fn load_beam(path: impl AsRef<Path>) -> Result<ModuleRepr, LoaderError> {
 
 /// Parse a `.beam` from a byte slice and produce a [`ModuleRepr`].
 ///
-/// This is the core entry point; [`load_beam`] reads bytes from disk
-/// and calls this. Useful for tests and for callers that already hold
-/// bytes in memory (pre-loaded modules, network-fetched code, etc.).
+/// This is the core entry point for embedded modules and callers that already
+/// own the bytes. [`load_beam`] adds the filesystem read.
 ///
 /// All chunk decoding happens here. Required: an atom table
-/// (`AtU8`/`Atom`) plus `Code`, `ExpT`, `ImpT`, `StrT` -- the OTP
-/// mandatory set per `beam_lib:mandatory_chunks/0`, enforced by
-/// `ParsedBeam::parse`. Optional: `LocT`, `LitT`, `Line`, `Attr`,
-/// `CInf`.
+/// (`AtU8`/`Atom`) plus `Code`, `ExpT`, `ImpT`, and `StrT`, enforced by
+/// `ParsedBeam::parse`. DREAM rejects an obsolete `Atom`-only table after the
+/// container has been parsed. Optional chunks represented here include
+/// `LocT`, `LitT`, `Line`, `Attr`, `CInf`, `Type`, and `Recs`.
+///
+/// # Errors
+///
+/// Returns a [`LoaderError`] when the IFF container, a structural chunk, the
+/// instruction stream, or the native-record definitions are malformed.
 pub fn parse_beam(bytes: &[u8]) -> Result<ModuleRepr, LoaderError> {
     let beam = ParsedBeam::parse(bytes)?;
 
@@ -299,8 +273,6 @@ fn build_module_repr(beam: &ParsedBeam) -> Result<ModuleRepr, LoaderError> {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr as _;
-
     use super::*;
 
     // -----------------------------------------------------------------------
@@ -455,12 +427,35 @@ mod tests {
             "factorial carries module attributes; attributes must be Some"
         );
         // Every OTP-compiled module carries a CInf chunk. This is the field
-        // that backs `module_info(compile)`; an empty/absent compile_info was
-        // the silent divergence the field was lifted to fix.
+        // that backs `module_info(compile)`.
         assert!(
             module.compile_info.is_some(),
             "factorial carries a CInf chunk; compile_info must be Some"
         );
+    }
+
+    #[test]
+    fn native_records_fixture_decodes_record_definitions() {
+        let module = parse_beam(dreamvm_test_fixtures::fixture_bytes("native_records"))
+            .expect("native_records.beam must parse cleanly");
+
+        let names: Vec<_> = module
+            .records
+            .iter()
+            .map(|record| record.name.as_str())
+            .collect();
+        assert_eq!(names, ["point", "withdef", "pt3", "mand"]);
+        assert_eq!(
+            module
+                .records
+                .iter()
+                .map(|record| record.fields.len())
+                .sum::<usize>(),
+            11
+        );
+        assert!(!module.records[0].is_exported);
+        assert!(module.records[2].is_exported);
+        assert!(module.records[3].fields[0].default.is_none());
     }
 
     #[test]
@@ -511,8 +506,9 @@ mod tests {
 
     #[test]
     fn io_error_on_nonexistent_path_produces_io_error() {
-        let err = load_beam("/tmp/nonexistent-dream-test-file.beam")
-            .expect_err("nonexistent path must fail");
+        let missing = dreamvm_test_fixtures::fixture_path("factorial")
+            .with_file_name("dreamvm-loader-intentionally-missing.beam");
+        let err = load_beam(missing).expect_err("nonexistent path must fail");
         assert!(
             matches!(err, LoaderError::Io(_)),
             "expected Io error, got: {err}"
@@ -528,122 +524,6 @@ mod tests {
         let bytes = b"NOTB12345678";
         let fmt_err = parse_beam(bytes).unwrap_err();
         assert!(!fmt_err.to_string().is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // ModuleRegistry tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn registry_register_returns_none_on_first_insert() {
-        let mut reg = ModuleRegistry::new();
-        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        let module = parse_beam(bytes).unwrap();
-        let prev = reg.register(module);
-        assert!(
-            prev.is_none(),
-            "first register must return None (no previous entry)"
-        );
-    }
-
-    #[test]
-    fn registry_register_returns_previous_on_replace() {
-        let mut reg = ModuleRegistry::new();
-        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        let module1 = parse_beam(bytes).unwrap();
-        let module2 = parse_beam(bytes).unwrap();
-
-        reg.register(module1);
-        let prev = reg.register(module2);
-        assert!(
-            prev.is_some(),
-            "second register for same module must return Some(previous)"
-        );
-        assert_eq!(prev.unwrap().name.as_str(), "factorial");
-    }
-
-    #[test]
-    fn registry_lookup_returns_registered_module() {
-        let mut reg = ModuleRegistry::new();
-        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        let module = parse_beam(bytes).unwrap();
-        let name = module.name.clone();
-        reg.register(module);
-
-        let found = reg.lookup(&name);
-        assert!(found.is_some(), "lookup(factorial) must return Some");
-        assert_eq!(found.unwrap().name.as_str(), "factorial");
-    }
-
-    #[test]
-    fn registry_lookup_returns_none_for_unregistered() {
-        let reg = ModuleRegistry::new();
-        let name = erly_symbols::Atom::from_str("no_such_module").unwrap();
-        assert!(
-            reg.lookup(&name).is_none(),
-            "lookup of unregistered module must return None"
-        );
-    }
-
-    #[test]
-    fn registry_len_and_is_empty_track_registration() {
-        let mut reg = ModuleRegistry::new();
-        assert!(reg.is_empty());
-        assert_eq!(reg.len(), 0);
-
-        let factorial_bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        reg.register(parse_beam(factorial_bytes).unwrap());
-        assert!(!reg.is_empty());
-        assert_eq!(reg.len(), 1);
-
-        let arith_bytes = dreamvm_test_fixtures::fixture_bytes("arith");
-        reg.register(parse_beam(arith_bytes).unwrap());
-        assert_eq!(reg.len(), 2);
-    }
-
-    #[test]
-    fn registry_iter_is_deterministic_and_complete() {
-        let mut reg = ModuleRegistry::new();
-        for &name in dreamvm_test_fixtures::list_fixtures() {
-            let bytes = dreamvm_test_fixtures::fixture_bytes(name);
-            reg.register(parse_beam(bytes).unwrap());
-        }
-
-        // Collect two iterations; the order must be identical both times.
-        let run1: Vec<String> = reg.iter().map(|(a, _)| a.as_str().to_owned()).collect();
-        let run2: Vec<String> = reg.iter().map(|(a, _)| a.as_str().to_owned()).collect();
-        assert_eq!(run1, run2, "iter order must be deterministic across runs");
-
-        // The registry must register every fixture from `list_fixtures()`
-        // exactly once. Assert against the list length rather than a hardcoded
-        // count -- the magic number rotted and merge-conflicted on every
-        // fixture-adding chunk (A3/D1/B1). All fixture module names are
-        // distinct, so the registry size equals the fixture count; a dropped
-        // registration or a duplicate-name collision would make this fail.
-        assert_eq!(
-            run1.len(),
-            dreamvm_test_fixtures::list_fixtures().len(),
-            "registry must register every fixture from list_fixtures() exactly once",
-        );
-    }
-
-    #[test]
-    fn registry_lookup_two_distinct_modules_returns_correct_repr() {
-        let mut reg = ModuleRegistry::new();
-        let factorial_bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        let arith_bytes = dreamvm_test_fixtures::fixture_bytes("arith");
-
-        reg.register(parse_beam(factorial_bytes).unwrap());
-        reg.register(parse_beam(arith_bytes).unwrap());
-
-        let factorial_name = erly_symbols::Atom::from_str("factorial").unwrap();
-        let arith_name = erly_symbols::Atom::from_str("arith").unwrap();
-
-        assert_eq!(
-            reg.lookup(&factorial_name).unwrap().name.as_str(),
-            "factorial"
-        );
-        assert_eq!(reg.lookup(&arith_name).unwrap().name.as_str(), "arith");
     }
 
     // -----------------------------------------------------------------------

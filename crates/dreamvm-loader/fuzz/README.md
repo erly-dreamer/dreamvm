@@ -2,13 +2,14 @@
 
 ## Purpose
 
-Enforces the resilience.md guarantee for the loader tier:
+Enforces the loader-tier guarantee in the
+[resilience guide](../../../docs/stewardship/resilience.md):
 
 > A malformed `.beam` file produces `Err(LoaderError::...)`, not a panic.
 > The caller decides whether to abort, log, or surface the error.
 
 Any input that causes `parse_beam` to panic rather than return `Err` is a
-P1 bug. This fuzz target catches those before they reach production.
+loader bug. This target makes those failures reproducible.
 
 ## Entry point
 
@@ -31,7 +32,7 @@ cargo-fuzz requires nightly Rust. This crate is excluded from the main
 workspace (`[workspace] exclude` in the root `Cargo.toml`) to prevent
 `cargo build --workspace` on stable from attempting to compile it.
 
-```
+```bash
 # From the repo root:
 cargo +nightly fuzz run load_bytes \
     -- \
@@ -40,19 +41,19 @@ cargo +nightly fuzz run load_bytes \
 
 Or from `crates/dreamvm-loader/fuzz/`:
 
-```
+```bash
 cargo +nightly fuzz run load_bytes
 ```
 
 To list all fuzz targets:
 
-```
+```bash
 cargo +nightly fuzz list
 ```
 
 To minimise a crashing input found by the fuzzer:
 
-```
+```bash
 cargo +nightly fuzz tmin load_bytes <path-to-artifact>
 ```
 
