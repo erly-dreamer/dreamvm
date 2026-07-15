@@ -1,11 +1,10 @@
 //! Signal dispatch: link/monitor/exit signal handling.
 //!
-//! This module implements the BEAM-faithful exit signal and DOWN message
-//! delivery semantics. At v0.2, signal dispatch is synchronous (applied
-//! immediately at the call site). The full OTP signal queue (a separate
-//! FIFO drained at receive boundaries with preemption semantics from
-//! `erl_proc_sig_queue.c::handle_exit_signal`) is deferred to v0.3+
-//! when the scheduler infrastructure can drive the drain loop.
+//! This module implements the low-level state transitions and message shapes
+//! used when DREAM drains typed process signals. Ordinary signals and messages
+//! live together in [`crate::Inbox`] and are consumed in arrival order. The
+//! helpers here operate synchronously once the owning scheduler has selected a
+//! signal for delivery.
 //!
 //! # BEAM-compat citation
 //!
@@ -259,16 +258,13 @@ pub enum ExitDelivery {
 // SignalDispatch
 // ---------------------------------------------------------------------------
 
-/// Synchronous signal dispatch operations.
+/// Low-level signal state transitions and message construction.
 ///
-/// At v0.2, signal dispatch is synchronous: operations apply immediately
-/// to the affected `Process` structs rather than queuing signals for later
-/// delivery. The `ProcessTable` in `table.rs` drives the multi-process
-/// operations (spawn, link, exit propagation) by holding all process structs
-/// together.
-///
-/// The methods here are free functions that operate on `Process` references
-/// directly, making them testable without a full process table.
+/// These functions apply an already-routed operation to process records. Normal
+/// delivery first queues a typed signal in the receiver's [`crate::Inbox`]; the
+/// owning scheduler later calls these helpers while draining it. Operations
+/// that already hold both local records, such as table-local link setup, may use
+/// the two-process helpers directly.
 pub struct SignalDispatch;
 
 impl SignalDispatch {
@@ -283,9 +279,9 @@ impl SignalDispatch {
     /// - Double-link is idempotent (linking the same two processes twice
     ///   produces one entry, not two).
     ///
-    /// OTP citation: `erl_process.c::erts_link_create` -- the link is recorded
-    /// on both sides atomically. At v0.2 (no concurrency between processes)
-    /// we insert into both link sets directly.
+    /// OTP citation: `erl_process.c::erts_link_create` records the link on both
+    /// sides atomically. The caller must hold mutable access to both local
+    /// records before using this helper.
     pub fn link(a: &mut Process, b: &mut Process) {
         let a_pid = a.canonical_pid().clone();
         let b_pid = b.canonical_pid().clone();
@@ -413,16 +409,14 @@ impl SignalDispatch {
     /// Enqueue a message into `target`'s mailbox (no seq_trace token).
     ///
     /// Used for system-generated messages (EXIT, DOWN, nodeup, io replies, etc.)
-    /// that do not participate in seq_trace propagation. The token slot is
-    /// always `None` so the positional invariant between `mailbox` and
-    /// `mailbox_tokens` is preserved.
+    /// that do not participate in seq_trace propagation. The inbox entry carries
+    /// the preserve-token classification beside the message.
     ///
     /// User-facing `!` sends go through `ProcessTable::deliver_send` which uses
     /// `send_with_token` and propagates the sender's seq_trace token.
     ///
-    /// The message is deep-cloned if necessary; at v0.2 `Term` is an owned
-    /// tree so the clone is implicit (the caller moves or clones the `Term`).
-    /// Cross-process memory isolation is maintained by the Rust ownership model.
+    /// The caller transfers an owned term. Routing paths that cross process-heap
+    /// or scheduler ownership must detach it before calling the resident helper.
     pub fn send(target: &mut Process, msg: Term) {
         target.push_with_token(msg, None);
     }
@@ -691,7 +685,7 @@ impl SignalDispatch {
     ///
     /// Runs a full GC on the heap (to minimum footprint) and sets status to
     /// `Hibernated`. The process will be woken (status -> `Runnable`) when
-    /// a message arrives. The MFA to resume at is a scheduler concern (B2).
+    /// a message arrives. The MFA to resume at is a scheduler concern.
     ///
     /// ## GC roots: resume args must be passed in
     ///
@@ -701,7 +695,7 @@ impl SignalDispatch {
     /// them causes the GC to collect the resume args, corrupting the resume
     /// context.
     ///
-    /// The caller (the BIF dispatch path, or the scheduler at B2) must
+    /// The caller must
     /// extract the three argument terms from the interpreter's X-registers
     /// (`arg_reg[0]` = Module, `arg_reg[1]` = Function, `arg_reg[2]` =
     /// Args) and pass them here as `resume_args`. Callsites without a real
@@ -719,9 +713,10 @@ impl SignalDispatch {
         // (Module, Function, Args) allocated on the heap survive the
         // full-sweep GC.  Without this, any heap-allocated arg terms
         // (atoms, lists, tuples) would be collected and the resume context
-        // would be corrupted -- the latent bug identified in the B2 review.
+        // would be corrupted.
         //
-        // Hook: ForceCloseResourceDropHook -- wired at B2 (dreamvm-rust-process).
+        // ForceCloseResourceDropHook closes resources that are not retained by
+        // the resume roots.
         // Calls `ResourceRef::close()` on any `Repr::Resource` term NOT
         // reachable from resume_args (i.e. resources not needed for the
         // resume call) during hibernate's full-sweep GC.
@@ -761,22 +756,11 @@ pub(crate) fn flush_down_message(proc: &mut Process, target_ref: &ErlRef) {
 
 /// Cached `AtomIndex` for the atom `"DOWN"`.
 ///
-/// # v0.2 design note (option b)
-///
-/// `is_down_for_ref` has no `&AtomTable` parameter, and adding one to the
-/// public `SignalDispatch::demonitor` signature would be an API-invasive
-/// change (option a). Instead we cache the `AtomIndex` on first use by
-/// interning `"DOWN"` in a throw-away table.
-///
 /// This is safe because `AtomIndex` equality is defined on the canonical
 /// `erly_symbols::Atom`, not on the packed bits (table index, generation).
 /// Any two `AtomTable` instances that intern `"DOWN"` produce `AtomIndex`
 /// values that compare equal, so the cached index correctly identifies
 /// `"DOWN"` atoms in messages built by any live table in the process.
-///
-/// Migration path: when the v0.3 signal queue lands and `flush_down_message`
-/// gains a `&AtomTable` parameter as part of option (a), this static can be
-/// removed and replaced with a direct `atom_table.intern("DOWN")` call.
 static DOWN_ATOM_IDX: OnceLock<AtomIndex> = OnceLock::new();
 
 /// Return the cached `AtomIndex` for `"DOWN"`, initializing it on first call.
@@ -790,10 +774,8 @@ fn down_atom_index() -> &'static AtomIndex {
 /// Check if `term` is a `{'DOWN', Ref, process, _, _}` tuple with the
 /// given ref and with `'DOWN'` as the first element atom.
 ///
-/// Previously matched any atom-tagged 5-tuple; now verifies the first
-/// element is specifically the atom `'DOWN'`. Without this check, any
-/// 5-tuple whose second element is the target ref would be flushed --
-/// a latent bug once v0.3+ introduces other 5-tuple signal shapes.
+/// Both the tuple arity and the `'DOWN'` tag are part of the match; another
+/// five-tuple containing the same reference must remain in the inbox.
 fn is_down_for_ref(term: &Term, target_ref: &Ref) -> bool {
     if let ReprView::Tuple(elems) = term.view()
         && elems.len() == 5
@@ -1464,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    fn process_flag_priority_accepted_without_effect() {
+    fn process_flag_priority_round_trips_previous_value() {
         let mut p = make_process();
         let prev = SignalDispatch::process_flag_priority(&mut p, ProcessPriority::High);
         assert_eq!(prev, ProcessPriority::Normal);

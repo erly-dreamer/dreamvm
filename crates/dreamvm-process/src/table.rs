@@ -1,17 +1,16 @@
-//! `ProcessTable` -- the in-VM process registry and lifecycle coordinator.
+//! Per-scheduler process storage and lifecycle coordination.
 //!
-//! Owns all `Process` instances for the current node and coordinates multi-
-//! process operations (spawn, exit propagation, link/monitor dispatch). At
-//! v0.2, processes run on a single scheduler thread; the table uses a
-//! `HashMap` with no concurrency protection. The concurrent multi-pool
-//! variant (with `Arc<Mutex<...>>` or a sharded design) lands at v0.3+
-//! alongside `dreamvm-distribution`.
+//! A `ProcessTable` owns the [`Process`] records resident on one scheduler. The
+//! owning scheduler mutates it through `&mut`; sibling tables communicate by
+//! staging typed effects rather than sharing mutable process records. Tables in
+//! one VM share the pid generator, name and alias registries, live-pid view,
+//! spawn defaults, and inbox directory.
 //!
 //! # Spawn coordination
 //!
-//! `spawn` allocates a PID, constructs a `Process`, inserts it into the table,
-//! and returns the PID. The scheduler (B2) polls the table for `Runnable`
-//! processes to run.
+//! Spawn allocates a pid, constructs a process, publishes its shared registry
+//! entries, and returns the pid to the scheduler for task creation and run-queue
+//! placement.
 //!
 //! # Exit propagation
 //!
@@ -22,12 +21,12 @@
 //!    `SignalDispatch::deliver_exit_signal`).
 //! 3. For each monitor-in entry: deliver `{'DOWN', Ref, process, Pid, Reason}`
 //!    to the observer's mailbox.
-//! 4. Unregister any name held by the dying process (BEAM: the name is freed
+//! 4. Unregister any name and aliases held by the dying process (BEAM: the name is freed
 //!    when the owning process exits; OTP `register.c::erts_unregister_name`
 //!    clears `proc->common.u.alive.reg` on process cleanup).
 //! 5. Mark the process as `Exited` and remove it from the table.
 //!
-//! # Local name registry
+//! # Registered names
 //!
 //! The local name registry (`name_to_id` / `id_to_name`) is the
 //! `erlang:register/2` / `erlang:whereis/1` registry -- entirely separate
@@ -39,8 +38,8 @@
 //!   `erlang:whereis/1`, `erlang:unregister/1`, and `erlang:registered/0`.
 //!   BEAM semantics per OTP `erts/emulator/beam/register.c`, whose
 //!   `erts_register_name` accepts an internal pid OR an internal port.
-//! - Distributed registry (`dreamvm-node::reg_names`): maps atom names to
-//!   PIDs for REG_SEND routing at the distribution layer (v0.3+ C1 chunk).
+//! - Distribution routing maps remote registered names at the node and
+//!   connection layers.
 //!
 //! OTP invariant: a name may be held by at most one live target, and a
 //! target may hold at most one registered name at a time (enforced via the
@@ -1264,10 +1263,11 @@ struct PendingWorkIndex {
     traps: PendingPidIndex,
 }
 
-/// The process registry for a single DREAM node.
+/// The process registry and lifecycle coordinator for one scheduler.
 ///
-/// Keyed by the canonical `erly_symbols::Pid` (the globally-unique identifier).
-/// The `PidGenerator` issues new PIDs monotonically.
+/// Resident records are keyed by a packed local pid key. Node-wide identity and
+/// registries are shared explicitly with sibling tables; the process records
+/// themselves remain owned by this table until exit or migration.
 pub struct ProcessTable {
     /// All live processes, keyed by a packed local-pid `u64` (see [`LocalPidMap`]).
     processes: LocalPidMap,
@@ -1305,10 +1305,7 @@ pub struct ProcessTable {
     spawn_defaults: Arc<SpawnDefaultsStore>,
     /// Pending wakeups accumulated by process BIF shims and monitor notifications.
     ///
-    /// Both signal-triggered wakeups (exit/DOWN signals from BIF shims) and
-    /// message-arrival wakeups share this buffer. The name `pending_signal_wakeups`
-    /// was misleading after v0.3 C2 reused it for message wakeups; renamed to
-    /// `pending_wakeups` (post-mortem #6).
+    /// Signal-triggered and message-arrival wakeups share this buffer.
     ///
     /// Process BIF shims (the `ProcessBifFn` function pointers in
     /// `dreamvm-bif-erlang`) cannot accept a `&mut Vec<ErlPid>` directly

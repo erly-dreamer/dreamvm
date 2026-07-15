@@ -1,84 +1,21 @@
 //! Typed process signals and their drain decision tables.
 //!
-//! # What this module is
+//! BEAM distinguishes opaque messages from typed control operations such as
+//! links, monitors, exits, and group-leader changes. [`Signal`] represents those
+//! operations until the receiving process drains them. The per-process
+//! [`crate::Inbox`] holds ordinary signals and messages in one arrival-ordered
+//! stream, so a signal that becomes an `EXIT` or `DOWN` message keeps its
+//! original position.
 //!
-//! OTP-faithful typed signals. BEAM distinguishes *messages* (opaque `Term`
-//! values delivered to the message queue by the `receive` expression) from
-//! *signals* (typed control operations the VM processes preemptively at receive
-//! boundaries before scanning for messages). This module defines the `Signal`
-//! enum, the message constructors (`down_message*`), and the shared drain
-//! decision tables (`pending_fatal_exit_over`, `has_pending_observable_exit_over`,
-//! `has_pending_trap_interrupt_exit_over`, `is_high_priority`). The per-process
-//! queue that holds signals interleaved with messages in arrival order is the
-//! unified [`crate::inbox::Inbox`].
+//! A direct untrappable `kill` is the exception: `is_high_priority` places it in
+//! the inbox's small priority lane so it can preempt ordinary work. The other
+//! decision helpers in this module classify fatal and observable exits without
+//! owning a second queue.
 //!
-//! # OTP signal taxonomy (cite `erl_proc_sig_queue.h`)
-//!
-//! The C BEAM signal queue handles the following signal ops
-//! (`ERTS_SIG_Q_OP_*` constants, `erl_proc_sig_queue.h:176`):
-//!
-//! ```c
-//! #define ERTS_SIG_Q_OP_EXIT              0  /* exit/2 BIF */
-//! #define ERTS_SIG_Q_OP_EXIT_LINKED       1  /* linked-process exit */
-//! #define ERTS_SIG_Q_OP_MONITOR_DOWN      2
-//! #define ERTS_SIG_Q_OP_MONITOR           3
-//! #define ERTS_SIG_Q_OP_DEMONITOR         4
-//! #define ERTS_SIG_Q_OP_LINK              5
-//! #define ERTS_SIG_Q_OP_UNLINK            6
-//! ```
-//!
-//! DREAM v0.3 implements the subset needed for process-BIF correctness
-//! and gen_server / supervisor acceptance (F1, G1). The distributed
-//! variants (`ERTS_SIG_Q_TYPE_DIST_LINK`, cross-node EXIT/DOWN) are
-//! deferred to C2 (`dreamvm-node`).
-//!
-//! # Conversion rules (OTP citations)
-//!
-//! These rules are applied by `dreamvm-interp` when it drains the signal
-//! queue at `LoopRec` boundaries:
-//!
-//! | Signal         | trap_exit | Outcome                                          | OTP cite                   |
-//! |----------------|-----------|--------------------------------------------------|----------------------------|
-//! | `Exit` (kill)  | any       | process dies with reason `killed`                | `handle_exit_signal` ln 4741 |
-//! | `Exit` normal  | false     | silently consumed                                | `handle_exit_signal` ln 4741 |
-//! | `Exit` normal  | true      | `{'EXIT', From, normal}` into mailbox            | `erl_proc_sig_queue.c:1762` |
-//! | `Exit` abnormal| false     | process dies with `reason`                       | `handle_exit_signal` ln 4741 |
-//! | `Exit` abnormal| true      | `{'EXIT', From, Reason}` into mailbox            | `erl_proc_sig_queue.c:1762` |
-//! | `Down`         | n/a       | `{'DOWN', Ref, process, Pid, Reason}` into mailbox | `erl_proc_sig_queue.c:1767` |
-//! | `Monitor`      | n/a       | record incoming monitor in `monitors_in`         | `erts_proc_sig_send_monitor` |
-//! | `Link`         | n/a       | insert `from` into `links`                       | `erts_link_tree_insert`      |
-//! | `Unlink`       | n/a       | remove `from` from `links`                       | `erts_link_tree_delete`      |
-//!
-//! # Signal priority (v0.6-IN)
-//!
-//! The unified `Inbox` keeps kill-signal priority with a SEPARATE small queue
-//! (`is_high_priority` routes into it):
-//!
-//! 1. **High-priority**: direct kill signals
-//!    (`Signal::Exit { reason: Kill, link_exit: false }`). Drained before any
-//!    arrival-ordered entry -- a direct `kill` legitimately preempts queued
-//!    normal signals AND messages in OTP.
-//! 2. **Arrival-ordered inbox**: all other signals interleaved with messages
-//!    in arrival order.
-//!
-//! OTP reference: the ALTACT signal queue in OTP 27+ is the production
-//! mechanism; DREAM uses the simpler model which has the same observable
-//! kill-priority semantics without the full ALTACT infrastructure.
-//!
-//! # v0.3 scope
-//!
-//! The queue is single-threaded at v0.3; concurrent outer queue is a v0.5+
-//! concern when `dreamvm-sched` gains multiple OS threads.
-//!
-//! # E.9 audit: signal producer / consumer coverage
-//!
-//! | Signal    | Producer (sender side)                                   | Consumer (receiver side)                          | trap_exit-sensitive |
-//! |-----------|----------------------------------------------------------|---------------------------------------------------|---------------------|
-//! | `Exit`    | `exit/2` (`do_exit_2`); link death (`ProcessTable::exit_process`); dead-target `noproc` (`bif_link`) | interp drain -> `deliver_exit_signal`: kill / `{'EXIT',From,R}` / ignore | YES (kill bypasses) |
-//! | `Down`    | `ProcessTable::exit_process` (v0.6 signal-queue path)    | interp drain: convert to mailbox message          | no (always a message) |
-//! | `Monitor` | `monitor/2` (`bif_monitor_2`) into the target's queue    | interp drain: record observer in `monitors_in`    | no                  |
-//! | `Link`    | `link/1` (`bif_link`) into the target's queue            | interp drain: insert linker into `links`          | no                  |
-//! | `Unlink`  | `unlink/1` (`bif_unlink`) into the target's queue         | interp drain: remove unlinker from `links`        | no                  |
+//! Signal shapes and conversion rules follow
+//! `erts/emulator/beam/erl_proc_sig_queue.{h,c}`. Distributed producers route
+//! the same typed values through scheduler and process-table seams; the network
+//! transport remains above this crate.
 
 use dreamvm_term::{AtomIndex, Pid, Ref, Term};
 use erly_symbols::Ref as ErlRef;
@@ -128,9 +65,9 @@ impl MonitorObject {
 /// `erts_internal:request_system_task/3,4` and dispatched by the C BEAM's
 /// `handle_rpc_request` function in `erl_proc_sig_queue.c`.
 ///
-/// v0.6 note: all variants are stubbed; the handler delivers `{RequestId, ok}`
-/// to the requester without performing the real work. Real wiring is a
-/// follow-up per the task #116 design note.
+/// The current interpreter handler acknowledges these requests without
+/// performing the requested work. Callers must not treat the variants as proof
+/// that system-task behavior is complete.
 ///
 /// OTP source: `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`;
 /// request tuple shapes from `erts/preloaded/src/erts_internal.erl`.
@@ -350,9 +287,8 @@ pub enum Signal {
     /// performs the requested action (or a stub) and delivers the reply tuple
     /// `{RequestId, ok}` to the requester's mailbox.
     ///
-    /// v0.6 placeholder: the handler stubs all tasks to `ok` and delivers the
-    /// reply immediately without performing the real work. Real action wiring is
-    /// a follow-up task.
+    /// The current handler replies successfully without performing the task.
+    /// This is a known compatibility gap.
     ///
     /// OTP source: `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`;
     /// `erts/preloaded/src/erts_internal.erl` `request_system_task/3,4`.

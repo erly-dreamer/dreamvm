@@ -2,15 +2,15 @@
 //!
 //! Holds all BEAM-observable process state except for the interpreter's
 //! execution registers (those live in `dreamvm_interp::ProcessImpl<P>`).
-//! The scheduler (`dreamvm-sched`, B2) composes both in each per-process slot.
+//! The scheduler composes the lifecycle record here with that execution state.
 //!
 //! # Field notes
 //!
 //! - `pid`: identity via `dreamvm_term::Pid` (wraps `erly_symbols::Pid`, ADR 0004).
 //! - `parent`: the spawning process; `None` for the first process.
 //! - `heap`: per-process generational heap from `dreamvm-gc`.
-//! - `mailbox`: per-process FIFO with BEAM selective-receive semantics.
-//! - `links`: bidirectional link set. Only local PIDs at v0.2.
+//! - `inbox`: arrival-ordered messages and typed process signals.
+//! - `links`: bidirectional local and distributed links.
 //! - `monitors_out`: monitors *this process* placed on other processes.
 //!   Key: `erly_symbols::Ref` (the monitor ref); Value: target PID.
 //! - `monitors_in`: monitors other processes placed *on this process*.
@@ -39,12 +39,12 @@ use crate::inbox::Inbox;
 use crate::signal_queue::Signal;
 
 // ---------------------------------------------------------------------------
-// MailboxAwaitState -- the native selective-receive park state (v0.8 A5)
+// MailboxAwaitState -- the native selective-receive park state
 // ---------------------------------------------------------------------------
 
 /// The per-process state a native selective receive
 /// (`NativeOutcome::AwaitMailbox`) parks on, installed on
-/// [`Process::mailbox_await`] (v0.8 A5).
+/// [`Process::mailbox_await`].
 ///
 /// The `watermark` lives HERE, outside the [`Inbox`], on purpose: the inbox's
 /// `remove_entry` shift-adjusts the selective-receive `save_ptr` when it removes
@@ -79,7 +79,7 @@ pub struct MailboxAwaitState {
 }
 
 /// The outcome of one mailbox-await resolution scan
-/// ([`Process::resolve_mailbox_await`], v0.8 A5).
+/// ([`Process::resolve_mailbox_await`]).
 #[derive(Debug)]
 pub enum MailboxAwaitResolution {
     /// A watched message matched and was removed from the inbox. `reply` is the
@@ -663,22 +663,13 @@ pub enum ProcessStatus {
     /// terminates a trap-parked process (the kill path sets `Exiting`
     /// unconditionally), and exit cleanup cancels the dangling trap.
     TrapWaiting,
-    /// Parked inside a higher-order BIF continuation (#54): the closure body
-    /// called `receive`, yielded its reduction budget, or trapped on an async
-    /// I/O BIF. The HO BIF's iteration state is in the top of
-    /// `Process.pending_apply_fun`.
+    /// Reserved lifecycle state for parking inside a higher-order BIF
+    /// continuation.
     ///
-    /// Wake semantics depend on the top entry's `wait_signal`:
-    /// - `Receive` / `ReceiveTimeout`: same as `Waiting` (any message wakes).
-    /// - `Yielded`: re-enqueue immediately (no park; same as reduction yield).
-    /// - `AsyncTrap`: same as `TrapWaiting` (only the trap future wakes it).
-    ///
-    /// An arriving message is always delivered to the mailbox regardless of
-    /// which sub-state the process is in. The scheduler distinguishes via the
-    /// `wait_signal` field rather than by introducing four sub-statuses.
-    ///
-    /// Invariant: `!pending_apply_fun.is_empty()` whenever status is this
-    /// variant. The scheduler sets this status after installing the continuation.
+    /// The current continuation path installs `Process::pending_apply_fun` and
+    /// re-enqueues the process as `Runnable`; it does not assign this status.
+    /// Before this variant becomes active, wake eligibility must distinguish
+    /// mailbox, reduction-yield, and asynchronous-trap waits.
     ApplyFunWaiting,
     /// Suspended via `erlang:hibernate/3`. Heap is at minimum footprint;
     /// process wakes when a message matching the MFA arrives.
@@ -909,10 +900,8 @@ pub struct ProcessFlags {
 
     /// Minimum heap size in term slots (BEAM `min_heap_size` process flag).
     ///
-    /// At v0.2 this sets `ProcessHeap`'s initial capacity but is not enforced
-    /// as a live-heap floor post-GC (that enforcement is a GC policy detail
-    /// deferred to the `gc_with_need` API, see the Open Questions in
-    /// `docs/crates/dreamvm-gc.md`).
+    /// This sets the initial heap capacity but is not yet enforced as a
+    /// continuing live-heap floor after garbage collection.
     pub min_heap_size: usize,
 
     /// Process priority (`low | normal | high | max`).
@@ -927,12 +916,8 @@ pub struct ProcessFlags {
 
     /// `process_flag(async_dist, Bool)` per-process flag (OTP 26+).
     ///
-    /// Per-process async distribution sends. DREAM's distribution layer
-    /// at v0.5 does not differentiate sync vs async sends; the flag is
-    /// tracked here so `process_flag(async_dist, _)` returns the honest
-    /// prior value rather than a hardcoded `false`. Consumers that
-    /// toggle the flag and read back to decide between "first" and
-    /// "already set" now get the right answer.
+    /// DREAM stores and reports this value, but distribution does not yet alter
+    /// send behavior when it is enabled.
     ///
     /// OTP source: `erl_process.h::F_ASYNC_DIST` (`1 << 28`),
     /// `bif.c::process_flag_2` `am_async_dist` arm.
@@ -940,9 +925,8 @@ pub struct ProcessFlags {
 
     /// `process_flag(sensitive, Bool)` per-process flag.
     ///
-    /// Debugging-tracer suppression. DREAM has no tracer to suppress;
-    /// the flag is tracked solely for honest read-back semantics. Same
-    /// architectural rationale as `async_dist`.
+    /// DREAM stores and reports this value, but does not yet suppress tracing
+    /// for sensitive processes.
     ///
     /// OTP source: `erl_process.h::F_SENSITIVE`,
     /// `bif.c::process_flag_2` `am_sensitive` arm.
@@ -1583,13 +1567,11 @@ impl MsgToken {
         }
     }
 
-    /// Consume the token, yielding the installable tuple as a boxed value (the
-    /// shape the cross-scheduler staging buffer holds) or `None` for the two
-    /// nullary states. The `Nil` (reset) state collapses to `None` here -- the
-    /// cross-scheduler staging path carries only the installable subset, so a
-    /// user-send reset staged to a sibling scheduler at `N > 1` is delivered as
-    /// PRESERVE rather than RESET (the pre-existing cross-scheduler token-fidelity
-    /// gap; the resident `N = 1` path is exact).
+    /// Consume the token and return only an installable tuple.
+    ///
+    /// This is a deliberately lossy projection: both `Undefined` and `Nil`
+    /// become `None`. Cross-scheduler routing must use [`Self::into_staged`]
+    /// instead, which preserves all three states.
     pub fn into_installable_boxed(self) -> Option<Box<SeqTraceToken>> {
         match self {
             MsgToken::Token(t) => Some(t),
@@ -1738,9 +1720,8 @@ impl ProcessFlags {
 
 /// BEAM process priority levels.
 ///
-/// Accepted by `process_flag(priority, ...)`. At v0.2 all priorities behave
-/// identically (no multi-queue scheduler). The variant set matches BEAM's
-/// four-level priority model.
+/// Accepted by `process_flag(priority, ...)` and used by the scheduler's
+/// four-level priority queues.
 ///
 /// OTP citation: `erl_process.h` -- `PRIORITY_MAX`, `PRIORITY_HIGH`,
 /// `PRIORITY_NORMAL`, `PRIORITY_LOW`.
@@ -1762,9 +1743,8 @@ pub enum ProcessPriority {
 
 /// Options for `Process::spawn` / `Process::spawn_link`.
 ///
-/// `min_heap_size` and `priority` both take effect at spawn -- `priority`
-/// places the child at its run-queue lane directly. Future options (pool
-/// affinity, sandbox policy, tenant tag) land at later milestones.
+/// `min_heap_size` and `priority` both take effect at spawn; priority places the
+/// child directly in its corresponding run-queue lane.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOpts {
     /// Override the initial heap capacity. Defaults to `INITIAL_HEAP_SIZE`
@@ -2776,7 +2756,7 @@ pub struct Process {
     pub trap_wants_mailbox: bool,
 
     /// The native selective-receive (`NativeOutcome::AwaitMailbox`) state this
-    /// process is parked on, or `None` (v0.8 A5).
+    /// process is parked on, or `None`.
     ///
     /// `Some` iff the process parked `TrapWaiting` with `trap_wants_mailbox`
     /// set after a native body returned `NativeOutcome::AwaitMailbox`. It carries
@@ -2796,10 +2776,9 @@ pub struct Process {
     /// `process_hot_record_stays_compact` guard).
     pub mailbox_await: Option<Box<MailboxAwaitState>>,
 
-    /// In-flight higher-order BIF continuation stack (#54, #135).
+    /// In-flight higher-order BIF continuation stack.
     ///
-    /// Non-empty iff `status == ProcessStatus::ApplyFunWaiting`. The ACTIVE
-    /// (innermost) continuation is at the TOP of the stack (last element);
+    /// The active (innermost) continuation is at the top of the stack (last element);
     /// outer continuations wait below it. Each entry is pushed when a BIF
     /// returns `NativeOutcome::ApplyFunCall { cont }` and popped when the closure
     /// returns via `APPLY_FUN_RETURN_SENTINEL`.
@@ -2809,13 +2788,12 @@ pub struct Process {
     /// F1's body itself calls `ets:foldl` -- each call pushes a new entry and
     /// pops it when its closure returns.
     ///
-    /// Invariant: at most one of `pending_trap` and the TOP of
+    /// At most one of `pending_trap` and the top of
     /// `pending_apply_fun` drives the scheduler's park state at any time. When
     /// both are active (a closure called an async I/O BIF, so its
     /// `WaitSignal::AsyncTrap` field mirrors `pending_trap`), `pending_trap`
-    /// represents the INNER, closer-to-running layer; it is polled first. See
-    /// `WaitSignal` and the Q5 audit note in
-    /// `docs/process/apply-fun-trap-substrate-design.md`.
+    /// represents the inner, closer-to-running layer and is polled first. See
+    /// [`WaitSignal`].
     pub pending_apply_fun: Vec<PendingApplyFun>,
 
     // `rand_state` (per-process PRNG state for `rand:*`) lives on
@@ -2973,7 +2951,7 @@ impl Process {
     }
 
     /// Resolve this process's native selective-receive
-    /// ([`Self::mailbox_await`]) at slot entry (v0.8 A5).
+    /// ([`Self::mailbox_await`]) at slot entry.
     ///
     /// Returns `None` when no await is installed. Otherwise folds any staged
     /// cross-scheduler arrivals and scans the inbox from the await's watermark

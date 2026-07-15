@@ -1,53 +1,17 @@
-//! Node-global process-alias table (`erlang:alias/0,1`, the OTP 24+ alias-ref
-//! send target, and the `[alias|Ref]` reply tag).
+//! VM-wide process aliases and native completion aliases.
 //!
-//! # Why this is node-global, not per-scheduler
+//! A BEAM process alias is a reference that resolves to one owning process
+//! regardless of which scheduler handles the send. Sibling
+//! [`crate::ProcessTable`] values therefore share one [`AliasRegistry`]; an alias
+//! cannot be resolved correctly by consulting only the receiver table's local
+//! process records.
 //!
-//! In BEAM a process alias is a `reference()` that resolves to a single owning
-//! process for the whole node. A message sent to an alias ref
-//! (`AliasRef ! Msg`, `erlang:send(AliasRef, Msg)`, or the OTP `gen` reply tag
-//! `[alias|Ref]`) is delivered to that owner's mailbox regardless of which
-//! scheduler thread the sender runs on. The alias->owner mapping is a node-wide
-//! structure (`erts/emulator/beam/erl_proc_sig_queue.c` alias handling), exactly
-//! like the registered-name table.
-//!
-//! DREAM runs N scheduler threads, each owning its own [`crate::ProcessTable`].
-//! The alias table must NOT be split that way: an alias created by a process
-//! homed on scheduler A must resolve from a send running on scheduler B. Unlike a
-//! pid (whose home scheduler is encoded in the pid, so `op_send` / exit / link /
-//! monitor route cross-scheduler), an alias ref carries no home encoding -- the
-//! table itself must be shared so any scheduler can resolve it to the owner pid,
-//! then route the message to that pid's home (the chunk-5d cross-scheduler send
-//! seam).
-//!
-//! This is the K-A chunk 5e bug: Elixir's `Task.async` replies to an ALIAS (the
-//! `Task` `ref` field is `:erlang.alias(pid)`), so `send(alias, {ref, result})`
-//! from a stolen task on a sibling scheduler resolved the alias against the
-//! sibling's EMPTY per-scheduler table -> the reply was silently dropped and
-//! `Task.await` saw only the monitor `DOWN` -> `(EXIT) normal`, crashing
-//! `mix compile`'s parallel protocol consolidation at N>1.
-//!
-//! The fix mirrors the chunk-5c name registry: one shared
-//! [`SharedAliasRegistry`] behind an `Arc<RwLock<_>>`, installed into every
-//! sibling `ProcessTable` at construction, exactly as the siblings already share
-//! the `Arc<PidGenerator>`, `Arc<AtomTable>`, and the node-global name registry.
-//! At N=1 the single table keeps its own registry and behaviour is byte-identical.
-//!
-//! # Two kinds of alias target (v0.8 R1)
-//!
-//! A ref usually aliases a *process*: the value is a [`ErlPid`], and a send
-//! resolves to that pid and enqueues into its mailbox (the BEAM path above). The
-//! v0.8 native boundary adds a second kind -- a *channel* alias, whose value is a
-//! [`CompletionSender`] wired to an off-VM caller's reply channel. A Rust
-//! `call`/`eval` registers a channel alias so the reply term flows back to the
-//! waiting caller instead of a process mailbox; the send resolves it, hands the
-//! (off-heap) reply term to the channel, and unregisters the alias in one step,
-//! so a late second reply resolves to nothing and drops -- the same silent-drop
-//! hygiene BEAM applies to a deactivated reply tag. Channel aliases are never
-//! BEAM-visible: no BEAM code mints or observes one, so pure-BEAM alias semantics
-//! are unchanged. See the "Native selective receive" section of
-//! `docs/design/native-boundary-substrate.md` for the reply path that consumes
-//! these aliases.
+//! Most aliases target an [`ErlPid`] and follow BEAM's `erlang:alias/0,1` and
+//! `[alias|Ref]` semantics. The native boundary also uses one-shot channel
+//! aliases to route an off-VM `call` or `eval` reply. Resolving a channel alias
+//! consumes it and hands an off-heap term to [`CompletionSender`]. Channel
+//! aliases are not visible to BEAM code, so they do not change ordinary alias
+//! behavior.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -69,7 +33,7 @@ pub fn new_shared() -> SharedAliasRegistry {
     Arc::new(RwLock::new(AliasRegistry::default()))
 }
 
-/// A one-shot, non-blocking sender for an off-VM reply term (v0.8 R1).
+/// A one-shot, non-blocking sender for an off-VM reply term.
 ///
 /// The off-VM `call`/`eval` path registers a [`AliasTarget::Channel`] alias so a
 /// reply sent to that alias -- by native code or the eval helper, running on the
@@ -113,7 +77,7 @@ impl fmt::Debug for CompletionSender {
 /// What an alias ref resolves to.
 ///
 /// `Pid` is the ordinary BEAM alias bound by `erlang:alias/0,1`; a send delivers
-/// to that process's mailbox. `Channel` is the off-VM reply route (R1); a send
+/// to that process's mailbox. `Channel` is the off-VM reply route; a send
 /// hands the reply term to a waiting caller's channel. Only `Pid` is ever
 /// BEAM-visible.
 #[derive(Debug)]
@@ -121,7 +85,7 @@ pub enum AliasTarget {
     /// An ordinary BEAM alias: the ref resolves to an owning process and a send
     /// delivers to that process's mailbox.
     Pid(ErlPid),
-    /// The off-VM reply route (R1): the ref resolves to a waiting caller's reply
+    /// The off-VM reply route: the ref resolves to a waiting caller's reply
     /// channel and a send hands the reply term to it. Never BEAM-visible.
     Channel(CompletionSender),
 }
@@ -159,7 +123,7 @@ impl AliasRegistry {
         self.priority_aliases.insert(alias);
     }
 
-    /// Record `alias` -> a channel reply route (v0.8 R1). Used by the off-VM
+    /// Record `alias` -> a channel reply route. Used by the off-VM
     /// `call`/`eval` path to register where a reply to `alias` should flow. Never
     /// a priority alias (channel aliases are not BEAM-visible).
     pub fn insert_channel(&mut self, alias: ErlRef, sender: CompletionSender) {

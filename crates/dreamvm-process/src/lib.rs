@@ -1,36 +1,27 @@
-//! `dreamvm-process` -- spawn / link / monitor / exit / hibernate process lifecycle.
+//! BEAM process lifecycle and process-to-process coordination.
 //!
 //! # What this crate is
 //!
-//! The BEAM-compatible process lifecycle for DREAM. Owns spawn, link, monitor,
-//! exit, and hibernate: everything that makes a DREAM process a first-class BEAM
-//! process. PID identity wraps `erly_symbols::Pid` per ADR 0004; DREAM does not
-//! fork PID identity.
+//! This crate owns each process's lifecycle record, heap, unified inbox, flags,
+//! links, monitors, timers, and native park state. It also provides the
+//! per-scheduler [`ProcessTable`] that coordinates spawn, delivery, migration,
+//! names, aliases, and exit cleanup.
 //!
 //! # Architecture
 //!
-//! At v0.2 the process model is kept separate from `dreamvm-interp::ProcessImpl`
-//! for a clean layering reason: `dreamvm-process` is layer 6 and `dreamvm-interp`
-//! is layer 7. `ProcessImpl<P>` (the interpreter's execution state) depends on
-//! `dreamvm-process` (it holds a `Pid` today), not the other way around.
+//! Each scheduler owns one process table containing the [`Process`] records
+//! resident on that scheduler. Sibling tables share node-wide registries and a
+//! stable inbox directory, while mutable lifecycle state stays with its owning
+//! scheduler. Migration moves a process record by value between tables.
 //!
-//! The scheduler (`dreamvm-sched`, B2, layer 7) composes both: it holds
-//! `dreamvm-process::Process` for lifecycle state and
-//! `dreamvm-interp::ProcessImpl<P>` for execution state in the same per-process
-//! slot. This is the "separate structs that the scheduler composes" shape rather
-//! than a merged super-struct -- it keeps each struct in its natural layer and
-//! avoids a circular dependency.
-//!
-//! The integration trait for runtime hooks (`set_exception`, `charge_reductions`)
-//! lives in `dreamvm-interp::ProcessImpl<P>` directly, because that is where the
-//! interpreter's exception and reduction state lives. B3 (`dreamvm-bif-erlang`
-//! rewrite) will use those methods on the interpreter type. They are not surfaced
-//! here, which is correct: `dreamvm-process` does not need to know about the
-//! interpreter's execution registers to manage the process lifecycle.
+//! Interpreter registers, instruction pointers, and call stacks live in
+//! `dreamvm-interp`; run queues and asynchronous drivers live in
+//! `dreamvm-sched`. Keeping those concerns above this sans-I/O layer also lets
+//! the native-process runtime reuse the same process ownership model.
 //!
 //! # Signal handling
 //!
-//! Each `Process` carries a single arrival-ordered `Inbox` (`inbox` module)
+//! Each [`Process`] carries a single arrival-ordered [`Inbox`] (`inbox` module)
 //! holding messages and typed signals (`Exit`, `Down`, `Monitor`, `Link`,
 //! `Unlink`) in one queue. Signals arrive via `Process::push_signal` and are
 //! drained preemptively by the interpreter at `LoopRec` dispatch boundaries
@@ -38,8 +29,12 @@
 //! arrival slot (not the tail) so signals and messages interleave in arrival
 //! order -- matching OTP's single outer queue. Signal conversion rules (EXIT
 //! message construction, DOWN delivery, monitor/link table updates) are
-//! applied per `erl_proc_sig_queue.c`. The `Signal` enum + its drain decision
+//! applied per `erl_proc_sig_queue.c`. The [`Signal`] enum and its drain decision
 //! tables live in the `signal_queue` module.
+//!
+//! PID and reference identity comes from `erly-symbols`; `dreamvm-term` supplies
+//! the packed in-VM representation. DREAM does not define parallel identity
+//! types (ADR 0004).
 //!
 //! # BEAM-compat citation
 //!

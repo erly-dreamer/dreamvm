@@ -1,8 +1,9 @@
-//! PID generation: monotonically increasing local pid counter.
+//! Thread-safe local pid generation.
 //!
-//! BEAM assigns PIDs by incrementing a per-node counter. The 28-bit local pid
-//! number wraps around; after wrapping the serial is incremented. For v0.2
-//! (single-node, no distribution) we use a simple `u32` counter.
+//! DREAM increments BEAM's 28-bit local pid number and advances the serial when
+//! that number wraps. Every pid also carries the node's current creation value,
+//! so a pid from an earlier node incarnation is not mistaken for a live local
+//! process.
 //!
 //! OTP citation: the internal pid number is 28 bits -- `_PID_NUM_SIZE` is `28`
 //! (`erl_term.h:646`) and `ERTS_MAX_INTERNAL_PID_NUMBER` is
@@ -127,10 +128,9 @@ impl PidGenerator {
     /// Atomically increments the id counter. When id overflows past
     /// `PID_ID_MAX`, wraps to 1 and increments the serial.
     ///
-    /// Uses `Ordering::Relaxed` for the fast path (atomic increment); the
-    /// wrap check uses `Ordering::AcqRel` to avoid multiple threads racing
-    /// to bump the serial. At v0.2 the generator is typically accessed from
-    /// a single scheduler thread, so the relaxed path is the common case.
+    /// Uses `Ordering::Relaxed` for independent counter reads and the ordinary
+    /// increment. The wrap transition uses `Ordering::AcqRel` so sibling
+    /// schedulers cannot both install the next id range.
     pub fn next(&self) -> ErlPid {
         // Every minted pid carries the node's live creation (incarnation) so
         // it classifies as local to THIS incarnation and not a prior one. A

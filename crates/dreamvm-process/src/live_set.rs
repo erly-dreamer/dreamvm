@@ -1,93 +1,17 @@
-//! Node-global live-pid view (`erlang:is_process_alive/1` cross-scheduler
-//! liveness, K-A chunk 5f query-BIF follow-up).
+//! VM-wide live-pid view used by cross-scheduler liveness queries.
 //!
-//! # Why this is node-global, not per-scheduler
+//! Each scheduler owns only its resident process records, but
+//! `erlang:is_process_alive/1` asks about the whole VM. Sibling
+//! [`crate::ProcessTable`] values therefore share one [`LiveSet`]. A pid enters
+//! the set when spawn publishes the process and leaves during exit cleanup.
+//! Migration does not change membership because the process remains alive while
+//! its owner changes.
 //!
-//! `erlang:is_process_alive(Pid)` answers a node-wide question: does this pid
-//! name a process that exists and has not exited, anywhere on the node? In BEAM
-//! the process table is conceptually one node-global structure, so the answer is
-//! independent of which scheduler thread the caller runs on
-//! (`erts/emulator/beam/erl_bif_info.c::is_process_alive_1`).
-//!
-//! DREAM runs N scheduler threads, each owning its own [`crate::ProcessTable`]
-//! (the lifecycle record for the pids HOMED on that scheduler). A process homed
-//! on -- or stolen onto -- scheduler B is absent from scheduler A's table, so the
-//! bare `is_alive_observed` read on the caller's table reports `false` for a
-//! genuinely-live sibling-owned process. That is the K-A chunk 5f bug: OTP's
-//! `logger_h_common:log/2` asserts `true = is_process_alive(OlpPid)` on EVERY log
-//! event; at the N=CPU default the OlpPid frequently lives on a sibling scheduler,
-//! the assert fails `{badmatch,false}`, the logger handler removes itself
-//! (`removed_failing_handler`), and logging dies mid-stream under load.
-//!
-//! Unlike a registered name (which has no home encoding), a pid DOES encode its
-//! home scheduler, so signals route cross-scheduler. But `is_process_alive` is a
-//! synchronous QUERY -- it needs an answer in the caller's BIF body, not a
-//! fire-and-forget delivery. Routing it to the owning scheduler needs the dormant
-//! cross-scheduler request/reply RESUME primitive (the "R6 pickup"). A node-global
-//! live-pid SET serves the boolean answer with O(1) reads instead: the hot-path
-//! usage is read-heavy (one read per log event), so cheap reads matter more than
-//! cheap spawn/exit, and the set is the minimal structure that answers
-//! "exists + not exited" cross-scheduler.
-//!
-//! # Lifecycle (insert at spawn, remove at exit)
-//!
-//! A pid is inserted when its `Process` record is CREATED (`spawn_impl`) and
-//! removed when the process EXITS (the `exit_process` / `remove_process_halted`
-//! reap paths, alongside the name/alias cleanup). MIGRATION does NOT touch the
-//! set: a process moving from one scheduler's table to another is still alive, so
-//! `pack_for_migration` / `install_migrated` leave the set entry in place.
-//!
-//! The set holds only LOCAL-node pids (every `spawn_impl` pid is local-node);
-//! callers gate the consult on `pid.node() == local_node()`, so a remote-node pid
-//! is never served from here -- remote liveness stays the distribution path,
-//! untouched.
-//!
-//! The sibling `ProcessTable`s share ONE instance behind an `Arc<LiveSet>`
-//! ([`SharedLiveSet`]) installed at sibling construction, exactly as they already
-//! share the node-global name registry and alias table. At N=1 the single table
-//! owns its own set and the answer is byte-identical (every local pid is
-//! self-owned and present).
-//!
-//! # Sharded read path (the liveness-fast-path lever)
-//!
-//! The set is read once per cross-scheduler `is_process_alive/1` (the logger /
-//! sys / monitor-setup hot path) and written only at spawn / exit. A single
-//! node-global `RwLock<HashSet>` -- the pre-lever shape -- bounces ONE cache line
-//! across every reader: under N concurrent probes each read-side atomic
-//! increment/decrement serialises on that line, and the per-probe cost climbs
-//! steeply with N (measured: ~33 ns at N=1, ~80 ns at N=4, ~145 ns at N=8,
-//! ~97 ns at N=16 on a 32-CPU powersave host; see `benches/live_set_contains.rs`).
-//!
-//! The set is therefore sharded into `NUM_SHARDS` independent
-//! `RwLock<HashSet<ErlPid>>` buckets, keyed by the low bits of the local pid
-//! `id` (which the `PidGenerator` increments by one per spawn, so consecutive
-//! pids round-robin across shards). A `contains` probe locks ONE shard; a
-//! concurrent probe for a pid in a different shard takes a different lock and
-//! does not bounce this probe's cache line. Writes (spawn insert, exit remove)
-//! lock only the owning shard, so an exit on shard K does not block a probe on
-//! shard J. The sharded per-probe cost stays flat at ~25-30 ns regardless of N
-//! (measured parity with the legacy shape at N=1, so no single-scheduler
-//! regression), while the legacy single-lock cost climbs with N.
-//!
-//! Sharding is the sound fit for a large mutable set: an `ArcSwap` copy-on-write
-//! snapshot (the `SpawnDefaults` lever's mechanism) would be O(set size) per
-//! spawn/exit, which is wrong for a set that can hold thousands of live pids
-//! under supervision churn. A future lever could go fully lock-free (epoch-based
-//! reclamation / a dense generation-indexed table); this lever removes the single
-//! global lock from the hot path at low risk.
-//!
-//! # Correctness vs a concurrent exit (the race window)
-//!
-//! `is_process_alive/1` is a boolean query; OTP allows a just-exited process to
-//! read alive-or-dead in a narrow window (`is_process_alive_1` traps through
-//! `erts_internal:is_process_alive/1` to sync, but the observable boolean is
-//! still eventually-consistent with the exit). DREAM's sharded set preserves the
-//! SAME window the pre-lever single-lock set did: a `contains` that races a
-//! `remove` on the same shard observes either the pre- or post-remove state,
-//! because the shard's `RwLock` serialises the two. A `contains` on a DIFFERENT
-//! shard than the exiting pid's is unaffected (it never could have seen that pid
-//! anyway). Migration never touches the set, so a migrating process stays
-//! observable-alive throughout. The boolean liveness contract is unchanged.
+//! The workload is read-heavy, so the set is split across independent
+//! `RwLock<HashSet<_>>` shards selected by local pid id. A lookup or lifecycle
+//! update locks only one shard. A lookup racing exit observes either side of the
+//! serialized update; callers must not use this boolean as a synchronization
+//! barrier.
 
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
