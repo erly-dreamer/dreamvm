@@ -15,7 +15,7 @@ the complete options accepted by one command.
 | Start a long-lived node | `dreamvm daemon` |
 | Open an Erlang or Elixir shell | `dreamvm erl`, `dreamvm iex` |
 | Use an Erlang or Elixir tool | `dreamvm erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, or `mix` |
-| Create a native Rust project | `dreamvm new --native` |
+| Create a Rust, Erlang, or Elixir project | `dreamvm new` |
 | Assemble a self-contained executable | `dreamvm build` |
 | Install compatibility command names | `dreamvm link` |
 | Inspect a BEAM file | `dreamvm inspect` |
@@ -24,7 +24,7 @@ the complete options accepted by one command.
 | Read a DREAM crashdump | `dreamvm crashdump` |
 | Check native Rust code | `dreamvm lint` |
 
-## Create a native Rust project
+## Create a project
 
 `dreamvm new --native` creates a small library that uses DREAM's Rust process
 model without the BEAM bytecode engine. The starter includes a typed request
@@ -43,6 +43,23 @@ DREAM's crates are not published yet, so the generated `.dreamvm/source`
 directory contains the exact SDK sources bundled with the `dreamvm` executable.
 The Cargo manifest uses only paths inside the generated project. Keep that
 directory with the project and treat it as generated code.
+
+Use `--erlang` or `--elixir` when the application will keep BEAM code beside
+its Rust service:
+
+```console
+$ dreamvm new --elixir sample-service
+$ cd sample-service
+$ dreamvm build --output build/sample-service
+$ ./build/sample-service elixir -e 'IO.inspect(SampleService.run())'
+{:count, 42}
+```
+
+The Erlang starter is an ordinary rebar3 project; the Elixir starter is an
+ordinary Mix project. Both include a small typed Rust service and a
+`dream.build.toml` manifest. The assembled executable contains the application,
+native service, and selected runtime. Choose the language explicitly so the
+generated source tree follows that ecosystem's normal conventions.
 
 ## Run a BEAM function
 

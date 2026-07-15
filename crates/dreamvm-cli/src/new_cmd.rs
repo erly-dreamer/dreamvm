@@ -1,23 +1,36 @@
-//! Create a small Rust project using DREAM's native process runtime.
+//! Create small native or mixed-language DREAM projects.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Args;
+use clap::{ArgGroup, Args};
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
 /// Arguments for `dreamvm new`.
 #[derive(Debug, Args)]
 #[command(
-    after_long_help = r#"The native starter uses DREAM's Rust process model without the BEAM bytecode
-engine. It includes a typed request protocol and a test that boots a live VM
-through dreamvm-test."#
+    group(ArgGroup::new("language").required(true).args(["native", "erlang", "elixir"])),
+    after_long_help = r#"Choose the code that owns the application:
+  --native  Rust only, using DREAM's native process runtime
+  --erlang  A rebar3 application and a typed Rust service
+  --elixir  A Mix application and a typed Rust service
+
+The Erlang and Elixir starters include dream.build.toml and produce one
+executable containing the selected runtime, BEAM application, and Rust code."#
 )]
 pub(crate) struct NewArgs {
     /// Create a Rust project using DREAM's native process runtime.
-    #[arg(long, required = true)]
+    #[arg(long)]
     native: bool,
+
+    /// Create a rebar3 project with a typed Rust service.
+    #[arg(long)]
+    erlang: bool,
+
+    /// Create a Mix project with a typed Rust service.
+    #[arg(long)]
+    elixir: bool,
 
     /// Directory to create. Its final component is used as the package name.
     #[arg(value_name = "PATH")]
@@ -31,10 +44,19 @@ pub(crate) struct NewArgs {
 /// Create the requested starter project.
 pub(crate) fn run(args: NewArgs) -> ExitCode {
     let NewArgs {
-        native: _,
+        native,
+        erlang,
+        elixir: _,
         path,
         name,
     } = args;
+    let template = if native {
+        Template::Native
+    } else if erlang {
+        Template::Erlang
+    } else {
+        Template::Elixir
+    };
     let name = match name.or_else(|| path.file_name()?.to_str().map(str::to_owned)) {
         Some(name) => match parse_package_name(&name) {
             Ok(name) => name,
@@ -52,16 +74,22 @@ pub(crate) fn run(args: NewArgs) -> ExitCode {
         }
     };
 
-    match create_native_project(&path, &name) {
+    match create_project(&path, &name, template) {
         Ok(()) => {
             println!(
-                "Created native DREAM project `{name}` at {}",
+                "Created {} DREAM project `{name}` at {}",
+                template.label(),
                 path.display()
             );
             println!();
             println!("Next:");
             println!("  cd {}", path.display());
-            println!("  cargo test");
+            match template {
+                Template::Native => println!("  cargo test"),
+                Template::Erlang | Template::Elixir => {
+                    println!("  dreamvm build --output build/{name}")
+                }
+            }
             ExitCode::from(EXIT_SUCCESS)
         }
         Err(error) => {
@@ -71,7 +99,24 @@ pub(crate) fn run(args: NewArgs) -> ExitCode {
     }
 }
 
-fn create_native_project(path: &Path, name: &str) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum Template {
+    Native,
+    Erlang,
+    Elixir,
+}
+
+impl Template {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Erlang => "Erlang",
+            Self::Elixir => "Elixir",
+        }
+    }
+}
+
+fn create_project(path: &Path, name: &str, template: Template) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {
             return Err(format!("destination already exists: {}", path.display()));
@@ -88,7 +133,20 @@ fn create_native_project(path: &Path, name: &str) -> Result<(), String> {
     std::fs::create_dir_all(path)
         .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
 
-    let result = (|| {
+    let result = match template {
+        Template::Native => create_native_project(path, name),
+        Template::Erlang => create_erlang_project(path, name),
+        Template::Elixir => create_elixir_project(path, name),
+    };
+
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    result
+}
+
+fn create_native_project(path: &Path, name: &str) -> Result<(), String> {
+    (|| {
         std::fs::create_dir_all(path.join("src"))
             .map_err(|error| format!("cannot create src directory: {error}"))?;
         std::fs::create_dir_all(path.join("tests"))
@@ -107,12 +165,55 @@ fn create_native_project(path: &Path, name: &str) -> Result<(), String> {
         write(path.join("README.md"), &readme(name))?;
         write(path.join(".gitignore"), "/target/\n")?;
         Ok(())
-    })();
+    })()
+}
 
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(path);
+fn create_erlang_project(path: &Path, name: &str) -> Result<(), String> {
+    let app = name.replace('-', "_");
+    create_dirs(path, &["src", "native/service/src"])?;
+    write(
+        path.join("dream.build.toml"),
+        &build_manifest("otp", "rebar3", name),
+    )?;
+    write(
+        path.join("rebar.config"),
+        "{erl_opts, [debug_info, warnings_as_errors]}.\n{deps, []}.\n",
+    )?;
+    write(path.join("rebar.lock"), "[].\n")?;
+    write(path.join(format!("src/{app}.app.src")), &erlang_app(&app))?;
+    write(path.join(format!("src/{app}.erl")), &erlang_module(&app))?;
+    write(path.join("native/service/Cargo.toml"), &native_cargo(name))?;
+    write(path.join("native/service/src/lib.rs"), MIXED_NATIVE_RS)?;
+    write(path.join("README.md"), &mixed_readme(name, "Erlang"))?;
+    write(path.join(".gitignore"), "/_build/\n/build/\n")
+}
+
+fn create_elixir_project(path: &Path, name: &str) -> Result<(), String> {
+    let app = name.replace('-', "_");
+    let module = elixir_module_name(name);
+    create_dirs(path, &["lib", "native/service/src", "test"])?;
+    write(
+        path.join("dream.build.toml"),
+        &build_manifest("elixir", "mix", name),
+    )?;
+    write(path.join("mix.exs"), &mix_exs(&app, &module))?;
+    write(path.join(format!("lib/{app}.ex")), &elixir_app(&module))?;
+    write(path.join("native/service/Cargo.toml"), &native_cargo(name))?;
+    write(path.join("native/service/src/lib.rs"), MIXED_NATIVE_RS)?;
+    write(path.join("README.md"), &mixed_readme(name, "Elixir"))?;
+    write(
+        path.join(".formatter.exs"),
+        "[inputs: [\"{mix,.formatter}.exs\", \"{config,lib,test}/**/*.{ex,exs}\"]]\n",
+    )?;
+    write(path.join(".gitignore"), "/_build/\n/deps/\n/build/\n")
+}
+
+fn create_dirs(path: &Path, directories: &[&str]) -> Result<(), String> {
+    for directory in directories {
+        std::fs::create_dir_all(path.join(directory))
+            .map_err(|error| format!("cannot create {directory}: {error}"))?;
     }
-    result
+    Ok(())
 }
 
 fn write(path: PathBuf, contents: &str) -> Result<(), String> {
@@ -249,6 +350,178 @@ impl HandleCall<CalculatorCall> for Calculator {
         TypedCallReply::Reply(CalculatorReply::Sum(left + right))
     }
 }
+"#;
+
+fn build_manifest(profile: &str, producer: &str, name: &str) -> String {
+    format!(
+        "[runtime]\n\
+         profile = \"{profile}\"\n\
+         \n\
+         [[beam_projects]]\n\
+         kind = \"{producer}\"\n\
+         \n\
+         [native]\n\
+         crates = [\n\
+         \x20 {{ name = \"{name}-native\", path = \"native/service\" }},\n\
+         ]\n"
+    )
+}
+
+fn native_cargo(name: &str) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!(
+        "[workspace]\n\
+         \n\
+         [package]\n\
+         name = \"{name}-native\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2024\"\n\
+         rust-version = \"1.85\"\n\
+         publish = false\n\
+         \n\
+         [dependencies]\n\
+         dreamvm-native = \"={version}\"\n"
+    )
+}
+
+fn erlang_app(app: &str) -> String {
+    format!(
+        "{{application, {app},\n\
+         \x20[{{description, \"A DREAM Erlang and Rust application\"}},\n\
+         \x20 {{vsn, \"0.1.0\"}},\n\
+         \x20 {{applications, [kernel, stdlib]}},\n\
+         \x20 {{modules, [{app}]}}]}}.\n"
+    )
+}
+
+fn erlang_module(app: &str) -> String {
+    format!(
+        "-module({app}).\n\
+         -export([run/0]).\n\
+         \n\
+         -spec run() -> {{count, integer()}}.\n\
+         run() ->\n\
+         \x20   {{ok, Counter}} = dreamvm:spawn_native(dreamvm_counter, [], counter),\n\
+         \x20   gen_server:call(Counter, {{increment, 42}}).\n"
+    )
+}
+
+fn elixir_module_name(name: &str) -> String {
+    name.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+fn mix_exs(app: &str, module: &str) -> String {
+    format!(
+        "defmodule {module}.MixProject do\n\
+         \x20 use Mix.Project\n\
+         \n\
+         \x20 def project do\n\
+         \x20   [app: :{app}, version: \"0.1.0\", elixir: \"~> 1.19\", deps: []]\n\
+         \x20 end\n\
+         \n\
+         \x20 def application do\n\
+         \x20   [extra_applications: [:logger]]\n\
+         \x20 end\n\
+         end\n"
+    )
+}
+
+fn elixir_app(module: &str) -> String {
+    format!(
+        "defmodule {module} do\n\
+         \x20 @moduledoc \"Calls a typed Rust service through the ordinary GenServer API.\"\n\
+         \n\
+         \x20 def run do\n\
+         \x20   {{:ok, counter}} = :dreamvm.spawn_native(:dreamvm_counter, [], :counter)\n\
+         \x20   GenServer.call(counter, {{:increment, 42}})\n\
+         \x20 end\n\
+         end\n"
+    )
+}
+
+fn mixed_readme(name: &str, language: &str) -> String {
+    let app = name.replace('-', "_");
+    let run = if language == "Elixir" {
+        let module = elixir_module_name(name);
+        format!("./build/{name} elixir -e 'IO.inspect({module}.run())'")
+    } else {
+        format!(
+            "./build/{name} erl -noshell -eval \\\n+  'io:format(\"~p~n\", [{app}:run()]), halt(0).'"
+        )
+    };
+    format!(
+        "# {name}\n\
+         \n\
+         This project keeps {language} application code and a typed Rust service in\n\
+         one source tree. `dreamvm build` compiles both and writes one executable;\n\
+         the deployed program does not need loose BEAM files or a language runtime.\n\
+         \n\
+         ## Build and run\n\
+         \n\
+         ```console\n\
+         dreamvm build --output build/{name}\n\
+         {run}\n\
+         ```\n\
+         \n\
+         `dream.build.toml` selects the runtime and project producer. The code under\n\
+         `native/service` is linked into the executable and registered as\n\
+         `dreamvm_counter`; the {language} module calls it through the ordinary\n\
+         `gen_server` protocol.\n"
+    )
+}
+
+const MIXED_NATIVE_RS: &str = r#"//! A typed Rust service called by the BEAM application.
+
+use dreamvm_native::prelude::*;
+use dreamvm_native::process::{EtfTerm, register_native_typed_gen_server};
+
+#[derive(Clone, Decode, Encode, Request)]
+#[reply(CounterReply)]
+enum CounterCall {
+    Increment(i64),
+}
+
+#[derive(Clone, Decode, Encode)]
+enum CounterReply {
+    Count(i64),
+}
+
+struct Counter(i64);
+
+impl Counter {
+    fn from_beam_args(_args: EtfTerm) -> Result<Self, EtfTerm> {
+        Ok(Self(0))
+    }
+}
+
+impl TypedGenServer for Counter {
+    type Calls = CounterCall;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn handle_foreign(&mut self, _term: TermRef<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+}
+
+impl HandleCall<CounterCall> for Counter {
+    fn handle_call(&mut self, request: CounterCall) -> TypedCallReply<CounterReply> {
+        let CounterCall::Increment(by) = request;
+        self.0 += by;
+        TypedCallReply::Reply(CounterReply::Count(self.0))
+    }
+}
+
+register_native_typed_gen_server!(dreamvm_counter, Counter, Counter::from_beam_args);
 "#;
 
 const RUST_KEYWORDS: &[&str] = &[

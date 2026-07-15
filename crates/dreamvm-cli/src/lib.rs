@@ -1322,7 +1322,7 @@ enum Command {
     Link(link_cmd::LinkArgs),
     /// Build a self-contained DREAM executable from `dream.build.toml`.
     Build(build_cmd::BuildArgs),
-    /// Create a Rust project using DREAM's native process runtime.
+    /// Create a native, Erlang, or Elixir DREAM project.
     New(new_cmd::NewArgs),
     /// Check native Rust code for DREAM-specific mistakes.
     Lint(lint_cmd::LintArgs),

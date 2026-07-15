@@ -17,6 +17,11 @@ If the application needs only DREAM's Rust process model, start with
 project with a typed service and a live-VM test. Return to this guide when the
 application needs bundled Erlang, Elixir, or Gleam code.
 
+For a new mixed application, `dreamvm new --erlang PATH` creates a rebar3 and
+Rust project, while `dreamvm new --elixir PATH` creates a Mix and Rust project.
+Both use the assembly manifest described below. Existing projects can add the
+same files directly.
+
 ## Before you build
 
 Assembly currently requires:

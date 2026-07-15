@@ -7,7 +7,7 @@ fn dream_bin() -> std::path::PathBuf {
 }
 
 #[test]
-fn help_describes_the_native_starter_and_required_mode() {
+fn help_describes_each_explicit_project_kind() {
     let output = Command::new(dream_bin())
         .args(["new", "--help"])
         .output()
@@ -16,10 +16,13 @@ fn help_describes_the_native_starter_and_required_mode() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let help = String::from_utf8(output.stdout).expect("new help is UTF-8");
-    assert!(help.contains("Usage: dreamvm new [OPTIONS] --native <PATH>"));
+    assert!(help.contains("--native"));
+    assert!(help.contains("--erlang"));
+    assert!(help.contains("--elixir"));
     assert!(help.contains("--name <NAME>"));
-    assert!(help.contains("typed request protocol"));
-    assert!(help.contains("dreamvm-test"));
+    assert!(help.contains("Rust only"));
+    assert!(help.contains("rebar3 application"));
+    assert!(help.contains("Mix application"));
 }
 
 #[test]

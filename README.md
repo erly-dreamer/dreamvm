@@ -61,6 +61,17 @@ cargo test
 The generated project carries the exact SDK sources bundled with the `dreamvm`
 executable while DREAM's crates remain unpublished.
 
+For a new application that keeps Erlang or Elixir beside its Rust code, choose
+that language explicitly:
+
+```console
+dreamvm new --erlang my-erlang-app
+dreamvm new --elixir my-elixir-app
+```
+
+These starters include the language project, a typed Rust service, and the
+`dream.build.toml` used to assemble them into one executable.
+
 Applications that only need DREAM's Rust process model can leave the BEAM
 engine out of the executable:
 
