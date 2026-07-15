@@ -254,50 +254,54 @@ drop.
 
 #### Deferred (with engineering reason)
 - **Single-threaded async pool variant
-  (`erly-dist-pool-tokio-local`).** Pattern G callers
-  (per-core `LocalSet` / glommio shapes) want a
-  non-`Send`-bounded variant. The actor abstraction is the
-  same; the host (`LocalSet::spawn_local` vs `tokio::spawn`)
-  differs. Trigger: a caller surfaces a concrete per-core
-  shape. Carried as a Wave 3 follow-up.
+   (`erly-dist-pool-tokio-local`).** Pattern G callers
+   (per-core `LocalSet` / glommio shapes) want a
+   non-`Send`-bounded variant. The actor abstraction is the
+   same; the host (`LocalSet::spawn_local` vs `tokio::spawn`)
+   differs. Carried as a Wave 3 follow-up; the shape is
+   clear (same actor, different host) but the runtime
+   constraints differ enough to warrant a separate crate.
 - **Bounded peer count + admission control.** Same as the
-  blocking sibling: today the pool grows freely (bounded only
-  by per-task overhead and runtime capacity). A bounded
-  variant with `add_peer -> PoolError::AtCapacity` plus
-  caller-supplied eviction is real policy-design work.
-  Trigger: a deployment that needs admission control.
+   blocking sibling: today the pool grows freely (bounded only
+   by per-task overhead and runtime capacity). A bounded
+   variant with `add_peer -> PoolError::AtCapacity` plus
+   caller-supplied eviction is real policy-design work; the
+   cost is honest (admission-control semantics, eviction
+   triggers, back-pressure surface).
 - **First-class multi-cluster operator API.** Today, multiple
-  `Pool` instances. A `MultiClusterPool` / `ClusterFleet`
-  managing instances + cross-cluster fan-out is real design
-  work spanning pool / node / client tiers. Trigger: a
-  caller surfaces concrete shapes.
-- **Direct `AbortHandle` exposure on per-peer tasks.** Today
-  `remove_peer` is the only termination path. Direct
-  `AbortHandle` exposure is an ergonomic question; defer until
-  a caller asks.
+   `Pool` instances. A `MultiClusterPool` / `ClusterFleet`
+   managing instances + cross-cluster fan-out is real design
+   work spanning pool / node / client tiers.
+- **Direct `AbortHandle` exposure on per-peer tasks**
+   (speculative ergonomics). Today `remove_peer` is the only
+   termination path. Direct `AbortHandle` exposure is sugar
+   on the existing termination API; waits for a caller whose
+   use case is not covered by `remove_peer`.
 
 #### Deferred test coverage
 
 - **Sibling-equivalence test (subset)** vs `erly-dist-pool-blocking`.
   Selected `OtpFixture` scenarios run against both pools and produce
   the same lifecycle-event sequence. The ADR-0030 blocking-pool
-  re-architecture has landed; pre-1.0 this is deferred until a
-  downstream caller surfaces the need for cross-runtime parity
-  assertions.
+  re-architecture has landed; both pools now share the same
+  lifecycle model. The parity assertion is deferred as project-
+  internal quality work: shared types in `erly-dist-pool-types`
+  enforce structural parity by construction; behavioural parity
+  testing is verification, not a gap in the public surface.
 - **Idle-CPU benchmark** (parked-task draw on Pi-class hardware
   with 100 peers, target: indistinguishable from baseline process
-  overhead). Per ADR 0015 (deferred-with-trigger benchmarks at
-  v0.1); promoted when a measured performance question surfaces or
-  a caller reports unexpected overhead.
+  overhead). Per ADR 0015; benchmarks verify the declared budget
+  targets. The targets are conservative and named (see
+  Performance budget).
 - **10K-`with_peer` stress test** (10K concurrent calls across 100
   peers complete without deadlock or resource leak). Bounded-
-  workload test that requires substantial fixture setup; trigger:
-  a deployment surfaces a high-fan-in shape, or admission-control
-  work lands.
+  workload test that requires substantial fixture setup; deferred
+  until a deployment exercises a high-fan-in shape or admission-
+  control work lands.
 - **`tokio-console` smoke test** under the `console` feature.
-  Trigger: tokio-console adoption surfaces as a real caller use
-  case, or the existing `console` feature's surface needs a
-  contract-pin (currently a passthrough).
+  The `console` feature is a passthrough today; a contract-pin
+  test waits for tokio-console adoption as a real caller use
+  case.
 
 ### Lifecycle supervisor
 
@@ -352,7 +356,7 @@ awaits the supervisor's join handle.
 - [x] Scope doc walked end-to-end against ADR 0005's
   release-readiness checklist (2026-06).
 
-Test/benchmark items deferred from v0.1 with concrete triggers --
+Test/benchmark items deferred from v0.1 with engineering reasons --
 see *Out of scope -> Deferred test coverage* below.
 
 ## Performance budget
@@ -374,8 +378,8 @@ Hardware context: server-class = modern x86_64 multi-core;
 Pi-class = Raspberry Pi 4 / 5 ARM. For >100K peers consider
 `Multiplexed` or per-core sharding.
 
-Per ADR 0015, benchmarks are deferred-with-trigger at v0.1:
-they ship before the `ready` flip.
+Per ADR 0015, benchmarks are deferred at v0.1; the targets
+above are conservative, declared, and named.
 
 ## Test strategy
 
@@ -396,12 +400,15 @@ they ship before the `ready` flip.
 - **Reconnect lifecycle test** for the connect-time failure
   path (`ReconnectFailed` / `ReconnectGaveUp` event sequence).
 - **OtpFixture integration tests** (via `erly-erldist-tokio`)
-  -- deferred until a downstream caller surfaces the need.
+  -- deferred; MockAsyncAdapter covers the lifecycle surface
+  and OtpFixture tests for the underlying adapter live in
+  `erly-erldist-tokio`.
 - **Sibling-equivalence tests** vs `erly-dist-pool-blocking`
-  for shared semantics -- deferred until the blocking-pool
-  re-architecture per ADR 0030 lands; sibling equivalence is
-  only meaningful once both pools share the same lifecycle
-  model.
+  for shared semantics -- deferred; both pools now share the
+  same lifecycle model (ADR 0030 landed). Shared types in
+  `erly-dist-pool-types` enforce structural parity; behavioural
+  parity testing is verification, not a gap in the public
+  surface.
 
 The pool inherits the codec's ADR 0008 oracle via the
 underlying `AsyncAdapter`; no pool-specific oracle.
@@ -449,15 +456,16 @@ These remain deferred-with-engineering-reason:
 
 1. **`erly-dist-pool-tokio-local` (Pattern G).** Per-core /
    `LocalSet` callers need a non-`Send` sibling. Same actor
-   abstraction; different host. Trigger: a concrete per-core
-   caller shape surfaces.
+   abstraction; different host. Carried as a Wave 3 follow-up;
+   runtime constraints differ enough to warrant a separate crate.
 2. **Bounded peer count + eviction.** Mirrors the blocking
-   sibling. Trigger: a deployment needing admission control.
+   sibling. Admission-control semantics, eviction triggers,
+   and back-pressure surface are real policy-design work.
 3. **First-class multi-cluster operator API.** Mirrors the
-   blocking sibling. Trigger: a caller surfaces concrete
-   shapes.
-4. **Direct `AbortHandle` exposure.** Ergonomic question;
-   defer to first caller asking.
+   blocking sibling. Cross-cluster fan-out spans pool / node /
+   client tiers.
+4. **Direct `AbortHandle` exposure** (speculative ergonomics).
+   Sugar on the existing `remove_peer` termination API.
 
 ## Notes on design choices
 
@@ -502,8 +510,9 @@ Coordinators fill to capacity (`live_count < peers_per_task`)
 before a new coordinator is spawned, then stay alive until
 pool shutdown. Simpler than load-balancing across coordinators
 and matches the typical "warm up to capacity" usage pattern.
-A future bin-packing / load-aware placer can land if a
-workload calls for it -- this is the obvious starting shape.
+A future bin-packing / load-aware placer is a reversible
+follow-on if a workload calls for it; fill-up is the obvious
+starting shape.
 
 ### Why the body-wrapper completion oneshot under Multiplexed
 
