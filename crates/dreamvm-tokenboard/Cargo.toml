@@ -21,7 +21,12 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
+dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-sched = { path = "../dreamvm-sched" }

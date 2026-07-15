@@ -59,6 +59,7 @@ dreamvm_code_server::register_nif_interception! {
 pub mod config_cache;
 pub mod dispatch;
 pub mod doc_watcher;
+mod incarnation;
 pub mod pool_manager;
 pub mod rules;
 pub mod timers;

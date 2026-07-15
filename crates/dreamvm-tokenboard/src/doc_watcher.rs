@@ -28,8 +28,12 @@
 //! [`SWEEP_MS`] gives the receive a deadline, and each timeout increments the
 //! sweep count returned by [`WatchReply::Stats`]. The dashboard can use that
 //! count to show that the scheduler continues to resume the fiber over time.
+//!
+//! The incarnation reported with those stats belongs to the VM. It advances
+//! when this supervised body restarts, but a separate `Dream` in the same host
+//! starts its own sequence at one.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 use dreamvm_host_runtime::{Deadline, ExitReason, Fiber, NativeFiber, Node};
 use dreamvm_messaging::{Delivery, Request};
@@ -40,12 +44,6 @@ use erly_etf::Term as EtfTerm;
 /// that a dashboard render a few seconds after boot always sees a non-zero sweep
 /// count, long enough that an idle daemon is not spinning.
 pub const SWEEP_MS: u64 = 250;
-
-/// How many `doc_watcher` bodies have started in this host process.
-///
-/// The counter outlives individual fibers so a restart is observable. It is
-/// shared by all VMs in the host process.
-static INCARNATIONS: AtomicI64 = AtomicI64::new(0);
 
 /// The request protocol. Wire shapes are what an Elixir caller writes:
 ///
@@ -78,8 +76,9 @@ pub enum WatchReply {
 pub struct DocWatcher;
 
 impl NativeFiber for DocWatcher {
-    fn run(fib: &mut Fiber<'_>, _node: Node, _init_args: EtfTerm) -> Result<(), ExitReason> {
-        let incarnation = INCARNATIONS.fetch_add(1, Ordering::SeqCst) + 1;
+    fn run(fib: &mut Fiber<'_>, _node: Node, init_args: EtfTerm) -> Result<(), ExitReason> {
+        let (_application_args, incarnation) = decode_registered_init(init_args)
+            .expect("doc_watcher is started only by its private VM-aware factory");
 
         // On a gen_server these three values would be fields threaded through
         // every callback.
@@ -123,6 +122,69 @@ impl NativeFiber for DocWatcher {
     }
 }
 
-// Register the fiber in the same link-time registry used by native gen_servers,
-// keeping `dreamvm:spawn_native` independent of the implementation style.
-dreamvm_host_runtime::register_native_fiber!(doc_watcher, DocWatcher);
+const REGISTERED_INIT_TAG: &str = "$dreamvm_tokenboard_doc_watcher_init";
+
+fn registered_init(application_args: EtfTerm, incarnation: i64) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        EtfTerm::Atom(erly_symbols::Atom::known(REGISTERED_INIT_TAG)),
+        application_args,
+        EtfTerm::Binary(incarnation.to_be_bytes().to_vec()),
+    ])
+}
+
+fn decode_registered_init(init: EtfTerm) -> Option<(EtfTerm, i64)> {
+    let EtfTerm::Tuple(mut fields) = init else {
+        return None;
+    };
+    if fields.len() != 3
+        || !matches!(&fields[0], EtfTerm::Atom(tag) if tag.as_str() == REGISTERED_INIT_TAG)
+    {
+        return None;
+    }
+    let EtfTerm::Binary(bytes) = fields.pop()? else {
+        return None;
+    };
+    let bytes: [u8; 8] = bytes.try_into().ok()?;
+    let application_args = fields.pop()?;
+    Some((application_args, i64::from_be_bytes(bytes)))
+}
+
+// Reserve from the VM-owned sequence immediately before the named fiber spawn.
+// A failed registration restores the reservation; a successful body receives
+// the value through a private init envelope and keeps the ordinary public
+// `dreamvm:spawn_native` child-spec protocol unchanged.
+inventory::submit! {
+    dreamvm_host_runtime::NativeChildType {
+        name: "doc_watcher",
+        factory: |sched, name, init_args, runtime| {
+            let table = Arc::clone(&sched.arc_environment().persistent_term_table);
+            let incarnation =
+                crate::incarnation::next(&table, crate::incarnation::Service::DocWatcher);
+            let result = dreamvm_host_runtime::spawn_native_fiber::<DocWatcher>(
+                sched,
+                name,
+                registered_init(init_args, incarnation),
+                runtime,
+            );
+            if result.is_err() {
+                crate::incarnation::rollback(
+                    &table,
+                    crate::incarnation::Service::DocWatcher,
+                    incarnation,
+                );
+            }
+            result
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registered_init_preserves_application_args_and_incarnation() {
+        let init = registered_init(EtfTerm::Nil, 42);
+        assert_eq!(decode_registered_init(init), Some((EtfTerm::Nil, 42)));
+    }
+}
