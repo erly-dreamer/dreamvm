@@ -501,7 +501,7 @@ fn trapping_fiber_receives_a_linked_native_process_exit() {
             Err(ExitReason::shutdown("worker_failed".to_owned()))
         })
         .registered(atom("failing_linked_task"))
-        .link_to_parent(observer.pid().clone()),
+        .link_to_parent(observer),
     )
     .expect("spawn linked thread process");
     release_tx.send(()).expect("release linked worker");

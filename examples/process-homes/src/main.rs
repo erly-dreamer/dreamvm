@@ -108,9 +108,9 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
         .init_timeout(Duration::from_secs(1)),
     )?;
 
-    let result_board_pid = result_board.pid().clone();
+    let result_board_parent = result_board.clone();
     let worker_child = Child::process(atom("blocking_worker"), move || {
-        let result_board_pid = result_board_pid.clone();
+        let result_board_parent = result_board_parent.clone();
         let worker_started_tx = worker_started_tx.clone();
         ProcessSpec::thread(move |mut ctx| {
             ctx.ready();
@@ -137,7 +137,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                 }
             }
         }).registered(atom("blocking_worker"))
-        .link_to_parent(result_board_pid)
+        .link_to_parent(result_board_parent)
         .init_timeout(Duration::from_secs(1))
     })
     .restart(RestartType::Transient);

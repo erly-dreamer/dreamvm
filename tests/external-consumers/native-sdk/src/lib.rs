@@ -80,6 +80,7 @@ pub fn classify_spawn_error(error: &SpawnError) -> &'static str {
         SpawnError::ThreadCreation { .. } => "thread_creation",
         SpawnError::FiberStackAllocation { .. } => "fiber_stack_allocation",
         SpawnError::FactoryPanicked { .. } => "factory_panicked",
+        SpawnError::ForeignProcessHandle { .. } => "foreign_process_handle",
         SpawnError::Other { .. } => "other",
     }
 }

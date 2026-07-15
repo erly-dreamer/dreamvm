@@ -80,8 +80,8 @@ use crate::gen_supervisor_host::{StartedSupervisor, SupervisorControl};
 use crate::hibernate::{Hibernate, HibernateAfter};
 use crate::home;
 use crate::process_tier::{
-    AckLatch, InitAck, ProcessSpec, ThreadTierPool, async_spawn_factory, sync_spawn_factory,
-    thread_spawn_factory,
+    AckLatch, InitAck, ProcessSpec, ThreadTierPool, async_spawn_factory, resolve_link_parent,
+    sync_spawn_factory, thread_spawn_factory,
 };
 use crate::spawn_gen_server;
 use crate::supervisor_spec::{Child, SupervisorOperationError};
@@ -299,6 +299,10 @@ pub struct Node {
     atom_table: Arc<dreamvm_atom_table::AtomTable>,
     thread_pool: Arc<ThreadTierPool>,
 }
+
+/// Stable identity for the VM-owned ingress shared by one node's handles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VmScopeId(usize);
 
 /// A canonical BEAM pid bound to the VM whose [`Node`] produced it.
 ///
@@ -629,7 +633,15 @@ impl ProcessHandle {
     }
 
     fn belongs_to(&self, node: &Node) -> bool {
-        self.node.eval.shares_vm_ingress_with(&node.eval)
+        self.node.vm_scope_id() == node.vm_scope_id()
+    }
+
+    pub(crate) fn into_link_parent_pid(self, scope: VmScopeId) -> Result<Pid, SpawnError> {
+        if self.node.vm_scope_id() == scope {
+            Ok(self.pid)
+        } else {
+            Err(SpawnError::ForeignProcessHandle { pid: self.pid })
+        }
     }
 }
 
@@ -848,6 +860,10 @@ impl Node {
             atom_table,
             thread_pool,
         }
+    }
+
+    pub(crate) fn vm_scope_id(&self) -> VmScopeId {
+        VmScopeId(self.eval.vm_ingress_identity() as usize)
     }
 
     /// Create or look up a dynamic atom in this VM.
@@ -2583,6 +2599,7 @@ impl Node {
         spec.validate()?;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<StartedSupervisor>();
         let thread_pool = Arc::clone(&self.thread_pool);
+        let scope = self.vm_scope_id();
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
             if let Some(name) = spec.name()
                 && let Some(error) = registered_name_collision(scheduler, name)
@@ -2590,7 +2607,12 @@ impl Node {
                 return Err(Box::new(error));
             }
             let started = spec
-                .start_with_thread_pool(scheduler, &tokio::runtime::Handle::current(), thread_pool)
+                .start_with_thread_pool(
+                    scheduler,
+                    &tokio::runtime::Handle::current(),
+                    thread_pool,
+                    scope,
+                )
                 .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
             let pid = started.pid().clone();
             // The pid must still reach the spawn request so a cancelled caller
@@ -2656,6 +2678,7 @@ impl Node {
         spec.validate()?;
         let (started_tx, started_rx) = std::sync::mpsc::channel::<StartedSupervisor>();
         let thread_pool = Arc::clone(&self.thread_pool);
+        let scope = self.vm_scope_id();
         let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
             if let Some(name) = spec.name()
                 && let Some(error) = registered_name_collision(scheduler, name)
@@ -2663,7 +2686,12 @@ impl Node {
                 return Err(Box::new(error));
             }
             let started = spec
-                .start_with_thread_pool(scheduler, &tokio::runtime::Handle::current(), thread_pool)
+                .start_with_thread_pool(
+                    scheduler,
+                    &tokio::runtime::Handle::current(),
+                    thread_pool,
+                    scope,
+                )
                 .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
             let pid = started.pid().clone();
             let _ = started_tx.send(started);
@@ -2827,6 +2855,7 @@ impl ProcessHome for home::AsyncTask {
                 trap_exit,
                 init_timeout,
             } = spec;
+            let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = async_spawn_factory(
                 home.body,
@@ -2851,6 +2880,7 @@ impl ProcessHome for home::AsyncTask {
             trap_exit,
             init_timeout,
         } = spec;
+        let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
         let latch = AckLatch::new(ack_tx);
         let factory =
@@ -2866,12 +2896,6 @@ impl ProcessHome for home::Thread {
         spec: ProcessSpec<Self>,
     ) -> Pin<Box<dyn Future<Output = Result<SpawnChildLease, SpawnError>> + Send + 'a>> {
         Box::pin(async move {
-            let permit =
-                node.thread_pool
-                    .try_acquire()
-                    .ok_or_else(|| SpawnError::ThreadPoolSaturated {
-                        ceiling: node.thread_pool.ceiling(),
-                    })?;
             let ProcessSpec {
                 registration,
                 home,
@@ -2879,6 +2903,13 @@ impl ProcessHome for home::Thread {
                 trap_exit,
                 init_timeout,
             } = spec;
+            let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
+            let permit =
+                node.thread_pool
+                    .try_acquire()
+                    .ok_or_else(|| SpawnError::ThreadPoolSaturated {
+                        ceiling: node.thread_pool.ceiling(),
+                    })?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = thread_spawn_factory(
                 home.body,
@@ -2897,12 +2928,6 @@ impl ProcessHome for home::Thread {
         node: &Node,
         spec: ProcessSpec<Self>,
     ) -> Result<SpawnChildLease, SpawnError> {
-        let permit =
-            node.thread_pool
-                .try_acquire()
-                .ok_or_else(|| SpawnError::ThreadPoolSaturated {
-                    ceiling: node.thread_pool.ceiling(),
-                })?;
         let ProcessSpec {
             registration,
             home,
@@ -2910,6 +2935,13 @@ impl ProcessHome for home::Thread {
             trap_exit,
             init_timeout,
         } = spec;
+        let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
+        let permit =
+            node.thread_pool
+                .try_acquire()
+                .ok_or_else(|| SpawnError::ThreadPoolSaturated {
+                    ceiling: node.thread_pool.ceiling(),
+                })?;
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
         let latch = AckLatch::new(ack_tx);
         let factory = thread_spawn_factory(
@@ -2938,6 +2970,7 @@ impl ProcessHome for home::Fiber {
                 trap_exit,
                 init_timeout,
             } = spec;
+            let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let stack_bytes = home
                 .stack_bytes
@@ -2966,6 +2999,7 @@ impl ProcessHome for home::Fiber {
             trap_exit,
             init_timeout,
         } = spec;
+        let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
         let latch = AckLatch::new(ack_tx);
         let stack_bytes = home
@@ -3050,6 +3084,11 @@ pub enum SpawnError {
     },
     /// The VM has reached its configured process-count limit.
     ProcessLimitReached,
+    /// A requested link parent belongs to another VM.
+    ForeignProcessHandle {
+        /// The canonical pid carried by the foreign handle.
+        pid: Pid,
+    },
     /// The OS rejected creation of a process-home thread.
     ThreadCreation {
         /// The original operating-system error.
@@ -3144,6 +3183,9 @@ impl std::fmt::Display for SpawnError {
                 write!(f, "the thread process pool is full (ceiling {ceiling})")
             }
             Self::ProcessLimitReached => write!(f, "the VM process limit has been reached"),
+            Self::ForeignProcessHandle { pid } => {
+                write!(f, "link parent {pid:?} belongs to another VM")
+            }
             Self::ThreadCreation { source } => {
                 write!(f, "the process thread could not be created: {source}")
             }
@@ -3170,6 +3212,7 @@ impl std::error::Error for SpawnError {
             | Self::AcknowledgementLost
             | Self::ThreadPoolSaturated { .. }
             | Self::ProcessLimitReached
+            | Self::ForeignProcessHandle { .. }
             | Self::FactoryPanicked { .. } => None,
         }
     }

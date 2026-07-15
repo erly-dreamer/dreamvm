@@ -589,7 +589,7 @@ fn trapping_peer_observes_a_linked_exit_as_delivery_exit() {
         Err(ExitReason::shutdown("worker_done".to_owned()))
     })
     .registered(atom("worker"))
-    .link_to_parent(observer.pid().clone());
+    .link_to_parent(observer);
     node.spawn_process_blocking(worker_spec)
         .expect("spawn worker");
 

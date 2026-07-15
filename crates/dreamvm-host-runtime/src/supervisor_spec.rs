@@ -43,12 +43,13 @@ use crate::gen_supervisor_host::{
     ChildFactory, DynamicChildLowerer, StartedChild, StartedSupervisor, SupervisedChildSpec,
     spawn_supervisor_initializing,
 };
-use crate::node::{SpawnError, map_spawn_error, registered_name_collision};
+use crate::node::{SpawnError, VmScopeId, map_spawn_error, registered_name_collision};
 use crate::process_tier::{ProcessSpec, SupervisedProcessHome, ThreadTierPool};
 use crate::typed_gen_server::{TypedGenServer, TypedHibernate};
 use crate::{Hibernate, HibernateAfter};
 
-type RuntimeChildFactory = Arc<dyn Fn(&Handle, Arc<ThreadTierPool>) -> ChildFactory + Send + Sync>;
+type RuntimeChildFactory =
+    Arc<dyn Fn(&Handle, Arc<ThreadTierPool>, VmScopeId) -> ChildFactory + Send + Sync>;
 
 /// OTP `?default_flags` restart intensity (`supervisor.erl:444`): at most 1
 /// restart in a 5-second window.
@@ -339,7 +340,7 @@ impl Child {
     /// the supervisor; it does not register the process. Defaults to a `worker`
     /// with a 5000ms shutdown timeout.
     pub fn gen_server<G: GenServer>(id: Atom, init_args: EtfTerm) -> Self {
-        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool| {
+        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool, _scope| {
             let init_args = init_args.clone();
             let rt = rt.clone();
             let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
@@ -365,7 +366,7 @@ impl Child {
     /// [`Child::id`] when those identities should differ.
     pub fn named_gen_server<G: GenServer>(name: Atom, init_args: EtfTerm) -> Self {
         let reg_name = name.clone();
-        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool| {
+        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool, _scope| {
             let name = reg_name.clone();
             let init_args = init_args.clone();
             let rt = rt.clone();
@@ -395,7 +396,7 @@ impl Child {
         init_args: EtfTerm,
         hibernate_after: HibernateAfter,
     ) -> Self {
-        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool| {
+        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool, _scope| {
             let init_args = init_args.clone();
             let rt = rt.clone();
             let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
@@ -428,7 +429,7 @@ impl Child {
         hibernate_after: HibernateAfter,
     ) -> Self {
         let reg_name = name.clone();
-        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool| {
+        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool, _scope| {
             let name = reg_name.clone();
             let init_args = init_args.clone();
             let rt = rt.clone();
@@ -466,8 +467,8 @@ impl Child {
         F: Fn() -> ProcessSpec<H> + Send + Sync + 'static,
     {
         let make_spec: Arc<dyn Fn() -> ProcessSpec<H> + Send + Sync> = Arc::new(make_spec);
-        let start: RuntimeChildFactory = Arc::new(move |_runtime, thread_pool| {
-            H::supervised_factory(Arc::clone(&make_spec), thread_pool)
+        let start: RuntimeChildFactory = Arc::new(move |_runtime, thread_pool, scope| {
+            H::supervised_factory(Arc::clone(&make_spec), thread_pool, scope)
         });
         Self {
             spec: default_child_spec(id, ChildType::Worker),
@@ -528,6 +529,7 @@ impl Child {
         self,
         runtime: &Handle,
         thread_pool: Arc<ThreadTierPool>,
+        scope: VmScopeId,
     ) -> Result<SupervisedChildSpec, SupervisorOperationError> {
         if let ChildSource::Nested(spec) = &self.source {
             spec.validate()
@@ -537,7 +539,7 @@ impl Child {
         }
         Ok(SupervisedChildSpec {
             spec: self.spec,
-            factory: self.source.lower(runtime, thread_pool),
+            factory: self.source.lower(runtime, thread_pool, scope),
         })
     }
 }
@@ -548,7 +550,7 @@ where
     F: Fn() -> T + Send + Sync + 'static,
 {
     let make_service: Arc<dyn Fn() -> T + Send + Sync> = Arc::new(make_service);
-    let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool| {
+    let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool, _scope| {
         let registration = registration.clone();
         let make_service = Arc::clone(&make_service);
         let runtime = runtime.clone();
@@ -584,7 +586,7 @@ where
     F: Fn() -> T + Send + Sync + 'static,
 {
     let make_service: Arc<dyn Fn() -> T + Send + Sync> = Arc::new(make_service);
-    let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool| {
+    let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool, _scope| {
         let registration = registration.clone();
         let make_service = Arc::clone(&make_service);
         let runtime = runtime.clone();
@@ -754,13 +756,14 @@ impl SupervisorSpec {
         sched: &mut Scheduler,
         runtime: &Handle,
         thread_pool: Arc<ThreadTierPool>,
+        scope: VmScopeId,
     ) -> Result<StartedSupervisor, SpecError> {
         self.validate()?;
-        let children = self.lower_children(runtime, Arc::clone(&thread_pool));
+        let children = self.lower_children(runtime, Arc::clone(&thread_pool), scope);
         let dynamic_runtime = runtime.clone();
         let dynamic_thread_pool = Arc::clone(&thread_pool);
         let dynamic_lowerer: DynamicChildLowerer = Arc::new(move |child| {
-            child.lower_dynamic(&dynamic_runtime, Arc::clone(&dynamic_thread_pool))
+            child.lower_dynamic(&dynamic_runtime, Arc::clone(&dynamic_thread_pool), scope)
         });
         spawn_supervisor_initializing(
             sched,
@@ -786,12 +789,13 @@ impl SupervisorSpec {
         &self,
         runtime: &Handle,
         thread_pool: Arc<ThreadTierPool>,
+        scope: VmScopeId,
     ) -> Vec<SupervisedChildSpec> {
         self.children
             .iter()
             .map(|child| SupervisedChildSpec {
                 spec: child.spec.clone(),
-                factory: child.source.lower(runtime, Arc::clone(&thread_pool)),
+                factory: child.source.lower(runtime, Arc::clone(&thread_pool), scope),
             })
             .collect()
     }
@@ -800,11 +804,16 @@ impl SupervisorSpec {
 impl ChildSource {
     /// Bind this source to `runtime`, yielding the [`ChildFactory`] the
     /// supervisor calls on every (re)start.
-    fn lower(&self, runtime: &Handle, thread_pool: Arc<ThreadTierPool>) -> ChildFactory {
+    fn lower(
+        &self,
+        runtime: &Handle,
+        thread_pool: Arc<ThreadTierPool>,
+        scope: VmScopeId,
+    ) -> ChildFactory {
         match self {
-            ChildSource::Native(start) => start(runtime, thread_pool),
+            ChildSource::Native(start) => start(runtime, thread_pool, scope),
             ChildSource::Nested(sub) => {
-                nested_factory((**sub).clone(), runtime.clone(), thread_pool)
+                nested_factory((**sub).clone(), runtime.clone(), thread_pool, scope)
             }
         }
     }
@@ -817,10 +826,11 @@ fn nested_factory(
     spec: SupervisorSpec,
     runtime: Handle,
     thread_pool: Arc<ThreadTierPool>,
+    scope: VmScopeId,
 ) -> ChildFactory {
     Arc::new(move |sched: &mut Scheduler| {
         spec.clone()
-            .start_with_thread_pool(sched, &runtime, Arc::clone(&thread_pool))
+            .start_with_thread_pool(sched, &runtime, Arc::clone(&thread_pool), scope)
             .map(StartedSupervisor::into_child)
             .map_err(|e| -> ChildSpawnError { Box::new(e) })
     })

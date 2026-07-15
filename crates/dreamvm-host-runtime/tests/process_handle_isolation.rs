@@ -1,6 +1,8 @@
 //! Off-VM process handles keep colliding local pid values attached to one VM.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[cfg(feature = "beam")]
@@ -8,13 +10,15 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, HandleCall, IntoNodeDest, NoMessage, NodeDestError, ProcessSpec, SchedulerRuntime,
-    SendError, TypedCallReply, TypedGenServer, calls,
+    CallError, Child, HandleCall, IntoNodeDest, NoMessage, NodeDestError, ProcessSpec, RestartType,
+    SchedulerRuntime, SendError, SpawnError, SpecError, SupervisorChildStartError,
+    SupervisorOperationError, SupervisorSpec, SupervisorStartError, TypedCallReply, TypedGenServer,
+    calls,
 };
 use dreamvm_messaging::{Delivery, ProcessEffectError, ReplyScopeError, Request};
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -59,6 +63,48 @@ fn runtime() -> SchedulerRuntime {
     #[cfg(not(feature = "beam"))]
     let scheduler = Scheduler::new();
     SchedulerRuntime::spawn(scheduler)
+}
+
+fn colliding_counters() -> (
+    SchedulerRuntime,
+    SchedulerRuntime,
+    dreamvm_host_runtime::ProcessHandle,
+    dreamvm_host_runtime::ProcessHandle,
+) {
+    let vm_a = runtime();
+    let vm_b = runtime();
+    let process_a = vm_a
+        .node()
+        .spawn_named_typed_gen_server_blocking(atom("counter"), Counter(0))
+        .expect("spawn A counter");
+    let process_b = vm_b
+        .node()
+        .spawn_named_typed_gen_server_blocking(atom("counter"), Counter(0))
+        .expect("spawn B counter");
+    assert_eq!(
+        process_a.pid(),
+        process_b.pid(),
+        "independent VMs must exercise an equal raw-pid collision"
+    );
+    (vm_a, vm_b, process_a, process_b)
+}
+
+fn assert_foreign_parent(error: SpawnError, expected: &Pid) {
+    match error {
+        SpawnError::ForeignProcessHandle { pid } => assert_eq!(&pid, expected),
+        other => panic!("expected ForeignProcessHandle, got {other:?}"),
+    }
+}
+
+fn idle_async_spec(
+    parent: dreamvm_host_runtime::ProcessHandle,
+) -> ProcessSpec<dreamvm_host_runtime::home::AsyncTask> {
+    ProcessSpec::async_task(|mut ctx| async move {
+        ctx.ready();
+        while ctx.recv::<NoMessage>().await.is_some() {}
+        Ok(())
+    })
+    .link_to_parent(parent)
 }
 
 #[test]
@@ -169,6 +215,222 @@ fn colliding_pids_never_cross_vm_process_handles() {
             .call_blocking(Add(3), CALL_TIMEOUT)
             .expect("call C"),
         3
+    );
+}
+
+#[test]
+fn foreign_link_parent_is_rejected_before_every_direct_process_home_spawn() {
+    let (_vm_a, vm_b, foreign_parent, local_collision) = colliding_counters();
+    let expected = foreign_parent.pid().clone();
+
+    let error = vm_b
+        .node()
+        .spawn_process_blocking(idle_async_spec(foreign_parent.clone()))
+        .expect_err("async home must reject a foreign link parent");
+    assert_foreign_parent(error, &expected);
+
+    let error = vm_b
+        .node()
+        .spawn_process_blocking(
+            ProcessSpec::thread(|_ctx| Ok(())).link_to_parent(foreign_parent.clone()),
+        )
+        .expect_err("thread home must reject a foreign link parent");
+    assert_foreign_parent(error, &expected);
+
+    let error = vm_b
+        .node()
+        .spawn_process_blocking(
+            ProcessSpec::fiber(|_fiber| Ok(())).link_to_parent(foreign_parent.clone()),
+        )
+        .expect_err("fiber home must reject a foreign link parent");
+    assert_foreign_parent(error, &expected);
+
+    let async_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    let error = async_runtime
+        .block_on(vm_b.node().spawn_process(idle_async_spec(foreign_parent)))
+        .expect_err("async spawn API must reject a foreign link parent");
+    assert_foreign_parent(error, &expected);
+
+    assert_eq!(
+        local_collision
+            .call_blocking(Get, CALL_TIMEOUT)
+            .expect("colliding process remains reachable"),
+        0,
+        "rejection must not link or otherwise touch the equal pid in VM B"
+    );
+}
+
+#[test]
+fn supervisor_initial_and_nested_children_reject_foreign_link_parents() {
+    let (_vm_a, vm_b, foreign_parent, local_collision) = colliding_counters();
+    let expected = foreign_parent.pid().clone();
+
+    let direct_parent = foreign_parent.clone();
+    let direct = Child::process(atom("foreign_child"), move || {
+        idle_async_spec(direct_parent.clone())
+    });
+    let error = vm_b
+        .node()
+        .spawn_supervisor_blocking(SupervisorSpec::new().child(direct))
+        .expect_err("root supervisor must reject a foreign child parent");
+    match error {
+        SpecError::StartFailed {
+            source:
+                SupervisorStartError::InitialChild {
+                    id,
+                    source:
+                        SupervisorChildStartError::Spawn {
+                            source: SpawnError::ForeignProcessHandle { pid },
+                        },
+                },
+        } => {
+            assert_eq!(id, atom("foreign_child"));
+            assert_eq!(pid, expected);
+        }
+        other => panic!("unexpected root supervisor error: {other:?}"),
+    }
+
+    let nested_parent = foreign_parent;
+    let nested_child = Child::process(atom("nested_foreign_child"), move || {
+        idle_async_spec(nested_parent.clone())
+    });
+    let nested = Child::supervisor(
+        atom("nested_supervisor"),
+        SupervisorSpec::new().child(nested_child),
+    );
+    let error = vm_b
+        .node()
+        .spawn_supervisor_blocking(SupervisorSpec::new().child(nested))
+        .expect_err("nested supervisor must retain the VM scope check");
+    match error {
+        SpecError::StartFailed {
+            source:
+                SupervisorStartError::InitialChild {
+                    id: outer_id,
+                    source:
+                        SupervisorChildStartError::NestedSupervisor {
+                            source: nested_source,
+                        },
+                },
+        } => {
+            assert_eq!(outer_id, atom("nested_supervisor"));
+            match *nested_source {
+                SupervisorStartError::InitialChild {
+                    id,
+                    source:
+                        SupervisorChildStartError::Spawn {
+                            source: SpawnError::ForeignProcessHandle { pid },
+                        },
+                } => {
+                    assert_eq!(id, atom("nested_foreign_child"));
+                    assert_eq!(pid, expected);
+                }
+                other => panic!("unexpected nested startup source: {other:?}"),
+            }
+        }
+        other => panic!("unexpected nested supervisor error: {other:?}"),
+    }
+
+    assert_eq!(
+        local_collision
+            .call_blocking(Get, CALL_TIMEOUT)
+            .expect("colliding process remains reachable"),
+        0
+    );
+}
+
+#[test]
+fn dynamic_and_restart_factories_validate_each_fresh_process_spec() {
+    let (_vm_a, vm_b, foreign_parent, local_collision) = colliding_counters();
+    let expected = foreign_parent.pid().clone();
+    let local_parent = vm_b
+        .node()
+        .spawn_process_blocking(
+            ProcessSpec::async_task(|mut ctx| async move {
+                ctx.ready();
+                while ctx.recv::<NoMessage>().await.is_some() {}
+                Ok(())
+            })
+            .trap_exit(true),
+        )
+        .expect("spawn a local trapping link parent");
+    let supervisor = vm_b
+        .node()
+        .spawn_supervisor_blocking(SupervisorSpec::new())
+        .expect("spawn empty supervisor");
+
+    let dynamic_parent = foreign_parent.clone();
+    let dynamic = Child::process(atom("dynamic_foreign"), move || {
+        idle_async_spec(dynamic_parent.clone())
+    });
+    let error = supervisor
+        .start_child_blocking(dynamic)
+        .expect_err("dynamic start must reject the foreign parent");
+    match error {
+        SupervisorOperationError::StartFailed {
+            id,
+            source:
+                SupervisorChildStartError::Spawn {
+                    source: SpawnError::ForeignProcessHandle { pid },
+                },
+        } => {
+            assert_eq!(id, atom("dynamic_foreign"));
+            assert_eq!(pid, expected);
+        }
+        other => panic!("unexpected dynamic child error: {other:?}"),
+    }
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let restart_starts = Arc::clone(&starts);
+    let restart_local = local_parent.clone();
+    let restart_foreign = foreign_parent;
+    let restart_child = Child::process(atom("restart_scope"), move || {
+        let parent = if restart_starts.fetch_add(1, Ordering::SeqCst) == 0 {
+            restart_local.clone()
+        } else {
+            restart_foreign.clone()
+        };
+        idle_async_spec(parent)
+    })
+    .restart(RestartType::Permanent);
+    let running = supervisor
+        .start_child_blocking(restart_child)
+        .expect("first factory result uses VM B's local parent");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    supervisor
+        .terminate_child_blocking(atom("restart_scope"))
+        .expect("stop the first child");
+    let error = supervisor
+        .restart_child_blocking(atom("restart_scope"))
+        .expect_err("restart must validate the newly built process spec");
+    match error {
+        SupervisorOperationError::StartFailed {
+            id,
+            source:
+                SupervisorChildStartError::Spawn {
+                    source: SpawnError::ForeignProcessHandle { pid },
+                },
+        } => {
+            assert_eq!(id, atom("restart_scope"));
+            assert_eq!(pid, expected);
+        }
+        other => panic!("unexpected restart error: {other:?}"),
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert!(
+        running
+            .summary_blocking()
+            .expect("query stopped child")
+            .is_none()
+    );
+    assert_eq!(
+        local_collision
+            .call_blocking(Get, CALL_TIMEOUT)
+            .expect("equal pid in VM B remains alive"),
+        0
     );
 }
 

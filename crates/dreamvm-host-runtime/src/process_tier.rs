@@ -29,7 +29,7 @@ use dreamvm_fiber::{
     Fiber, FiberBuild, FiberFuture, FiberOutcome, exit_outcome, normal_result_term,
 };
 
-use crate::node::{SpawnError, registered_name_collision};
+use crate::node::{ProcessHandle, SpawnError, VmScopeId, registered_name_collision};
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo,
     classify_with_kernel_scoped,
@@ -1069,7 +1069,7 @@ fn payload_string(payload: Box<dyn std::any::Any + Send>) -> String {
 pub struct ProcessSpec<H> {
     pub(crate) registration: Option<Atom>,
     pub(crate) home: H,
-    pub(crate) link_to_parent: Option<ErlPid>,
+    pub(crate) link_to_parent: Option<ProcessHandle>,
     pub(crate) trap_exit: bool,
     pub(crate) init_timeout: Option<Duration>,
 }
@@ -1179,9 +1179,12 @@ impl<H> ProcessSpec<H> {
         self
     }
 
-    /// Link the spawned process to `parent` at spawn time, atomically (so a
-    /// crash either way propagates from the first instant, as `spawn_link` does).
-    pub fn link_to_parent(mut self, parent: ErlPid) -> Self {
+    /// Link the spawned process to `parent` at spawn time, atomically.
+    ///
+    /// The handle keeps the parent attached to its VM. Starting this spec
+    /// through another VM returns [`SpawnError::ForeignProcessHandle`] before a
+    /// child is created, even when that VM has an equal raw pid.
+    pub fn link_to_parent(mut self, parent: ProcessHandle) -> Self {
         self.link_to_parent = Some(parent);
         self
     }
@@ -1205,11 +1208,17 @@ impl<H> ProcessSpec<H> {
 }
 
 mod sealed_supervised_home {
-    pub trait Sealed {}
+    use std::sync::Arc;
 
-    impl Sealed for crate::home::AsyncTask {}
-    impl Sealed for crate::home::Thread {}
-    impl Sealed for crate::home::Fiber {}
+    use super::{ChildFactory, ProcessSpec, ThreadTierPool, VmScopeId};
+
+    pub trait Sealed: Sized {
+        fn supervised_factory(
+            make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
+            thread_pool: Arc<ThreadTierPool>,
+            scope: VmScopeId,
+        ) -> ChildFactory;
+    }
 }
 
 /// A process home that can create a fresh supervised child from a
@@ -1218,18 +1227,13 @@ mod sealed_supervised_home {
 /// This trait is sealed. Applications select it by returning one of the three
 /// `ProcessSpec` home types from [`Child::process`](crate::Child::process).
 #[doc(hidden)]
-pub trait SupervisedProcessHome: sealed_supervised_home::Sealed + Sized + 'static {
-    #[doc(hidden)]
-    fn supervised_factory(
-        make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
-        thread_pool: Arc<ThreadTierPool>,
-    ) -> ChildFactory;
-}
+pub trait SupervisedProcessHome: sealed_supervised_home::Sealed + Sized + 'static {}
 
-impl SupervisedProcessHome for crate::home::AsyncTask {
+impl sealed_supervised_home::Sealed for crate::home::AsyncTask {
     fn supervised_factory(
         make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
         _thread_pool: Arc<ThreadTierPool>,
+        scope: VmScopeId,
     ) -> ChildFactory {
         Arc::new(move |sched| {
             let ProcessSpec {
@@ -1239,6 +1243,7 @@ impl SupervisedProcessHome for crate::home::AsyncTask {
                 trap_exit,
                 init_timeout,
             } = make_spec();
+            let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = async_spawn_factory(
                 home.body,
@@ -1253,19 +1258,13 @@ impl SupervisedProcessHome for crate::home::AsyncTask {
     }
 }
 
-impl SupervisedProcessHome for crate::home::Thread {
+impl sealed_supervised_home::Sealed for crate::home::Thread {
     fn supervised_factory(
         make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
         thread_pool: Arc<ThreadTierPool>,
+        scope: VmScopeId,
     ) -> ChildFactory {
         Arc::new(move |sched| {
-            let permit = thread_pool
-                .try_acquire()
-                .ok_or_else(|| -> ChildSpawnError {
-                    Box::new(SpawnError::ThreadPoolSaturated {
-                        ceiling: thread_pool.ceiling(),
-                    })
-                })?;
             let ProcessSpec {
                 registration,
                 home,
@@ -1273,6 +1272,14 @@ impl SupervisedProcessHome for crate::home::Thread {
                 trap_exit,
                 init_timeout,
             } = make_spec();
+            let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
+            let permit = thread_pool
+                .try_acquire()
+                .ok_or_else(|| -> ChildSpawnError {
+                    Box::new(SpawnError::ThreadPoolSaturated {
+                        ceiling: thread_pool.ceiling(),
+                    })
+                })?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = thread_spawn_factory(
                 home.body,
@@ -1288,10 +1295,11 @@ impl SupervisedProcessHome for crate::home::Thread {
     }
 }
 
-impl SupervisedProcessHome for crate::home::Fiber {
+impl sealed_supervised_home::Sealed for crate::home::Fiber {
     fn supervised_factory(
         make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
         _thread_pool: Arc<ThreadTierPool>,
+        scope: VmScopeId,
     ) -> ChildFactory {
         Arc::new(move |sched| {
             let ProcessSpec {
@@ -1301,6 +1309,7 @@ impl SupervisedProcessHome for crate::home::Fiber {
                 trap_exit,
                 init_timeout,
             } = make_spec();
+            let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             let factory = sync_spawn_factory(
                 home.body,
@@ -1316,6 +1325,19 @@ impl SupervisedProcessHome for crate::home::Fiber {
             Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
         })
     }
+}
+
+impl SupervisedProcessHome for crate::home::AsyncTask {}
+impl SupervisedProcessHome for crate::home::Thread {}
+impl SupervisedProcessHome for crate::home::Fiber {}
+
+pub(crate) fn resolve_link_parent(
+    scope: VmScopeId,
+    parent: Option<ProcessHandle>,
+) -> Result<Option<ErlPid>, SpawnError> {
+    parent
+        .map(|parent| parent.into_link_parent_pid(scope))
+        .transpose()
 }
 
 // ---------------------------------------------------------------------------

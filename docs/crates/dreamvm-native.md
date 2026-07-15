@@ -209,8 +209,10 @@ Applications can match a registered-name collision and inspect its existing
 pid or port, decode an exact `OwnedTerm` initialization reason, read the
 configured timeout or thread ceiling, and retain the `io::Error` behind thread
 or fiber allocation failures. `ProcessLimitReached` is returned when the VM's
-process table is full. A supervised child wraps that same value instead of
-translating it into a second set of startup variants.
+process table is full. `ForeignProcessHandle { pid }` identifies a
+`ProcessSpec::link_to_parent` handle from another VM before any child is
+created. A supervised child wraps those same values instead of translating
+them into a second set of startup variants.
 
 ## Facade invariants
 

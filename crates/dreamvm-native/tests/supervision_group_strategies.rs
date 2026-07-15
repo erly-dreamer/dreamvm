@@ -266,7 +266,7 @@ fn an_exit_from_an_unrelated_linked_process_does_not_stop_the_supervisor() {
             Err(ExitReason::stop("peer_failed".to_owned()))
         })
         .registered(atom("unrelated_linked_peer"))
-        .link_to_parent(supervisor.pid().clone()),
+        .link_to_parent(supervisor.process().clone()),
     )
     .expect("linked peer reaches its ready acknowledgement");
 

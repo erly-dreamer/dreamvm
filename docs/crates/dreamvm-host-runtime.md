@@ -331,6 +331,10 @@ registration through `.registered(name)`, and the shared `link_to_parent`,
 thread bodies acknowledge initialization with `ready()` or their first
 receive; fibers use the corresponding receive handshake. A failed or timed-out
 initialization fails the spawn rather than leaving an unowned process behind.
+`link_to_parent` accepts a VM-scoped `ProcessHandle`; direct and supervised
+starts reject a handle from another VM before converting it to the scheduler's
+raw pid form. Restart and dynamic-child factories repeat that check for every
+fresh `ProcessSpec`.
 Async and thread contexts provide `try_recv` for nonblocking drains and report
 empty and closed mailboxes separately. Fibers provide `try_recv` with no closed
 state because their mailbox is owned directly by the VM process.
@@ -385,6 +389,8 @@ number of OS threads. `ProcessLimitReached` reports that the VM's shared
 process table has no free slot; rejected starts do not leave a pid,
 registration, resource owner, or thread permit behind. Supervisors wrap this
 same error for child startup and reapply the limit to replacements.
+`ForeignProcessHandle { pid }` retains the canonical pid from a link parent
+owned by another VM without accidentally addressing an equal local pid.
 
 ### BEAM runtime plumbing
 

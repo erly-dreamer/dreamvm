@@ -317,9 +317,13 @@ Rust code can create a spawn-time link with `ProcessSpec::link_to_parent`:
 
 ```rust
 let worker = ProcessSpec::thread(body).registered(atom("worker"))
-    .link_to_parent(supervisor_pid)
+    .link_to_parent(supervisor.process().clone())
     .trap_exit(true);
 ```
+
+The parent is a VM-scoped `ProcessHandle`, not a raw pid. Reusing the spec with
+another VM fails with `SpawnError::ForeignProcessHandle` before the child is
+created, including when the two VMs have minted equal pid values.
 
 Without `trap_exit(true)`, an abnormal linked exit stops the process. With it,
 the exit arrives as `Delivery::Exit`. Processes monitoring a native process
