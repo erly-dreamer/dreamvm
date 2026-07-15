@@ -184,13 +184,12 @@ jiffy_encode_spawn_catch(Document) ->
         {'DOWN', Ref, process, Pid, Reason} -> {unexpected, Reason}
     end.
 
-%% slope_trapping/0 -- the second tranche of classically-trapping BIFs the
-%% yield/reduction sweep converted from flat to size-proportional cost
+%% slope_trapping/0 -- size-proportional costs for trapping BIFs
 %% (`lists:reverse/1`, `lists:member/2`, `--`/`lists:subtract/2`,
 %% `maps:from_list/1`, `maps:keys/1`, `maps:values/1`). Same SLOPE contract as
 %% slope/0: each pair is the `process_info(reductions)` delta over a SMALL then
-%% a LARGE (10x) input; a proportional charge makes LARGE materially exceed
-%% SMALL, a flat charge keeps them ~equal (the failing-test-first signal).
+%% a LARGE (10x) input. Each measurement runs in a fresh process so heap growth
+%% and garbage collections from an earlier sample cannot skew a later one.
 %%
 %% OTP divisors (verified against OTP 29.0 source, cited at each DREAM BIF):
 %%   lists:reverse/1   -- n/40  (erl_bif_lists.c:1147, CELLS_PER_RED)
@@ -215,19 +214,27 @@ slope_trapping() ->
     SmallMap = maps:from_list(SmallPairs),
     LargeMap = maps:from_list(LargePairs),
     {
-        reds(fun() -> loop_reverse(?REPEAT, SmallList) end),
-        reds(fun() -> loop_reverse(?REPEAT, LargeList) end),
-        reds(fun() -> loop_member(?REPEAT, SmallList) end),
-        reds(fun() -> loop_member(?REPEAT, LargeList) end),
-        reds(fun() -> loop_subtract(?REPEAT, SmallList) end),
-        reds(fun() -> loop_subtract(?REPEAT, LargeList) end),
-        reds(fun() -> loop_from_list(?REPEAT, SmallPairs) end),
-        reds(fun() -> loop_from_list(?REPEAT, LargePairs) end),
-        reds(fun() -> loop_keys(?REPEAT, SmallMap) end),
-        reds(fun() -> loop_keys(?REPEAT, LargeMap) end),
-        reds(fun() -> loop_values(?REPEAT, SmallMap) end),
-        reds(fun() -> loop_values(?REPEAT, LargeMap) end)
+        reds_fresh(fun() -> loop_reverse(?REPEAT, SmallList) end),
+        reds_fresh(fun() -> loop_reverse(?REPEAT, LargeList) end),
+        reds_fresh(fun() -> loop_member(?REPEAT, SmallList) end),
+        reds_fresh(fun() -> loop_member(?REPEAT, LargeList) end),
+        reds_fresh(fun() -> loop_subtract(?REPEAT, SmallList) end),
+        reds_fresh(fun() -> loop_subtract(?REPEAT, LargeList) end),
+        reds_fresh(fun() -> loop_from_list(?REPEAT, SmallPairs) end),
+        reds_fresh(fun() -> loop_from_list(?REPEAT, LargePairs) end),
+        reds_fresh(fun() -> loop_keys(?REPEAT, SmallMap) end),
+        reds_fresh(fun() -> loop_keys(?REPEAT, LargeMap) end),
+        reds_fresh(fun() -> loop_values(?REPEAT, SmallMap) end),
+        reds_fresh(fun() -> loop_values(?REPEAT, LargeMap) end)
     }.
+
+reds_fresh(Fun) ->
+    Parent = self(),
+    Ref = make_ref(),
+    spawn(fun() -> Parent ! {Ref, reds(Fun)} end),
+    receive
+        {Ref, Delta} -> Delta
+    end.
 
 loop_reverse(0, _L) -> ok;
 loop_reverse(N, L) when N > 0 ->

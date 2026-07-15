@@ -215,17 +215,13 @@ fn spawned_yielding_jiffy_bif_runs_to_its_late_exception() {
     }
 }
 
-/// The same SLOPE contract for the second tranche of classically-trapping
-/// BIFs the yield/reduction sweep converted: `lists:reverse/1`,
+/// The same slope contract for classically trapping BIFs: `lists:reverse/1`,
 /// `lists:member/2`, `--`/`lists:subtract/2`, `maps:from_list/1`,
-/// `maps:keys/1`, `maps:values/1`. Each charged a flat constant before; OTP
-/// 29.0 charges proportional-to-size and traps (`erl_bif_lists.c` CELLS/
-/// ELEMENTS_PER_RED, `erl_map.c` ycf trap driver). The pin is monotone growth
-/// with input size, not exact integers (reduction-cost-model 3.2).
-///
-/// Failing-test-first: with the old flat costs the deltas were ~equal across
-/// 10x input (ratio ~1.0) and this assertion failed; the proportional `len`
-/// cost is what pulls LARGE above SMALL.
+/// `maps:keys/1`, and `maps:values/1`. OTP 29 charges these in proportion to
+/// input size and may trap (`erl_bif_lists.c` and `erl_map.c`). The fixture
+/// measures each size in a fresh process so one sample's heap growth cannot
+/// distort the next sample. We require clear monotone growth rather than exact
+/// counter equality; see `docs/design/reduction-cost-model.md`.
 #[test]
 fn reductions_grow_with_input_size_for_trapping_bifs() {
     let mut vm = build_vm();
@@ -251,8 +247,8 @@ fn reductions_grow_with_input_size_for_trapping_bifs() {
             large * MARGIN_DEN > small * MARGIN_NUM,
             "{name}: reduction delta must GROW with input size -- 10x input \
              must charge >= 1.5x reductions (small={small}, large={large}, \
-             ratio={:.2}). A ratio near 1.0 means the cost is still FLAT, not \
-             size-proportional (pre-conversion behaviour).",
+             ratio={:.2}). A ratio near 1.0 means the cost is still flat, not \
+             size-proportional.",
             large as f64 / small as f64
         );
     }
