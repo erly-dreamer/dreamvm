@@ -1,23 +1,115 @@
-//! `erly-cover-tokio` -- async tokio client for BEAM native-path coverage.
+//! Drive BEAM native-path code coverage from Rust over a tokio connection:
+//! install instrumentation on a peer, snapshot counters, reset, and tear down
+//! cleanly.
 //!
-//! Points a Rust-side tool at a connected BEAM peer and asks "what code is
-//! executing right now?" via async I/O. The native path wraps OTP 27+'s
+//! The async counterpart of `erly-cover-blocking`. Wraps OTP 27+'s
 //! JIT-level coverage BIFs -- `code:coverage_support/0`,
 //! `code:set_coverage_mode/1`, `code:get_coverage/2`,
-//! `code:reset_coverage/1` -- via `erly-rpc-tokio`.
+//! `code:reset_coverage/1` -- and exposes them as an async session driven
+//! over a tokio dist adapter.
 //!
-//! **v0.1 scope:** the native-path single-peer async session only.
-//! The form-patch path and `ClusterCoverSession` multi-peer fan-out are
-//! deferred. See `docs/crates/erly-cover-tokio.md` for the deferred triggers.
+//! ## Quick start
 //!
-//! Layer 7 per `crates/xtask/src/main.rs::layer_map`. Lifecycle-oriented
-//! single crate per ADR 0017 "phase-9.5 crates whose value-add is lifecycle
-//! stay single-crate." The BIF codec lives in `erly-cover` (sans-io); the
-//! blocking sibling is `erly-cover-blocking`. This crate is the async half
-//! of the `erly-cover` capability triplet (ADR 0029).
+//! ```no_run
+//! use erly_cover_tokio::{
+//!     ConnectOptions, CoverConfig, CoverPath, CoverTokioClient, CoverageMode,
+//!     DFlags, HandshakeIdentity, HandshakeRole,
+//! };
+//! use erly_symbols::NodeName;
 //!
-//! See `docs/crates/erly-cover-tokio.md` for scope, behavioural guarantees,
-//! path selection logic, and design notes.
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//!
+//! let mut client = CoverTokioClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).await?;
+//!
+//! client.begin(CoverConfig {
+//!     path: CoverPath::Auto,
+//!     mode: CoverageMode::Function,
+//!     ..CoverConfig::default()
+//! }).await?;
+//!
+//! let snapshot = client.snapshot().await?;
+//! for module in &snapshot.modules {
+//!     eprintln!("{}: {} functions", module.module.as_str(), module.functions.len());
+//! }
+//!
+//! client.end().await?;
+//! client.close().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Background
+//!
+//! OTP 27+ can flip a flag in the VM and read per-function or per-line
+//! coverage counters back via `code:get_coverage/2`, without recompiling
+//! any module. This is the **native** coverage path: cheap to install,
+//! scoped to `Function`, `FunctionCounters`, `Line`, and `LineCounters`
+//! granularity. This crate exposes that surface as an async session.
+//!
+//! If you are coming from the BEAM side: this is the Rust equivalent of
+//! driving `code:set_coverage_mode` from inside a GenServer, except the
+//! counters come back as typed [`CoverageSnapshot`] values and peer-side
+//! cleanup (stopping coverage mode, freeing per-module counter arrays)
+//! runs on [`CoverTokioClient::end`] or [`CoverTokioClient::close`].
+//!
+//! ## Main entry points
+//!
+//! - [`CoverTokioClient`] - the async client handle. Construct via
+//!   [`CoverTokioClient::connect`] (standalone TCP) or
+//!   [`CoverTokioClient::with_adapter`] (pre-existing transport, e.g. TLS
+//!   or a shared connection).
+//! - **Lifecycle** (all `async`): [`begin`] probes capability and installs
+//!   coverage mode; [`snapshot`] reads counters without resetting; [`reset`]
+//!   zeroes counters in place; [`snapshot_and_reset`] does both; [`end`]
+//!   takes a final snapshot and stops coverage mode on the peer.
+//! - [`between`] - convenience wrapper for the common "what executed during
+//!   this async closure?" pattern; runs `begin -> closure -> end` and
+//!   returns the closure result plus the final snapshot.
+//! - [`coverage_support`] - standalone probe for `code:coverage_support/0`.
+//!
+//! The coverage data model ([`CoverageSnapshot`] and its sub-types) is
+//! re-exported from `erly-cover-blocking`, which in turn re-exports it from
+//! `erly-cover-types`. Renderers and analyzers can depend on
+//! `erly-cover-types` directly without pulling in the live stack.
+//!
+//! ## Related crates
+//!
+//! - `erly-cover-blocking` - blocking sibling. Same native-path surface,
+//!   plus the form-patch path (OTP 26+, Elixir modules, `Branch` mode).
+//! - `erly-cover` - the sans-io codec shared by both clients.
+//! - `erly-cover-types` - the coverage data model on its own.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Tokio. The client spawns a per-peer driver task and is `Send`: no
+//! lifetime parameters, no `Rc`/`RefCell`. All public async methods are
+//! cancellation-safe; dropping the future leaves the client state
+//! consistent, though a cancellation mid-`end` may leave the peer with
+//! coverage mode still active until the next session or a peer restart.
+//!
+//! Only the native path is implemented. The form-patch path and the
+//! multi-peer `ClusterCoverSession` fan-out are not wired through this
+//! crate; requesting [`CoverPath::FormPatch`] (or an [`CoverPath::Auto`]
+//! that resolves to it, e.g. `Branch` mode) returns
+//! [`CoverTokioClientError::FormPatchDeferred`]. Use `erly-cover-blocking`
+//! for form-patch coverage today.
+//!
+//! [`begin`]: CoverTokioClient::begin
+//! [`snapshot`]: CoverTokioClient::snapshot
+//! [`reset`]: CoverTokioClient::reset
+//! [`snapshot_and_reset`]: CoverTokioClient::snapshot_and_reset
+//! [`end`]: CoverTokioClient::end
+//! [`between`]: CoverTokioClient::between
+//! [`coverage_support`]: CoverTokioClient::coverage_support
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -40,3 +132,8 @@ pub use erly_cover_blocking::{
 // `NodeDown { reason, .. }` can name the types without adding `erly-rpc-tokio`
 // as a direct dep.
 pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
+
+// Re-export dist / connection types consumers compose with, matching the
+// blocking sibling's pattern.
+pub use erly_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
+pub use erly_erldist_tokio::ConnectOptions;

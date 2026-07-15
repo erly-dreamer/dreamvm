@@ -34,12 +34,6 @@ use crate::{CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter
 /// [`erly_erldist_tokio::DistConnection`] adapter via
 /// [`CoverTokioClient::connect`].
 ///
-/// ## v0.1 scope
-///
-/// The native path (OTP 27+ JIT-level instrumentation) is fully operational.
-/// The form-patch path and `ClusterCoverSession` multi-peer fan-out are
-/// deferred -- see `docs/crates/erly-cover-tokio.md` for the triggers.
-///
 /// ## Lifecycle
 ///
 /// The typical session sequence:
@@ -49,20 +43,22 @@ use crate::{CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter
 /// 3. [`reset`] (optional) -- zero counters for a "next N seconds" window.
 /// 4. [`end`] -- final snapshot + stop coverage mode.
 ///
-/// The `between` helper packages steps 1-4 for the common "what executed
+/// The [`between`] helper packages steps 1-4 for the common "what executed
 /// during this async closure?" pattern.
 ///
-/// ## Borrow-checker note
+/// ## Ownership
 ///
-/// Unlike the blocking sibling, this client owns the adapter (via `AsyncClient`
-/// which spawns a driver task). No lifetime parameters; safe to move across
-/// await points. No `tokio::sync::Mutex` is used; the internal state is split
-/// into the client handle and the driver task with message-passing.
+/// This client owns the adapter (via `AsyncClient`, which spawns a driver
+/// task). There are no lifetime parameters and the handle is safe to move
+/// across await points. No `tokio::sync::Mutex` is used; the internal state
+/// is split between the client handle and the driver task with
+/// message-passing.
 ///
 /// [`begin`]: CoverTokioClient::begin
 /// [`snapshot`]: CoverTokioClient::snapshot
 /// [`reset`]: CoverTokioClient::reset
 /// [`end`]: CoverTokioClient::end
+/// [`between`]: CoverTokioClient::between
 pub struct CoverTokioClient<A: AsyncAdapter + Send + 'static> {
     inner: AsyncClient<A, CoverTokioClientError>,
     peer_info: PeerInfo,
@@ -107,14 +103,14 @@ impl CoverTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// Build a `CoverTokioClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`CoverTokioClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke). Bypasses
+    /// [`CoverTokioClient::connect`] when the consumer already holds an
+    /// authenticated `(adapter, rpc, peer_info)` triple: chain several
+    /// client constructors on a single connection without re-running EPMD
+    /// lookup + dist handshake. Also the entry point tests use to drive
+    /// the lifecycle through a recording
+    /// `erly_otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self {
             inner: AsyncClient::spawn(adapter, rpc),
@@ -145,9 +141,12 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 
     /// The resolved instrumentation path for the current session.
     ///
-    /// Returns the path resolved during [`begin`] (`Native` or `FormPatch`).
-    /// Before `begin` is called (or after `end` clears the session state),
-    /// returns `CoverPath::Auto` as the unresolved-path sentinel.
+    /// After a successful [`begin`], returns [`CoverPath::Native`]: this
+    /// crate only drives the native path. Before `begin` is called (or after
+    /// `end` clears the session state), returns [`CoverPath::Auto`] as the
+    /// unresolved-path sentinel. A `begin` that would resolve to
+    /// [`CoverPath::FormPatch`] fails with
+    /// [`CoverTokioClientError::FormPatchDeferred`] instead.
     ///
     /// [`begin`]: CoverTokioClient::begin
     pub fn path(&self) -> CoverPath {
@@ -184,16 +183,20 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 
     /// Begin a single-peer coverage session.
     ///
-    /// Probes `code:coverage_support()` to resolve `Auto` or explicit
-    /// `Native`. Returns `FormPatchDeferred` when the resolved path would be
-    /// `FormPatch` (v0.1 limitation). Calls `set_coverage_mode` on the peer
-    /// and records the instrumented module set.
+    /// Probes `code:coverage_support()` to resolve [`CoverPath::Auto`] or an
+    /// explicit [`CoverPath::Native`]. Returns
+    /// [`CoverTokioClientError::FormPatchDeferred`] when the resolved path
+    /// would be [`CoverPath::FormPatch`] (this crate drives the native path
+    /// only; use `erly-cover-blocking` for form-patch coverage). On success,
+    /// calls `set_coverage_mode` on the peer and records the instrumented
+    /// module set.
     ///
     /// The `config.module_filter` is applied against the peer's loaded module
     /// list (queried via `erlang:loaded/0`). `AnchorPolicy` is accepted in
-    /// `CoverConfig` for API parity with the blocking sibling but has no
-    /// effect at v0.1 (anchor support is deferred together with the
-    /// form-patch path).
+    /// [`CoverConfig`] for API parity with the blocking sibling but has no
+    /// effect on the native path: stopping coverage mode on the peer in
+    /// [`CoverTokioClient::end`] is sufficient cleanup because the native
+    /// path holds no per-module state worth anchoring.
     pub async fn begin(&mut self, config: CoverConfig) -> Result<(), CoverTokioClientError> {
         // Resolve the instrumentation path.
         let resolved_path = if config.path == CoverPath::FormPatch {
@@ -307,11 +310,13 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// This is the ergonomic entry point for the common
     /// "what executed during this async operation?" pattern.
     ///
-    /// **Panic behaviour.** If `f()` panics, the panic propagates and the
-    /// `end` call is NOT executed. The peer's coverage mode remains active
-    /// until the consumer recovers (via a subsequent `begin`/`end` cycle or
-    /// a peer restart). The v0.1 API does not provide a panic-safe wrapper;
-    /// that would require a drop guard or async unwind support.
+    /// # Panics
+    ///
+    /// This method does not panic itself, but if `f()` panics, the panic
+    /// propagates and `end` is not run. The peer's coverage mode stays
+    /// active until the consumer recovers via a subsequent `begin`/`end`
+    /// cycle or a peer restart. Wrap `f` in `AssertUnwindSafe` plus a
+    /// drop guard if you need panic-safe cleanup.
     pub async fn between<F, Fut, R>(
         &mut self,
         config: CoverConfig,
@@ -415,8 +420,8 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 /// Convert a `CoverClientError` (from the blocking sibling's parse helpers)
 /// into a `CoverTokioClientError`.
 ///
-/// The blocking client's parse helpers are reused for their OTP-faithful term
-/// decoding logic; the error variants map 1:1 for the native-path error shapes.
+/// The blocking client's parse helpers are reused for their OTP term decoding
+/// logic; the error variants map 1:1 for the native-path error shapes.
 fn blocking_to_tokio_err(e: erly_cover_blocking::CoverClientError) -> CoverTokioClientError {
     use erly_cover_blocking::CoverClientError as BE;
     match e {

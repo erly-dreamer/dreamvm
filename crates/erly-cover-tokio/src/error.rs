@@ -3,8 +3,11 @@
 //! Mirrors `erly-cover-blocking::CoverClientError`, replacing blocking
 //! transport variants with tokio-specific `DriveError` variants.
 //!
-//! The canonical [`TermDescription`] type is re-exported from `erly-etf`
-//! per the project-level pitfall note -- no local redefinition.
+//! [`TermDescription`] is the canonical type re-exported from `erly-etf`,
+//! so consumers pattern-matching [`UnexpectedReply`] can name it without
+//! adding `erly-etf` as a direct dep.
+//!
+//! [`UnexpectedReply`]: CoverTokioClientError::UnexpectedReply
 
 use std::error::Error as StdError;
 
@@ -53,9 +56,11 @@ pub enum CoverTokioClientError {
         path: CoverPath,
     },
 
-    /// The form-patch path is not implemented in v0.1. Returned when
-    /// `CoverPath::FormPatch` (or `Auto` resolving to `FormPatch`) is
-    /// selected.
+    /// The form-patch path is not implemented by this crate. Returned when
+    /// [`CoverPath::FormPatch`] is requested, or when [`CoverPath::Auto`]
+    /// resolves to it (e.g. `Branch` mode, or `Line`/`LineCounters` on a
+    /// peer without native coverage support). Use `erly-cover-blocking`
+    /// for form-patch coverage.
     #[error("form-patch path deferred: {reason}")]
     FormPatchDeferred {
         /// Static description of why form-patch was needed but not available.
@@ -139,17 +144,17 @@ pub enum CoverTokioClientError {
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
     ZeroCreation(erly_rpc::ZeroCreation),
 
     /// `code:coverage_support/0` is not exported on the peer, indicating the
-    /// peer runs an OTP version older than 27. The minimum supported peer OTP
-    /// version for the native path is 27.0 (see `mise.toml`). Surfaced via a
-    /// `{badrpc, {'EXIT', {undef, _}}}` reply. Callers should inspect the peer
-    /// version or switch to `CoverPath::FormPatch`.
+    /// peer runs an OTP version older than 27. The native path requires OTP
+    /// 27 or newer. Surfaced via a `{badrpc, {'EXIT', {undef, _}}}` reply.
+    /// Callers should switch to `CoverPath::FormPatch` via the blocking
+    /// sibling, which supports older OTP versions.
     #[error(
         "code:coverage_support/0 is undefined on peer (OTP < 27?); \
          native path requires OTP 27+"
