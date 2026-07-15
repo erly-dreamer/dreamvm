@@ -45,6 +45,10 @@ time.
 - `load_erl` compiles and loads a short Erlang module in memory.
 - `call` starts a fresh scheduler, applies one loaded entry MFA, and drives it
   until the entry process returns or fails.
+- `call_with_timeout` applies an MFA on an owned scheduler runtime, then stops
+  and joins the scheduler before returning. Its deadline is observed at
+  scheduler boundaries; startup, teardown, or blocking native work may delay
+  the return.
 - `eval_erl` and `eval_ex` evaluate short expressions through the installed
   language modules.
 
@@ -192,9 +196,11 @@ a larger development-dependency graph.
 ## Current limitations
 
 - There is no deterministic virtual clock. Scheduler time is not injectable.
-- `Vm::call` has no call-level deadline. Use `LiveVm` and a `Node` evaluation
-  method with an explicit `Duration` when the entry may block, and keep a test
-  runner timeout as a final bound.
+- Call deadlines are cooperative. `Vm::call_with_timeout` cannot preempt a
+  native operation while it blocks inside one scheduler slot. Work already
+  handed to an OS thread or uncancellable blocking pool follows that facility's
+  cancellation contract. Keep a test runner timeout as a final bound for native
+  code under test.
 - There is no booted OTP or Elixir constructor for application-controller
   tests.
 - There is no multi-node or distribution harness in this crate. Process-level

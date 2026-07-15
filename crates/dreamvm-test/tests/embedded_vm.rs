@@ -4,6 +4,7 @@
 //! NIF crate author can read this file as the worked example.
 
 use std::error::Error;
+use std::time::{Duration, Instant};
 
 use dreamvm_test::{OracleParseError, Term, TestVmError, Vm, otp_app_ebin, otp_root, replay};
 
@@ -92,6 +93,37 @@ fn calling_an_unloaded_module_is_a_typed_error() {
         matches!(err, TestVmError::Vm(_)),
         "expected a wrapped VmError, got {err:?}"
     );
+}
+
+#[test]
+fn bounded_call_stops_a_non_returning_entry_and_leaves_the_vm_reusable() {
+    let mut vm = Vm::new();
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("node_eval_probe"))
+        .expect("node_eval_probe.beam must load");
+
+    let timeout = Duration::from_millis(20);
+    let started = Instant::now();
+    let error = vm
+        .call_with_timeout("node_eval_probe", "stuck", &[], timeout)
+        .expect_err("stuck/0 must reach the call deadline");
+    assert!(
+        matches!(error, TestVmError::CallTimeout { timeout: actual } if actual == timeout),
+        "the deadline must remain available in the typed error: {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a reducible BEAM receive must cancel and join promptly"
+    );
+
+    let result = vm
+        .call_with_timeout(
+            "node_eval_probe",
+            "add",
+            &[Term::int(20), Term::int(22)],
+            Duration::from_secs(1),
+        )
+        .expect("the same facade must start a clean scheduler after timeout");
+    assert_eq!(result, Term::int(42));
 }
 
 /// The realistic `_with_otp` shape: load your own module, and its OTP callee

@@ -143,8 +143,15 @@ pub enum TestVmError {
     #[error("the LiveVm message sink has stopped")]
     SinkStopped,
 
-    /// The persistent scheduler stopped before accepting an operation.
-    #[error("the LiveVm scheduler has stopped")]
+    /// A deadline-bearing VM call did not finish in time.
+    #[error("VM call did not finish within {timeout:?}")]
+    CallTimeout {
+        /// The deadline supplied to [`Vm::call_with_timeout`].
+        timeout: std::time::Duration,
+    },
+
+    /// A scheduler stopped before accepting or completing an operation.
+    #[error("the VM scheduler has stopped")]
     SchedulerStopped,
 
     /// [`Vm::with_otp`] found no OTP install: `DREAM_OTP_ROOT` is
@@ -189,8 +196,8 @@ pub enum TestVmError {
     #[error("oracle parse error: {0}")]
     OracleParse(#[from] OracleParseError),
 
-    /// An eval against a running [`LiveVm`] failed. The structured error keeps
-    /// raised exception class, reason, and stacktrace available to the test.
+    /// An eval against a running VM failed. The structured error keeps raised
+    /// exception class, reason, and stacktrace available to the test.
     #[error("eval error: {0}")]
     Eval(#[from] EvalError),
 
@@ -446,9 +453,8 @@ impl Vm {
     /// the scheduler until the entry process returns or fails.
     ///
     /// This method has no per-call deadline. A non-returning entry keeps the
-    /// call running until the test runner stops it. For an explicit deadline,
-    /// use a [`LiveVm`] and one of the deadline-bearing evaluation methods on
-    /// [`LiveVm::node`].
+    /// call running until the test runner stops it. Use
+    /// [`Vm::call_with_timeout`] when the test needs a bounded call.
     ///
     /// The entry `module` must already be loaded (via [`Vm::load`] /
     /// [`Vm::load_beam`]); lazy-load from the OTP code path covers *callees*
@@ -464,6 +470,72 @@ impl Vm {
         self.inner
             .run_scheduled(module, function, args)
             .map_err(TestVmError::from)
+    }
+
+    /// Apply an exported `module:function` with a deadline.
+    ///
+    /// The call runs on a fresh scheduler runtime. `timeout` starts before that
+    /// runtime is constructed and covers eval ingress, execution, and the reply
+    /// wait. When the budget elapses, DREAM cancels the transient eval process,
+    /// stops and joins the scheduler, and begins releasing its owned async
+    /// runtime before returning [`TestVmError::CallTimeout`]. The scheduler and
+    /// its VM process state cannot continue behind a later assertion on this
+    /// `Vm`.
+    ///
+    /// The deadline is cooperative. BEAM code is checked at scheduler slot
+    /// boundaries, but scheduler startup, a native operation that blocks inside
+    /// one slot, and teardown can delay the return beyond `timeout`. Native work
+    /// already handed to an OS thread or an uncancellable blocking pool follows
+    /// that facility's cancellation contract. This method never detaches a
+    /// still-running scheduler to make the deadline appear exact.
+    ///
+    /// Unlike [`Vm::call`], the deadline-bearing path uses the persistent eval
+    /// boundary internally. A module available on the configured code path may
+    /// therefore be loaded as the entry module; modules loaded explicitly on
+    /// this `Vm` remain available as usual.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::CallTimeout`] when the deadline elapses,
+    /// [`TestVmError::Eval`] when the entry raises or cannot be dispatched, or
+    /// [`TestVmError::SchedulerStopped`] if the fresh scheduler stops before it
+    /// can report an outcome.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async execution context. This is a
+    /// blocking test helper; call it from an ordinary test thread or move it to
+    /// `tokio::task::spawn_blocking`.
+    pub fn call_with_timeout(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[Term],
+        timeout: std::time::Duration,
+    ) -> Result<Term, TestVmError> {
+        let started = std::time::Instant::now();
+        let runtime =
+            dreamvm_host_runtime::SchedulerRuntime::spawn(self.inner.build_persistent_scheduler());
+        let args = args.iter().map(dreamvm_nif::OwnedTerm::from_raw).collect();
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let result = runtime
+            .node()
+            .eval_blocking_terms(module, function, args, remaining);
+
+        // `SchedulerRuntime::drop` sets the stop flag and joins the scheduler
+        // thread before releasing its owned Tokio runtime. Do this before
+        // exposing the outcome so a timeout never leaves this scheduler or its
+        // VM process table executing behind the next assertion. Work already
+        // handed to an external thread follows that thread's own cancellation
+        // contract; stopping the VM cannot preempt arbitrary host code.
+        drop(runtime);
+
+        match result {
+            Ok(term) => Ok(term.into_raw()),
+            Err(EvalError::Timeout) => Err(TestVmError::CallTimeout { timeout }),
+            Err(EvalError::Closed) => Err(TestVmError::SchedulerStopped),
+            Err(error) => Err(TestVmError::Eval(error)),
+        }
     }
 
     // -----------------------------------------------------------------------
